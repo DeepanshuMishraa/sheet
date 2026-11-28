@@ -1,0 +1,361 @@
+//! The MCP tools: the same names, inputs and results as the TS server, over the same SQLite.
+
+use serde_json::{Value, json};
+use sheet_db::{Applied, Db, Listing, now_ms};
+use sheet_model::frames::{FRAME_PRESET_GROUPS, FrameSpec, NEW_FRAME_SIZE, PageSpec, find_preset, frame_node, page_node};
+use sheet_model::{Document, Node, Operation, Transaction};
+
+use crate::presence::{Activity, Agent, CLAIM_MS, Presence};
+
+pub struct ToolError(pub String);
+
+impl<E: std::fmt::Display> From<E> for ToolError {
+    fn from(e: E) -> Self {
+        ToolError(e.to_string())
+    }
+}
+
+type Out = Result<Value, ToolError>;
+
+fn str_arg<'a>(args: &'a Value, k: &str) -> Result<&'a str, ToolError> {
+    args.get(k)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ToolError(format!("`{k}` is required (a non-empty string). Nothing was changed.")))
+}
+
+fn opt_str<'a>(args: &'a Value, k: &str) -> Option<&'a str> {
+    args.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+fn branch_unsupported(args: &Value) -> Result<(), ToolError> {
+    if opt_str(args, "draftId").is_some() {
+        return Err(ToolError("Branches are not available in the native Sheet build yet; omit draftId to work on Main. Nothing was changed.".into()));
+    }
+    Ok(())
+}
+
+pub fn app_url(design: &str) -> String {
+    format!("sheet://design/{design}")
+}
+
+fn iso(ms: i64) -> String {
+    // RFC 3339 in UTC without a date crate: days from the epoch by the civil-from-days algorithm.
+    let secs = ms.div_euclid(1000);
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z", rem / 3600, rem % 3600 / 60, rem % 60, ms.rem_euclid(1000))
+}
+
+/// Applies `ops` to the design as one transaction at its current revision.
+fn apply_ops(db: &Db, design: &str, label: &str, ops: Vec<Operation>, author: &str) -> Result<(i64, Vec<String>), ToolError> {
+    let current = db.revision(design)?.ok_or_else(|| ToolError(format!("Design `{design}` does not exist. Call listDesigns for current ids.")))?;
+    match db.apply(design, current, &Transaction::new(label, ops), author)? {
+        Applied::Applied { revision, changed, .. } => Ok((revision, changed)),
+        Applied::Stale { revision } => Err(ToolError(format!("The design changed (now at revision {revision}) so nothing was applied. Read it again and retry."))),
+        Applied::Duplicate { revision } => Ok((revision, Vec::new())),
+    }
+}
+
+fn describe(a: &Activity, now: i64) -> String {
+    let nodes = if a.node_ids.is_empty() { String::new() } else { format!(" on {}", a.node_ids.iter().take(8).cloned().collect::<Vec<_>>().join(", ")) };
+    let state = if a.working { format!("{} now", a.tool) } else { format!("last active {}s ago ({})", (now - a.at_ms) / 1000, a.tool) };
+    format!("{}: {state}{nodes}", a.agent.name)
+}
+
+pub struct Ctx<'a> {
+    pub db: &'a Db,
+    pub agent: &'a Agent,
+    pub presence: &'a Presence,
+}
+
+impl Ctx<'_> {
+    /// The note appended to a design-scoped result while another agent is there.
+    pub fn company(&self, design: &str, tool: &str, nodes: &[String]) -> Option<String> {
+        let now = now_ms();
+        let others = self.presence.touch(design, self.agent, tool, nodes, now, true);
+        if others.is_empty() {
+            return None;
+        }
+        let mut note = format!("Also working in this design: {}. Stay off their nodes.", others.iter().map(|a| describe(a, now)).collect::<Vec<_>>().join("; "));
+        let crossed: Vec<String> = others
+            .iter()
+            .filter(|a| now - a.at_ms < CLAIM_MS)
+            .filter_map(|a| {
+                let hit: Vec<&String> = a.node_ids.iter().filter(|n| nodes.contains(n)).collect();
+                (!hit.is_empty()).then(|| format!("{} touched {}", a.agent.name, hit.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")))
+            })
+            .collect();
+        if !crossed.is_empty() {
+            note.push_str(&format!(
+                " This change crossed another agent's work: {}. It was applied. Re-read those nodes with getWebDocument, check you did not overwrite its work, and ask the user before editing them again.",
+                crossed.join("; ")
+            ));
+        }
+        Some(note)
+    }
+
+    pub fn call(&self, name: &str, args: &Value) -> Out {
+        let db = self.db;
+        match name {
+            "getUsage" => Ok(json!({ "plan": "local", "unlimited": true, "used": 0 })),
+            "listDesigns" => {
+                let now = now_ms();
+                let mut list = db.list(Listing::Active)?;
+                list.sort_by_key(|d| d.created_at);
+                Ok(Value::Array(
+                    list.into_iter()
+                        .map(|d| {
+                            let agents: Vec<String> = self.presence.in_design(&d.id, now).into_iter().filter(|a| a.agent.session != self.agent.session).map(|a| a.agent.name).collect();
+                            json!({ "id": d.id, "name": d.name, "revision": d.revision, "updatedAt": iso(d.updated_at), "openUrl": app_url(&d.id), "agents": agents })
+                        })
+                        .collect(),
+                ))
+            }
+            "getWebDocument" => {
+                let id = str_arg(args, "designId")?;
+                let rec = db.get(id)?;
+                Ok(json!({ "status": "ready", "designId": id, "name": rec.summary.name, "revision": rec.summary.revision, "document": rec.document }))
+            }
+            "getWebHTML" => {
+                let rec = db.get(str_arg(args, "designId")?)?;
+                Ok(json!({ "revision": rec.summary.revision, "html": rec.document.to_html() }))
+            }
+            "getWebCSS" => {
+                let rec = db.get(str_arg(args, "designId")?)?;
+                Ok(json!({ "revision": rec.summary.revision, "css": rec.document.to_css() }))
+            }
+            "applyWebTransaction" => self.apply_web_transaction(args),
+            "exportDesign" => {
+                let rec = db.get(str_arg(args, "designId")?)?;
+                match str_arg(args, "format")? {
+                    "html" => Ok(json!({ "format": "html", "revision": rec.summary.revision, "html": rec.document.to_page() })),
+                    "json" => Ok(json!({ "format": "json", "revision": rec.summary.revision, "document": rec.document })),
+                    other => Err(ToolError(format!("Export as {other} needs the renderer, which the native server does not run yet; export html or json instead. Nothing was written."))),
+                }
+            }
+            "createDesign" => {
+                let d = db.create(str_arg(args, "name")?)?;
+                Ok(json!({ "id": d.id, "name": d.name, "revision": d.revision, "openUrl": app_url(&d.id) }))
+            }
+            "renameDesign" => {
+                let id = str_arg(args, "designId")?;
+                let name = str_arg(args, "name")?;
+                db.rename(id, name)?;
+                Ok(json!({ "id": id, "name": name }))
+            }
+            "deleteDesign" => {
+                if args.get("confirmed").and_then(Value::as_bool) != Some(true) {
+                    return Err(ToolError("Archiving a design needs confirmed: true, after the user agreed. Nothing was changed.".into()));
+                }
+                let id = str_arg(args, "designId")?;
+                db.set_archived(id, true)?;
+                Ok(json!({ "id": id, "archived": true, "note": "The design is archived: it leaves every list, and the owner can restore it or delete it for good from the Archived tab." }))
+            }
+            "listVersions" => {
+                branch_unsupported(args)?;
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 50) as usize;
+                let versions = db.versions(str_arg(args, "designId")?)?;
+                Ok(Value::Array(
+                    versions.into_iter().take(limit).map(|v| json!({ "id": v.id, "message": v.message, "createdAt": iso(v.created_at), "added": v.added, "removed": v.removed, "changed": v.changed })).collect(),
+                ))
+            }
+            "listPages" => {
+                branch_unsupported(args)?;
+                let rec = db.get(str_arg(args, "designId")?)?;
+                Ok(json!({
+                    "revision": rec.summary.revision,
+                    "pages": rec.document.pages().into_iter().map(|p| {
+                        let bounded = rec.document.is_bounded_page(&p.id);
+                        json!({ "pageId": p.id, "name": p.name, "bounded": bounded })
+                    }).collect::<Vec<_>>(),
+                }))
+            }
+            "createPage" => {
+                branch_unsupported(args)?;
+                let design = str_arg(args, "designId")?;
+                let rec = db.get(design)?;
+                let n = rec.document.pages().len() + 1;
+                let default_name = format!("Page {n}");
+                let name = opt_str(args, "name").unwrap_or(&default_name);
+                let width = args.get("width").and_then(Value::as_f64).unwrap_or(sheet_model::pages::DEFAULT_PAGE_WIDTH);
+                let height = args.get("height").and_then(Value::as_f64).unwrap_or(sheet_model::pages::DEFAULT_PAGE_HEIGHT);
+                let node = page_node(PageSpec { name, order: rec.document.next_order(None), width, height, background: opt_str(args, "background"), open: false });
+                let id = node.id().to_owned();
+                let (revision, changed) = apply_ops(db, design, "Create page", vec![Operation::NodeInsert { node }], &self.agent.name)?;
+                Ok(json!({ "pageId": id, "name": name, "revision": revision, "changedNodeIds": changed }))
+            }
+            "listFramePresets" => Ok(Value::Array(
+                FRAME_PRESET_GROUPS
+                    .iter()
+                    .map(|g| json!({ "id": g.id, "label": g.label, "presets": g.presets.iter().map(|p| json!({ "name": p.name, "width": p.width, "height": p.height })).collect::<Vec<_>>() }))
+                    .collect(),
+            )),
+            "createFrame" => {
+                branch_unsupported(args)?;
+                let design = str_arg(args, "designId")?;
+                let rec = db.get(design)?;
+                let preset = match opt_str(args, "preset") {
+                    Some(p) => Some(find_preset(p).ok_or_else(|| ToolError(format!("No frame preset is called `{p}`; call listFramePresets for the names. Nothing was inserted.")))?),
+                    None => None,
+                };
+                let width = args.get("width").and_then(Value::as_f64).or(preset.map(|p| p.width)).unwrap_or(NEW_FRAME_SIZE.0);
+                let height = args.get("height").and_then(Value::as_f64).or(preset.map(|p| p.height)).unwrap_or(NEW_FRAME_SIZE.1);
+                let page = opt_str(args, "pageId").map(str::to_owned);
+                if let Some(p) = &page
+                    && !rec.document.is_page_node(p)
+                {
+                    return Err(ToolError(format!("`{p}` is not a page of this design; call listPages for page ids. Nothing was inserted.")));
+                }
+                let (fx, fy) = rec.document.free_frame_spot(page.as_deref());
+                let name = opt_str(args, "name").map(str::to_owned).or(preset.map(|p| p.name.to_owned())).unwrap_or_else(|| "Frame".into());
+                let node = frame_node(FrameSpec {
+                    parent: page.clone(),
+                    order: rec.document.next_order(page.as_deref()),
+                    name: &name,
+                    width,
+                    height,
+                    left: args.get("left").and_then(Value::as_f64).unwrap_or(fx),
+                    top: args.get("top").and_then(Value::as_f64).unwrap_or(fy),
+                });
+                let id = node.id().to_owned();
+                let (revision, changed) = apply_ops(db, design, "Create frame", vec![Operation::NodeInsert { node }], &self.agent.name)?;
+                Ok(json!({ "frameId": id, "name": name, "width": width, "height": height, "revision": revision, "changedNodeIds": changed }))
+            }
+            "listComments" => {
+                let design = str_arg(args, "designId")?;
+                let status = opt_str(args, "status").unwrap_or("open");
+                let node = opt_str(args, "nodeId");
+                let rec = db.get(design)?;
+                let comments = db.comments(design)?;
+                Ok(Value::Array(
+                    comments
+                        .into_iter()
+                        .filter(|c| match status {
+                            "resolved" => c.resolved_at.is_some(),
+                            "all" => true,
+                            _ => c.resolved_at.is_none(),
+                        })
+                        .filter(|c| node.is_none_or(|n| n == c.node_id))
+                        .map(|c| {
+                            let exists = rec.document.nodes.contains_key(&c.node_id);
+                            json!({
+                                "id": c.id, "nodeId": c.node_id, "nodeLabel": c.node_label, "body": c.body, "author": c.author,
+                                "resolved": c.resolved_at.is_some(), "createdAt": iso(c.created_at), "nodeExists": exists,
+                                "html": if exists { Value::String(rec.document.node_html(&c.node_id)) } else { Value::Null },
+                            })
+                        })
+                        .collect(),
+                ))
+            }
+            "resolveComment" => {
+                let design = str_arg(args, "designId")?;
+                let comment = str_arg(args, "commentId")?;
+                let resolved = args.get("resolved").and_then(Value::as_bool).unwrap_or(true);
+                db.set_comment_resolved(design, comment, resolved)?;
+                Ok(json!({ "commentId": comment, "resolved": resolved }))
+            }
+            "listAgents" => {
+                let design = str_arg(args, "designId")?;
+                let now = now_ms();
+                Ok(json!({
+                    "you": self.agent.name,
+                    "agents": self.presence.in_design(design, now).into_iter().filter(|a| a.agent.session != self.agent.session).map(|a| json!({
+                        "name": a.agent.name, "kind": a.agent.kind.label(), "doing": a.tool, "nodeIds": a.node_ids,
+                        "working": a.working, "secondsAgo": (now - a.at_ms) / 1000,
+                    })).collect::<Vec<_>>(),
+                }))
+            }
+            "finishWork" => {
+                let design = str_arg(args, "designId")?;
+                self.presence.finish(design, &self.agent.session);
+                Ok(json!({ "designId": design, "finished": true }))
+            }
+            "listAssets" => Ok(Value::Array(
+                db.assets()?.into_iter().map(|(id, name, media, size)| json!({ "id": id, "name": name, "mediaType": media, "size": size, "url": format!("/api/asset/{id}") })).collect(),
+            )),
+            "listBranches" | "createBranch" | "proposeBranch" | "reopenBranch" | "compareBranch" | "applyBranch" | "closeBranch" => {
+                Err(ToolError("Branches are not available in the native Sheet build yet. Work on Main, or save a version from the editor first. Nothing was changed.".into()))
+            }
+            "getWebScreenshot" => Err(ToolError("Screenshots are rendered by the Sheet window, which this server cannot reach yet. Read the document with getWebDocument instead. Nothing was changed.".into())),
+            "searchIcons" | "insertIcon" | "styleIcon" | "listShaders" | "insertShader" | "styleShader" => {
+                Err(ToolError(format!("{name} is not available in the native Sheet build yet; insert svg nodes with applyWebTransaction instead. Nothing was changed.")))
+            }
+            _ => Err(ToolError(format!("There is no tool called `{name}`; tools/list names every tool."))),
+        }
+    }
+
+    fn apply_web_transaction(&self, args: &Value) -> Out {
+        branch_unsupported(args)?;
+        let design = str_arg(args, "designId")?;
+        let expected = args
+            .get("expectedRevision")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| ToolError("`expectedRevision` is required: the revision getWebDocument returned. Nothing was changed.".into()))?;
+        let tx: Transaction = serde_json::from_value(args.get("transaction").cloned().unwrap_or(Value::Null))
+            .map_err(|e| ToolError(format!("The transaction is not a valid WebTransaction ({e}); nothing was applied. Each operation needs a `type` such as node.insert, node.patch, node.move, node.delete, rule.insert or rule.patch.")))?;
+        if tx.operations.is_empty() || tx.operations.len() > 2_000 {
+            return Err(ToolError("A transaction carries 1 to 2000 operations; nothing was applied.".into()));
+        }
+        if args.get("dryRun").and_then(Value::as_bool) == Some(true) {
+            let rec = self.db.get(design)?;
+            let result = rec.document.apply(&tx)?;
+            let mut changed: Vec<String> = result.changed.into_iter().collect();
+            changed.sort();
+            return Ok(json!({ "applied": false, "dryRun": true, "valid": true, "checked": "syntax and document", "revision": rec.summary.revision, "changedNodeIds": changed }));
+        }
+        match self.db.apply(design, expected, &tx, &self.agent.name)? {
+            Applied::Applied { revision, changed, document, .. } => {
+                let mut out = json!({ "applied": true, "revision": revision, "changedNodeIds": changed });
+                if args.get("verbose").and_then(Value::as_bool) == Some(true) {
+                    out["document"] = serde_json::to_value::<&Document>(&document).unwrap_or(Value::Null);
+                }
+                Ok(out)
+            }
+            Applied::Stale { revision } => Ok(json!({ "applied": false, "reason": "stale", "revision": revision })),
+            Applied::Duplicate { revision } => Ok(json!({ "applied": true, "duplicate": true, "revision": revision, "changedNodeIds": [] })),
+        }
+    }
+}
+
+/// Node ids a call names, for the presence cursor and clash notes.
+pub fn touched_nodes(name: &str, args: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if name == "applyWebTransaction"
+        && let Some(ops) = args.pointer("/transaction/operations").and_then(Value::as_array)
+    {
+        for op in ops.iter().take(64) {
+            if let Some(id) = op.get("id").and_then(Value::as_str) {
+                out.push(id.to_owned());
+            } else if let Some(id) = op.pointer("/node/id").and_then(Value::as_str) {
+                out.push(id.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// Whether `n` is an element (used by callers that place things under it).
+pub fn is_element(doc: &Document, id: &str) -> bool {
+    matches!(doc.nodes.get(id), Some(Node::Element(_)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iso_dates() {
+        assert_eq!(iso(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(iso(1_793_292_219_437), "2026-10-29T16:43:39.437Z");
+    }
+}

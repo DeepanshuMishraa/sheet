@@ -1,0 +1,19 @@
+[package]
+name = "sheet"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "sheet"
+path = "src/main.rs"
+
+[dependencies]
+sheet-model = { workspace = true }
+sheet-css = { workspace = true }
+sheet-layout = { workspace = true }
+sheet-db = { workspace = true }
+rune = { workspace = true }
+rune-kit = { workspace = true }
+sheet-server = { workspace = true }
+serde_json = { workspace = true }

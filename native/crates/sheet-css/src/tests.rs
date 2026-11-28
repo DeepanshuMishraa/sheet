@@ -1,0 +1,67 @@
+use sheet_model::Document;
+
+use crate::cascade::{Env, StyledTree};
+use crate::color::Rgba;
+use crate::length::Length;
+use crate::style::{Display, FlexDirection};
+
+fn doc() -> Document {
+    let json = r##"{
+      "model":"web","schemaVersion":3,"id":"d","name":"Doc",
+      "nodes":{
+        "card":{"kind":"element","id":"card","parentId":null,"order":1,"namespace":"html","tag":"div","attributes":{"class":"card big"},"styles":{"padding":"8px 12px"}},
+        "title":{"kind":"element","id":"title","parentId":"card","order":1,"namespace":"html","tag":"h2","attributes":{},"styles":{}},
+        "t":{"kind":"text","id":"t","parentId":"title","order":1,"text":"Hello"},
+        "btn":{"kind":"element","id":"btn","parentId":"card","order":2,"namespace":"html","tag":"button","attributes":{"class":"btn"},"styles":{"color":"red"}}
+      },
+      "roots":["card"],
+      "stylesheets":{"s":{"id":"s","name":"Main","order":1,"ruleOrder":["r1","r2","r3","r4"],"rules":{
+        "r1":{"id":"r1","selector":":root","declarations":{"--accent":"#38bdf8","--pad":"4px","font-family":"\"JetBrains Mono\", monospace"},"conditions":[],"order":1},
+        "r2":{"id":"r2","selector":".card","declarations":{"display":"flex","flex-direction":"column","background-color":"var(--accent)","width":"calc(100% - 2 * var(--pad))"},"conditions":[],"order":2},
+        "r3":{"id":"r3","selector":".card > .btn","declarations":{"color":"blue !important","padding":"var(--missing, 3px)"},"conditions":[],"order":3},
+        "r4":{"id":"r4","selector":".big h2","declarations":{"font-size":"2em"},"conditions":[{"kind":"media","query":"(min-width: 2000px)"}],"order":4}
+      }}},
+      "stylesheetOrder":["s"],"components":{},"instances":{},"metadata":{"createdAt":0,"updatedAt":0}
+    }"##;
+    match Document::parse(json) {
+        Ok(d) => d,
+        Err(e) => panic!("{e}"),
+    }
+}
+
+fn styled() -> StyledTree {
+    let d = doc();
+    StyledTree::build(&d, &d.roots, Env { viewport: (1440.0, 900.0) })
+}
+
+#[test]
+fn cascade_vars_and_inheritance() {
+    let t = styled();
+    let card = &t.nodes[t.by_id["card"]].style;
+    assert_eq!(card.display, Display::Flex);
+    assert_eq!(card.flex_direction, FlexDirection::Column);
+    assert_eq!(card.background_color.to_hex(), "#38bdf8");
+    assert_eq!(card.width, Length::Calc { px: -8.0, pct: 100.0 });
+    assert_eq!(card.padding.left, Length::px(12.0));
+    assert_eq!(card.font_family, "\"JetBrains Mono\", monospace");
+
+    let title = &t.nodes[t.by_id["title"]].style;
+    // The media rule does not apply at 1440 px, so the UA heading size wins.
+    assert_eq!(title.font_size, 24.0);
+    assert_eq!(title.font_weight, 700.0);
+
+    let btn = &t.nodes[t.by_id["btn"]].style;
+    // `!important` in a sheet beats a normal inline declaration.
+    assert_eq!(btn.color, Rgba::rgb8(0, 0, 255));
+    assert_eq!(btn.padding.top, Length::px(3.0));
+}
+
+#[test]
+fn real_designs_style_without_panicking() {
+    let path = std::env::var("SHEET_TEST_DB_DUMP").ok();
+    let Some(path) = path else { return };
+    let Ok(json) = std::fs::read_to_string(&path) else { return };
+    let Ok(d) = Document::parse(&json) else { panic!("dump parses") };
+    let t = StyledTree::build(&d, &d.roots, Env { viewport: (1440.0, 900.0) });
+    assert!(t.nodes.len() > 1);
+}

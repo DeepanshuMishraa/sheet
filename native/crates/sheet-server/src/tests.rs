@@ -1,0 +1,73 @@
+use std::io::{Read, Write};
+use std::net::TcpStream;
+
+use serde_json::{Value, json};
+
+fn post(addr: std::net::SocketAddr, session: Option<&str>, body: &Value) -> (String, Value) {
+    let body = body.to_string();
+    let mut s = match TcpStream::connect(addr) {
+        Ok(s) => s,
+        Err(e) => panic!("connect: {e}"),
+    };
+    let sid = session.map(|s| format!("Mcp-Session-Id: {s}\r\n")).unwrap_or_default();
+    let req = format!("POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n{sid}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    let _ = s.write_all(req.as_bytes());
+    let mut raw = String::new();
+    let _ = s.read_to_string(&mut raw);
+    let (head, payload) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+    let session = head.lines().find_map(|l| l.strip_prefix("Mcp-Session-Id: ").or_else(|| l.strip_prefix("mcp-session-id: "))).unwrap_or("").to_owned();
+    (session, serde_json::from_str(payload).unwrap_or(Value::Null))
+}
+
+fn call(addr: std::net::SocketAddr, sid: &str, name: &str, args: Value) -> (Value, bool) {
+    let (_, r) = post(addr, Some(sid), &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": name, "arguments": args } }));
+    let text = r.pointer("/result/content/0/text").and_then(Value::as_str).unwrap_or("").to_owned();
+    let is_error = r.pointer("/result/isError").and_then(Value::as_bool).unwrap_or(true);
+    (serde_json::from_str(&text).unwrap_or(Value::String(text)), is_error)
+}
+
+#[test]
+fn agent_session_creates_a_frame_and_patches_it() {
+    let dir = std::env::temp_dir().join(sheet_model::new_id("sheet-test"));
+    let path = dir.join("sheet.db");
+    let Ok(addr) = crate::spawn("127.0.0.1:0", path, crate::Presence::default()) else { panic!("server starts") };
+
+    let (sid, init) = post(addr, None, &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": "claude-code" }, "capabilities": {} } }));
+    assert!(!sid.is_empty(), "initialize answers with a session id");
+    assert_eq!(init.pointer("/result/serverInfo/name").and_then(Value::as_str), Some("sheet"));
+
+    let (_, list) = post(addr, Some(&sid), &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }));
+    let names: Vec<&str> = list.pointer("/result/tools").and_then(Value::as_array).map(|t| t.iter().filter_map(|x| x.get("name").and_then(Value::as_str)).collect()).unwrap_or_default();
+    assert!(names.contains(&"applyWebTransaction") && names.contains(&"createFrame"));
+
+    let (created, err) = call(addr, &sid, "createDesign", json!({ "name": "From an agent" }));
+    assert!(!err, "{created}");
+    let design = created["id"].as_str().unwrap_or("").to_owned();
+
+    let (frame, err) = call(addr, &sid, "createFrame", json!({ "designId": design, "preset": "iPhone 16" }));
+    assert!(!err, "{frame}");
+    assert_eq!(frame["width"], json!(393.0));
+    let frame_id = frame["frameId"].as_str().unwrap_or("").to_owned();
+    let revision = frame["revision"].as_i64().unwrap_or(-1);
+
+    let tx = json!({ "id": "tx-1", "label": "Tint", "operations": [{ "type": "node.patch", "id": frame_id, "patch": { "kind": "element", "styles": { "background": "#111" } } }] });
+    let (applied, err) = call(addr, &sid, "applyWebTransaction", json!({ "designId": design, "expectedRevision": revision, "transaction": tx }));
+    assert!(!err, "{applied}");
+    assert_eq!(applied["applied"], json!(true));
+
+    // The same id again is a no-op that reports where it landed.
+    let (again, _) = call(addr, &sid, "applyWebTransaction", json!({ "designId": design, "expectedRevision": revision, "transaction": tx }));
+    assert_eq!(again["duplicate"], json!(true));
+
+    // A write at an old revision is stale, not an overwrite.
+    let tx2 = json!({ "id": "tx-2", "label": "Late", "operations": [{ "type": "node.delete", "id": frame_id }] });
+    let (stale, _) = call(addr, &sid, "applyWebTransaction", json!({ "designId": design, "expectedRevision": revision, "transaction": tx2 }));
+    assert_eq!(stale["reason"], json!("stale"));
+
+    let (html, _) = call(addr, &sid, "getWebHTML", json!({ "designId": design }));
+    assert!(html["html"].as_str().unwrap_or("").contains("background:#111"));
+
+    let (refused, err) = call(addr, &sid, "deleteDesign", json!({ "designId": design }));
+    assert!(err, "archiving needs confirmed: true ({refused})");
+    let _ = std::fs::remove_dir_all(dir);
+}

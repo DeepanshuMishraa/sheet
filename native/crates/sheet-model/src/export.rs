@@ -1,0 +1,129 @@
+//! One-way serialization: the authored DOM to HTML, the authored rules to CSS.
+
+use crate::{Condition, Document, Node, StyleSheet};
+
+fn escape_text(s: &str, out: &mut String) {
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(c),
+        }
+    }
+}
+
+fn escape_attr(s: &str, out: &mut String) {
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            _ => out.push(c),
+        }
+    }
+}
+
+const VOID: &[&str] = &["area", "br", "col", "hr", "img", "input", "source", "track", "wbr"];
+
+fn declarations(map: &std::collections::BTreeMap<String, String>) -> String {
+    map.iter().map(|(k, v)| format!("{k}:{v}")).collect::<Vec<_>>().join(";")
+}
+
+impl Document {
+    fn write_node(&self, index: &crate::Index, id: &str, out: &mut String) {
+        match self.nodes.get(id) {
+            Some(Node::Text(t)) => escape_text(&t.text, out),
+            Some(Node::Element(e)) => {
+                out.push('<');
+                out.push_str(&e.tag);
+                out.push_str(" data-sheet-node=\"");
+                escape_attr(&e.id, out);
+                out.push('"');
+                for (k, v) in &e.attributes {
+                    out.push(' ');
+                    out.push_str(k);
+                    out.push_str("=\"");
+                    escape_attr(v, out);
+                    out.push('"');
+                }
+                if !e.styles.is_empty() {
+                    out.push_str(" style=\"");
+                    escape_attr(&declarations(&e.styles), out);
+                    out.push('"');
+                }
+                out.push('>');
+                if VOID.contains(&e.tag.as_str()) {
+                    return;
+                }
+                for c in index.children(id) {
+                    self.write_node(index, c, out);
+                }
+                out.push_str("</");
+                out.push_str(&e.tag);
+                out.push('>');
+            }
+            None => {}
+        }
+    }
+
+    /// The authored DOM of every root, in order.
+    pub fn to_html(&self) -> String {
+        let index = self.index();
+        let mut out = String::new();
+        for root in self.ordered_roots() {
+            self.write_node(&index, &root, &mut out);
+        }
+        out
+    }
+
+    /// One subtree's authored DOM.
+    pub fn node_html(&self, id: &str) -> String {
+        let mut out = String::new();
+        self.write_node(&self.index(), id, &mut out);
+        out
+    }
+
+    /// Every stylesheet in cascade order; rules sharing conditions share one at-rule block.
+    pub fn to_css(&self) -> String {
+        self.ordered_stylesheets().into_iter().map(sheet_css).collect()
+    }
+
+    /// A self-contained page: the document's CSS (scoped as the editor scopes it) and DOM.
+    pub fn to_page(&self) -> String {
+        let mut page = String::from("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>");
+        escape_text(&self.name, &mut page);
+        page.push_str("</title><style>body{margin:0;background:#fff;color:#000;font-family:Arial,sans-serif}");
+        page.push_str(&self.to_css());
+        page.push_str("</style></head><body>");
+        page.push_str(&self.to_html());
+        page.push_str("</body></html>");
+        page
+    }
+}
+
+fn prelude(c: &Condition) -> String {
+    match c {
+        Condition::Media { query } => format!("@media {query}"),
+        Condition::Container { query } => format!("@container {query}"),
+        Condition::Supports { query } => format!("@supports {query}"),
+    }
+}
+
+fn sheet_css(sheet: &StyleSheet) -> String {
+    let rules = sheet.ordered_rules();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < rules.len() {
+        let conditions = &rules[i].conditions;
+        let mut j = i;
+        let mut inner = String::new();
+        while j < rules.len() && &rules[j].conditions == conditions {
+            inner.push_str(&format!("{}{{{}}}", rules[j].selector, declarations(&rules[j].declarations)));
+            j += 1;
+        }
+        out.push_str(&conditions.iter().rev().fold(inner, |wrapped, c| format!("{}{{{wrapped}}}", prelude(c))));
+        i = j;
+    }
+    out
+}

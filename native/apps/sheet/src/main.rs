@@ -1,0 +1,328 @@
+//! Sheet, native: the design browser and editor on Rune, over the same SQLite file the
+//! desktop app keeps.
+//!
+//! `cargo run -p sheet` opens the window. `-- --snap out.png` renders headless (Rune tooling).
+
+#![forbid(unsafe_code)]
+
+mod editor;
+mod editor_view;
+mod home;
+mod paint;
+mod text_host;
+mod theme;
+mod widgets;
+
+use rune::{AppSpec, Cx, Drag, El, Key, KeyEvent, TextEdit, Tx};
+use sheet_db::{Db, Listing};
+
+use crate::editor::Editor;
+use crate::home::Home;
+use crate::theme::Theme;
+
+pub enum Screen {
+    Home(Home),
+    Editor(Box<Editor>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeChoice {
+    System,
+    Light,
+    Dark,
+}
+
+pub struct App {
+    pub db: Result<Db, String>,
+    /// Agents' presence, shared with the MCP server threads.
+    pub presence: sheet_server::Presence,
+    /// Where agents reach Sheet, or why the server isn't running here.
+    pub server: Result<std::net::SocketAddr, String>,
+    last_home_poll: f64,
+    pub screen: Screen,
+    pub theme_choice: ThemeChoice,
+    /// Where text inputs bind when the screen they were built for has gone (a stale handler).
+    pub scratch: TextEdit,
+    pub scratch_text: TextEdit,
+}
+
+impl App {
+    fn init() -> App {
+        let path = sheet_db::default_path();
+        let db = Db::open(&path).map_err(|e| e.to_string());
+        let mut home = Home::new();
+        match &db {
+            Ok(db) => home.refresh(db),
+            Err(e) => home.error = Some(e.clone()),
+        }
+        let presence = sheet_server::Presence::default();
+        // Headless runs (snapshots, scripts) leave the port to the real app.
+        let headless = std::env::args().any(|a| matches!(a.as_str(), "--snap" | "--script" | "--tree" | "--list-scenes"));
+        let server = if headless || db.is_err() {
+            Err("not started".into())
+        } else {
+            let addr = std::env::var("SHEET_MCP_ADDR").unwrap_or_else(|_| sheet_server::DEFAULT_ADDR.into());
+            sheet_server::spawn(&addr, path, presence.clone()).map_err(|e| e.to_string())
+        };
+        App {
+            db,
+            presence,
+            server,
+            last_home_poll: 0.0,
+            screen: Screen::Home(home),
+            theme_choice: ThemeChoice::System,
+            scratch: TextEdit::new(""),
+            scratch_text: TextEdit::new(""),
+        }
+    }
+
+    pub fn theme(&self, cx: &Cx<App>) -> Theme {
+        match self.theme_choice {
+            ThemeChoice::System => Theme::of(cx.system_dark()),
+            ThemeChoice::Light => Theme::light(),
+            ThemeChoice::Dark => Theme::dark(),
+        }
+    }
+
+    pub fn toggle_theme(&mut self) {
+        self.theme_choice = match self.theme_choice {
+            ThemeChoice::Dark => ThemeChoice::Light,
+            _ => ThemeChoice::Dark,
+        };
+    }
+
+    pub fn editor_mut(&mut self) -> Option<&mut Editor> {
+        match &mut self.screen {
+            Screen::Editor(e) => Some(e),
+            Screen::Home(_) => None,
+        }
+    }
+
+    /// The editor's text field `f` names, or a scratch field when the editor has gone.
+    pub fn editor_edit(&mut self, f: impl for<'a> FnOnce(&'a mut Editor) -> Option<&'a mut TextEdit>) -> &mut TextEdit {
+        let App { screen, scratch, .. } = self;
+        match screen {
+            Screen::Editor(e) => f(e).unwrap_or(scratch),
+            Screen::Home(_) => scratch,
+        }
+    }
+
+    /// Runs `f` with the open editor and the database, when both are there.
+    pub fn with_editor(&mut self, f: impl FnOnce(&mut Editor, &Db)) {
+        let App { db, screen, .. } = self;
+        if let (Ok(db), Screen::Editor(e)) = (db, screen) {
+            f(e, db);
+        }
+    }
+
+    fn with_home(&mut self, f: impl FnOnce(&mut Home, &Db)) {
+        let App { db, screen, .. } = self;
+        if let (Ok(db), Screen::Home(h)) = (db, screen) {
+            f(h, db);
+        }
+    }
+
+    pub fn home_search(&mut self) -> &mut TextEdit {
+        match &mut self.screen {
+            Screen::Home(h) => &mut h.search,
+            Screen::Editor(_) => &mut self.scratch,
+        }
+    }
+
+    pub fn show_listing(&mut self, listing: Listing) {
+        self.with_home(|h, db| {
+            h.listing = listing;
+            h.refresh(db);
+        });
+    }
+
+    pub fn open(&mut self, id: &str) {
+        let Ok(db) = &self.db else { return };
+        match db.get(id) {
+            Ok(rec) => self.screen = Screen::Editor(Box::new(Editor::open(rec.summary, rec.document))),
+            Err(e) => {
+                if let Screen::Home(h) = &mut self.screen {
+                    h.error = Some(e.to_string());
+                }
+            }
+        }
+    }
+
+    pub fn close_editor(&mut self) {
+        let mut home = Home::new();
+        if let Ok(db) = &self.db {
+            home.refresh(db);
+        }
+        self.screen = Screen::Home(home);
+    }
+
+    pub fn create(&mut self) {
+        let created = match &self.db {
+            Ok(db) => db.create("Untitled").map_err(|e| e.to_string()),
+            Err(e) => Err(e.clone()),
+        };
+        match created {
+            Ok(d) => self.open(&d.id),
+            Err(e) => {
+                if let Screen::Home(h) = &mut self.screen {
+                    h.error = Some(e);
+                }
+            }
+        }
+    }
+
+    fn home_action(&mut self, f: impl FnOnce(&Db) -> Result<(), sheet_db::DbError>) {
+        self.with_home(|h, db| {
+            if let Err(e) = f(db) {
+                h.error = Some(e.to_string());
+            }
+            h.refresh(db);
+        });
+    }
+
+    pub fn duplicate(&mut self, id: &str) {
+        self.home_action(|db| db.duplicate(id).map(|_| ()));
+    }
+
+    pub fn archive(&mut self, id: &str) {
+        self.home_action(|db| db.set_archived(id, true));
+    }
+
+    pub fn restore(&mut self, id: &str) {
+        self.home_action(|db| db.set_archived(id, false));
+    }
+
+    /// The only hard delete, reachable from the Archived tab alone.
+    pub fn delete_forever(&mut self, id: &str) {
+        self.home_action(|db| db.delete(id));
+    }
+
+    pub fn canvas_drag(&mut self, d: &mut Drag, tx: &mut Tx) {
+        self.with_editor(|e, db| editor_view::canvas_drag(e, db, d, tx));
+    }
+}
+
+/// Watches the store: an agent's write reloads the open design, and the file list follows
+/// new, renamed and removed designs.
+fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
+    tx.wake_after(std::time::Duration::from_millis(400));
+    let now = sheet_db::now_ms();
+    let presence = s.presence.clone();
+    let mut changed = false;
+    let due_home = clock - s.last_home_poll > 2.0;
+    let App { db, screen, last_home_poll, .. } = s;
+    let Ok(db) = db else { return false };
+    match screen {
+        Screen::Editor(e) => {
+            if e.gesture == editor::Gesture::Idle
+                && let Ok(Some(rev)) = db.revision(&e.design.id)
+                && rev != e.design.revision
+            {
+                changed |= e.reload(db);
+            }
+            let agents = presence.in_design(&e.design.id, now);
+            if agents != e.agents {
+                e.agents = agents;
+                changed = true;
+            }
+        }
+        Screen::Home(h) if due_home => {
+            *last_home_poll = clock;
+            let before: Vec<(String, i64, String)> = h.designs.iter().map(|d| (d.id.clone(), d.revision, d.name.clone())).collect();
+            if let Ok(list) = db.list(h.listing) {
+                let after: Vec<(String, i64, String)> = list.iter().map(|d| (d.id.clone(), d.revision, d.name.clone())).collect();
+                if before != after {
+                    h.refresh(db);
+                    changed = true;
+                }
+            }
+        }
+        Screen::Home(_) => {}
+    }
+    changed
+}
+
+fn view(s: &App, cx: &mut Cx<App>) -> El {
+    match &s.screen {
+        Screen::Home(h) => home::view(s, h, cx),
+        Screen::Editor(e) => editor_view::view(s, e, cx),
+    }
+}
+
+fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let in_field = tx.focused().is_some_and(|k| k.starts_with("prop/") || k == "search" || k == "design-name");
+    match (&ev.key, ev.mods) {
+        (Key::Command(c), m) if c.eq_ignore_ascii_case(&'z') => {
+            if m.shift { s.with_editor(|e, db| e.redo(db)) } else { s.with_editor(|e, db| e.undo(db)) }
+            true
+        }
+        (Key::Command('0'), _) => {
+            if let Some(e) = s.editor_mut() {
+                e.fit();
+            }
+            true
+        }
+        (Key::Command('=') | Key::Command('+'), _) => {
+            if let Some(e) = s.editor_mut() {
+                let c = [e.viewport[2] / 2.0, e.viewport[3] / 2.0];
+                e.zoom_about(c, 1.25);
+            }
+            true
+        }
+        (Key::Command('-'), _) => {
+            if let Some(e) = s.editor_mut() {
+                let c = [e.viewport[2] / 2.0, e.viewport[3] / 2.0];
+                e.zoom_about(c, 0.8);
+            }
+            true
+        }
+        (Key::Backspace | Key::Delete, _) if !in_field => {
+            s.with_editor(|e, db| e.delete_selected(db));
+            true
+        }
+        (Key::Escape, _) => {
+            if let Some(e) = s.editor_mut() {
+                e.name_edit = None;
+                e.select(None);
+            }
+            true
+        }
+        (Key::Text(t), _) if t == " " && !in_field => {
+            if let Some(e) = s.editor_mut() {
+                e.space_held = true;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Headless scenes (`--snap out.png --scene editor`): the editor on a design picked by
+/// `SHEET_SCENE_DESIGN` (a name or id), else the most recently edited one.
+fn scene_editor(s: &mut App) {
+    let Screen::Home(h) = &s.screen else { return };
+    let want = std::env::var("SHEET_SCENE_DESIGN").ok();
+    let pick = h
+        .designs
+        .iter()
+        .find(|d| want.as_deref().is_some_and(|w| d.id == w || d.name == w))
+        .or_else(|| h.designs.iter().find(|d| d.node_count > 0))
+        .map(|d| d.id.clone());
+    if let Some(id) = pick {
+        s.open(&id);
+    }
+}
+
+fn scene_dark(s: &mut App) {
+    s.theme_choice = ThemeChoice::Dark;
+}
+
+fn main() {
+    rune::run(AppSpec::<App> {
+        scenes: &[("editor", scene_editor), ("dark", scene_dark)],
+        min_size: Some((900.0, 600.0)),
+        on_key: Some(on_key),
+        poll: Some(poll),
+        ..AppSpec::new("Sheet", (1440.0, 900.0), App::init, view)
+    });
+}

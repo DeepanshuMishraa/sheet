@@ -21,6 +21,8 @@
     "build:desktop": "bun run --cwd apps/desktop build",
     "build:server": "bun run --cwd apps/mcp build:server",
     "check:desktop": "bun run --cwd apps/desktop check",
+    "dev:native": "cargo run --manifest-path native/Cargo.toml -p sheet",
+    "test:native": "cargo test --manifest-path native/Cargo.toml --workspace",
     "test": "vitest run",
     "generate-routes": "bun run --cwd apps/desktop generate-routes",
     "db:generate": "bun run --cwd packages/db generate",

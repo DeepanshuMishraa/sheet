@@ -1,0 +1,504 @@
+//! An open design: its document, layout, selection, camera and history.
+
+use std::collections::{BTreeMap, HashSet};
+use std::rc::Rc;
+
+use rune::{Live, TextEdit};
+use sheet_css::{Env, StyledTree};
+use sheet_db::{Db, DesignSummary};
+use sheet_layout::Layout;
+use sheet_model::ops::NodePatch;
+use sheet_model::{Document, Node, NodeId, Operation, PageId, Transaction};
+
+use crate::text_host::RuneHost;
+
+/// What a pointer drag on the canvas is doing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Gesture {
+    Idle,
+    Panning { pan_at_press: [f32; 2] },
+    /// Moving a free-positioned box; `left`/`top` are its authored values at the press.
+    Moving { id: NodeId, left: f32, top: f32, moved: [f32; 2] },
+    /// A drag that started on nothing movable: a no-op until release.
+    Inert,
+}
+
+/// One property row in the inspector being edited.
+pub struct PropField {
+    pub name: String,
+    pub edit: TextEdit,
+}
+
+pub struct Editor {
+    pub design: DesignSummary,
+    pub doc: Document,
+    pub page: PageId,
+    pub styled: Rc<StyledTree>,
+    pub layout: Rc<Layout>,
+    /// Bumped on every document or page change; the canvas memo keys on it.
+    pub version: u64,
+    pub selected: Option<NodeId>,
+    pub hovered: Option<NodeId>,
+    pub undo: Vec<Transaction>,
+    pub redo: Vec<Transaction>,
+    pub pan: [f32; 2],
+    pub zoom: f32,
+    pub live_pan: Live<[f32; 2]>,
+    pub live_zoom: Live<f32>,
+    pub gesture: Gesture,
+    /// The dragged box's offset in page points, and the same in screen points for its outline.
+    pub drag_live: Live<[f32; 2]>,
+    pub drag_screen: Live<[f32; 2]>,
+    pub space_held: bool,
+    pub viewport: [f32; 4],
+    pub fitted: bool,
+    pub collapsed: HashSet<NodeId>,
+    pub fields: Vec<PropField>,
+    pub new_prop: TextEdit,
+    pub text_edit: Option<TextEdit>,
+    pub name_edit: Option<TextEdit>,
+    pub status: Option<String>,
+    /// Agents working in this design now, from the server's presence.
+    pub agents: Vec<sheet_server::Activity>,
+}
+
+pub const MIN_ZOOM: f32 = 0.05;
+pub const MAX_ZOOM: f32 = 16.0;
+
+fn image_size(_: &str) -> Option<(f32, f32)> {
+    None
+}
+
+pub fn lay_out(doc: &Document, page: &PageId) -> (StyledTree, Layout) {
+    let (pw, ph) = page_box(doc, page);
+    let roots = doc.visible_roots(page);
+    let styled = StyledTree::build(doc, &roots, Env { viewport: (pw, ph) });
+    let mut host = RuneHost { images: &image_size };
+    let layout = sheet_layout::layout(&styled, (pw, ph), &mut host);
+    (styled, layout)
+}
+
+pub fn page_box(doc: &Document, page: &PageId) -> (f32, f32) {
+    let (w, h) = doc.page_box();
+    match page {
+        Some(id) => {
+            let e = doc.element(id);
+            let px = |k: &str| e.and_then(|e| e.styles.get(k)).and_then(|v| v.trim_end_matches("px").parse::<f32>().ok());
+            (px("width").unwrap_or(w as f32), px("height").unwrap_or(h as f32))
+        }
+        None => (w as f32, h as f32),
+    }
+}
+
+fn px(v: Option<&String>) -> Option<f32> {
+    v.and_then(|v| v.trim().strip_suffix("px").unwrap_or(v.trim()).parse::<f32>().ok())
+}
+
+fn fmt_px(v: f32) -> String {
+    let r = (v * 100.0).round() / 100.0;
+    if r.fract() == 0.0 { format!("{}px", r as i64) } else { format!("{r}px") }
+}
+
+impl Editor {
+    pub fn open(design: DesignSummary, doc: Document) -> Editor {
+        let page = None;
+        let (styled, layout) = lay_out(&doc, &page);
+        Editor {
+            design,
+            doc,
+            page,
+            styled: Rc::new(styled),
+            layout: Rc::new(layout),
+            version: 1,
+            selected: None,
+            hovered: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            pan: [0.0, 0.0],
+            zoom: 1.0,
+            live_pan: Live::new([0.0, 0.0]),
+            live_zoom: Live::new(1.0),
+            gesture: Gesture::Idle,
+            drag_live: Live::new([0.0, 0.0]),
+            drag_screen: Live::new([0.0, 0.0]),
+            space_held: false,
+            viewport: [0.0, 0.0, 0.0, 0.0],
+            fitted: false,
+            collapsed: HashSet::new(),
+            fields: Vec::new(),
+            new_prop: TextEdit::new(""),
+            text_edit: None,
+            name_edit: None,
+            status: None,
+            agents: Vec::new(),
+        }
+    }
+
+    fn relayout(&mut self) {
+        let (styled, layout) = lay_out(&self.doc, &self.page);
+        self.styled = Rc::new(styled);
+        self.layout = Rc::new(layout);
+        self.version += 1;
+        if let Some(id) = &self.selected
+            && !self.doc.nodes.contains_key(id)
+        {
+            self.selected = None;
+        }
+        self.sync_fields();
+    }
+
+    pub fn set_page(&mut self, page: PageId) {
+        self.page = page;
+        self.selected = None;
+        self.relayout();
+        self.fitted = false;
+    }
+
+    pub fn set_camera(&mut self, pan: [f32; 2], zoom: f32) {
+        self.pan = pan;
+        self.zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        self.live_pan.set(self.pan);
+        self.live_zoom.set(self.zoom);
+    }
+
+    /// Canvas-local point → page point.
+    pub fn to_page(&self, p: [f32; 2]) -> [f32; 2] {
+        [(p[0] - self.pan[0]) / self.zoom, (p[1] - self.pan[1]) / self.zoom]
+    }
+
+    /// Zooms by `factor` keeping canvas point `about` still.
+    pub fn zoom_about(&mut self, about: [f32; 2], factor: f32) {
+        let before = self.to_page(about);
+        let zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.set_camera([about[0] - before[0] * zoom, about[1] - before[1] * zoom], zoom);
+    }
+
+    /// Fits the page's content (or the page box) into the canvas.
+    pub fn fit(&mut self) {
+        let [_, _, vw, vh] = self.viewport;
+        if vw <= 0.0 || vh <= 0.0 {
+            return;
+        }
+        let bounds = crate::paint::content_bounds(&self.layout).unwrap_or([0.0, 0.0, self.layout.size.0, self.layout.size.1]);
+        let margin = 64.0;
+        let zoom = ((vw - margin * 2.0) / bounds[2].max(1.0)).min((vh - margin * 2.0) / bounds[3].max(1.0)).clamp(MIN_ZOOM, 1.0);
+        let pan = [(vw - bounds[2] * zoom) / 2.0 - bounds[0] * zoom, (vh - bounds[3] * zoom) / 2.0 - bounds[1] * zoom];
+        self.set_camera(pan, zoom);
+        self.fitted = true;
+    }
+
+    /// The topmost document node drawn at page point `p`.
+    pub fn hit(&self, p: [f32; 2]) -> Option<NodeId> {
+        fn walk(l: &Layout, st: &StyledTree, i: usize, p: [f32; 2], best: &mut Option<usize>) {
+            let b = &l.boxes[i];
+            let [x, y, w, h] = b.rect;
+            let inside = p[0] >= x && p[0] <= x + w && p[1] >= y && p[1] <= y + h;
+            let s = &st.nodes[b.styled].style;
+            let clips = s.overflow_x != sheet_css::style::Overflow::Visible;
+            if clips && !inside {
+                return;
+            }
+            if inside && !b.anonymous && i != 0 {
+                *best = Some(i);
+            }
+            for &c in &b.children {
+                walk(l, st, c, p, best);
+            }
+        }
+        let mut best = None;
+        walk(&self.layout, &self.styled, 0, p, &mut best);
+        let b = &self.layout.boxes[best?];
+        self.styled.nodes[b.styled].node_id().map(str::to_owned)
+    }
+
+    /// Selection goes to the top-level frame first, then deeper on repeated clicks inside it,
+    /// as design tools do: a click selects the outermost unselected ancestor below the selection.
+    pub fn pick(&self, deepest: &str) -> NodeId {
+        let mut chain = vec![deepest.to_owned()];
+        let mut cur = self.doc.nodes.get(deepest).and_then(Node::parent_id).map(str::to_owned);
+        while let Some(c) = cur {
+            if self.page.as_deref() == Some(c.as_str()) {
+                break;
+            }
+            chain.push(c.clone());
+            cur = self.doc.nodes.get(&c).and_then(Node::parent_id).map(str::to_owned);
+        }
+        chain.reverse();
+        match &self.selected {
+            Some(sel) => match chain.iter().position(|c| c == sel) {
+                Some(k) if k + 1 < chain.len() => chain[k + 1].clone(),
+                Some(_) => sel.clone(),
+                None => {
+                    // Selecting a sibling at the selection's depth keeps that depth.
+                    let depth = self.depth(sel);
+                    chain.get(depth.min(chain.len() - 1)).cloned().unwrap_or_else(|| chain[0].clone())
+                }
+            },
+            None => chain[0].clone(),
+        }
+    }
+
+    fn depth(&self, id: &str) -> usize {
+        let mut d = 0;
+        let mut cur = self.doc.nodes.get(id).and_then(Node::parent_id);
+        while let Some(c) = cur {
+            if self.page.as_deref() == Some(c) {
+                break;
+            }
+            d += 1;
+            cur = self.doc.nodes.get(c).and_then(Node::parent_id);
+        }
+        d
+    }
+
+    pub fn select(&mut self, id: Option<NodeId>) {
+        if self.selected != id {
+            self.selected = id;
+            self.sync_fields();
+        }
+    }
+
+    /// The inspector's editable rows for the selection.
+    pub fn sync_fields(&mut self) {
+        self.fields.clear();
+        self.text_edit = None;
+        let Some(id) = &self.selected else { return };
+        match self.doc.nodes.get(id) {
+            Some(Node::Element(e)) => {
+                self.fields = e.styles.iter().map(|(k, v)| PropField { name: k.clone(), edit: TextEdit::new(v.clone()) }).collect();
+                // A text-only element edits its text in place, as the text layer does.
+                let index = self.doc.index();
+                let kids = index.children(id);
+                if let [only] = kids
+                    && let Some(Node::Text(t)) = self.doc.nodes.get(only)
+                {
+                    self.text_edit = Some(TextEdit::new(t.text.clone()));
+                }
+            }
+            Some(Node::Text(t)) => self.text_edit = Some(TextEdit::new(t.text.clone())),
+            None => {}
+        }
+    }
+
+    /// Whether dragging `id` moves it: a box positioned by `left`/`top`.
+    pub fn movable(&self, id: &str) -> Option<(f32, f32)> {
+        let e = self.doc.element(id)?;
+        let pos = e.styles.get("position").map(String::as_str);
+        let i = *self.styled.by_id.get(id)?;
+        let computed = &self.styled.nodes[i].style;
+        let absolute = matches!(pos, Some("absolute") | Some("fixed")) || matches!(computed.position, sheet_css::style::Position::Absolute | sheet_css::style::Position::Fixed);
+        if !absolute {
+            return None;
+        }
+        let left = px(e.styles.get("left")).or_else(|| computed.inset.left.fixed()).unwrap_or(0.0);
+        let top = px(e.styles.get("top")).or_else(|| computed.inset.top.fixed()).unwrap_or(0.0);
+        Some((left, top))
+    }
+
+    /// Applies `tx`, records its inverse for undo, saves, and lays out again.
+    /// Writes `tx` through the store (compare-and-swap, logged). When an agent moved the
+    /// design meanwhile, the editor takes the newer document and applies `tx` on top once.
+    /// Returns the inverse on success.
+    fn commit(&mut self, db: &Db, tx: &Transaction) -> Option<Transaction> {
+        for _ in 0..2 {
+            match db.apply(&self.design.id, self.design.revision, tx, "editor") {
+                Ok(sheet_db::Applied::Applied { revision, document, inverse, .. }) => {
+                    self.design.revision = revision;
+                    self.doc = document;
+                    self.status = None;
+                    self.relayout();
+                    return Some(inverse);
+                }
+                Ok(sheet_db::Applied::Duplicate { .. }) => {
+                    self.reload(db);
+                    return None;
+                }
+                Ok(sheet_db::Applied::Stale { .. }) => {
+                    self.reload(db);
+                }
+                Err(e) => {
+                    self.status = Some(e.to_string());
+                    return None;
+                }
+            }
+        }
+        self.status = Some("The design kept changing while this edit was saved, so it was not applied. Try it again.".into());
+        None
+    }
+
+    pub fn transact(&mut self, db: &Db, tx: Transaction) {
+        if let Some(inverse) = self.commit(db, &tx) {
+            self.undo.push(inverse);
+            if self.undo.len() > 200 {
+                self.undo.remove(0);
+            }
+            self.redo.clear();
+        }
+    }
+
+    fn replay(&mut self, db: &Db, undo: bool) {
+        let stack = if undo { &mut self.undo } else { &mut self.redo };
+        let Some(mut tx) = stack.pop() else { return };
+        // A replayed inverse is a new write: it needs its own idempotency id.
+        tx.id = sheet_model::new_id("tx");
+        match self.commit(db, &tx) {
+            Some(inverse) => {
+                if undo { self.redo.push(inverse) } else { self.undo.push(inverse) }
+            }
+            None => {
+                if undo { self.undo.push(tx) } else { self.redo.push(tx) }
+            }
+        }
+    }
+
+    /// Takes the stored document when it moved (an agent wrote), keeping selection and camera.
+    pub fn reload(&mut self, db: &Db) -> bool {
+        match db.get(&self.design.id) {
+            Ok(rec) if rec.summary.revision != self.design.revision => {
+                self.design = rec.summary;
+                self.doc = rec.document;
+                if let Some(p) = &self.page
+                    && !self.doc.nodes.contains_key(p)
+                {
+                    self.page = None;
+                }
+                self.relayout();
+                true
+            }
+            Ok(_) => false,
+            Err(e) => {
+                self.status = Some(e.to_string());
+                false
+            }
+        }
+    }
+
+    pub fn undo(&mut self, db: &Db) {
+        self.replay(db, true);
+    }
+
+    pub fn redo(&mut self, db: &Db) {
+        self.replay(db, false);
+    }
+
+    pub fn patch_styles(&mut self, db: &Db, id: &str, styles: BTreeMap<String, Option<String>>, label: &str) {
+        let tx = Transaction::new(label, vec![Operation::NodePatch {
+            id: id.to_owned(),
+            patch: NodePatch::Element { tag: None, attributes: BTreeMap::new(), styles },
+        }]);
+        self.transact(db, tx);
+    }
+
+    pub fn commit_move(&mut self, db: &Db, id: &str, left: f32, top: f32) {
+        let mut styles = BTreeMap::new();
+        styles.insert("left".to_owned(), Some(fmt_px(left)));
+        styles.insert("top".to_owned(), Some(fmt_px(top)));
+        self.patch_styles(db, id, styles, "Move");
+    }
+
+    pub fn delete_selected(&mut self, db: &Db) {
+        let Some(id) = self.selected.clone() else { return };
+        if self.page.as_deref() == Some(id.as_str()) {
+            self.status = Some("A page's root can't be deleted from the canvas; delete the page instead.".into());
+            return;
+        }
+        self.transact(db, Transaction::new("Delete", vec![Operation::NodeDelete { id }]));
+    }
+
+    /// Commits the inspector row `name` from its edit field (an empty value removes it).
+    pub fn commit_field(&mut self, db: &Db, name: &str) {
+        let Some(id) = self.selected.clone() else { return };
+        let Some(field) = self.fields.iter().find(|f| f.name == name) else { return };
+        let value = field.edit.text.trim().to_owned();
+        let current = self.doc.element(&id).and_then(|e| e.styles.get(name)).cloned();
+        if current.as_deref() == Some(value.as_str()) {
+            return;
+        }
+        let mut styles = BTreeMap::new();
+        styles.insert(name.to_owned(), if value.is_empty() { None } else { Some(value) });
+        self.patch_styles(db, &id, styles, "Edit style");
+    }
+
+    /// `name: value` typed into the inspector's new-property row.
+    pub fn commit_new_prop(&mut self, db: &Db) {
+        let Some(id) = self.selected.clone() else { return };
+        let raw = self.new_prop.text.clone();
+        let Some((k, v)) = raw.split_once(':') else {
+            self.status = Some("Type a property as `name: value`, for example `gap: 12px`.".into());
+            return;
+        };
+        let (k, v) = (k.trim().to_ascii_lowercase(), v.trim().trim_end_matches(';').trim().to_owned());
+        if k.is_empty() || v.is_empty() {
+            self.status = Some("Both a property name and a value are needed, as in `gap: 12px`.".into());
+            return;
+        }
+        self.new_prop = TextEdit::new("");
+        let mut styles = BTreeMap::new();
+        styles.insert(k, Some(v));
+        self.patch_styles(db, &id, styles, "Add style");
+    }
+
+    pub fn commit_text(&mut self, db: &Db) {
+        let Some(id) = self.selected.clone() else { return };
+        let Some(edit) = &self.text_edit else { return };
+        let text = edit.text.clone();
+        let target = match self.doc.nodes.get(&id) {
+            Some(Node::Text(_)) => Some(id.clone()),
+            Some(Node::Element(_)) => self.doc.index().children(&id).first().cloned(),
+            None => None,
+        };
+        let Some(target) = target else { return };
+        if matches!(self.doc.nodes.get(&target), Some(Node::Text(t)) if t.text == text) {
+            return;
+        }
+        self.transact(db, Transaction::new("Edit text", vec![Operation::NodePatch { id: target, patch: NodePatch::Text { text } }]));
+    }
+
+    pub fn rename(&mut self, db: &Db) {
+        let Some(edit) = self.name_edit.take() else { return };
+        let name = edit.text.trim().to_owned();
+        if name.is_empty() || name == self.design.name {
+            return;
+        }
+        match db.rename(&self.design.id, &name) {
+            Ok(()) => self.design.name = name,
+            Err(e) => self.status = Some(e.to_string()),
+        }
+    }
+
+    /// Adds a frame from the frame tool, beside what is on the page.
+    pub fn add_frame(&mut self, db: &Db, w: f32, h: f32, name: &str) {
+        let bounds = crate::paint::content_bounds(&self.layout);
+        let (left, top) = match bounds {
+            Some(b) => (b[0] + b[2] + 80.0, b[1]),
+            None => (80.0, 80.0),
+        };
+        let id = sheet_model::new_id("element");
+        let order = self.doc.ordered_roots().iter().filter_map(|r| self.doc.nodes.get(r)).map(Node::order).fold(0.0, f64::max) + 1024.0;
+        let mut styles = BTreeMap::new();
+        for (k, v) in [
+            ("position", "absolute".to_owned()),
+            ("left", fmt_px(left)),
+            ("top", fmt_px(top)),
+            ("width", fmt_px(w)),
+            ("height", fmt_px(h)),
+            ("background", "#ffffff".to_owned()),
+            ("overflow", "hidden".to_owned()),
+        ] {
+            styles.insert(k.to_owned(), v);
+        }
+        let mut attributes = BTreeMap::new();
+        attributes.insert(sheet_model::NAME_ATTRIBUTE.to_owned(), name.to_owned());
+        let node = Node::Element(sheet_model::ElementNode {
+            id: id.clone(),
+            parent_id: self.page.clone(),
+            order,
+            namespace: sheet_model::Namespace::Html,
+            tag: "div".into(),
+            attributes,
+            styles,
+        });
+        self.transact(db, Transaction::new("Add frame", vec![Operation::NodeInsert { node }]));
+        self.select(Some(id));
+    }
+}

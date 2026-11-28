@@ -1,0 +1,464 @@
+//! The editor: top bar with pages, layers on the left, the canvas, the inspector on the right.
+
+use rune::{Color, Cx, Drag, El, MagnifyEvent, Phase, PointerButton, ScrollSpec, Tx, WheelEvent, col, el, memo, row, text_input};
+use sheet_model::{Node, NodeId};
+
+use crate::App;
+use crate::editor::{Editor, Gesture};
+use crate::paint::Paint;
+use crate::theme::{Theme, ty};
+use crate::widgets::{chevron, divider, field, field_input, ghost, label, primary, section, tool};
+
+const LEFT: f32 = 248.0;
+const RIGHT: f32 = 272.0;
+const BAR: f32 = 44.0;
+
+fn top_bar(t: &Theme, ed: &Editor) -> El {
+    let name: El = match &ed.name_edit {
+        Some(edit) => el().w(220.0).child(field_input(
+            t,
+            text_input(edit, ty::MEDIUM)
+                .key("design-name")
+                .w_full()
+                .color(t.ink)
+                .on_edit(|s: &mut App| s.editor_edit(|e| Some(e.name_edit.get_or_insert_with(|| rune::TextEdit::new("")))))
+                .on_submit(|s: &mut App, _tx| s.with_editor(|e, db| e.rename(db))),
+            "design-name",
+        )),
+        None => label(ed.design.name.clone(), ty::MEDIUM, t.ink)
+            .key("design-title")
+            .on_double_press(|s: &mut App| {
+                if let Some(e) = s.editor_mut() {
+                    e.name_edit = Some(rune::TextEdit::new(e.design.name.clone()));
+                }
+            }),
+    };
+    let mut pages = row().gap(2.0).items_center();
+    for page in ed.doc.pages() {
+        let on = page.id == ed.page;
+        let id = page.id.clone();
+        pages = pages.child(
+            ghost(t, &format!("page/{}", page.id.as_deref().unwrap_or("main")), page.name.clone())
+                .fill(if on { t.hover } else { Color::TRANSPARENT })
+                .on_press(move |s: &mut App| {
+                    if let Some(e) = s.editor_mut() {
+                        e.set_page(id.clone());
+                    }
+                }),
+        );
+    }
+    let zoom = format!("{}%", (ed.zoom * 100.0).round() as i32);
+    // One avatar per agent in this design, as the TS editor shows them.
+    let mut agents = row().gap(-6.0).items_center();
+    for a in &ed.agents {
+        let tint = match a.agent.kind {
+            sheet_server::AgentKind::Claude => rune::color::hex("#d97757"),
+            sheet_server::AgentKind::Codex => rune::color::hex("#10a37f"),
+            sheet_server::AgentKind::Cursor => rune::color::hex("#3b82f6"),
+            _ => rune::color::hex("#8b5cf6"),
+        }
+        .unwrap_or(t.accent);
+        let initial: String = a.agent.name.chars().take(1).collect();
+        agents = agents.child(
+            el().size(24.0, 24.0).radius(12.0).fill(tint).border(2.0, t.background).center()
+                .help(format!("{} — {}", a.agent.name, a.tool))
+                .child(label(initial, ty::XS, Color::WHITE)),
+        );
+    }
+    row()
+        .w_full()
+        .h(BAR)
+        .px(12.0)
+        .gap(8.0)
+        .items_center()
+        .fill(t.background)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.line)
+        .window_drag()
+        .child(el().w(64.0))
+        .child(ghost(t, "back", "‹ Files").on_press(|s: &mut App| s.close_editor()))
+        .child(name)
+        .child(el().w(8.0))
+        .child(pages)
+        .child(el().grow(1.0))
+        .child(agents)
+        .child(ghost(t, "undo", "Undo").on_press(|s: &mut App| s.with_editor(|e, db| e.undo(db))))
+        .child(ghost(t, "redo", "Redo").on_press(|s: &mut App| s.with_editor(|e, db| e.redo(db))))
+        .child(ghost(t, "fit", zoom).on_press(|s: &mut App| {
+            if let Some(e) = s.editor_mut() {
+                e.fit();
+            }
+        }))
+        .child(primary(t, "frame", "Frame").on_press(|s: &mut App| s.with_editor(|e, db| e.add_frame(db, 1440.0, 900.0, "Desktop"))))
+}
+
+fn layer_row(t: &Theme, ed: &Editor, index: &sheet_model::Index, id: &NodeId, depth: usize, out: &mut Vec<El>) {
+    let Some(node) = ed.doc.nodes.get(id) else { return };
+    let kids = index.children(id);
+    let element_kids: Vec<&NodeId> = kids.iter().filter(|k| matches!(ed.doc.nodes.get(*k), Some(Node::Element(_)))).collect();
+    // A text node that is an element's only child is that element's label, not a layer.
+    let shown_kids: Vec<&NodeId> = if element_kids.is_empty() && kids.len() == 1 { Vec::new() } else { kids.iter().collect() };
+    let open = !ed.collapsed.contains(id);
+    let selected = ed.selected.as_ref() == Some(id);
+    let glyph = match node {
+        Node::Text(_) => "T",
+        Node::Element(e) => match e.tag.as_str() {
+            "svg" | "path" | "rect" | "circle" => "◇",
+            "img" => "▣",
+            "span" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "label" | "strong" | "em" | "a" => "T",
+            "button" => "▭",
+            _ if depth == 0 => "#",
+            _ => "□",
+        },
+    };
+    let caret_id = id.clone();
+    let caret = if shown_kids.is_empty() {
+        el().w(14.0)
+    } else {
+        el().w(14.0).h(20.0).center().child(chevron(open, t.muted_fg)).on_press(move |s: &mut App| {
+            if let Some(e) = s.editor_mut()
+                && !e.collapsed.remove(&caret_id)
+            {
+                e.collapsed.insert(caret_id.clone());
+            }
+        })
+    };
+    let pick = id.clone();
+    out.push(
+        row()
+            .key(format!("layer/{id}"))
+            .w_full()
+            .h(28.0)
+            .pl(8.0 + depth as f32 * 14.0)
+            .pr(8.0)
+            .gap(6.0)
+            .items_center()
+            .radius(6.0)
+            .fill(if selected { t.accent.alpha(if t.dark { 0.16 } else { 0.08 }) } else { Color::TRANSPARENT })
+            .hover(t.hover)
+            .on_press(move |s: &mut App| {
+                if let Some(e) = s.editor_mut() {
+                    e.select(Some(pick.clone()));
+                }
+            })
+            .child(caret)
+            .child(el().w(14.0).center().child(label(glyph, ty::XS, t.muted_fg)))
+            .child(label(ed.doc.layer_name(id), ty::SM, t.ink).truncate().grow(1.0).min_w(0.0)),
+    );
+    if open && out.len() < 3000 {
+        for k in shown_kids {
+            layer_row(t, ed, index, k, depth + 1, out);
+        }
+    }
+}
+
+fn layers(t: &Theme, ed: &Editor) -> El {
+    let index = ed.doc.index();
+    let mut rows = Vec::new();
+    for root in ed.doc.visible_roots(&ed.page) {
+        if ed.page.as_deref() == Some(root.as_str()) {
+            for k in index.children(&root) {
+                layer_row(t, ed, &index, k, 0, &mut rows);
+            }
+        } else {
+            layer_row(t, ed, &index, &root, 0, &mut rows);
+        }
+    }
+    let list = if rows.is_empty() {
+        col().w_full().px(12.0).py(4.0).child(
+            col().w_full().padding(16.0).radius(10.0).border(1.0, t.line).border_dash(4.0, 3.0).items_center().gap(10.0)
+                .child(label("This page is empty.", ty::SM, t.muted_fg))
+                .child(ghost(t, "empty/frame", "Add a frame").fill(t.surface_2).on_press(|s: &mut App| s.with_editor(|e, db| e.add_frame(db, 1440.0, 900.0, "Desktop")))),
+        )
+    } else {
+        col().w_full().px(4.0).children(rows)
+    };
+    col()
+        .w(LEFT)
+        .h_full()
+        .fill(t.surface)
+        .border_sides([0.0, 1.0, 0.0, 0.0], t.line)
+        .child(section(t, "Layers"))
+        .child(col().key("layers").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list))
+}
+
+fn inspector(t: &Theme, ed: &Editor) -> El {
+    let mut body = col().w_full().gap(6.0).px(12.0).pb(16.0);
+    match &ed.selected {
+        None => {
+            body = body.child(label("Select a layer to see its properties.", ty::SM, t.muted_fg).wrap().w_full());
+            body = body.child(el().h(12.0)).child(label(format!("{} layers on this design", ed.doc.node_count()), ty::XS, t.muted_fg));
+        }
+        Some(id) => {
+            let tag = match ed.doc.nodes.get(id) {
+                Some(Node::Element(e)) => format!("<{}>", e.tag),
+                Some(Node::Text(_)) => "Text".into(),
+                None => String::new(),
+            };
+            body = body.child(row().w_full().items_center().gap(8.0).child(label(ed.doc.layer_name(id), ty::MEDIUM, t.ink).truncate().grow(1.0).min_w(0.0)).child(label(tag, ty::XS, t.muted_fg)));
+            if let Some(&i) = ed.layout.by_node.get(id) {
+                let [x, y, w, h] = ed.layout.boxes[i].rect;
+                let cell = |k: &str, v: f32| col().grow(1.0).gap(2.0).child(label(k, ty::XS, t.muted_fg)).child(label(format!("{}", (v * 10.0).round() / 10.0), ty::SM, t.ink));
+                body = body.child(row().w_full().gap(8.0).pt(6.0).child(cell("X", x)).child(cell("Y", y)).child(cell("W", w)).child(cell("H", h)));
+            }
+            if let Some(edit) = &ed.text_edit {
+                body = body.child(el().h(6.0)).child(label("Text", ty::LABEL, t.ink)).child(field_input(
+                    t,
+                    text_input(edit, ty::SM)
+                        .key("prop/text")
+                        .w_full()
+                        .color(t.ink)
+                        .on_edit(|s: &mut App| s.editor_edit(|e| e.text_edit.as_mut()))
+                        .on_submit(|s: &mut App, _| s.with_editor(|e, db| e.commit_text(db))),
+                    "prop/text",
+                ));
+            }
+            if matches!(ed.doc.nodes.get(id), Some(Node::Element(_))) {
+                body = body.child(el().h(6.0)).child(label("Styles", ty::LABEL, t.ink));
+                for (k, f) in ed.fields.iter().enumerate() {
+                    let name = f.name.clone();
+                    let input = text_input(&f.edit, ty::SM)
+                        .key(format!("prop/{}", f.name))
+                        .w_full()
+                        .color(t.ink)
+                        .on_edit(move |s: &mut App| s.editor_edit(|e| e.fields.get_mut(k).map(|f| &mut f.edit)))
+                        .on_submit(move |s: &mut App, _| {
+                            let name = name.clone();
+                            s.with_editor(|e, db| e.commit_field(db, &name));
+                        });
+                    body = body.child(
+                        row().w_full().gap(8.0).items_center()
+                            .child(label(f.name.clone(), ty::XS, t.muted_fg).w(96.0).truncate())
+                            .child(el().grow(1.0).min_w(0.0).child(field_input(t, input, &format!("prop/{}", f.name)))),
+                    );
+                }
+                body = body.child(el().h(4.0)).child(field(t, "prop/new", &ed.new_prop, ty::SM, |s: &mut App| s.editor_edit(|e| Some(&mut e.new_prop))).on_key(|s: &mut App, k, _| {
+                    if k.key == rune::Key::Enter {
+                        s.with_editor(|e, db| e.commit_new_prop(db));
+                        true
+                    } else {
+                        false
+                    }
+                }));
+                body = body.child(label("Add a property as name: value, then Return.", ty::XS, t.muted_fg));
+            }
+        }
+    }
+    col()
+        .w(RIGHT)
+        .h_full()
+        .fill(t.surface)
+        .border_sides([0.0, 0.0, 0.0, 1.0], t.line)
+        .child(section(t, "Design"))
+        .child(divider(t))
+        .child(el().h(8.0))
+        .child(col().key("inspector").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
+}
+
+/// Selection and hover outlines, drawn in screen space over the canvas.
+fn overlay(t: &Theme, ed: &Editor) -> El {
+    let mut layer = el().key("overlay").absolute(0.0, 0.0).w_full().h_full();
+    let rect_of = |id: &str| {
+        let &i = ed.layout.by_node.get(id)?;
+        let [x, y, w, h] = ed.layout.boxes[i].rect;
+        Some([x * ed.zoom + ed.pan[0], y * ed.zoom + ed.pan[1], w * ed.zoom, h * ed.zoom])
+    };
+    // Each top-level frame's name above it, as the editor labels frames.
+    let index = ed.doc.index();
+    let frames: Vec<NodeId> = match &ed.page {
+        Some(p) => index.children(p).to_vec(),
+        None => ed.doc.visible_roots(&None),
+    };
+    for id in frames {
+        if !matches!(ed.doc.nodes.get(&id), Some(Node::Element(_))) || ed.selected.as_ref() == Some(&id) {
+            continue;
+        }
+        let Some([x, y, w, _]) = rect_of(&id) else { continue };
+        if w < 24.0 {
+            continue;
+        }
+        let pick = id.clone();
+        layer = layer.child(
+            label(ed.doc.layer_name(&id), ty::XS, t.muted_fg)
+                .truncate()
+                .max_w(w)
+                .absolute(x, y - 17.0)
+                .key(format!("frame-label/{id}"))
+                .on_press(move |s: &mut App| {
+                    if let Some(e) = s.editor_mut() {
+                        e.select(Some(pick.clone()));
+                    }
+                }),
+        );
+    }
+    if let Some(h) = &ed.hovered
+        && ed.selected.as_ref() != Some(h)
+        && let Some([x, y, w, hh]) = rect_of(h)
+    {
+        layer = layer.child(el().absolute(x, y).size(w.max(1.0), hh.max(1.0)).border(1.0, t.selection.alpha(0.6)));
+    }
+    if let Some(sel) = &ed.selected
+        && let Some([x, y, w, h]) = rect_of(sel)
+    {
+        let name = ed.doc.layer_name(sel);
+        let size = if let Some(&i) = ed.layout.by_node.get(sel) {
+            let r = ed.layout.boxes[i].rect;
+            format!("{} × {}", r[2].round(), r[3].round())
+        } else {
+            String::new()
+        };
+        let mut outline = el().absolute(x, y).size(w.max(1.0), h.max(1.0)).border(1.5, t.selection).live_offset(&ed.drag_screen);
+        for (hx, hy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            outline = outline.child(el().absolute(hx * w - 4.0, hy * h - 4.0).size(8.0, 8.0).radius(2.0).fill(Color::WHITE).border(1.5, t.selection));
+        }
+        layer = layer
+            .child(outline)
+            .child(label(name, ty::XS, t.selection).absolute(x, (y - 18.0).max(2.0)).live_offset(&ed.drag_screen))
+            .child(el().absolute(x + w / 2.0 - 40.0, y + h + 6.0).w(80.0).center().child(
+                el().px(6.0).py(2.0).radius(4.0).fill(t.selection).child(label(size, ty::XS, Color::WHITE)),
+            ).live_offset(&ed.drag_screen));
+    }
+    layer
+}
+
+fn canvas(t: &Theme, ed: &Editor) -> El {
+    let styled = ed.styled.clone();
+    let layout = ed.layout.clone();
+    let doc = ed.doc.clone();
+    let selected = ed.selected.clone();
+    let drag_live = ed.drag_live.clone();
+    // A page's stage colour is the colour behind its frames: the whole canvas, not a box.
+    let stage = ed
+        .doc
+        .stage_color(&ed.page)
+        .and_then(sheet_css::color::parse_color)
+        .map(|c| crate::text_host::color(c.resolve(sheet_css::Rgba::BLACK)));
+    let world = memo("world", (ed.version, selected.clone(), t.dark), move || {
+        let paint = Paint { layout: &layout, styled: &styled, doc: &doc };
+        let live = |id: &str| -> Option<El> {
+            (selected.as_deref() == Some(id)).then(|| el().absolute(0.0, 0.0).live_offset(&drag_live))
+        };
+        paint.world(None, &live)
+    });
+    let world = el().key("camera").absolute(0.0, 0.0).live_offset(&ed.live_pan).live_scale(&ed.live_zoom).origin(0.0, 0.0).child(world);
+
+    el()
+        .key("canvas")
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .fill(stage.unwrap_or(t.canvas))
+        .clip_soft(0.0)
+        .on_layout(|s: &mut App, r| {
+            if let Some(e) = s.editor_mut() {
+                e.viewport = r;
+                if !e.fitted {
+                    e.fit();
+                }
+            }
+        })
+        .on_wheel(|s: &mut App, e: WheelEvent, _tx| {
+            let Some(ed) = s.editor_mut() else { return false };
+            if e.mods.cmd || e.mods.ctrl {
+                ed.zoom_about([e.x, e.y], (1.0 - e.dy / 200.0).clamp(0.5, 2.0));
+            } else {
+                ed.set_camera([ed.pan[0] - e.dx, ed.pan[1] - e.dy], ed.zoom);
+            }
+            true
+        })
+        .on_magnify(|s: &mut App, e: MagnifyEvent, _tx| {
+            let Some(ed) = s.editor_mut() else { return false };
+            ed.zoom_about([e.x, e.y], 1.0 + e.delta);
+            true
+        })
+        .on_pointer_move_local(|s: &mut App, p, tx: &mut Tx| {
+            let Some(ed) = s.editor_mut() else { return };
+            if ed.gesture != Gesture::Idle {
+                return;
+            }
+            let hit = ed.hit(ed.to_page([p.x, p.y])).map(|h| ed.pick(&h));
+            if hit == ed.hovered {
+                tx.live_only();
+            } else {
+                ed.hovered = hit;
+            }
+        })
+        .pointer_buttons([PointerButton::Primary, PointerButton::Middle])
+        .on_drag(|s: &mut App, d: &mut Drag, tx: &mut Tx| s.canvas_drag(d, tx))
+        .child(world)
+        .child(overlay(t, ed))
+}
+
+pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
+    let t = &s.theme(cx);
+    let mut tools = col().key("tools").absolute(12.0, 12.0).padding(4.0).gap(2.0).radius(10.0).fill(t.surface).border(1.0, t.line.alpha(0.8));
+    tools = tools
+        .child(tool(t, "tool/select", "↖", true))
+        .child(tool(t, "tool/frame", "#", false).on_press(|s: &mut App| s.with_editor(|e, db| e.add_frame(db, 390.0, 844.0, "iPhone"))))
+        .child(tool(t, "tool/fit", "⤢", false).on_press(|s: &mut App| {
+            if let Some(e) = s.editor_mut() {
+                e.fit();
+            }
+        }));
+    let mut center = el().grow(1.0).h_full().min_w(0.0).child(canvas(t, ed)).child(tools);
+    if let Some(msg) = &ed.status {
+        center = center.child(
+            row().key("status").absolute(12.0, 12.0).max_w(520.0).px(12.0).py(8.0).radius(10.0).fill(t.surface).border(1.0, t.destructive.alpha(0.4)).gap(8.0).items_center()
+                .child(label(msg.clone(), ty::SM, t.destructive).wrap().grow(1.0).min_w(0.0))
+                .child(ghost(t, "status/close", "Dismiss").on_press(|s: &mut App| {
+                    if let Some(e) = s.editor_mut() {
+                        e.status = None;
+                    }
+                })),
+        );
+    }
+    let center = center.child(el());
+    col()
+        .w_full()
+        .h_full()
+        .fill(t.background)
+        .child(top_bar(t, ed))
+        .child(row().w_full().grow(1.0).min_h(0.0).child(layers(t, ed)).child(center).child(inspector(t, ed)))
+}
+
+/// What a canvas drag does, by phase.
+pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx) {
+    match d.phase {
+        Phase::Down => {
+            if tx.button() == PointerButton::Middle || ed.space_held {
+                ed.gesture = Gesture::Panning { pan_at_press: ed.pan };
+                return;
+            }
+            let p = ed.to_page([d.x, d.y]);
+            let hit = ed.hit(p).map(|h| ed.pick(&h));
+            ed.select(hit.clone());
+            ed.gesture = match hit.as_deref().and_then(|id| ed.movable(id).map(|(l, t)| (id.to_owned(), l, t))) {
+                Some((id, left, top)) => Gesture::Moving { id, left, top, moved: [0.0, 0.0] },
+                None => Gesture::Inert,
+            };
+        }
+        Phase::Move => match &mut ed.gesture {
+            Gesture::Panning { pan_at_press } => {
+                let p = *pan_at_press;
+                ed.set_camera([p[0] + d.dx, p[1] + d.dy], ed.zoom);
+            }
+            Gesture::Moving { moved, .. } => {
+                *moved = [d.dx / ed.zoom, d.dy / ed.zoom];
+                ed.drag_live.set(*moved);
+                ed.drag_screen.set([d.dx, d.dy]);
+                tx.live_only();
+            }
+            _ => {}
+        },
+        Phase::Up => {
+            let gesture = std::mem::replace(&mut ed.gesture, Gesture::Idle);
+            ed.drag_live.set([0.0, 0.0]);
+            ed.drag_screen.set([0.0, 0.0]);
+            if let Gesture::Moving { id, left, top, moved } = gesture
+                && !d.cancelled()
+                && (moved[0].abs() > 0.01 || moved[1].abs() > 0.01)
+            {
+                ed.commit_move(db, &id, (left + moved[0]).round(), (top + moved[1]).round());
+            }
+        }
+    }
+}
