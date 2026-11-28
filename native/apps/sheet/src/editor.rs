@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use rune::{Live, TextEdit};
 use sheet_css::{Env, StyledTree};
+use sheet_db::branches::{Draft, Status};
 use sheet_db::{Db, DesignSummary};
 use sheet_layout::Layout;
 use sheet_model::ops::NodePatch;
@@ -21,6 +22,47 @@ pub enum Gesture {
     Moving { id: NodeId, left: f32, top: f32, moved: [f32; 2] },
     /// A drag that started on nothing movable: a no-op until release.
     Inert,
+    /// Resizing from a handle. `handle` is -1, 0 or 1 per axis (left/none/right, top/none/bottom);
+    /// `start` is the box in page points at the press, `origin` its authored left/top when it
+    /// is free-positioned, and `base` the document the preview is drawn from.
+    Resizing { id: NodeId, handle: [i8; 2], start: [f32; 4], origin: Option<(f32, f32)>, base: Box<Document>, styles: BTreeMap<String, Option<String>> },
+}
+
+impl Gesture {
+    pub fn is_idle(&self) -> bool {
+        matches!(self, Gesture::Idle)
+    }
+}
+
+pub const MIN_SIZE: f32 = 1.0;
+
+/// The styles a resize from `handle` by `delta` page points writes.
+pub fn resize_styles(handle: [i8; 2], start: [f32; 4], origin: Option<(f32, f32)>, delta: [f32; 2], keep_ratio: bool) -> BTreeMap<String, Option<String>> {
+    let [_, _, w0, h0] = start;
+    let mut dw = f32::from(handle[0]) * delta[0];
+    let mut dh = f32::from(handle[1]) * delta[1];
+    if keep_ratio && handle[0] != 0 && handle[1] != 0 && w0 > 0.0 && h0 > 0.0 {
+        // Shift keeps the aspect: follow whichever axis moved further.
+        if dw.abs() / w0 > dh.abs() / h0 { dh = dw * h0 / w0 } else { dw = dh * w0 / h0 }
+    }
+    let w = (w0 + dw).max(MIN_SIZE).round();
+    let h = (h0 + dh).max(MIN_SIZE).round();
+    let mut out = BTreeMap::new();
+    if handle[0] != 0 {
+        out.insert("width".to_owned(), Some(fmt_px(w)));
+    }
+    if handle[1] != 0 {
+        out.insert("height".to_owned(), Some(fmt_px(h)));
+    }
+    if let Some((left, top)) = origin {
+        if handle[0] == -1 {
+            out.insert("left".to_owned(), Some(fmt_px((left + w0 - w).round())));
+        }
+        if handle[1] == -1 {
+            out.insert("top".to_owned(), Some(fmt_px((top + h0 - h).round())));
+        }
+    }
+    out
 }
 
 /// One property row in the inspector being edited.
@@ -60,6 +102,10 @@ pub struct Editor {
     pub status: Option<String>,
     /// Agents working in this design now, from the server's presence.
     pub agents: Vec<sheet_server::Activity>,
+    /// The branch being edited, or `None` for Main.
+    pub branch: Option<Draft>,
+    /// Open branches of this design (active or proposed).
+    pub branches: Vec<Draft>,
 }
 
 pub const MIN_ZOOM: f32 = 0.05;
@@ -131,6 +177,8 @@ impl Editor {
             name_edit: None,
             status: None,
             agents: Vec::new(),
+            branch: None,
+            branches: Vec::new(),
         }
     }
 
@@ -301,9 +349,16 @@ impl Editor {
     /// Returns the inverse on success.
     fn commit(&mut self, db: &Db, tx: &Transaction) -> Option<Transaction> {
         for _ in 0..2 {
-            match db.apply(&self.design.id, self.design.revision, tx, "editor") {
+            let applied = match &self.branch {
+                Some(b) => db.apply_draft_tx(&self.design.id, &b.id, b.revision, tx),
+                None => db.apply(&self.design.id, self.design.revision, tx, "editor"),
+            };
+            match applied {
                 Ok(sheet_db::Applied::Applied { revision, document, inverse, .. }) => {
-                    self.design.revision = revision;
+                    match &mut self.branch {
+                        Some(b) => b.revision = revision,
+                        None => self.design.revision = revision,
+                    }
                     self.doc = document;
                     self.status = None;
                     self.relayout();
@@ -353,10 +408,19 @@ impl Editor {
 
     /// Takes the stored document when it moved (an agent wrote), keeping selection and camera.
     pub fn reload(&mut self, db: &Db) -> bool {
-        match db.get(&self.design.id) {
-            Ok(rec) if rec.summary.revision != self.design.revision => {
-                self.design = rec.summary;
-                self.doc = rec.document;
+        let fresh = match &self.branch {
+            Some(b) => db.draft(&self.design.id, &b.id).map(|(d, _, doc)| (d.revision != b.revision).then_some((Some(d), None, doc))),
+            None => db.get(&self.design.id).map(|rec| (rec.summary.revision != self.design.revision).then_some((None, Some(rec.summary), rec.document))),
+        };
+        match fresh {
+            Ok(Some((branch, summary, doc))) => {
+                if let Some(b) = branch {
+                    self.branch = Some(b);
+                }
+                if let Some(s) = summary {
+                    self.design = s;
+                }
+                self.doc = doc;
                 if let Some(p) = &self.page
                     && !self.doc.nodes.contains_key(p)
                 {
@@ -365,11 +429,80 @@ impl Editor {
                 self.relayout();
                 true
             }
-            Ok(_) => false,
+            Ok(None) => false,
             Err(e) => {
                 self.status = Some(e.to_string());
                 false
             }
+        }
+    }
+
+    /// The revision of what the editor shows: Main's, or the open branch's.
+    pub fn revision(&self) -> i64 {
+        self.branch.as_ref().map_or(self.design.revision, |b| b.revision)
+    }
+
+    /// Opens Main (`None`) or a branch for editing. History restarts: undo is per target.
+    pub fn switch_branch(&mut self, db: &Db, id: Option<&str>) {
+        let loaded = match id {
+            Some(id) => db.draft(&self.design.id, id).map(|(d, _, doc)| (Some(d), doc)),
+            None => db.get(&self.design.id).map(|rec| {
+                self.design = rec.summary;
+                (None, rec.document)
+            }),
+        };
+        match loaded {
+            Ok((branch, doc)) => {
+                self.branch = branch;
+                self.doc = doc;
+                self.undo.clear();
+                self.redo.clear();
+                self.page = None;
+                self.selected = None;
+                self.relayout();
+                self.refresh_branches(db);
+            }
+            Err(e) => self.status = Some(e.to_string()),
+        }
+    }
+
+    pub fn refresh_branches(&mut self, db: &Db) {
+        match db.drafts(&self.design.id) {
+            Ok(list) => self.branches = list.into_iter().filter(|d| matches!(d.status, Status::Active | Status::Proposed)).collect(),
+            Err(e) => self.status = Some(e.to_string()),
+        }
+    }
+
+    pub fn create_branch(&mut self, db: &Db) {
+        let name = format!("Branch {}", self.branches.len() + 1);
+        match db.create_draft(&self.design.id, &name) {
+            Ok(d) => self.switch_branch(db, Some(&d.id)),
+            Err(e) => self.status = Some(e.to_string()),
+        }
+    }
+
+    /// Merges the open branch into Main, taking the branch's side of every conflict (the
+    /// editor's quick path; agents and review resolve conflict by conflict).
+    pub fn apply_branch(&mut self, db: &Db) {
+        let Some(b) = self.branch.clone() else { return };
+        let outcome = db.compare_draft(&self.design.id, &b.id).and_then(|c| {
+            let picks = c.unresolved.iter().map(|id| (id.clone(), sheet_model::merge::Side::Branch)).collect();
+            db.apply_draft(&self.design.id, &b.id, c.main_revision, b.revision, &picks)
+        });
+        match outcome {
+            Ok(sheet_db::branches::BranchApply::Applied { .. }) => self.switch_branch(db, None),
+            Ok(sheet_db::branches::BranchApply::Unresolved { unresolved, .. }) => {
+                self.status = Some(format!("{} conflicts are still open; nothing was applied.", unresolved.len()));
+            }
+            Err(e) => self.status = Some(e.to_string()),
+        }
+    }
+
+    pub fn close_branch(&mut self, db: &Db) {
+        let Some(b) = self.branch.clone() else { return };
+        match db.transition_draft(&self.design.id, &b.id, &[Status::Active, Status::Proposed], Status::Closed, None) {
+            Ok(_) => self.switch_branch(db, None),
+            Err(e) => self.status = Some(e.to_string()),
         }
     }
 
@@ -394,6 +527,45 @@ impl Editor {
         styles.insert("left".to_owned(), Some(fmt_px(left)));
         styles.insert("top".to_owned(), Some(fmt_px(top)));
         self.patch_styles(db, id, styles, "Move");
+    }
+
+    pub fn begin_resize(&mut self, handle: [i8; 2]) {
+        let Some(id) = self.selected.clone() else { return };
+        let Some(&i) = self.layout.by_node.get(&id) else { return };
+        if !matches!(self.doc.nodes.get(&id), Some(Node::Element(_))) {
+            return;
+        }
+        let start = self.layout.boxes[i].rect;
+        let origin = self.movable(&id);
+        self.gesture = Gesture::Resizing { id, handle, start, origin, base: Box::new(self.doc.clone()), styles: BTreeMap::new() };
+    }
+
+    /// Redraws the resized box from the press-time document, without saving.
+    pub fn preview_resize(&mut self, delta: [f32; 2], keep_ratio: bool) {
+        let Gesture::Resizing { id, handle, start, origin, base, styles } = &mut self.gesture else { return };
+        *styles = resize_styles(*handle, *start, *origin, delta, keep_ratio);
+        let tx = Transaction::new("Resize", vec![Operation::NodePatch {
+            id: id.clone(),
+            patch: NodePatch::Element { tag: None, attributes: BTreeMap::new(), styles: styles.clone() },
+        }]);
+        if let Ok(result) = base.apply(&tx) {
+            self.doc = result.document;
+            let (styled, layout) = lay_out(&self.doc, &self.page);
+            self.styled = Rc::new(styled);
+            self.layout = Rc::new(layout);
+            self.version += 1;
+        }
+    }
+
+    /// Saves the resize as one transaction (one undo step) from the press-time document.
+    pub fn end_resize(&mut self, db: &Db, cancelled: bool) {
+        let Gesture::Resizing { id, base, styles, .. } = std::mem::replace(&mut self.gesture, Gesture::Idle) else { return };
+        self.doc = *base;
+        if cancelled || styles.is_empty() {
+            self.relayout();
+            return;
+        }
+        self.patch_styles(db, &id, styles, "Resize");
     }
 
     pub fn delete_selected(&mut self, db: &Db) {
@@ -500,5 +672,34 @@ impl Editor {
         });
         self.transact(db, Transaction::new("Add frame", vec![Operation::NodeInsert { node }]));
         self.select(Some(id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn get(m: &BTreeMap<String, Option<String>>, k: &str) -> Option<String> {
+        m.get(k).cloned().flatten()
+    }
+
+    #[test]
+    fn resizing_from_the_top_left_moves_the_origin() {
+        let s = resize_styles([-1, -1], [100.0, 100.0, 200.0, 100.0], Some((100.0, 100.0)), [20.0, 10.0], false);
+        assert_eq!(get(&s, "width").as_deref(), Some("180px"));
+        assert_eq!(get(&s, "height").as_deref(), Some("90px"));
+        assert_eq!(get(&s, "left").as_deref(), Some("120px"));
+        assert_eq!(get(&s, "top").as_deref(), Some("110px"));
+    }
+
+    #[test]
+    fn an_edge_handle_changes_one_axis_and_shift_keeps_the_ratio() {
+        let s = resize_styles([1, 0], [0.0, 0.0, 200.0, 100.0], None, [50.0, 30.0], false);
+        assert_eq!(s.len(), 1);
+        assert_eq!(get(&s, "width").as_deref(), Some("250px"));
+        let r = resize_styles([1, 1], [0.0, 0.0, 200.0, 100.0], None, [100.0, 0.0], true);
+        assert_eq!(get(&r, "height").as_deref(), Some("150px"));
+        let tiny = resize_styles([1, 1], [0.0, 0.0, 10.0, 10.0], None, [-50.0, -50.0], false);
+        assert_eq!(get(&tiny, "width").as_deref(), Some("1px"));
     }
 }

@@ -71,3 +71,37 @@ fn agent_session_creates_a_frame_and_patches_it() {
     assert!(err, "archiving needs confirmed: true ({refused})");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn branch_conflict_needs_a_resolution_before_it_applies() {
+    let dir = std::env::temp_dir().join(sheet_model::new_id("sheet-test"));
+    let Ok(addr) = crate::spawn("127.0.0.1:0", dir.join("sheet.db"), crate::Presence::default()) else { panic!("server starts") };
+    let (sid, _) = post(addr, None, &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "clientInfo": { "name": "codex" } } }));
+    let (d, _) = call(addr, &sid, "createDesign", json!({ "name": "Branchy" }));
+    let design = d["id"].as_str().unwrap_or("").to_owned();
+    let (f, _) = call(addr, &sid, "createFrame", json!({ "designId": design }));
+    let frame = f["frameId"].as_str().unwrap_or("").to_owned();
+
+    let (b, err) = call(addr, &sid, "createBranch", json!({ "designId": design, "name": "Dark" }));
+    assert!(!err, "{b}");
+    let draft = b["id"].as_str().unwrap_or("").to_owned();
+    let tint = |id: &str, colour: &str| json!({ "id": id, "label": "Tint", "operations": [{ "type": "node.patch", "id": frame, "patch": { "kind": "element", "styles": { "background": colour } } }] });
+
+    let (on_branch, err) = call(addr, &sid, "applyWebTransaction", json!({ "designId": design, "draftId": draft, "expectedRevision": 0, "transaction": tint("b1", "#000") }));
+    assert!(!err && on_branch["applied"] == json!(true), "{on_branch}");
+    let main_rev = f["revision"].as_i64().unwrap_or(-1);
+    let (on_main, _) = call(addr, &sid, "applyWebTransaction", json!({ "designId": design, "expectedRevision": main_rev, "transaction": tint("m1", "#f00") }));
+    assert_eq!(on_main["applied"], json!(true));
+
+    let (cmp, _) = call(addr, &sid, "compareBranch", json!({ "designId": design, "draftId": draft }));
+    let conflict = format!("node:{frame}:styles.background");
+    assert_eq!(cmp["unresolved"], json!([conflict]));
+    let args = |res: Value| json!({ "designId": design, "draftId": draft, "expectedMainRevision": cmp["mainRevision"], "expectedDraftRevision": 1, "resolutions": res });
+    let (blocked, _) = call(addr, &sid, "applyBranch", args(json!({})));
+    assert_eq!(blocked["applied"], json!(false));
+    let (done, err) = call(addr, &sid, "applyBranch", args(json!({ conflict.clone(): "draft" })));
+    assert!(!err && done["applied"] == json!(true), "{done}");
+    let (html, _) = call(addr, &sid, "getWebHTML", json!({ "designId": design }));
+    assert!(html["html"].as_str().unwrap_or("").contains("background:#000"));
+    let _ = std::fs::remove_dir_all(dir);
+}

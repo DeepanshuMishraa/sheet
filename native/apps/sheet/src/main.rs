@@ -139,7 +139,11 @@ impl App {
     pub fn open(&mut self, id: &str) {
         let Ok(db) = &self.db else { return };
         match db.get(id) {
-            Ok(rec) => self.screen = Screen::Editor(Box::new(Editor::open(rec.summary, rec.document))),
+            Ok(rec) => {
+                let mut ed = Editor::open(rec.summary, rec.document);
+                ed.refresh_branches(db);
+                self.screen = Screen::Editor(Box::new(ed));
+            }
             Err(e) => {
                 if let Screen::Home(h) = &mut self.screen {
                     h.error = Some(e.to_string());
@@ -200,6 +204,16 @@ impl App {
     pub fn canvas_drag(&mut self, d: &mut Drag, tx: &mut Tx) {
         self.with_editor(|e, db| editor_view::canvas_drag(e, db, d, tx));
     }
+
+    /// A selection handle: the box follows live; release saves one transaction.
+    pub fn resize_drag(&mut self, handle: [i8; 2], d: &mut Drag, tx: &mut Tx) {
+        let shift = tx.mods().shift;
+        self.with_editor(|e, db| match d.phase {
+            rune::Phase::Down => e.begin_resize(handle),
+            rune::Phase::Move => e.preview_resize([d.dx / e.zoom, d.dy / e.zoom], shift),
+            rune::Phase::Up => e.end_resize(db, d.cancelled()),
+        });
+    }
 }
 
 /// Watches the store: an agent's write reloads the open design, and the file list follows
@@ -214,9 +228,9 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let Ok(db) = db else { return false };
     match screen {
         Screen::Editor(e) => {
-            if e.gesture == editor::Gesture::Idle
-                && let Ok(Some(rev)) = db.revision(&e.design.id)
-                && rev != e.design.revision
+            if e.gesture.is_idle()
+                && let Ok(Some(rev)) = match &e.branch { Some(b) => db.draft_revision(&e.design.id, &b.id), None => db.revision(&e.design.id) }
+                && rev != e.revision()
             {
                 changed |= e.reload(db);
             }

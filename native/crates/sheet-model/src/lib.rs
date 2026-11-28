@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod export;
+pub mod merge;
 pub mod frames;
 pub mod ops;
 pub mod pages;
@@ -232,7 +233,7 @@ impl Index {
 impl Document {
     pub fn parse(json: &str) -> Result<Document, ParseError> {
         let doc: Document = serde_json::from_str(json).map_err(ParseError::Json)?;
-        doc.validate()?;
+        doc.validate_tree()?;
         Ok(doc)
     }
 
@@ -257,7 +258,8 @@ impl Document {
         }
     }
 
-    fn validate(&self) -> Result<(), ParseError> {
+    /// Checks the shape a parsed or merged document must have.
+    pub fn validate_tree(&self) -> Result<(), ParseError> {
         if self.model != "web" {
             return Err(ParseError::NotWebModel { model: self.model.clone() });
         }

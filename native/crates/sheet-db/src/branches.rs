@@ -1,0 +1,261 @@
+//! Branches (drafts): an isolated copy of Main that is proposed, compared with a three-way
+//! merge, and applied or closed. `active` → `proposed` → `applied` | `closed`.
+
+use std::collections::BTreeMap;
+
+use rusqlite::{OptionalExtension, params};
+use sheet_model::merge::{Conflict, Side, Summary, merge};
+use sheet_model::{Document, Transaction};
+
+use crate::{Applied, Db, DbError, LOCAL_USER, now_ms, sql};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Active,
+    Proposed,
+    Applied,
+    Closed,
+}
+
+impl Status {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Active => "active",
+            Status::Proposed => "proposed",
+            Status::Applied => "applied",
+            Status::Closed => "closed",
+        }
+    }
+    fn parse(s: &str) -> Status {
+        match s {
+            "proposed" => Status::Proposed,
+            "applied" => Status::Applied,
+            "closed" => Status::Closed,
+            _ => Status::Active,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Draft {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub status: Status,
+    pub base_revision: i64,
+    pub revision: i64,
+    pub proposed_at: Option<i64>,
+    pub applied_at: Option<i64>,
+    pub closed_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+pub struct Comparison {
+    pub draft: Draft,
+    pub main_revision: i64,
+    pub summary: Summary,
+    pub conflicts: Vec<Conflict>,
+    pub unresolved: Vec<String>,
+}
+
+pub enum BranchApply {
+    Applied { revision: i64, version_id: String, document: Document },
+    Unresolved { unresolved: Vec<String>, conflicts: Vec<Conflict> },
+}
+
+const COLUMNS: &str = "id, name, description, status, base_revision, revision, proposed_at, applied_at, closed_at, created_at, updated_at";
+
+fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Draft> {
+    Ok(Draft {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        description: r.get(2)?,
+        status: Status::parse(&r.get::<_, String>(3)?),
+        base_revision: r.get(4)?,
+        revision: r.get(5)?,
+        proposed_at: r.get(6)?,
+        applied_at: r.get(7)?,
+        closed_at: r.get(8)?,
+        created_at: r.get(9)?,
+        updated_at: r.get(10)?,
+    })
+}
+
+fn parse(design: &str, json: Option<String>) -> Result<Document, DbError> {
+    let json = json.ok_or_else(|| DbError::NoDocument { design: design.into() })?;
+    Document::parse(&json).map_err(|source| DbError::Document { design: design.into(), source })
+}
+
+fn conflict(design: &str, detail: impl Into<String>) -> DbError {
+    DbError::Branch { design: design.into(), detail: detail.into() }
+}
+
+impl Db {
+    pub fn drafts(&self, design: &str) -> Result<Vec<Draft>, DbError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT {COLUMNS} FROM design_draft WHERE design_id = ?1 AND user_id = ?2 ORDER BY updated_at DESC"))
+            .map_err(sql("list branches"))?;
+        let rows = stmt.query_map(params![design, LOCAL_USER], row).map_err(sql("list branches"))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sql("read branches"))
+    }
+
+    pub fn draft(&self, design: &str, id: &str) -> Result<(Draft, Document, Document), DbError> {
+        let found = self
+            .conn
+            .query_row(
+                &format!("SELECT {COLUMNS}, base_canvas_document, canvas_document FROM design_draft WHERE id = ?1 AND design_id = ?2 AND user_id = ?3"),
+                params![id, design, LOCAL_USER],
+                |r| Ok((row(r)?, r.get::<_, Option<String>>(11)?, r.get::<_, Option<String>>(12)?)),
+            )
+            .optional()
+            .map_err(sql("read branch"))?;
+        let (draft, base, doc) = found.ok_or_else(|| DbError::NotFound { design: format!("{design} branch {id}") })?;
+        Ok((draft, parse(design, base)?, parse(design, doc)?))
+    }
+
+    /// The branch's revision alone, cheap enough to poll.
+    pub fn draft_revision(&self, design: &str, id: &str) -> Result<Option<i64>, DbError> {
+        self.conn
+            .query_row("SELECT revision FROM design_draft WHERE id = ?1 AND design_id = ?2 AND user_id = ?3", params![id, design, LOCAL_USER], |r| r.get(0))
+            .optional()
+            .map_err(sql("read branch revision"))
+    }
+
+    /// A branch of Main as it is now.
+    pub fn create_draft(&self, design: &str, name: &str) -> Result<Draft, DbError> {
+        let main = self.get(design)?;
+        let id = sheet_model::new_id("draft");
+        let now = now_ms();
+        let json = main.document.to_json();
+        self.conn
+            .execute(
+                "INSERT INTO design_draft (id, design_id, user_id, name, description, status, base_shapes, shapes, base_pages, pages, canvas_version, base_canvas_version, base_canvas_document, canvas_document, base_revision, revision, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, '', 'active', '[]', '[]', '[]', '[]', 3, 3, ?5, ?5, ?6, 0, ?7, ?7)",
+                params![id, design, LOCAL_USER, name, json, main.summary.revision, now],
+            )
+            .map_err(sql("create branch"))?;
+        Ok(Draft { id, name: name.into(), description: String::new(), status: Status::Active, base_revision: main.summary.revision, revision: 0, proposed_at: None, applied_at: None, closed_at: None, created_at: now, updated_at: now })
+    }
+
+    /// Moves a branch between statuses; refused from any status not in `from`.
+    pub fn transition_draft(&self, design: &str, id: &str, from: &[Status], to: Status, description: Option<&str>) -> Result<Draft, DbError> {
+        let (draft, _, _) = self.draft(design, id)?;
+        if !from.contains(&draft.status) {
+            return Err(conflict(design, format!("branch `{}` is {} and cannot become {}", draft.name, draft.status.as_str(), to.as_str())));
+        }
+        let now = now_ms();
+        let proposed = match to {
+            Status::Proposed => Some(now),
+            Status::Active => None,
+            _ => draft.proposed_at,
+        };
+        let closed = match to {
+            Status::Closed => Some(now),
+            Status::Active => None,
+            _ => draft.closed_at,
+        };
+        let description = description.map(str::to_owned).unwrap_or(draft.description.clone());
+        self.conn
+            .execute(
+                "UPDATE design_draft SET status = ?1, description = ?2, proposed_at = ?3, closed_at = ?4, updated_at = ?5 WHERE id = ?6 AND design_id = ?7 AND user_id = ?8",
+                params![to.as_str(), description, proposed, closed, now, id, design, LOCAL_USER],
+            )
+            .map_err(sql("change branch status"))?;
+        Ok(Draft { status: to, description, proposed_at: proposed, closed_at: closed, updated_at: now, ..draft })
+    }
+
+    /// Applies `tx` to an active branch at `expected` (the branch's own revision).
+    pub fn apply_draft_tx(&self, design: &str, id: &str, expected: i64, tx: &Transaction) -> Result<Applied, DbError> {
+        let (draft, _, doc) = self.draft(design, id)?;
+        if draft.status != Status::Active {
+            return Err(conflict(design, format!("branch `{}` is {}; only an active branch takes edits (reopen it first)", draft.name, draft.status.as_str())));
+        }
+        if draft.revision != expected {
+            return Ok(Applied::Stale { revision: draft.revision });
+        }
+        let result = doc.apply(tx).map_err(|source| DbError::Apply { design: design.into(), source })?;
+        let changed_rows = self
+            .conn
+            .execute(
+                "UPDATE design_draft SET canvas_document = ?1, revision = revision + 1, updated_at = ?2 WHERE id = ?3 AND design_id = ?4 AND user_id = ?5 AND revision = ?6",
+                params![result.document.to_json(), now_ms(), id, design, LOCAL_USER, expected],
+            )
+            .map_err(sql("save branch"))?;
+        if changed_rows != 1 {
+            return Ok(Applied::Stale { revision: expected + 1 });
+        }
+        let mut changed: Vec<String> = result.changed.into_iter().collect();
+        changed.sort();
+        Ok(Applied::Applied { revision: expected + 1, changed, document: result.document, inverse: result.inverse })
+    }
+
+    pub fn compare_draft(&self, design: &str, id: &str) -> Result<Comparison, DbError> {
+        let main = self.get(design)?;
+        let (draft, base, doc) = self.draft(design, id)?;
+        let merged = merge(&base, &main.document, &doc, &BTreeMap::new()).map_err(|source| DbError::Document { design: design.into(), source })?;
+        Ok(Comparison { draft, main_revision: main.summary.revision, summary: merged.summary, conflicts: merged.conflicts, unresolved: merged.unresolved })
+    }
+
+    /// Merges the branch into Main when both are still at the reviewed revisions and every
+    /// conflict has a resolution; records a version before and after.
+    pub fn apply_draft(&self, design: &str, id: &str, expected_main: i64, expected_draft: i64, resolutions: &BTreeMap<String, Side>) -> Result<BranchApply, DbError> {
+        let main = self.get(design)?;
+        let (draft, base, doc) = self.draft(design, id)?;
+        if main.summary.revision != expected_main || draft.revision != expected_draft {
+            return Err(conflict(design, "Main or the branch changed during review; compare again and apply with the new revisions"));
+        }
+        if !matches!(draft.status, Status::Active | Status::Proposed) {
+            return Err(conflict(design, format!("branch `{}` is already {}", draft.name, draft.status.as_str())));
+        }
+        let merged = merge(&base, &main.document, &doc, resolutions).map_err(|source| DbError::Document { design: design.into(), source })?;
+        if !merged.unresolved.is_empty() {
+            return Ok(BranchApply::Unresolved { unresolved: merged.unresolved, conflicts: merged.conflicts });
+        }
+        let before = format!("Before applying: {}", draft.name);
+        self.save_version(design, &before, &main.document)?;
+        let revision = self.save(design, &merged.document, expected_main)?;
+        let version_id = self.save_version(design, &format!("Applied branch: {}", draft.name), &merged.document)?;
+        let now = now_ms();
+        self.conn
+            .execute(
+                "UPDATE design_draft SET status = 'applied', applied_at = ?1, applied_version_id = ?2, updated_at = ?1 WHERE id = ?3 AND design_id = ?4 AND user_id = ?5",
+                params![now, version_id, id, design, LOCAL_USER],
+            )
+            .map_err(sql("mark branch applied"))?;
+        Ok(BranchApply::Applied { revision, version_id, document: merged.document })
+    }
+}
+
+/// `"main"` / `"draft"` choices keyed by conflict id, as the tools take them.
+pub fn resolutions(choices: &BTreeMap<String, String>) -> BTreeMap<String, Side> {
+    choices.iter().map(|(k, v)| (k.clone(), if v == "draft" { Side::Branch } else { Side::Main })).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sheet_model::Operation;
+    use sheet_model::frames::{FrameSpec, frame_node};
+
+    #[test]
+    fn branch_edit_propose_and_apply() {
+        let Ok(db) = Db::in_memory() else { panic!("db") };
+        let Ok(d) = db.create("Card") else { panic!("create") };
+        let Ok(b) = db.create_draft(&d.id, "Try blue") else { panic!("branch") };
+        let node = frame_node(FrameSpec { parent: None, order: 1.0, name: "F", width: 10.0, height: 10.0, left: 0.0, top: 0.0 });
+        let tx = Transaction::new("Add", vec![Operation::NodeInsert { node }]);
+        assert!(matches!(db.apply_draft_tx(&d.id, &b.id, 0, &tx), Ok(Applied::Applied { revision: 1, .. })));
+        // Main is untouched until the branch is applied.
+        assert_eq!(db.get(&d.id).map(|r| r.document.node_count()).ok(), Some(0));
+        assert!(db.transition_draft(&d.id, &b.id, &[Status::Active], Status::Proposed, Some("ready")).is_ok());
+        assert!(db.apply_draft_tx(&d.id, &b.id, 1, &tx).is_err(), "a proposed branch is frozen");
+        let Ok(cmp) = db.compare_draft(&d.id, &b.id) else { panic!("compare") };
+        assert_eq!((cmp.summary.added, cmp.unresolved.len()), (1, 0));
+        let Ok(BranchApply::Applied { revision, .. }) = db.apply_draft(&d.id, &b.id, cmp.main_revision, 1, &BTreeMap::new()) else { panic!("apply") };
+        assert_eq!(revision, 1);
+        assert_eq!(db.get(&d.id).map(|r| r.document.node_count()).ok(), Some(1));
+        assert_eq!(db.versions(&d.id).map(|v| v.len()).ok(), Some(2));
+        assert!(db.transition_draft(&d.id, &b.id, &[Status::Active, Status::Proposed], Status::Closed, None).is_err(), "applied is final");
+    }
+}

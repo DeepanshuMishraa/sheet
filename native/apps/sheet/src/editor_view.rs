@@ -1,6 +1,6 @@
 //! The editor: top bar with pages, layers on the left, the canvas, the inspector on the right.
 
-use rune::{Color, Cx, Drag, El, MagnifyEvent, Phase, PointerButton, ScrollSpec, Tx, WheelEvent, col, el, memo, row, text_input};
+use rune::{Color, Cursor, Cx, Drag, El, MagnifyEvent, Phase, PointerButton, ScrollSpec, Tx, WheelEvent, col, el, memo, row, text_input};
 use sheet_model::{Node, NodeId};
 
 use crate::App;
@@ -47,6 +47,31 @@ fn top_bar(t: &Theme, ed: &Editor) -> El {
                 }),
         );
     }
+    // Main and each open branch; the one being edited is filled.
+    let mut branches = row().gap(2.0).items_center().px(3.0).py(3.0).radius(9.0).fill(t.well);
+    let on_main = ed.branch.is_none();
+    branches = branches.child(
+        ghost(t, "branch:main", "Main").fill(if on_main { t.surface } else { Color::TRANSPARENT }).on_press(|s: &mut App| s.with_editor(|e, db| e.switch_branch(db, None))),
+    );
+    for b in &ed.branches {
+        let on = ed.branch.as_ref().is_some_and(|x| x.id == b.id);
+        let id = b.id.clone();
+        let name = if b.status == sheet_db::branches::Status::Proposed { format!("{} · proposed", b.name) } else { b.name.clone() };
+        branches = branches.child(
+            ghost(t, &format!("branch:{}", b.id), name).fill(if on { t.surface } else { Color::TRANSPARENT }).on_press(move |s: &mut App| {
+                let id = id.clone();
+                s.with_editor(|e, db| e.switch_branch(db, Some(&id)));
+            }),
+        );
+    }
+    branches = branches.child(ghost(t, "branch:new", "+").on_press(|s: &mut App| s.with_editor(|e, db| e.create_branch(db))));
+    let branch_actions = if ed.branch.is_some() {
+        row().gap(4.0)
+            .child(ghost(t, "branch:close", "Close").on_press(|s: &mut App| s.with_editor(|e, db| e.close_branch(db))))
+            .child(primary(t, "branch:apply", "Apply to Main").on_press(|s: &mut App| s.with_editor(|e, db| e.apply_branch(db))))
+    } else {
+        row()
+    };
     let zoom = format!("{}%", (ed.zoom * 100.0).round() as i32);
     // One avatar per agent in this design, as the TS editor shows them.
     let mut agents = row().gap(-6.0).items_center();
@@ -80,6 +105,8 @@ fn top_bar(t: &Theme, ed: &Editor) -> El {
         .child(el().w(8.0))
         .child(pages)
         .child(el().grow(1.0))
+        .child(branches)
+        .child(branch_actions)
         .child(agents)
         .child(ghost(t, "undo", "Undo").on_press(|s: &mut App| s.with_editor(|e, db| e.undo(db))))
         .child(ghost(t, "redo", "Redo").on_press(|s: &mut App| s.with_editor(|e, db| e.redo(db))))
@@ -306,12 +333,31 @@ fn overlay(t: &Theme, ed: &Editor) -> El {
         } else {
             String::new()
         };
-        let mut outline = el().absolute(x, y).size(w.max(1.0), h.max(1.0)).border(1.5, t.selection).live_offset(&ed.drag_screen);
-        for (hx, hy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-            outline = outline.child(el().absolute(hx * w - 4.0, hy * h - 4.0).size(8.0, 8.0).radius(2.0).fill(Color::WHITE).border(1.5, t.selection));
+        let outline = el().absolute(x, y).size(w.max(1.0), h.max(1.0)).border(1.5, t.selection).live_offset(&ed.drag_screen);
+        layer = layer.child(outline);
+        // Edges first (thin strips), corners over them (the squares people grab).
+        let edges: [([i8; 2], [f32; 4], Cursor); 4] = [
+            ([0, -1], [x, y - 4.0, w, 8.0], Cursor::ResizeNs),
+            ([0, 1], [x, y + h - 4.0, w, 8.0], Cursor::ResizeNs),
+            ([-1, 0], [x - 4.0, y, 8.0, h], Cursor::ResizeEw),
+            ([1, 0], [x + w - 4.0, y, 8.0, h], Cursor::ResizeEw),
+        ];
+        for (handle, [hx, hy, hw, hh], cursor) in edges {
+            layer = layer.child(
+                el().key(format!("resize:{}{}", handle[0], handle[1])).absolute(hx, hy).size(hw.max(1.0), hh.max(1.0)).cursor(cursor)
+                    .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| s.resize_drag(handle, d, tx)),
+            );
+        }
+        for (hx, hy) in [(-1i8, -1i8), (1, -1), (-1, 1), (1, 1)] {
+            let cursor = if hx == hy { Cursor::ResizeNwse } else { Cursor::ResizeNesw };
+            let cx = if hx < 0 { x } else { x + w };
+            let cy = if hy < 0 { y } else { y + h };
+            layer = layer.child(
+                el().key(format!("resize:{hx}{hy}")).absolute(cx - 4.0, cy - 4.0).size(8.0, 8.0).radius(2.0).fill(Color::WHITE).border(1.5, t.selection).cursor(cursor)
+                    .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| s.resize_drag([hx, hy], d, tx)),
+            );
         }
         layer = layer
-            .child(outline)
             .child(label(name, ty::XS, t.selection).absolute(x, (y - 18.0).max(2.0)).live_offset(&ed.drag_screen))
             .child(el().absolute(x + w / 2.0 - 40.0, y + h + 6.0).w(80.0).center().child(
                 el().px(6.0).py(2.0).radius(4.0).fill(t.selection).child(label(size, ty::XS, Color::WHITE)),
@@ -372,7 +418,7 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
         })
         .on_pointer_move_local(|s: &mut App, p, tx: &mut Tx| {
             let Some(ed) = s.editor_mut() else { return };
-            if ed.gesture != Gesture::Idle {
+            if !ed.gesture.is_idle() {
                 return;
             }
             let hit = ed.hit(ed.to_page([p.x, p.y])).map(|h| ed.pick(&h));

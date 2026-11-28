@@ -1,6 +1,9 @@
 //! The MCP tools: the same names, inputs and results as the TS server, over the same SQLite.
 
+use std::collections::BTreeMap;
+
 use serde_json::{Value, json};
+use sheet_db::branches::{BranchApply, Draft, Status, resolutions};
 use sheet_db::{Applied, Db, Listing, now_ms};
 use sheet_model::frames::{FRAME_PRESET_GROUPS, FrameSpec, NEW_FRAME_SIZE, PageSpec, find_preset, frame_node, page_node};
 use sheet_model::{Document, Node, Operation, Transaction};
@@ -28,12 +31,6 @@ fn opt_str<'a>(args: &'a Value, k: &str) -> Option<&'a str> {
     args.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
-fn branch_unsupported(args: &Value) -> Result<(), ToolError> {
-    if opt_str(args, "draftId").is_some() {
-        return Err(ToolError("Branches are not available in the native Sheet build yet; omit draftId to work on Main. Nothing was changed.".into()));
-    }
-    Ok(())
-}
 
 pub fn app_url(design: &str) -> String {
     format!("sheet://design/{design}")
@@ -56,10 +53,41 @@ fn iso(ms: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z", rem / 3600, rem % 3600 / 60, rem % 60, ms.rem_euclid(1000))
 }
 
-/// Applies `ops` to the design as one transaction at its current revision.
-fn apply_ops(db: &Db, design: &str, label: &str, ops: Vec<Operation>, author: &str) -> Result<(i64, Vec<String>), ToolError> {
-    let current = db.revision(design)?.ok_or_else(|| ToolError(format!("Design `{design}` does not exist. Call listDesigns for current ids.")))?;
-    match db.apply(design, current, &Transaction::new(label, ops), author)? {
+/// The document and revision a call targets: Main, or the branch `draftId` names.
+fn load(db: &Db, design: &str, draft: Option<&str>) -> Result<(Document, i64), ToolError> {
+    match draft {
+        None => {
+            let rec = db.get(design)?;
+            Ok((rec.document, rec.summary.revision))
+        }
+        Some(id) => {
+            let (d, _, doc) = db.draft(design, id)?;
+            Ok((doc, d.revision))
+        }
+    }
+}
+
+/// Applies `tx` to the target at `expected`.
+fn apply_target(db: &Db, design: &str, draft: Option<&str>, expected: i64, tx: &Transaction, author: &str) -> Result<Applied, ToolError> {
+    Ok(match draft {
+        None => db.apply(design, expected, tx, author)?,
+        Some(id) => db.apply_draft_tx(design, id, expected, tx)?,
+    })
+}
+
+fn draft_json(d: &Draft) -> Value {
+    json!({
+        "id": d.id, "name": d.name, "description": d.description, "status": d.status.as_str(),
+        "baseRevision": d.base_revision, "revision": d.revision, "available": true,
+        "proposedAt": d.proposed_at, "appliedAt": d.applied_at, "closedAt": d.closed_at,
+        "createdAt": d.created_at, "updatedAt": d.updated_at,
+    })
+}
+
+/// Applies `ops` to the target as one transaction at its current revision.
+fn apply_ops(db: &Db, design: &str, draft: Option<&str>, label: &str, ops: Vec<Operation>, author: &str) -> Result<(i64, Vec<String>), ToolError> {
+    let (_, current) = load(db, design, draft)?;
+    match apply_target(db, design, draft, current, &Transaction::new(label, ops), author)? {
         Applied::Applied { revision, changed, .. } => Ok((revision, changed)),
         Applied::Stale { revision } => Err(ToolError(format!("The design changed (now at revision {revision}) so nothing was applied. Read it again and retry."))),
         Applied::Duplicate { revision } => Ok((revision, Vec::new())),
@@ -162,7 +190,9 @@ impl Ctx<'_> {
                 Ok(json!({ "id": id, "archived": true, "note": "The design is archived: it leaves every list, and the owner can restore it or delete it for good from the Archived tab." }))
             }
             "listVersions" => {
-                branch_unsupported(args)?;
+                if opt_str(args, "draftId").is_some() {
+                    return Err(ToolError("A branch has no saved versions of its own here; list Main's versions by omitting draftId.".into()));
+                }
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 50) as usize;
                 let versions = db.versions(str_arg(args, "designId")?)?;
                 Ok(Value::Array(
@@ -170,28 +200,27 @@ impl Ctx<'_> {
                 ))
             }
             "listPages" => {
-                branch_unsupported(args)?;
-                let rec = db.get(str_arg(args, "designId")?)?;
+                let (doc, revision) = load(db, str_arg(args, "designId")?, opt_str(args, "draftId"))?;
                 Ok(json!({
-                    "revision": rec.summary.revision,
-                    "pages": rec.document.pages().into_iter().map(|p| {
-                        let bounded = rec.document.is_bounded_page(&p.id);
+                    "revision": revision,
+                    "pages": doc.pages().into_iter().map(|p| {
+                        let bounded = doc.is_bounded_page(&p.id);
                         json!({ "pageId": p.id, "name": p.name, "bounded": bounded })
                     }).collect::<Vec<_>>(),
                 }))
             }
             "createPage" => {
-                branch_unsupported(args)?;
                 let design = str_arg(args, "designId")?;
-                let rec = db.get(design)?;
-                let n = rec.document.pages().len() + 1;
+                let draft = opt_str(args, "draftId");
+                let (doc, _) = load(db, design, draft)?;
+                let n = doc.pages().len() + 1;
                 let default_name = format!("Page {n}");
                 let name = opt_str(args, "name").unwrap_or(&default_name);
                 let width = args.get("width").and_then(Value::as_f64).unwrap_or(sheet_model::pages::DEFAULT_PAGE_WIDTH);
                 let height = args.get("height").and_then(Value::as_f64).unwrap_or(sheet_model::pages::DEFAULT_PAGE_HEIGHT);
-                let node = page_node(PageSpec { name, order: rec.document.next_order(None), width, height, background: opt_str(args, "background"), open: false });
+                let node = page_node(PageSpec { name, order: doc.next_order(None), width, height, background: opt_str(args, "background"), open: false });
                 let id = node.id().to_owned();
-                let (revision, changed) = apply_ops(db, design, "Create page", vec![Operation::NodeInsert { node }], &self.agent.name)?;
+                let (revision, changed) = apply_ops(db, design, draft, "Create page", vec![Operation::NodeInsert { node }], &self.agent.name)?;
                 Ok(json!({ "pageId": id, "name": name, "revision": revision, "changedNodeIds": changed }))
             }
             "listFramePresets" => Ok(Value::Array(
@@ -201,9 +230,9 @@ impl Ctx<'_> {
                     .collect(),
             )),
             "createFrame" => {
-                branch_unsupported(args)?;
                 let design = str_arg(args, "designId")?;
-                let rec = db.get(design)?;
+                let draft = opt_str(args, "draftId");
+                let (doc, _) = load(db, design, draft)?;
                 let preset = match opt_str(args, "preset") {
                     Some(p) => Some(find_preset(p).ok_or_else(|| ToolError(format!("No frame preset is called `{p}`; call listFramePresets for the names. Nothing was inserted.")))?),
                     None => None,
@@ -212,15 +241,15 @@ impl Ctx<'_> {
                 let height = args.get("height").and_then(Value::as_f64).or(preset.map(|p| p.height)).unwrap_or(NEW_FRAME_SIZE.1);
                 let page = opt_str(args, "pageId").map(str::to_owned);
                 if let Some(p) = &page
-                    && !rec.document.is_page_node(p)
+                    && !doc.is_page_node(p)
                 {
                     return Err(ToolError(format!("`{p}` is not a page of this design; call listPages for page ids. Nothing was inserted.")));
                 }
-                let (fx, fy) = rec.document.free_frame_spot(page.as_deref());
+                let (fx, fy) = doc.free_frame_spot(page.as_deref());
                 let name = opt_str(args, "name").map(str::to_owned).or(preset.map(|p| p.name.to_owned())).unwrap_or_else(|| "Frame".into());
                 let node = frame_node(FrameSpec {
                     parent: page.clone(),
-                    order: rec.document.next_order(page.as_deref()),
+                    order: doc.next_order(page.as_deref()),
                     name: &name,
                     width,
                     height,
@@ -228,7 +257,7 @@ impl Ctx<'_> {
                     top: args.get("top").and_then(Value::as_f64).unwrap_or(fy),
                 });
                 let id = node.id().to_owned();
-                let (revision, changed) = apply_ops(db, design, "Create frame", vec![Operation::NodeInsert { node }], &self.agent.name)?;
+                let (revision, changed) = apply_ops(db, design, draft, "Create frame", vec![Operation::NodeInsert { node }], &self.agent.name)?;
                 Ok(json!({ "frameId": id, "name": name, "width": width, "height": height, "revision": revision, "changedNodeIds": changed }))
             }
             "listComments" => {
@@ -283,8 +312,35 @@ impl Ctx<'_> {
             "listAssets" => Ok(Value::Array(
                 db.assets()?.into_iter().map(|(id, name, media, size)| json!({ "id": id, "name": name, "mediaType": media, "size": size, "url": format!("/api/asset/{id}") })).collect(),
             )),
-            "listBranches" | "createBranch" | "proposeBranch" | "reopenBranch" | "compareBranch" | "applyBranch" | "closeBranch" => {
-                Err(ToolError("Branches are not available in the native Sheet build yet. Work on Main, or save a version from the editor first. Nothing was changed.".into()))
+            "listBranches" => Ok(Value::Array(db.drafts(str_arg(args, "designId")?)?.iter().map(draft_json).collect())),
+            "createBranch" => Ok(draft_json(&db.create_draft(str_arg(args, "designId")?, str_arg(args, "name")?.trim())?)),
+            "proposeBranch" => {
+                let d = db.transition_draft(str_arg(args, "designId")?, str_arg(args, "draftId")?, &[Status::Active], Status::Proposed, Some(opt_str(args, "description").unwrap_or("").trim()))?;
+                Ok(json!({ "id": d.id, "status": d.status.as_str() }))
+            }
+            "reopenBranch" => {
+                let d = db.transition_draft(str_arg(args, "designId")?, str_arg(args, "draftId")?, &[Status::Proposed, Status::Closed], Status::Active, None)?;
+                Ok(json!({ "id": d.id, "status": d.status.as_str() }))
+            }
+            "closeBranch" => {
+                if args.get("confirmed").and_then(Value::as_bool) != Some(true) {
+                    return Err(ToolError("Closing a branch needs confirmed: true, after the user agreed. Nothing was changed.".into()));
+                }
+                let d = db.transition_draft(str_arg(args, "designId")?, str_arg(args, "draftId")?, &[Status::Active, Status::Proposed], Status::Closed, None)?;
+                Ok(json!({ "id": d.id, "status": d.status.as_str() }))
+            }
+            "compareBranch" => {
+                let c = db.compare_draft(str_arg(args, "designId")?, str_arg(args, "draftId")?)?;
+                Ok(json!({ "draft": draft_json(&c.draft), "mainRevision": c.main_revision, "summary": c.summary, "conflicts": c.conflicts, "unresolved": c.unresolved }))
+            }
+            "applyBranch" => {
+                let design = str_arg(args, "designId")?;
+                let rev = |k: &str| args.get(k).and_then(Value::as_i64).ok_or_else(|| ToolError(format!("`{k}` is required: the revision compareBranch reported. Nothing was changed.")));
+                let choices: BTreeMap<String, String> = args.get("resolutions").and_then(|r| serde_json::from_value(r.clone()).ok()).unwrap_or_default();
+                match db.apply_draft(design, str_arg(args, "draftId")?, rev("expectedMainRevision")?, rev("expectedDraftRevision")?, &resolutions(&choices))? {
+                    BranchApply::Applied { revision, version_id, .. } => Ok(json!({ "applied": true, "revision": revision, "versionId": version_id, "unresolved": [] })),
+                    BranchApply::Unresolved { unresolved, conflicts } => Ok(json!({ "applied": false, "unresolved": unresolved, "conflicts": conflicts })),
+                }
             }
             "getWebScreenshot" => Err(ToolError("Screenshots are rendered by the Sheet window, which this server cannot reach yet. Read the document with getWebDocument instead. Nothing was changed.".into())),
             "searchIcons" | "insertIcon" | "styleIcon" | "listShaders" | "insertShader" | "styleShader" => {
@@ -295,8 +351,8 @@ impl Ctx<'_> {
     }
 
     fn apply_web_transaction(&self, args: &Value) -> Out {
-        branch_unsupported(args)?;
         let design = str_arg(args, "designId")?;
+        let draft = opt_str(args, "draftId");
         let expected = args
             .get("expectedRevision")
             .and_then(Value::as_i64)
@@ -307,13 +363,13 @@ impl Ctx<'_> {
             return Err(ToolError("A transaction carries 1 to 2000 operations; nothing was applied.".into()));
         }
         if args.get("dryRun").and_then(Value::as_bool) == Some(true) {
-            let rec = self.db.get(design)?;
-            let result = rec.document.apply(&tx)?;
+            let (doc, revision) = load(self.db, design, draft)?;
+            let result = doc.apply(&tx)?;
             let mut changed: Vec<String> = result.changed.into_iter().collect();
             changed.sort();
-            return Ok(json!({ "applied": false, "dryRun": true, "valid": true, "checked": "syntax and document", "revision": rec.summary.revision, "changedNodeIds": changed }));
+            return Ok(json!({ "applied": false, "dryRun": true, "valid": true, "checked": "syntax and document", "revision": revision, "changedNodeIds": changed }));
         }
-        match self.db.apply(design, expected, &tx, &self.agent.name)? {
+        match apply_target(self.db, design, draft, expected, &tx, &self.agent.name)? {
             Applied::Applied { revision, changed, document, .. } => {
                 let mut out = json!({ "applied": true, "revision": revision, "changedNodeIds": changed });
                 if args.get("verbose").and_then(Value::as_bool) == Some(true) {

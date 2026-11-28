@@ -5,6 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod branches;
+
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,6 +25,7 @@ pub enum DbError {
     Conflict { design: String, expected: i64, actual: i64 },
     NotArchived { design: String },
     Apply { design: String, source: sheet_model::ApplyError },
+    Branch { design: String, detail: String },
 }
 
 impl std::fmt::Display for DbError {
@@ -36,6 +39,7 @@ impl std::fmt::Display for DbError {
             DbError::Conflict { design, expected, actual } => write!(f, "design `{design}` changed elsewhere (revision {actual}, expected {expected}); your change was not saved. Reload and apply it again"),
             DbError::NotArchived { design } => write!(f, "design `{design}` is not archived; archive it before deleting it for good"),
             DbError::Apply { design, source } => write!(f, "design `{design}`: {source}"),
+            DbError::Branch { design, detail } => write!(f, "design `{design}`: {detail}. Nothing was changed"),
         }
     }
 }

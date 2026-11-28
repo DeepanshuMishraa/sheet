@@ -370,3 +370,14 @@ fn sync_rule_order(sheet: &mut StyleSheet) {
     rules.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     sheet.rule_order = rules.into_iter().map(|(_, id)| id).collect();
 }
+
+impl Document {
+    /// Re-derives `roots`, `stylesheetOrder` and each `ruleOrder` from `order` fields.
+    pub fn sync_orders(&mut self) {
+        sync_roots(self);
+        sync_stylesheet_order(self);
+        for sheet in self.stylesheets.values_mut() {
+            sync_rule_order(sheet);
+        }
+    }
+}

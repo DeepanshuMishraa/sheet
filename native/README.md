@@ -40,17 +40,20 @@ opacity layers, clipping, transforms, blur, inline SVG as vector shapes, and ric
 
 Done: opening every stored design, the design browser (search, new, duplicate, archive,
 restore, delete for good), pages, layers tree, selection that goes one level deeper per click,
-moving free-positioned frames, adding frames, inline-style inspector and text editing, undo and
+moving and resizing frames (eight handles, Shift keeps the ratio), adding frames, inline-style
+inspector and text editing, branches (create, switch, edit, apply to Main, close), undo and
 redo through inverses, dark and light themes, agents editing live over MCP with avatars.
 
 MCP tools ported: getUsage, listDesigns, getWebDocument, getWebHTML, getWebCSS,
 applyWebTransaction (dry run, verbose, stale and duplicate handling), exportDesign (html, json),
 createDesign, renameDesign, deleteDesign, listVersions, listPages, createPage,
 listFramePresets, createFrame, listComments, resolveComment, listAgents, finishWork,
-listAssets.
+listAssets, listBranches, createBranch, proposeBranch, reopenBranch, compareBranch,
+applyBranch, closeBranch (with `draftId` on applyWebTransaction, listPages, createPage and
+createFrame).
 
-Not yet: branches (the seven branch tools), icons and shaders (their tools and panels),
+Not yet: icons and shaders (their tools and panels), conflict-by-conflict branch review in the editor,
 screenshots and PNG/JPG export, components and instances (kept intact, not editable),
-resize handles, on-canvas text editing, comments, history, export and assets panels, the
+on-canvas text editing, comments, history, export and assets panels, the
 settings window, images (drawn as placeholders), web fonts bundled as woff2, container
 queries, `display: inline` boxes with padding inside text, and stdio MCP.
