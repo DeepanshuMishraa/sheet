@@ -132,6 +132,14 @@ pub struct Editor {
     pub export_selection: bool,
     /// Text being edited in place on the canvas.
     pub canvas_text: Option<CanvasText>,
+    pub review: Option<Review>,
+}
+
+/// A branch under review before it applies: the comparison and the side picked per conflict.
+#[derive(Clone, Debug)]
+pub struct Review {
+    pub comparison: sheet_db::branches::Comparison,
+    pub picks: BTreeMap<String, sheet_model::merge::Side>,
 }
 
 /// An in-place text edit: the text node, the element whose box it draws in, and the field.
@@ -278,6 +286,7 @@ impl Editor {
             export_scale: 2.0,
             export_selection: false,
             canvas_text: None,
+            review: None,
         };
         ed.sync_shaders();
         ed
@@ -797,20 +806,50 @@ impl Editor {
         }
     }
 
-    /// Merges the open branch into Main, taking the branch's side of every conflict (the
-    /// editor's quick path; agents and review resolve conflict by conflict).
+    /// Applies the branch to Main. With no conflicts it applies at once; otherwise it opens the
+    /// review, and applies once every conflict has a side picked.
     pub fn apply_branch(&mut self, db: &Db) {
         let Some(b) = self.branch.clone() else { return };
-        let outcome = db.compare_draft(&self.design.id, &b.id).and_then(|c| {
-            let picks = c.unresolved.iter().map(|id| (id.clone(), sheet_model::merge::Side::Branch)).collect();
-            db.apply_draft(&self.design.id, &b.id, c.main_revision, b.revision, &picks)
-        });
-        match outcome {
-            Ok(sheet_db::branches::BranchApply::Applied { .. }) => self.switch_branch(db, None),
+        let comparison = match db.compare_draft(&self.design.id, &b.id) {
+            Ok(c) => c,
+            Err(e) => {
+                self.status = Some(e.to_string());
+                return;
+            }
+        };
+        let picks = match &self.review {
+            Some(r) if r.comparison.main_revision == comparison.main_revision && r.comparison.draft.revision == comparison.draft.revision => r.picks.clone(),
+            _ => BTreeMap::new(),
+        };
+        let open: Vec<&String> = comparison.unresolved.iter().filter(|id| !picks.contains_key(*id)).collect();
+        if !open.is_empty() {
+            self.review = Some(Review { comparison, picks });
+            return;
+        }
+        match db.apply_draft(&self.design.id, &b.id, comparison.main_revision, comparison.draft.revision, &picks) {
+            Ok(sheet_db::branches::BranchApply::Applied { .. }) => {
+                self.review = None;
+                self.switch_branch(db, None);
+            }
             Ok(sheet_db::branches::BranchApply::Unresolved { unresolved, .. }) => {
                 self.status = Some(format!("{} conflicts are still open; nothing was applied.", unresolved.len()));
             }
             Err(e) => self.status = Some(e.to_string()),
+        }
+    }
+
+    /// Picks a side for one conflict, or for every conflict at once (`id` = None).
+    pub fn pick_side(&mut self, id: Option<&str>, side: sheet_model::merge::Side) {
+        let Some(r) = self.review.as_mut() else { return };
+        match id {
+            Some(id) => {
+                r.picks.insert(id.to_owned(), side);
+            }
+            None => {
+                for c in &r.comparison.unresolved {
+                    r.picks.insert(c.clone(), side);
+                }
+            }
         }
     }
 
@@ -1413,6 +1452,33 @@ mod tests {
         let was = order(&ed);
         ed.restack(&db, true);
         assert_eq!(order(&ed), was.map(|w| w + 1));
+    }
+
+    #[test]
+    fn a_conflicting_branch_is_reviewed_side_by_side() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 120.0, 80.0, "Card");
+        let frame = ed.selected.clone().unwrap_or_default();
+        ed.create_branch(&db);
+        assert!(ed.branch.is_some());
+        let mut w = BTreeMap::new();
+        w.insert("width".to_owned(), Some("300px".to_owned()));
+        ed.patch_styles(&db, &frame, w, "Wider on the branch");
+        // Main changes the same field meanwhile.
+        let Ok(main) = db.get(&ed.design.id) else { panic!("main") };
+        let mut m = BTreeMap::new();
+        m.insert("width".to_owned(), Some("200px".to_owned()));
+        let tx = Transaction::new("Wider on Main", vec![Operation::NodePatch { id: frame.clone(), patch: NodePatch::Element { tag: None, attributes: BTreeMap::new(), styles: m } }]);
+        assert!(db.apply(&ed.design.id, main.summary.revision, &tx, "agent").is_ok());
+
+        ed.apply_branch(&db);
+        let Some(r) = ed.review.clone() else { panic!("a conflict opens the review: {:?}", ed.status) };
+        assert_eq!(r.comparison.unresolved.len(), 1);
+        assert!(ed.branch.is_some(), "nothing applied yet");
+        ed.pick_side(None, sheet_model::merge::Side::Main);
+        ed.apply_branch(&db);
+        assert!(ed.review.is_none() && ed.branch.is_none(), "{:?}", ed.status);
+        assert_eq!(ed.doc.element(&frame).and_then(|e| e.styles.get("width")).map(String::as_str), Some("200px"));
     }
 
     #[test]

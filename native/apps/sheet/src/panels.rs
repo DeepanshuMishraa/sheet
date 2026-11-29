@@ -193,3 +193,78 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
     body = body.child(actions);
     col().key("export").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body)
 }
+
+fn short_value(v: Option<&serde_json::Value>) -> String {
+    match v {
+        None | Some(serde_json::Value::Null) => "removed".into(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(other) => {
+            let t = other.to_string();
+            if t.chars().count() > 80 { format!("{}…", t.chars().take(79).collect::<String>()) } else { t }
+        }
+    }
+}
+
+/// The branch review: one row per conflict, Main's value against the branch's, a side each.
+pub fn review(t: &Theme, ed: &Editor) -> Option<El> {
+    use sheet_model::merge::Side;
+    let r = ed.review.as_ref()?;
+    let open = r.comparison.unresolved.iter().filter(|id| !r.picks.contains_key(*id)).count();
+    let mut list = col().w_full().gap(8.0);
+    for c in r.comparison.conflicts.iter().filter(|c| r.comparison.unresolved.contains(&c.id)) {
+        let picked = r.picks.get(&c.id).copied();
+        let what = if ed.doc.nodes.contains_key(&c.target_id) { ed.doc.layer_name(&c.target_id) } else { c.target_id.clone() };
+        let side = |key: &str, name: &str, value: String, s: Side| {
+            let id = c.id.clone();
+            col().key(format!("review/{key}/{}", c.id)).grow(1.0).min_w(0.0).gap(4.0).padding(8.0).radius(6.0).focusable(true)
+                .fill(if picked == Some(s) { t.accent.alpha(0.14) } else { t.surface })
+                .border(1.0, if picked == Some(s) { t.accent } else { t.line })
+                .child(label(name, ty::XS, t.muted_fg))
+                .child(label(value, ty::SM, t.ink).wrap().w_full())
+                .on_press(move |a: &mut App| {
+                    if let Some(e) = a.editor_mut() {
+                        e.pick_side(Some(&id), s);
+                    }
+                })
+        };
+        list = list.child(
+            card(t)
+                .child(label(format!("{what} · {}", c.path), ty::XS, t.muted_fg).truncate().w_full())
+                .child(row().w_full().gap(6.0)
+                    .child(side("main", "Main", short_value(c.main.as_ref()), Side::Main))
+                    .child(side("branch", "This branch", short_value(c.draft.as_ref()), Side::Branch))),
+        );
+    }
+    let apply = if open == 0 {
+        primary(t, "review/apply", "Apply to Main").on_press(|a: &mut App| a.with_editor(|e, db| e.apply_branch(db)))
+    } else {
+        ghost(t, "review/apply", format!("{open} left to pick"))
+    };
+    let summary = &r.comparison.summary;
+    Some(
+        el().key("review").absolute(0.0, 0.0).w_full().h_full().fill(Color::BLACK.alpha(0.3)).center().child(
+            col().w(640.0).max_h(620.0).radius(14.0).fill(t.background).border(1.0, t.line).padding(20.0).gap(12.0)
+                .child(label(format!("Apply \"{}\" to Main", r.comparison.draft.name), ty::TITLE, t.ink))
+                .child(label(format!("+{} −{} ~{}. Main and this branch both changed the same things in {} places; pick which to keep.", summary.added, summary.removed, summary.changed, r.comparison.unresolved.len()), ty::SM, t.muted_fg).wrap().w_full())
+                .child(row().gap(6.0)
+                    .child(ghost(t, "review/all-main", "Keep all of Main").on_press(|a: &mut App| {
+                        if let Some(e) = a.editor_mut() {
+                            e.pick_side(None, Side::Main);
+                        }
+                    }))
+                    .child(ghost(t, "review/all-branch", "Take all of the branch").on_press(|a: &mut App| {
+                        if let Some(e) = a.editor_mut() {
+                            e.pick_side(None, Side::Branch);
+                        }
+                    })))
+                .child(col().key("review-list").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list))
+                .child(row().gap(6.0).child(el().grow(1.0))
+                    .child(ghost(t, "review/cancel", "Cancel").on_press(|a: &mut App| {
+                        if let Some(e) = a.editor_mut() {
+                            e.review = None;
+                        }
+                    }))
+                    .child(apply)),
+        ),
+    )
+}

@@ -51,6 +51,7 @@ pub struct Draft {
     pub updated_at: i64,
 }
 
+#[derive(Clone, Debug)]
 pub struct Comparison {
     pub draft: Draft,
     pub main_revision: i64,

@@ -693,6 +693,9 @@ pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
                 })),
         );
     }
+    if let Some(r) = crate::panels::review(t, ed) {
+        center = center.child(r);
+    }
     let center = center.child(el());
     col()
         .w_full()
