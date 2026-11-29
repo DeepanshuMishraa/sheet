@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use rune::{Color, El, ScrollSpec, col, el, row};
 use serde_json::{Value, json};
 
-use crate::icons::icon;
+use crate::icons::{agent_logo, icon};
 use crate::theme::{Accent, Theme, mo, ty};
 use crate::widgets::{Seg, icon_button, kbd, label, modal, primary, secondary, segmented};
 use crate::{App, ThemeChoice};
@@ -307,6 +307,7 @@ fn agents(t: &Theme, app: &App) -> El {
         list.push(
             row().w_full().h(48.0).px(14.0).gap(10.0).items_center()
                 .child(el().size(8.0, 8.0).radius(4.0).fill(if connected == Some(true) { t.success } else { t.input }))
+                .child(agent_logo(agent, 16.0, t.ink))
                 .child(label(agent.label(), ty::MEDIUM, t.ink).grow(1.0))
                 .child(label(status, ty::XS, t.muted_fg))
                 .child(button.on_press(move |s: &mut App| s.connect_agent(agent))),

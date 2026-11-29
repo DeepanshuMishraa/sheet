@@ -111,3 +111,26 @@ pub fn icon(name: &'static str, size: f32, ink: Color) -> El {
     });
     rune::icon(icon, size)
 }
+
+pub fn agent_logo(agent: sheet_setup::Agent, size: f32, ink: Color) -> El {
+    use sheet_setup::Agent;
+
+    static CLAUDE_CODE: Icon = Icon::svg("claude-code", include_str!("../icons/agents/claude-code.svg"));
+    static CODEX: Icon = Icon::svg("codex", include_str!("../icons/agents/codex.svg"));
+    static CURSOR: Icon = Icon::svg("cursor", include_str!("../icons/agents/cursor.svg"));
+    static VS_CODE: Icon = Icon::svg("vscode", include_str!("../icons/agents/vscode.svg"));
+    static GITHUB_COPILOT: Icon = Icon::svg("github-copilot", include_str!("../icons/agents/github-copilot.svg"));
+    static OPEN_CODE: Icon = Icon::svg("opencode", include_str!("../icons/agents/opencode.svg"));
+    static ANTIGRAVITY: Icon = Icon::svg("antigravity", include_str!("../icons/agents/antigravity.svg"));
+
+    let logo = match agent {
+        Agent::ClaudeCode => &CLAUDE_CODE,
+        Agent::Codex => &CODEX,
+        Agent::Cursor => &CURSOR,
+        Agent::VsCode => &VS_CODE,
+        Agent::GithubCopilot => &GITHUB_COPILOT,
+        Agent::OpenCode => &OPEN_CODE,
+        Agent::Antigravity => &ANTIGRAVITY,
+    };
+    rune::icon(logo, size).color(ink)
+}

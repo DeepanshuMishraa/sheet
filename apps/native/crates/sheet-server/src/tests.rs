@@ -3,6 +3,16 @@ use std::net::TcpStream;
 
 use serde_json::{Value, json};
 
+#[test]
+fn presence_distinguishes_vs_code_from_github_copilot() {
+    use crate::AgentKind;
+
+    assert_eq!(AgentKind::from_client("vscode"), AgentKind::VsCode);
+    assert_eq!(AgentKind::from_client("VS Code"), AgentKind::VsCode);
+    assert_eq!(AgentKind::from_client("Visual Studio Code"), AgentKind::VsCode);
+    assert_eq!(AgentKind::from_client("vscode-copilot"), AgentKind::Copilot);
+}
+
 fn post(addr: std::net::SocketAddr, session: Option<&str>, body: &Value) -> (String, Value) {
     let body = body.to_string();
     let mut s = match TcpStream::connect(addr) {

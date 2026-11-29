@@ -14,6 +14,7 @@ pub enum AgentKind {
     Claude,
     Codex,
     Cursor,
+    VsCode,
     Copilot,
     Opencode,
     Antigravity,
@@ -29,8 +30,10 @@ impl AgentKind {
             AgentKind::Codex
         } else if n.contains("cursor") {
             AgentKind::Cursor
-        } else if n.contains("copilot") || n.contains("vscode") {
+        } else if n.contains("copilot") {
             AgentKind::Copilot
+        } else if n.contains("vscode") || n.contains("vs code") || n.contains("visual studio code") {
+            AgentKind::VsCode
         } else if n.contains("opencode") {
             AgentKind::Opencode
         } else if n.contains("antigravity") || n.contains("gemini") {
@@ -45,6 +48,7 @@ impl AgentKind {
             AgentKind::Claude => "Claude",
             AgentKind::Codex => "Codex",
             AgentKind::Cursor => "Cursor",
+            AgentKind::VsCode => "VS Code",
             AgentKind::Copilot => "Copilot",
             AgentKind::Opencode => "OpenCode",
             AgentKind::Antigravity => "Antigravity",

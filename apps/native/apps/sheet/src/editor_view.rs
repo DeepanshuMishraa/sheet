@@ -5,10 +5,12 @@
 use rune::{Color, Cursor, Cx, Drag, El, GrowthSpec, MagnifyEvent, Phase, PointerButton, ScrollSpec, Tx, WheelEvent, col, el, memo, row, text_input};
 use sheet_model::pages::DropZone;
 use sheet_model::{Node, NodeId};
+use sheet_server::AgentKind;
+use sheet_setup::Agent;
 
 use crate::App;
 use crate::editor::{Editor, Gesture, LeftTab, RightTab, Tool};
-use crate::icons::icon;
+use crate::icons::{agent_logo, icon};
 use crate::menu::{Item, Menu};
 use crate::theme::{Theme, mo, ty};
 use crate::widgets::{Notice, Seg, card, chevron, divider, empty, field_input, floating, ghost, icon_button, label, modal, primary, section, segmented, toast, tool, vdivider, vibrant};
@@ -40,22 +42,26 @@ fn titlebar(t: &Theme, s: &App, ed: &Editor, leading: f32) -> El {
             s.open_menu(m);
         });
     // One avatar per agent in this design.
-    let mut agents = row().gap(-6.0).items_center();
+    let mut agents = row().gap(-4.0).items_center();
     for a in &ed.agents {
-        let tint = match a.agent.kind {
-            sheet_server::AgentKind::Claude => rune::color::hex("#d97757"),
-            sheet_server::AgentKind::Codex => rune::color::hex("#10a37f"),
-            sheet_server::AgentKind::Cursor => rune::color::hex("#3b82f6"),
-            _ => rune::color::hex("#8b5cf6"),
-        }
-        .unwrap_or(t.accent);
-        let initial: String = a.agent.name.chars().take(1).collect();
+        let agent = match a.agent.kind {
+            AgentKind::Claude => Some(Agent::ClaudeCode),
+            AgentKind::Codex => Some(Agent::Codex),
+            AgentKind::Cursor => Some(Agent::Cursor),
+            AgentKind::VsCode => Some(Agent::VsCode),
+            AgentKind::Copilot => Some(Agent::GithubCopilot),
+            AgentKind::Opencode => Some(Agent::OpenCode),
+            AgentKind::Antigravity => Some(Agent::Antigravity),
+            AgentKind::Other => None,
+        };
+        let logo = agent.map_or_else(|| icon("bot", 14.0, t.ink), |agent| agent_logo(agent, 14.0, t.ink));
         agents = agents.child(
-            el().size(24.0, 24.0).radius(12.0).fill(tint).border(2.0, t.background).center()
+            el().key(format!("presence/{}", a.agent.session))
+                .size(24.0, 24.0).radius(12.0).fill(t.well).border(2.0, t.background).center()
                 .help(format!("{} — {}", a.agent.name, a.tool))
                 .transition(rune::Transition::scale(0.9).combined(rune::Transition::opacity()))
                 .transition_motion(mo::ENTER, mo::EXIT)
-                .child(label(initial, ty::XS, Color::WHITE)),
+                .child(logo),
         );
     }
     row()
