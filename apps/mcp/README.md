@@ -4,18 +4,16 @@ The Sheet local server. One Bun process serves everything over SQLite:
 
 | Route | Purpose |
 |-------|---------|
-| `POST` `/mcp` | MCP JSON-RPC (Streamable HTTP), all 35 tools, no auth |
+| `POST` `/mcp` | `410`: MCP moved to the native server |
 | `/api/rpc/*` | oRPC router for the desktop editor |
 | `/api/asset/:id` | Image bytes from the asset table |
 | `/api/handoff/:token` | Agent handoff payloads (+ `/asset/:id`) |
 | `/api/canvas-events` | Live canvas/branch/agent events over SSE |
 | `GET` `/ready`, `/health` | Liveness |
 
-Tools execute in-process through the canonical `createSheetToolExecutor`
-from `@sheet/rpc/mcp-server` — the same Canvas engine, branch/history
-persistence, exporter, screenshot renderer, and asset handling the editor
-uses. There is exactly one implementation of Sheet's document semantics,
-one user (`local`), no accounts, no meters.
+MCP is no longer served here. The native server (`native/crates/sheet-server`)
+has every tool over HTTP on `127.0.0.1:4100` and over stdio; see
+`native/README.md`. This process keeps the TS editor's API.
 
 ## Run
 
@@ -23,21 +21,12 @@ one user (`local`), no accounts, no meters.
 bun run dev              # server on :4100 (SHEET_MCP_PORT)
 ```
 
-Point any MCP client at `http://127.0.0.1:4100/mcp`:
-
-```sh
-claude mcp add --transport http sheet http://127.0.0.1:4100/mcp
-```
-
-Stdio mode for clients that spawn a process:
-
-```sh
-bun run dev:stdio
-```
+For agents, run the native app or `cargo run -p sheet-server --bin sheet-mcp`
+(`--stdio` for clients that spawn a process).
 
 Environment: `SHEET_SQLITE_PATH` (default `./data/sheet.db`,
 `:memory:` for tests), `SHEET_HANDOFF_SECRET` (handoffs only),
-`REDIS_URL` (optional rate-limit counters, else in-memory).
+`REDIS_URL` (optional realtime fan-out).
 
 Compile a self-contained sidecar binary for the desktop app:
 

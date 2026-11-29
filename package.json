@@ -17,7 +17,7 @@
     "dev": "bun run scripts/dev.ts",
     "dev:web": "bun run scripts/dev.ts --web",
     "dev:desktop": "bun run --cwd apps/desktop dev",
-    "dev:stdio": "bun run --cwd apps/mcp dev:stdio",
+    "dev:stdio": "cargo run --manifest-path native/Cargo.toml -p sheet-server --bin sheet-mcp -- --stdio",
     "build:desktop": "bun run --cwd apps/desktop build",
     "build:server": "bun run --cwd apps/mcp build:server",
     "check:desktop": "bun run --cwd apps/desktop check",
@@ -28,8 +28,7 @@
     "db:generate": "bun run --cwd packages/db generate",
     "db:migrate": "bun run --cwd packages/db migrate",
     "db:studio": "bun run --cwd packages/db studio",
-    "assets:backfill-urls": "bun run --cwd packages/rpc backfill-asset-urls",
-    "mcp:tools": "bun run --cwd packages/rpc dump-mcp-tools"
+    "assets:backfill-urls": "bun run --cwd packages/rpc backfill-asset-urls"
   },
   "trustedDependencies": [
     "esbuild",

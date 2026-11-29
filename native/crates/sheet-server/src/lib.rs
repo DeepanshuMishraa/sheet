@@ -49,18 +49,43 @@ struct Shared {
     tools: Value,
 }
 
+impl Shared {
+    fn new(db_path: PathBuf, presence: Presence) -> Shared {
+        Shared { db_path, presence, sessions: Mutex::new(HashMap::new()), tools: serde_json::from_str(TOOLS_JSON).unwrap_or(Value::Array(Vec::new())) }
+    }
+}
+
+/// MCP over stdio: one JSON-RPC message per line in, one reply per line out. One process
+/// serves one client, so the session `initialize` opens is the process's for good.
+pub fn serve_stdio(db_path: PathBuf, presence: Presence, input: impl std::io::BufRead, mut output: impl std::io::Write) -> Result<(), ServeError> {
+    let db = Db::open(&db_path).map_err(ServeError::Db)?;
+    let shared = Shared::new(db_path, presence);
+    let mut session: Option<String> = None;
+    for line in input.lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (_, reply, opened) = mcp(&shared, &db, &line, session.clone());
+        if opened.is_some() {
+            session = opened;
+        }
+        if let Some(reply) = reply {
+            if writeln!(output, "{reply}").and_then(|_| output.flush()).is_err() {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Starts the server on its own threads; returns the bound address.
 pub fn spawn(addr: &str, db_path: PathBuf, presence: Presence) -> Result<SocketAddr, ServeError> {
     // Open once up front so a bad path fails here, not on the first request.
     Db::open(&db_path).map_err(ServeError::Db)?;
     let server = Server::http(addr).map_err(|e| ServeError::Bind { addr: addr.into(), detail: e.to_string() })?;
     let bound = server.server_addr().to_ip().ok_or_else(|| ServeError::Bind { addr: addr.into(), detail: "not an IP socket".into() })?;
-    let shared = Arc::new(Shared {
-        db_path,
-        presence,
-        sessions: Mutex::new(HashMap::new()),
-        tools: serde_json::from_str(TOOLS_JSON).unwrap_or(Value::Array(Vec::new())),
-    });
+    let shared = Arc::new(Shared::new(db_path, presence));
     let server = Arc::new(server);
     for _ in 0..4 {
         let server = server.clone();

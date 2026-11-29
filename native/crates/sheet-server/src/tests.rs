@@ -218,3 +218,28 @@ fn shaders_list_insert_restyle_and_render() {
     let colours: std::collections::HashSet<[u8; 3]> = img.pixels().map(|p| [p.0[0] / 32, p.0[1] / 32, p.0[2] / 32]).collect();
     assert!(colours.len() > 3, "a swirl has bands of colour, got {colours:?}");
 }
+
+#[test]
+fn stdio_keeps_one_session_and_answers_line_by_line() {
+    let dir = std::env::temp_dir().join(sheet_model::new_id("sheet-test"));
+    let _ = std::fs::create_dir_all(&dir);
+    let input = [
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": "claude-code" }, "capabilities": {} } }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "createDesign", "arguments": { "name": "Over stdio" } } }),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "listAgents", "arguments": { "designId": "x" } } }),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let mut out = Vec::new();
+    let served = crate::serve_stdio(dir.join("sheet.db"), crate::Presence::default(), input.as_bytes(), &mut out);
+    assert!(served.is_ok());
+    let replies: Vec<Value> = String::from_utf8_lossy(&out).lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    assert_eq!(replies.len(), 3, "the notification gets no reply");
+    assert_eq!(replies[0].pointer("/result/serverInfo/name"), Some(&json!("sheet")));
+    assert_eq!(replies[1].pointer("/result/isError"), Some(&json!(false)), "{}", replies[1]);
+    let you: Value = serde_json::from_str(replies[2].pointer("/result/content/0/text").and_then(Value::as_str).unwrap_or("{}")).unwrap_or(Value::Null);
+    assert_eq!(you["you"], json!("Claude"), "the session from initialize names the agent: {you}");
+}

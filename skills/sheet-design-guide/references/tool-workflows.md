@@ -1,7 +1,7 @@
 # Sheet MCP tool workflows
 
 Select tools, preserve the target, and finish safely. Grounded in
-`packages/rpc/src/mcp-server.ts` and `apps/mcp/src/tools.json`.
+`native/crates/sheet-server/src/tools.rs` and `native/crates/sheet-server/src/tools.json`.
 
 ## Contents
 

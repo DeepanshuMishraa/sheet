@@ -7,16 +7,14 @@
     "./*": "./src/*.ts"
   },
   "scripts": {
-    "backfill-asset-urls": "bun run scripts/backfill-asset-urls.ts",
-    "dump-mcp-tools": "bun run scripts/dump-mcp-tools.ts"
+    "backfill-asset-urls": "bun run scripts/backfill-asset-urls.ts"
   },
   "dependencies": {
+    "@orpc/client": "^1.14.8",
+    "@orpc/server": "^1.14.8",
     "@sheet/canvas": "workspace:*",
     "@sheet/db": "workspace:*",
     "@sheet/platform": "workspace:*",
-    "@modelcontextprotocol/sdk": "^1.21.0",
-    "@orpc/client": "^1.14.8",
-    "@orpc/server": "^1.14.8",
     "drizzle-orm": "catalog:",
     "playwright-core": "^1.61.1",
     "zod": "catalog:"

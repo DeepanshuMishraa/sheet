@@ -34,13 +34,14 @@ packages/realtime Realtime wire protocol plus the in-process local event bus (`@
 
 ### Local server (`apps/mcp`)
 
-One Bun process is the whole backend, and the only backend there is. With
-`SHEET_SQLITE_PATH` set (default `./data/sheet.db`) it serves MCP
-(`POST /mcp`, all 34 tools, no auth), the oRPC API the editor talks to
+One Bun process is the TS editor's backend. With
+`SHEET_SQLITE_PATH` set (default `./data/sheet.db`) it serves the oRPC API the editor talks to
 (`/api/rpc/*`), assets (`/api/asset/:id`), handoffs (`/api/handoff/*`), and
 the live event stream (`/api/canvas-events`, SSE over the in-process bus).
 `GET /ready` is the health check. `bun run build:server` compiles it to a
-self-contained sidecar binary the desktop app spawns on startup.
+self-contained sidecar binary the desktop app spawns on startup. `POST /mcp`
+answers `410`: MCP (all 34 tools, HTTP and stdio) is the native server in
+`native/crates/sheet-server` (see `native/README.md`).
 
 ### `packages/ui` (`@sheet/ui`)
 
@@ -142,15 +143,14 @@ user (`localProcedure` in `procedures.ts`).
 The client is `@sheet/rpc/client` (`orpc`). It imports `appRouter` as a
 type only, so no server implementation follows it into the bundle.
 
-### Local server (`apps/mcp` — the `/mcp` half is in `handler.ts`)
+### MCP (native)
 
-The same Bun process from the section above. `handler.ts` owns MCP transport
-concerns only — rate limiting and stateless Streamable HTTP (`stdio.ts` is
-the local stdio adapter) — and executes every tool call in-process through
-`src/executor.ts`, i.e. the same `createSheetToolExecutor` from
-`@sheet/rpc/mcp-server` the editor path uses: CanvasEngine validation,
-persistence, exports, screenshots, and asset handling, with realtime
-publishing onto the local bus so the open editor updates live.
+MCP lives in `native/crates/sheet-server`: Streamable HTTP on `127.0.0.1:4100`
+(started by the native app, or `cargo run -p sheet-server --bin sheet-mcp`) and
+stdio (`sheet-mcp --stdio`, `bun run dev:stdio`). It runs every tool against the
+same SQLite file; screenshots and PNG/JPG exports render offscreen with Rune
+(`native/crates/sheet-render`). `apps/mcp/src/handler.ts` only answers health
+checks and points `/mcp` callers there.
 
 ### `apps/desktop`
 
@@ -218,7 +218,7 @@ Root scripts (from repo root; env loaded from `.env` where needed):
 | `bun install` | Install pinned Bun workspace deps |
 | `bun run dev` | Local server on `:4100` (oRPC + MCP + SSE) |
 | `bun run dev:desktop` | Desktop app: Vite on `:1421`, host on `:4300`, window opens |
-| `bun run dev:stdio` | MCP stdio adapter |
+| `bun run dev:stdio` | Native MCP over stdio (`sheet-mcp --stdio`) |
 | `bun run build:server` | Compile the local server to a sidecar binary |
 | `bun run build:desktop` | Desktop interface → `apps/desktop/dist/app`, then the app bundle |
 | `bun run check:desktop` | `cargo check` on the desktop host + `tsc` on its interface |
@@ -231,7 +231,7 @@ Root scripts (from repo root; env loaded from `.env` where needed):
 | `bun run canvas:repair-layout` | Layout repair utility (`packages/rpc`) |
 | `bun run assets:backfill-urls` | Rewrite `/api/asset/…` references to the public bucket URL (dry run without `--apply`) |
 
-MCP local: `bun run dev` (or `bun run dev:stdio`).
+MCP local: the native app or `cargo run -p sheet-server --bin sheet-mcp` (or `bun run dev:stdio`).
 
 **Always** use `bun run test` so Vitest loads `vitest.setup.ts` for DOM globals
 (plus an in-memory SQLite database).
@@ -326,7 +326,7 @@ Keep MCP tools and handoff consumers aligned on the shared `@sheet/agent` vocabu
 
 `createPage` · `insertNodes` · `insertIcon` · `patchNodes` · `moveNodes` · `deleteNodes` · `readNode` · `readTree` · `searchNodes` · `searchIcons` · `createComponent` · `createInstance` · `setTokens` · `setAnimations` · `animateNodes` · `viewNode` · `viewPage` · `viewCanvas`
 
-Implementation: `packages/agent/src/canvas-tools.ts`, canonical MCP execution in `packages/rpc/src/mcp-server.ts`, and local transport in `apps/mcp/src/`.
+Implementation: `native/crates/sheet-server/src/tools.rs` (tool manifest in `tools.json` beside it).
 
 ### Realtime
 
@@ -341,47 +341,14 @@ One process, one bus, no gate.
   invalidations, branch changes, and agent activity, filtered by design and
   branch. Presence posts to `/api/canvas-presence` are accepted and ignored —
   one user has no peers.
-- **Several agents at once.** Each MCP session is one agent. HTTP `initialize`
-  reads `clientInfo.name` and answers with an `Mcp-Session-Id` the client
-  echoes on every call (`apps/mcp/src/agent-sessions.ts`); stdio is one
-  process per client. `AgentIdentity` (`@sheet/rpc/mcp-agent-identity`) maps
-  the name to a kind (`claude`, `codex`, `cursor`, `copilot`, `opencode`,
-  `antigravity`, `other`). Every `agent.activity` carries that agent, and the
-  editor keeps one entry per agent: an app-icon avatar in the top bar and a
-  cursor that glides to the node it works on (`agent-presence.tsx`). The
-  server remembers the latest activity per agent per room
-  (`mcp-agent-activity.ts`), and agents learn about each other without asking:
-  `initialize` sends the rules (`AGENT_COLLABORATION_INSTRUCTIONS`),
-  `listDesigns` lists the agents in each design, and every design-scoped tool
-  result ends with a note while another agent is there ("just joined" the
-  first time, a reminder after, a warning when a write crossed its nodes).
-  Agents stay off each other's nodes and ask the user when their work
-  overlaps. `listAgents` is the optional full view; a new tab is sent the
-  agents already working.
+- **Several agents at once.** Each MCP session is one agent; the native server
+  keeps sessions and presence (`native/crates/sheet-server/src/presence.rs`),
+  sends the collaboration rules on `initialize`, and notes other agents in
+  every design-scoped result. The native editor shows them as avatars.
 - Server-side publishers (oRPC, MCP tools) call the same
   `@sheet/db/canvas-realtime` functions as before. Those emit onto the local
   bus first, then try the ingest URL and Redis exactly as before; either may
   be unconfigured, in which case the bus is the whole transport.
-
-Env: `REDIS_URL` for the local server's rate-limit counters (in-memory
-fallback when unset). Keys are prefixed `ratelimit:`.
-
-### Rate limiting
-
-`apps/mcp/src/rate-limit` counts the `mcp` / `mcp-address` / `mcp-anonymous`
-buckets in Redis (`EVAL`) or in this process's memory when Redis is unset or
-unreachable — with a cooldown, so an outage never adds a connect timeout to
-a request.
-
-Count callers by address (`callerIdentity`). **Never key a limit on the
-left-most `x-forwarded-for` entry.** Proxies append to that header rather
-than replace it, so the front of the chain is whatever the caller sent, and
-a caller who varies it gets a fresh bucket per request.
-
-Check before the expensive work — design access, bucket
-reads — not after.
-Limits are sized from what the editor actually sends at its busiest; a limit
-that trips during ordinary work is worse than none.
 
 ### Persistence & legacy compatibility
 
@@ -500,15 +467,14 @@ History uses Conventional Commits with scopes when useful:
 | Client sync / runtime | `packages/editor/src/lib/canvas-*.ts` |
 | API procedures | One module per namespace in `packages/rpc/src/` (`canvas-procedures.ts`, `branches.ts`, `versions.ts`, …); `router.ts` only assembles them, and the local user lives in `procedures.ts` |
 | Shared MCP canvas tools / layout repair | `packages/agent/src/` |
-| MCP tools / transport | `packages/rpc/src/mcp-server.ts` / `apps/mcp/src/` |
-| Direct MCP execution backend | `apps/mcp/src/executor.ts` (local server in `local.ts`) |
+| MCP tools / transport | `native/crates/sheet-server/src/` |
 | Realtime transport, rooms, presence | Local event bus (`packages/realtime/src/local-bus.ts`, served as SSE by the local server) |
 | Schema / migrations | `packages/db/src/schema.ts` → `db:generate` |
 | Pages, Page 1, open versus bounded pages, page name and colour | `packages/canvas/src/web-pages.ts` (+ `page.setName` / `page.setStage` in `web-model.ts`) |
 | Frames, frame size list, where the next frame goes | `packages/canvas/src/web-frames.ts`; panel in `packages/editor/src/components/frame-presets-panel.tsx` |
 | Shaders and the Shaders gallery | `packages/canvas/src/web-shaders.ts`; gallery in `packages/editor/src/components/shader-panel.tsx` |
 | Settings window, menu bar, accent colours | `packages/shell/src/components/settings-window.tsx`, `packages/shell/src/lib/accent.ts`, `apps/desktop/src-tauri/src/main.rs` |
-| MCP tool manifest | `bun run mcp:tools` regenerates `apps/mcp/src/tools.json` from `mcp-server.ts`; run it after changing any tool |
+| MCP tool manifest | `native/crates/sheet-server/src/tools.json` (served by `tools/list`) |
 | Agent skill (`sheet-design-guide`) | `skills/sheet-design-guide/`; copy changes to `~/.agents/skills` and `~/.claude/skills` |
 
 ---
