@@ -330,6 +330,68 @@ impl Db {
         Ok(id)
     }
 
+    /// Saves `doc` as a named version of Main, counting what changed since the last one.
+    /// Returns `None` when nothing changed and `skip_unchanged` asks to skip it.
+    pub fn commit_version(&self, design: &str, message: &str, doc: &Document, skip_unchanged: bool) -> Result<Option<VersionSummary>, DbError> {
+        let message = message.trim();
+        if message.is_empty() || message.chars().count() > 200 {
+            return Err(DbError::Invalid("A version needs a name of 1 to 200 characters. Nothing was saved.".into()));
+        }
+        let latest: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT canvas_document FROM design_version WHERE design_id = ?1 AND user_id = ?2 AND draft_id IS NULL AND canvas_document IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 1",
+                params![design, LOCAL_USER],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql("read latest version"))?;
+        let previous = match latest {
+            Some(json) => Document::parse(&json).map_err(|source| DbError::Document { design: design.into(), source })?,
+            None => Document::empty(doc.id.clone(), doc.name.clone(), 0.0),
+        };
+        let diff = previous.diff(doc);
+        if skip_unchanged && diff.is_empty() {
+            return Ok(None);
+        }
+        let id = sheet_model::new_id("version");
+        let at = now_ms();
+        self.conn
+            .execute(
+                "INSERT INTO design_version (id, design_id, draft_id, user_id, message, shapes, pages, canvas_version, canvas_document, added, removed, changed, created_at) VALUES (?1, ?2, NULL, ?3, ?4, '[]', '[]', 3, ?5, ?6, ?7, ?8, ?9)",
+                params![id, design, LOCAL_USER, message, doc.to_json(), diff.added, diff.removed, diff.changed, at],
+            )
+            .map_err(sql("save version"))?;
+        Ok(Some(VersionSummary { id, message: message.to_owned(), created_at: at, added: diff.added, removed: diff.removed, changed: diff.changed }))
+    }
+
+    /// Puts version `version`'s document back on Main, if Main is still at `expected`.
+    pub fn restore_version(&self, design: &str, version: &str, expected: i64) -> Result<(i64, Document), DbError> {
+        let doc = self.version_document(version)?;
+        let revision = self.save(design, &doc, expected)?;
+        Ok((revision, doc))
+    }
+
+    pub fn create_comment(&self, design: &str, node_id: &str, node_label: &str, body: &str) -> Result<Comment, DbError> {
+        let body = body.trim();
+        if body.is_empty() || body.chars().count() > 2000 {
+            return Err(DbError::Invalid("A comment needs 1 to 2000 characters. Nothing was saved.".into()));
+        }
+        let c = Comment { id: sheet_model::new_id("comment"), node_id: node_id.into(), node_label: node_label.into(), body: body.into(), author: "user".into(), resolved_at: None, created_at: now_ms() };
+        self.conn
+            .execute(
+                "INSERT INTO design_comment (id, design_id, user_id, node_id, node_label, body, author, resolved_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?8)",
+                params![c.id, design, LOCAL_USER, c.node_id, c.node_label, c.body, c.author, c.created_at],
+            )
+            .map_err(sql("save comment"))?;
+        Ok(c)
+    }
+
+    pub fn delete_comment(&self, design: &str, comment: &str) -> Result<(), DbError> {
+        self.conn.execute("DELETE FROM design_comment WHERE id = ?1 AND design_id = ?2 AND user_id = ?3", params![comment, design, LOCAL_USER]).map_err(sql("delete comment"))?;
+        Ok(())
+    }
+
     pub fn version_document(&self, version: &str) -> Result<Document, DbError> {
         let json: Option<Option<String>> = self
             .conn
@@ -476,5 +538,38 @@ mod tests {
         assert_eq!(db.list(Listing::Active).map(|l| l.len()).ok(), Some(0));
         assert_eq!(db.list(Listing::Archived).map(|l| l.len()).ok(), Some(1));
         assert!(db.delete(&d.id).is_ok());
+    }
+
+    #[test]
+    fn versions_count_changes_skip_repeats_and_restore() {
+        let Ok(db) = Db::in_memory() else { panic!("db opens") };
+        let Ok(d) = db.create("Card") else { panic!("create") };
+        let Ok(rec) = db.get(&d.id) else { panic!("get") };
+        let mut doc = rec.document.clone();
+        let node = sheet_model::Node::Element(sheet_model::ElementNode { id: "a".into(), parent_id: None, order: 1.0, namespace: sheet_model::Namespace::Html, tag: "div".into(), attributes: Default::default(), styles: Default::default() });
+        doc.nodes.insert("a".into(), node);
+        doc.sync_orders();
+        let Ok(rev) = db.save(&d.id, &doc, rec.summary.revision) else { panic!("save") };
+        let Ok(Some(v)) = db.commit_version(&d.id, "First", &doc, true) else { panic!("commit") };
+        assert_eq!((v.added, v.removed, v.changed), (1, 0, 0));
+        assert!(matches!(db.commit_version(&d.id, "Again", &doc, true), Ok(None)), "unchanged is skipped");
+        assert!(db.commit_version(&d.id, "  ", &doc, false).is_err());
+        let Ok(rev2) = db.save(&d.id, &rec.document, rev) else { panic!("save") };
+        let Ok((rev3, back)) = db.restore_version(&d.id, &v.id, rev2) else { panic!("restore") };
+        assert_eq!(rev3, rev2 + 1);
+        assert!(back.nodes.contains_key("a"));
+        assert!(db.restore_version(&d.id, &v.id, rev2).is_err(), "a stale revision is refused");
+    }
+
+    #[test]
+    fn comments_create_resolve_delete() {
+        let Ok(db) = Db::in_memory() else { panic!("db opens") };
+        let Ok(d) = db.create("Card") else { panic!("create") };
+        let Ok(c) = db.create_comment(&d.id, "n1", "Button", "Make it bigger") else { panic!("comment") };
+        assert!(db.create_comment(&d.id, "n1", "Button", "").is_err());
+        assert!(db.set_comment_resolved(&d.id, &c.id, true).is_ok());
+        assert!(db.comments(&d.id).is_ok_and(|l| l.len() == 1 && l[0].resolved_at.is_some()));
+        assert!(db.delete_comment(&d.id, &c.id).is_ok());
+        assert!(db.comments(&d.id).is_ok_and(|l| l.is_empty()));
     }
 }

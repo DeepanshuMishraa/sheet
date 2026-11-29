@@ -76,16 +76,7 @@ pub fn field_input(t: &Theme, input: El, key: &str) -> El {
         .child(input)
 }
 
-pub fn section(t: &Theme, title: &str) -> El {
-    row().h(32.0).px(12.0).items_center().w_full().child(label(title, ty::LABEL, t.ink))
-}
-
-/// A disclosure chevron: pointing down when `open`, right when not.
 pub fn chevron(open: bool, c: Color) -> El {
     let d = if open { "M2.5 4 L5 6.5 L7.5 4" } else { "M4 2.5 L6.5 5 L4 7.5" };
     el().size(10.0, 10.0).shape(rune::Shape::new().view_box(10.0, 10.0).stroke_svg(d, 1.3, rune::LineCap::Round, c))
-}
-
-pub fn divider(t: &Theme) -> El {
-    el().h(1.0).w_full().fill(t.line)
 }

@@ -106,11 +106,6 @@ import { useRegisterCommands, type AppCommand } from '../lib/command-registry'
 import { Sound } from '@sheet/ui/sound'
 import { useDesignComments } from '../lib/use-comments'
 import { CommentPin, CommentThread, CommentsList } from './comments'
-import { ExportMenu } from './export-menu'
-import { CopyImageButton } from './copy-image-button'
-import { captureImage } from '../lib/capture-client'
-import { copyImage } from '../lib/copy-image'
-import { compileWebStandaloneHtml } from '@sheet/canvas/web-export'
 import { orpc } from '@sheet/rpc/client'
 import {
   Dialog,
@@ -3565,17 +3560,6 @@ export function WebCanvasEditor({
     }
   }, [deleteSelected, fitToView, insertElement, insertPenPath, nudgeSelected, redoLast, select, setNextCamera, shortcutConfig, toggleFocusMode, undo, wrapInFlex])
 
-  /**
-   * Copy the selected layer as a PNG. It renders the live document, not the saved
-   * one, so an edit made a moment ago is in the picture, and it uses the renderer
-   * Export uses, so the image matches what Export would give for that layer.
-   */
-  const copySelectionImage = useCallback(async () => {
-    const id = selectedRef.current
-    if (!id || !documentRef.current.nodes[id]) throw new Error('Select something on the canvas first')
-    const html = compileWebStandaloneHtml(documentRef.current, { title: documentRef.current.name })
-    await copyImage(captureImage({ html, rootId: id }))
-  }, [])
 
   // What the palette (⌘K / Ctrl+K) can do while this file is open.
   const paletteCommands = useMemo<AppCommand[]>(() => [
@@ -3763,12 +3747,6 @@ export function WebCanvasEditor({
           ) : null}
         </div>
       ) : null}
-      <CopyImageButton
-        enabled={selectedId !== null && !pageSelected && document.nodes[selectedId] !== undefined}
-        onCopy={copySelectionImage}
-        onError={setNotice}
-      />
-      <ExportMenu designId={designId} draftId={draftId} onError={setNotice} />
     </>
   )
 

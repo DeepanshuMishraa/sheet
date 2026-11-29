@@ -118,6 +118,18 @@ pub struct Editor {
     pub images: sheet_render::Images,
     pub images_seen: u64,
     pub assets: Vec<AssetItem>,
+    pub right: RightTab,
+    pub versions: Vec<sheet_db::VersionSummary>,
+    pub version_name: TextEdit,
+    /// A version whose Restore was pressed once; the second press restores.
+    pub confirm_restore: Option<String>,
+    pub comments: Vec<sheet_db::Comment>,
+    pub comment_draft: TextEdit,
+    pub show_resolved: bool,
+    pub export_format: ExportFormat,
+    pub export_scale: f32,
+    /// Export the selection alone (else the page).
+    pub export_selection: bool,
 }
 
 /// A gallery tile's size in px.
@@ -130,6 +142,51 @@ pub enum LeftTab {
     Assets,
     Icons,
     Shaders,
+}
+
+/// The right panel's tabs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RightTab {
+    Design,
+    Comments,
+    History,
+    Export,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportFormat {
+    Png,
+    Jpg,
+    Html,
+    Json,
+}
+
+impl ExportFormat {
+    pub const ALL: [ExportFormat; 4] = [ExportFormat::Png, ExportFormat::Jpg, ExportFormat::Html, ExportFormat::Json];
+
+    pub fn ext(self) -> &'static str {
+        match self {
+            ExportFormat::Png => "png",
+            ExportFormat::Jpg => "jpg",
+            ExportFormat::Html => "html",
+            ExportFormat::Json => "json",
+        }
+    }
+}
+
+/// A file name from a design name, as the TS export names its downloads.
+pub fn slug(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let s: String = out.trim_matches('-').chars().take(60).collect();
+    let s = s.trim_end_matches('-').to_owned();
+    if s.is_empty() { "design".into() } else { s }
 }
 
 /// An uploaded image in the Assets tab.
@@ -200,6 +257,16 @@ impl Editor {
             images_seen: images.generation(),
             images,
             assets: Vec::new(),
+            right: RightTab::Design,
+            versions: Vec::new(),
+            version_name: TextEdit::new(""),
+            confirm_restore: None,
+            comments: Vec::new(),
+            comment_draft: TextEdit::new(""),
+            show_resolved: false,
+            export_format: ExportFormat::Png,
+            export_scale: 2.0,
+            export_selection: false,
         };
         ed.sync_shaders();
         ed
@@ -226,6 +293,118 @@ impl Editor {
     pub fn set_left(&mut self, tab: LeftTab) {
         self.left = tab;
         self.sync_shaders();
+    }
+
+    pub fn set_right(&mut self, db: &Db, tab: RightTab) {
+        self.right = tab;
+        self.confirm_restore = None;
+        match tab {
+            RightTab::Comments => self.refresh_comments(db),
+            RightTab::History => self.refresh_versions(db),
+            _ => {}
+        }
+    }
+
+    pub fn refresh_versions(&mut self, db: &Db) {
+        match db.versions(&self.design.id) {
+            Ok(v) => self.versions = v,
+            Err(e) => self.status = Some(e.to_string()),
+        }
+    }
+
+    /// Saves the current document as a named version of Main.
+    pub fn save_version(&mut self, db: &Db) {
+        if self.branch.is_some() {
+            self.status = Some("Versions are kept for Main. Apply this branch to Main, then save a version there.".into());
+            return;
+        }
+        let name = self.version_name.text.trim().to_owned();
+        let name = if name.is_empty() { format!("Version {}", self.versions.len() + 1) } else { name };
+        match db.commit_version(&self.design.id, &name, &self.doc, true) {
+            Ok(Some(_)) => {
+                self.version_name = TextEdit::new("");
+                self.status = None;
+            }
+            Ok(None) => self.status = Some("Nothing changed since the last version, so none was saved.".into()),
+            Err(e) => self.status = Some(e.to_string()),
+        }
+        self.refresh_versions(db);
+    }
+
+    /// Restores a version onto Main (the second press; the first asks to confirm).
+    pub fn restore_version(&mut self, db: &Db, id: &str) {
+        if self.confirm_restore.as_deref() != Some(id) {
+            self.confirm_restore = Some(id.to_owned());
+            return;
+        }
+        self.confirm_restore = None;
+        if self.branch.is_some() {
+            self.switch_branch(db, None);
+        }
+        match db.restore_version(&self.design.id, id, self.design.revision) {
+            Ok((revision, doc)) => {
+                self.design.revision = revision;
+                self.doc = doc;
+                // The restore replaced the document wholesale; old inverses no longer apply.
+                self.undo.clear();
+                self.redo.clear();
+                self.selected = None;
+                self.relayout();
+                self.status = None;
+            }
+            Err(e) => self.status = Some(format!("{e}. The version was not restored.")),
+        }
+    }
+
+    pub fn refresh_comments(&mut self, db: &Db) {
+        match db.comments(&self.design.id) {
+            Ok(c) => self.comments = c,
+            Err(e) => self.status = Some(e.to_string()),
+        }
+    }
+
+    /// Pins the draft comment to the selected layer.
+    pub fn add_comment(&mut self, db: &Db) {
+        let Some(id) = self.selected.clone() else {
+            self.status = Some("Select a layer to comment on it.".into());
+            return;
+        };
+        let label = self.doc.layer_name(&id);
+        match db.create_comment(&self.design.id, &id, &label, &self.comment_draft.text) {
+            Ok(_) => self.comment_draft = TextEdit::new(""),
+            Err(e) => self.status = Some(e.to_string()),
+        }
+        self.refresh_comments(db);
+    }
+
+    pub fn resolve_comment(&mut self, db: &Db, id: &str, resolved: bool) {
+        if let Err(e) = db.set_comment_resolved(&self.design.id, id, resolved) {
+            self.status = Some(e.to_string());
+        }
+        self.refresh_comments(db);
+    }
+
+    pub fn delete_comment(&mut self, db: &Db, id: &str) {
+        if let Err(e) = db.delete_comment(&self.design.id, id) {
+            self.status = Some(e.to_string());
+        }
+        self.refresh_comments(db);
+    }
+
+    /// The file the Export tab makes: its bytes and a file name.
+    pub fn export_file(&self) -> Result<(Vec<u8>, String), String> {
+        let base = slug(&self.design.name);
+        let root = if self.export_selection { self.selected.clone().or_else(|| self.page.clone()) } else { self.page.clone() };
+        let name = |ext: &str| format!("{base}.{ext}");
+        match self.export_format {
+            ExportFormat::Html => Ok((self.doc.to_page().into_bytes(), name("html"))),
+            ExportFormat::Json => serde_json::to_vec_pretty(&self.doc).map(|b| (b, name("json"))).map_err(|e| e.to_string()),
+            f @ (ExportFormat::Png | ExportFormat::Jpg) => {
+                let format = if f == ExportFormat::Png { sheet_render::ImageFormat::Png } else { sheet_render::ImageFormat::Jpeg };
+                let opts = sheet_render::CaptureOptions { root: root.as_deref(), width: 1440.0, pixel_ratio: self.export_scale, format, images: &self.images };
+                sheet_render::capture(Rc::new(self.doc.clone()), &opts).map(|c| (c.bytes, name(f.ext()))).map_err(|e| e.to_string())
+            }
+        }
     }
 
     pub fn refresh_assets(&mut self, db: &Db) {
@@ -982,6 +1161,49 @@ mod tests {
         assert!(ed.doc.instances.is_empty());
         ed.undo(&db);
         assert_eq!(ed.doc.instances.len(), 1);
+    }
+
+    #[test]
+    fn versions_comments_and_exports() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 120.0, 80.0, "Card");
+        let frame = ed.selected.clone().unwrap_or_default();
+        ed.version_name = TextEdit::new("First");
+        ed.save_version(&db);
+        assert_eq!(ed.versions.len(), 1, "{:?}", ed.status);
+        ed.delete_selected(&db);
+        assert!(ed.doc.nodes.is_empty());
+        let v = ed.versions[0].id.clone();
+        ed.restore_version(&db, &v);
+        assert!(ed.doc.nodes.is_empty(), "the first press only asks");
+        ed.restore_version(&db, &v);
+        assert!(ed.doc.nodes.contains_key(&frame), "{:?}", ed.status);
+        assert!(ed.undo.is_empty());
+
+        ed.select(Some(frame.clone()));
+        ed.comment_draft = TextEdit::new("Rounder corners");
+        ed.add_comment(&db);
+        assert_eq!(ed.comments.len(), 1);
+        assert_eq!(ed.comments[0].node_label, "Card");
+        let c = ed.comments[0].id.clone();
+        ed.resolve_comment(&db, &c, true);
+        assert!(ed.comments[0].resolved_at.is_some());
+
+        ed.export_format = ExportFormat::Html;
+        assert!(ed.export_file().is_ok_and(|(b, n)| n == "test.html" && String::from_utf8_lossy(&b).contains("<html")));
+        ed.export_format = ExportFormat::Json;
+        assert!(ed.export_file().is_ok_and(|(_, n)| n == "test.json"));
+        ed.export_format = ExportFormat::Png;
+        ed.export_selection = true;
+        ed.export_scale = 1.0;
+        match ed.export_file() {
+            Ok((b, n)) => {
+                assert_eq!(n, "test.png");
+                assert_eq!(&b[1..4], b"PNG");
+            }
+            Err(e) if e.contains("GPU") => {}
+            Err(e) => panic!("{e}"),
+        }
     }
 
     #[test]

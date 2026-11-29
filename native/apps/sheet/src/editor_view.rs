@@ -4,13 +4,13 @@ use rune::{Color, Cursor, Cx, Drag, El, MagnifyEvent, Phase, PointerButton, Scro
 use sheet_model::{Node, NodeId};
 
 use crate::App;
-use crate::editor::{Editor, Gesture, LeftTab};
+use crate::editor::{Editor, Gesture, LeftTab, RightTab};
 use sheet_render::Paint;
 use crate::theme::{Theme, ty};
-use crate::widgets::{chevron, divider, field, field_input, ghost, label, primary, section, tool};
+use crate::widgets::{chevron, field, field_input, ghost, label, primary, tool};
 
 const LEFT: f32 = 248.0;
-const RIGHT: f32 = 272.0;
+const RIGHT: f32 = 300.0;
 const BAR: f32 = 44.0;
 
 fn top_bar(t: &Theme, ed: &Editor) -> El {
@@ -439,15 +439,19 @@ fn inspector(t: &Theme, ed: &Editor) -> El {
             }
         }
     }
+    let content = match ed.right {
+        RightTab::Design => col().w_full().grow(1.0).min_h(0.0).pt(8.0).child(col().key("inspector").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body)),
+        RightTab::Comments => crate::panels::comments(t, ed),
+        RightTab::History => crate::panels::history(t, ed),
+        RightTab::Export => crate::panels::export(t, ed),
+    };
     col()
         .w(RIGHT)
         .h_full()
         .fill(t.surface)
         .border_sides([0.0, 0.0, 0.0, 1.0], t.line)
-        .child(section(t, "Design"))
-        .child(divider(t))
-        .child(el().h(8.0))
-        .child(col().key("inspector").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
+        .child(crate::panels::tabs(t, ed))
+        .child(content)
 }
 
 /// Selection and hover outlines, drawn in screen space over the canvas.
@@ -484,6 +488,24 @@ fn overlay(t: &Theme, ed: &Editor) -> El {
                         e.select(Some(pick.clone()));
                     }
                 }),
+        );
+    }
+    // Open comments as pins at their layer's top right; a press opens them.
+    let mut pins: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for c in ed.comments.iter().filter(|c| c.resolved_at.is_none()) {
+        *pins.entry(c.node_id.as_str()).or_default() += 1;
+    }
+    for (node, n) in pins {
+        let Some([x, y, w, _]) = rect_of(node) else { continue };
+        let pick = node.to_owned();
+        layer = layer.child(
+            el().key(format!("pin/{node}")).absolute(x + w - 10.0, y - 10.0).size(20.0, 20.0).radius(10.0).fill(t.accent).center()
+                .help("Open comments")
+                .child(label(n.to_string(), ty::XS, t.accent_fg))
+                .on_press(move |s: &mut App| s.with_editor(|e, db| {
+                    e.select(Some(pick.clone()));
+                    e.set_right(db, RightTab::Comments);
+                })),
         );
     }
     if let Some(h) = &ed.hovered

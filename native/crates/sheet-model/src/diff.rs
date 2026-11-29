@@ -1,0 +1,64 @@
+//! What changed between two documents, counted for version checkpoints, as `web-diff.ts`
+//! counts it: nodes, stylesheets and rules, components and instances by id. Bound instance
+//! nodes are skipped: their content follows the template and the override journal, which are
+//! counted where they change.
+
+use std::collections::{BTreeMap, HashSet};
+
+use crate::Document;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Diff {
+    pub added: i64,
+    pub removed: i64,
+    pub changed: i64,
+}
+
+impl Diff {
+    pub fn is_empty(&self) -> bool {
+        self.added == 0 && self.removed == 0 && self.changed == 0
+    }
+
+    fn records<T: PartialEq>(&mut self, before: &BTreeMap<String, T>, after: &BTreeMap<String, T>) {
+        for (id, a) in after {
+            match before.get(id) {
+                None => self.added += 1,
+                Some(b) if b != a => self.changed += 1,
+                Some(_) => {}
+            }
+        }
+        self.removed += before.keys().filter(|id| !after.contains_key(*id)).count() as i64;
+    }
+}
+
+impl Document {
+    pub fn diff(&self, next: &Document) -> Diff {
+        let mut d = Diff::default();
+        let bound_before: HashSet<String> = self.bound_index().into_keys().collect();
+        let bound_after: HashSet<String> = next.bound_index().into_keys().collect();
+        for (id, after) in &next.nodes {
+            match self.nodes.get(id) {
+                None => d.added += 1,
+                Some(_) if bound_before.contains(id) && bound_after.contains(id) => {}
+                Some(before) if before != after => d.changed += 1,
+                Some(_) => {}
+            }
+        }
+        d.removed += self.nodes.keys().filter(|id| !next.nodes.contains_key(*id)).count() as i64;
+        for (id, after) in &next.stylesheets {
+            let Some(before) = self.stylesheets.get(id) else {
+                d.added += 1;
+                continue;
+            };
+            if before.name != after.name || before.order != after.order {
+                d.changed += 1;
+            }
+            let (b, a): (BTreeMap<_, _>, BTreeMap<_, _>) = (before.rules.iter().map(|(k, v)| (k.clone(), v)).collect(), after.rules.iter().map(|(k, v)| (k.clone(), v)).collect());
+            d.records(&b, &a);
+        }
+        d.removed += self.stylesheets.keys().filter(|id| !next.stylesheets.contains_key(*id)).count() as i64;
+        d.records(&self.components, &next.components);
+        d.records(&self.instances, &next.instances);
+        d
+    }
+}

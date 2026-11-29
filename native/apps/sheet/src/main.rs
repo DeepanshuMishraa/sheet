@@ -8,6 +8,7 @@
 mod editor;
 mod editor_view;
 mod home;
+mod panels;
 mod theme;
 mod widgets;
 
@@ -154,6 +155,7 @@ impl App {
             Ok(rec) => {
                 let mut ed = Editor::open(rec.summary, rec.document, self.player.clone(), self.images.clone());
                 ed.refresh_branches(db);
+                ed.refresh_comments(db);
                 self.screen = Screen::Editor(Box::new(ed));
             }
             Err(e) => {
@@ -247,6 +249,13 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 changed |= e.reload(db);
             }
             changed |= e.images_arrived();
+            // Agents resolve comments over MCP; pick that up every couple of seconds.
+            if due_home {
+                *last_home_poll = clock;
+                let before = e.comments.clone();
+                e.refresh_comments(db);
+                changed |= before != e.comments;
+            }
             let agents = presence.in_design(&e.design.id, now);
             if agents != e.agents {
                 e.agents = agents;
