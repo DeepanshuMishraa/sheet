@@ -4,14 +4,14 @@ use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 use rune::{Live, TextEdit};
-use sheet_css::{Env, StyledTree};
+use sheet_css::StyledTree;
 use sheet_db::branches::{Draft, Status};
 use sheet_db::{Db, DesignSummary};
 use sheet_layout::Layout;
 use sheet_model::ops::NodePatch;
 use sheet_model::{Document, Node, NodeId, Operation, PageId, Transaction};
 
-use crate::text_host::RuneHost;
+use sheet_render::lay_out;
 
 /// What a pointer drag on the canvas is doing.
 #[derive(Clone, Debug, PartialEq)]
@@ -111,31 +111,6 @@ pub struct Editor {
 pub const MIN_ZOOM: f32 = 0.05;
 pub const MAX_ZOOM: f32 = 16.0;
 
-fn image_size(_: &str) -> Option<(f32, f32)> {
-    None
-}
-
-pub fn lay_out(doc: &Document, page: &PageId) -> (StyledTree, Layout) {
-    let (pw, ph) = page_box(doc, page);
-    let roots = doc.visible_roots(page);
-    let styled = StyledTree::build(doc, &roots, Env { viewport: (pw, ph) });
-    let mut host = RuneHost { images: &image_size };
-    let layout = sheet_layout::layout(&styled, (pw, ph), &mut host);
-    (styled, layout)
-}
-
-pub fn page_box(doc: &Document, page: &PageId) -> (f32, f32) {
-    let (w, h) = doc.page_box();
-    match page {
-        Some(id) => {
-            let e = doc.element(id);
-            let px = |k: &str| e.and_then(|e| e.styles.get(k)).and_then(|v| v.trim_end_matches("px").parse::<f32>().ok());
-            (px("width").unwrap_or(w as f32), px("height").unwrap_or(h as f32))
-        }
-        None => (w as f32, h as f32),
-    }
-}
-
 fn px(v: Option<&String>) -> Option<f32> {
     v.and_then(|v| v.trim().strip_suffix("px").unwrap_or(v.trim()).parse::<f32>().ok())
 }
@@ -227,7 +202,7 @@ impl Editor {
         if vw <= 0.0 || vh <= 0.0 {
             return;
         }
-        let bounds = crate::paint::content_bounds(&self.layout).unwrap_or([0.0, 0.0, self.layout.size.0, self.layout.size.1]);
+        let bounds = sheet_render::content_bounds(&self.layout).unwrap_or([0.0, 0.0, self.layout.size.0, self.layout.size.1]);
         let margin = 64.0;
         let zoom = ((vw - margin * 2.0) / bounds[2].max(1.0)).min((vh - margin * 2.0) / bounds[3].max(1.0)).clamp(MIN_ZOOM, 1.0);
         let pan = [(vw - bounds[2] * zoom) / 2.0 - bounds[0] * zoom, (vh - bounds[3] * zoom) / 2.0 - bounds[1] * zoom];
@@ -640,7 +615,7 @@ impl Editor {
 
     /// Adds a frame from the frame tool, beside what is on the page.
     pub fn add_frame(&mut self, db: &Db, w: f32, h: f32, name: &str) {
-        let bounds = crate::paint::content_bounds(&self.layout);
+        let bounds = sheet_render::content_bounds(&self.layout);
         let (left, top) = match bounds {
             Some(b) => (b[0] + b[2] + 80.0, b[1]),
             None => (80.0, 80.0),

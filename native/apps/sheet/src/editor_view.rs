@@ -5,7 +5,7 @@ use sheet_model::{Node, NodeId};
 
 use crate::App;
 use crate::editor::{Editor, Gesture};
-use crate::paint::Paint;
+use sheet_render::Paint;
 use crate::theme::{Theme, ty};
 use crate::widgets::{chevron, divider, field, field_input, ghost, label, primary, section, tool};
 
@@ -377,7 +377,7 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
         .doc
         .stage_color(&ed.page)
         .and_then(sheet_css::color::parse_color)
-        .map(|c| crate::text_host::color(c.resolve(sheet_css::Rgba::BLACK)));
+        .map(|c| sheet_render::color(c.resolve(sheet_css::Rgba::BLACK)));
     let world = memo("world", (ed.version, selected.clone(), t.dark), move || {
         let paint = Paint { layout: &layout, styled: &styled, doc: &doc };
         let live = |id: &str| -> Option<El> {

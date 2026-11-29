@@ -105,3 +105,45 @@ fn branch_conflict_needs_a_resolution_before_it_applies() {
     assert!(html["html"].as_str().unwrap_or("").contains("background:#000"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn screenshots_and_image_exports_render_the_design() {
+    let dir = std::env::temp_dir().join(sheet_model::new_id("sheet-test"));
+    let Ok(addr) = crate::spawn("127.0.0.1:0", dir.join("sheet.db"), crate::Presence::default()) else { panic!("server starts") };
+    let (sid, _) = post(addr, None, &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": "codex" }, "capabilities": {} } }));
+    let (created, _) = call(addr, &sid, "createDesign", json!({ "name": "Shot Me" }));
+    let design = created["id"].as_str().unwrap_or("").to_owned();
+    let (frame, err) = call(addr, &sid, "createFrame", json!({ "designId": design, "width": 320, "height": 200 }));
+    assert!(!err, "{frame}");
+    let frame_id = frame["frameId"].as_str().unwrap_or("").to_owned();
+
+    let (_, r) = post(addr, Some(&sid), &json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "getWebScreenshot", "arguments": { "designId": design, "rootId": frame_id, "pixelRatio": 2 } } }));
+    assert_eq!(r.pointer("/result/isError"), Some(&json!(false)), "{r}");
+    assert_eq!(r.pointer("/result/content/0/type").and_then(Value::as_str), Some("image"));
+    let png = r.pointer("/result/content/0/data").and_then(Value::as_str).and_then(crate::base64_decode).unwrap_or_default();
+    assert_eq!(&png[1..4], b"PNG");
+    let meta: Value = serde_json::from_str(r.pointer("/result/content/1/text").and_then(Value::as_str).unwrap_or("")).unwrap_or(Value::Null);
+    assert_eq!((meta["width"].as_u64(), meta["height"].as_u64()), (Some(640), Some(400)));
+
+    let (jpg, err) = call(addr, &sid, "exportDesign", json!({ "designId": design, "format": "jpg" }));
+    assert!(!err, "{jpg}");
+    assert_eq!(jpg["filename"], json!("shot-me.jpg"));
+    assert_eq!(jpg["encoding"], json!("base64"));
+    assert_eq!(crate::base64_decode(jpg["data"].as_str().unwrap_or("")).unwrap_or_default()[..2], [0xFF, 0xD8]);
+
+    let (html, _) = call(addr, &sid, "exportDesign", json!({ "designId": design, "format": "html" }));
+    assert_eq!((html["filename"].as_str(), html["encoding"].as_str()), (Some("shot-me.html"), Some("utf8")));
+
+    let (missing, err) = call(addr, &sid, "getWebScreenshot", json!({ "designId": design, "rootId": "nope" }));
+    assert!(err, "{missing}");
+}
+
+#[test]
+fn base64_round_trips() {
+    for n in 0..8 {
+        let bytes: Vec<u8> = (0..n).map(|i| (i * 37 + 11) as u8).collect();
+        assert_eq!(crate::base64_decode(&crate::base64_encode(&bytes)), Some(bytes));
+    }
+    assert_eq!(crate::base64_encode(b"Man"), "TWFu");
+    assert_eq!(crate::base64_encode(b"Ma"), "TWE=");
+}

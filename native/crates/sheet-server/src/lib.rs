@@ -163,6 +163,22 @@ fn handle(shared: &Shared, db: &Db, mut request: Request) {
     }
 }
 
+pub fn base64_encode(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |acc, (i, b)| acc | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ABC[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
     let mut buf = 0u32;
@@ -242,10 +258,13 @@ fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<String>) -> (u16, O
                 let ctx = tools::Ctx { db, agent: &agent, presence: &shared.presence };
                 let started = std::time::Instant::now();
                 let result = ctx.call(name, &args);
-                let mut content = vec![match &result {
-                    Ok(v) => json!({ "type": "text", "text": v.to_string() }),
-                    Err(e) => json!({ "type": "text", "text": e.0 }),
-                }];
+                let mut content = match &result {
+                    Ok(v) => match v.get(tools::CONTENT_KEY).and_then(Value::as_array) {
+                        Some(blocks) => blocks.clone(),
+                        None => vec![json!({ "type": "text", "text": v.to_string() })],
+                    },
+                    Err(e) => vec![json!({ "type": "text", "text": e.0 })],
+                };
                 if let Some(design) = args.get("designId").and_then(Value::as_str)
                     && name != "finishWork"
                     && let Some(note) = ctx.company(design, name, &tools::touched_nodes(name, &args))

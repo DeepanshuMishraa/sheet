@@ -3157,6 +3157,7 @@ dependencies = [
  "sheet-db",
  "sheet-layout",
  "sheet-model",
+ "sheet-render",
  "sheet-server",
 ]
 
@@ -3195,12 +3196,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "sheet-render"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "rune",
+ "sheet-css",
+ "sheet-layout",
+ "sheet-model",
+]
+
+[[package]]
 name = "sheet-server"
 version = "0.1.0"
 dependencies = [
  "serde_json",
  "sheet-db",
  "sheet-model",
+ "sheet-render",
  "tiny_http",
 ]
 

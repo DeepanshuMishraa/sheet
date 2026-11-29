@@ -1,0 +1,12 @@
+[package]
+name = "sheet-render"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+sheet-model = { workspace = true }
+sheet-css = { workspace = true }
+sheet-layout = { workspace = true }
+rune = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

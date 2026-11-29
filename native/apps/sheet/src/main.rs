@@ -8,8 +8,6 @@
 mod editor;
 mod editor_view;
 mod home;
-mod paint;
-mod text_host;
 mod theme;
 mod widgets;
 

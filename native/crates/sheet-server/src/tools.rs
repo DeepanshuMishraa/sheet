@@ -8,6 +8,8 @@ use sheet_db::{Applied, Db, Listing, now_ms};
 use sheet_model::frames::{FRAME_PRESET_GROUPS, FrameSpec, NEW_FRAME_SIZE, PageSpec, find_preset, frame_node, page_node};
 use sheet_model::{Document, Node, Operation, Transaction};
 
+use sheet_render::{CaptureOptions, ImageFormat};
+
 use crate::presence::{Activity, Agent, CLAIM_MS, Presence};
 
 pub struct ToolError(pub String);
@@ -73,6 +75,33 @@ fn apply_target(db: &Db, design: &str, draft: Option<&str>, expected: i64, tx: &
         None => db.apply(design, expected, tx, author)?,
         Some(id) => db.apply_draft_tx(design, id, expected, tx)?,
     })
+}
+
+/// A result carrying this key is sent as these MCP content blocks (an image, then text)
+/// rather than as one JSON text block.
+pub const CONTENT_KEY: &str = "$content";
+
+/// A file name from a design name, as the TS export names its downloads.
+fn slug(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let s: String = out.trim_matches('-').chars().take(60).collect();
+    let s = s.trim_end_matches('-').to_owned();
+    if s.is_empty() { "design".into() } else { s }
+}
+
+/// Renders the capture `args` asks for (rootId, width, pixelRatio).
+fn shoot(doc: Document, args: &Value, format: ImageFormat) -> Result<sheet_render::Captured, ToolError> {
+    let width = args.get("width").and_then(Value::as_f64).unwrap_or(1440.0).clamp(200.0, 3840.0) as f32;
+    let pixel_ratio = args.get("pixelRatio").and_then(Value::as_f64).unwrap_or(1.0).clamp(1.0, 2.0) as f32;
+    let opts = CaptureOptions { root: opt_str(args, "rootId"), width, pixel_ratio, format };
+    Ok(sheet_render::capture(std::rc::Rc::new(doc), &opts)?)
 }
 
 fn draft_json(d: &Draft) -> Value {
@@ -164,11 +193,22 @@ impl Ctx<'_> {
             }
             "applyWebTransaction" => self.apply_web_transaction(args),
             "exportDesign" => {
-                let rec = db.get(str_arg(args, "designId")?)?;
+                let design = str_arg(args, "designId")?;
+                let rec = db.get(design)?;
+                let base = slug(&rec.document.name);
+                let text = |ext: &str, mime: &str, data: String| json!({ "filename": format!("{base}.{ext}"), "mimeType": mime, "encoding": "utf8", "data": data, "revision": rec.summary.revision });
                 match str_arg(args, "format")? {
-                    "html" => Ok(json!({ "format": "html", "revision": rec.summary.revision, "html": rec.document.to_page() })),
-                    "json" => Ok(json!({ "format": "json", "revision": rec.summary.revision, "document": rec.document })),
-                    other => Err(ToolError(format!("Export as {other} needs the renderer, which the native server does not run yet; export html or json instead. Nothing was written."))),
+                    "html" => Ok(text("html", "text/html", rec.document.to_page())),
+                    "json" => Ok(text("json", "application/json", serde_json::to_string_pretty(&rec.document)?)),
+                    f @ ("png" | "jpg") => {
+                        let format = if f == "png" { ImageFormat::Png } else { ImageFormat::Jpeg };
+                        let shot = shoot(rec.document, args, format)?;
+                        Ok(json!({
+                            "filename": format!("{base}.{f}"), "mimeType": format.mime(), "encoding": "base64",
+                            "data": crate::base64_encode(&shot.bytes), "width": shot.width, "height": shot.height, "revision": rec.summary.revision,
+                        }))
+                    }
+                    other => Err(ToolError(format!("`format` must be html, png, jpg or json, not \"{other}\". Nothing was exported."))),
                 }
             }
             "createDesign" => {
@@ -342,7 +382,21 @@ impl Ctx<'_> {
                     BranchApply::Unresolved { unresolved, conflicts } => Ok(json!({ "applied": false, "unresolved": unresolved, "conflicts": conflicts })),
                 }
             }
-            "getWebScreenshot" => Err(ToolError("Screenshots are rendered by the Sheet window, which this server cannot reach yet. Read the document with getWebDocument instead. Nothing was changed.".into())),
+            "getWebScreenshot" => {
+                let design = str_arg(args, "designId")?;
+                let rec = db.get(design)?;
+                let root = opt_str(args, "rootId");
+                let shot = shoot(rec.document, args, ImageFormat::Png)?;
+                let meta = json!({
+                    "mimeType": "image/png", "width": shot.width, "height": shot.height, "revision": rec.summary.revision,
+                    "target": { "designId": design, "draftId": null, "rootId": root }, "skippedImages": [],
+                    "openUrl": app_url(design),
+                });
+                Ok(json!({ CONTENT_KEY: [
+                    { "type": "image", "data": crate::base64_encode(&shot.bytes), "mimeType": "image/png" },
+                    { "type": "text", "text": meta.to_string() },
+                ] }))
+            }
             "searchIcons" | "insertIcon" | "styleIcon" | "listShaders" | "insertShader" | "styleShader" => {
                 Err(ToolError(format!("{name} is not available in the native Sheet build yet; insert svg nodes with applyWebTransaction instead. Nothing was changed.")))
             }
