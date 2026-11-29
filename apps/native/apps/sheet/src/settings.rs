@@ -36,11 +36,28 @@ pub struct Settings {
     /// One line per agent or skill folder after the last action.
     pub messages: Vec<String>,
     pub update: Arc<Mutex<UpdateState>>,
+    /// Whether each of `Agent::ALL` points at Sheet, read from their config files on a thread
+    /// when Settings opens (some are large); `None` until that answers.
+    pub connected: Arc<Mutex<Option<[bool; sheet_setup::Agent::ALL.len()]>>>,
 }
 
-impl Default for Settings {
-    fn default() -> Self {
-        Settings { section: Section::Appearance, messages: Vec::new(), update: Arc::new(Mutex::new(UpdateState::Idle)) }
+impl Settings {
+    pub fn open() -> Settings {
+        let connected = Arc::new(Mutex::new(None));
+        let slot = connected.clone();
+        let _ = std::thread::Builder::new().name("sheet-agents".into()).spawn(move || {
+            let home = home();
+            let found = sheet_setup::Agent::ALL.map(|a| sheet_setup::is_installed(a, &home));
+            if let Ok(mut s) = slot.lock() {
+                *s = Some(found);
+            }
+        });
+        Settings { section: Section::Appearance, messages: Vec::new(), update: Arc::new(Mutex::new(UpdateState::Idle)), connected }
+    }
+
+    /// Whether the agent status check is still running.
+    pub fn checking_agents(&self) -> bool {
+        self.connected.lock().is_ok_and(|c| c.is_none())
     }
 }
 
@@ -149,6 +166,12 @@ impl App {
         };
         if let Some(s) = self.settings.as_mut() {
             s.messages = vec![line];
+            if let Ok(mut c) = s.connected.lock()
+                && let Some(found) = c.as_mut()
+                && let Some(i) = sheet_setup::Agent::ALL.iter().position(|a| *a == agent)
+            {
+                found[i] = sheet_setup::is_installed(agent, &home());
+            }
         }
     }
 
@@ -238,16 +261,21 @@ fn general(t: &Theme, app: &App) -> El {
 }
 
 fn agents(t: &Theme, app: &App) -> El {
-    let home = home();
+    let found = app.settings.as_ref().and_then(|s| s.connected.lock().ok().and_then(|c| *c));
     let mut list = col().w_full();
-    for agent in sheet_setup::Agent::ALL {
-        let connected = sheet_setup::is_installed(agent, &home);
-        let button = if connected { secondary(t, &format!("settings/agent/{}", agent.id()), "Reconnect") } else { primary(t, &format!("settings/agent/{}", agent.id()), "Connect") };
+    for (i, agent) in sheet_setup::Agent::ALL.into_iter().enumerate() {
+        let connected = found.map(|f| f[i]);
+        let button = if connected == Some(true) { secondary(t, &format!("settings/agent/{}", agent.id()), "Reconnect") } else { primary(t, &format!("settings/agent/{}", agent.id()), "Connect") };
+        let status = match connected {
+            Some(true) => "Connected",
+            Some(false) => "Not connected",
+            None => "Checking…",
+        };
         list = list.child(
             row().w_full().py(10.0).gap(10.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line)
-                .child(el().size(8.0, 8.0).radius(4.0).fill(if connected { t.success } else { t.input }))
+                .child(el().size(8.0, 8.0).radius(4.0).fill(if connected == Some(true) { t.success } else { t.input }))
                 .child(label(agent.label(), ty::MEDIUM, t.ink).grow(1.0))
-                .child(label(if connected { "Connected" } else { "Not connected" }, ty::XS, t.muted_fg))
+                .child(label(status, ty::XS, t.muted_fg))
                 .child(button.on_press(move |s: &mut App| s.connect_agent(agent))),
         );
     }
@@ -337,7 +365,8 @@ pub fn view(t: &Theme, app: &App, s: &Settings) -> El {
     for m in &s.messages {
         content = content.child(row().w_full().mt(8.0).px(10.0).py(8.0).radius(8.0).fill(t.well).child(label(m.clone(), ty::XS, t.muted_fg).wrap().w_full()));
     }
-    let panel = row().w(780.0).h(540.0).fill(t.surface)
+    // Switching sections swaps the page at once; only the sheet itself fades in and out.
+    let panel = row().w(780.0).h(540.0).fill(t.surface).instant_changes()
         .child(nav)
         .child(
             el().grow(1.0).h_full().min_w(0.0)

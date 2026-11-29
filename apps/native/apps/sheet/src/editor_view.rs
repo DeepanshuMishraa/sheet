@@ -11,7 +11,7 @@ use crate::editor::{Editor, Gesture, LeftTab, RightTab, Tool};
 use crate::icons::icon;
 use crate::menu::{Item, Menu};
 use crate::theme::{Theme, mo, ty};
-use crate::widgets::{Notice, Seg, card, chevron, divider, empty, field_input, floating, ghost, ghost_icon, icon_button, label, modal, primary, section, segmented, theme_toggle, toast, tool, vdivider, vibrant};
+use crate::widgets::{Notice, Seg, card, chevron, divider, empty, field_input, floating, ghost, icon_button, label, modal, primary, section, segmented, toast, tool, vdivider, vibrant};
 use sheet_render::Paint;
 
 const LEFT: f32 = 260.0;
@@ -100,31 +100,6 @@ fn titlebar(t: &Theme, ed: &Editor, leading: f32) -> El {
         .child(branch_chip)
         .child(el().grow(1.0))
         .child(agents)
-        .child(ghost_icon(t, "handoff", "send", "Hand off").help("Copy a link that gives an agent this design for a week").on_press_tx(|s: &mut App, tx: &mut Tx| {
-            let addr = s.server.as_ref().copied().map_err(Clone::clone);
-            let Some(e) = s.editor_mut() else { return };
-            let link = addr.and_then(|addr| {
-                let path = sheet_db::default_path();
-                let dir = path.parent().unwrap_or(std::path::Path::new("."));
-                let key = sheet_server::handoff::secret(dir)?;
-                let (token, _) = sheet_server::handoff::create(&key, &e.design.id, e.branch.as_ref().map(|b| b.id.as_str()))?;
-                Ok(format!("http://{addr}/api/handoff/{token}"))
-            });
-            match link {
-                Ok(link) => {
-                    tx.copy(link);
-                    e.status = Some("Hand-off link copied. It works for seven days.".into());
-                }
-                Err(err) => e.status = Some(format!("No hand-off link was made: {err}.")),
-            }
-        }))
-        .child(panel_toggle(t, "panel/right", "panel-right", ed.right_open, if ed.right_open { "Hide inspector" } else { "Show inspector" }).on_press(|s: &mut App| {
-            if let Some(e) = s.editor_mut() {
-                e.right_open = !e.right_open;
-            }
-        }))
-        .child(theme_toggle(t, "theme"))
-        .child(icon_button(t, "open-settings", "settings", "Settings  ⌘,").on_press(|s: &mut App| s.open_settings()))
 }
 
 /// A titlebar button that opens or closes a side panel; lit while the panel is open.
@@ -438,7 +413,7 @@ fn right_panel(t: &Theme, ed: &Editor) -> El {
         RightTab::History => crate::panels::history(t, ed),
         RightTab::Export => crate::panels::export(t, ed),
     };
-    col().w(RIGHT).h_full().min_h(0.0).child(col().w_full().px(10.0).pb(8.0).child(tabs)).child(content)
+    col().w(RIGHT).h_full().min_h(0.0).child(row().w_full().h(BAR).px(10.0).items_center().window_drag().child(tabs)).child(content)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -632,15 +607,20 @@ pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
             .child(toolbar(t, ed)))
         .child(zoom_pill(t, ed).pin(None, None, Some(16.0), Some(16.0)));
     center = card(t, center);
-    let mut root = col().w_full().h_full()
-        .child(titlebar(t, ed, leading))
-        .child({
-            // A closed panel gives its room to the canvas; the card keeps an 8-point margin.
-            let mut panels = row().w_full().grow(1.0).min_h(0.0).pb(8.0);
-            panels = if ed.left_open { panels.child(left_panel(t, ed)) } else { panels.pl(8.0) };
-            panels = panels.child(center);
-            if ed.right_open { panels.child(right_panel(t, ed)) } else { panels.pr(8.0) }
-        });
+    // The right panel runs the window's full height, its tabs in the titlebar band; the
+    // titlebar and the canvas share the rest. A closed panel gives its room to the canvas; the
+    // card keeps an 8-point margin.
+    let mut panels = row().w_full().grow(1.0).min_h(0.0).pb(8.0);
+    panels = if ed.left_open { panels.child(left_panel(t, ed)) } else { panels.pl(8.0) };
+    panels = panels.child(center);
+    if !ed.right_open {
+        panels = panels.pr(8.0);
+    }
+    let main = col().grow(1.0).min_w(0.0).h_full().child(titlebar(t, ed, leading)).child(panels);
+    let mut root = row().w_full().h_full().child(main);
+    if ed.right_open {
+        root = root.child(right_panel(t, ed));
+    }
     if let Some(r) = crate::panels::review(t, ed) {
         root = root.child(modal(t, "review", r, |s: &mut App| {
             if let Some(e) = s.editor_mut() {

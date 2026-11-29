@@ -368,6 +368,40 @@ fn weight_name(w: Option<&str>) -> &'static str {
     WEIGHTS.iter().find(|(k, _)| *k == w).map(|(_, n)| *n).unwrap_or("Regular")
 }
 
+/// The first family a CSS `font-family` list names, without quotes.
+fn first_family(css: &str) -> &str {
+    css.split(',').next().unwrap_or("").trim().trim_matches(['"', '\'']).trim()
+}
+
+/// The font: a menu of the fonts installed on this machine. The list is read once per process,
+/// on a worker thread the first time a text layer is shown, so the menu opens without a wait.
+fn font_picker(t: &Theme, ed: &Editor) -> El {
+    static WARM: std::sync::Once = std::sync::Once::new();
+    WARM.call_once(|| {
+        let _ = std::thread::Builder::new().name("sheet-fonts".into()).spawn(|| rune::text::installed_families().len());
+    });
+    let name = ed.style("font-family").map(first_family).filter(|n| !n.is_empty()).unwrap_or("Inter").to_owned();
+    row().key("type/font").w_full().h(28.0).pl(8.0).pr(6.0).gap(6.0).radius(7.0).items_center().fill(t.well).border(1.0, t.line)
+        .hover(t.hover).focusable(true).motion(mo::HOVER).label("Font")
+        .child(label(name.clone(), ty::SM, t.ink).grow(1.0).min_w(0.0).truncate())
+        .child(icon("chevron-down", 12.0, t.muted_fg))
+        .on_press(move |s: &mut App| {
+            let families = rune::text::installed_families();
+            let mut m = Menu::new("type/font", |s: &mut App, family, _: &mut Tx| {
+                let generic = if rune::text::installed_families().iter().any(|f| f.name() == family && f.monospace()) { "monospace" } else { "sans-serif" };
+                let css = format!("\"{family}\", {generic}");
+                s.with_editor(|e, db| e.set_style(db, "font-family", Some(css)));
+            });
+            if families.is_empty() {
+                m = m.item(Item::new("none", "No installed fonts were found").enabled(false));
+            }
+            for f in families {
+                m = m.item(Item::new(f.name(), f.name()).checked(f.name().eq_ignore_ascii_case(&name)));
+            }
+            s.open_menu(m);
+        })
+}
+
 /// Type: the words, font, weight, size, line height, tracking, alignment and underline.
 fn type_section(t: &Theme, ed: &Editor) -> El {
     let mut c = col().w_full().gap(6.0);
@@ -416,7 +450,7 @@ fn type_section(t: &Theme, ed: &Editor) -> El {
     );
     let underlined = ed.style("text-decoration").or_else(|| ed.style("text-decoration-line")).is_some_and(|d| d.contains("underline"));
     c = c
-        .child(quick(t, ed, "font-family", Prefix::Letter("Ff"), "Inter"))
+        .child(font_picker(t, ed))
         .child(row().w_full().gap(6.0).child(weight).child(el().w(84.0).child(quick(t, ed, "font-size", Prefix::Letter("Sz"), "16"))))
         .child(row().w_full().gap(6.0)
             .child(quick(t, ed, "line-height", Prefix::Letter("Lh"), "Auto"))

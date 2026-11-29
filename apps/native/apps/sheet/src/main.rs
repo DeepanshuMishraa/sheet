@@ -142,7 +142,7 @@ impl App {
 
     pub fn open_settings(&mut self) {
         if self.settings.is_none() {
-            self.settings = Some(settings::Settings::default());
+            self.settings = Some(settings::Settings::open());
         }
     }
 
@@ -308,9 +308,9 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let presence = s.presence.clone();
     let mut changed = false;
     let due_home = clock - s.last_home_poll > 2.0;
-    // An update check answers from a thread; redraw until it does.
+    // An update check and the agent status answer from threads; redraw until they do.
     if let Some(st) = &s.settings
-        && st.update.lock().is_ok_and(|u| *u == settings::UpdateState::Checking)
+        && (st.update.lock().is_ok_and(|u| *u == settings::UpdateState::Checking) || st.checking_agents())
     {
         changed = true;
     }

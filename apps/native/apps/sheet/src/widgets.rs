@@ -21,13 +21,6 @@ pub fn ghost(t: &Theme, key: &str, s: impl Into<String>) -> El {
     pressable(t, row().key(key.to_owned()).h(28.0).px(10.0).radius(8.0).items_center()).child(label(s, ty::SM, t.muted_fg))
 }
 
-/// A quiet button with an icon before its text.
-pub fn ghost_icon(t: &Theme, key: &str, name: &'static str, s: impl Into<String>) -> El {
-    pressable(t, row().key(key.to_owned()).h(28.0).pl(8.0).pr(10.0).gap(6.0).radius(8.0).items_center())
-        .child(icon(name, 16.0, t.ink))
-        .child(label(s, ty::SM, t.ink))
-}
-
 /// The filled button: the accent, ink on top.
 pub fn primary(t: &Theme, key: &str, s: impl Into<String>) -> El {
     row()
