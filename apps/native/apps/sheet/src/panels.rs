@@ -3,7 +3,7 @@
 use rune::{Color, El, ScrollSpec, col, el, row, text_input};
 
 use crate::App;
-use crate::editor::{Editor, ExportFormat, RightTab};
+use crate::editor::{Editor, ExportFormat};
 use crate::theme::{Theme, ty};
 use crate::widgets::{field_input, ghost, label, primary};
 
@@ -15,15 +15,6 @@ pub fn ago(ms: i64) -> String {
         3600..=86_399 => format!("{}h ago", secs / 3600),
         _ => format!("{}d ago", secs / 86_400),
     }
-}
-
-pub fn tabs(t: &Theme, ed: &Editor) -> El {
-    let mut tabs = row().w_full().gap(0.0).px(6.0).py(8.0).border_sides([0.0, 0.0, 1.0, 0.0], t.line);
-    let open = ed.comments.iter().filter(|c| c.resolved_at.is_none()).count();
-    for (tab, name) in [(RightTab::Design, "Design".to_owned()), (RightTab::Comments, if open > 0 { format!("Comments {open}") } else { "Comments".into() }), (RightTab::History, "History".into()), (RightTab::Export, "Export".into())] {
-        tabs = tabs.child(ghost(t, &format!("right/{tab:?}"), name).fill(if ed.right == tab { t.hover } else { Color::TRANSPARENT }).on_press(move |s: &mut App| s.with_editor(|e, db| e.set_right(db, tab))));
-    }
-    tabs
 }
 
 fn card(t: &Theme) -> El {

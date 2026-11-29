@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex};
 use rune::{Color, El, ScrollSpec, col, el, row};
 use serde_json::{Value, json};
 
-use crate::theme::{Accent, Theme, ty};
-use crate::widgets::{ghost, label, primary};
+use crate::icons::icon;
+use crate::theme::{Accent, Theme, mo, ty};
+use crate::widgets::{Seg, icon_button, kbd, label, modal, primary, secondary, segmented, vibrant};
 use crate::{App, ThemeChoice};
 
 pub const RELEASES_API: &str = "https://api.github.com/repos/DeepanshuMishraa/sheet/releases/latest";
@@ -163,134 +164,167 @@ impl App {
     }
 }
 
-fn chip(t: &Theme, key: &str, text: &str, on: bool) -> El {
-    ghost(t, key, text).fill(if on { t.surface_2 } else { Color::TRANSPARENT }).border(1.0, if on { t.line } else { Color::TRANSPARENT })
-}
-
 fn heading(t: &Theme, title: &str, hint: &str) -> El {
-    col().gap(4.0).child(label(title, ty::TITLE, t.ink)).child(label(hint, ty::SM, t.muted_fg).wrap().w_full())
+    col().w_full().gap(4.0).pb(4.0).child(label(title, ty::TITLE, t.ink)).child(label(hint, ty::SM, t.muted_fg).wrap().w_full())
 }
 
-fn appearance(t: &Theme, app: &App) -> El {
-    let mut themes = row().gap(4.0);
-    for (choice, name) in [(ThemeChoice::System, "System"), (ThemeChoice::Light, "Light"), (ThemeChoice::Dark, "Dark")] {
-        themes = themes.child(chip(t, &format!("settings/theme/{name}"), name, app.prefs.theme == choice).on_press(move |s: &mut App| s.set_prefs(|p| p.theme = choice)));
-    }
-    let mut accents = row().gap(8.0).flex_wrap();
+/// A settings row: what it is on the left, its control on the right.
+fn setting(t: &Theme, title: &str, hint: &str, control: El) -> El {
+    row().w_full().py(12.0).gap(16.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line)
+        .child(col().grow(1.0).min_w(0.0).gap(2.0).child(label(title, ty::MEDIUM, t.ink)).child(label(hint, ty::XS, t.muted_fg).wrap().w_full()))
+        .child(control)
+}
+
+fn general(t: &Theme, app: &App) -> El {
+    let chosen = match app.prefs.theme {
+        ThemeChoice::System => "system",
+        ThemeChoice::Light => "light",
+        ThemeChoice::Dark => "dark",
+    };
+    let themes = el().w(240.0).child(segmented(
+        t,
+        "settings/theme",
+        vec![
+            Seg { id: "system", icon: None, label: "System".into(), help: None },
+            Seg { id: "light", icon: Some("sun"), label: "Light".into(), help: None },
+            Seg { id: "dark", icon: Some("moon"), label: "Dark".into(), help: None },
+        ],
+        chosen,
+        |s: &mut App, id| {
+            let choice = match id {
+                "light" => ThemeChoice::Light,
+                "dark" => ThemeChoice::Dark,
+                _ => ThemeChoice::System,
+            };
+            s.set_prefs(|p| p.theme = choice);
+        },
+    ));
+    let mut accents = row().gap(8.0);
     for a in Accent::ALL {
         let on = app.prefs.accent == a;
         accents = accents.child(
-            col().key(format!("settings/accent/{}", a.id())).gap(4.0).items_center().focusable(true)
-                .child(el().size(28.0, 28.0).radius(14.0).fill(a.swatch(t.dark)).border(if on { 3.0 } else { 1.0 }, if on { t.ink } else { t.line }))
-                .child(label(a.id(), ty::XS, if on { t.ink } else { t.muted_fg }))
+            el().key(format!("settings/accent/{}", a.id())).size(22.0, 22.0).radius(12.0).center().focusable(true).press_scale(0.9).motion(mo::HOVER)
+                .fill(a.swatch(t.dark))
+                .border(1.0, t.edge)
+                .help(a.id())
+                .child(if on { icon("check", 12.0, if a == Accent::Mono { t.accent_fg } else { Color::WHITE }) } else { el() })
                 .on_press(move |s: &mut App| s.set_prefs(|p| p.accent = a)),
         );
     }
-    col().gap(18.0)
-        .child(heading(t, "Appearance", "Light, dark, or follow the system. One accent colour marks selection, focus and whatever is live."))
-        .child(col().gap(8.0).child(label("Theme", ty::LABEL, t.muted_fg)).child(themes))
-        .child(col().gap(8.0).child(label("Accent", ty::LABEL, t.muted_fg)).child(accents))
+    col().w_full()
+        .child(heading(t, "General", "How Sheet looks."))
+        .child(setting(t, "Appearance", "Light, dark, or follow the system.", themes))
+        .child(setting(t, "Accent", "Marks selection, focus and whatever is live.", accents))
 }
 
 fn agents(t: &Theme, app: &App) -> El {
     let home = home();
-    let mut list = col().gap(6.0);
+    let mut list = col().w_full();
     for agent in sheet_setup::Agent::ALL {
         let connected = sheet_setup::is_installed(agent, &home);
+        let button = if connected { secondary(t, &format!("settings/agent/{}", agent.id()), "Reconnect") } else { primary(t, &format!("settings/agent/{}", agent.id()), "Connect") };
         list = list.child(
-            row().w_full().h(40.0).px(12.0).gap(10.0).items_center().radius(8.0).fill(t.well)
+            row().w_full().py(10.0).gap(10.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line)
+                .child(el().size(8.0, 8.0).radius(4.0).fill(if connected { t.success } else { t.input }))
                 .child(label(agent.label(), ty::MEDIUM, t.ink).grow(1.0))
-                .child(label(if connected { "Connected" } else { "" }, ty::XS, t.muted_fg))
-                .child(ghost(t, &format!("settings/agent/{}", agent.id()), if connected { "Reconnect" } else { "Connect" }).on_press(move |s: &mut App| s.connect_agent(agent))),
+                .child(label(if connected { "Connected" } else { "Not connected" }, ty::XS, t.muted_fg))
+                .child(button.on_press(move |s: &mut App| s.connect_agent(agent))),
         );
     }
     let server = match &app.server {
-        Ok(addr) => format!("Agents reach Sheet at http://{addr}/mcp while this window is open."),
+        Ok(addr) => format!("Agents reach Sheet at http://{addr}/mcp while Sheet is open. Connect writes that address into each agent's settings."),
         Err(e) => format!("Sheet's MCP server is not running here ({e}). Agents can still use one started with `sheet-mcp`."),
     };
-    col().gap(18.0)
+    col().w_full()
         .child(heading(t, "Agents", &server))
         .child(list)
-        .child(col().gap(8.0)
-            .child(label("Design skill", ty::LABEL, t.muted_fg))
-            .child(label("Installs sheet-design-guide, which teaches agents how to build and check designs here, into every agent's skills folder on this machine.", ty::XS, t.muted_fg).wrap().w_full())
-            .child(row().child(primary(t, "settings/skill", "Install skill").on_press(|s: &mut App| s.install_skill()))))
+        .child(setting(t, "Design skill", "Teaches agents how to build and check designs here. Installs into every agent's skills folder on this machine.", secondary(t, "settings/skill", "Install skill").on_press(|s: &mut App| s.install_skill())))
 }
 
 fn shortcuts(t: &Theme) -> El {
-    let mut list = col().gap(2.0);
+    let mut list = col().w_full();
     for (keys, what) in [
+        ("V", "Select"),
+        ("H", "Hand"),
+        ("F", "Add a frame"),
         ("⌘Z", "Undo"),
         ("⇧⌘Z", "Redo"),
-        ("⌘C / ⌘V", "Copy and paste layers"),
+        ("⌘C  ⌘V", "Copy and paste layers"),
         ("⌘D", "Duplicate"),
-        ("⌘G / ⇧⌘G", "Group / ungroup"),
-        ("] / [", "Bring forward / send backward"),
+        ("⌘G  ⇧⌘G", "Group and ungroup"),
+        ("]  [", "Bring forward and send backward"),
         ("⌫", "Delete the selection"),
         ("Esc", "Deselect, or leave text editing"),
-        ("Double-click", "Edit text in place"),
-        ("Space + drag", "Pan"),
-        ("⌘+ / ⌘- / ⌘0", "Zoom in / out / fit"),
+        ("Space", "Hold and drag to pan"),
+        ("⌘+  ⌘-  ⌘0", "Zoom in, out, to fit"),
         ("⌘,", "Settings"),
     ] {
-        list = list.child(row().w_full().h(30.0).px(12.0).items_center().radius(6.0).hover(t.hover).child(label(what, ty::SM, t.ink).grow(1.0)).child(label(keys, ty::MONO_SM, t.muted_fg)));
+        list = list.child(row().w_full().h(36.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line).child(label(what, ty::SM, t.ink).grow(1.0)).child(kbd(t, keys)));
     }
-    col().gap(18.0).child(heading(t, "Shortcuts", "What the keyboard does in the editor.")).child(list)
+    col().w_full().child(heading(t, "Shortcuts", "Double-click text on the canvas to edit it in place; right-click a layer for everything else.")).child(list)
 }
 
-fn updates(t: &Theme, app: &App) -> El {
+fn about(t: &Theme, app: &App) -> El {
     let state = app.settings.as_ref().and_then(|s| s.update.lock().ok().map(|u| u.clone())).unwrap_or(UpdateState::Idle);
     let line = match &state {
-        UpdateState::Idle => "Not checked yet this session.".to_owned(),
+        UpdateState::Idle => "Not checked yet.".to_owned(),
         UpdateState::Checking => "Checking…".to_owned(),
-        UpdateState::UpToDate { latest } => format!("You're up to date (latest release {latest})."),
+        UpdateState::UpToDate { latest } => format!("Up to date. The latest release is {latest}."),
         UpdateState::Available { latest, .. } => format!("Sheet {latest} is out."),
         UpdateState::Failed(e) => e.clone(),
     };
-    let mut actions = row().gap(6.0).child(primary(t, "settings/update/check", "Check for updates").on_press(|s: &mut App| {
-        if let Some(st) = &s.settings {
-            check_updates(st.update.clone());
-        }
-    }));
-    if let UpdateState::Available { url, .. } = state {
-        actions = actions.child(ghost(t, "settings/update/open", "Open release page").on_press_tx(move |_: &mut App, tx: &mut rune::Tx| {
+    let control = match state {
+        UpdateState::Available { url, .. } => primary(t, "settings/update/open", "Download").on_press_tx(move |_: &mut App, tx: &mut rune::Tx| {
             let _ = tx.open_url(&url);
-        }));
-    }
-    col().gap(18.0)
-        .child(heading(t, "Updates", &format!("This is Sheet {} (native).", env!("CARGO_PKG_VERSION"))))
-        .child(label(line, ty::SM, t.ink).wrap().w_full())
-        .child(actions)
+        }),
+        _ => secondary(t, "settings/update/check", "Check now").on_press(|s: &mut App| {
+            if let Some(st) = &s.settings {
+                check_updates(st.update.clone());
+            }
+        }),
+    };
+    col().w_full()
+        .child(heading(t, "About", &format!("Sheet {}. Your designs live in one SQLite file on this machine.", env!("CARGO_PKG_VERSION"))))
+        .child(setting(t, "Updates", &line, control))
+        .child(setting(t, "Data", &sheet_db::default_path().display().to_string(), el()))
 }
 
 pub fn view(t: &Theme, app: &App, s: &Settings) -> El {
-    let mut nav = col().w(200.0).h_full().gap(2.0).padding(12.0).fill(t.surface).border_sides([0.0, 1.0, 0.0, 0.0], t.line).child(label("Settings", ty::LABEL, t.muted_fg).px(10.0).py(8.0));
-    for (sec, name) in [(Section::Appearance, "Appearance"), (Section::Agents, "Agents"), (Section::Shortcuts, "Shortcuts"), (Section::Updates, "Updates")] {
-        nav = nav.child(ghost(t, &format!("settings/nav/{name}"), name).fill(if s.section == sec { t.hover } else { Color::TRANSPARENT }).on_press(move |a: &mut App| {
-            if let Some(st) = a.settings.as_mut() {
-                st.section = sec;
-                st.messages.clear();
-            }
-        }));
+    let mut nav = col().w(196.0).h_full().gap(2.0).padding(10.0).pt(16.0).border_sides([0.0, 1.0, 0.0, 0.0], t.line);
+    for (sec, name, glyph) in [(Section::Appearance, "General", "appearance"), (Section::Agents, "Agents", "bot"), (Section::Shortcuts, "Shortcuts", "keyboard"), (Section::Updates, "About", "info")] {
+        let on = s.section == sec;
+        nav = nav.child(
+            row().key(format!("settings/nav/{name}")).w_full().h(30.0).px(8.0).gap(8.0).radius(8.0).items_center().focusable(true).motion(mo::HOVER)
+                .fill(if on { t.hover } else { Color::TRANSPARENT })
+                .hover(t.hover)
+                .child(icon(glyph, 16.0, if on { t.ink } else { t.muted_fg }))
+                .child(label(name, ty::SM, if on { t.ink } else { t.muted_fg }))
+                .on_press(move |a: &mut App| {
+                    if let Some(st) = a.settings.as_mut() {
+                        st.section = sec;
+                        st.messages.clear();
+                    }
+                }),
+        );
     }
-    nav = nav.child(el().grow(1.0)).child(ghost(t, "settings/close", "Done").on_press(|a: &mut App| a.settings = None));
     let body = match s.section {
-        Section::Appearance => appearance(t, app),
+        Section::Appearance => general(t, app),
         Section::Agents => agents(t, app),
         Section::Shortcuts => shortcuts(t),
-        Section::Updates => updates(t, app),
+        Section::Updates => about(t, app),
     };
-    let mut content = col().w_full().max_w(560.0).gap(16.0).padding(28.0).child(body);
+    let mut content = col().w_full().gap(4.0).px(28.0).pt(24.0).pb(28.0).child(body);
     for m in &s.messages {
-        content = content.child(label(m.clone(), ty::XS, t.muted_fg).wrap().w_full());
+        content = content.child(row().w_full().mt(8.0).px(10.0).py(8.0).radius(8.0).fill(t.well).child(label(m.clone(), ty::XS, t.muted_fg).wrap().w_full()));
     }
-    el().key("settings-sheet").absolute(0.0, 0.0).w_full().h_full().fill(Color::BLACK.alpha(0.35)).center()
-        .on_press(|_: &mut App| {})
+    let panel = row().w(780.0).h(540.0).fill(t.surface)
+        .child(vibrant(t, nav))
         .child(
-            row().w(800.0).h(560.0).radius(12.0).fill(t.background).border(1.0, t.line).clip_rounded(12.0)
-                .child(nav)
-                .child(col().key("settings-body").grow(1.0).h_full().min_w(0.0).scroll(ScrollSpec::default()).child(content)),
-        )
+            el().grow(1.0).h_full().min_w(0.0)
+                .child(col().key("settings-body").w_full().h_full().scroll(ScrollSpec::default()).child(content))
+                .child(icon_button(t, "settings/close", "close", "Close  Esc").pin(None, Some(12.0), Some(12.0), None).on_press(|a: &mut App| a.settings = None)),
+        );
+    modal(t, "settings", panel, |a: &mut App| a.settings = None)
 }
 
 #[cfg(test)]

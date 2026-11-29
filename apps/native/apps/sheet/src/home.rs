@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rune::{Color, Cx, El, ScrollSpec, TextEdit, col, el, memo, row};
+use rune::{Cx, El, ScrollSpec, TextEdit, col, el, memo, row};
 use sheet_db::{DesignSummary, Listing};
 use sheet_layout::Layout;
 use sheet_css::StyledTree;
@@ -12,7 +12,8 @@ use sheet_model::Document;
 use crate::App;
 use sheet_render::{Paint, content_bounds};
 use crate::theme::{Theme, ty};
-use crate::widgets::{ghost, ghost_icon, icon_button, label, primary};
+use crate::theme::mo;
+use crate::widgets::{Seg, card, empty, icon_button, label, primary, segmented, vibrant};
 
 pub struct Preview {
     doc: Document,
@@ -104,10 +105,49 @@ fn preview(t: &Theme, p: &Preview, w: f32, h: f32, media: &sheet_render::Frames,
     frame.child(world)
 }
 
+fn file_menu(archived: bool) -> rune::PopupMenu {
+    use rune::{PopupItem, PopupMenu};
+    if archived {
+        PopupMenu::new()
+            .item(PopupItem::new("restore", "Restore").symbol("arrow.uturn.backward"))
+            .separator()
+            .item(PopupItem::new("delete", "Delete forever…").symbol("trash"))
+    } else {
+        PopupMenu::new()
+            .item(PopupItem::new("open", "Open").symbol("arrow.up.forward.app"))
+            .item(PopupItem::new("duplicate", "Duplicate").symbol("plus.square.on.square"))
+            .separator()
+            .item(PopupItem::new("archive", "Archive").symbol("archivebox"))
+    }
+}
+
+impl App {
+    fn file_action(&mut self, id: &str, action: &str) {
+        match action {
+            "open" => self.open(id),
+            "duplicate" => self.duplicate(id),
+            "archive" => self.archive(id),
+            "restore" => self.restore(id),
+            "delete" => self.delete_forever(id),
+            _ => {}
+        }
+    }
+
+    fn open_file_menu(&mut self, tx: &mut rune::Tx, id: String, archived: bool, anchor: rune::PopupAnchor) {
+        tx.popup_menu(file_menu(archived), anchor, move |s: &mut App, picked, _| {
+            if let Some(action) = picked {
+                s.file_action(&id, action);
+            }
+        });
+    }
+}
+
 fn tile(t: &Theme, home: &Home, d: &DesignSummary, p: Option<&Rc<Preview>>, archived: bool) -> El {
-    let (w, h) = (236.0, 148.0);
-    let id = d.id.clone();
+    let (w, h) = (248.0, 160.0);
     let id_open = d.id.clone();
+    let id_menu = d.id.clone();
+    let id_more = d.id.clone();
+    let more_key = format!("more/{}", d.id);
     let thumb = match p {
         Some(p) => {
             let p = p.clone();
@@ -116,62 +156,52 @@ fn tile(t: &Theme, home: &Home, d: &DesignSummary, p: Option<&Rc<Preview>>, arch
         }
         None => el().size(w, h),
     };
-    let actions = if archived {
-        row().gap(4.0)
-            .child(ghost(t, &format!("restore/{}", d.id), "Restore").on_press(move |s: &mut App| s.restore(&id)))
-            .child(ghost(t, &format!("delete/{}", d.id), "Delete").on_press({
-                let id = d.id.clone();
-                move |s: &mut App| s.delete_forever(&id)
-            }))
-    } else {
-        row().gap(4.0)
-            .child(ghost(t, &format!("dup/{}", d.id), "Duplicate").on_press(move |s: &mut App| s.duplicate(&id)))
-            .child(ghost(t, &format!("archive/{}", d.id), "Archive").on_press({
-                let id = d.id.clone();
-                move |s: &mut App| s.archive(&id)
-            }))
-    };
+    let more = el().key(more_key.clone()).size(26.0, 26.0).radius(6.0).center().hover(t.hover).focusable(true).press_scale(mo::PRESS).motion(mo::HOVER)
+        .help("More")
+        .child(crate::icons::icon("more", 16.0, t.muted_fg))
+        .on_press_tx(move |s: &mut App, tx: &mut rune::Tx| s.open_file_menu(tx, id_more.clone(), archived, more_key.clone().into()));
     col()
         .key(format!("tile/{}", d.id))
         .w(w + 12.0)
         .padding(6.0)
         .radius(12.0)
-        .fill(t.surface)
-        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: t.edge, inset: false })
-        .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: Color::BLACK.alpha(0.05), inset: false })
-        .hover(t.hover.alpha(0.4))
-        .on_double_press(move |s: &mut App| s.open(&id_open))
-        .child(el().size(w, h).radius(12.0).fill(t.canvas).child(thumb))
+        .hover(t.hover)
+        .motion(mo::HOVER)
+        .press_scale(0.985)
+        .focusable(true)
+        .help(if archived { "Restore to open it" } else { "Double-click to open" })
+        .on_double_press(move |s: &mut App| {
+            if !archived {
+                s.open(&id_open);
+            }
+        })
+        .on_secondary_press(move |s: &mut App, p: rune::PointerPress, tx: &mut rune::Tx| s.open_file_menu(tx, id_menu.clone(), archived, p.into()))
         .child(
-            row().w_full().pt(10.0).px(6.0).pb(4.0).items_center()
-                .child(col().grow(1.0).min_w(0.0).gap(3.0)
+            el().size(w, h).radius(8.0).fill(t.canvas)
+                .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: t.edge, inset: false })
+                .child(thumb),
+        )
+        .child(
+            row().w_full().pt(10.0).pl(4.0).pb(2.0).gap(6.0).items_center()
+                .child(col().grow(1.0).min_w(0.0).gap(2.0)
                     .child(label(d.name.clone(), ty::MEDIUM, t.ink).truncate())
                     .child(label(format!("{} · {} layers", ago(d.updated_at), d.node_count), ty::XS, t.muted_fg).truncate()))
-                .child(actions),
+                .child(more),
         )
 }
 
 pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
     let t = &s.theme(cx);
+    s.view_theme.set(*t);
+    let leading = cx.chrome_insets().leading;
     let query = home.search.text.to_ascii_lowercase();
     let shown: Vec<&DesignSummary> = home.designs.iter().filter(|d| query.is_empty() || d.name.to_ascii_lowercase().contains(&query)).collect();
     let archived = home.listing == Listing::Archived;
 
-    let bar = row().w_full().h(44.0).px(16.0).items_center().gap(8.0).window_drag()
-        .child(el().w(64.0))
-        .child(label("Sheet", ty::LABEL, t.ink))
-        .child(el().grow(1.0))
-        .child(ghost_icon(t, "tab/files", "folder", "Files").fill(if archived { Color::TRANSPARENT } else { t.hover }).on_press(|s: &mut App| s.show_listing(Listing::Active)))
-        .child(ghost_icon(t, "tab/archived", "archive", "Archived").fill(if archived { t.hover } else { Color::TRANSPARENT }).on_press(|s: &mut App| s.show_listing(Listing::Archived)))
-        .child(icon_button(t, "theme", if t.dark { "sun" } else { "moon" }, if t.dark { "Light theme" } else { "Dark theme" }).on_press(|s: &mut App| s.toggle_theme()))
-        .child(icon_button(t, "settings", "settings", "Settings").on_press(|s: &mut App| s.open_settings()));
-
-    let search = row().w(560.0).h(48.0).px(16.0).radius(12.0).items_center().gap(10.0).fill(t.surface)
-        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: t.edge, inset: false })
-        .box_shadow(rune::Shadow { x: 0.0, y: 4.0, blur: 14.0, spread: -3.0, color: Color::BLACK.alpha(0.1), inset: false })
-        .child(crate::icons::icon("search", 18.0, t.muted_fg))
+    let search = row().w(320.0).h(30.0).px(10.0).radius(8.0).items_center().gap(8.0).fill(t.well).border(1.0, t.line)
+        .child(crate::icons::icon("search", 15.0, t.muted_fg))
         .child(el().grow(1.0).child(
-            rune::text_input(&home.search, ty::BODY)
+            rune::text_input(&home.search, ty::SM)
                 .key("search")
                 .w_full()
                 .color(t.ink)
@@ -179,34 +209,51 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
                 .label("Search files")
                 .on_edit(|s: &mut App| s.home_search()),
         ));
-
-    let header = row().w_full().items_center().gap(12.0).px(4.0).pb(12.0)
-        .child(label(if archived { "Archived" } else { "Files" }, ty::LABEL, t.ink))
-        .child(label(format!("{}", shown.len()), ty::XS, t.muted_fg))
+    let tabs = el().w(200.0).child(segmented(
+        t,
+        "home-tabs",
+        vec![
+            Seg { id: "files", icon: Some("folder"), label: "Files".into(), help: None },
+            Seg { id: "archived", icon: Some("archive"), label: "Archived".into(), help: None },
+        ],
+        if archived { "archived" } else { "files" },
+        |s: &mut App, id| s.show_listing(if id == "archived" { Listing::Archived } else { Listing::Active }),
+    ));
+    let bar = row().w_full().h(48.0).pl(leading.max(12.0) + 8.0).pr(12.0).items_center().gap(10.0).window_drag()
+        .child(tabs)
         .child(el().grow(1.0))
-        .child(if archived { el() } else { primary(t, "new", "New design").on_press(|s: &mut App| s.create()) });
+        .child(search)
+        .child(el().grow(1.0))
+        .child(if archived { el() } else { primary(t, "new", "New design").on_press(|s: &mut App| s.create()) })
+        .child(icon_button(t, "settings", "settings", "Settings  ⌘,").on_press(|s: &mut App| s.open_settings()));
 
-    let mut grid = row().w_full().flex_wrap().gap(16.0);
+    let mut grid = row().w_full().flex_wrap().gap(12.0);
     for d in &shown {
         grid = grid.child(tile(t, home, d, home.previews.get(&d.id).map(|(_, p)| p), archived));
     }
     let body = if shown.is_empty() {
-        col().w_full().items_center().py(80.0).gap(8.0)
-            .child(label(if archived { "Nothing archived" } else { "Design with your agent, or by hand" }, ty::TITLE, t.ink))
-            .child(label(if archived { "Archived files show here until you delete them for good." } else { "Make a design here, or point an agent at Sheet's MCP server." }, ty::BODY, t.muted_fg))
+        if !query.is_empty() {
+            empty(t, "No files match", &format!("Nothing is named like “{}”.", home.search.text), None)
+        } else if archived {
+            empty(t, "Nothing archived", "Files you archive wait here until you restore them or delete them for good.", None)
+        } else {
+            empty(t, "Design with your agent, or by hand", "Start a design here, or connect an agent in Settings › Agents and ask it to make one.", Some(primary(t, "new-empty", "New design").on_press(|s: &mut App| s.create())))
+        }
     } else {
         grid
     };
 
-    let mut main = col().w_full().max_w(1152.0).px(40.0).pb(80.0).self_center()
-        .child(row().w_full().justify_center().pt(48.0).pb(40.0).child(search));
+    let mut main = col().w_full().max_w(1180.0).px(28.0).pt(24.0).pb(48.0).self_center();
     if let Some(err) = &home.error {
-        main = main.child(row().w_full().mb(16.0).px(12.0).py(8.0).radius(12.0).fill(t.destructive.alpha(0.08))
+        main = main.child(row().w_full().mb(16.0).px(12.0).py(8.0).radius(8.0).fill(t.destructive.alpha(0.1))
             .child(label(format!("Your files could not be listed: {err} Nothing was changed."), ty::SM, t.destructive)));
     }
-    main = main.child(header).child(body);
+    main = main
+        .child(row().w_full().items_center().gap(8.0).px(6.0).pb(14.0)
+            .child(label(if archived { "Archived" } else { "Recent" }, ty::TITLE, t.ink))
+            .child(label(format!("{}", shown.len()), ty::MONO_SM, t.muted_fg)))
+        .child(body);
 
-    col().w_full().h_full().fill(t.background)
-        .child(bar)
-        .child(col().key("home/scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(main))
+    let content = card(t, col().grow(1.0).min_h(0.0).w_full()).child(col().key("home/scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(main));
+    vibrant(t, col().w_full().h_full().child(bar).child(row().w_full().grow(1.0).min_h(0.0).px(8.0).pb(8.0).child(content)))
 }

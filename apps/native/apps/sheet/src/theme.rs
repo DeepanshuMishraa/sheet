@@ -25,6 +25,15 @@ pub struct Theme {
     pub input: Color,
     pub destructive: Color,
     pub selection: Color,
+    /// The tint laid over the window's vibrancy (macOS sidebar material), or the solid colour
+    /// where there is none.
+    pub vibrancy: Color,
+    /// The raised content card the canvas and lists sit in.
+    pub card: Color,
+    /// Floating chrome over the canvas: toolbars, popovers, toasts.
+    pub float: Color,
+    pub shadow: Color,
+    pub success: Color,
 }
 
 fn hex(s: &str) -> Color {
@@ -35,48 +44,58 @@ impl Theme {
     pub fn light() -> Theme {
         Theme {
             dark: false,
-            canvas: hex("#f2f2f0"),
-            dot: hex("#d6d6d2"),
-            ink: hex("#0d0d0d"),
-            accent: hex("#0d0d0d"),
+            canvas: hex("#efefed"),
+            dot: hex("#d9d9d5"),
+            ink: hex("#171717"),
+            accent: hex("#171717"),
             accent_fg: hex("#ffffff"),
-            background: hex("#fafaf9"),
+            background: hex("#f3f3f2"),
             surface: hex("#ffffff"),
-            surface_2: hex("#f6f6f4"),
-            well: hex("#ecece9"),
-            secondary: hex("#f0f0ee"),
-            muted_fg: hex("#77776f"),
-            hover: hex("#0d0d0d").alpha(0.055),
-            border: hex("#e4e4e0"),
-            line: hex("#e4e4e0"),
-            edge: hex("#0d0d0d").alpha(0.08),
-            input: hex("#d6d6d2"),
-            destructive: hex("#d92d20"),
+            surface_2: hex("#f7f7f6"),
+            well: hex("#efefee"),
+            secondary: hex("#ececea"),
+            muted_fg: hex("#737373"),
+            hover: hex("#171717").alpha(0.05),
+            border: hex("#e5e5e3"),
+            line: hex("#e8e8e6"),
+            edge: hex("#171717").alpha(0.08),
+            input: hex("#dcdcd9"),
+            destructive: hex("#dc2626"),
             selection: hex("#2563eb"),
+            vibrancy: hex("#f3f3f2").alpha(0.55),
+            card: hex("#ffffff"),
+            float: hex("#ffffff"),
+            shadow: Color::BLACK.alpha(0.08),
+            success: hex("#16a34a"),
         }
     }
 
     pub fn dark() -> Theme {
         Theme {
             dark: true,
-            canvas: hex("#161616"),
-            dot: hex("#2e2e2e"),
+            canvas: hex("#141414"),
+            dot: hex("#262626"),
             ink: hex("#e5e5e5"),
             accent: hex("#e5e5e5"),
             accent_fg: hex("#1c1c1c"),
             background: hex("#1c1c1c"),
-            surface: hex("#1c1c1c"),
-            surface_2: hex("#242424"),
-            well: hex("#161616"),
+            surface: hex("#212121"),
+            surface_2: hex("#272727"),
+            well: hex("#181818"),
             secondary: hex("#262626"),
             muted_fg: hex("#a1a1a1"),
             hover: Color::WHITE.alpha(0.06),
             border: hex("#2e2e2e"),
-            line: hex("#2c2c2c"),
-            edge: Color::WHITE.alpha(0.09),
-            input: hex("#3a3a3a"),
-            destructive: hex("#f04438"),
+            line: hex("#2a2a2a"),
+            edge: Color::WHITE.alpha(0.08),
+            input: hex("#363636"),
+            destructive: hex("#f87171"),
             selection: hex("#4d8dff"),
+            vibrancy: hex("#1c1c1c").alpha(0.7),
+            card: hex("#212121"),
+            float: hex("#262626"),
+            shadow: Color::BLACK.alpha(0.4),
+            success: hex("#4ade80"),
         }
     }
 
@@ -131,7 +150,7 @@ impl Accent {
     /// Light fill, dark fill, and the ink that reads on the dark fill.
     fn colors(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Accent::Mono => ("#0d0d0d", "#e5e5e5", "#1c1c1c"),
+            Accent::Mono => ("#171717", "#e5e5e5", "#1c1c1c"),
             Accent::Orange => ("#f0541a", "#ff6a2b", "#ffffff"),
             Accent::Blue => ("#2563eb", "#4d8dff", "#ffffff"),
             Accent::Violet => ("#7c3aed", "#9a77ff", "#ffffff"),
@@ -158,10 +177,27 @@ pub mod ty {
     const TRACK: f32 = -0.15;
     pub const XS: TextStyle = TextStyle::new(11.0, 400.0).family(UI).tracking(TRACK);
     pub const SM: TextStyle = TextStyle::new(12.0, 400.0).family(UI).tracking(TRACK);
-    pub const BODY: TextStyle = TextStyle::new(13.0, 400.0).family(UI).tracking(TRACK);
     pub const MEDIUM: TextStyle = TextStyle::new(13.0, 500.0).family(UI).tracking(TRACK);
     pub const LABEL: TextStyle = TextStyle::new(12.0, 600.0).family(UI).tracking(TRACK);
     pub const TITLE: TextStyle = TextStyle::new(20.0, 600.0).family(UI).tracking(TRACK);
     pub const MONO_XS: TextStyle = TextStyle::new(11.0, 400.0).family(CODE).tracking(TRACK);
     pub const MONO_SM: TextStyle = TextStyle::new(12.0, 400.0).family(CODE).tracking(TRACK);
+}
+
+/// Motion, after Emil Kowalski's rules: ease-out for what enters, under 300 ms, a 0.97 press,
+/// nothing on keyboard actions or on what people do hundreds of times an hour (selection,
+/// hover outlines, typing). Rune turns these off under Reduce Motion.
+pub mod mo {
+    use rune::{Curve, Easing, Spring};
+    /// Strong ease-out (`cubic-bezier(0.23, 1, 0.32, 1)`): fast start, gentle landing.
+    pub const OUT: Easing = Easing::cubic(0.23, 1.0, 0.32, 1.0);
+    /// Hover and pressed fills: quick enough to feel immediate.
+    pub const HOVER: Spring = Spring::new(0.14, 0.0);
+    /// Indicators that slide between options (tabs, segmented controls).
+    pub const GLIDE: Spring = Spring::new(0.26, 0.0);
+    /// Popovers, menus and dialogs coming in, and going out faster than they came.
+    pub const ENTER: Curve = Curve::tween(0.2, OUT);
+    pub const EXIT: Curve = Curve::tween(0.13, Easing::EASE_IN);
+    /// A pressed button's scale.
+    pub const PRESS: f32 = 0.97;
 }

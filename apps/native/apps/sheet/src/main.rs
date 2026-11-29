@@ -54,6 +54,8 @@ pub struct App {
     pub settings: Option<settings::Settings>,
     /// Layers copied with ⌘C, as their subtrees (parents first).
     pub clipboard: Vec<sheet_model::Node>,
+    /// The theme the last view was built with, for rows a virtual list builds later.
+    pub view_theme: std::cell::Cell<Theme>,
 }
 
 /// Asset bytes read from the database at `path`; each read opens its own connection, since
@@ -97,6 +99,7 @@ impl App {
             prefs,
             settings: None,
             clipboard: Vec::new(),
+            view_theme: std::cell::Cell::new(Theme::dark()),
         }
     }
 
@@ -121,6 +124,13 @@ impl App {
             _ => ThemeChoice::Dark,
         };
         self.set_prefs(|p| p.theme = next);
+    }
+
+    pub fn editor(&self) -> Option<&Editor> {
+        match &self.screen {
+            Screen::Editor(e) => Some(e),
+            Screen::Home(_) => None,
+        }
     }
 
     pub fn editor_mut(&mut self) -> Option<&mut Editor> {
@@ -281,6 +291,18 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 e.refresh_comments(db);
                 changed |= before != e.comments;
             }
+            // A notice leaves on its own after six seconds.
+            match (&e.status, &e.status_seen) {
+                (None, _) => e.status_seen = None,
+                (Some(m), Some((seen, at))) if m == seen => {
+                    if clock - at > 6.0 {
+                        e.status = None;
+                        e.status_seen = None;
+                        changed = true;
+                    }
+                }
+                (Some(m), _) => e.status_seen = Some((m.clone(), clock)),
+            }
             let agents = presence.in_design(&e.design.id, now);
             if agents != e.agents {
                 e.agents = agents;
@@ -318,7 +340,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
 }
 
 fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let in_field = tx.focused().is_some_and(|k| k.starts_with("prop/") || matches!(k, "search" | "design-name" | "canvas-text" | "icon-search" | "comment-draft" | "version-name"));
+    let in_field = tx.focused().is_some_and(|k| k.starts_with("prop/") || k.starts_with("page/") || matches!(k, "search" | "design-name" | "canvas-text" | "icon-search" | "comment-draft" | "version-name"));
     if let Key::Command(',') = ev.key {
         s.open_settings();
         return true;
@@ -397,6 +419,16 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             true
         }
+        (Key::Text(t), m) if (t == "v" || t == "h") && !in_field && !m.cmd => {
+            if let Some(e) = s.editor_mut() {
+                e.tool = if t == "h" { editor::Tool::Hand } else { editor::Tool::Select };
+            }
+            true
+        }
+        (Key::Text(t), m) if t == "f" && !in_field && !m.cmd && s.editor().is_some() => {
+            s.open_frame_menu(tx);
+            true
+        }
         (Key::Text(t), _) if t == " " && !in_field => {
             if let Some(e) = s.editor_mut() {
                 e.space_held = true;
@@ -423,16 +455,30 @@ fn scene_editor(s: &mut App) {
     }
 }
 
+fn scene_settings(s: &mut App) {
+    s.open_settings();
+}
+
 fn scene_dark(s: &mut App) {
     s.theme_choice = ThemeChoice::Dark;
 }
 
 fn main() {
-    rune::run(AppSpec::<App> {
-        scenes: &[("editor", scene_editor), ("dark", scene_dark)],
-        min_size: Some((900.0, 600.0)),
+    let spec = AppSpec::<App> {
+        scenes: &[("editor", scene_editor), ("dark", scene_dark), ("settings", scene_settings)],
+        min_size: Some((960.0, 620.0)),
         on_key: Some(on_key),
         poll: Some(poll),
         ..AppSpec::new("Sheet", (1440.0, 900.0), App::init, view)
-    });
+    };
+    // The view draws the titlebar (traffic lights over it on macOS); panels sit on the
+    // window's vibrancy there, Mica on Windows 11, compositor blur on Wayland.
+    let backdrop = if cfg!(target_os = "windows") {
+        rune::WindowBackdrop::Mica
+    } else if cfg!(target_os = "linux") {
+        rune::WindowBackdrop::Blur
+    } else {
+        rune::WindowBackdrop::None
+    };
+    rune::App::new(spec).titlebar(rune::Titlebar::new(48.0).traffic_lights(18.0, 17.0)).window_backdrop(backdrop).run();
 }

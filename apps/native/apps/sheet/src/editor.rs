@@ -25,7 +25,7 @@ pub enum Gesture {
     /// Resizing from a handle. `handle` is -1, 0 or 1 per axis (left/none/right, top/none/bottom);
     /// `start` is the box in page points at the press, `origin` its authored left/top when it
     /// is free-positioned, and `base` the document the preview is drawn from.
-    Resizing { id: NodeId, handle: [i8; 2], start: [f32; 4], origin: Option<(f32, f32)>, base: Box<Document>, styles: BTreeMap<String, Option<String>> },
+    Resizing { id: NodeId, handle: [i8; 2], start: [f32; 4], origin: Option<(f32, f32)>, base: Rc<Document>, styles: BTreeMap<String, Option<String>> },
 }
 
 impl Gesture {
@@ -73,7 +73,7 @@ pub struct PropField {
 
 pub struct Editor {
     pub design: DesignSummary,
-    pub doc: Document,
+    pub doc: Rc<Document>,
     pub page: PageId,
     pub styled: Rc<StyledTree>,
     pub layout: Rc<Layout>,
@@ -139,8 +139,17 @@ pub struct Editor {
     /// A page tab being renamed: its page and the field.
     pub page_edit: Option<(PageId, TextEdit)>,
     pub stage_edit: TextEdit,
-    /// Frame size groups unfolded in the Frames list (they start folded).
-    pub preset_groups_open: HashSet<&'static str>,
+    /// The inspector's structured fields (position, appearance, type) for the selection.
+    pub quick: Vec<PropField>,
+    /// Bumped whenever `rows` is rebuilt, so the virtual layer list rekeys.
+    pub rows_gen: u64,
+    /// The document's parent→children index and the layers panel's rows, rebuilt when the
+    /// document, page or folding changes rather than on every frame.
+    pub index: Rc<sheet_model::Index>,
+    pub rows: Rc<Vec<(NodeId, usize)>>,
+    pub tool: Tool,
+    /// When the current status message appeared, so a notice can leave on its own.
+    pub status_seen: Option<(String, f64)>,
 }
 
 /// A branch under review before it applies: the comparison and the side picked per conflict.
@@ -158,6 +167,31 @@ pub struct CanvasText {
     pub edit: TextEdit,
 }
 
+/// The styles the inspector edits as fields, and whether each is a length.
+pub const QUICK: &[(&str, bool)] = &[
+    ("left", true),
+    ("top", true),
+    ("width", true),
+    ("height", true),
+    ("background", false),
+    ("border-radius", true),
+    ("opacity", false),
+    ("border", false),
+    ("color", false),
+    ("font-size", true),
+    ("font-weight", false),
+    ("font-family", false),
+    ("padding", true),
+    ("gap", true),
+];
+
+/// What a drag on empty canvas does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    Select,
+    Hand,
+}
+
 /// A gallery tile's size in px.
 pub const GALLERY_TILE: (f32, f32) = (104.0, 78.0);
 
@@ -168,8 +202,6 @@ pub enum LeftTab {
     Assets,
     Icons,
     Shaders,
-    /// The Frame tool's size list.
-    Frames,
 }
 
 /// The right panel's tabs.
@@ -250,7 +282,7 @@ impl Editor {
         let stage_edit = TextEdit::new(doc.stage_color(&page).unwrap_or(""));
         let mut ed = Editor {
             design,
-            doc,
+            doc: Rc::new(doc),
             page,
             styled: Rc::new(styled),
             layout: Rc::new(layout),
@@ -301,9 +333,15 @@ impl Editor {
             layer_drop: None,
             page_edit: None,
             stage_edit,
-            preset_groups_open: HashSet::new(),
+            quick: Vec::new(),
+            rows_gen: 0,
+            index: Rc::new(sheet_model::Index::default()),
+            rows: Rc::new(Vec::new()),
+            tool: Tool::Select,
+            status_seen: None,
         };
         ed.sync_shaders();
+        ed.refresh_rows();
         ed
     }
 
@@ -379,7 +417,7 @@ impl Editor {
         match db.restore_version(&self.design.id, id, self.design.revision) {
             Ok((revision, doc)) => {
                 self.design.revision = revision;
-                self.doc = doc;
+                self.doc = Rc::new(doc);
                 // The restore replaced the document wholesale; old inverses no longer apply.
                 self.undo.clear();
                 self.redo.clear();
@@ -433,11 +471,11 @@ impl Editor {
         let name = |ext: &str| format!("{base}.{ext}");
         match self.export_format {
             ExportFormat::Html => Ok((self.doc.to_page().into_bytes(), name("html"))),
-            ExportFormat::Json => serde_json::to_vec_pretty(&self.doc).map(|b| (b, name("json"))).map_err(|e| e.to_string()),
+            ExportFormat::Json => serde_json::to_vec_pretty(&*self.doc).map(|b| (b, name("json"))).map_err(|e| e.to_string()),
             f @ (ExportFormat::Png | ExportFormat::Jpg) => {
                 let format = if f == ExportFormat::Png { sheet_render::ImageFormat::Png } else { sheet_render::ImageFormat::Jpeg };
                 let opts = sheet_render::CaptureOptions { root: root.as_deref(), width: 1440.0, pixel_ratio: self.export_scale, format, images: &self.images };
-                sheet_render::capture(Rc::new(self.doc.clone()), &opts).map(|c| (c.bytes, name(f.ext()))).map_err(|e| e.to_string())
+                sheet_render::capture(self.doc.clone(), &opts).map(|c| (c.bytes, name(f.ext()))).map_err(|e| e.to_string())
             }
         }
     }
@@ -533,6 +571,23 @@ impl Editor {
             self.selected = None;
         }
         self.sync_fields();
+        self.refresh_rows();
+    }
+
+    /// Rebuilds the cached index and layer rows.
+    pub fn refresh_rows(&mut self) {
+        self.index = Rc::new(self.doc.index());
+        self.rows = Rc::new(self.layer_rows());
+        self.rows_gen += 1;
+    }
+
+    /// Folds or unfolds a layer in the layers panel.
+    pub fn toggle_collapsed(&mut self, id: &str) {
+        if !self.collapsed.remove(id) {
+            self.collapsed.insert(id.to_owned());
+        }
+        self.rows = Rc::new(self.layer_rows());
+        self.rows_gen += 1;
     }
 
     pub fn set_page(&mut self, page: PageId) {
@@ -650,11 +705,13 @@ impl Editor {
     /// The inspector's editable rows for the selection.
     pub fn sync_fields(&mut self) {
         self.fields.clear();
+        self.quick.clear();
         self.text_edit = None;
         let Some(id) = &self.selected else { return };
         match self.doc.nodes.get(id) {
             Some(Node::Element(e)) => {
                 self.fields = e.styles.iter().map(|(k, v)| PropField { name: k.clone(), edit: TextEdit::new(v.clone()) }).collect();
+                self.quick = QUICK.iter().map(|(k, _)| PropField { name: (*k).to_owned(), edit: TextEdit::new(e.styles.get(*k).cloned().unwrap_or_default()) }).collect();
                 // A text-only element edits its text in place, as the text layer does.
                 let index = self.doc.index();
                 let kids = index.children(id);
@@ -700,7 +757,7 @@ impl Editor {
                         Some(b) => b.revision = revision,
                         None => self.design.revision = revision,
                     }
-                    self.doc = document;
+                    self.doc = Rc::new(document);
                     self.status = None;
                     self.relayout();
                     return Some(inverse);
@@ -761,7 +818,7 @@ impl Editor {
                 if let Some(s) = summary {
                     self.design = s;
                 }
-                self.doc = doc;
+                self.doc = Rc::new(doc);
                 if let Some(p) = &self.page
                     && !self.doc.nodes.contains_key(p)
                 {
@@ -795,7 +852,7 @@ impl Editor {
         match loaded {
             Ok((branch, doc)) => {
                 self.branch = branch;
-                self.doc = doc;
+                self.doc = Rc::new(doc);
                 self.undo.clear();
                 self.redo.clear();
                 self.page = None;
@@ -1009,7 +1066,7 @@ impl Editor {
         }
         let start = self.layout.boxes[i].rect;
         let origin = self.movable(&id);
-        self.gesture = Gesture::Resizing { id, handle, start, origin, base: Box::new(self.doc.clone()), styles: BTreeMap::new() };
+        self.gesture = Gesture::Resizing { id, handle, start, origin, base: self.doc.clone(), styles: BTreeMap::new() };
     }
 
     /// Redraws the resized box from the press-time document, without saving.
@@ -1021,7 +1078,7 @@ impl Editor {
             patch: NodePatch::Element { tag: None, attributes: BTreeMap::new(), styles: styles.clone() },
         }]);
         if let Ok(result) = base.apply(&tx) {
-            self.doc = result.document;
+            self.doc = Rc::new(result.document);
             let (styled, layout) = lay_out(&self.doc, &self.page, &self.images);
             self.styled = Rc::new(styled);
             self.layout = Rc::new(layout);
@@ -1032,7 +1089,7 @@ impl Editor {
     /// Saves the resize as one transaction (one undo step) from the press-time document.
     pub fn end_resize(&mut self, db: &Db, cancelled: bool) {
         let Gesture::Resizing { id, base, styles, .. } = std::mem::replace(&mut self.gesture, Gesture::Idle) else { return };
-        self.doc = *base;
+        self.doc = base;
         if cancelled || styles.is_empty() {
             self.relayout();
             return;
@@ -1070,6 +1127,39 @@ impl Editor {
         let mut styles = BTreeMap::new();
         styles.insert(name.to_owned(), if value.is_empty() { None } else { Some(value) });
         self.patch_styles(db, &id, styles, "Edit style");
+    }
+
+    /// A structured inspector field: a bare number for a length gets `px`; empty removes it.
+    pub fn commit_quick(&mut self, db: &Db, name: &str) {
+        let Some(id) = self.selected.clone() else { return };
+        let Some(field) = self.quick.iter().find(|f| f.name == name) else { return };
+        let mut value = field.edit.text.trim().to_owned();
+        let length = QUICK.iter().any(|(k, len)| *k == name && *len);
+        if length && !value.is_empty() && value.parse::<f64>().is_ok() {
+            value.push_str("px");
+        }
+        let current = self.doc.element(&id).and_then(|e| e.styles.get(name)).cloned();
+        if current.as_deref() == Some(value.as_str()) || (current.is_none() && value.is_empty()) {
+            return;
+        }
+        let mut styles = BTreeMap::new();
+        styles.insert(name.to_owned(), if value.is_empty() { None } else { Some(value) });
+        self.patch_styles(db, &id, styles, "Edit style");
+    }
+
+    /// The computed value of `name` on the selection, for a field's placeholder.
+    pub fn computed(&self, name: &str) -> Option<String> {
+        let id = self.selected.as_ref()?;
+        let &i = self.layout.by_node.get(id)?;
+        let [x, y, w, h] = self.layout.boxes[i].rect;
+        let r = |v: f32| format!("{}", (v * 10.0).round() / 10.0);
+        Some(match name {
+            "left" => r(x),
+            "top" => r(y),
+            "width" => r(w),
+            "height" => r(h),
+            _ => return None,
+        })
     }
 
     /// `name: value` typed into the inspector's new-property row.
@@ -1350,7 +1440,7 @@ impl Editor {
                 walk(ed, index, k, depth + 1, collapse, out);
             }
         }
-        let index = self.doc.index();
+        let index = self.index.clone();
         let mut out = Vec::new();
         for root in self.doc.visible_roots(&self.page) {
             if self.page.as_deref() == Some(root.as_str()) {

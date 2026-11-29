@@ -62,6 +62,8 @@ accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "c84
 
 [profile.dev]
 debug = "line-tables-only"
+# Layout, CSS and painting run per frame; unoptimized they make `cargo run` janky.
+opt-level = 1
 
 [profile.dev.package."*"]
 debug = false

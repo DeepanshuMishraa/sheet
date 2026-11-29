@@ -1,112 +1,216 @@
-//! Small interface pieces in Sheet's look: buttons, fields, section headers.
+//! Sheet's interface pieces: buttons, fields, segmented controls, panels, dialogs and toasts.
+//! Every pressable piece scales to 0.97 under the pointer and eases its hover fill; nothing
+//! here animates on a keyboard action.
 
-use rune::{Color, El, TextEdit, TextStyle, el, row, text, text_input};
+use rune::{Color, El, TextEdit, TextStyle, Transition, col, el, row, text, text_input};
 
 use crate::App;
-use crate::theme::{Theme, ty};
+use crate::icons::icon;
+use crate::theme::{Theme, mo, ty};
 
 pub fn label(s: impl Into<String>, style: TextStyle, c: Color) -> El {
     text(s).font(style).color(c)
 }
 
+fn pressable(t: &Theme, e: El) -> El {
+    e.hover(t.hover).press(t.hover).focusable(true).press_scale(mo::PRESS).motion(mo::HOVER)
+}
+
 /// A quiet button: text on transparent, a tint on hover.
 pub fn ghost(t: &Theme, key: &str, s: impl Into<String>) -> El {
-    row()
-        .key(key.to_owned())
-        .h(28.0)
-        .px(10.0)
-        .radius(8.0)
-        .items_center()
-        .hover(t.hover)
-        .press(t.hover)
-        .focusable(true)
-        .child(label(s, ty::SM, t.muted_fg))
-}
-
-/// The filled button: ink on light, light on dark (Mono accent).
-pub fn primary(t: &Theme, key: &str, s: impl Into<String>) -> El {
-    row()
-        .key(key.to_owned())
-        .h(30.0)
-        .px(12.0)
-        .radius(8.0)
-        .items_center()
-        .fill(t.accent)
-        .hover(t.accent_fg.alpha(0.08))
-        .press(t.accent_fg.alpha(0.14))
-        .focusable(true)
-        .child(label(s, ty::MEDIUM, t.accent_fg))
-}
-
-/// A square icon-only button with a tooltip.
-pub fn icon_button(t: &Theme, key: &str, icon: &'static str, help: &str) -> El {
-    el()
-        .key(key.to_owned())
-        .size(28.0, 28.0)
-        .radius(8.0)
-        .center()
-        .hover(t.hover)
-        .press(t.hover)
-        .focusable(true)
-        .help(help.to_owned())
-        .child(crate::icons::icon(icon, 18.0, t.ink))
+    pressable(t, row().key(key.to_owned()).h(28.0).px(10.0).radius(8.0).items_center()).child(label(s, ty::SM, t.muted_fg))
 }
 
 /// A quiet button with an icon before its text.
-pub fn ghost_icon(t: &Theme, key: &str, icon: &'static str, s: impl Into<String>) -> El {
+pub fn ghost_icon(t: &Theme, key: &str, name: &'static str, s: impl Into<String>) -> El {
+    pressable(t, row().key(key.to_owned()).h(28.0).pl(8.0).pr(10.0).gap(6.0).radius(8.0).items_center())
+        .child(icon(name, 16.0, t.ink))
+        .child(label(s, ty::SM, t.ink))
+}
+
+/// The filled button: the accent, ink on top.
+pub fn primary(t: &Theme, key: &str, s: impl Into<String>) -> El {
     row()
         .key(key.to_owned())
         .h(28.0)
-        .pl(8.0)
-        .pr(10.0)
-        .gap(6.0)
+        .px(12.0)
         .radius(8.0)
         .items_center()
-        .hover(t.hover)
-        .press(t.hover)
+        .justify_center()
+        .fill(t.accent)
+        .hover(t.accent_fg.alpha(0.1))
+        .press(t.accent_fg.alpha(0.16))
         .focusable(true)
-        .child(crate::icons::icon(icon, 16.0, t.ink))
-        .child(label(s, ty::SM, t.muted_fg))
+        .press_scale(mo::PRESS)
+        .motion(mo::HOVER)
+        .child(label(s, ty::MEDIUM, t.accent_fg))
 }
 
-/// A small square tool button; `on` marks the active tool.
-pub fn tool(t: &Theme, key: &str, icon: &'static str, on: bool) -> El {
+/// A bordered button for the second choice beside a primary one.
+pub fn secondary(t: &Theme, key: &str, s: impl Into<String>) -> El {
+    pressable(t, row().key(key.to_owned()).h(28.0).px(12.0).radius(8.0).items_center().justify_center().fill(t.surface_2).border(1.0, t.line))
+        .child(label(s, ty::MEDIUM, t.ink))
+}
+
+/// A square icon-only button with a tooltip.
+pub fn icon_button(t: &Theme, key: &str, name: &'static str, help: &str) -> El {
+    pressable(t, el().key(key.to_owned()).size(28.0, 28.0).radius(8.0).center()).help(help.to_owned()).child(icon(name, 16.0, t.ink))
+}
+
+/// A tool in the floating toolbar; `on` marks the active one.
+pub fn tool(t: &Theme, key: &str, name: &'static str, on: bool) -> El {
     el()
         .key(key.to_owned())
-        .size(28.0, 28.0)
+        .size(32.0, 32.0)
         .radius(8.0)
         .center()
         .fill(if on { t.accent } else { Color::TRANSPARENT })
         .hover(if on { t.accent } else { t.hover })
         .focusable(true)
-        .child(crate::icons::icon(icon, 18.0, if on { t.accent_fg } else { t.ink }))
+        .press_scale(0.94)
+        .motion(mo::HOVER)
+        .child(icon(name, 18.0, if on { t.accent_fg } else { t.ink }))
 }
 
-/// A text field in a well, as the inspector's inputs look.
-pub fn field(
-    t: &Theme,
-    key: &str,
-    edit: &TextEdit,
-    style: TextStyle,
-    bind: impl for<'a> Fn(&'a mut App) -> &'a mut TextEdit + 'static,
-) -> El {
+/// A text field in a well.
+pub fn field(t: &Theme, key: &str, edit: &TextEdit, style: TextStyle, bind: impl for<'a> Fn(&'a mut App) -> &'a mut TextEdit + 'static) -> El {
     field_input(t, text_input(edit, style).key(key.to_owned()).w_full().color(t.ink).on_edit(bind), key)
 }
 
 /// The well around an input built by the caller (to add `on_submit` and the like).
 pub fn field_input(t: &Theme, input: El, key: &str) -> El {
-    row()
-        .key(format!("{key}/well"))
-        .h(26.0)
-        .w_full()
-        .px(8.0)
-        .radius(6.0)
-        .items_center()
-        .fill(t.surface_2)
-        .border(1.0, t.input.alpha(0.6))
-        .child(input)
+    row().key(format!("{key}/well")).h(28.0).w_full().px(8.0).radius(6.0).items_center().fill(t.well).border(1.0, t.line).child(input)
 }
 
 pub fn chevron(open: bool, c: Color) -> El {
-    crate::icons::icon(if open { "chevron-down" } else { "chevron-right" }, 12.0, c)
+    icon(if open { "chevron-down" } else { "chevron-right" }, 12.0, c)
+}
+
+/// A section's title, with an optional control at its right.
+pub fn section(t: &Theme, title: &str, trailing: Option<El>) -> El {
+    let mut r = row().w_full().h(28.0).items_center().child(label(title, ty::LABEL, t.muted_fg).grow(1.0));
+    if let Some(e) = trailing {
+        r = r.child(e);
+    }
+    r
+}
+
+/// A key as a keycap.
+pub fn kbd(t: &Theme, keys: &str) -> El {
+    row().h(20.0).px(6.0).radius(6.0).items_center().fill(t.well).border(1.0, t.line).child(label(keys, ty::MONO_XS, t.muted_fg))
+}
+
+/// One option of a segmented control.
+pub struct Seg {
+    pub id: &'static str,
+    pub icon: Option<&'static str>,
+    pub label: String,
+    pub help: Option<String>,
+}
+
+/// A segmented control: the chosen option sits on a raised pill that slides between options.
+/// `pick` runs with the pressed option's id.
+pub fn segmented(t: &Theme, key: &str, segs: Vec<Seg>, chosen: &str, pick: impl Fn(&mut App, &'static str) + Clone + 'static) -> El {
+    let mut bar = row().key(key.to_owned()).w_full().h(30.0).padding(2.0).gap(2.0).radius(8.0).fill(t.well);
+    for s in segs {
+        let on = s.id == chosen;
+        let id = s.id;
+        let pick = pick.clone();
+        let mut cell = el().grow(1.0).h_full().radius(6.0).center().focusable(true).on_press(move |a: &mut App| pick(a, id));
+        if on {
+            // One indicator per control, matched across rebuilds so it glides to the new option.
+            cell = cell.child(
+                el().absolute(0.0, 0.0).w_full().h_full().radius(6.0).fill(t.surface_2).border(1.0, t.line)
+                    .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: t.shadow, inset: false })
+                    .matched(format!("{key}/indicator"))
+                    .matched_motion(mo::GLIDE),
+            );
+        } else {
+            cell = cell.hover(t.hover);
+        }
+        let ink = if on { t.ink } else { t.muted_fg };
+        let mut inner = row().gap(6.0).items_center();
+        if let Some(i) = s.icon {
+            inner = inner.child(icon(i, 15.0, ink));
+        }
+        if !s.label.is_empty() {
+            inner = inner.child(label(s.label, ty::SM, ink));
+        }
+        if let Some(h) = s.help {
+            cell = cell.help(h);
+        }
+        bar = bar.child(cell.child(inner));
+    }
+    bar
+}
+
+/// A panel over the window's vibrancy (macOS); solid elsewhere.
+pub fn vibrant(t: &Theme, e: El) -> El {
+    if cfg!(target_os = "macos") {
+        e.fill(t.vibrancy).system_material(rune::SystemMaterial::Sidebar)
+    } else {
+        e.fill(t.background)
+    }
+}
+
+/// The raised card content sits in: rounded, edged, a soft shadow.
+pub fn card(t: &Theme, e: El) -> El {
+    e.fill(t.card)
+        .radius(12.0)
+        .clip_rounded(12.0)
+        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: t.edge, inset: false })
+        .box_shadow(rune::Shadow { x: 0.0, y: 2.0, blur: 8.0, spread: -2.0, color: t.shadow, inset: false })
+}
+
+/// Floating chrome (toolbars, toasts): the float colour, an edge and a lifted shadow.
+pub fn floating(t: &Theme, e: El) -> El {
+    e.fill(t.float)
+        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: t.edge, inset: false })
+        .box_shadow(rune::Shadow { x: 0.0, y: 8.0, blur: 24.0, spread: -6.0, color: t.shadow, inset: false })
+}
+
+/// A dialog over a dimmed window: fades and scales in from 0.96, out a little faster.
+/// A press on the backdrop runs `dismiss`.
+pub fn modal(t: &Theme, key: &str, panel: El, dismiss: impl Fn(&mut App) + 'static) -> El {
+    el().key(format!("{key}/backdrop")).absolute(0.0, 0.0).w_full().h_full().fill(Color::BLACK.alpha(if t.dark { 0.45 } else { 0.25 })).center()
+        .transition(Transition::opacity())
+        .transition_motion(mo::ENTER, mo::EXIT)
+        .on_press(dismiss)
+        .child(
+            floating(t, panel.key(key.to_owned()).radius(12.0).clip_rounded(12.0))
+                .on_press(|_: &mut App| {})
+                .transition(Transition::scale(0.96).combined(Transition::opacity()))
+                .transition_motion(mo::ENTER, mo::EXIT),
+        )
+}
+
+/// A notice at the bottom of the canvas that rises in; `close` dismisses it.
+pub fn toast(t: &Theme, key: &str, message: &str, error: bool, close: impl Fn(&mut App) + 'static) -> El {
+    floating(t, row().key(key.to_owned()).max_w(520.0).min_h(40.0).pl(14.0).pr(6.0).py(6.0).gap(10.0).radius(12.0).items_center())
+        .transition(Transition::offset(0.0, 10.0).combined(Transition::opacity()))
+        .transition_motion(mo::ENTER, mo::EXIT)
+        .child(el().size(8.0, 8.0).radius(4.0).fill(if error { t.destructive } else { t.success }))
+        .child(label(message.to_owned(), ty::SM, t.ink).wrap().grow(1.0).min_w(0.0))
+        .child(pressable(t, el().size(26.0, 26.0).radius(6.0).center()).key(format!("{key}/close")).help("Dismiss").child(icon("close", 14.0, t.muted_fg)).on_press(close))
+}
+
+/// A thin rule between groups.
+pub fn divider(t: &Theme) -> El {
+    el().w_full().h(1.0).fill(t.line)
+}
+
+/// A vertical rule between toolbar groups.
+pub fn vdivider(t: &Theme) -> El {
+    el().w(1.0).h(20.0).fill(t.line)
+}
+
+/// An empty state: a title, a hint, and an optional action.
+pub fn empty(t: &Theme, title: &str, hint: &str, action: Option<El>) -> El {
+    let mut c = col().w_full().items_center().gap(6.0).py(40.0).px(16.0)
+        .child(label(title, ty::MEDIUM, t.ink))
+        .child(label(hint, ty::SM, t.muted_fg).wrap().align(rune::Align::Center).max_w(320.0));
+    if let Some(a) = action {
+        c = c.child(el().h(8.0)).child(a);
+    }
+    c
 }
