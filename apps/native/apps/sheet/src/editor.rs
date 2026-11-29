@@ -26,6 +26,12 @@ pub enum Gesture {
     /// `start` is the box in page points at the press, `origin` its authored left/top when it
     /// is free-positioned, and `base` the document the preview is drawn from.
     Resizing { id: NodeId, handle: [i8; 2], start: [f32; 4], origin: Option<(f32, f32)>, base: Rc<Document>, styles: BTreeMap<String, Option<String>> },
+    /// Drawing a rectangle from `start` to `now`, both in page points.
+    Drawing { start: [f32; 2], now: [f32; 2] },
+    /// A pen press that placed a point; dragging pulls out its handle.
+    Pen,
+    /// A control (a slider) restyling `id` live from `base`; release saves `styles` once.
+    Styling { id: NodeId, base: Rc<Document>, styles: BTreeMap<String, Option<String>> },
 }
 
 impl Gesture {
@@ -150,6 +156,37 @@ pub struct Editor {
     pub tool: Tool,
     /// When the current status message appeared, so a notice can leave on its own.
     pub status_seen: Option<(String, f64)>,
+    /// The pen path being drawn, and where the pointer is (page points) for the segment it
+    /// would add next.
+    pub pen: Vec<crate::props::PenPoint>,
+    pub pen_hover: Option<[f32; 2]>,
+    /// Whether the layers panel and the inspector are open. The inspector opens with a
+    /// selection and closes without one; its button opens or closes it by hand.
+    pub left_open: bool,
+    pub right_open: bool,
+    /// The inspector's raw CSS list, folded by default.
+    pub css_open: bool,
+}
+
+/// A layer a drawing tool makes: where it goes (page points), whether it takes that size or
+/// sizes to its content (text), what it is, the styles beyond its place, and its children.
+struct Drawn<'a> {
+    rect: [f32; 4],
+    size: bool,
+    name: &'a str,
+    namespace: sheet_model::Namespace,
+    tag: &'a str,
+    extra: &'a [(&'a str, String)],
+    attributes: BTreeMap<String, String>,
+    children: Vec<Node>,
+    label: &'a str,
+}
+
+impl<'a> Drawn<'a> {
+    /// A sized HTML `div` with no children.
+    fn html(rect: [f32; 4], name: &'a str, extra: &'a [(&'a str, String)], label: &'a str) -> Drawn<'a> {
+        Drawn { rect, size: true, name, namespace: sheet_model::Namespace::Html, tag: "div", extra, attributes: BTreeMap::new(), children: Vec::new(), label }
+    }
 }
 
 /// A branch under review before it applies: the comparison and the side picked per conflict.
@@ -167,29 +204,65 @@ pub struct CanvasText {
     pub edit: TextEdit,
 }
 
-/// The styles the inspector edits as fields, and whether each is a length.
-pub const QUICK: &[(&str, bool)] = &[
-    ("left", true),
-    ("top", true),
-    ("width", true),
-    ("height", true),
-    ("background", false),
-    ("border-radius", true),
-    ("opacity", false),
-    ("border", false),
-    ("color", false),
-    ("font-size", true),
-    ("font-weight", false),
-    ("font-family", false),
-    ("padding", true),
-    ("gap", true),
+/// How an inspector field reads and writes its style.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldKind {
+    /// A length: a bare number gets `px`.
+    Length,
+    /// Written as typed.
+    Raw,
+    /// Degrees, kept in `transform` beside its other functions.
+    Rotation,
+    /// `opacity` as a percentage.
+    Percent,
+    /// The fill's six hex digits: `background`, or `color` on text.
+    FillHex,
+    /// The fill's opacity as a percentage.
+    FillAlpha,
+}
+
+/// The inspector's structured fields. Real CSS names, except the synthetic `rotation`,
+/// `fill` and `fill-alpha`.
+pub const QUICK: &[(&str, FieldKind)] = &[
+    ("left", FieldKind::Length),
+    ("top", FieldKind::Length),
+    ("width", FieldKind::Length),
+    ("height", FieldKind::Length),
+    ("rotation", FieldKind::Rotation),
+    ("border-radius", FieldKind::Length),
+    ("opacity", FieldKind::Percent),
+    ("fill", FieldKind::FillHex),
+    ("fill-alpha", FieldKind::FillAlpha),
+    ("border-width", FieldKind::Length),
+    ("border-color", FieldKind::Raw),
+    ("box-shadow", FieldKind::Raw),
+    ("text-shadow", FieldKind::Raw),
+    ("font-size", FieldKind::Length),
+    ("font-family", FieldKind::Raw),
+    ("line-height", FieldKind::Raw),
+    ("letter-spacing", FieldKind::Length),
+    ("padding", FieldKind::Length),
+    ("gap", FieldKind::Length),
 ];
+
+/// The styles the structured fields stand for, which the CSS list leaves out.
+pub fn covered(css: &str) -> bool {
+    QUICK.iter().any(|(k, kind)| *k == css && !matches!(kind, FieldKind::Rotation | FieldKind::FillHex | FieldKind::FillAlpha))
+        || matches!(css, "transform" | "background" | "color" | "position")
+}
 
 /// What a drag on empty canvas does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Select,
     Hand,
+    /// Drag out a rectangle (a click makes a 100 × 100 one).
+    Rect,
+    /// Click to place points, drag to bend; Return, Escape or another tool finishes, a click
+    /// on the first point closes the shape.
+    Pen,
+    /// Click to place a text layer and type into it.
+    Text,
 }
 
 /// A gallery tile's size in px.
@@ -339,6 +412,11 @@ impl Editor {
             rows: Rc::new(Vec::new()),
             tool: Tool::Select,
             status_seen: None,
+            pen: Vec::new(),
+            pen_hover: None,
+            left_open: true,
+            right_open: false,
+            css_open: false,
         };
         ed.sync_shaders();
         ed.refresh_rows();
@@ -370,6 +448,7 @@ impl Editor {
 
     pub fn set_right(&mut self, db: &Db, tab: RightTab) {
         self.right = tab;
+        self.right_open = true;
         self.confirm_restore = None;
         match tab {
             RightTab::Comments => self.refresh_comments(db),
@@ -568,7 +647,7 @@ impl Editor {
         if let Some(id) = &self.selected
             && !self.doc.nodes.contains_key(id)
         {
-            self.selected = None;
+            self.select(None);
         }
         self.sync_fields();
         self.refresh_rows();
@@ -697,9 +776,33 @@ impl Editor {
 
     pub fn select(&mut self, id: Option<NodeId>) {
         if self.selected != id {
+            // The inspector follows the selection; Comments, History and Export stay put.
+            if self.right == RightTab::Design {
+                self.right_open = id.is_some();
+            }
             self.selected = id;
             self.sync_fields();
         }
+    }
+
+    /// The element the inspector styles: the selection, or a selected text run's element.
+    pub fn style_target(&self) -> Option<NodeId> {
+        let id = self.selected.as_ref()?;
+        match self.doc.nodes.get(id)? {
+            Node::Element(_) => Some(id.clone()),
+            Node::Text(t) => t.parent_id.clone().filter(|p| self.doc.element(p).is_some()),
+        }
+    }
+
+    /// Whether the inspector shows type controls: the selection is a run of text or an
+    /// element holding only one.
+    pub fn is_text(&self) -> bool {
+        self.text_edit.is_some()
+    }
+
+    /// The style the Fill row edits: the text colour on text, the background otherwise.
+    pub fn fill_property(&self) -> &'static str {
+        if self.is_text() { "color" } else { "background" }
     }
 
     /// The inspector's editable rows for the selection.
@@ -707,15 +810,12 @@ impl Editor {
         self.fields.clear();
         self.quick.clear();
         self.text_edit = None;
-        let Some(id) = &self.selected else { return };
-        match self.doc.nodes.get(id) {
-            Some(Node::Element(e)) => {
-                self.fields = e.styles.iter().map(|(k, v)| PropField { name: k.clone(), edit: TextEdit::new(v.clone()) }).collect();
-                self.quick = QUICK.iter().map(|(k, _)| PropField { name: (*k).to_owned(), edit: TextEdit::new(e.styles.get(*k).cloned().unwrap_or_default()) }).collect();
+        let Some(id) = self.selected.clone() else { return };
+        match self.doc.nodes.get(&id) {
+            Some(Node::Element(_)) => {
                 // A text-only element edits its text in place, as the text layer does.
                 let index = self.doc.index();
-                let kids = index.children(id);
-                if let [only] = kids
+                if let [only] = index.children(&id)
                     && let Some(Node::Text(t)) = self.doc.nodes.get(only)
                 {
                     self.text_edit = Some(TextEdit::new(t.text.clone()));
@@ -724,6 +824,76 @@ impl Editor {
             Some(Node::Text(t)) => self.text_edit = Some(TextEdit::new(t.text.clone())),
             None => {}
         }
+        let Some(target) = self.style_target() else { return };
+        let Some(e) = self.doc.element(&target) else { return };
+        let fill = crate::props::Paint::parse(e.styles.get(self.fill_property()).map(String::as_str).unwrap_or(""));
+        let value = |name: &str, kind: FieldKind| -> String {
+            let style = e.styles.get(name).map(String::as_str);
+            match kind {
+                FieldKind::Length => style.map(crate::props::bare_px).unwrap_or_default(),
+                FieldKind::Raw => style.unwrap_or_default().to_owned(),
+                FieldKind::Rotation => {
+                    let r = crate::props::rotation(e.styles.get("transform").map(String::as_str));
+                    if r == 0.0 { String::new() } else { format!("{r}") }
+                }
+                FieldKind::Percent => style.and_then(|o| o.trim().parse::<f32>().ok()).map(|o| format!("{}", (o * 100.0).round())).unwrap_or_default(),
+                FieldKind::FillHex => fill.as_ref().map(|p| p.hex.clone()).unwrap_or_default(),
+                FieldKind::FillAlpha => fill.as_ref().map(|p| p.alpha.to_string()).unwrap_or_default(),
+            }
+        };
+        self.quick = QUICK.iter().map(|&(k, kind)| PropField { name: k.to_owned(), edit: TextEdit::new(value(k, kind)) }).collect();
+        self.fields = e.styles.iter().map(|(k, v)| PropField { name: k.clone(), edit: TextEdit::new(v.clone()) }).collect();
+    }
+
+    /// Writes `styles` on the inspector's target as one undo step.
+    pub fn set_styles(&mut self, db: &Db, styles: BTreeMap<String, Option<String>>, label: &str) {
+        let Some(id) = self.style_target() else { return };
+        let unchanged = self.doc.element(&id).is_some_and(|e| styles.iter().all(|(k, v)| e.styles.get(k) == v.as_ref()));
+        if unchanged {
+            return;
+        }
+        self.patch_styles(db, &id, styles, label);
+    }
+
+    /// One style on the inspector's target (`None` removes it).
+    pub fn set_style(&mut self, db: &Db, name: &str, value: Option<String>) {
+        self.set_styles(db, BTreeMap::from([(name.to_owned(), value)]), "Edit style");
+    }
+
+    /// The current value of style `name` on the inspector's target.
+    pub fn style(&self, name: &str) -> Option<&str> {
+        let id = self.style_target()?;
+        self.doc.element(&id)?.styles.get(name).map(String::as_str)
+    }
+
+    /// Restyles the inspector's target live from the document as it was when the control was
+    /// pressed, without saving; [`Editor::end_style_preview`] saves it.
+    pub fn preview_styles(&mut self, styles: BTreeMap<String, Option<String>>) {
+        if !matches!(self.gesture, Gesture::Styling { .. }) {
+            let Some(id) = self.style_target() else { return };
+            self.gesture = Gesture::Styling { id, base: self.doc.clone(), styles: BTreeMap::new() };
+        }
+        let Gesture::Styling { id, base, styles: held } = &mut self.gesture else { return };
+        *held = styles.clone();
+        let tx = Transaction::new("Style", vec![Operation::NodePatch { id: id.clone(), patch: NodePatch::Element { tag: None, attributes: BTreeMap::new(), styles } }]);
+        if let Ok(result) = base.apply(&tx) {
+            self.doc = Rc::new(result.document);
+            let (styled, layout) = lay_out(&self.doc, &self.page, &self.images);
+            self.styled = Rc::new(styled);
+            self.layout = Rc::new(layout);
+            self.version += 1;
+        }
+    }
+
+    /// Saves a live restyle as one transaction, or puts the document back when `cancelled`.
+    pub fn end_style_preview(&mut self, db: &Db, cancelled: bool, label: &str) {
+        let Gesture::Styling { id, base, styles } = std::mem::replace(&mut self.gesture, Gesture::Idle) else { return };
+        self.doc = base;
+        if cancelled || styles.is_empty() {
+            self.relayout();
+            return;
+        }
+        self.patch_styles(db, &id, styles, label);
     }
 
     /// Whether dragging `id` moves it: a box positioned by `left`/`top`.
@@ -1131,20 +1301,47 @@ impl Editor {
 
     /// A structured inspector field: a bare number for a length gets `px`; empty removes it.
     pub fn commit_quick(&mut self, db: &Db, name: &str) {
-        let Some(id) = self.selected.clone() else { return };
-        let Some(field) = self.quick.iter().find(|f| f.name == name) else { return };
-        let mut value = field.edit.text.trim().to_owned();
-        let length = QUICK.iter().any(|(k, len)| *k == name && *len);
-        if length && !value.is_empty() && value.parse::<f64>().is_ok() {
-            value.push_str("px");
-        }
-        let current = self.doc.element(&id).and_then(|e| e.styles.get(name)).cloned();
-        if current.as_deref() == Some(value.as_str()) || (current.is_none() && value.is_empty()) {
-            return;
-        }
-        let mut styles = BTreeMap::new();
-        styles.insert(name.to_owned(), if value.is_empty() { None } else { Some(value) });
-        self.patch_styles(db, &id, styles, "Edit style");
+        let Some(&(_, kind)) = QUICK.iter().find(|(k, _)| *k == name) else { return };
+        let text = |n: &str| self.quick.iter().find(|f| f.name == n).map(|f| f.edit.text.trim().to_owned()).unwrap_or_default();
+        let value = text(name);
+        let some = |v: String| (!v.is_empty()).then_some(v);
+        let (prop, css): (String, Option<String>) = match kind {
+            FieldKind::Length => (name.to_owned(), some(crate::props::length(&value))),
+            FieldKind::Raw => (name.to_owned(), some(value)),
+            FieldKind::Rotation => {
+                let Ok(deg) = value.trim_end_matches('°').trim().parse::<f32>().or_else(|e| if value.is_empty() { Ok(0.0) } else { Err(e) }) else {
+                    self.status = Some(format!("Rotation takes a number of degrees, not \u{201c}{value}\u{201d}. The layer was not rotated."));
+                    return;
+                };
+                ("transform".to_owned(), crate::props::with_rotation(self.style("transform"), deg))
+            }
+            // Fully opaque writes nothing: opacity 1 is the default.
+            FieldKind::Percent if value.is_empty() => (name.to_owned(), None),
+            FieldKind::Percent => match crate::props::percent(&value) {
+                Some(100) => (name.to_owned(), None),
+                Some(p) => (name.to_owned(), Some(format!("{}", f32::from(p) / 100.0))),
+                None => {
+                    self.status = Some(format!("Opacity takes a percentage, not \u{201c}{value}\u{201d}. It was left as it was."));
+                    return;
+                }
+            },
+            FieldKind::FillHex | FieldKind::FillAlpha => {
+                let hex = text("fill");
+                let alpha = crate::props::percent(&text("fill-alpha")).unwrap_or(100);
+                if hex.is_empty() {
+                    (self.fill_property().to_owned(), None)
+                } else {
+                    match (crate::props::Paint { hex: hex.clone(), alpha }).css() {
+                        Some(css) => (self.fill_property().to_owned(), Some(css)),
+                        None => {
+                            self.status = Some(format!("\u{201c}{hex}\u{201d} is not a hex colour; use three or six digits, as in D9D9D9. The fill was left as it was."));
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+        self.set_styles(db, BTreeMap::from([(prop, css)]), "Edit style");
     }
 
     /// The computed value of `name` on the selection, for a field's placeholder.
@@ -1571,6 +1768,183 @@ impl Editor {
         self.select(Some(id));
     }
 
+    /// Where a layer drawn at page point `p` goes: the topmost free-positioned frame on the
+    /// page under it, with its box's origin (its children are placed from there), else the
+    /// page itself.
+    fn draw_parent(&self, p: [f32; 2]) -> (Option<NodeId>, [f32; 2]) {
+        let roots: Vec<NodeId> = match &self.page {
+            Some(pg) => self.index.children(pg).to_vec(),
+            None => self.doc.visible_roots(&None),
+        };
+        for id in roots.iter().rev() {
+            let Some(Node::Element(e)) = self.doc.nodes.get(id) else { continue };
+            if e.namespace != sheet_model::Namespace::Html || matches!(e.tag.as_str(), "img" | "input" | "textarea" | "video" | "canvas") || self.movable(id).is_none() {
+                continue;
+            }
+            let Some(&i) = self.layout.by_node.get(id) else { continue };
+            let [x, y, w, h] = self.layout.boxes[i].rect;
+            if p[0] >= x && p[0] <= x + w && p[1] >= y && p[1] <= y + h {
+                return (Some(id.clone()), [x, y]);
+            }
+        }
+        let origin = self.page.as_ref().and_then(|pg| self.layout.by_node.get(pg)).map(|&i| [self.layout.boxes[i].rect[0], self.layout.boxes[i].rect[1]]).unwrap_or([0.0, 0.0]);
+        (self.page.clone(), origin)
+    }
+
+    /// Inserts `d` free-positioned under whatever frame holds its top-left corner, selects it
+    /// and returns its id.
+    fn insert_drawn(&mut self, db: &Db, d: Drawn<'_>) -> Option<NodeId> {
+        let Drawn { rect, size, name, namespace, tag, extra, attributes, children, label } = d;
+        let (parent, origin) = self.draw_parent([rect[0], rect[1]]);
+        let id = sheet_model::new_id("element");
+        let mut styles = BTreeMap::from([
+            ("position".to_owned(), "absolute".to_owned()),
+            ("left".to_owned(), fmt_px((rect[0] - origin[0]).round())),
+            ("top".to_owned(), fmt_px((rect[1] - origin[1]).round())),
+        ]);
+        if size {
+            styles.insert("width".into(), fmt_px(rect[2].round().max(MIN_SIZE)));
+            styles.insert("height".into(), fmt_px(rect[3].round().max(MIN_SIZE)));
+        }
+        styles.extend(extra.iter().map(|(k, v)| ((*k).to_owned(), v.clone())));
+        let mut attributes = attributes;
+        attributes.insert(sheet_model::NAME_ATTRIBUTE.to_owned(), name.to_owned());
+        let node = Node::Element(sheet_model::ElementNode { id: id.clone(), parent_id: parent.clone(), order: self.doc.next_order(parent.as_deref()), namespace, tag: tag.into(), attributes, styles });
+        let mut ops = vec![Operation::NodeInsert { node }];
+        ops.extend(children.into_iter().map(|mut c| {
+            if let Node::Element(e) = &mut c {
+                e.parent_id = Some(id.clone());
+            }
+            if let Node::Text(t) = &mut c {
+                t.parent_id = Some(id.clone());
+            }
+            Operation::NodeInsert { node: c }
+        }));
+        let before = self.doc.nodes.len();
+        self.transact(db, Transaction::new(label, ops));
+        if self.doc.nodes.len() == before {
+            return None;
+        }
+        self.select(Some(id.clone()));
+        Some(id)
+    }
+
+    /// The rectangle tool: a grey box over `rect` in page points; a click (a box under 2
+    /// points) makes a 100 × 100 one there. The tool goes back to Select.
+    pub fn add_rect(&mut self, db: &Db, rect: [f32; 4]) {
+        let rect = if rect[2] < 2.0 && rect[3] < 2.0 { [rect[0], rect[1], 100.0, 100.0] } else { rect };
+        self.insert_drawn(db, Drawn::html(rect, "Rectangle", &[("background", "#d9d9d9".to_owned())], "Add rectangle"));
+        self.tool = Tool::Select;
+    }
+
+    /// The text tool: a text layer at `at` (page points), open for typing with its
+    /// placeholder selected so the first key replaces it.
+    pub fn add_text(&mut self, db: &Db, at: [f32; 2]) -> bool {
+        let text = Node::Text(sheet_model::TextNode { id: sheet_model::new_id("text"), parent_id: None, order: 0.0, text: "Text".into() });
+        let extra = [("font-size", "16px".to_owned()), ("color", "#1c1c1c".to_owned()), ("line-height", "1.4".to_owned())];
+        self.tool = Tool::Select;
+        let drawn = Drawn { size: false, children: vec![text], ..Drawn::html([at[0], at[1], 0.0, 0.0], "Text", &extra, "Add text") };
+        let Some(id) = self.insert_drawn(db, drawn) else { return false };
+        if !self.begin_canvas_text(&id) {
+            return false;
+        }
+        if let Some(ct) = &mut self.canvas_text {
+            let n = ct.edit.text.len();
+            ct.edit.set_selection(0, n);
+        }
+        true
+    }
+
+    /// The pen tool's press at `p` (page points): closes the path on its first point, else adds
+    /// a point. `screen_tolerance` is how near (in page points) counts as on the first point.
+    pub fn pen_press(&mut self, db: &Db, p: [f32; 2], tolerance: f32) {
+        if self.pen.len() > 2
+            && let Some(first) = self.pen.first()
+            && (first.at[0] - p[0]).hypot(first.at[1] - p[1]) <= tolerance
+        {
+            self.finish_pen(db, true);
+            return;
+        }
+        self.pen.push(crate::props::PenPoint { at: p, out: None });
+    }
+
+    /// The pen tool's drag from the last point: pulls out its handle, bending the curve.
+    pub fn pen_bend(&mut self, to: [f32; 2]) {
+        if let Some(last) = self.pen.last_mut() {
+            let far = (last.at[0] - to[0]).hypot(last.at[1] - to[1]) > 1.0;
+            last.out = far.then_some(to);
+        }
+    }
+
+    /// Turns the pen path into an SVG layer (a stroke, filled when `closed`), or drops it when
+    /// it has fewer than two points. The tool stays on the pen for the next path.
+    pub fn finish_pen(&mut self, db: &Db, closed: bool) {
+        let points = std::mem::take(&mut self.pen);
+        self.pen_hover = None;
+        if points.len() < 2 {
+            return;
+        }
+        // The stroke is centred on the path: room for half of it on every side.
+        const STROKE: f32 = 2.0;
+        let [x, y, w, h] = crate::props::pen_bounds(&points);
+        let (x, y, w, h) = (x - STROKE, y - STROKE, w + 2.0 * STROKE, h + 2.0 * STROKE);
+        let d = crate::props::pen_d(&points, [x, y], closed);
+        let attributes = BTreeMap::from([("viewBox".to_owned(), format!("0 0 {} {}", w.round(), h.round())), ("fill".to_owned(), "none".to_owned())]);
+        let path = Node::Element(sheet_model::ElementNode {
+            id: sheet_model::new_id("element"),
+            parent_id: None,
+            order: 0.0,
+            namespace: sheet_model::Namespace::Svg,
+            tag: "path".into(),
+            attributes: BTreeMap::from([
+                ("d".to_owned(), d),
+                ("fill".to_owned(), if closed { "#d9d9d9".to_owned() } else { "none".to_owned() }),
+                ("stroke".to_owned(), "#1c1c1c".to_owned()),
+                ("stroke-width".to_owned(), format!("{STROKE}")),
+                ("stroke-linecap".to_owned(), "round".to_owned()),
+                ("stroke-linejoin".to_owned(), "round".to_owned()),
+            ]),
+            styles: BTreeMap::new(),
+        });
+        let extra = [("overflow", "visible".to_owned())];
+        let drawn = Drawn {
+            namespace: sheet_model::Namespace::Svg,
+            tag: "svg",
+            attributes,
+            children: vec![path],
+            ..Drawn::html([x, y, w, h], if closed { "Shape" } else { "Path" }, &extra, "Draw path")
+        };
+        self.insert_drawn(db, drawn);
+    }
+
+    /// The inspector target's box and its parent's, when it is free-positioned inside a parent
+    /// that has a box (so the align buttons have somewhere to align it).
+    pub fn align_boxes(&self) -> Option<([f32; 4], [f32; 4])> {
+        let id = self.style_target()?;
+        self.movable(&id)?;
+        let parent = self.doc.nodes.get(&id)?.parent_id()?;
+        let own = self.layout.boxes[*self.layout.by_node.get(&id)?].rect;
+        let outer = self.layout.boxes[*self.layout.by_node.get(parent)?].rect;
+        Some((own, outer))
+    }
+
+    /// Puts the free-positioned target at the start, middle or end (`at` 0, 0.5 or 1) of its
+    /// parent's box along one axis.
+    pub fn align_in_parent(&mut self, db: &Db, horizontal: bool, at: f32) {
+        let Some((own, outer)) = self.align_boxes() else { return };
+        let (k, size) = if horizontal { (2, "left") } else { (3, "top") };
+        let value = ((outer[k] - own[k]) * at).round();
+        self.set_style(db, size, Some(fmt_px(value)));
+    }
+
+    /// Switches tool, finishing a pen path left open.
+    pub fn set_tool(&mut self, db: &Db, tool: Tool) {
+        if self.tool == Tool::Pen && tool != Tool::Pen {
+            self.finish_pen(db, false);
+        }
+        self.tool = tool;
+    }
+
     /// Where something new that is not a frame goes: inside the selected box, centred, when it
     /// can hold children; otherwise top level beside what is there. Free-positioned either way.
     pub fn place_insert(&self, w: f64, h: f64) -> (Option<NodeId>, f64, f64) {
@@ -1763,6 +2137,134 @@ mod tests {
             Err(e) if e.contains("GPU") => {}
             Err(e) => panic!("{e}"),
         }
+    }
+
+    fn style(ed: &Editor, id: &str, k: &str) -> Option<String> {
+        ed.doc.element(id).and_then(|e| e.styles.get(k)).cloned()
+    }
+
+    #[test]
+    fn a_rectangle_drawn_inside_a_frame_is_placed_from_the_frame() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 400.0, 300.0, "F");
+        let frame = ed.selected.clone().unwrap_or_default();
+        let [fx, fy, _, _] = ed.layout.boxes[ed.layout.by_node[&frame]].rect;
+        ed.tool = Tool::Rect;
+        ed.add_rect(&db, [fx + 20.0, fy + 30.0, 50.0, 40.0]);
+        let rect = ed.selected.clone().unwrap_or_default();
+        assert_ne!(rect, frame);
+        assert_eq!(ed.doc.nodes.get(&rect).and_then(Node::parent_id).map(str::to_owned), Some(frame));
+        assert_eq!(style(&ed, &rect, "left").as_deref(), Some("20px"));
+        assert_eq!(style(&ed, &rect, "top").as_deref(), Some("30px"));
+        assert_eq!(style(&ed, &rect, "width").as_deref(), Some("50px"));
+        assert_eq!(style(&ed, &rect, "background").as_deref(), Some("#d9d9d9"));
+        assert_eq!(ed.tool, Tool::Select, "the tool goes back to Select");
+        assert!(ed.right_open, "the inspector opens on the new selection");
+        // A click (no drag) makes a 100 × 100 one.
+        ed.add_rect(&db, [fx + 5.0, fy + 5.0, 0.0, 0.0]);
+        let click = ed.selected.clone().unwrap_or_default();
+        assert_eq!(style(&ed, &click, "width").as_deref(), Some("100px"));
+    }
+
+    #[test]
+    fn the_text_tool_places_text_ready_to_type_over() {
+        let (db, mut ed) = editor();
+        assert!(ed.add_text(&db, [40.0, 60.0]));
+        let id = ed.selected.clone().unwrap_or_default();
+        assert!(ed.is_text());
+        assert_eq!(style(&ed, &id, "left").as_deref(), Some("40px"));
+        let Some(ct) = &mut ed.canvas_text else { panic!("text opens for typing") };
+        assert_eq!(ct.edit.text, "Text");
+        ct.edit = rune::TextEdit::new("Hello");
+        ed.commit_canvas_text(&db);
+        assert_eq!(ed.text_target(&id).and_then(|(t, _)| match ed.doc.nodes.get(&t) {
+            Some(Node::Text(t)) => Some(t.text.clone()),
+            _ => None,
+        }).as_deref(), Some("Hello"));
+    }
+
+    #[test]
+    fn a_pen_path_becomes_an_svg_layer() {
+        let (db, mut ed) = editor();
+        ed.tool = Tool::Pen;
+        ed.pen_press(&db, [100.0, 100.0], 4.0);
+        ed.pen_press(&db, [200.0, 100.0], 4.0);
+        ed.pen_bend([220.0, 140.0]);
+        ed.pen_press(&db, [200.0, 200.0], 4.0);
+        // A press on the first point closes and saves the shape.
+        ed.pen_press(&db, [101.0, 101.0], 4.0);
+        assert!(ed.pen.is_empty());
+        let id = ed.selected.clone().unwrap_or_default();
+        let Some(svg) = ed.doc.element(&id) else { panic!("an svg layer") };
+        assert_eq!((svg.tag.as_str(), svg.namespace), ("svg", sheet_model::Namespace::Svg));
+        let kids = ed.doc.index().children(&id).to_vec();
+        let Some(path) = kids.first().and_then(|k| ed.doc.element(k)) else { panic!("a path inside") };
+        assert!(path.attributes.get("d").is_some_and(|d| d.ends_with('Z') && d.contains('C')));
+        assert_eq!(ed.tool, Tool::Pen, "the pen stays on for the next path");
+        // One point is not a path: nothing is made.
+        let before = ed.doc.nodes.len();
+        ed.pen_press(&db, [10.0, 10.0], 4.0);
+        ed.finish_pen(&db, false);
+        assert_eq!(ed.doc.nodes.len(), before);
+    }
+
+    #[test]
+    fn inspector_fields_write_fill_rotation_and_opacity() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 100.0, 100.0, "F");
+        let id = ed.selected.clone().unwrap_or_default();
+        let set = |ed: &mut Editor, name: &str, v: &str| {
+            if let Some(f) = ed.quick.iter_mut().find(|f| f.name == name) {
+                f.edit = rune::TextEdit::new(v);
+            }
+        };
+        set(&mut ed, "fill", "ff0000");
+        set(&mut ed, "fill-alpha", "50");
+        ed.commit_quick(&db, "fill");
+        assert_eq!(style(&ed, &id, "background").as_deref(), Some("rgba(255, 0, 0, 0.5)"));
+        set(&mut ed, "rotation", "45");
+        ed.commit_quick(&db, "rotation");
+        assert_eq!(style(&ed, &id, "transform").as_deref(), Some("rotate(45deg)"));
+        set(&mut ed, "opacity", "40");
+        ed.commit_quick(&db, "opacity");
+        assert_eq!(style(&ed, &id, "opacity").as_deref(), Some("0.4"));
+        set(&mut ed, "opacity", "100");
+        ed.commit_quick(&db, "opacity");
+        assert_eq!(style(&ed, &id, "opacity"), None, "fully opaque writes nothing");
+        set(&mut ed, "fill", "nothex");
+        ed.commit_quick(&db, "fill");
+        assert!(ed.status.as_deref().is_some_and(|s| s.contains("not a hex colour")));
+        assert_eq!(style(&ed, &id, "background").as_deref(), Some("rgba(255, 0, 0, 0.5)"), "a bad value changes nothing");
+    }
+
+    #[test]
+    fn a_slider_previews_live_and_saves_one_step() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 100.0, 100.0, "F");
+        let id = ed.selected.clone().unwrap_or_default();
+        let undo_before = ed.undo.len();
+        for r in [4, 8, 12] {
+            ed.preview_styles(BTreeMap::from([("border-radius".to_owned(), Some(format!("{r}px")))]));
+        }
+        assert_eq!(style(&ed, &id, "border-radius").as_deref(), Some("12px"), "the canvas shows the preview");
+        ed.end_style_preview(&db, false, "Radius");
+        assert_eq!(style(&ed, &id, "border-radius").as_deref(), Some("12px"));
+        assert_eq!(ed.undo.len(), undo_before + 1);
+        ed.preview_styles(BTreeMap::from([("border-radius".to_owned(), Some("30px".to_owned()))]));
+        ed.end_style_preview(&db, true, "Radius");
+        assert_eq!(style(&ed, &id, "border-radius").as_deref(), Some("12px"), "a cancelled drag puts it back");
+    }
+
+    #[test]
+    fn the_inspector_follows_the_selection() {
+        let (db, mut ed) = editor();
+        assert!(!ed.right_open);
+        ed.add_frame(&db, 100.0, 100.0, "F");
+        assert!(ed.right_open);
+        ed.select(None);
+        assert!(!ed.right_open);
+        ed.set_right(&db, RightTab::Comments);
+        assert!(ed.right_open, "Comments opens the panel");
     }
 
     #[test]

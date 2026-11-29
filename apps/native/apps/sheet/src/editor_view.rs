@@ -7,11 +7,11 @@ use sheet_model::pages::DropZone;
 use sheet_model::{Node, NodeId};
 
 use crate::App;
-use crate::editor::{Editor, Gesture, LeftTab, QUICK, RightTab, Tool};
+use crate::editor::{Editor, Gesture, LeftTab, RightTab, Tool};
 use crate::icons::icon;
 use crate::menu::{Item, Menu};
 use crate::theme::{Theme, mo, ty};
-use crate::widgets::{Notice, Seg, card, chevron, divider, empty, field, field_input, floating, ghost, ghost_icon, icon_button, label, modal, primary, section, segmented, theme_toggle, toast, tool, vdivider, vibrant};
+use crate::widgets::{Notice, Seg, card, chevron, divider, empty, field_input, floating, ghost, ghost_icon, icon_button, label, modal, primary, section, segmented, theme_toggle, toast, tool, vdivider, vibrant};
 use sheet_render::Paint;
 
 const LEFT: f32 = 260.0;
@@ -89,6 +89,11 @@ fn titlebar(t: &Theme, ed: &Editor, leading: f32) -> El {
         .items_center()
         .window_drag()
         .child(icon_button(t, "back", "back", "All files").on_press(|s: &mut App| s.close_editor()))
+        .child(panel_toggle(t, "panel/left", "sidebar", ed.left_open, if ed.left_open { "Hide layers" } else { "Show layers" }).on_press(|s: &mut App| {
+            if let Some(e) = s.editor_mut() {
+                e.left_open = !e.left_open;
+            }
+        }))
         .child(el().w(2.0))
         .child(name)
         .child(label("/", ty::SM, t.muted_fg.alpha(0.6)))
@@ -113,8 +118,18 @@ fn titlebar(t: &Theme, ed: &Editor, leading: f32) -> El {
                 Err(err) => e.status = Some(format!("No hand-off link was made: {err}.")),
             }
         }))
+        .child(panel_toggle(t, "panel/right", "panel-right", ed.right_open, if ed.right_open { "Hide inspector" } else { "Show inspector" }).on_press(|s: &mut App| {
+            if let Some(e) = s.editor_mut() {
+                e.right_open = !e.right_open;
+            }
+        }))
         .child(theme_toggle(t, "theme"))
         .child(icon_button(t, "open-settings", "settings", "Settings  ⌘,").on_press(|s: &mut App| s.open_settings()))
+}
+
+/// A titlebar button that opens or closes a side panel; lit while the panel is open.
+fn panel_toggle(t: &Theme, key: &str, glyph: &'static str, open: bool, help: &str) -> El {
+    icon_button(t, key, glyph, help).fill(if open { t.hover } else { Color::TRANSPARENT })
 }
 
 fn branch_menu(ed: &Editor) -> Menu {
@@ -144,7 +159,7 @@ fn drop_zone(frac: f32, can_nest: bool) -> DropZone {
     if frac < 0.25 { DropZone::Before } else if frac > 0.75 { DropZone::After } else { DropZone::Inside }
 }
 
-fn layer_glyph(node: &Node, depth: usize) -> &'static str {
+pub(crate) fn layer_glyph(node: &Node, depth: usize) -> &'static str {
     match node {
         Node::Text(_) => "type",
         Node::Element(e) => match e.tag.as_str() {
@@ -392,149 +407,7 @@ fn left_panel(t: &Theme, ed: &Editor) -> El {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Right: the inspector
-
-/// A compact field with a short prefix (X, W, …) and the computed value as a placeholder.
-fn quick_field(t: &Theme, ed: &Editor, name: &'static str, prefix: &str) -> El {
-    let Some(k) = ed.quick.iter().position(|f| f.name == name) else { return el() };
-    let placeholder = ed.computed(name).unwrap_or_default();
-    let input = text_input(&ed.quick[k].edit, ty::MONO_SM)
-        .key(format!("prop/q/{name}"))
-        .w_full()
-        .color(t.ink)
-        .placeholder(placeholder, t.muted_fg.alpha(0.7))
-        .on_edit(move |s: &mut App| s.editor_edit(|e| e.quick.get_mut(k).map(|f| &mut f.edit)))
-        .on_submit(move |s: &mut App, _| s.with_editor(|e, db| e.commit_quick(db, name)))
-        .on_focus_change(move |s: &mut App, focused, _| {
-            if !focused {
-                s.with_editor(|e, db| e.commit_quick(db, name));
-            }
-        });
-    row().key(format!("prop/q/{name}/well")).grow(1.0).min_w(0.0).h(28.0).pl(8.0).pr(6.0).gap(6.0).radius(6.0).items_center().fill(t.well).border(1.0, t.line)
-        .child(label(prefix.to_owned(), ty::XS, t.muted_fg).w(if prefix.chars().count() > 2 { 44.0 } else { 12.0 }))
-        .child(el().grow(1.0).min_w(0.0).child(input))
-}
-
-fn group(t: &Theme, title: &str, body: El) -> El {
-    col().w_full().gap(6.0).px(12.0).py(10.0).border_sides([0.0, 0.0, 1.0, 0.0], t.line).child(label(title, ty::LABEL, t.muted_fg)).child(body)
-}
-
-fn design_tab(t: &Theme, ed: &Editor) -> El {
-    let mut body = col().w_full();
-    let Some(id) = ed.selected.clone() else {
-        let page_name = ed.doc.pages().into_iter().find(|p| p.id == ed.page).map(|p| p.name).unwrap_or_default();
-        let swatch = ed.doc.stage_color(&ed.page).and_then(sheet_css::color::parse_color).map(|c| sheet_render::color(c.resolve(sheet_css::Rgba::BLACK))).unwrap_or(t.canvas);
-        body = body
-            .child(group(t, "Page", col().w_full().gap(6.0)
-                .child(row().w_full().items_center().gap(8.0).child(icon("file", 14.0, t.muted_fg)).child(label(page_name, ty::MEDIUM, t.ink).truncate()))
-                .child(row().w_full().gap(6.0).items_center()
-                    .child(el().size(28.0, 28.0).radius(6.0).fill(swatch).border(1.0, t.line))
-                    .child(el().grow(1.0).min_w(0.0).child(field_input(
-                        t,
-                        text_input(&ed.stage_edit, ty::MONO_SM)
-                            .key("page/stage")
-                            .w_full()
-                            .color(t.ink)
-                            .placeholder("Stage colour", t.muted_fg)
-                            .on_edit(|s: &mut App| s.editor_edit(|e| Some(&mut e.stage_edit)))
-                            .on_submit(|s: &mut App, _| s.with_editor(|e, db| e.commit_stage(db))),
-                        "page/stage",
-                    ))))))
-            .child(empty(t, "Nothing selected", &format!("Click a layer on the canvas or in the list. {} layers in this design.", ed.doc.node_count()), None));
-        return body;
-    };
-    let tag = match ed.doc.nodes.get(&id) {
-        Some(Node::Element(e)) => e.tag.clone(),
-        Some(Node::Text(_)) => "text".into(),
-        None => String::new(),
-    };
-    let glyph = ed.doc.nodes.get(&id).map(|n| layer_glyph(n, 1)).unwrap_or("app-window");
-    body = body.child(
-        row().w_full().px(12.0).py(10.0).gap(8.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line)
-            .child(icon(glyph, 16.0, t.ink))
-            .child(label(ed.doc.layer_name(&id), ty::MEDIUM, t.ink).truncate().grow(1.0).min_w(0.0))
-            .child(row().h(20.0).px(6.0).radius(6.0).items_center().fill(t.well).child(label(tag, ty::MONO_XS, t.muted_fg))),
-    );
-    if let Some((inst, name, overridden)) = ed.selected_instance() {
-        let is_root = inst.root_id == id;
-        let mut actions = row().gap(4.0);
-        if overridden {
-            actions = actions.child(ghost(t, "instance/clear", "Clear override").on_press(|s: &mut App| s.with_editor(|e, db| e.clear_override(db))));
-        }
-        if is_root {
-            actions = actions.child(ghost(t, "instance/delete", "Delete instance").on_press(|s: &mut App| s.with_editor(|e, db| e.delete_selected(db))));
-        }
-        body = body.child(group(t, "Component", col().w_full().gap(6.0)
-            .child(row().gap(6.0).items_center().child(icon("component", 14.0, t.ink)).child(label(format!("Instance of {name}"), ty::SM, t.ink)))
-            .child(label(if overridden { "This layer overrides the component." } else if is_root { "Edits here override this instance only." } else { "Follows the component. Edits override it here." }, ty::XS, t.muted_fg).wrap().w_full())
-            .child(actions)));
-    }
-    if matches!(ed.doc.nodes.get(&id), Some(Node::Element(_))) {
-        let free = ed.movable(&id).is_some();
-        let mut pos = col().w_full().gap(6.0);
-        if free {
-            pos = pos.child(row().w_full().gap(6.0).child(quick_field(t, ed, "left", "X")).child(quick_field(t, ed, "top", "Y")));
-        }
-        pos = pos.child(row().w_full().gap(6.0).child(quick_field(t, ed, "width", "W")).child(quick_field(t, ed, "height", "H")));
-        body = body.child(group(t, "Position and size", pos));
-        body = body.child(group(t, "Appearance", col().w_full().gap(6.0)
-            .child(quick_field(t, ed, "background", "Fill"))
-            .child(row().w_full().gap(6.0).child(quick_field(t, ed, "border-radius", "Radius")).child(quick_field(t, ed, "opacity", "Opacity")))
-            .child(quick_field(t, ed, "border", "Border"))));
-        body = body.child(group(t, "Layout", row().w_full().gap(6.0).child(quick_field(t, ed, "padding", "Pad")).child(quick_field(t, ed, "gap", "Gap"))));
-    }
-    if let Some(edit) = &ed.text_edit {
-        let mut text = col().w_full().gap(6.0).child(field_input(
-            t,
-            text_input(edit, ty::SM)
-                .key("prop/text")
-                .w_full()
-                .color(t.ink)
-                .on_edit(|s: &mut App| s.editor_edit(|e| e.text_edit.as_mut()))
-                .on_submit(|s: &mut App, _| s.with_editor(|e, db| e.commit_text(db))),
-            "prop/text",
-        ));
-        if !ed.quick.is_empty() {
-            text = text
-                .child(row().w_full().gap(6.0).child(quick_field(t, ed, "font-size", "Size")).child(quick_field(t, ed, "font-weight", "Weight")))
-                .child(quick_field(t, ed, "color", "Color"))
-                .child(quick_field(t, ed, "font-family", "Font"));
-        }
-        body = body.child(group(t, "Text", text));
-    }
-    if matches!(ed.doc.nodes.get(&id), Some(Node::Element(_))) {
-        // Everything else the layer sets, as authored CSS.
-        let mut all = col().w_full().gap(4.0);
-        for (k, f) in ed.fields.iter().enumerate().filter(|(_, f)| !QUICK.iter().any(|(q, _)| *q == f.name)) {
-            let name = f.name.clone();
-            let input = text_input(&f.edit, ty::MONO_SM)
-                .key(format!("prop/{}", f.name))
-                .w_full()
-                .color(t.ink)
-                .on_edit(move |s: &mut App| s.editor_edit(|e| e.fields.get_mut(k).map(|f| &mut f.edit)))
-                .on_submit(move |s: &mut App, _| {
-                    let name = name.clone();
-                    s.with_editor(|e, db| e.commit_field(db, &name));
-                });
-            all = all.child(
-                row().w_full().gap(8.0).items_center()
-                    .child(label(f.name.clone(), ty::MONO_XS, t.muted_fg).w(96.0).truncate())
-                    .child(el().grow(1.0).min_w(0.0).child(field_input(t, input, &format!("prop/{}", f.name)))),
-            );
-        }
-        all = all.child(field(t, "prop/new", &ed.new_prop, ty::MONO_SM, |s: &mut App| s.editor_edit(|e| Some(&mut e.new_prop))).on_key(|s: &mut App, k, _| {
-            if k.key == rune::Key::Enter {
-                s.with_editor(|e, db| e.commit_new_prop(db));
-                true
-            } else {
-                false
-            }
-        }));
-        all = all.child(label("Add a property as name: value, then Return.", ty::XS, t.muted_fg));
-        body = body.child(group(t, "CSS", all));
-    }
-    body
-}
+// Right: the inspector (`inspector.rs`), comments, history and export
 
 fn right_panel(t: &Theme, ed: &Editor) -> El {
     let open = ed.comments.iter().filter(|c| c.resolved_at.is_none()).count();
@@ -560,7 +433,7 @@ fn right_panel(t: &Theme, ed: &Editor) -> El {
         s.with_editor(|e, db| e.set_right(db, tab));
     });
     let content = match ed.right {
-        RightTab::Design => col().key("inspector").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(design_tab(t, ed)),
+        RightTab::Design => col().key("inspector").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(crate::inspector::view(t, ed)),
         RightTab::Comments => crate::panels::comments(t, ed),
         RightTab::History => crate::panels::history(t, ed),
         RightTab::Export => crate::panels::export(t, ed),
@@ -593,21 +466,20 @@ fn frame_menu() -> Menu {
 }
 
 fn toolbar(t: &Theme, ed: &Editor) -> El {
+    let pick = |kind: Tool| move |s: &mut App| s.with_editor(|e, db| e.set_tool(db, kind));
     let bar = row().key("toolbar").h(44.0).px(6.0).gap(2.0).radius(12.0).items_center()
-        .child(tool(t, "tool/select", "pointer", ed.tool == Tool::Select).help("Select  V").on_press(|s: &mut App| {
-            if let Some(e) = s.editor_mut() {
-                e.tool = Tool::Select;
-            }
-        }))
-        .child(tool(t, "tool/hand", "hand", ed.tool == Tool::Hand).help("Hand  H").on_press(|s: &mut App| {
-            if let Some(e) = s.editor_mut() {
-                e.tool = Tool::Hand;
-            }
-        }))
+        .child(tool(t, "tool/select", "pointer", ed.tool == Tool::Select).help("Select  V").on_press(pick(Tool::Select)))
+        .child(tool(t, "tool/hand", "hand", ed.tool == Tool::Hand).help("Hand  H").on_press(pick(Tool::Hand)))
         .child(el().w(4.0))
         .child(vdivider(t))
         .child(el().w(4.0))
         .child(tool(t, "tool/frame", "hash", false).help("Frame  F").on_press(|s: &mut App| s.open_frame_menu()))
+        .child(tool(t, "tool/rect", "square", ed.tool == Tool::Rect).help("Rectangle  R").on_press(pick(Tool::Rect)))
+        .child(tool(t, "tool/pen", "pen-tool", ed.tool == Tool::Pen).help("Pen  P").on_press(pick(Tool::Pen)))
+        .child(tool(t, "tool/text", "type", ed.tool == Tool::Text).help("Text  T").on_press(pick(Tool::Text)))
+        .child(el().w(4.0))
+        .child(vdivider(t))
+        .child(el().w(4.0))
         .child(tool(t, "tool/image", "image", false).help("Images").on_press(|s: &mut App| s.with_editor(|e, db| {
             e.refresh_assets(db);
             e.set_left(LeftTab::Assets);
@@ -762,7 +634,13 @@ pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
     center = card(t, center);
     let mut root = col().w_full().h_full()
         .child(titlebar(t, ed, leading))
-        .child(row().w_full().grow(1.0).min_h(0.0).pb(8.0).child(left_panel(t, ed)).child(center).child(right_panel(t, ed)));
+        .child({
+            // A closed panel gives its room to the canvas; the card keeps an 8-point margin.
+            let mut panels = row().w_full().grow(1.0).min_h(0.0).pb(8.0);
+            panels = if ed.left_open { panels.child(left_panel(t, ed)) } else { panels.pl(8.0) };
+            panels = panels.child(center);
+            if ed.right_open { panels.child(right_panel(t, ed)) } else { panels.pr(8.0) }
+        });
     if let Some(r) = crate::panels::review(t, ed) {
         root = root.child(modal(t, "review", r, |s: &mut App| {
             if let Some(e) = s.editor_mut() {
@@ -1027,7 +905,54 @@ fn overlay(t: &Theme, ed: &Editor) -> El {
                 el().px(6.0).py(2.0).radius(6.0).fill(t.selection).child(label(size, ty::MONO_XS, Color::WHITE)),
             ).live_offset(&ed.drag_screen));
     }
+    if let Gesture::Drawing { start, now } = &ed.gesture {
+        let [x, y, w, h] = drag_rect(*start, *now);
+        let z = ed.zoom;
+        layer = layer
+            .child(el().absolute(x * z, y * z).size((w * z).max(1.0), (h * z).max(1.0)).fill(t.selection.alpha(0.08)).border(1.0, t.selection))
+            .child(el().absolute(x * z + w * z / 2.0 - 40.0, (y + h) * z + 6.0).w(80.0).center().child(
+                el().px(6.0).py(2.0).radius(6.0).fill(t.selection).child(label(format!("{} × {}", w.round(), h.round()), ty::MONO_XS, Color::WHITE)),
+            ));
+    }
+    if !ed.pen.is_empty() {
+        layer = layer.child(pen_preview(t, ed));
+    }
     layer
+}
+
+/// The pen path so far in screen points: its segments, the one the pointer would add, the
+/// dragged handle, and a square on each point (the first one larger: a click there closes).
+fn pen_preview(t: &Theme, ed: &Editor) -> El {
+    let z = ed.zoom;
+    let mut pts: Vec<crate::props::PenPoint> = ed.pen.iter().map(|p| crate::props::PenPoint { at: [p.at[0] * z, p.at[1] * z], out: p.out.map(|o| [o[0] * z, o[1] * z]) }).collect();
+    let hover = ed.pen_hover.map(|h| [h[0] * z, h[1] * z]);
+    let mut all = pts.clone();
+    if let Some(h) = hover {
+        all.push(crate::props::PenPoint { at: h, out: None });
+    }
+    // One shape over the path's box (plus room for the point squares).
+    let [bx, by, bw, bh] = crate::props::pen_bounds(&all);
+    let pad = 8.0;
+    let origin = [bx - pad, by - pad];
+    let (w, h) = (bw + 2.0 * pad, bh + 2.0 * pad);
+    let mut shape = rune::Shape::new().view_box(w.max(1.0), h.max(1.0)).stroke_svg(&crate::props::pen_d(&pts, origin, false), 1.5, rune::LineCap::Round, t.selection);
+    if let (Some(h), Some(last)) = (hover, pts.last().copied()) {
+        let next = [last, crate::props::PenPoint { at: h, out: None }];
+        shape = shape.stroke_svg(&crate::props::pen_d(&next, origin, false), 1.0, rune::LineCap::Round, t.selection.alpha(0.5));
+    }
+    let mut out = el().absolute(origin[0], origin[1]).size(w.max(1.0), h.max(1.0)).shape(shape);
+    if let Some(last) = pts.last_mut()
+        && let Some(o) = last.out
+    {
+        let handle = format!("M{} {}L{} {}", 2.0 * last.at[0] - o[0] - origin[0], 2.0 * last.at[1] - o[1] - origin[1], o[0] - origin[0], o[1] - origin[1]);
+        out = out.child(el().absolute(0.0, 0.0).size(w.max(1.0), h.max(1.0)).shape(rune::Shape::new().view_box(w.max(1.0), h.max(1.0)).stroke_svg(&handle, 1.0, rune::LineCap::Round, t.selection.alpha(0.7))));
+        out = out.child(el().absolute(o[0] - origin[0] - 3.0, o[1] - origin[1] - 3.0).size(6.0, 6.0).radius(3.0).fill(t.selection));
+    }
+    for (k, p) in pts.iter().enumerate() {
+        let s = if k == 0 { 9.0 } else { 7.0 };
+        out = out.child(el().absolute(p.at[0] - origin[0] - s / 2.0, p.at[1] - origin[1] - s / 2.0).size(s, s).radius(2.0).fill(Color::WHITE).border(1.5, t.selection));
+    }
+    out
 }
 
 fn canvas(t: &Theme, ed: &Editor) -> El {
@@ -1056,7 +981,13 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
     el()
         .key("canvas")
         .motion(rune::Spring::NONE)
-        .cursor(if ed.tool == Tool::Hand { if matches!(ed.gesture, Gesture::Panning { .. }) { Cursor::Grabbing } else { Cursor::Grab } } else { Cursor::Default })
+        .cursor(match ed.tool {
+            Tool::Hand if matches!(ed.gesture, Gesture::Panning { .. }) => Cursor::Grabbing,
+            Tool::Hand => Cursor::Grab,
+            Tool::Rect | Tool::Pen => Cursor::Crosshair,
+            Tool::Text => Cursor::Text,
+            Tool::Select => Cursor::Default,
+        })
         .grow(1.0)
         .h_full()
         .min_w(0.0)
@@ -1102,6 +1033,11 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
             if !ed.gesture.is_idle() {
                 return;
             }
+            // The pen shows the segment it would add next, following the pointer.
+            if ed.tool == Tool::Pen {
+                ed.pen_hover = (!ed.pen.is_empty()).then(|| ed.to_page([p.x, p.y]));
+                return;
+            }
             let hit = ed.hit(ed.to_page([p.x, p.y])).map(|h| ed.pick(&h));
             if hit == ed.hovered {
                 tx.live_only();
@@ -1117,6 +1053,7 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
 
 /// What a canvas drag does, by phase.
 pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx) {
+    let at = ed.to_page([d.x, d.y]);
     match d.phase {
         Phase::Down => {
             if tx.button() == PointerButton::Middle || ed.space_held || ed.tool == Tool::Hand {
@@ -1125,6 +1062,26 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx) {
             }
             let p = ed.to_page([d.x, d.y]);
             ed.commit_canvas_text(db);
+            match ed.tool {
+                Tool::Rect => {
+                    ed.gesture = Gesture::Drawing { start: p, now: p };
+                    return;
+                }
+                Tool::Pen => {
+                    // Within 8 screen points of the first point closes the shape.
+                    ed.pen_press(db, p, 8.0 / ed.zoom);
+                    ed.gesture = Gesture::Pen;
+                    return;
+                }
+                Tool::Text => {
+                    if ed.add_text(db, p) {
+                        tx.focus("canvas-text", false);
+                    }
+                    ed.gesture = Gesture::Inert;
+                    return;
+                }
+                Tool::Select | Tool::Hand => {}
+            }
             let deepest = ed.hit(p);
             let hit = deepest.as_ref().map(|h| ed.pick(h));
             // A double click on text edits it in place: the text under the pointer, however
@@ -1146,6 +1103,7 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx) {
             };
         }
         Phase::Move => match &mut ed.gesture {
+            Gesture::Drawing { now, .. } => *now = at,
             Gesture::Panning { pan_at_press } => {
                 let p = *pan_at_press;
                 ed.set_camera([p[0] + d.dx, p[1] + d.dy], ed.zoom);
@@ -1157,20 +1115,27 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx) {
                 ed.drag_screen.set([d.dx, d.dy]);
                 tx.live_only();
             }
+            Gesture::Pen => ed.pen_bend(at),
             _ => {}
         },
         Phase::Up => {
             let gesture = std::mem::replace(&mut ed.gesture, Gesture::Idle);
             ed.drag_live.set([0.0, 0.0]);
             ed.drag_screen.set([0.0, 0.0]);
-            if let Gesture::Moving { id, left, top, moved } = gesture
-                && !d.cancelled()
-                && (moved[0].abs() > 0.01 || moved[1].abs() > 0.01)
-            {
-                ed.commit_move(db, &id, (left + moved[0]).round(), (top + moved[1]).round());
+            match gesture {
+                Gesture::Moving { id, left, top, moved } if !d.cancelled() && (moved[0].abs() > 0.01 || moved[1].abs() > 0.01) => {
+                    ed.commit_move(db, &id, (left + moved[0]).round(), (top + moved[1]).round());
+                }
+                Gesture::Drawing { start, now } if !d.cancelled() => ed.add_rect(db, drag_rect(start, now)),
+                _ => {}
             }
         }
     }
+}
+
+/// The box between two corners of a drag, in either direction: `[x, y, w, h]`.
+fn drag_rect(a: [f32; 2], b: [f32; 2]) -> [f32; 4] {
+    [a[0].min(b[0]), a[1].min(b[1]), (a[0] - b[0]).abs(), (a[1] - b[1]).abs()]
 }
 
 #[cfg(test)]

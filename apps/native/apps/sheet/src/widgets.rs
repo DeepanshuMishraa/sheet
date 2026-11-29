@@ -233,6 +233,41 @@ pub fn toast(t: &Theme, key: &str, message: &str, notice: Notice, close: impl Fn
         .child(pressable(t, el().size(28.0, 28.0).radius(7.0).center()).key(format!("{key}/close")).label("Dismiss").child(icon("close", 12.0, t.muted_fg)).on_press(close))
 }
 
+/// Where a slider drag is: still moving, or let go (with whether it was cancelled).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slide {
+    Moving,
+    Done { cancelled: bool },
+}
+
+/// A slider: a rounded track whose part before the knob is lighter, and a white rounded
+/// knob. `value` is 0 to 1; `change` runs with the new value on every move and once on
+/// release, so a caller can preview live and save once. A press on the track jumps there.
+pub fn slider(t: &Theme, key: &str, value: f32, change: impl Fn(&mut App, f32, Slide, &mut Tx) + 'static) -> El {
+    const H: f32 = 22.0;
+    const KNOB: f32 = 22.0;
+    let v = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 };
+    let (track, filled) = if t.dark { (Color::WHITE.alpha(0.08), Color::WHITE.alpha(0.16)) } else { (Color::BLACK.alpha(0.07), Color::BLACK.alpha(0.13)) };
+    let knob = el().size(KNOB, H).radius(7.0).fill(Color::WHITE)
+        .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 3.0, spread: 0.0, color: Color::BLACK.alpha(0.25), inset: false })
+        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: Color::BLACK.alpha(0.12), inset: false });
+    // The filled part and the rest share the room beside the knob in proportion, so the knob
+    // sits at `value` whatever width the track lays out at.
+    row().key(key.to_owned()).w_full().min_w(0.0).h(H).radius(7.0).fill(track).clip_rounded(7.0).items_center().focusable(true).label("Slider")
+        .child(el().h_full().grow(v).min_w(0.0).fill(filled))
+        .child(knob)
+        .child(el().h_full().grow(1.0 - v).min_w(0.0))
+        .on_drag(move |s: &mut App, d: &mut rune::Drag, tx: &mut Tx| {
+            let span = (d.w - KNOB).max(1.0);
+            let at = ((d.x - KNOB / 2.0) / span).clamp(0.0, 1.0);
+            let phase = match d.phase {
+                rune::Phase::Up => Slide::Done { cancelled: d.cancelled() },
+                _ => Slide::Moving,
+            };
+            change(s, at, phase, tx);
+        })
+}
+
 /// A thin rule between groups.
 pub fn divider(t: &Theme) -> El {
     el().w_full().h(1.0).fill(t.line)

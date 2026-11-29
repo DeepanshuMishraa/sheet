@@ -223,23 +223,15 @@ fn general(t: &Theme, app: &App) -> El {
     // Only macOS draws the material behind the panels; elsewhere they are solid.
     if cfg!(target_os = "macos") {
         let v = app.prefs.vibrancy;
-        let slider = rune_kit::Slider::new("settings/vibrancy", v)
-            .range(0.0..=1.0)
-            .step(0.05)
-            .label("Vibrancy")
-            .hide_label()
-            .value_text(format!("{}%", (v * 100.0).round()))
-            .width(200.0)
-            .on_change(|s: &mut App, value, done| {
-                // Follow the knob live; write settings.json once, on release.
-                if done {
-                    s.set_prefs(|p| p.vibrancy = value);
-                } else {
-                    s.prefs.vibrancy = value;
-                }
-            })
-            .build(&rune_kit::Kit::neutral(t.dark));
-        let control = row().gap(10.0).items_center().child(slider).child(label(format!("{}%", (v * 100.0).round()), ty::MONO_SM, t.muted_fg).w(36.0));
+        let slider = crate::widgets::slider(t, "settings/vibrancy", v, |s: &mut App, value, phase, _| {
+            // Follow the knob live in 5% steps; write settings.json once, on release.
+            let value = (value * 20.0).round() / 20.0;
+            match phase {
+                crate::widgets::Slide::Done { .. } => s.set_prefs(|p| p.vibrancy = value),
+                crate::widgets::Slide::Moving => s.prefs.vibrancy = value,
+            }
+        });
+        let control = row().gap(10.0).items_center().child(el().w(200.0).child(slider)).child(label(format!("{}%", (v * 100.0).round()), ty::MONO_SM, t.muted_fg).w(36.0));
         page = page.child(setting(t, "Vibrancy", "How much of the desktop shows through the side panels.", control));
     }
     page

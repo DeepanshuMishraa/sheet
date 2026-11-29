@@ -10,7 +10,9 @@ mod editor_view;
 mod home;
 mod icons;
 mod menu;
+mod inspector;
 mod panels;
+mod props;
 mod settings;
 mod theme;
 mod widgets;
@@ -470,20 +472,34 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.with_editor(|e, db| e.delete_selected(db));
             true
         }
+        // Return or Escape ends a pen path, left open.
+        (Key::Enter | Key::Escape, _) if !in_field && s.editor().is_some_and(|e| !e.pen.is_empty()) => {
+            s.with_editor(|e, db| e.finish_pen(db, false));
+            true
+        }
         (Key::Escape, _) => {
             if let Some(e) = s.editor_mut() {
                 if e.canvas_text.take().is_some() {
                     return true;
                 }
                 e.name_edit = None;
+                if e.tool != editor::Tool::Select && e.tool != editor::Tool::Hand {
+                    e.tool = editor::Tool::Select;
+                    return true;
+                }
                 e.select(None);
             }
             true
         }
-        (Key::Text(t), m) if (t == "v" || t == "h") && !in_field && !m.cmd => {
-            if let Some(e) = s.editor_mut() {
-                e.tool = if t == "h" { editor::Tool::Hand } else { editor::Tool::Select };
-            }
+        (Key::Text(t), m) if !in_field && !m.cmd && matches!(t.as_str(), "v" | "h" | "r" | "p" | "t") && s.editor().is_some() => {
+            let tool = match t.as_str() {
+                "h" => editor::Tool::Hand,
+                "r" => editor::Tool::Rect,
+                "p" => editor::Tool::Pen,
+                "t" => editor::Tool::Text,
+                _ => editor::Tool::Select,
+            };
+            s.with_editor(|e, db| e.set_tool(db, tool));
             true
         }
         (Key::Text(t), m) if t == "f" && !in_field && !m.cmd && s.editor().is_some() => {
@@ -516,6 +532,24 @@ fn scene_editor(s: &mut App) {
     }
 }
 
+/// The editor with its first top-level frame selected, so the inspector shows.
+fn scene_inspector(s: &mut App) {
+    scene_editor(s);
+    if let Some(e) = s.editor_mut() {
+        let first = e.doc.visible_roots(&e.page.clone()).into_iter().find(|id| e.doc.element(id).is_some());
+        e.select(first);
+    }
+}
+
+/// The editor with a text layer selected: the inspector's type controls.
+fn scene_inspector_text(s: &mut App) {
+    scene_editor(s);
+    if let Some(e) = s.editor_mut() {
+        let text = e.doc.nodes.keys().find(|id| e.doc.element(id).is_some() && e.text_target(id).is_some()).cloned();
+        e.select(text);
+    }
+}
+
 fn scene_settings(s: &mut App) {
     s.open_settings();
 }
@@ -526,7 +560,7 @@ fn scene_dark(s: &mut App) {
 
 fn main() {
     let spec = AppSpec::<App> {
-        scenes: &[("editor", scene_editor), ("dark", scene_dark), ("settings", scene_settings)],
+        scenes: &[("editor", scene_editor), ("inspector", scene_inspector), ("inspector-text", scene_inspector_text), ("dark", scene_dark), ("settings", scene_settings)],
         min_size: Some((960.0, 620.0)),
         on_key: Some(on_key),
         poll: Some(poll),
