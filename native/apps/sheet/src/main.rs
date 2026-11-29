@@ -286,7 +286,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
 }
 
 fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let in_field = tx.focused().is_some_and(|k| k.starts_with("prop/") || k == "search" || k == "design-name");
+    let in_field = tx.focused().is_some_and(|k| k.starts_with("prop/") || matches!(k, "search" | "design-name" | "canvas-text" | "icon-search" | "comment-draft" | "version-name"));
     match (&ev.key, ev.mods) {
         (Key::Command(c), m) if c.eq_ignore_ascii_case(&'z') => {
             if m.shift { s.with_editor(|e, db| e.redo(db)) } else { s.with_editor(|e, db| e.undo(db)) }
@@ -318,6 +318,9 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         (Key::Escape, _) => {
             if let Some(e) = s.editor_mut() {
+                if e.canvas_text.take().is_some() {
+                    return true;
+                }
                 e.name_edit = None;
                 e.select(None);
             }

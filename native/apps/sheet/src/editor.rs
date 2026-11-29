@@ -130,6 +130,16 @@ pub struct Editor {
     pub export_scale: f32,
     /// Export the selection alone (else the page).
     pub export_selection: bool,
+    /// Text being edited in place on the canvas.
+    pub canvas_text: Option<CanvasText>,
+}
+
+/// An in-place text edit: the text node, the element whose box it draws in, and the field.
+#[derive(Clone, Debug)]
+pub struct CanvasText {
+    pub text: NodeId,
+    pub owner: NodeId,
+    pub edit: TextEdit,
 }
 
 /// A gallery tile's size in px.
@@ -267,6 +277,7 @@ impl Editor {
             export_format: ExportFormat::Png,
             export_scale: 2.0,
             export_selection: false,
+            canvas_text: None,
         };
         ed.sync_shaders();
         ed
@@ -1025,6 +1036,43 @@ impl Editor {
         self.patch_styles(db, &id, styles, "Add style");
     }
 
+    /// The text node a press on `id` edits: itself, or an element's only text child.
+    pub fn text_target(&self, id: &str) -> Option<(NodeId, NodeId)> {
+        match self.doc.nodes.get(id)? {
+            Node::Text(t) => Some((t.id.clone(), t.parent_id.clone()?)),
+            Node::Element(_) => match self.doc.index().children(id) {
+                [only] if matches!(self.doc.nodes.get(only), Some(Node::Text(_))) => Some((only.clone(), id.to_owned())),
+                _ => None,
+            },
+        }
+    }
+
+    /// Starts editing `id`'s text in place; false when it holds no single run of text.
+    pub fn begin_canvas_text(&mut self, id: &str) -> bool {
+        let Some((text, owner)) = self.text_target(id) else { return false };
+        let Some(Node::Text(t)) = self.doc.nodes.get(&text) else { return false };
+        self.canvas_text = Some(CanvasText { edit: TextEdit::new(t.text.clone()), text, owner });
+        true
+    }
+
+    /// Saves the in-place edit (an override on instance content), and ends it.
+    pub fn commit_canvas_text(&mut self, db: &Db) {
+        let Some(ct) = self.canvas_text.take() else { return };
+        self.set_text(db, &ct.text, ct.edit.text.clone());
+    }
+
+    fn set_text(&mut self, db: &Db, target: &str, text: String) {
+        if matches!(self.doc.nodes.get(target), Some(Node::Text(t)) if t.text == text) {
+            return;
+        }
+        if let Some(b) = self.doc.bound_index().get(target).cloned() {
+            let op = Operation::InstanceSetOverride { instance_id: b.instance, id: target.to_owned(), value: sheet_model::Override::Text { text } };
+            self.transact(db, Transaction::new("Override text", vec![op]));
+            return;
+        }
+        self.transact(db, Transaction::new("Edit text", vec![Operation::NodePatch { id: target.to_owned(), patch: NodePatch::Text { text } }]));
+    }
+
     pub fn commit_text(&mut self, db: &Db) {
         let Some(id) = self.selected.clone() else { return };
         let Some(edit) = &self.text_edit else { return };
@@ -1035,15 +1083,7 @@ impl Editor {
             None => None,
         };
         let Some(target) = target else { return };
-        if matches!(self.doc.nodes.get(&target), Some(Node::Text(t)) if t.text == text) {
-            return;
-        }
-        if let Some(b) = self.doc.bound_index().get(&target).cloned() {
-            let op = Operation::InstanceSetOverride { instance_id: b.instance, id: target, value: sheet_model::Override::Text { text } };
-            self.transact(db, Transaction::new("Override text", vec![op]));
-            return;
-        }
-        self.transact(db, Transaction::new("Edit text", vec![Operation::NodePatch { id: target, patch: NodePatch::Text { text } }]));
+        self.set_text(db, &target, text);
     }
 
     pub fn rename(&mut self, db: &Db) {
@@ -1161,6 +1201,26 @@ mod tests {
         assert!(ed.doc.instances.is_empty());
         ed.undo(&db);
         assert_eq!(ed.doc.instances.len(), 1);
+    }
+
+    #[test]
+    fn text_edits_in_place() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 120.0, 80.0, "Card");
+        let frame = ed.selected.clone().unwrap_or_default();
+        let p = Node::Element(sheet_model::ElementNode { id: "p".into(), parent_id: Some(frame.clone()), order: 1.0, namespace: sheet_model::Namespace::Html, tag: "p".into(), attributes: Default::default(), styles: Default::default() });
+        let t = Node::Text(sheet_model::TextNode { id: "t".into(), parent_id: Some("p".into()), order: 1.0, text: "Hello".into() });
+        ed.transact(&db, Transaction::new("x", vec![Operation::NodeInsert { node: p }, Operation::NodeInsert { node: t }]));
+        assert!(!ed.begin_canvas_text(&frame), "a frame holds no single run");
+        assert!(ed.begin_canvas_text("p"));
+        if let Some(ct) = ed.canvas_text.as_mut() {
+            ct.edit = TextEdit::new("Hello there");
+        }
+        ed.commit_canvas_text(&db);
+        assert!(matches!(ed.doc.nodes.get("t"), Some(Node::Text(t)) if t.text == "Hello there"));
+        assert!(ed.canvas_text.is_none());
+        ed.undo(&db);
+        assert!(matches!(ed.doc.nodes.get("t"), Some(Node::Text(t)) if t.text == "Hello"));
     }
 
     #[test]

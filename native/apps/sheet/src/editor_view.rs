@@ -454,6 +454,11 @@ fn inspector(t: &Theme, ed: &Editor) -> El {
         .child(content)
 }
 
+/// The colour behind a page's frames, for fields drawn over the canvas.
+fn stage_behind(t: &Theme, ed: &Editor) -> Color {
+    ed.doc.stage_color(&ed.page).and_then(sheet_css::color::parse_color).map(|c| sheet_render::color(c.resolve(sheet_css::Rgba::BLACK))).unwrap_or(t.surface)
+}
+
 /// Selection and hover outlines, drawn in screen space over the canvas.
 fn overlay(t: &Theme, ed: &Editor) -> El {
     let mut layer = el().key("overlay").absolute(0.0, 0.0).w_full().h_full();
@@ -490,6 +495,44 @@ fn overlay(t: &Theme, ed: &Editor) -> El {
                 }),
         );
     }
+    // The in-place text field, over the text's own box, at its size and zoom.
+    if let Some(ct) = &ed.canvas_text
+        && let Some(&owner) = ed.styled.by_id.get(&ct.owner)
+    {
+        let run_box = ed.layout.boxes.iter().find(|b| b.anonymous && b.styled == owner && matches!(b.content, sheet_layout::Content::Text(_)));
+        let el_box = ed.layout.by_node.get(&ct.owner).map(|&i| &ed.layout.boxes[i]);
+        if let Some(b) = run_box.or(el_box) {
+            let [x, y, w, h] = b.rect;
+            let mut font = rune::TextStyle::new(14.0 * ed.zoom, 400.0);
+            let mut ink = t.ink;
+            if let sheet_layout::Content::Text(run) = &b.content {
+                let s = sheet_render::text_host::style(run);
+                font = rune::TextStyle { size: s.size * ed.zoom, line_height: s.line_px() * ed.zoom, tracking: s.tracking * ed.zoom, ..s };
+                ink = sheet_render::color(run.base.color);
+            }
+            let (sx, sy) = (x * ed.zoom + ed.pan[0], y * ed.zoom + ed.pan[1]);
+            // As wide as the box, or the text as typed when it outgrows it.
+            let typed = rune::text::measure(&ct.edit.text, &[], font, None).0 + 4.0;
+            let fw = (w * ed.zoom).max(typed).max(60.0);
+            layer = layer.child(
+                el().absolute(sx - 4.0, sy - 2.0).size(fw + 8.0, (h * ed.zoom).max(font.line_px()) + 4.0).radius(4.0).fill(stage_behind(t, ed)).border(1.5, t.selection)
+                    .child(
+                        text_input(&ct.edit, font)
+                            .key("canvas-text")
+                            .absolute(4.0, 2.0)
+                            .w(fw)
+                            .color(ink)
+                            .on_edit(|s: &mut App| s.editor_edit(|e| e.canvas_text.as_mut().map(|c| &mut c.edit)))
+                            .on_submit(|s: &mut App, _| s.with_editor(|e, db| e.commit_canvas_text(db)))
+                            .on_focus_change(|s: &mut App, focused, _| {
+                                if !focused {
+                                    s.with_editor(|e, db| e.commit_canvas_text(db));
+                                }
+                            }),
+                    ),
+            );
+        }
+    }
     // Open comments as pins at their layer's top right; a press opens them.
     let mut pins: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
     for c in ed.comments.iter().filter(|c| c.resolved_at.is_none()) {
@@ -515,6 +558,7 @@ fn overlay(t: &Theme, ed: &Editor) -> El {
         layer = layer.child(el().absolute(x, y).size(w.max(1.0), hh.max(1.0)).border(1.0, t.selection.alpha(0.6)));
     }
     if let Some(sel) = &ed.selected
+        && ed.canvas_text.is_none()
         && let Some([x, y, w, h]) = rect_of(sel)
     {
         let name = ed.doc.layer_name(sel);
@@ -666,7 +710,21 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx) {
                 return;
             }
             let p = ed.to_page([d.x, d.y]);
-            let hit = ed.hit(p).map(|h| ed.pick(&h));
+            ed.commit_canvas_text(db);
+            let deepest = ed.hit(p);
+            let hit = deepest.as_ref().map(|h| ed.pick(h));
+            // A double click on text edits it in place: the text under the pointer, however
+            // deep, not the layer one click deeper.
+            if d.clicks >= 2
+                && let Some(id) = &deepest
+                && ed.begin_canvas_text(id)
+            {
+                let owner = ed.canvas_text.as_ref().map(|c| c.owner.clone());
+                ed.select(owner);
+                ed.gesture = Gesture::Inert;
+                tx.focus("canvas-text", false);
+                return;
+            }
             ed.select(hit.clone());
             ed.gesture = match hit.as_deref().and_then(|id| ed.movable(id).map(|(l, t)| (id.to_owned(), l, t))) {
                 Some((id, left, top)) => Gesture::Moving { id, left, top, moved: [0.0, 0.0] },
