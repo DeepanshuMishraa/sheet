@@ -4,6 +4,7 @@
 # crates/sheet-css     CSS values, selectors and the cascade: computed style per node
 # crates/sheet-layout  our own CSS layout (block, flex, grid, inline text) on Taffy
 # crates/sheet-db      the SQLite file the desktop app already keeps
+# crates/sheet-icons   Hugeicons and Lucide: search, svg nodes, restyling
 # crates/sheet-render  laid-out boxes drawn as Rune elements; offscreen PNG/JPG captures
 # apps/sheet           the Rune desktop app
 
@@ -14,6 +15,7 @@ members = [
   "crates/sheet-css",
   "crates/sheet-layout",
   "crates/sheet-db",
+  "crates/sheet-icons",
   "crates/sheet-render",
   "crates/sheet-server",
   "apps/sheet",
@@ -29,6 +31,7 @@ sheet-model = { path = "crates/sheet-model" }
 sheet-css = { path = "crates/sheet-css" }
 sheet-layout = { path = "crates/sheet-layout" }
 sheet-db = { path = "crates/sheet-db" }
+sheet-icons = { path = "crates/sheet-icons" }
 sheet-render = { path = "crates/sheet-render" }
 sheet-server = { path = "crates/sheet-server" }
 

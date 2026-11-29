@@ -3155,6 +3155,7 @@ dependencies = [
  "serde_json",
  "sheet-css",
  "sheet-db",
+ "sheet-icons",
  "sheet-layout",
  "sheet-model",
  "sheet-render",
@@ -3174,6 +3175,15 @@ name = "sheet-db"
 version = "0.1.0"
 dependencies = [
  "rusqlite",
+ "serde_json",
+ "sheet-model",
+]
+
+[[package]]
+name = "sheet-icons"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
  "serde_json",
  "sheet-model",
 ]
@@ -3212,6 +3222,7 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "sheet-db",
+ "sheet-icons",
  "sheet-model",
  "sheet-render",
  "tiny_http",

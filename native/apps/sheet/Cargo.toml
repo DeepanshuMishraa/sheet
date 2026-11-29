@@ -13,6 +13,7 @@ sheet-model = { workspace = true }
 sheet-css = { workspace = true }
 sheet-layout = { workspace = true }
 sheet-db = { workspace = true }
+sheet-icons = { workspace = true }
 sheet-render = { workspace = true }
 rune = { workspace = true }
 rune-kit = { workspace = true }

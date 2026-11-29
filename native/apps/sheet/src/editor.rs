@@ -106,6 +106,18 @@ pub struct Editor {
     pub branch: Option<Draft>,
     /// Open branches of this design (active or proposed).
     pub branches: Vec<Draft>,
+    /// What the left panel shows.
+    pub left: LeftTab,
+    pub icon_query: TextEdit,
+    /// The icon set the Icons tab searches; `None` searches both.
+    pub icon_library: Option<sheet_icons::Library>,
+}
+
+/// The left panel's tabs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeftTab {
+    Layers,
+    Icons,
 }
 
 pub const MIN_ZOOM: f32 = 0.05;
@@ -154,6 +166,9 @@ impl Editor {
             agents: Vec::new(),
             branch: None,
             branches: Vec::new(),
+            left: LeftTab::Layers,
+            icon_query: TextEdit::new(""),
+            icon_library: None,
         }
     }
 
@@ -647,6 +662,36 @@ impl Editor {
         });
         self.transact(db, Transaction::new("Add frame", vec![Operation::NodeInsert { node }]));
         self.select(Some(id));
+    }
+
+    /// Where something new that is not a frame goes: inside the selected box, centred, when it
+    /// can hold children; otherwise top level beside what is there. Free-positioned either way.
+    pub fn place_insert(&self, w: f64, h: f64) -> (Option<NodeId>, f64, f64) {
+        if let Some(id) = &self.selected
+            && let Some(Node::Element(e)) = self.doc.nodes.get(id)
+            && e.namespace == sheet_model::Namespace::Html
+            && !matches!(e.tag.as_str(), "img" | "input" | "textarea" | "video" | "canvas")
+        {
+            let size = |k: &str| e.styles.get(k).and_then(|v| v.trim().strip_suffix("px")).and_then(|v| v.parse::<f64>().ok());
+            let x = size("width").map(|fw| ((fw - w) / 2.0).round().max(0.0)).unwrap_or(24.0);
+            let y = size("height").map(|fh| ((fh - h) / 2.0).round().max(0.0)).unwrap_or(24.0);
+            return (Some(id.clone()), x, y);
+        }
+        let (x, y) = self.doc.free_frame_spot(self.page.as_deref());
+        (self.page.clone(), x, y)
+    }
+
+    pub fn insert_icon(&mut self, db: &Db, library: sheet_icons::Library, name: &str) {
+        let (parent, x, y) = self.place_insert(24.0, 24.0);
+        let opts = sheet_icons::Options { order: self.doc.next_order(parent.as_deref()), parent, at: Some((x, y)), ..Default::default() };
+        let Some(nodes) = sheet_icons::nodes(library, name, &opts) else {
+            self.status = Some(format!("The {} icon \"{name}\" could not be found. Nothing was inserted.", library.id()));
+            return;
+        };
+        let id = nodes[0].id().to_owned();
+        self.transact(db, Transaction::new(format!("Insert {name} icon"), nodes.into_iter().map(|node| Operation::NodeInsert { node }).collect()));
+        self.select(Some(id));
+        self.left = LeftTab::Layers;
     }
 }
 

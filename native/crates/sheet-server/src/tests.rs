@@ -147,3 +147,39 @@ fn base64_round_trips() {
     assert_eq!(crate::base64_encode(b"Man"), "TWFu");
     assert_eq!(crate::base64_encode(b"Ma"), "TWE=");
 }
+
+#[test]
+fn icons_search_insert_and_restyle() {
+    let dir = std::env::temp_dir().join(sheet_model::new_id("sheet-test"));
+    let Ok(addr) = crate::spawn("127.0.0.1:0", dir.join("sheet.db"), crate::Presence::default()) else { panic!("server starts") };
+    let (sid, _) = post(addr, None, &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": "cursor" }, "capabilities": {} } }));
+    let (found, err) = call(addr, &sid, "searchIcons", json!({ "query": "heart", "library": "lucide", "limit": 3 }));
+    assert!(!err, "{found}");
+    assert_eq!(found[0], json!({ "library": "lucide", "name": "Heart" }));
+
+    let (created, _) = call(addr, &sid, "createDesign", json!({ "name": "Icons" }));
+    let design = created["id"].as_str().unwrap_or("").to_owned();
+    // No frame yet: the icon is its own top-level object.
+    let (loose, err) = call(addr, &sid, "insertIcon", json!({ "designId": design, "library": "lucide", "name": "heart" }));
+    assert!(!err, "{loose}");
+    let (frame, _) = call(addr, &sid, "createFrame", json!({ "designId": design }));
+    let frame_id = frame["frameId"].as_str().unwrap_or("").to_owned();
+    // Two top-level objects now, so Page 1 needs a parent named.
+    let (refused, err) = call(addr, &sid, "insertIcon", json!({ "designId": design, "library": "hugeicons", "name": "home-01" }));
+    assert!(err && refused.as_str().is_some_and(|m| m.contains("Pass parentId")), "{refused}");
+    let (placed, err) = call(addr, &sid, "insertIcon", json!({ "designId": design, "library": "hugeicons", "name": "home-01", "parentId": frame_id, "size": 32, "color": "#f00" }));
+    assert!(!err, "{placed}");
+    let icon = placed["nodeId"].as_str().unwrap_or("").to_owned();
+
+    let (styled, err) = call(addr, &sid, "styleIcon", json!({ "designId": design, "nodeId": icon, "strokeWidth": 3 }));
+    assert!(!err, "{styled}");
+    let (doc, _) = call(addr, &sid, "getWebDocument", json!({ "designId": design }));
+    let node = doc.pointer(&format!("/document/nodes/{icon}")).cloned().unwrap_or(Value::Null);
+    assert_eq!(node.pointer("/attributes/stroke-width"), Some(&json!("3")), "{node}");
+    assert_eq!(node.pointer("/parentId"), Some(&json!(frame_id)));
+
+    let (missing, err) = call(addr, &sid, "insertIcon", json!({ "designId": design, "library": "lucide", "name": "hart", "parentId": frame_id }));
+    assert!(err && missing.as_str().is_some_and(|m| m.contains("Try:")), "{missing}");
+    let (not_icon, err) = call(addr, &sid, "styleIcon", json!({ "designId": design, "nodeId": frame_id, "size": 10 }));
+    assert!(err, "{not_icon}");
+}

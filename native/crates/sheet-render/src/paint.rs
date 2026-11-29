@@ -161,6 +161,44 @@ struct SvgInherit {
     round: bool,
 }
 
+/// An SVG basic shape (`path`, `rect`, `circle`, `ellipse`, `line`, `polyline`, `polygon`) as
+/// path data, its attributes read through `a`.
+pub fn shape_d<'v>(tag: &str, a: &dyn Fn(&str) -> Option<&'v String>) -> Option<String> {
+    match tag {
+        "path" => a("d").cloned(),
+        "rect" => {
+            let (x, y, w, h) = (num(a("x")), num(a("y")), num(a("width")), num(a("height")));
+            let r = num(a("rx")).max(num(a("ry")));
+            if r > 0.0 {
+                let r = r.min(w / 2.0).min(h / 2.0);
+                Some(format!("M{} {}h{}a{r} {r} 0 0 1 {r} {r}v{}a{r} {r} 0 0 1 -{r} {r}h-{}a{r} {r} 0 0 1 -{r} -{r}v-{}a{r} {r} 0 0 1 {r} -{r}z", x + r, y, w - 2.0 * r, h - 2.0 * r, w - 2.0 * r, h - 2.0 * r))
+            } else {
+                Some(format!("M{x} {y}h{w}v{h}h-{w}z"))
+            }
+        }
+        "circle" | "ellipse" => {
+            let (cx, cy) = (num(a("cx")), num(a("cy")));
+            let (rx, ry) = if tag == "circle" { (num(a("r")), num(a("r"))) } else { (num(a("rx")), num(a("ry"))) };
+            Some(format!("M{} {cy}a{rx} {ry} 0 1 0 {} 0a{rx} {ry} 0 1 0 -{} 0z", cx - rx, 2.0 * rx, 2.0 * rx))
+        }
+        "line" => Some(format!("M{} {}L{} {}", num(a("x1")), num(a("y1")), num(a("x2")), num(a("y2")))),
+        "polyline" | "polygon" => a("points").map(|pts| {
+            let n: Vec<&str> = pts.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).collect();
+            let mut d = String::new();
+            for (k, pair) in n.chunks(2).enumerate() {
+                if pair.len() == 2 {
+                    d.push_str(&format!("{}{} {}", if k == 0 { "M" } else { "L" }, pair[0], pair[1]));
+                }
+            }
+            if tag == "polygon" {
+                d.push('z');
+            }
+            d
+        }),
+        _ => None,
+    }
+}
+
 fn svg_shape(p: &Paint<'_>, i: usize, inh: SvgInherit, mut shape: Shape) -> Shape {
     let node = &p.styled.nodes[i];
     let current = node.style.color;
@@ -171,39 +209,7 @@ fn svg_shape(p: &Paint<'_>, i: usize, inh: SvgInherit, mut shape: Shape) -> Shap
     let round = svg_attr(p.doc, p.styled, i, "stroke-linecap").map(|c| c == "round").unwrap_or(inh.round);
     let here = SvgInherit { fill, stroke, width, opacity, round };
     let a = |k: &str| svg_attr(p.doc, p.styled, i, k);
-    let d: Option<String> = match node.tag() {
-        Some("path") => a("d").cloned(),
-        Some("rect") => {
-            let (x, y, w, h) = (num(a("x")), num(a("y")), num(a("width")), num(a("height")));
-            let r = num(a("rx")).max(num(a("ry")));
-            if r > 0.0 {
-                let r = r.min(w / 2.0).min(h / 2.0);
-                Some(format!("M{} {}h{}a{r} {r} 0 0 1 {r} {r}v{}a{r} {r} 0 0 1 -{r} {r}h-{}a{r} {r} 0 0 1 -{r} -{r}v-{}a{r} {r} 0 0 1 {r} -{r}z", x + r, y, w - 2.0 * r, h - 2.0 * r, w - 2.0 * r, h - 2.0 * r))
-            } else {
-                Some(format!("M{x} {y}h{w}v{h}h-{w}z"))
-            }
-        }
-        Some("circle") | Some("ellipse") => {
-            let (cx, cy) = (num(a("cx")), num(a("cy")));
-            let (rx, ry) = if node.tag() == Some("circle") { (num(a("r")), num(a("r"))) } else { (num(a("rx")), num(a("ry"))) };
-            Some(format!("M{} {cy}a{rx} {ry} 0 1 0 {} 0a{rx} {ry} 0 1 0 -{} 0z", cx - rx, 2.0 * rx, 2.0 * rx))
-        }
-        Some("line") => Some(format!("M{} {}L{} {}", num(a("x1")), num(a("y1")), num(a("x2")), num(a("y2")))),
-        Some("polyline") | Some("polygon") => a("points").map(|pts| {
-            let n: Vec<&str> = pts.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).collect();
-            let mut d = String::new();
-            for (k, pair) in n.chunks(2).enumerate() {
-                if pair.len() == 2 {
-                    d.push_str(&format!("{}{} {}", if k == 0 { "M" } else { "L" }, pair[0], pair[1]));
-                }
-            }
-            if node.tag() == Some("polygon") {
-                d.push('z');
-            }
-            d
-        }),
-        _ => None,
-    };
+    let d = node.tag().and_then(|tag| shape_d(tag, &a));
     if let Some(d) = d {
         let closed_ok = node.tag() != Some("line") && node.tag() != Some("polyline");
         if let Some(f) = here.fill.filter(|_| closed_ok || node.tag() == Some("polyline")) {
@@ -430,4 +436,21 @@ pub fn content_bounds(layout: &Layout) -> Option<[f32; 4]> {
         });
     }
     out
+}
+/// An icon drawn from its shapes in a 24-unit view box at `size` points, stroked (and filled
+/// where a shape asks) in `ink`, for the Icons panel's grid.
+pub fn icon_el(shapes: &[(String, std::collections::BTreeMap<String, String>)], size: f32, stroke: f32, ink: Color) -> El {
+    let mut shape = Shape::new().view_box(24.0, 24.0);
+    for (tag, attrs) in shapes {
+        let Some(d) = shape_d(tag, &|k| attrs.get(k)) else { continue };
+        let fill = attrs.get("fill").map(String::as_str);
+        if fill.is_some_and(|f| f != "none") {
+            shape = shape.fill_svg(&d, ink);
+        }
+        if attrs.get("stroke").map(String::as_str) != Some("none") && !matches!(fill, Some(f) if f != "none" && !attrs.contains_key("stroke")) {
+            let w = attrs.get("stroke-width").and_then(|w| w.parse().ok()).unwrap_or(stroke);
+            shape = shape.stroke_svg(&d, w, LineCap::Round, ink);
+        }
+    }
+    el().size(size, size).shape(shape)
 }

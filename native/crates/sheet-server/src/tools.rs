@@ -161,6 +161,53 @@ impl Ctx<'_> {
         Some(note)
     }
 
+    fn insert_icon(&self, args: &Value) -> Out {
+        let db = self.db;
+        let design = str_arg(args, "designId")?;
+        let draft = opt_str(args, "draftId");
+        let library = str_arg(args, "library")?;
+        let library = sheet_icons::Library::parse(library).ok_or_else(|| ToolError(format!("`library` must be hugeicons or lucide, not \"{library}\". Nothing was inserted.")))?;
+        let name = str_arg(args, "name")?;
+        let (doc, _) = load(db, design, draft)?;
+        let parent = match (opt_str(args, "parentId"), opt_str(args, "pageId")) {
+            (Some(p), _) => {
+                if doc.element(p).is_none() {
+                    return Err(ToolError(format!("Parent \"{p}\" is not an element in this design. Nothing was inserted.")));
+                }
+                Some(p.to_owned())
+            }
+            (None, Some(page)) if doc.is_page_node(page) => Some(page.to_owned()),
+            (None, Some(page)) => return Err(ToolError(format!("`{page}` is not a page of this design; call listPages for page ids. Nothing was inserted."))),
+            (None, None) => {
+                // Page 1 has no root: the only frame takes the icon, none leaves it top level,
+                // and with several the agent is asked rather than one picked for it.
+                let frames: Vec<_> = doc.visible_roots(&None).into_iter().filter(|id| doc.element(id).is_some()).collect();
+                if frames.len() > 1 {
+                    return Err(ToolError(format!("Page 1 has {} top-level frames. Pass parentId to say which frame the icon goes in. Nothing was inserted.", frames.len())));
+                }
+                frames.into_iter().next()
+            }
+        };
+        let at = if parent.is_none() { Some(doc.free_frame_spot(None)) } else { None };
+        let opts = sheet_icons::Options {
+            parent: parent.clone(),
+            order: doc.next_order(parent.as_deref()),
+            size: args.get("size").and_then(Value::as_f64),
+            color: opt_str(args, "color").map(str::to_owned),
+            stroke_width: args.get("strokeWidth").and_then(Value::as_f64),
+            at,
+        };
+        let Some(nodes) = sheet_icons::nodes(library, name, &opts) else {
+            let hints: Vec<String> = sheet_icons::search(name, Some(library), 8).into_iter().map(|m| m.name).collect();
+            let hints = if hints.is_empty() { "searchIcons with a shorter query".to_owned() } else { hints.join(", ") };
+            return Err(ToolError(format!("No {} icon named \"{name}\". Nothing was inserted. Try: {hints}.", library.id())));
+        };
+        let id = nodes[0].id().to_owned();
+        let ops = nodes.into_iter().map(|node| Operation::NodeInsert { node }).collect();
+        let (revision, changed) = apply_ops(db, design, draft, &format!("Insert {name} icon"), ops, &self.agent.name)?;
+        Ok(json!({ "nodeId": id, "result": { "applied": true, "revision": revision, "changedNodeIds": changed } }))
+    }
+
     pub fn call(&self, name: &str, args: &Value) -> Out {
         let db = self.db;
         match name {
@@ -397,7 +444,34 @@ impl Ctx<'_> {
                     { "type": "text", "text": meta.to_string() },
                 ] }))
             }
-            "searchIcons" | "insertIcon" | "styleIcon" | "listShaders" | "insertShader" | "styleShader" => {
+            "searchIcons" => {
+                let library = match opt_str(args, "library") {
+                    Some(l) => Some(sheet_icons::Library::parse(l).ok_or_else(|| ToolError(format!("`library` must be hugeicons or lucide, not \"{l}\"."))) ?),
+                    None => None,
+                };
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 100) as usize;
+                let found = sheet_icons::search(args.get("query").and_then(Value::as_str).unwrap_or(""), library, limit);
+                Ok(Value::Array(found.into_iter().map(|m| json!({ "library": m.library.id(), "name": m.name })).collect()))
+            }
+            "insertIcon" => self.insert_icon(args),
+            "styleIcon" => {
+                let design = str_arg(args, "designId")?;
+                let draft = opt_str(args, "draftId");
+                let node = str_arg(args, "nodeId")?;
+                let (doc, _) = load(db, design, draft)?;
+                if !sheet_icons::is_icon(doc.nodes.get(node)) {
+                    return Err(ToolError(format!("Node \"{node}\" is not an icon. Pass the nodeId insertIcon returned; nothing was changed.")));
+                }
+                let style = sheet_icons::Style {
+                    color: opt_str(args, "color").map(str::to_owned),
+                    size: args.get("size").and_then(Value::as_f64),
+                    stroke_width: args.get("strokeWidth").and_then(Value::as_f64),
+                };
+                let op = sheet_icons::style_operation(node, &style).ok_or_else(|| ToolError("Pass at least one of color, size or strokeWidth. Nothing was changed.".into()))?;
+                let (revision, changed) = apply_ops(db, design, draft, "Style icon", vec![op], &self.agent.name)?;
+                Ok(json!({ "applied": true, "revision": revision, "changedNodeIds": changed }))
+            }
+            "listShaders" | "insertShader" | "styleShader" => {
                 Err(ToolError(format!("{name} is not available in the native Sheet build yet; insert svg nodes with applyWebTransaction instead. Nothing was changed.")))
             }
             _ => Err(ToolError(format!("There is no tool called `{name}`; tools/list names every tool."))),
@@ -450,6 +524,8 @@ pub fn touched_nodes(name: &str, args: &Value) -> Vec<String> {
                 out.push(id.to_owned());
             }
         }
+    } else if let Some(id) = args.get("nodeId").and_then(Value::as_str) {
+        out.push(id.to_owned());
     }
     out
 }

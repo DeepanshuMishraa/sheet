@@ -4,7 +4,7 @@ use rune::{Color, Cursor, Cx, Drag, El, MagnifyEvent, Phase, PointerButton, Scro
 use sheet_model::{Node, NodeId};
 
 use crate::App;
-use crate::editor::{Editor, Gesture};
+use crate::editor::{Editor, Gesture, LeftTab};
 use sheet_render::Paint;
 use crate::theme::{Theme, ty};
 use crate::widgets::{chevron, divider, field, field_input, ghost, label, primary, section, tool};
@@ -199,13 +199,77 @@ fn layers(t: &Theme, ed: &Editor) -> El {
     } else {
         col().w_full().px(4.0).children(rows)
     };
+    col().key("layers").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list)
+}
+
+fn left_tabs(t: &Theme, ed: &Editor) -> El {
+    let mut tabs = row().w_full().gap(2.0).px(8.0).py(8.0).border_sides([0.0, 0.0, 1.0, 0.0], t.line);
+    for (tab, name) in [(LeftTab::Layers, "Layers"), (LeftTab::Icons, "Icons")] {
+        tabs = tabs.child(ghost(t, &format!("left/{name}"), name).fill(if ed.left == tab { t.hover } else { Color::TRANSPARENT }).on_press(move |s: &mut App| {
+            if let Some(e) = s.editor_mut() {
+                e.left = tab;
+            }
+        }));
+    }
+    tabs
+}
+
+/// The Icons tab: search both libraries (or one), press an icon to insert it.
+fn icons(t: &Theme, ed: &Editor) -> El {
+    let search = field_input(
+        t,
+        text_input(&ed.icon_query, ty::SM)
+            .key("icon-search")
+            .w_full()
+            .color(t.ink)
+            .placeholder("Search icons", t.muted_fg)
+            .label("Search icons")
+            .on_edit(|s: &mut App| s.editor_edit(|e| Some(&mut e.icon_query))),
+        "icon-search",
+    );
+    let mut libs = row().gap(2.0);
+    for (lib, name) in [(None, "All".to_owned())].into_iter().chain(sheet_icons::Library::ALL.map(|l| (Some(l), l.label().to_owned()))) {
+        libs = libs.child(ghost(t, &format!("icon-lib/{name}"), name).fill(if ed.icon_library == lib { t.hover } else { Color::TRANSPARENT }).on_press(move |s: &mut App| {
+            if let Some(e) = s.editor_mut() {
+                e.icon_library = lib;
+            }
+        }));
+    }
+    let query = ed.icon_query.text.clone();
+    let found = sheet_icons::search(&query, ed.icon_library, 240);
+    let ink = t.ink;
+    let hover = t.hover;
+    let grid = memo(format!("icon-grid/{query}/{:?}", ed.icon_library), (query.clone(), ed.icon_library.map(|l| l.id()), t.dark), move || {
+        let mut grid = row().w_full().flex_wrap().gap(2.0).px(8.0).pb(12.0);
+        for m in &found {
+            let Some(icon) = sheet_icons::icon(m.library, &m.name) else { continue };
+            let (lib, name) = (m.library, m.name.clone());
+            grid = grid.child(
+                el().key(format!("icon/{}/{}", lib.id(), m.name)).size(36.0, 36.0).radius(8.0).center().hover(hover).press(hover).focusable(true)
+                    .help(format!("{} · {}", m.name, lib.label()))
+                    .child(sheet_render::icon_el(&icon.shapes, 20.0, lib.default_stroke() as f32, ink))
+                    .on_press(move |s: &mut App| s.with_editor(|e, db| e.insert_icon(db, lib, &name))),
+            );
+        }
+        if found.is_empty() {
+            grid = grid.child(label("No icons match.", ty::SM, ink.alpha(0.5)).px(4.0));
+        }
+        grid
+    });
     col()
-        .w(LEFT)
-        .h_full()
-        .fill(t.surface)
-        .border_sides([0.0, 1.0, 0.0, 0.0], t.line)
-        .child(section(t, "Layers"))
-        .child(col().key("layers").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(col().w_full().gap(6.0).px(12.0).pt(8.0).pb(8.0).child(search).child(libs))
+        .child(col().key("icons").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(grid))
+}
+
+fn left_panel(t: &Theme, ed: &Editor) -> El {
+    let body = match ed.left {
+        LeftTab::Layers => layers(t, ed),
+        LeftTab::Icons => icons(t, ed),
+    };
+    col().w(LEFT).h_full().fill(t.surface).border_sides([0.0, 1.0, 0.0, 0.0], t.line).child(left_tabs(t, ed)).child(body)
 }
 
 fn inspector(t: &Theme, ed: &Editor) -> El {
@@ -463,7 +527,7 @@ pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
         .h_full()
         .fill(t.background)
         .child(top_bar(t, ed))
-        .child(row().w_full().grow(1.0).min_h(0.0).child(layers(t, ed)).child(center).child(inspector(t, ed)))
+        .child(row().w_full().grow(1.0).min_h(0.0).child(left_panel(t, ed)).child(center).child(inspector(t, ed)))
 }
 
 /// What a canvas drag does, by phase.
