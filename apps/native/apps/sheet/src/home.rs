@@ -12,7 +12,7 @@ use sheet_model::Document;
 use crate::App;
 use sheet_render::{Paint, content_bounds};
 use crate::theme::{Theme, ty};
-use crate::widgets::{ghost, label, primary};
+use crate::widgets::{ghost, ghost_icon, icon_button, label, primary};
 
 pub struct Preview {
     doc: Document,
@@ -97,7 +97,7 @@ fn preview(t: &Theme, p: &Preview, w: f32, h: f32, media: &sheet_render::Frames,
     let ox = (w - b[2] * k) / 2.0 - b[0] * k;
     let oy = (h - b[3] * k) / 2.0 - b[1] * k;
     let world = paint.world(None, &|_| None).scale(k).origin(0.0, 0.0).absolute(ox, oy);
-    let mut frame = el().size(w, h).clip_rounded(10.0);
+    let mut frame = el().size(w, h).clip_rounded(12.0);
     if let Some(bg) = stage {
         frame = frame.fill(bg);
     }
@@ -141,7 +141,7 @@ fn tile(t: &Theme, home: &Home, d: &DesignSummary, p: Option<&Rc<Preview>>, arch
         .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: Color::BLACK.alpha(0.05), inset: false })
         .hover(t.hover.alpha(0.4))
         .on_double_press(move |s: &mut App| s.open(&id_open))
-        .child(el().size(w, h).radius(10.0).fill(t.canvas).child(thumb))
+        .child(el().size(w, h).radius(12.0).fill(t.canvas).child(thumb))
         .child(
             row().w_full().pt(10.0).px(6.0).pb(4.0).items_center()
                 .child(col().grow(1.0).min_w(0.0).gap(3.0)
@@ -161,15 +161,15 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
         .child(el().w(64.0))
         .child(label("Sheet", ty::LABEL, t.ink))
         .child(el().grow(1.0))
-        .child(ghost(t, "tab/files", "Files").fill(if archived { Color::TRANSPARENT } else { t.hover }).on_press(|s: &mut App| s.show_listing(Listing::Active)))
-        .child(ghost(t, "tab/archived", "Archived").fill(if archived { t.hover } else { Color::TRANSPARENT }).on_press(|s: &mut App| s.show_listing(Listing::Archived)))
-        .child(ghost(t, "theme", if t.dark { "Light" } else { "Dark" }).on_press(|s: &mut App| s.toggle_theme()))
-        .child(ghost(t, "settings", "Settings").on_press(|s: &mut App| s.open_settings()));
+        .child(ghost_icon(t, "tab/files", "folder", "Files").fill(if archived { Color::TRANSPARENT } else { t.hover }).on_press(|s: &mut App| s.show_listing(Listing::Active)))
+        .child(ghost_icon(t, "tab/archived", "archive", "Archived").fill(if archived { t.hover } else { Color::TRANSPARENT }).on_press(|s: &mut App| s.show_listing(Listing::Archived)))
+        .child(icon_button(t, "theme", if t.dark { "sun" } else { "moon" }, if t.dark { "Light theme" } else { "Dark theme" }).on_press(|s: &mut App| s.toggle_theme()))
+        .child(icon_button(t, "settings", "settings", "Settings").on_press(|s: &mut App| s.open_settings()));
 
-    let search = row().w(560.0).h(48.0).px(16.0).radius(16.0).items_center().gap(10.0).fill(t.surface)
+    let search = row().w(560.0).h(48.0).px(16.0).radius(12.0).items_center().gap(10.0).fill(t.surface)
         .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: t.edge, inset: false })
         .box_shadow(rune::Shadow { x: 0.0, y: 4.0, blur: 14.0, spread: -3.0, color: Color::BLACK.alpha(0.1), inset: false })
-        .child(label("⌕", ty::BODY, t.muted_fg))
+        .child(crate::icons::icon("search", 18.0, t.muted_fg))
         .child(el().grow(1.0).child(
             rune::text_input(&home.search, ty::BODY)
                 .key("search")
@@ -201,7 +201,7 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
     let mut main = col().w_full().max_w(1152.0).px(40.0).pb(80.0).self_center()
         .child(row().w_full().justify_center().pt(48.0).pb(40.0).child(search));
     if let Some(err) = &home.error {
-        main = main.child(row().w_full().mb(16.0).px(12.0).py(8.0).radius(10.0).fill(t.destructive.alpha(0.08))
+        main = main.child(row().w_full().mb(16.0).px(12.0).py(8.0).radius(12.0).fill(t.destructive.alpha(0.08))
             .child(label(format!("Your files could not be listed: {err} Nothing was changed."), ty::SM, t.destructive)));
     }
     main = main.child(header).child(body);

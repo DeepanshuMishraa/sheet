@@ -1,0 +1,74 @@
+//! Kubai Icons (MIT, `icons/kubai/LICENSE`): the two-tone set for the app's icons and the line
+//! set for the small marks it lacks (chevrons, plus, close, back). Each SVG is drawn in one ink;
+//! the two-tone light layer keeps its 40% opacity, so an icon reads black on light and white on
+//! dark with its second tone between.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use rune::{Color, El, Icon};
+
+macro_rules! svgs {
+    ($($name:literal => $path:literal),* $(,)?) => {
+        fn source(name: &str) -> Option<&'static str> {
+            match name {
+                $($name => Some(include_str!(concat!("../icons/kubai/", $path))),)*
+                _ => None,
+            }
+        }
+    };
+}
+
+svgs! {
+    "undo" => "duotone/undo.svg",
+    "redo" => "duotone/redo.svg",
+    "settings" => "duotone/settings.svg",
+    "sun" => "duotone/sun.svg",
+    "moon" => "duotone/moon.svg",
+    "search" => "duotone/search.svg",
+    "send" => "duotone/send.svg",
+    "type" => "duotone/type.svg",
+    "shapes" => "duotone/shapes.svg",
+    "image" => "duotone/image.svg",
+    "toggle" => "duotone/toggle.svg",
+    "hash" => "duotone/hash.svg",
+    "app-window" => "duotone/app-window.svg",
+    "component" => "duotone/component.svg",
+    "trash" => "duotone/trash.svg",
+    "pointer" => "duotone/mouse-pointer-click.svg",
+    "maximize" => "duotone/maximize.svg",
+    "layers" => "duotone/layers.svg",
+    "images" => "duotone/images.svg",
+    "sparkles" => "duotone/sparkles.svg",
+    "folder" => "duotone/folder.svg",
+    "archive" => "duotone/archive.svg",
+    "chevron-down" => "line/chevron-down.svg",
+    "chevron-right" => "line/chevron-right.svg",
+    "plus" => "line/plus.svg",
+    "back" => "line/arrow-left.svg",
+    "close" => "line/x.svg",
+}
+
+fn hex(c: Color) -> String {
+    let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", b(c.r), b(c.g), b(c.b))
+}
+
+thread_local! {
+    /// One leaked `Icon` per name and ink: a handful of names times two themes.
+    static TINTED: RefCell<HashMap<(&'static str, String), &'static Icon>> = RefCell::new(HashMap::new());
+}
+
+/// The icon `name` in `ink`, `size` points square. An unknown name draws an empty box of the
+/// same size, so a typo shows as a gap rather than a crash.
+pub fn icon(name: &'static str, size: f32, ink: Color) -> El {
+    let Some(svg) = source(name) else { return rune::el().size(size, size) };
+    let ink = hex(ink);
+    let icon = TINTED.with(|cache| {
+        *cache.borrow_mut().entry((name, ink.clone())).or_insert_with(|| {
+            let body: &'static str = Box::leak(svg.replace("currentColor", &ink).into_boxed_str());
+            Box::leak(Box::new(Icon::svg(name, body)))
+        })
+    });
+    rune::icon(icon, size)
+}

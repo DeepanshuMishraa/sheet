@@ -233,7 +233,7 @@ fn shortcuts(t: &Theme) -> El {
         ("⌘+ / ⌘- / ⌘0", "Zoom in / out / fit"),
         ("⌘,", "Settings"),
     ] {
-        list = list.child(row().w_full().h(30.0).px(12.0).items_center().radius(6.0).hover(t.hover).child(label(what, ty::SM, t.ink).grow(1.0)).child(label(keys, ty::SM, t.muted_fg)));
+        list = list.child(row().w_full().h(30.0).px(12.0).items_center().radius(6.0).hover(t.hover).child(label(what, ty::SM, t.ink).grow(1.0)).child(label(keys, ty::MONO_SM, t.muted_fg)));
     }
     col().gap(18.0).child(heading(t, "Shortcuts", "What the keyboard does in the editor.")).child(list)
 }
@@ -287,7 +287,7 @@ pub fn view(t: &Theme, app: &App, s: &Settings) -> El {
     el().key("settings-sheet").absolute(0.0, 0.0).w_full().h_full().fill(Color::BLACK.alpha(0.35)).center()
         .on_press(|_: &mut App| {})
         .child(
-            row().w(800.0).h(560.0).radius(14.0).fill(t.background).border(1.0, t.line).clip_rounded(14.0)
+            row().w(800.0).h(560.0).radius(12.0).fill(t.background).border(1.0, t.line).clip_rounded(12.0)
                 .child(nav)
                 .child(col().key("settings-body").grow(1.0).h_full().min_w(0.0).scroll(ScrollSpec::default()).child(content)),
         )

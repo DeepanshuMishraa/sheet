@@ -38,17 +38,48 @@ pub fn primary(t: &Theme, key: &str, s: impl Into<String>) -> El {
         .child(label(s, ty::MEDIUM, t.accent_fg))
 }
 
-/// A small square tool button; `on` marks the active tool.
-pub fn tool(t: &Theme, key: &str, glyph: &str, on: bool) -> El {
+/// A square icon-only button with a tooltip.
+pub fn icon_button(t: &Theme, key: &str, icon: &'static str, help: &str) -> El {
     el()
         .key(key.to_owned())
         .size(28.0, 28.0)
-        .radius(7.0)
+        .radius(8.0)
+        .center()
+        .hover(t.hover)
+        .press(t.hover)
+        .focusable(true)
+        .help(help.to_owned())
+        .child(crate::icons::icon(icon, 18.0, t.ink))
+}
+
+/// A quiet button with an icon before its text.
+pub fn ghost_icon(t: &Theme, key: &str, icon: &'static str, s: impl Into<String>) -> El {
+    row()
+        .key(key.to_owned())
+        .h(28.0)
+        .pl(8.0)
+        .pr(10.0)
+        .gap(6.0)
+        .radius(8.0)
+        .items_center()
+        .hover(t.hover)
+        .press(t.hover)
+        .focusable(true)
+        .child(crate::icons::icon(icon, 16.0, t.ink))
+        .child(label(s, ty::SM, t.muted_fg))
+}
+
+/// A small square tool button; `on` marks the active tool.
+pub fn tool(t: &Theme, key: &str, icon: &'static str, on: bool) -> El {
+    el()
+        .key(key.to_owned())
+        .size(28.0, 28.0)
+        .radius(8.0)
         .center()
         .fill(if on { t.accent } else { Color::TRANSPARENT })
         .hover(if on { t.accent } else { t.hover })
         .focusable(true)
-        .child(label(glyph, ty::MEDIUM, if on { t.accent_fg } else { t.ink }))
+        .child(crate::icons::icon(icon, 18.0, if on { t.accent_fg } else { t.ink }))
 }
 
 /// A text field in a well, as the inspector's inputs look.
@@ -77,6 +108,5 @@ pub fn field_input(t: &Theme, input: El, key: &str) -> El {
 }
 
 pub fn chevron(open: bool, c: Color) -> El {
-    let d = if open { "M2.5 4 L5 6.5 L7.5 4" } else { "M4 2.5 L6.5 5 L4 7.5" };
-    el().size(10.0, 10.0).shape(rune::Shape::new().view_box(10.0, 10.0).stroke_svg(d, 1.3, rune::LineCap::Round, c))
+    crate::icons::icon(if open { "chevron-down" } else { "chevron-right" }, 12.0, c)
 }

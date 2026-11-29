@@ -1,4 +1,5 @@
-//! Sheet's palette (`packages/ui/src/tokens.css`), light and dark, as Rune colours.
+//! Sheet's palette, light and dark, as Rune colours. Dark: #1C1C1C ground, #E5E5E5 text,
+//! #A1A1A1 subtle text.
 
 use rune::Color;
 use rune::TextStyle;
@@ -58,22 +59,22 @@ impl Theme {
     pub fn dark() -> Theme {
         Theme {
             dark: true,
-            canvas: hex("#272727"),
-            dot: hex("#3d3d3d"),
-            ink: hex("#ececea"),
-            accent: hex("#ececea"),
-            accent_fg: hex("#0d0d0d"),
-            background: hex("#212121"),
-            surface: hex("#272727"),
-            surface_2: hex("#2d2d2d"),
-            well: hex("#1b1b1b"),
-            secondary: hex("#2e2e2e"),
-            muted_fg: hex("#9d9d98"),
+            canvas: hex("#161616"),
+            dot: hex("#2e2e2e"),
+            ink: hex("#e5e5e5"),
+            accent: hex("#e5e5e5"),
+            accent_fg: hex("#1c1c1c"),
+            background: hex("#1c1c1c"),
+            surface: hex("#1c1c1c"),
+            surface_2: hex("#242424"),
+            well: hex("#161616"),
+            secondary: hex("#262626"),
+            muted_fg: hex("#a1a1a1"),
             hover: Color::WHITE.alpha(0.06),
-            border: hex("#363636"),
-            line: hex("#343434"),
+            border: hex("#2e2e2e"),
+            line: hex("#2c2c2c"),
             edge: Color::WHITE.alpha(0.09),
-            input: hex("#404040"),
+            input: hex("#3a3a3a"),
             destructive: hex("#f04438"),
             selection: hex("#4d8dff"),
         }
@@ -130,7 +131,7 @@ impl Accent {
     /// Light fill, dark fill, and the ink that reads on the dark fill.
     fn colors(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Accent::Mono => ("#0d0d0d", "#ececea", "#0d0d0d"),
+            Accent::Mono => ("#0d0d0d", "#e5e5e5", "#1c1c1c"),
             Accent::Orange => ("#f0541a", "#ff6a2b", "#ffffff"),
             Accent::Blue => ("#2563eb", "#4d8dff", "#ffffff"),
             Accent::Violet => ("#7c3aed", "#9a77ff", "#ffffff"),
@@ -147,15 +148,20 @@ impl Accent {
     }
 }
 
-/// The interface type scale, in Sheet's UI stack: Paper Mono, then the system's monospace.
+/// The interface type scale: Geist at -0.15 pt tracking, and Geist Mono where text is code
+/// or a key (CSS values, shortcuts, sizes).
 pub mod ty {
     use super::TextStyle;
     use rune::Family;
-    const UI: Family = Family::Named("Paper Mono, SF Mono, Menlo");
-    pub const XS: TextStyle = TextStyle::new(11.0, 400.0).family(UI);
-    pub const SM: TextStyle = TextStyle::new(12.0, 400.0).family(UI);
-    pub const BODY: TextStyle = TextStyle::new(13.0, 400.0).family(UI);
-    pub const MEDIUM: TextStyle = TextStyle::new(13.0, 500.0).family(UI);
-    pub const LABEL: TextStyle = TextStyle::new(12.0, 600.0).family(UI);
-    pub const TITLE: TextStyle = TextStyle::new(20.0, 600.0).family(UI);
+    const UI: Family = Family::Named("Geist, SF Pro Text, Helvetica Neue");
+    const CODE: Family = Family::Named("Geist Mono, SF Mono, Menlo");
+    const TRACK: f32 = -0.15;
+    pub const XS: TextStyle = TextStyle::new(11.0, 400.0).family(UI).tracking(TRACK);
+    pub const SM: TextStyle = TextStyle::new(12.0, 400.0).family(UI).tracking(TRACK);
+    pub const BODY: TextStyle = TextStyle::new(13.0, 400.0).family(UI).tracking(TRACK);
+    pub const MEDIUM: TextStyle = TextStyle::new(13.0, 500.0).family(UI).tracking(TRACK);
+    pub const LABEL: TextStyle = TextStyle::new(12.0, 600.0).family(UI).tracking(TRACK);
+    pub const TITLE: TextStyle = TextStyle::new(20.0, 600.0).family(UI).tracking(TRACK);
+    pub const MONO_XS: TextStyle = TextStyle::new(11.0, 400.0).family(CODE).tracking(TRACK);
+    pub const MONO_SM: TextStyle = TextStyle::new(12.0, 400.0).family(CODE).tracking(TRACK);
 }

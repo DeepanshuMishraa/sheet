@@ -7,7 +7,7 @@ use crate::App;
 use crate::editor::{Editor, Gesture, LeftTab, RightTab};
 use sheet_render::Paint;
 use crate::theme::{Theme, ty};
-use crate::widgets::{chevron, field, field_input, ghost, label, primary, tool};
+use crate::widgets::{chevron, field, field_input, ghost, ghost_icon, icon_button, label, primary, tool};
 
 const LEFT: f32 = 248.0;
 const RIGHT: f32 = 300.0;
@@ -70,9 +70,9 @@ fn top_bar(t: &Theme, ed: &Editor) -> El {
                 }),
         );
     }
-    pages = pages.child(ghost(t, "page/new", "+").help("Add a page").on_press(|s: &mut App| s.with_editor(|e, db| e.add_page(db))));
+    pages = pages.child(icon_button(t, "page/new", "plus", "Add a page").on_press(|s: &mut App| s.with_editor(|e, db| e.add_page(db))));
     // Main and each open branch; the one being edited is filled.
-    let mut branches = row().gap(2.0).items_center().px(3.0).py(3.0).radius(9.0).fill(t.well);
+    let mut branches = row().gap(2.0).items_center().px(3.0).py(3.0).radius(8.0).fill(t.well);
     let on_main = ed.branch.is_none();
     branches = branches.child(
         ghost(t, "branch:main", "Main").fill(if on_main { t.surface } else { Color::TRANSPARENT }).on_press(|s: &mut App| s.with_editor(|e, db| e.switch_branch(db, None))),
@@ -88,7 +88,7 @@ fn top_bar(t: &Theme, ed: &Editor) -> El {
             }),
         );
     }
-    branches = branches.child(ghost(t, "branch:new", "+").on_press(|s: &mut App| s.with_editor(|e, db| e.create_branch(db))));
+    branches = branches.child(icon_button(t, "branch:new", "plus", "New branch").on_press(|s: &mut App| s.with_editor(|e, db| e.create_branch(db))));
     let branch_actions = if ed.branch.is_some() {
         row().gap(4.0)
             .child(ghost(t, "branch:close", "Close").on_press(|s: &mut App| s.with_editor(|e, db| e.close_branch(db))))
@@ -124,7 +124,7 @@ fn top_bar(t: &Theme, ed: &Editor) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], t.line)
         .window_drag()
         .child(el().w(64.0))
-        .child(ghost(t, "back", "‹ Files").on_press(|s: &mut App| s.close_editor()))
+        .child(ghost_icon(t, "back", "back", "Files").on_press(|s: &mut App| s.close_editor()))
         .child(name)
         .child(el().w(8.0))
         .child(pages)
@@ -132,7 +132,7 @@ fn top_bar(t: &Theme, ed: &Editor) -> El {
         .child(branches)
         .child(branch_actions)
         .child(agents)
-        .child(ghost(t, "handoff", "Hand off").help("Copy a link that gives an agent this design for a week").on_press_tx(|s: &mut App, tx: &mut Tx| {
+        .child(ghost_icon(t, "handoff", "send", "Hand off").help("Copy a link that gives an agent this design for a week").on_press_tx(|s: &mut App, tx: &mut Tx| {
             let addr = s.server.as_ref().copied().map_err(Clone::clone);
             let Some(e) = s.editor_mut() else { return };
             let link = addr.and_then(|addr| {
@@ -150,9 +150,9 @@ fn top_bar(t: &Theme, ed: &Editor) -> El {
                 Err(err) => e.status = Some(format!("No hand-off link was made: {err}.")),
             }
         }))
-        .child(ghost(t, "open-settings", "Settings").on_press(|s: &mut App| s.open_settings()))
-        .child(ghost(t, "undo", "Undo").on_press(|s: &mut App| s.with_editor(|e, db| e.undo(db))))
-        .child(ghost(t, "redo", "Redo").on_press(|s: &mut App| s.with_editor(|e, db| e.redo(db))))
+        .child(icon_button(t, "open-settings", "settings", "Settings").on_press(|s: &mut App| s.open_settings()))
+        .child(icon_button(t, "undo", "undo", "Undo  ⌘Z").on_press(|s: &mut App| s.with_editor(|e, db| e.undo(db))))
+        .child(icon_button(t, "redo", "redo", "Redo  ⇧⌘Z").on_press(|s: &mut App| s.with_editor(|e, db| e.redo(db))))
         .child(ghost(t, "fit", zoom).on_press(|s: &mut App| {
             if let Some(e) = s.editor_mut() {
                 e.fit();
@@ -185,14 +185,14 @@ fn layer_row(t: &Theme, ed: &Editor, index: &sheet_model::Index, row_at: usize, 
     let open = !ed.collapsed.contains(id);
     let selected = ed.selected.as_ref() == Some(id);
     let glyph = match node {
-        Node::Text(_) => "T",
+        Node::Text(_) => "type",
         Node::Element(e) => match e.tag.as_str() {
-            "svg" | "path" | "rect" | "circle" => "◇",
-            "img" => "▣",
-            "span" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "label" | "strong" | "em" | "a" => "T",
-            "button" => "▭",
-            _ if depth == 0 => "#",
-            _ => "□",
+            "svg" | "path" | "rect" | "circle" => "shapes",
+            "img" => "image",
+            "span" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "label" | "strong" | "em" | "a" => "type",
+            "button" => "toggle",
+            _ if depth == 0 => "hash",
+            _ => "app-window",
         },
     };
     let caret_id = id.clone();
@@ -266,7 +266,7 @@ fn layer_row(t: &Theme, ed: &Editor, index: &sheet_model::Index, row_at: usize, 
             }
         })
         .child(caret)
-        .child(el().w(14.0).center().child(label(glyph, ty::XS, t.muted_fg)))
+        .child(el().w(14.0).center().child(crate::icons::icon(glyph, 14.0, t.muted_fg)))
         .child(label(ed.doc.layer_name(id), ty::SM, t.ink).truncate().grow(1.0).min_w(0.0))
 }
 
@@ -275,7 +275,7 @@ fn layers(t: &Theme, ed: &Editor) -> El {
     let rows: Vec<El> = ed.layer_rows().iter().enumerate().map(|(i, (id, depth))| layer_row(t, ed, &index, i, id, *depth)).collect();
     let list = if rows.is_empty() {
         col().w_full().px(12.0).py(4.0).child(
-            col().w_full().padding(16.0).radius(10.0).border(1.0, t.line).border_dash(4.0, 3.0).items_center().gap(10.0)
+            col().w_full().padding(16.0).radius(12.0).border(1.0, t.line).border_dash(4.0, 3.0).items_center().gap(10.0)
                 .child(label("This page is empty.", ty::SM, t.muted_fg))
                 .child(ghost(t, "empty/frame", "Add a frame").fill(t.surface_2).on_press(|s: &mut App| s.with_editor(|e, db| e.add_frame(db, 1440.0, 900.0, "Desktop")))),
         )
@@ -300,7 +300,7 @@ fn components(t: &Theme, ed: &Editor) -> El {
         list = list.child(
             row().key(format!("component/{}", c.id)).w_full().h(28.0).px(8.0).gap(6.0).items_center().radius(6.0).hover(t.hover).focusable(true)
                 .help("Insert an instance")
-                .child(label("❖", ty::XS, t.accent))
+                .child(crate::icons::icon("component", 14.0, t.ink))
                 .child(label(c.name.clone(), ty::SM, t.ink).truncate().grow(1.0).min_w(0.0))
                 .child(label(format!("{uses}"), ty::XS, t.muted_fg))
                 .on_press(move |s: &mut App| s.with_editor(|e, db| e.insert_instance(db, &id))),
@@ -309,7 +309,7 @@ fn components(t: &Theme, ed: &Editor) -> El {
     col().w_full().max_h(220.0).border_sides([1.0, 0.0, 0.0, 0.0], t.line)
         .child(row().w_full().px(12.0).py(6.0).items_center()
             .child(label("Components", ty::LABEL, t.muted_fg).grow(1.0))
-            .child(ghost(t, "component/new", "+").help("Make a component from the selection").on_press(|s: &mut App| s.with_editor(|e, db| e.define_component(db)))))
+            .child(icon_button(t, "component/new", "plus", "Make a component from the selection").on_press(|s: &mut App| s.with_editor(|e, db| e.define_component(db)))))
         .child(col().key("components").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list))
 }
 
@@ -405,7 +405,7 @@ fn assets(t: &Theme, ed: &Editor) -> El {
                 .child(tile.focusable(true).help(format!("{} · {} KB", a.name, a.size / 1024)).on_press(move |s: &mut App| s.with_editor(|e, db| e.insert_asset(db, &item))))
                 .child(row().w(w).items_center().gap(4.0)
                     .child(label(a.name.clone(), ty::XS, t.muted_fg).truncate().grow(1.0).min_w(0.0))
-                    .child(label("×", ty::XS, t.muted_fg).key(format!("asset-delete/{}", a.id)).help("Delete this asset").on_press(move |s: &mut App| s.with_editor(|e, db| e.delete_asset(db, &del))))),
+                    .child(el().child(crate::icons::icon("trash", 14.0, t.muted_fg)).key(format!("asset-delete/{}", a.id)).help("Delete this asset").on_press(move |s: &mut App| s.with_editor(|e, db| e.delete_asset(db, &del))))),
         );
     }
     if ed.assets.is_empty() {
@@ -493,7 +493,7 @@ fn inspector(t: &Theme, ed: &Editor) -> El {
             body = body.child(label("Select a layer to see its properties.", ty::SM, t.muted_fg).wrap().w_full());
             body = body.child(el().h(6.0)).child(label("Page colour", ty::LABEL, t.ink)).child(field_input(
                 t,
-                text_input(&ed.stage_edit, ty::SM)
+                text_input(&ed.stage_edit, ty::MONO_SM)
                     .key("page/stage")
                     .w_full()
                     .color(t.ink)
@@ -513,13 +513,13 @@ fn inspector(t: &Theme, ed: &Editor) -> El {
             body = body.child(row().w_full().items_center().gap(8.0).child(label(ed.doc.layer_name(id), ty::MEDIUM, t.ink).truncate().grow(1.0).min_w(0.0)).child(label(tag, ty::XS, t.muted_fg)));
             if let Some(&i) = ed.layout.by_node.get(id) {
                 let [x, y, w, h] = ed.layout.boxes[i].rect;
-                let cell = |k: &str, v: f32| col().grow(1.0).gap(2.0).child(label(k, ty::XS, t.muted_fg)).child(label(format!("{}", (v * 10.0).round() / 10.0), ty::SM, t.ink));
+                let cell = |k: &str, v: f32| col().grow(1.0).gap(2.0).child(label(k, ty::XS, t.muted_fg)).child(label(format!("{}", (v * 10.0).round() / 10.0), ty::MONO_SM, t.ink));
                 body = body.child(row().w_full().gap(8.0).pt(6.0).child(cell("X", x)).child(cell("Y", y)).child(cell("W", w)).child(cell("H", h)));
             }
             if let Some((inst, name, overridden)) = ed.selected_instance() {
                 let is_root = inst.root_id == *id;
                 let mut card = col().w_full().gap(6.0).mt(6.0).padding(10.0).radius(8.0).fill(t.well)
-                    .child(row().gap(6.0).items_center().child(label("❖", ty::XS, t.accent)).child(label(format!("Instance of {name}"), ty::SM, t.ink)))
+                    .child(row().gap(6.0).items_center().child(crate::icons::icon("component", 14.0, t.ink)).child(label(format!("Instance of {name}"), ty::SM, t.ink)))
                     .child(label(if overridden { "This layer overrides the component." } else if is_root { "Edits here override this instance only." } else { "Follows the component. Edits override it here." }, ty::XS, t.muted_fg).wrap().w_full());
                 let mut actions = row().gap(4.0);
                 if overridden {
@@ -547,7 +547,7 @@ fn inspector(t: &Theme, ed: &Editor) -> El {
                 body = body.child(el().h(6.0)).child(label("Styles", ty::LABEL, t.ink));
                 for (k, f) in ed.fields.iter().enumerate() {
                     let name = f.name.clone();
-                    let input = text_input(&f.edit, ty::SM)
+                    let input = text_input(&f.edit, ty::MONO_SM)
                         .key(format!("prop/{}", f.name))
                         .w_full()
                         .color(t.ink)
@@ -558,11 +558,11 @@ fn inspector(t: &Theme, ed: &Editor) -> El {
                         });
                     body = body.child(
                         row().w_full().gap(8.0).items_center()
-                            .child(label(f.name.clone(), ty::XS, t.muted_fg).w(96.0).truncate())
+                            .child(label(f.name.clone(), ty::MONO_XS, t.muted_fg).w(96.0).truncate())
                             .child(el().grow(1.0).min_w(0.0).child(field_input(t, input, &format!("prop/{}", f.name)))),
                     );
                 }
-                body = body.child(el().h(4.0)).child(field(t, "prop/new", &ed.new_prop, ty::SM, |s: &mut App| s.editor_edit(|e| Some(&mut e.new_prop))).on_key(|s: &mut App, k, _| {
+                body = body.child(el().h(4.0)).child(field(t, "prop/new", &ed.new_prop, ty::MONO_SM, |s: &mut App| s.editor_edit(|e| Some(&mut e.new_prop))).on_key(|s: &mut App, k, _| {
                     if k.key == rune::Key::Enter {
                         s.with_editor(|e, db| e.commit_new_prop(db));
                         true
@@ -650,7 +650,7 @@ fn overlay(t: &Theme, ed: &Editor) -> El {
             let typed = rune::text::measure(&ct.edit.text, &[], font, None).0 + 4.0;
             let fw = (w * ed.zoom).max(typed).max(60.0);
             layer = layer.child(
-                el().absolute(sx - 4.0, sy - 2.0).size(fw + 8.0, (h * ed.zoom).max(font.line_px()) + 4.0).radius(4.0).fill(stage_behind(t, ed)).border(1.5, t.selection)
+                el().absolute(sx - 4.0, sy - 2.0).size(fw + 8.0, (h * ed.zoom).max(font.line_px()) + 4.0).radius(6.0).fill(stage_behind(t, ed)).border(1.5, t.selection)
                     .child(
                         text_input(&ct.edit, font)
                             .key("canvas-text")
@@ -677,7 +677,7 @@ fn overlay(t: &Theme, ed: &Editor) -> El {
         let Some([x, y, w, _]) = rect_of(node) else { continue };
         let pick = node.to_owned();
         layer = layer.child(
-            el().key(format!("pin/{node}")).absolute(x + w - 10.0, y - 10.0).size(20.0, 20.0).radius(10.0).fill(t.accent).center()
+            el().key(format!("pin/{node}")).absolute(x + w - 10.0, y - 10.0).size(20.0, 20.0).radius(12.0).fill(t.accent).center()
                 .help("Open comments")
                 .child(label(n.to_string(), ty::XS, t.accent_fg))
                 .on_press(move |s: &mut App| s.with_editor(|e, db| {
@@ -730,7 +730,7 @@ fn overlay(t: &Theme, ed: &Editor) -> El {
         layer = layer
             .child(label(name, ty::XS, t.selection).absolute(x, (y - 18.0).max(2.0)).live_offset(&ed.drag_screen))
             .child(el().absolute(x + w / 2.0 - 40.0, y + h + 6.0).w(80.0).center().child(
-                el().px(6.0).py(2.0).radius(4.0).fill(t.selection).child(label(size, ty::XS, Color::WHITE)),
+                el().px(6.0).py(2.0).radius(6.0).fill(t.selection).child(label(size, ty::MONO_XS, Color::WHITE)),
             ).live_offset(&ed.drag_screen));
     }
     layer
@@ -806,11 +806,11 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
 
 pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
     let t = &s.theme(cx);
-    let mut tools = col().key("tools").absolute(12.0, 12.0).padding(4.0).gap(2.0).radius(10.0).fill(t.surface).border(1.0, t.line.alpha(0.8));
+    let mut tools = col().key("tools").absolute(12.0, 12.0).padding(4.0).gap(2.0).radius(12.0).fill(t.surface).border(1.0, t.line.alpha(0.8));
     tools = tools
-        .child(tool(t, "tool/select", "↖", true))
-        .child(tool(t, "tool/frame", "#", false).on_press(|s: &mut App| s.with_editor(|e, db| e.add_frame(db, 390.0, 844.0, "iPhone"))))
-        .child(tool(t, "tool/fit", "⤢", false).on_press(|s: &mut App| {
+        .child(tool(t, "tool/select", "pointer", true).help("Select"))
+        .child(tool(t, "tool/frame", "hash", false).help("Add an iPhone frame").on_press(|s: &mut App| s.with_editor(|e, db| e.add_frame(db, 390.0, 844.0, "iPhone"))))
+        .child(tool(t, "tool/fit", "maximize", false).help("Fit to screen").on_press(|s: &mut App| {
             if let Some(e) = s.editor_mut() {
                 e.fit();
             }
@@ -818,7 +818,7 @@ pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
     let mut center = el().grow(1.0).h_full().min_w(0.0).child(canvas(t, ed)).child(tools);
     if let Some(msg) = &ed.status {
         center = center.child(
-            row().key("status").absolute(12.0, 12.0).max_w(520.0).px(12.0).py(8.0).radius(10.0).fill(t.surface).border(1.0, t.destructive.alpha(0.4)).gap(8.0).items_center()
+            row().key("status").absolute(12.0, 12.0).max_w(520.0).px(12.0).py(8.0).radius(12.0).fill(t.surface).border(1.0, t.destructive.alpha(0.4)).gap(8.0).items_center()
                 .child(label(msg.clone(), ty::SM, t.destructive).wrap().grow(1.0).min_w(0.0))
                 .child(ghost(t, "status/close", "Dismiss").on_press(|s: &mut App| {
                     if let Some(e) = s.editor_mut() {

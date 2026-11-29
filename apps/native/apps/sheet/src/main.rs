@@ -8,6 +8,7 @@
 mod editor;
 mod editor_view;
 mod home;
+mod icons;
 mod panels;
 mod settings;
 mod theme;

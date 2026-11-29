@@ -243,7 +243,7 @@ pub fn review(t: &Theme, ed: &Editor) -> Option<El> {
     let summary = &r.comparison.summary;
     Some(
         el().key("review").absolute(0.0, 0.0).w_full().h_full().fill(Color::BLACK.alpha(0.3)).center().child(
-            col().w(640.0).max_h(620.0).radius(14.0).fill(t.background).border(1.0, t.line).padding(20.0).gap(12.0)
+            col().w(640.0).max_h(620.0).radius(12.0).fill(t.background).border(1.0, t.line).padding(20.0).gap(12.0)
                 .child(label(format!("Apply \"{}\" to Main", r.comparison.draft.name), ty::TITLE, t.ink))
                 .child(label(format!("+{} −{} ~{}. Main and this branch both changed the same things in {} places; pick which to keep.", summary.added, summary.removed, summary.changed, r.comparison.unresolved.len()), ty::SM, t.muted_fg).wrap().w_full())
                 .child(row().gap(6.0)
