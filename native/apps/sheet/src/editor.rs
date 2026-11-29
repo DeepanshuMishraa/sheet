@@ -111,13 +111,20 @@ pub struct Editor {
     pub icon_query: TextEdit,
     /// The icon set the Icons tab searches; `None` searches both.
     pub icon_library: Option<sheet_icons::Library>,
+    /// Draws the shaders on screen; its frames are what the canvas shows for them.
+    pub player: sheet_shaders::Player,
+    pub shader_frames: sheet_render::Frames,
 }
+
+/// A gallery tile's size in px.
+pub const GALLERY_TILE: (f32, f32) = (104.0, 78.0);
 
 /// The left panel's tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeftTab {
     Layers,
     Icons,
+    Shaders,
 }
 
 pub const MIN_ZOOM: f32 = 0.05;
@@ -133,10 +140,10 @@ fn fmt_px(v: f32) -> String {
 }
 
 impl Editor {
-    pub fn open(design: DesignSummary, doc: Document) -> Editor {
+    pub fn open(design: DesignSummary, doc: Document, player: sheet_shaders::Player) -> Editor {
         let page = None;
         let (styled, layout) = lay_out(&doc, &page);
-        Editor {
+        let mut ed = Editor {
             design,
             doc,
             page,
@@ -169,7 +176,45 @@ impl Editor {
             left: LeftTab::Layers,
             icon_query: TextEdit::new(""),
             icon_library: None,
+            player,
+            shader_frames: sheet_render::Frames::default(),
+        };
+        ed.sync_shaders();
+        ed
+    }
+
+    /// Tells the player which shaders are on screen: every shader box on the page, and the
+    /// gallery's tiles while the Shaders tab is open.
+    pub fn sync_shaders(&mut self) {
+        let mut jobs = Vec::new();
+        for b in self.layout.boxes.iter().filter(|b| !b.anonymous) {
+            let Some(id) = self.styled.nodes[b.styled].node_id() else { continue };
+            if let Some((shader, params)) = sheet_shaders::info(self.doc.nodes.get(id)) {
+                jobs.push(sheet_shaders::Job { key: id.to_owned(), shader, params, size: (b.rect[2], b.rect[3]), scale: 2.0 });
+            }
         }
+        if self.left == LeftTab::Shaders {
+            for shader in sheet_shaders::all() {
+                jobs.push(sheet_shaders::Job { key: format!("gallery/{}", shader.name), shader, params: shader.defaults(), size: GALLERY_TILE, scale: 2.0 });
+            }
+        }
+        self.shader_frames = sheet_render::Frames(self.player.set_jobs(jobs));
+    }
+
+    pub fn set_left(&mut self, tab: LeftTab) {
+        self.left = tab;
+        self.sync_shaders();
+    }
+
+    /// A shader from the gallery: top level and free-positioned, placed like a frame.
+    pub fn insert_shader(&mut self, db: &Db, name: &str) {
+        let Some(shader) = sheet_shaders::get(name) else { return };
+        let (x, y) = self.doc.free_frame_spot(self.page.as_deref());
+        let node = sheet_shaders::node(shader, &sheet_shaders::Options { parent: self.page.clone(), order: self.doc.next_order(self.page.as_deref()), at: Some((x, y)), ..Default::default() });
+        let id = node.id().to_owned();
+        self.transact(db, Transaction::new(format!("Insert {name} shader"), vec![Operation::NodeInsert { node }]));
+        self.select(Some(id));
+        self.set_left(LeftTab::Layers);
     }
 
     fn relayout(&mut self) {
@@ -177,6 +222,7 @@ impl Editor {
         self.styled = Rc::new(styled);
         self.layout = Rc::new(layout);
         self.version += 1;
+        self.sync_shaders();
         if let Some(id) = &self.selected
             && !self.doc.nodes.contains_key(id)
         {
@@ -691,7 +737,7 @@ impl Editor {
         let id = nodes[0].id().to_owned();
         self.transact(db, Transaction::new(format!("Insert {name} icon"), nodes.into_iter().map(|node| Operation::NodeInsert { node }).collect()));
         self.select(Some(id));
-        self.left = LeftTab::Layers;
+        self.set_left(LeftTab::Layers);
     }
 }
 

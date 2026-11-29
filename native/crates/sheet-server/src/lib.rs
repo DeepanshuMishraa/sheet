@@ -87,7 +87,9 @@ fn header(name: &str, value: &str) -> Option<Header> {
 }
 
 fn respond(request: Request, status: u16, body: String, extra: Vec<Header>) {
-    let mut response = Response::from_string(body).with_status_code(status);
+    // Whole bodies with a length, never chunked: screenshots run to megabytes, and every
+    // client (and the tests' plain socket reader) handles a sized body.
+    let mut response = Response::from_string(body).with_status_code(status).with_chunked_threshold(usize::MAX);
     if let Some(h) = header("Content-Type", "application/json") {
         response.add_header(h);
     }

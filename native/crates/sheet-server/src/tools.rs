@@ -161,6 +161,47 @@ impl Ctx<'_> {
         Some(note)
     }
 
+    fn insert_shader(&self, args: &Value) -> Out {
+        let db = self.db;
+        let design = str_arg(args, "designId")?;
+        let draft = opt_str(args, "draftId");
+        let name = str_arg(args, "shader")?;
+        let shader = sheet_shaders::get(name).ok_or_else(|| {
+            let names: Vec<&str> = sheet_shaders::all().iter().map(|s| s.name.as_str()).collect();
+            ToolError(format!("There is no shader called \"{name}\"; listShaders names them: {}. Nothing was inserted.", names.join(", ")))
+        })?;
+        let (doc, _) = load(db, design, draft)?;
+        let explicit = opt_str(args, "parentId");
+        let parent = match (explicit, opt_str(args, "pageId")) {
+            (Some(p), _) => {
+                if doc.element(p).is_none() {
+                    return Err(ToolError(format!("Parent \"{p}\" is not an element in this design. Nothing was inserted.")));
+                }
+                Some(p.to_owned())
+            }
+            (None, Some(page)) if doc.is_page_node(page) => Some(page.to_owned()),
+            (None, Some(page)) => return Err(ToolError(format!("`{page}` is not a page of this design; call listPages for page ids. Nothing was inserted."))),
+            (None, None) => None,
+        };
+        // With no parent a shader is its own object on the page, placed like a frame.
+        let spot = if explicit.is_none() { Some(doc.free_frame_spot(parent.as_deref())) } else { None };
+        let num = |k: &str| args.get(k).and_then(Value::as_f64);
+        let left = num("left").or(spot.map(|s| s.0));
+        let top = num("top").or(spot.map(|s| s.1));
+        let size = |k: &str| num(k).filter(|v| *v > 0.0 && *v <= 8192.0);
+        let node = sheet_shaders::node(shader, &sheet_shaders::Options {
+            parent: parent.clone(),
+            order: doc.next_order(parent.as_deref()),
+            width: size("width"),
+            height: size("height"),
+            params: args.get("params").cloned().unwrap_or(Value::Null),
+            at: left.zip(top),
+        });
+        let id = node.id().to_owned();
+        let (revision, changed) = apply_ops(db, design, draft, &format!("Insert {name} shader"), vec![Operation::NodeInsert { node }], &self.agent.name)?;
+        Ok(json!({ "nodeId": id, "result": { "applied": true, "revision": revision, "changedNodeIds": changed } }))
+    }
+
     fn insert_icon(&self, args: &Value) -> Out {
         let db = self.db;
         let design = str_arg(args, "designId")?;
@@ -471,8 +512,23 @@ impl Ctx<'_> {
                 let (revision, changed) = apply_ops(db, design, draft, "Style icon", vec![op], &self.agent.name)?;
                 Ok(json!({ "applied": true, "revision": revision, "changedNodeIds": changed }))
             }
-            "listShaders" | "insertShader" | "styleShader" => {
-                Err(ToolError(format!("{name} is not available in the native Sheet build yet; insert svg nodes with applyWebTransaction instead. Nothing was changed.")))
+            "listShaders" => Ok(Value::Array(
+                sheet_shaders::all().iter().map(|s| json!({ "name": s.name, "label": s.label, "description": s.description, "params": s.param_specs_json() })).collect(),
+            )),
+            "insertShader" => self.insert_shader(args),
+            "styleShader" => {
+                let design = str_arg(args, "designId")?;
+                let draft = opt_str(args, "draftId");
+                let node = str_arg(args, "nodeId")?;
+                let (doc, _) = load(db, design, draft)?;
+                if !sheet_shaders::is_shader(doc.nodes.get(node)) {
+                    return Err(ToolError(format!("Node \"{node}\" is not a shader. Pass the nodeId insertShader returned; nothing was changed.")));
+                }
+                let size = |k: &str| args.get(k).and_then(Value::as_f64).filter(|v| *v > 0.0 && *v <= 8192.0);
+                let op = sheet_shaders::patch_operation(doc.nodes.get(node), args.get("params"), size("width"), size("height"))
+                    .ok_or_else(|| ToolError("Pass at least one of params, width or height. Nothing was changed.".into()))?;
+                let (revision, changed) = apply_ops(db, design, draft, "Style shader", vec![op], &self.agent.name)?;
+                Ok(json!({ "applied": true, "revision": revision, "changedNodeIds": changed }))
             }
             _ => Err(ToolError(format!("There is no tool called `{name}`; tools/list names every tool."))),
         }

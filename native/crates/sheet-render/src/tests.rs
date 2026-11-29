@@ -90,3 +90,17 @@ fn page_of_walks_to_the_page_node() {
     assert_eq!(page_of(&d, "b"), None);
     assert_eq!(page_of(&d, "p"), Some("p".to_owned()));
 }
+
+#[test]
+fn a_shader_box_captures_its_frame() {
+    let mut d = doc();
+    let Some(shader) = sheet_shaders::get("static-radial-gradient") else { panic!("registry") };
+    let node = sheet_shaders::node(shader, &sheet_shaders::Options { parent: Some("f".into()), order: 9.0, width: Some(100.0), height: Some(80.0), params: serde_json::Value::Null, at: Some((60.0, 20.0)) });
+    let id = node.id().to_owned();
+    d.nodes.insert(id.clone(), node);
+    let Some(c) = capture_or_skip(d, &opts(Some(&id), 1.0)) else { return };
+    let img = decode(&c);
+    // Its default is cyan to white on black: the middle is bright and not the frame's red.
+    let mid = img.get_pixel(50, 40);
+    assert!(!near(mid, [255, 0, 0]) && mid.0[1] > 120, "{mid:?}");
+}

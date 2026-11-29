@@ -72,7 +72,7 @@ fn ago(ms: i64) -> String {
 }
 
 fn preview(t: &Theme, p: &Preview, w: f32, h: f32) -> El {
-    let paint = Paint { layout: &p.layout, styled: &p.styled, doc: &p.doc };
+    let paint = Paint { layout: &p.layout, styled: &p.styled, doc: &p.doc, media: &sheet_render::NoMedia };
     let stage = p.doc.stage_color(&None).and_then(sheet_css::color::parse_color).map(|c| sheet_render::color(c.resolve(sheet_css::Rgba::BLACK)));
     let Some(b) = content_bounds(&p.layout) else {
         return el().size(w, h).center().child(label("Empty", ty::XS, t.muted_fg));

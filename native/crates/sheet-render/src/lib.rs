@@ -11,8 +11,8 @@ use sheet_css::{Env, StyledTree};
 use sheet_layout::Layout;
 use sheet_model::{Document, PageId};
 
-pub use capture::{CaptureError, CaptureOptions, Captured, ImageFormat, capture};
-pub use paint::{Paint, content_bounds, icon_el, shape_d};
+pub use capture::{CaptureError, CaptureOptions, Captured, Frames, ImageFormat, capture, shader_stills};
+pub use paint::{Media, NoMedia, Paint, content_bounds, icon_el, shape_d};
 pub use text_host::{RuneHost, color};
 
 fn no_image_size(_: &str) -> Option<(f32, f32)> {

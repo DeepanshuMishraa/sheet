@@ -183,3 +183,38 @@ fn icons_search_insert_and_restyle() {
     let (not_icon, err) = call(addr, &sid, "styleIcon", json!({ "designId": design, "nodeId": frame_id, "size": 10 }));
     assert!(err, "{not_icon}");
 }
+
+#[test]
+fn shaders_list_insert_restyle_and_render() {
+    let dir = std::env::temp_dir().join(sheet_model::new_id("sheet-test"));
+    let Ok(addr) = crate::spawn("127.0.0.1:0", dir.join("sheet.db"), crate::Presence::default()) else { panic!("server starts") };
+    let (sid, _) = post(addr, None, &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": "claude-code" }, "capabilities": {} } }));
+    let (list, err) = call(addr, &sid, "listShaders", json!({}));
+    assert!(!err && list.as_array().map(Vec::len) == Some(19), "{list}");
+    assert_eq!(list[0].pointer("/params/speed/kind"), Some(&json!("number")));
+
+    let (created, _) = call(addr, &sid, "createDesign", json!({ "name": "Shaders" }));
+    let design = created["id"].as_str().unwrap_or("").to_owned();
+    let (ins, err) = call(addr, &sid, "insertShader", json!({ "designId": design, "shader": "swirl", "width": 200, "height": 150, "params": { "bandCount": 99, "nope": 1 } }));
+    assert!(!err, "{ins}");
+    let id = ins["nodeId"].as_str().unwrap_or("").to_owned();
+    let (doc, _) = call(addr, &sid, "getWebDocument", json!({ "designId": design }));
+    let params: Value = serde_json::from_str(doc.pointer(&format!("/document/nodes/{id}/attributes/data-shader-params")).and_then(Value::as_str).unwrap_or("{}")).unwrap_or(Value::Null);
+    assert_eq!(params["bandCount"], json!(15.0), "clamped: {params}");
+    assert!(params.get("nope").is_none());
+    assert_eq!(doc.pointer(&format!("/document/nodes/{id}/styles/position")), Some(&json!("absolute")));
+
+    let (styled, err) = call(addr, &sid, "styleShader", json!({ "designId": design, "nodeId": id, "params": { "twist": 0.9 }, "height": 100 }));
+    assert!(!err, "{styled}");
+    let (bad, err) = call(addr, &sid, "insertShader", json!({ "designId": design, "shader": "plasma" }));
+    assert!(err && bad.as_str().is_some_and(|m| m.contains("mesh-gradient")), "{bad}");
+
+    // The screenshot draws the shader's still frame, not an empty box.
+    let (_, r) = post(addr, Some(&sid), &json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": { "name": "getWebScreenshot", "arguments": { "designId": design, "rootId": id } } }));
+    assert_eq!(r.pointer("/result/isError"), Some(&json!(false)), "{r}");
+    let png = r.pointer("/result/content/0/data").and_then(Value::as_str).and_then(crate::base64_decode).unwrap_or_default();
+    let img = image::load_from_memory(&png).map(|i| i.to_rgba8()).unwrap_or_default();
+    assert_eq!(img.dimensions(), (200, 100));
+    let colours: std::collections::HashSet<[u8; 3]> = img.pixels().map(|p| [p.0[0] / 32, p.0[1] / 32, p.0[2] / 32]).collect();
+    assert!(colours.len() > 3, "a swirl has bands of colour, got {colours:?}");
+}

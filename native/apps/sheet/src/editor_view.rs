@@ -204,10 +204,10 @@ fn layers(t: &Theme, ed: &Editor) -> El {
 
 fn left_tabs(t: &Theme, ed: &Editor) -> El {
     let mut tabs = row().w_full().gap(2.0).px(8.0).py(8.0).border_sides([0.0, 0.0, 1.0, 0.0], t.line);
-    for (tab, name) in [(LeftTab::Layers, "Layers"), (LeftTab::Icons, "Icons")] {
+    for (tab, name) in [(LeftTab::Layers, "Layers"), (LeftTab::Icons, "Icons"), (LeftTab::Shaders, "Shaders")] {
         tabs = tabs.child(ghost(t, &format!("left/{name}"), name).fill(if ed.left == tab { t.hover } else { Color::TRANSPARENT }).on_press(move |s: &mut App| {
             if let Some(e) = s.editor_mut() {
-                e.left = tab;
+                e.set_left(tab);
             }
         }));
     }
@@ -264,10 +264,31 @@ fn icons(t: &Theme, ed: &Editor) -> El {
         .child(col().key("icons").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(grid))
 }
 
+/// The Shaders tab: every shader running live; press one to place it on the page.
+fn shaders(t: &Theme, ed: &Editor) -> El {
+    let (w, h) = crate::editor::GALLERY_TILE;
+    let mut grid = row().w_full().flex_wrap().gap(8.0).px(12.0).py(12.0);
+    for shader in sheet_shaders::all() {
+        let name = shader.name.clone();
+        let mut tile = el().size(w, h).radius(8.0).clip_rounded(8.0).fill(t.well);
+        if let Some(px) = ed.shader_frames.0.get(&format!("gallery/{}", shader.name)) {
+            tile = tile.child(el().size(w, h).pixels_fit(px, rune::SurfaceFit::Fill));
+        }
+        grid = grid.child(
+            col().key(format!("shader/{}", shader.name)).gap(4.0).focusable(true).help(shader.description.clone())
+                .child(tile)
+                .child(label(shader.label.clone(), ty::XS, t.muted_fg).w(w).truncate())
+                .on_press(move |s: &mut App| s.with_editor(|e, db| e.insert_shader(db, &name))),
+        );
+    }
+    col().key("shaders").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(grid)
+}
+
 fn left_panel(t: &Theme, ed: &Editor) -> El {
     let body = match ed.left {
         LeftTab::Layers => layers(t, ed),
         LeftTab::Icons => icons(t, ed),
+        LeftTab::Shaders => shaders(t, ed),
     };
     col().w(LEFT).h_full().fill(t.surface).border_sides([0.0, 1.0, 0.0, 0.0], t.line).child(left_tabs(t, ed)).child(body)
 }
@@ -443,7 +464,7 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
         .and_then(sheet_css::color::parse_color)
         .map(|c| sheet_render::color(c.resolve(sheet_css::Rgba::BLACK)));
     let world = memo("world", (ed.version, selected.clone(), t.dark), move || {
-        let paint = Paint { layout: &layout, styled: &styled, doc: &doc };
+        let paint = Paint { layout: &layout, styled: &styled, doc: &doc, media: &ed.shader_frames };
         let live = |id: &str| -> Option<El> {
             (selected.as_deref() == Some(id)).then(|| el().absolute(0.0, 0.0).live_offset(&drag_live))
         };

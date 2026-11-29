@@ -15,6 +15,22 @@ pub struct Paint<'a> {
     pub layout: &'a Layout,
     pub styled: &'a StyledTree,
     pub doc: &'a Document,
+    /// Pixels for boxes whose content is drawn elsewhere (shaders), by node id.
+    pub media: &'a dyn Media,
+}
+
+/// What a box draws that is not CSS: a shader's current frame.
+pub trait Media {
+    fn shader(&self, node: &str) -> Option<rune::Pixels>;
+}
+
+/// No media: shader boxes draw as their CSS alone.
+pub struct NoMedia;
+
+impl Media for NoMedia {
+    fn shader(&self, _: &str) -> Option<rune::Pixels> {
+        None
+    }
 }
 
 fn radius(l: Length, w: f32, h: f32) -> f32 {
@@ -365,6 +381,12 @@ impl Paint<'_> {
                     }
                 }
             }
+        }
+        if !b.anonymous
+            && let Some(id) = node.node_id()
+            && let Some(px) = self.media.shader(id)
+        {
+            e = e.child(el().absolute(0.0, 0.0).size(w, h).clip_corners(corners(s, w, h)).child(el().size(w, h).pixels_fit(&px, rune::SurfaceFit::Fill)));
         }
         match &b.content {
             Content::Svg => {

@@ -42,6 +42,8 @@ pub struct App {
     /// Where text inputs bind when the screen they were built for has gone (a stale handler).
     pub scratch: TextEdit,
     pub scratch_text: TextEdit,
+    /// Draws live shaders for whichever design is open.
+    pub player: sheet_shaders::Player,
 }
 
 impl App {
@@ -71,6 +73,7 @@ impl App {
             theme_choice: ThemeChoice::System,
             scratch: TextEdit::new(""),
             scratch_text: TextEdit::new(""),
+            player: sheet_shaders::Player::spawn(),
         }
     }
 
@@ -138,7 +141,7 @@ impl App {
         let Ok(db) = &self.db else { return };
         match db.get(id) {
             Ok(rec) => {
-                let mut ed = Editor::open(rec.summary, rec.document);
+                let mut ed = Editor::open(rec.summary, rec.document, self.player.clone());
                 ed.refresh_branches(db);
                 self.screen = Screen::Editor(Box::new(ed));
             }

@@ -3,6 +3,7 @@
 //! shows what the person sees.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
@@ -84,10 +85,40 @@ struct Scene {
     /// The region captured, in page CSS px.
     region: [f32; 4],
     background: Color,
+    /// Each shader box's still frame, rendered before the scene is drawn.
+    shaders: Frames,
+}
+
+/// Pixels by node id.
+#[derive(Default)]
+pub struct Frames(pub HashMap<String, rune::Pixels>);
+
+impl crate::Media for Frames {
+    fn shader(&self, node: &str) -> Option<rune::Pixels> {
+        self.0.get(node).cloned()
+    }
+}
+
+/// Renders every shader box laid out in `layout` once, at `scale` device pixels per px.
+pub fn shader_stills(gpu: &Gpu, doc: &Document, styled: &StyledTree, layout: &Layout, scale: f32) -> Frames {
+    let mut out = Frames::default();
+    let mut renderer: Option<sheet_shaders::Renderer> = None;
+    for b in layout.boxes.iter().filter(|b| !b.anonymous) {
+        let Some(id) = styled.nodes[b.styled].node_id() else { continue };
+        let Some((shader, params)) = sheet_shaders::info(doc.nodes.get(id)) else { continue };
+        let r = renderer.get_or_insert_with(|| sheet_shaders::Renderer::new(gpu));
+        // A shader that cannot draw leaves its box as plain CSS, as the TS editor does.
+        if let Ok(f) = r.render(shader, &params, (b.rect[2], b.rect[3]), scale.max(2.0), sheet_shaders::STILL_SECONDS) {
+            let px = rune::Pixels::new();
+            px.set(f.width, f.height, f.rgba);
+            out.0.insert(id.to_owned(), px);
+        }
+    }
+    out
 }
 
 fn view(s: &Scene, _: &mut Cx<Scene>) -> El {
-    let paint = Paint { layout: &s.layout, styled: &s.styled, doc: &s.doc };
+    let paint = Paint { layout: &s.layout, styled: &s.styled, doc: &s.doc, media: &s.shaders };
     let world = paint.world(None, &|_| None).absolute(-s.region[0], -s.region[1]);
     el().size(s.region[2], s.region[3]).fill(s.background).clip_rounded(0.0).child(world)
 }
@@ -132,13 +163,13 @@ fn scene(doc: Rc<Document>, opts: &CaptureOptions<'_>) -> Result<Scene, CaptureE
             .ok_or_else(|| CaptureError::NotDrawn(id.to_owned()))?,
         None => content_bounds(&layout).unwrap_or([0.0, 0.0, size.0, size.1]),
     };
-    Ok(Scene { doc, styled, layout, region, background: stage.unwrap_or(Color::WHITE) })
+    Ok(Scene { doc, styled, layout, region, background: stage.unwrap_or(Color::WHITE), shaders: Frames::default() })
 }
 
 /// Renders `opts.root` (or Page 1) of `doc` to an encoded image.
 pub fn capture(doc: Rc<Document>, opts: &CaptureOptions<'_>) -> Result<Captured, CaptureError> {
     let ratio = opts.pixel_ratio.clamp(1.0, 2.0);
-    let scene = scene(doc, opts)?;
+    let mut scene = scene(doc, opts)?;
     let (w, h) = (scene.region[2], scene.region[3]);
     let (pw, ph) = ((w * ratio).ceil() as u32, (h * ratio).ceil() as u32);
     if pw > MAX_SIDE || ph > MAX_SIDE {
@@ -146,6 +177,7 @@ pub fn capture(doc: Rc<Document>, opts: &CaptureOptions<'_>) -> Result<Captured,
     }
     let (pw, ph) = (pw.max(1), ph.max(1));
     let gpu = gpu()?;
+    scene.shaders = shader_stills(&gpu, &scene.doc, &scene.styled, &scene.layout, ratio);
     let mut rt = Runtime::new(scene, view, (w, h), rune::Env::new(false, ratio));
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let target = Offscreen::new(&gpu.device, pw, ph);

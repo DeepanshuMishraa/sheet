@@ -1,0 +1,137 @@
+use serde_json::json;
+
+use super::*;
+
+#[test]
+fn the_registry_has_all_nineteen() {
+    assert_eq!(all().len(), 19);
+    assert!(get("mesh-gradient").is_some());
+    assert!(vertex_source().contains("v_objectUV"));
+}
+
+#[test]
+fn params_are_clamped_defaulted_and_filtered() {
+    let Some(s) = get("mesh-gradient") else { panic!("mesh-gradient") };
+    let p = s.parse_params(&json!({ "speed": 99, "distortion": "x", "bogus": 1, "colors": ["#fff", "", 3] }));
+    assert_eq!(p.get("speed"), Some(&ParamValue::Number(4.0)));
+    assert_eq!(p.get("distortion"), Some(&ParamValue::Number(0.8)));
+    assert_eq!(p.get("colors"), Some(&ParamValue::Colors(vec!["#fff".into()])));
+    assert!(p.get("bogus").is_none());
+    assert!(p.to_json_string().starts_with("{\"speed\":4"));
+}
+
+#[test]
+fn choices_map_to_their_uniform_values() {
+    let Some(s) = get("dot-grid") else { panic!("dot-grid") };
+    let p = s.parse_params(&json!({ "shape": "square" }));
+    let shape = s.params.iter().find(|p| p.key == "shape").and_then(|p| p.uniform.clone()).unwrap_or_default();
+    let u = s.uniforms(&p);
+    assert!(matches!(u.get(&shape), Some(Uniform::Float(_))));
+    assert!(u.contains_key("u_fit"), "sizing constants come along");
+}
+
+#[test]
+fn every_shader_rewrites_with_a_shared_block() {
+    for s in all() {
+        let r = match glsl::rewrite(vertex_source(), &s.fragment) {
+            Ok(r) => r,
+            Err(e) => panic!("{}: {e}", s.name),
+        };
+        assert!(r.block.member("u_resolution").is_some(), "{}", s.name);
+        assert!(r.samples_noise || !s.noise, "{}", s.name);
+        assert!(!r.fragment.contains("uniform float u_"), "{}: loose uniforms left", s.name);
+        assert_eq!(r.block.size % 16, 0);
+    }
+}
+
+#[test]
+fn std140_offsets_align() {
+    let r = match glsl::rewrite(vertex_source(), &get("mesh-gradient").map(|s| s.fragment.clone()).unwrap_or_default()) {
+        Ok(r) => r,
+        Err(e) => panic!("{e}"),
+    };
+    for m in &r.block.members {
+        let align = match m.ty {
+            glsl::Ty::Vec2 => 8,
+            glsl::Ty::Vec4 | glsl::Ty::Vec4Array(_) => 16,
+            _ => 4,
+        };
+        assert_eq!(m.offset % align, 0, "{} at {}", m.name, m.offset);
+    }
+}
+
+#[test]
+fn a_node_carries_its_params_and_patches_merge() {
+    let Some(s) = get("swirl") else { panic!("swirl") };
+    let n = node(s, &Options { width: Some(200.0), params: json!({ "bandCount": 9 }), at: Some((5.0, 6.0)), ..Default::default() });
+    let Some((shader, p)) = info(Some(&n)) else { panic!("a shader node") };
+    assert_eq!(shader.name, "swirl");
+    assert_eq!(p.number("bandCount"), 9.0);
+    assert!(is_shader(Some(&n)));
+    let Some(Operation::NodePatch { patch: NodePatch::Element { attributes, styles, .. }, .. }) = patch_operation(Some(&n), Some(&json!({ "twist": 0.5 })), None, Some(120.0)) else { panic!("a patch") };
+    let merged: Value = serde_json::from_str(attributes.get(PARAMS_ATTRIBUTE).cloned().flatten().as_deref().unwrap_or("{}")).unwrap_or(Value::Null);
+    assert_eq!((merged["bandCount"].as_f64(), merged["twist"].as_f64()), (Some(9.0), Some(0.5)));
+    assert_eq!(styles.get("height"), Some(&Some("120px".to_owned())));
+    assert!(patch_operation(Some(&n), None, None, None).is_none());
+}
+
+/// Every shader compiles and draws something that is not empty, on a real GPU.
+#[test]
+fn every_shader_draws() {
+    let gpu = match Gpu::try_new(Gpu::instance(), None) {
+        Ok(g) => g,
+        Err(e) if std::env::var("RUNE_ALLOW_NO_GPU").is_ok() => return eprintln!("skipping: no GPU ({e})"),
+        Err(e) => panic!("{e}"),
+    };
+    let mut r = Renderer::new(&gpu);
+    for s in all() {
+        let frame = match r.render(s, &s.defaults(), (160.0, 120.0), 1.0, 4.0) {
+            Ok(f) => f,
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!((frame.width, frame.height), (160, 120));
+        let lit = frame.rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 0 && (p[0] > 8 || p[1] > 8 || p[2] > 8)).count();
+        assert!(lit > 100, "{} drew {lit} lit pixels", s.name);
+    }
+}
+
+use rune::render::Gpu;
+
+/// `SHEET_SHADER_SHEET=out.png cargo test -p sheet-shaders contact_sheet -- --ignored` draws
+/// every shader at its defaults, five to a row, for checking them by eye.
+#[test]
+#[ignore]
+fn contact_sheet() {
+    let Ok(path) = std::env::var("SHEET_SHADER_SHEET") else { return };
+    let Ok(gpu) = Gpu::try_new(Gpu::instance(), None) else { return };
+    let mut r = Renderer::new(&gpu);
+    let (w, h, cols) = (240u32, 180u32, 5u32);
+    let rows = (all().len() as u32).div_ceil(cols);
+    let mut sheet = image::RgbaImage::from_pixel(w * cols, h * rows, image::Rgba([255, 255, 255, 255]));
+    for (i, s) in all().iter().enumerate() {
+        let Ok(f) = r.render(s, &s.defaults(), (w as f32, h as f32), 1.0, 4.0) else { continue };
+        let Some(img) = image::RgbaImage::from_raw(f.width, f.height, f.rgba) else { continue };
+        image::imageops::overlay(&mut sheet, &img, ((i as u32 % cols) * w) as i64, ((i as u32 / cols) * h) as i64);
+    }
+    let _ = sheet.save(path);
+}
+
+#[test]
+fn the_player_fills_every_job() {
+    if Gpu::try_new(Gpu::instance(), None).is_err() {
+        return;
+    }
+    let player = Player::spawn();
+    let jobs: Vec<Job> = all().iter().map(|s| Job { key: s.name.clone(), shader: s, params: s.defaults(), size: (104.0, 78.0), scale: 2.0 }).collect();
+    let px = player.set_jobs(jobs.clone());
+    let started = std::time::Instant::now();
+    while px.values().any(|p| p.size().0 == 0) && started.elapsed().as_secs() < 20 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let empty: Vec<&String> = px.iter().filter(|(_, p)| p.size().0 == 0).map(|(k, _)| k).collect();
+    assert!(empty.is_empty(), "never drawn after {:?}: {empty:?}", started.elapsed());
+    eprintln!("all drawn in {:?}", started.elapsed());
+    // A second set with the same keys keeps the same pixels.
+    let again = player.set_jobs(jobs);
+    assert!(again.iter().all(|(k, p)| p.size() == px[k].size()));
+}
