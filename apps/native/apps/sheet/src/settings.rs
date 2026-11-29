@@ -45,15 +45,18 @@ impl Default for Settings {
 }
 
 /// What Settings stores.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Prefs {
     pub theme: ThemeChoice,
     pub accent: Accent,
+    /// How much of the desktop shows through the window's material (macOS): 0 is solid,
+    /// 1 is the system material alone.
+    pub vibrancy: f32,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { theme: ThemeChoice::System, accent: Accent::Mono }
+        Prefs { theme: ThemeChoice::System, accent: Accent::Mono, vibrancy: 1.0 }
     }
 }
 
@@ -72,6 +75,7 @@ impl Prefs {
                 _ => ThemeChoice::System,
             },
             accent: v["accent"].as_str().and_then(Accent::parse).unwrap_or_default(),
+            vibrancy: v["vibrancy"].as_f64().map(|x| (x as f32).clamp(0.0, 1.0)).unwrap_or(1.0),
         }
     }
 
@@ -82,7 +86,7 @@ impl Prefs {
             ThemeChoice::Light => "light",
             ThemeChoice::Dark => "dark",
         };
-        let text = serde_json::to_string_pretty(&json!({ "theme": theme, "accent": self.accent.id() })).map_err(|e| e.to_string())?;
+        let text = serde_json::to_string_pretty(&json!({ "theme": theme, "accent": self.accent.id(), "vibrancy": self.vibrancy })).map_err(|e| e.to_string())?;
         sheet_setup::write_atomic(&prefs_path(), &format!("{text}\n")).map_err(|e| format!("Settings could not be saved ({e}); they apply until Sheet quits."))
     }
 }
@@ -212,10 +216,33 @@ fn general(t: &Theme, app: &App) -> El {
                 .on_press(move |s: &mut App| s.set_prefs(|p| p.accent = a)),
         );
     }
-    col().w_full()
+    let mut page = col().w_full()
         .child(heading(t, "General", "How Sheet looks."))
         .child(setting(t, "Appearance", "Light, dark, or follow the system.", themes))
-        .child(setting(t, "Accent", "Marks selection, focus and whatever is live.", accents))
+        .child(setting(t, "Accent", "Marks selection, focus and whatever is live.", accents));
+    // Only macOS draws the material behind the panels; elsewhere they are solid.
+    if cfg!(target_os = "macos") {
+        let v = app.prefs.vibrancy;
+        let slider = rune_kit::Slider::new("settings/vibrancy", v)
+            .range(0.0..=1.0)
+            .step(0.05)
+            .label("Vibrancy")
+            .hide_label()
+            .value_text(format!("{}%", (v * 100.0).round()))
+            .width(200.0)
+            .on_change(|s: &mut App, value, done| {
+                // Follow the knob live; write settings.json once, on release.
+                if done {
+                    s.set_prefs(|p| p.vibrancy = value);
+                } else {
+                    s.prefs.vibrancy = value;
+                }
+            })
+            .build(&rune_kit::Kit::neutral(t.dark));
+        let control = row().gap(10.0).items_center().child(slider).child(label(format!("{}%", (v * 100.0).round()), ty::MONO_SM, t.muted_fg).w(36.0));
+        page = page.child(setting(t, "Vibrancy", "How much of the desktop shows through the side panels.", control));
+    }
+    page
 }
 
 fn agents(t: &Theme, app: &App) -> El {

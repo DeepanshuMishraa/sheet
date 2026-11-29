@@ -120,7 +120,7 @@ impl App {
             ThemeChoice::Light => Theme::light(),
             ThemeChoice::Dark => Theme::dark(),
         };
-        base.with_accent(self.prefs.accent)
+        base.with_accent(self.prefs.accent).with_glass(self.prefs.vibrancy)
     }
 
     pub fn open_settings(&mut self) {
@@ -129,12 +129,12 @@ impl App {
         }
     }
 
-    pub fn toggle_theme(&mut self) {
-        let next = match self.theme_choice {
-            ThemeChoice::Dark => ThemeChoice::Light,
-            _ => ThemeChoice::Dark,
-        };
+    /// Flips to the other of light and dark from what is on screen now (`dark_now`), so a
+    /// System choice flips the way it looks, and makes the window follow.
+    pub fn toggle_theme(&mut self, dark_now: bool, tx: &mut rune::Tx) {
+        let next = if dark_now { ThemeChoice::Light } else { ThemeChoice::Dark };
         self.set_prefs(|p| p.theme = next);
+        tx.set_color_scheme(next.scheme());
     }
 
     pub fn editor(&self) -> Option<&Editor> {
@@ -342,12 +342,12 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         Screen::Home(h) => home::view(s, h, cx),
         Screen::Editor(e) => editor_view::view(s, e, cx),
     };
+    // The same root either way: wrapping the screen only while Settings is open moved every
+    // element under a new parent, so the whole screen faded out and back in behind the dialog.
+    let root = el().key("root").w_full().h_full().child(screen);
     match &s.settings {
-        Some(st) => {
-            let t = s.theme(cx);
-            el().w_full().h_full().child(screen).child(settings::view(&t, s, st))
-        }
-        None => screen,
+        Some(st) => root.child(settings::view(&s.theme(cx), s, st)),
+        None => root,
     }
 }
 

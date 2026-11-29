@@ -148,13 +148,24 @@ pub fn segmented(t: &Theme, key: &str, segs: Vec<Seg>, chosen: &str, pick: impl 
     bar
 }
 
-/// A panel over the window's vibrancy (macOS); solid elsewhere.
+/// A screen over the window's vibrancy (macOS); solid elsewhere. The native material replaces
+/// an element's own fill, so the Settings › Vibrancy tint is a layer of its own between the
+/// material and `e`. It is always there (transparent at full vibrancy) so the tree keeps
+/// its shape when the slider moves.
 pub fn vibrant(t: &Theme, e: El) -> El {
     if cfg!(target_os = "macos") {
-        e.fill(t.vibrancy).system_material(rune::SystemMaterial::Sidebar)
+        let tint = el().absolute(0.0, 0.0).w_full().h_full().fill(t.background.alpha(1.0 - t.glass));
+        el().w_full().h_full().fill(t.vibrancy).system_material(rune::SystemMaterial::Sidebar).child(tint).child(e)
     } else {
         e.fill(t.background)
     }
+}
+
+/// The light/dark switch beside Settings: shows where a press goes.
+pub fn theme_toggle(t: &Theme, key: &str) -> El {
+    let dark = t.dark;
+    let (glyph, help) = if dark { ("sun", "Light appearance") } else { ("moon", "Dark appearance") };
+    icon_button(t, key, glyph, help).on_press_tx(move |s: &mut App, tx: &mut Tx| s.toggle_theme(dark, tx))
 }
 
 /// The raised card content sits in: rounded, edged, a soft shadow.

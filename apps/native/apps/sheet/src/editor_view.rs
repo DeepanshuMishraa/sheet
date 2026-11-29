@@ -10,7 +10,7 @@ use crate::App;
 use crate::editor::{Editor, Gesture, LeftTab, QUICK, RightTab, Tool};
 use crate::icons::icon;
 use crate::theme::{Theme, mo, ty};
-use crate::widgets::{Seg, card, chevron, divider, empty, field, field_input, floating, ghost, ghost_icon, icon_button, label, modal, primary, section, segmented, toast, tool, vdivider, vibrant};
+use crate::widgets::{Seg, card, chevron, divider, empty, field, field_input, floating, ghost, ghost_icon, icon_button, label, modal, primary, section, segmented, theme_toggle, toast, tool, vdivider, vibrant};
 use sheet_render::Paint;
 
 const LEFT: f32 = 260.0;
@@ -115,6 +115,7 @@ fn titlebar(t: &Theme, ed: &Editor, leading: f32) -> El {
                 Err(err) => e.status = Some(format!("No hand-off link was made: {err}.")),
             }
         }))
+        .child(theme_toggle(t, "theme"))
         .child(icon_button(t, "open-settings", "settings", "Settings  ⌘,").on_press(|s: &mut App| s.open_settings()))
 }
 

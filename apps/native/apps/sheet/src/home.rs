@@ -13,7 +13,7 @@ use crate::App;
 use sheet_render::{Paint, content_bounds};
 use crate::theme::{Theme, ty};
 use crate::theme::mo;
-use crate::widgets::{Seg, card, empty, icon_button, label, primary, segmented, vibrant};
+use crate::widgets::{Seg, card, empty, icon_button, label, primary, segmented, theme_toggle, vibrant};
 
 pub struct Preview {
     doc: Document,
@@ -98,7 +98,8 @@ fn preview(t: &Theme, p: &Preview, w: f32, h: f32, media: &sheet_render::Frames,
     let ox = (w - b[2] * k) / 2.0 - b[0] * k;
     let oy = (h - b[3] * k) / 2.0 - b[1] * k;
     let world = paint.world(None, &|_| None).scale(k).origin(0.0, 0.0).absolute(ox, oy);
-    let mut frame = el().size(w, h).clip_rounded(12.0);
+    // Thousands of boxes per thumbnail: draw them once into a texture and reuse it.
+    let mut frame = el().size(w, h).clip_rounded(12.0).cache();
     if let Some(bg) = stage {
         frame = frame.fill(bg);
     }
@@ -225,6 +226,7 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
         .child(search)
         .child(el().grow(1.0))
         .child(if archived { el() } else { primary(t, "new", "New design").on_press(|s: &mut App| s.create()) })
+        .child(theme_toggle(t, "theme"))
         .child(icon_button(t, "settings", "settings", "Settings  ⌘,").on_press(|s: &mut App| s.open_settings()));
 
     let mut grid = row().w_full().flex_wrap().gap(12.0);

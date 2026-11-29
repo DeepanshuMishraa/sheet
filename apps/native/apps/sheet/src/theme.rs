@@ -34,6 +34,8 @@ pub struct Theme {
     pub float: Color,
     pub shadow: Color,
     pub success: Color,
+    /// How much of the macOS material shows through `vibrant` panels (Settings › Vibrancy).
+    pub glass: f32,
 }
 
 fn hex(s: &str) -> Color {
@@ -67,6 +69,7 @@ impl Theme {
             float: hex("#ffffff"),
             shadow: Color::BLACK.alpha(0.08),
             success: hex("#16a34a"),
+            glass: 1.0,
         }
     }
 
@@ -96,6 +99,7 @@ impl Theme {
             float: hex("#262626"),
             shadow: Color::BLACK.alpha(0.4),
             success: hex("#4ade80"),
+            glass: 1.0,
         }
     }
 
@@ -113,10 +117,16 @@ impl Theme {
         }
         self
     }
+
+    /// The palette with `glass` (0 solid, 1 the material alone) for `vibrant` panels.
+    pub fn with_glass(mut self, glass: f32) -> Theme {
+        self.glass = glass.clamp(0.0, 1.0);
+        self
+    }
 }
 
 /// Tooltips: a small raised chip in the float colour with an edge, a top highlight and a
-/// soft two-layer shadow, quick to show and quicker along a toolbar.
+/// soft two-layer shadow. They show almost at once, and at once along a toolbar.
 pub fn help_look(t: &Theme) -> rune::HelpLook {
     rune::HelpLook::system(t.dark)
         .fill(t.float)
@@ -126,9 +136,9 @@ pub fn help_look(t: &Theme) -> rune::HelpLook {
         .padding(8.0, 5.0)
         .font(ty::SM)
         .gap(8.0)
-        .delay(0.45)
-        .skip_delay(0.5)
-        .fade(0.14, 0.08, 0.96)
+        .delay(0.15)
+        .skip_delay(0.8)
+        .fade(0.08, 0.05, 0.97)
         .keycaps(t.well, t.muted_fg, ty::MONO_XS, false)
         .shadows(elevation(t))
 }
