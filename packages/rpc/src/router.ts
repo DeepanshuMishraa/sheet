@@ -7,7 +7,6 @@ import {
 } from './designs'
 import {
   applyWebCanvasTransaction,
-  exportWebCanvas,
   createWebCanvasDesign,
   getWebCanvas,
   migrateWebCanvas,
@@ -23,7 +22,6 @@ import {
   renameDraft,
   reopenDraft,
 } from './branches'
-import { createDesignHandoff } from './handoff-procedures'
 import {
   commitWebVersion,
   compareWebVersion,
@@ -57,7 +55,6 @@ export const appRouter = {
     rename: renameWebCanvasDesign,
     migrate: migrateWebCanvas,
     applyTransaction: applyWebCanvasTransaction,
-    export: exportWebCanvas,
   },
   draft: {
     list: listDrafts,
@@ -69,7 +66,6 @@ export const appRouter = {
     apply: applyDraft,
     close: closeDraft,
   },
-  handoff: { create: createDesignHandoff },
   history: {
     list: listVersions,
     commitWeb: commitWebVersion,

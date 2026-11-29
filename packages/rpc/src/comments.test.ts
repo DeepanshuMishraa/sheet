@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { ensureLocalUser, LOCAL_USER_ID } from '@sheet/db'
+import { describe, expect, it, vi } from 'vitest'
+import { LOCAL_USER_ID } from '@sheet/db'
 
 vi.mock('@sheet/db/canvas-realtime', () => ({
   publishCanvasRealtimeEvent: vi.fn(),
@@ -12,17 +12,17 @@ import {
   listDesignComments,
   setDesignCommentResolved,
 } from './comments'
-import { createDesign } from './mcp-designs'
+import { createWebCanvasDesign } from './web-canvas-procedures'
+
+const createDesign = createWebCanvasDesign.callable({
+  context: { request: new Request('http://localhost/api/rpc') },
+})
 
 const note = { nodeId: 'node_a', nodeLabel: 'Hero heading', author: 'user' } as const
 
 describe('element comments', () => {
-  beforeEach(async () => {
-    await ensureLocalUser()
-  })
-
   it('lists open comments for one element and hides resolved ones', async () => {
-    const { id } = await createDesign(LOCAL_USER_ID, 'Comments')
+    const { id } = await createDesign({ designId: crypto.randomUUID(), name: 'Comments' })
     const first = await addDesignComment(LOCAL_USER_ID, id, { ...note, body: 'Tighter leading' })
     await addDesignComment(LOCAL_USER_ID, id, { ...note, nodeId: 'node_b', body: 'Use the brand blue' })
 
@@ -37,7 +37,7 @@ describe('element comments', () => {
   })
 
   it('rejects an empty comment and a missing design', async () => {
-    const { id } = await createDesign(LOCAL_USER_ID, 'Comments')
+    const { id } = await createDesign({ designId: crypto.randomUUID(), name: 'Comments' })
     await expect(
       addDesignComment(LOCAL_USER_ID, id, { ...note, body: '   ' }),
     ).rejects.toThrow('needs some text')
@@ -45,7 +45,7 @@ describe('element comments', () => {
   })
 
   it('deletes a comment and reports a missing one', async () => {
-    const { id } = await createDesign(LOCAL_USER_ID, 'Comments')
+    const { id } = await createDesign({ designId: crypto.randomUUID(), name: 'Comments' })
     const created = await addDesignComment(LOCAL_USER_ID, id, { ...note, body: 'Remove me' })
     await deleteDesignComment(LOCAL_USER_ID, id, created.id)
     expect(await listDesignComments(LOCAL_USER_ID, id, { status: 'all' })).toEqual([])

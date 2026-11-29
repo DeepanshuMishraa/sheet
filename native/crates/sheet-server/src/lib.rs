@@ -1,9 +1,10 @@
 //! Sheet's local server in Rust: MCP over Streamable HTTP (stateless JSON responses) on the
-//! loopback interface, plus `/ready` and `/api/asset/:id`. Every tool runs against the same
+//! loopback interface, plus health, asset, and hand-off routes. Every tool runs against the same
 //! SQLite file the editor uses; the editor sees agent writes by watching revisions.
 
 #![forbid(unsafe_code)]
 
+pub mod handoff;
 pub mod presence;
 pub mod tools;
 
@@ -100,7 +101,7 @@ pub fn spawn(addr: &str, db_path: PathBuf, presence: Presence) -> Result<SocketA
                 }
             };
             for request in server.incoming_requests() {
-                handle(&shared, &db, request);
+                handle(&shared, &db, bound, request);
             }
         });
     }
@@ -134,7 +135,7 @@ fn foreign_origin(request: &Request) -> bool {
     })
 }
 
-fn handle(shared: &Shared, db: &Db, mut request: Request) {
+fn handle(shared: &Shared, db: &Db, bound: SocketAddr, mut request: Request) {
     let url = request.url().to_owned();
     let path = url.split('?').next().unwrap_or("");
     if foreign_origin(&request) {
@@ -166,27 +167,53 @@ fn handle(shared: &Shared, db: &Db, mut request: Request) {
         (Method::Get, "/mcp") => respond(request, 405, json!({ "error": "This server answers POST /mcp with JSON; it opens no event stream." }).to_string(), Vec::new()),
         (Method::Delete, "/mcp") => respond(request, 200, "{}".into(), Vec::new()),
         (Method::Get, p) if p.starts_with("/api/asset/") => {
-            let id = &p["/api/asset/".len()..];
-            match db.asset(id) {
-                Ok(Some((media, data))) => {
-                    // Stored as a data URL or base64 body; hand back the bytes.
-                    let b64 = data.split_once(',').map(|(_, b)| b).unwrap_or(&data);
-                    match base64_decode(b64) {
-                        Some(bytes) => {
-                            let mut response = Response::from_data(bytes);
-                            if let Some(h) = header("Content-Type", &media) {
-                                response.add_header(h);
-                            }
-                            let _ = request.respond(response);
-                        }
-                        None => respond(request, 500, json!({ "error": "The asset's stored data is not base64." }).to_string(), Vec::new()),
-                    }
-                }
-                Ok(None) => respond(request, 404, json!({ "error": "No such asset." }).to_string(), Vec::new()),
-                Err(e) => respond(request, 500, json!({ "error": e.to_string() }).to_string(), Vec::new()),
-            }
+            serve_asset(request, db, &p["/api/asset/".len()..], false);
         }
-        _ => respond(request, 404, json!({ "error": "Not found. The server answers /ready, /mcp and /api/asset/:id." }).to_string(), Vec::new()),
+        (Method::Get, p) if p.starts_with("/api/handoff/") => {
+            serve_handoff(request, shared, db, bound, &p["/api/handoff/".len()..]);
+        }
+        _ => respond(request, 404, json!({ "error": "Not found. The server answers /ready, /mcp, /api/asset/:id and /api/handoff/:token." }).to_string(), Vec::new()),
+    }
+}
+
+fn serve_handoff(request: Request, shared: &Shared, db: &Db, bound: SocketAddr, path: &str) {
+    let (token, asset) = path.split_once("/asset/").map_or((path, None), |(t, id)| (t, Some(id)));
+    let dir = shared.db_path.parent().unwrap_or(std::path::Path::new("."));
+    // Link readers use the existing key. Only creating a share should write one.
+    let claims = handoff::existing_secret(dir).and_then(|key| handoff::read(&key, token));
+    let no_store = || header("Cache-Control", "no-store").into_iter().collect();
+    let Some(claims) = claims else {
+        let body = json!({ "error": "This hand-off link is not valid or has expired. Ask for a new one." });
+        return respond(request, 404, body.to_string(), no_store());
+    };
+    if let Some(id) = asset {
+        if handoff::references_asset(db, &claims, id) {
+            return serve_asset(request, db, id, true);
+        }
+        return respond(request, 404, json!({ "error": "No such asset in this hand-off." }).to_string(), no_store());
+    }
+    match handoff::payload(db, token, &claims, &format!("http://{bound}")) {
+        Some(body) => respond(request, 200, body.to_string(), no_store()),
+        None => respond(request, 404, json!({ "error": "The handed-off design no longer exists." }).to_string(), no_store()),
+    }
+}
+
+fn serve_asset(request: Request, db: &Db, id: &str, scoped: bool) {
+    match db.asset_bytes(id) {
+        Ok(Some((media, bytes))) => {
+            let mut response = Response::from_data(bytes).with_chunked_threshold(usize::MAX);
+            for h in [
+                header("Content-Type", &media),
+                header("X-Content-Type-Options", "nosniff"),
+                header("Content-Security-Policy", "sandbox"),
+                scoped.then(|| header("Cache-Control", "no-store")).flatten(),
+            ].into_iter().flatten() {
+                response.add_header(h);
+            }
+            let _ = request.respond(response);
+        }
+        Ok(None) => respond(request, 404, json!({ "error": "No such asset." }).to_string(), Vec::new()),
+        Err(e) => respond(request, 500, json!({ "error": e.to_string() }).to_string(), Vec::new()),
     }
 }
 

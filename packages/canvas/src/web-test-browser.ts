@@ -2,9 +2,7 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 
 /**
- * Test-only Chromium resolution, shared by browser proof suites. Mirrors the
- * executable search in `mcp-screenshot.ts`; suites `skipIf` when no browser
- * exists so CI without Chrome stays green.
+ * Find a local Chrome or Chromium for the browser test suites.
  */
 export function findChromiumExecutable() {
   // Check both overrides on their own: a stale PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH

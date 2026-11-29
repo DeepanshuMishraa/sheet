@@ -179,18 +179,18 @@ fn short(src: &str) -> String {
     if src.len() > 60 { format!("{}…", &src[..src.char_indices().nth(57).map(|(i, _)| i).unwrap_or(src.len())]) } else { src.to_owned() }
 }
 
-/// Every asset id `doc` refers to (`/api/asset/<id>` in attributes, styles and rules).
+/// Every local asset id `doc` refers to in attributes, styles and rules.
 pub fn asset_ids_in(doc: &sheet_model::Document) -> Vec<String> {
     let mut out = std::collections::BTreeSet::new();
     let mut scan = |v: &str| {
-        let mut rest = v;
-        while let Some(i) = rest.find("/api/asset/") {
-            let tail = &rest[i + "/api/asset/".len()..];
-            let id: String = tail.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
-            if !id.is_empty() {
-                out.insert(id);
+        for prefix in ["/api/asset/", "asset:"] {
+            for (index, _) in v.match_indices(prefix) {
+                let tail = &v[index + prefix.len()..];
+                let end = tail.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).unwrap_or(tail.len());
+                if end > 0 {
+                    out.insert(tail[..end].to_owned());
+                }
             }
-            rest = tail;
         }
     };
     for node in doc.nodes.values() {

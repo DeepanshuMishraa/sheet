@@ -165,7 +165,6 @@
         "@sheet/db": "workspace:*",
         "@sheet/platform": "workspace:*",
         "drizzle-orm": "catalog:",
-        "playwright-core": "^1.61.1",
         "zod": "catalog:",
       },
       "devDependencies": {

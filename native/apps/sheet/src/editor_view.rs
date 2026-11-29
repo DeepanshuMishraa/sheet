@@ -108,6 +108,24 @@ fn top_bar(t: &Theme, ed: &Editor) -> El {
         .child(branches)
         .child(branch_actions)
         .child(agents)
+        .child(ghost(t, "handoff", "Hand off").help("Copy a link that gives an agent this design for a week").on_press_tx(|s: &mut App, tx: &mut Tx| {
+            let addr = s.server.as_ref().copied().map_err(Clone::clone);
+            let Some(e) = s.editor_mut() else { return };
+            let link = addr.and_then(|addr| {
+                let path = sheet_db::default_path();
+                let dir = path.parent().unwrap_or(std::path::Path::new("."));
+                let key = sheet_server::handoff::secret(dir)?;
+                let (token, _) = sheet_server::handoff::create(&key, &e.design.id, e.branch.as_ref().map(|b| b.id.as_str()))?;
+                Ok(format!("http://{addr}/api/handoff/{token}"))
+            });
+            match link {
+                Ok(link) => {
+                    tx.copy(link);
+                    e.status = Some("Hand-off link copied. It expires in seven days.".into());
+                }
+                Err(err) => e.status = Some(format!("No hand-off link was made: {err}.")),
+            }
+        }))
         .child(ghost(t, "open-settings", "Settings").on_press(|s: &mut App| s.open_settings()))
         .child(ghost(t, "undo", "Undo").on_press(|s: &mut App| s.with_editor(|e, db| e.undo(db))))
         .child(ghost(t, "redo", "Redo").on_press(|s: &mut App| s.with_editor(|e, db| e.redo(db))))

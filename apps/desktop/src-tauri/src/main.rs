@@ -110,7 +110,7 @@ impl Config {
     }
 }
 
-/// Where the SQLite file and the handoff secret live. The OS app-data
+/// Where the SQLite file lives. The OS app-data
 /// directory, overridable with `SHEET_DATA_DIR` (tests, portable installs).
 fn read_data_dir() -> PathBuf {
     if let Ok(value) = env::var("SHEET_DATA_DIR") {
@@ -319,34 +319,6 @@ fn resolve_server_bin(app: &tauri::AppHandle) -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.is_file())
 }
 
-fn handoff_secret_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("handoff.key")
-}
-
-/// Handoff links are HMAC-signed; the key persists in the data dir so links
-/// survive restarts but never leave the machine.
-async fn read_handoff_secret(data_dir: &Path) -> Option<String> {
-    let path = handoff_secret_path(data_dir);
-    if let Ok(bytes) = fs::read(&path).await {
-        let secret = String::from_utf8_lossy(&bytes).trim().to_owned();
-        if secret.len() >= 32 {
-            return Some(secret);
-        }
-    }
-    let mut bytes = [0_u8; 32];
-    rand::rng().fill_bytes(&mut bytes);
-    let secret = URL_SAFE_NO_PAD.encode(bytes);
-    if let Some(parent) = path.parent() {
-        if fs::create_dir_all(parent).await.is_err() {
-            return None;
-        }
-    }
-    if fs::write(&path, secret.as_bytes()).await.is_err() {
-        return None;
-    }
-    Some(secret)
-}
-
 async fn spawn_sidecar(state: &AppState) {
     if cfg!(debug_assertions) {
         let ready = state.config.api_origin.join("/ready").ok().map(|url| {
@@ -380,7 +352,6 @@ async fn spawn_sidecar(state: &AppState) {
             return;
         }
     }
-    let handoff_secret = read_handoff_secret(&state.config.data_dir).await;
     let mut command = tokio::process::Command::new(&bin);
     command
         .env("SHEET_SQLITE_PATH", &db_path)
@@ -390,9 +361,6 @@ async fn spawn_sidecar(state: &AppState) {
             "MCP_PUBLIC_URL",
             format!("http://127.0.0.1:{}", state.config.mcp_port),
         );
-    if let Some(secret) = handoff_secret {
-        command.env("SHEET_HANDOFF_SECRET", secret);
-    }
     // A sidecar that cannot listen is worse than none: the proxy answers
     // 502 and the window says Sheet is unreachable instead of hanging.
     command.stdout(std::process::Stdio::null());

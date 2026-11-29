@@ -10,7 +10,6 @@ import { ToastProvider } from '@sheet/ui/toast'
 import { startAutoUpdate } from '@sheet/shell/lib/updates'
 import { AppShell } from '@sheet/shell/app-page-shell'
 import { Onboarding } from '@sheet/shell/onboarding'
-import { useCaptureResponder } from '@sheet/editor/lib/capture-client'
 
 export const Route = createRootRoute({ component: RootLayout })
 
@@ -61,7 +60,6 @@ function AppRoot({ pathname }: { pathname: string }) {
   useEffect(() => syncUiFont(), [])
   useEffect(() => initSound(), [])
   useEffect(() => startAutoUpdate(), [])
-  useCaptureResponder()
   useEffect(() => {
     document.getElementById('boot-splash')?.remove()
   }, [])

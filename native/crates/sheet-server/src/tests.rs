@@ -93,6 +93,15 @@ fn branch_conflict_needs_a_resolution_before_it_applies() {
     let (on_main, _) = call(addr, &sid, "applyWebTransaction", json!({ "designId": design, "expectedRevision": main_rev, "transaction": tint("m1", "#f00") }));
     assert_eq!(on_main["applied"], json!(true));
 
+    let (branch_read, err) = call(addr, &sid, "getWebDocument", json!({ "designId": design, "draftId": draft }));
+    assert!(!err && branch_read["revision"] == 1, "{branch_read}");
+    let (branch_export, err) = call(addr, &sid, "exportDesign", json!({ "designId": design, "draftId": draft, "format": "html" }));
+    assert!(!err && branch_export["data"].as_str().is_some_and(|html| html.contains("background:#000")), "{branch_export}");
+    let (main_export, err) = call(addr, &sid, "exportDesign", json!({ "designId": design, "format": "html" }));
+    assert!(!err && main_export["data"].as_str().is_some_and(|html| html.contains("background:#f00")), "{main_export}");
+    let (_, err) = call(addr, &sid, "exportDesign", json!({ "designId": design, "draftId": "missing", "format": "html" }));
+    assert!(err);
+
     let (cmp, _) = call(addr, &sid, "compareBranch", json!({ "designId": design, "draftId": draft }));
     let conflict = format!("node:{frame}:styles.background");
     assert_eq!(cmp["unresolved"], json!([conflict]));
@@ -242,4 +251,86 @@ fn stdio_keeps_one_session_and_answers_line_by_line() {
     assert_eq!(replies[1].pointer("/result/isError"), Some(&json!(false)), "{}", replies[1]);
     let you: Value = serde_json::from_str(replies[2].pointer("/result/content/0/text").and_then(Value::as_str).unwrap_or("{}")).unwrap_or(Value::Null);
     assert_eq!(you["you"], json!("Claude"), "the session from initialize names the agent: {you}");
+}
+
+#[test]
+fn handoff_tokens_verify_typescript_signatures_and_expiry() {
+    use hmac::Mac;
+
+    let secret = "a-test-secret-of-plenty-of-characters";
+    let (token, expires) = crate::handoff::create(secret, "design_1", Some("draft_1")).expect("create token");
+    assert!(expires > sheet_db::now_ms());
+    let claims = crate::handoff::read(secret, &token).expect("read token");
+    assert_eq!(claims.design_id, "design_1");
+    assert_eq!(claims.draft_id.as_deref(), Some("draft_1"));
+    assert!(crate::handoff::read("another-secret-of-enough-length!!", &token).is_none());
+    assert!(crate::handoff::read(secret, &format!("{token}xx")).is_none());
+
+    let sign = |owner, expires_at| {
+        let claims = json!({
+            "designId": "design_1",
+            "userId": owner,
+            "expiresAt": expires_at,
+            "nonce": "d36e8f92-5468-475f-93db-ec14b6c5b8ac",
+        });
+        let payload = sheet_db::b64::encode_url(claims.to_string().as_bytes());
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC key");
+        mac.update(payload.as_bytes());
+        let sig = sheet_db::b64::encode_url(&mac.finalize().into_bytes());
+        format!("{payload}.{sig}")
+    };
+    assert!(crate::handoff::read(secret, &sign("local", expires / 1_000)).is_some());
+    assert!(crate::handoff::read(secret, &sign("local", 1)).is_none());
+    assert!(crate::handoff::read(secret, &sign("someone-else", expires / 1_000)).is_none());
+}
+
+#[test]
+fn handoff_http_serves_only_assets_referenced_by_its_branch() {
+    let dir = tempfile::tempdir().expect("data dir");
+    let path = dir.path().join("sheet.db");
+    let db = sheet_db::Db::open(&path).expect("database");
+    let addr = crate::spawn("127.0.0.1:0", path, crate::Presence::default()).expect("server");
+    let design = db.create("Handed off").expect("design").id;
+    let asset = db.create_asset("Referenced", "image/png", b"asset bytes").expect("asset");
+    let other = db.create_asset("Unreferenced", "image/png", b"private bytes").expect("asset");
+    let branch = db.create_draft(&design, "Branch").expect("branch");
+    let tx: sheet_model::Transaction = serde_json::from_value(json!({
+        "id": "branch-asset", "label": "Insert image", "operations": [{
+            "type": "node.insert", "node": {
+                "id": "photo", "kind": "element", "namespace": "html", "tag": "img",
+                "parentId": null, "order": 1, "attributes": {"src": format!("/api/asset/{asset}")}
+            }
+        }]
+    })).expect("transaction");
+    db.apply_draft_tx(&design, &branch.id, 0, &tx).expect("add branch asset");
+
+    let get = |path: &str| {
+        let mut stream = TcpStream::connect(addr).expect("connect");
+        write!(stream, "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").expect("request");
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).expect("read");
+        raw
+    };
+    assert!(get("/api/handoff/nope.nope").starts_with("HTTP/1.1 404"));
+    assert!(!dir.path().join("handoff.key").exists());
+    let key = crate::handoff::secret(dir.path()).expect("key");
+    assert_eq!(key, crate::handoff::secret(dir.path()).expect("reopen key"));
+
+    let (token, _) = crate::handoff::create(&key, &design, Some(&branch.id)).expect("branch token");
+    let raw = get(&format!("/api/handoff/{token}"));
+    let (head, body) = raw.split_once("\r\n\r\n").expect("headers");
+    assert!(head.starts_with("HTTP/1.1 200"), "{raw}");
+    let payload: Value = serde_json::from_str(body).expect("payload JSON");
+    assert_eq!(payload["schema"], "sheet.design-handoff");
+    assert_eq!(payload["design"]["name"], "Handed off");
+    assert_eq!(payload["design"]["revision"], 1);
+    assert_eq!(payload["assets"].as_array().expect("asset list").len(), 1);
+    assert_eq!(payload["assets"][0]["url"], format!("http://{addr}/api/handoff/{token}/asset/{asset}"));
+
+    let raw = get(&format!("/api/handoff/{token}/asset/{asset}"));
+    assert!(raw.starts_with("HTTP/1.1 200") && raw.ends_with("asset bytes"), "{raw}");
+    assert!(get(&format!("/api/handoff/{token}/asset/{other}")).starts_with("HTTP/1.1 404"));
+
+    let (main, _) = crate::handoff::create(&key, &design, None).expect("main token");
+    assert!(get(&format!("/api/handoff/{main}/asset/{asset}")).starts_with("HTTP/1.1 404"));
 }

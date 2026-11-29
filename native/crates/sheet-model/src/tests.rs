@@ -29,6 +29,20 @@ fn round_trips_the_ts_shape() {
 }
 
 #[test]
+fn html_export_preserves_the_page_stage_color() {
+    let doc = sample();
+    let tx = Transaction::new("Paint stage", vec![Operation::PageSetStage {
+        page_id: None,
+        color: Some("#e2cfac".into()),
+    }]);
+    let doc = doc.apply(&tx).expect("stage change").document;
+    let html = doc.to_page();
+    assert!(html.contains("background:#e2cfac}"));
+    assert!(html.contains("<span>hi</span>"));
+    assert!(!html.contains("data-sheet-node"));
+}
+
+#[test]
 fn rejects_a_missing_parent() {
     let json = r#"{"model":"web","schemaVersion":3,"id":"d","name":"D","nodes":{
       "x":{"kind":"text","id":"x","parentId":"nope","order":1,"text":""}},"roots":[]}"#;

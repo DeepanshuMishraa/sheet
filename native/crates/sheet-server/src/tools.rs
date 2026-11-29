@@ -38,7 +38,7 @@ pub fn app_url(design: &str) -> String {
     format!("sheet://design/{design}")
 }
 
-fn iso(ms: i64) -> String {
+pub fn iso(ms: i64) -> String {
     // RFC 3339 in UTC without a date crate: days from the epoch by the civil-from-days algorithm.
     let secs = ms.div_euclid(1000);
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
@@ -273,31 +273,35 @@ impl Ctx<'_> {
             "getWebDocument" => {
                 let id = str_arg(args, "designId")?;
                 let rec = db.get(id)?;
-                Ok(json!({ "status": "ready", "designId": id, "name": rec.summary.name, "revision": rec.summary.revision, "document": rec.document }))
+                let (document, revision) = match opt_str(args, "draftId") {
+                    Some(draft) => load(db, id, Some(draft))?,
+                    None => (rec.document, rec.summary.revision),
+                };
+                Ok(json!({ "status": "ready", "designId": id, "name": rec.summary.name, "revision": revision, "document": document }))
             }
             "getWebHTML" => {
-                let rec = db.get(str_arg(args, "designId")?)?;
-                Ok(json!({ "revision": rec.summary.revision, "html": rec.document.to_html() }))
+                let (document, revision) = load(db, str_arg(args, "designId")?, opt_str(args, "draftId"))?;
+                Ok(json!({ "revision": revision, "html": document.to_html() }))
             }
             "getWebCSS" => {
-                let rec = db.get(str_arg(args, "designId")?)?;
-                Ok(json!({ "revision": rec.summary.revision, "css": rec.document.to_css() }))
+                let (document, revision) = load(db, str_arg(args, "designId")?, opt_str(args, "draftId"))?;
+                Ok(json!({ "revision": revision, "css": document.to_css() }))
             }
             "applyWebTransaction" => self.apply_web_transaction(args),
             "exportDesign" => {
                 let design = str_arg(args, "designId")?;
-                let rec = db.get(design)?;
-                let base = slug(&rec.document.name);
-                let text = |ext: &str, mime: &str, data: String| json!({ "filename": format!("{base}.{ext}"), "mimeType": mime, "encoding": "utf8", "data": data, "revision": rec.summary.revision });
+                let (document, revision) = load(db, design, opt_str(args, "draftId"))?;
+                let base = slug(&document.name);
+                let text = |ext: &str, mime: &str, data: String| json!({ "filename": format!("{base}.{ext}"), "mimeType": mime, "encoding": "utf8", "data": data, "revision": revision });
                 match str_arg(args, "format")? {
-                    "html" => Ok(text("html", "text/html", rec.document.to_page())),
-                    "json" => Ok(text("json", "application/json", serde_json::to_string_pretty(&rec.document)?)),
+                    "html" => Ok(text("html", "text/html", document.to_page())),
+                    "json" => Ok(text("json", "application/json", serde_json::to_string_pretty(&document)?)),
                     f @ ("png" | "jpg") => {
                         let format = if f == "png" { ImageFormat::Png } else { ImageFormat::Jpeg };
-                        let shot = shoot(db, rec.document, args, format)?;
+                        let shot = shoot(db, document, args, format)?;
                         Ok(json!({
                             "filename": format!("{base}.{f}"), "mimeType": format.mime(), "encoding": "base64",
-                            "data": crate::base64_encode(&shot.bytes), "width": shot.width, "height": shot.height, "revision": rec.summary.revision,
+                            "data": crate::base64_encode(&shot.bytes), "width": shot.width, "height": shot.height, "revision": revision,
                         }))
                     }
                     other => Err(ToolError(format!("`format` must be html, png, jpg or json, not \"{other}\". Nothing was exported."))),
@@ -476,12 +480,13 @@ impl Ctx<'_> {
             }
             "getWebScreenshot" => {
                 let design = str_arg(args, "designId")?;
-                let rec = db.get(design)?;
+                let draft = opt_str(args, "draftId");
+                let (document, revision) = load(db, design, draft)?;
                 let root = opt_str(args, "rootId");
-                let shot = shoot(db, rec.document, args, ImageFormat::Png)?;
+                let shot = shoot(db, document, args, ImageFormat::Png)?;
                 let meta = json!({
-                    "mimeType": "image/png", "width": shot.width, "height": shot.height, "revision": rec.summary.revision,
-                    "target": { "designId": design, "draftId": null, "rootId": root }, "skippedImages": [],
+                    "mimeType": "image/png", "width": shot.width, "height": shot.height, "revision": revision,
+                    "target": { "designId": design, "draftId": draft, "rootId": root }, "skippedImages": [],
                     "openUrl": app_url(design),
                 });
                 Ok(json!({ CONTENT_KEY: [

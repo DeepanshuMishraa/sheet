@@ -514,7 +514,7 @@ impl Db {
 
     pub fn asset(&self, id: &str) -> Result<Option<(String, String)>, DbError> {
         self.conn
-            .query_row("SELECT media_type, data FROM asset WHERE id = ?1", params![id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
+            .query_row("SELECT media_type, data FROM asset WHERE id = ?1 AND user_id = ?2", params![id, LOCAL_USER], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
             .optional()
             .map(|o| o.and_then(|(t, d)| d.map(|d| (t, d))))
             .map_err(sql("read asset"))

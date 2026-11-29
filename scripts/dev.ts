@@ -2,13 +2,13 @@
 import { join } from 'node:path'
 
 /**
- * `bun dev` — the complete local app.
+ * `bun run dev:tauri` starts the legacy desktop app.
  *
- * Starts the local server (oRPC + MCP + SSE on SQLite), waits for `/ready`,
+ * Starts the local API server (oRPC and SSE on SQLite), waits for `/ready`,
  * then opens the desktop window via `tauri dev`. Ctrl-C stops both.
  *
  * Flags:
- *   --server-only   just the local server (API + MCP)
+ *   --server-only   just the local API server
  *   --desktop-only  just the Tauri window (expects a server already up)
  *   --web           the visual canvas in a browser (no Rust toolchain)
  *

@@ -16,6 +16,11 @@ pub fn encode(bytes: &[u8]) -> String {
     out
 }
 
+/// URL-safe, without padding (base64url), as handoff tokens use.
+pub fn encode_url(bytes: &[u8]) -> String {
+    encode(bytes).trim_end_matches('=').replace('+', "-").replace('/', "_")
+}
+
 /// Standard or URL-safe alphabet; whitespace and padding are skipped.
 pub fn decode(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);

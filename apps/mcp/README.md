@@ -1,32 +1,27 @@
 # `@sheet/mcp`
 
-The Sheet local server. One Bun process serves everything over SQLite:
+The local API server for the TypeScript editor.
 
 | Route | Purpose |
 |-------|---------|
 | `POST` `/mcp` | `410`: MCP moved to the native server |
 | `/api/rpc/*` | oRPC router for the desktop editor |
 | `/api/asset/:id` | Image bytes from the asset table |
-| `/api/handoff/:token` | Agent handoff payloads (+ `/asset/:id`) |
 | `/api/canvas-events` | Live canvas/branch/agent events over SSE |
 | `GET` `/ready`, `/health` | Liveness |
 
-MCP is no longer served here. The native server (`native/crates/sheet-server`)
-has every tool over HTTP on `127.0.0.1:4100` and over stdio; see
-`native/README.md`. This process keeps the TS editor's API.
+The native server handles MCP, handoff links, and offscreen image exports.
+See [the native README](../../native/README.md).
 
 ## Run
 
 ```sh
-bun run dev              # server on :4100 (SHEET_MCP_PORT)
+bun run --cwd apps/mcp dev  # from the repository root
 ```
 
-For agents, run the native app or `cargo run -p sheet-server --bin sheet-mcp`
-(`--stdio` for clients that spawn a process).
-
-Environment: `SHEET_SQLITE_PATH` (default `./data/sheet.db`,
-`:memory:` for tests), `SHEET_HANDOFF_SECRET` (handoffs only),
-`REDIS_URL` (optional realtime fan-out).
+Set `SHEET_MCP_PORT` to change the API port (default 4100) or `SHEET_SQLITE_PATH`
+to choose a database (default `./data/sheet.db`). `REDIS_URL` enables optional
+realtime fan-out.
 
 Compile a self-contained sidecar binary for the desktop app:
 
