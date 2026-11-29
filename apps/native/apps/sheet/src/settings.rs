@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::icons::icon;
 use crate::theme::{Accent, Theme, mo, ty};
-use crate::widgets::{Seg, icon_button, kbd, label, modal, primary, secondary, segmented, vibrant};
+use crate::widgets::{Seg, icon_button, kbd, label, modal, primary, secondary, segmented};
 use crate::{App, ThemeChoice};
 
 pub const RELEASES_API: &str = "https://api.github.com/repos/DeepanshuMishraa/sheet/releases/latest";
@@ -190,13 +190,14 @@ fn general(t: &Theme, app: &App) -> El {
             Seg { id: "dark", icon: Some("moon"), label: "Dark".into(), help: None },
         ],
         chosen,
-        |s: &mut App, id| {
+        |s: &mut App, id, tx: &mut rune::Tx| {
             let choice = match id {
                 "light" => ThemeChoice::Light,
                 "dark" => ThemeChoice::Dark,
                 _ => ThemeChoice::System,
             };
             s.set_prefs(|p| p.theme = choice);
+            tx.set_color_scheme(choice.scheme());
         },
     ));
     let mut accents = row().gap(8.0);
@@ -290,7 +291,7 @@ fn about(t: &Theme, app: &App) -> El {
 }
 
 pub fn view(t: &Theme, app: &App, s: &Settings) -> El {
-    let mut nav = col().w(196.0).h_full().gap(2.0).padding(10.0).pt(16.0).border_sides([0.0, 1.0, 0.0, 0.0], t.line);
+    let mut nav = col().w(196.0).h_full().gap(2.0).padding(10.0).pt(16.0).fill(t.background).border_sides([0.0, 1.0, 0.0, 0.0], t.line);
     for (sec, name, glyph) in [(Section::Appearance, "General", "appearance"), (Section::Agents, "Agents", "bot"), (Section::Shortcuts, "Shortcuts", "keyboard"), (Section::Updates, "About", "info")] {
         let on = s.section == sec;
         nav = nav.child(
@@ -318,7 +319,7 @@ pub fn view(t: &Theme, app: &App, s: &Settings) -> El {
         content = content.child(row().w_full().mt(8.0).px(10.0).py(8.0).radius(8.0).fill(t.well).child(label(m.clone(), ty::XS, t.muted_fg).wrap().w_full()));
     }
     let panel = row().w(780.0).h(540.0).fill(t.surface)
-        .child(vibrant(t, nav))
+        .child(nav)
         .child(
             el().grow(1.0).h_full().min_w(0.0)
                 .child(col().key("settings-body").w_full().h_full().scroll(ScrollSpec::default()).child(content))

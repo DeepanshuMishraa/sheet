@@ -115,6 +115,35 @@ impl Theme {
     }
 }
 
+/// Tooltips: a small raised chip in the float colour with an edge, a top highlight and a
+/// soft two-layer shadow, quick to show and quicker along a toolbar.
+pub fn help_look(t: &Theme) -> rune::HelpLook {
+    rune::HelpLook::system(t.dark)
+        .fill(t.float)
+        .ink(t.ink)
+        .ring(1.0, t.edge)
+        .radius(8.0)
+        .padding(8.0, 5.0)
+        .font(ty::SM)
+        .gap(8.0)
+        .delay(0.45)
+        .skip_delay(0.5)
+        .fade(0.14, 0.08, 0.96)
+        .keycaps(t.well, t.muted_fg, ty::MONO_XS, false)
+        .shadows(elevation(t))
+}
+
+/// The lift every floating surface shares: a light catching the top edge, a tight contact
+/// shadow and a wide ambient one.
+pub fn elevation(t: &Theme) -> [rune::Shadow; 3] {
+    let highlight = if t.dark { Color::WHITE.alpha(0.06) } else { Color::WHITE.alpha(0.7) };
+    [
+        rune::Shadow { x: 0.0, y: 1.0, blur: 0.0, spread: 0.0, color: highlight, inset: true },
+        rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: t.shadow, inset: false },
+        rune::Shadow { x: 0.0, y: 10.0, blur: 28.0, spread: -8.0, color: t.shadow.alpha(if t.dark { 0.55 } else { 0.16 }), inset: false },
+    ]
+}
+
 /// The accent hues on offer, as `@sheet/shell/lib/accent` has them. Mono is the default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Accent {
@@ -198,6 +227,9 @@ pub mod mo {
     /// Popovers, menus and dialogs coming in, and going out faster than they came.
     pub const ENTER: Curve = Curve::tween(0.2, OUT);
     pub const EXIT: Curve = Curve::tween(0.13, Easing::EASE_IN);
+    /// Dialogs: a short fade and nothing else, so opening one never feels like a wait.
+    pub const FADE_IN: Curve = Curve::tween(0.12, OUT);
+    pub const FADE_OUT: Curve = Curve::tween(0.08, Easing::EASE_IN);
     /// A pressed button's scale.
     pub const PRESS: f32 = 0.97;
 }

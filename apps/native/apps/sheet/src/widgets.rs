@@ -2,11 +2,11 @@
 //! Every pressable piece scales to 0.97 under the pointer and eases its hover fill; nothing
 //! here animates on a keyboard action.
 
-use rune::{Color, El, TextEdit, TextStyle, Transition, col, el, row, text, text_input};
+use rune::{Color, El, Spring, TextEdit, TextStyle, Transition, Tx, col, el, row, text, text_input};
 
 use crate::App;
 use crate::icons::icon;
-use crate::theme::{Theme, mo, ty};
+use crate::theme::{Theme, elevation, mo, ty};
 
 pub fn label(s: impl Into<String>, style: TextStyle, c: Color) -> El {
     text(s).font(style).color(c)
@@ -69,6 +69,7 @@ pub fn tool(t: &Theme, key: &str, name: &'static str, on: bool) -> El {
         .focusable(true)
         .press_scale(0.94)
         .motion(mo::HOVER)
+        .help_above()
         .child(icon(name, 18.0, if on { t.accent_fg } else { t.ink }))
 }
 
@@ -110,18 +111,21 @@ pub struct Seg {
 
 /// A segmented control: the chosen option sits on a raised pill that slides between options.
 /// `pick` runs with the pressed option's id.
-pub fn segmented(t: &Theme, key: &str, segs: Vec<Seg>, chosen: &str, pick: impl Fn(&mut App, &'static str) + Clone + 'static) -> El {
+pub fn segmented(t: &Theme, key: &str, segs: Vec<Seg>, chosen: &str, pick: impl Fn(&mut App, &'static str, &mut Tx) + Clone + 'static) -> El {
     let mut bar = row().key(key.to_owned()).w_full().h(30.0).padding(2.0).gap(2.0).radius(8.0).fill(t.well);
     for s in segs {
         let on = s.id == chosen;
         let id = s.id;
         let pick = pick.clone();
-        let mut cell = el().grow(1.0).h_full().radius(6.0).center().focusable(true).on_press(move |a: &mut App| pick(a, id));
+        let mut cell = el().grow(1.0).h_full().radius(6.0).center().focusable(true).on_press_tx(move |a: &mut App, tx: &mut Tx| pick(a, id, tx));
         if on {
             // One indicator per control, matched across rebuilds so it glides to the new option.
+            let [highlight, contact, _] = elevation(t);
             cell = cell.child(
-                el().absolute(0.0, 0.0).w_full().h_full().radius(6.0).fill(t.surface_2).border(1.0, t.line)
-                    .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: t.shadow, inset: false })
+                el().absolute(0.0, 0.0).w_full().h_full().radius(6.0).fill(t.surface_2)
+                    .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: t.edge, inset: false })
+                    .box_shadow(highlight)
+                    .box_shadow(contact)
                     .matched(format!("{key}/indicator"))
                     .matched_motion(mo::GLIDE),
             );
@@ -162,26 +166,27 @@ pub fn card(t: &Theme, e: El) -> El {
         .box_shadow(rune::Shadow { x: 0.0, y: 2.0, blur: 8.0, spread: -2.0, color: t.shadow, inset: false })
 }
 
-/// Floating chrome (toolbars, toasts): the float colour, an edge and a lifted shadow.
+/// Floating chrome (toolbars, toasts, dialogs): the float colour, an edge, a lit top edge and
+/// a two-layer lift.
 pub fn floating(t: &Theme, e: El) -> El {
+    let [highlight, contact, ambient] = elevation(t);
     e.fill(t.float)
         .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: t.edge, inset: false })
-        .box_shadow(rune::Shadow { x: 0.0, y: 8.0, blur: 24.0, spread: -6.0, color: t.shadow, inset: false })
+        .box_shadow(highlight)
+        .box_shadow(contact)
+        .box_shadow(ambient)
 }
 
-/// A dialog over a dimmed window: fades and scales in from 0.96, out a little faster.
-/// A press on the backdrop runs `dismiss`.
+/// A dialog over a dimmed window. The backdrop and the dialog fade together, once, and the
+/// layout lands at once: nothing slides or grows into place. A press on the backdrop runs
+/// `dismiss`.
 pub fn modal(t: &Theme, key: &str, panel: El, dismiss: impl Fn(&mut App) + 'static) -> El {
     el().key(format!("{key}/backdrop")).absolute(0.0, 0.0).w_full().h_full().fill(Color::BLACK.alpha(if t.dark { 0.45 } else { 0.25 })).center()
+        .motion(Spring::NONE)
         .transition(Transition::opacity())
-        .transition_motion(mo::ENTER, mo::EXIT)
+        .transition_motion(mo::FADE_IN, mo::FADE_OUT)
         .on_press(dismiss)
-        .child(
-            floating(t, panel.key(key.to_owned()).radius(12.0).clip_rounded(12.0))
-                .on_press(|_: &mut App| {})
-                .transition(Transition::scale(0.96).combined(Transition::opacity()))
-                .transition_motion(mo::ENTER, mo::EXIT),
-        )
+        .child(floating(t, panel.key(key.to_owned()).radius(12.0).clip_rounded(12.0)).on_press(|_: &mut App| {}))
 }
 
 /// A notice at the bottom of the canvas that rises in; `close` dismisses it.

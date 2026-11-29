@@ -369,7 +369,7 @@ fn left_panel(t: &Theme, ed: &Editor) -> El {
         LeftTab::Icons => "icons",
         LeftTab::Shaders => "shaders",
     };
-    let tabs = segmented(t, "left-tabs", segs, chosen, |s: &mut App, id| {
+    let tabs = segmented(t, "left-tabs", segs, chosen, |s: &mut App, id, _| {
         let tab = match id {
             "assets" => LeftTab::Assets,
             "icons" => LeftTab::Icons,
@@ -551,7 +551,7 @@ fn right_panel(t: &Theme, ed: &Editor) -> El {
         RightTab::History => "history",
         RightTab::Export => "export",
     };
-    let tabs = segmented(t, "right-tabs", segs, chosen, |s: &mut App, id| {
+    let tabs = segmented(t, "right-tabs", segs, chosen, |s: &mut App, id, _| {
         let tab = match id {
             "comments" => RightTab::Comments,
             "history" => RightTab::History,
@@ -572,10 +572,12 @@ fn right_panel(t: &Theme, ed: &Editor) -> El {
 // ---------------------------------------------------------------------------------------------
 // The canvas card: toolbar, zoom, notices
 
+/// The frame sizes the `#` tool offers. Item ids must be unique across submenus (Rune refuses
+/// to open a menu with a repeated id), so the two shortcuts at the top get their own prefix.
 fn frame_menu() -> PopupMenu {
     let mut m = PopupMenu::new()
-        .item(PopupItem::new("frame:Desktop", "Desktop  1440 × 900"))
-        .item(PopupItem::new("frame:iPhone 16", "iPhone 16  393 × 852"))
+        .item(PopupItem::new("quick:Desktop", "Desktop  1440 × 900"))
+        .item(PopupItem::new("quick:iPhone 16", "iPhone 16  393 × 852"))
         .separator();
     for g in sheet_model::frames::FRAME_PRESET_GROUPS {
         let mut sub = PopupMenu::new();
@@ -700,7 +702,7 @@ impl App {
 
     pub fn open_frame_menu(&mut self, tx: &mut Tx) {
         tx.popup_menu(frame_menu(), "tool/frame", |s: &mut App, picked, _| {
-            let Some(name) = picked.and_then(|p| p.strip_prefix("frame:")) else { return };
+            let Some(name) = picked.and_then(|p| p.strip_prefix("frame:").or_else(|| p.strip_prefix("quick:"))) else { return };
             let found = sheet_model::frames::find_preset(name).map(|p| (p.width as f32, p.height as f32, p.name));
             let (w, h, n) = found.unwrap_or((1440.0, 900.0, "Desktop"));
             s.with_editor(|e, db| e.add_frame(db, w, h, n));
@@ -1058,8 +1060,11 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
     });
     let world = el().key("camera").absolute(0.0, 0.0).live_offset(&ed.live_pan).live_scale(&ed.live_zoom).origin(0.0, 0.0).child(world);
 
+    // Nothing on the canvas springs: the outlines, handles and labels are rebuilt at each
+    // zoom step and must land with the content, not glide after it.
     el()
         .key("canvas")
+        .motion(rune::Spring::NONE)
         .cursor(if ed.tool == Tool::Hand { if matches!(ed.gesture, Gesture::Panning { .. }) { Cursor::Grabbing } else { Cursor::Grab } } else { Cursor::Default })
         .grow(1.0)
         .h_full()
@@ -1186,5 +1191,30 @@ impl Keys for PopupItem {
             Ok(s) => self.key_equivalent(s),
             Err(_) => self,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{PopupEntry, PopupMenu};
+
+    fn ids(m: &PopupMenu, out: &mut Vec<String>) {
+        for e in m.entries() {
+            match e {
+                PopupEntry::Item(i) => out.push(i.id().to_owned()),
+                PopupEntry::Submenu { menu, .. } => ids(menu, out),
+                _ => {}
+            }
+        }
+    }
+
+    /// Rune will not open a menu with a repeated id, which left the `#` tool doing nothing.
+    #[test]
+    fn frame_menu_ids_are_unique() {
+        let mut all = Vec::new();
+        ids(&super::frame_menu(), &mut all);
+        let mut seen = std::collections::HashSet::new();
+        let repeats: Vec<&String> = all.iter().filter(|id| !seen.insert(id.as_str())).collect();
+        assert!(repeats.is_empty(), "repeated frame menu ids: {repeats:?}");
     }
 }

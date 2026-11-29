@@ -169,8 +169,8 @@ fn tile(t: &Theme, home: &Home, d: &DesignSummary, p: Option<&Rc<Preview>>, arch
         .motion(mo::HOVER)
         .press_scale(0.985)
         .focusable(true)
-        .help(if archived { "Restore to open it" } else { "Double-click to open" })
-        .on_double_press(move |s: &mut App| {
+        .help(if archived { "Restore to open it" } else { "Open" })
+        .on_press(move |s: &mut App| {
             if !archived {
                 s.open(&id_open);
             }
@@ -217,7 +217,7 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
             Seg { id: "archived", icon: Some("archive"), label: "Archived".into(), help: None },
         ],
         if archived { "archived" } else { "files" },
-        |s: &mut App, id| s.show_listing(if id == "archived" { Listing::Archived } else { Listing::Active }),
+        |s: &mut App, id, _| s.show_listing(if id == "archived" { Listing::Archived } else { Listing::Active }),
     ));
     let bar = row().w_full().h(48.0).pl(leading.max(12.0) + 8.0).pr(12.0).items_center().gap(10.0).window_drag()
         .child(tabs)

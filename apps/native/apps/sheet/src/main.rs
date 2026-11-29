@@ -33,6 +33,17 @@ pub enum ThemeChoice {
     Dark,
 }
 
+impl ThemeChoice {
+    /// The window appearance that matches: the macOS materials behind the panels follow it.
+    pub fn scheme(self) -> rune::ColorScheme {
+        match self {
+            ThemeChoice::System => rune::ColorScheme::System,
+            ThemeChoice::Light => rune::ColorScheme::Light,
+            ThemeChoice::Dark => rune::ColorScheme::Dark,
+        }
+    }
+}
+
 pub struct App {
     pub db: Result<Db, String>,
     /// Agents' presence, shared with the MCP server threads.
@@ -326,6 +337,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
 }
 
 fn view(s: &App, cx: &mut Cx<App>) -> El {
+    cx.help_look(theme::help_look(&s.theme(cx)));
     let screen = match &s.screen {
         Screen::Home(h) => home::view(s, h, cx),
         Screen::Editor(e) => editor_view::view(s, e, cx),
@@ -472,7 +484,8 @@ fn main() {
         ..AppSpec::new("Sheet", (1440.0, 900.0), App::init, view)
     };
     // The view draws the titlebar (traffic lights over it on macOS); panels sit on the
-    // window's vibrancy there, Mica on Windows 11, compositor blur on Wayland.
+    // window's vibrancy there, Mica on Windows 11, compositor blur on Wayland. macOS draws its
+    // materials only in a transparent window.
     let backdrop = if cfg!(target_os = "windows") {
         rune::WindowBackdrop::Mica
     } else if cfg!(target_os = "linux") {
@@ -480,5 +493,11 @@ fn main() {
     } else {
         rune::WindowBackdrop::None
     };
-    rune::App::new(spec).titlebar(rune::Titlebar::new(48.0).traffic_lights(18.0, 17.0)).window_backdrop(backdrop).run();
+    let options = rune::WindowOptions { transparent: cfg!(target_os = "macos"), ..Default::default() };
+    rune::App::new(spec)
+        .window_options(options)
+        .color_scheme(settings::Prefs::load().theme.scheme())
+        .titlebar(rune::Titlebar::new(48.0).traffic_lights(18.0, 17.0))
+        .window_backdrop(backdrop)
+        .run();
 }
