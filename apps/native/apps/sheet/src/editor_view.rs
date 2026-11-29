@@ -211,9 +211,7 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
     let caret = if has_kids {
         let caret_id = id.clone();
         el().size(16.0, 20.0).center().child(chevron(open, t.muted_fg)).on_press(move |s: &mut App| {
-            if let Some(e) = s.editor_mut() {
-                e.toggle_collapsed(&caret_id);
-            }
+            s.with_editor(|e, db| e.toggle_collapsed(db, &caret_id));
         })
     } else {
         el().w(16.0)
@@ -1077,6 +1075,7 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
                 if !e.fitted {
                     e.fit();
                 }
+                e.sync_shaders();
             }
         })
         .on_wheel(|s: &mut App, e: WheelEvent, tx: &mut Tx| {
@@ -1108,12 +1107,19 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
         })
         .on_pointer_move_local(|s: &mut App, p, tx: &mut Tx| {
             let Some(ed) = s.editor_mut() else { return };
+            // During a drag the drag handler owns the frame; this event changes nothing, and
+            // without `live_only` every pointer move would rebuild the whole view.
             if !ed.gesture.is_idle() {
+                tx.live_only();
                 return;
             }
             // The pen shows the segment it would add next, following the pointer.
             if ed.tool == Tool::Pen {
-                ed.pen_hover = (!ed.pen.is_empty()).then(|| ed.to_page([p.x, p.y]));
+                let hover = (!ed.pen.is_empty()).then(|| ed.to_page([p.x, p.y]));
+                if hover == ed.pen_hover {
+                    tx.live_only();
+                }
+                ed.pen_hover = hover;
                 return;
             }
             let hit = ed.hit(ed.to_page([p.x, p.y])).map(|h| ed.pick(&h));

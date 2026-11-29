@@ -129,6 +129,7 @@ CREATE INDEX IF NOT EXISTS `canvas_transaction_target_revision_idx` ON `canvas_t
 CREATE TABLE IF NOT EXISTS `asset` (`id` text PRIMARY KEY NOT NULL, `user_id` text NOT NULL, `name` text NOT NULL, `media_type` text NOT NULL, `size` integer NOT NULL, `storage_key` text, `data` text, `created_at` integer NOT NULL, FOREIGN KEY (`user_id`) REFERENCES `user`(`id`) ON UPDATE no action ON DELETE cascade);
 CREATE TABLE IF NOT EXISTS `user_preferences` (`user_id` text PRIMARY KEY NOT NULL, `shortcuts` text NOT NULL, `updated_at` integer NOT NULL, FOREIGN KEY (`user_id`) REFERENCES `user`(`id`) ON UPDATE no action ON DELETE cascade);
 CREATE TABLE IF NOT EXISTS `design_comment` (`id` text NOT NULL, `design_id` text NOT NULL, `user_id` text NOT NULL, `node_id` text NOT NULL, `node_label` text NOT NULL, `body` text NOT NULL, `author` text DEFAULT 'user' NOT NULL, `resolved_at` integer, `created_at` integer NOT NULL, `updated_at` integer NOT NULL, PRIMARY KEY(`id`, `user_id`), FOREIGN KEY (`design_id`,`user_id`) REFERENCES `design`(`id`,`user_id`) ON UPDATE no action ON DELETE cascade);
+CREATE TABLE IF NOT EXISTS `design_layer_state` (`design_id` text NOT NULL, `user_id` text NOT NULL, `collapsed` text NOT NULL, `updated_at` integer NOT NULL, PRIMARY KEY(`design_id`, `user_id`), FOREIGN KEY (`design_id`,`user_id`) REFERENCES `design`(`id`,`user_id`) ON UPDATE no action ON DELETE cascade);
 "#;
 
 /// Where the desktop app keeps its file: `SHEET_DATA_DIR`, else the OS app-data folder.
@@ -412,6 +413,29 @@ impl Db {
         Ok(())
     }
 
+    /// The layers folded shut in the editor's layers panel for `design`; empty when none were saved.
+    pub fn collapsed_layers(&self, design: &str) -> Result<Vec<String>, DbError> {
+        let json: Option<String> = self
+            .conn
+            .query_row("SELECT collapsed FROM design_layer_state WHERE design_id = ?1 AND user_id = ?2", params![design, LOCAL_USER], |r| r.get(0))
+            .optional()
+            .map_err(sql("read collapsed layers"))?;
+        // A row that no longer parses is treated as nothing folded; the next save rewrites it.
+        Ok(json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default())
+    }
+
+    /// Remembers which layers are folded shut for `design`, replacing what was saved before.
+    pub fn set_collapsed_layers(&self, design: &str, ids: &[String]) -> Result<(), DbError> {
+        let json = serde_json::to_string(ids).map_err(|e| DbError::Invalid(format!("The folded layers could not be encoded ({e}); the layers panel keeps them until the design closes.")))?;
+        self.conn
+            .execute(
+                "INSERT INTO design_layer_state (design_id, user_id, collapsed, updated_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(design_id, user_id) DO UPDATE SET collapsed = excluded.collapsed, updated_at = excluded.updated_at",
+                params![design, LOCAL_USER, json, now_ms()],
+            )
+            .map_err(sql("save collapsed layers"))?;
+        Ok(())
+    }
+
     pub fn version_document(&self, version: &str) -> Result<Document, DbError> {
         let json: Option<Option<String>> = self
             .conn
@@ -544,6 +568,16 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collapsed_layers_are_remembered_per_design() {
+        let Ok(db) = Db::in_memory() else { panic!("db opens") };
+        let Ok(d) = db.create("Card") else { panic!("create") };
+        assert_eq!(db.collapsed_layers(&d.id).ok(), Some(Vec::new()));
+        assert!(db.set_collapsed_layers(&d.id, &["a".into(), "b".into()]).is_ok());
+        assert!(db.set_collapsed_layers(&d.id, &["b".into()]).is_ok());
+        assert_eq!(db.collapsed_layers(&d.id).ok(), Some(vec!["b".to_owned()]));
+    }
 
     #[test]
     fn create_save_conflict_archive_delete() {

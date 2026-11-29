@@ -138,6 +138,11 @@ pub struct Editor {
     pub export_selection: bool,
     /// Text being edited in place on the canvas.
     pub canvas_text: Option<CanvasText>,
+    /// What the shader player was last told (layout version, gallery open, each box's scale and
+    /// stillness); `sync_shaders` skips repeats. `None` makes the next call send it again.
+    pub shader_plan: Option<(u64, bool, Vec<(f32, bool)>)>,
+    /// The page's shader boxes (id, page rect, shader, params) for a layout version.
+    pub shader_boxes: (u64, Vec<(NodeId, [f32; 4], &'static sheet_shaders::Shader, sheet_shaders::Params)>),
     pub review: Option<Review>,
     /// Where a dragged layer would land: the row under the pointer and the zone, or `None` with
     /// the pointer past the last row (the page's top level).
@@ -413,6 +418,8 @@ impl Editor {
             export_scale: 2.0,
             export_selection: false,
             canvas_text: None,
+            shader_plan: None,
+            shader_boxes: (0, Vec::new()),
             review: None,
             layer_drop: None,
             page_edit: None,
@@ -441,12 +448,46 @@ impl Editor {
 
     /// Tells the player which shaders are on screen: every shader box on the page, and the
     /// gallery's tiles while the Shaders tab is open.
+    ///
+    /// Each box draws at the resolution the camera shows it (a power-of-two step of the zoom,
+    /// at most 2 device pixels per px). Boxes off screen hold a still frame. The moving ones
+    /// share a pixel budget per frame, so a page of large shaders can't saturate the GPU and
+    /// starve the canvas. Cheap to call on every camera move: the player is only told when
+    /// the plan changes.
     pub fn sync_shaders(&mut self) {
+        /// Device pixels the moving shaders may draw per frame, together.
+        const MOVING_BUDGET: f32 = 2.5e6;
+        let zoom_scale = (2.0 * self.zoom).log2().ceil().exp2().clamp(0.25, 2.0);
+        let [_, _, vw, vh] = self.viewport;
+        let view = (vw > 0.0 && vh > 0.0).then(|| {
+            let [x0, y0] = self.to_page([0.0, 0.0]);
+            let [x1, y1] = self.to_page([vw, vh]);
+            // A quarter screen of margin, so a box starts moving before it scrolls in.
+            let (mx, my) = ((x1 - x0) * 0.25, (y1 - y0) * 0.25);
+            [x0 - mx, y0 - my, x1 + mx, y1 + my]
+        });
+        // The shader boxes change only with the layout; the camera moves far more often.
+        if self.shader_boxes.0 != self.version {
+            let mut boxes = Vec::new();
+            for b in self.layout.boxes.iter().filter(|b| !b.anonymous) {
+                let Some(id) = self.styled.nodes[b.styled].node_id() else { continue };
+                if let Some((shader, params)) = sheet_shaders::info(self.doc.nodes.get(id)) {
+                    boxes.push((id.to_owned(), b.rect, shader, params));
+                }
+            }
+            self.shader_boxes = (self.version, boxes);
+        }
         let mut jobs = Vec::new();
-        for b in self.layout.boxes.iter().filter(|b| !b.anonymous) {
-            let Some(id) = self.styled.nodes[b.styled].node_id() else { continue };
-            if let Some((shader, params)) = sheet_shaders::info(self.doc.nodes.get(id)) {
-                jobs.push(sheet_shaders::Job { key: id.to_owned(), shader, params, size: (b.rect[2], b.rect[3]), scale: 2.0, still: false });
+        for (id, [x, y, w, h], shader, params) in &self.shader_boxes.1 {
+            let on_screen = view.is_none_or(|[x0, y0, x1, y1]| x + w >= x0 && *x <= x1 && y + h >= y0 && *y <= y1);
+            jobs.push(sheet_shaders::Job { key: id.clone(), shader, params: params.clone(), size: (*w, *h), scale: zoom_scale, still: !on_screen });
+        }
+        let moving: f32 = jobs.iter().filter(|j| !j.still).map(|j| j.size.0 * j.size.1 * j.scale * j.scale).sum();
+        if moving > MOVING_BUDGET {
+            // Snap the shared factor to eighths so small layout changes don't redraw everything.
+            let factor = ((MOVING_BUDGET / moving).sqrt() * 8.0).floor().max(1.0) / 8.0;
+            for j in jobs.iter_mut().filter(|j| !j.still) {
+                j.scale = (j.scale * factor).max(0.25);
             }
         }
         if self.left == LeftTab::Shaders {
@@ -454,6 +495,12 @@ impl Editor {
                 jobs.push(sheet_shaders::Job { key: format!("gallery/{}", shader.name), shader, params: shader.defaults(), size: GALLERY_TILE, scale: 2.0, still: false });
             }
         }
+        // Keys, sizes and params follow the layout version; the camera only moves scale and still.
+        let plan = (self.version, self.left == LeftTab::Shaders, jobs.iter().map(|j| (j.scale, j.still)).collect());
+        if self.shader_plan.as_ref() == Some(&plan) {
+            return;
+        }
+        self.shader_plan = Some(plan);
         self.shader_frames = sheet_render::Frames(self.player.set_jobs(jobs));
     }
 
@@ -712,13 +759,30 @@ impl Editor {
         self.rows_gen += 1;
     }
 
-    /// Folds or unfolds a layer in the layers panel.
-    pub fn toggle_collapsed(&mut self, id: &str) {
+    /// Folds or unfolds a layer in the layers panel, and remembers it for the next open.
+    pub fn toggle_collapsed(&mut self, db: &Db, id: &str) {
         if !self.collapsed.remove(id) {
             self.collapsed.insert(id.to_owned());
         }
         self.rows = Rc::new(self.layer_rows());
         self.rows_gen += 1;
+        let mut ids: Vec<String> = self.collapsed.iter().filter(|n| self.doc.nodes.contains_key(*n)).cloned().collect();
+        ids.sort();
+        if let Err(e) = db.set_collapsed_layers(&self.design.id, &ids) {
+            self.status = Some(format!("The folded layers could not be remembered ({e}); they stay folded until the design closes."));
+        }
+    }
+
+    /// Restores the layers folded shut when this design was last open.
+    pub fn load_collapsed(&mut self, db: &Db) {
+        match db.collapsed_layers(&self.design.id) {
+            Ok(ids) => {
+                self.collapsed = ids.into_iter().collect();
+                self.rows = Rc::new(self.layer_rows());
+                self.rows_gen += 1;
+            }
+            Err(e) => self.status = Some(format!("The folded layers could not be read ({e}); every layer starts open.")),
+        }
     }
 
     pub fn set_page(&mut self, page: PageId) {
@@ -734,6 +798,8 @@ impl Editor {
         self.zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         self.live_pan.set(self.pan);
         self.live_zoom.set(self.zoom);
+        // Shaders follow the camera: sharper when zoomed in, still once off screen.
+        self.sync_shaders();
     }
 
     /// Canvas-local point → page point.
@@ -1207,16 +1273,24 @@ impl Editor {
         self.transact(db, Transaction::new("Clear override", vec![Operation::InstanceClearOverride { instance_id: b.instance, id }]));
     }
 
-    /// Makes a component from the selected element: its subtree, copied as the template.
+    /// Makes a component from the selected element: its subtree, copied as the template, and
+    /// the element itself replaced in place by the component's first instance (one undo step
+    /// for the swap, one for its position).
     pub fn define_component(&mut self, db: &Db) {
         let Some(id) = self.selected.clone() else {
             self.status = Some("Select an element to make a component from it.".into());
             return;
         };
-        if !matches!(self.doc.nodes.get(&id), Some(Node::Element(_))) {
+        let Some(Node::Element(original)) = self.doc.nodes.get(&id) else {
             self.status = Some("Select an element, not text, to make a component from it.".into());
             return;
+        };
+        if self.page.as_deref() == Some(id.as_str()) {
+            self.status = Some("A page can't become a component; select a frame or layer on it instead.".into());
+            return;
         }
+        let (parent, order) = (original.parent_id.clone(), original.order);
+        let place: BTreeMap<String, Option<String>> = ["position", "left", "top"].into_iter().filter_map(|k| original.styles.get(k).map(|v| (k.to_owned(), Some(v.clone())))).collect();
         let index = self.doc.index();
         let mut ids = vec![id.clone()];
         ids.extend(self.doc.descendants(&index, &id));
@@ -1252,16 +1326,36 @@ impl Editor {
             })
             .collect();
         let name = self.doc.layer_name(&id);
-        self.define(db, name, fresh[&id].clone(), template);
+        let (component, define) = Self::define_op(&name, fresh[&id].clone(), template);
+        let instance = sheet_model::new_id("instance");
+        self.transact(
+            db,
+            Transaction::new(
+                format!("Make {name} a component"),
+                vec![define, Operation::NodeDelete { id }, Operation::InstanceCreate { id: Some(instance.clone()), component_id: component, parent_id: parent, order }],
+            ),
+        );
+        let Some(root) = self.doc.instances.get(&instance).map(|i| i.root_id.clone()) else { return };
+        // The template keeps no position; the instance takes the element's, as an override.
+        if !place.is_empty() {
+            self.patch_styles(db, &root, place, "Place instance");
+        }
+        self.select(Some(root));
+    }
+
+    /// The operation defining component `name` from `template` (rooted at `root`, off every
+    /// page), with the new component's id.
+    fn define_op(name: &str, root: NodeId, template: Vec<Node>) -> (String, Operation) {
+        let sheet = sheet_model::StyleSheet { id: sheet_model::new_id("stylesheet"), name: format!("component:{name}"), order: 1024.0, rules: Default::default(), rule_order: Vec::new() };
+        let component = sheet_model::Component { id: sheet_model::new_id("component"), name: name.to_owned(), template_root_ids: vec![root], stylesheet_id: Some(sheet.id.clone()), description: None };
+        (component.id.clone(), Operation::ComponentDefine { component, template, stylesheet: Some(sheet) })
     }
 
     /// Defines component `name` from `template`, a subtree rooted at `root` off every page.
     fn define(&mut self, db: &Db, name: String, root: NodeId, template: Vec<Node>) -> Option<String> {
-        let sheet = sheet_model::StyleSheet { id: sheet_model::new_id("stylesheet"), name: format!("component:{name}"), order: 1024.0, rules: Default::default(), rule_order: Vec::new() };
-        let component = sheet_model::Component { id: sheet_model::new_id("component"), name: name.clone(), template_root_ids: vec![root], stylesheet_id: Some(sheet.id.clone()), description: None };
-        let id = component.id.clone();
+        let (id, op) = Self::define_op(&name, root, template);
         let before = self.doc.components.len();
-        self.transact(db, Transaction::new(format!("Define {name}"), vec![Operation::ComponentDefine { component, template, stylesheet: Some(sheet) }]));
+        self.transact(db, Transaction::new(format!("Define {name}"), vec![op]));
         (self.doc.components.len() > before).then_some(id)
     }
 
@@ -2217,9 +2311,23 @@ mod tests {
         let (db, mut ed) = editor();
         ed.add_frame(&db, 200.0, 100.0, "Card");
         let frame = ed.selected.clone().unwrap_or_default();
+        let at = (style(&ed, &frame, "left"), style(&ed, &frame, "top"));
         ed.define_component(&db);
         assert_eq!(ed.doc.components.len(), 1, "{:?}", ed.status);
-        assert_eq!(ed.doc.roots, vec![frame.clone()], "the template stays off the page");
+        // The frame became the first instance, in its place and at its position.
+        let first = ed.selected.clone().unwrap_or_default();
+        assert_eq!(ed.doc.roots, vec![first.clone()], "the template stays off the page; the instance replaces the frame");
+        assert!(ed.doc.instance_rooted_at(&first).is_some());
+        assert_eq!((style(&ed, &first, "left"), style(&ed, &first, "top")), at);
+        ed.undo(&db);
+        ed.undo(&db);
+        assert_eq!(ed.doc.roots, vec![frame.clone()], "undo brings the frame back");
+        assert!(ed.doc.components.is_empty() && ed.doc.instances.is_empty());
+        ed.redo(&db);
+        ed.redo(&db);
+        assert_eq!(ed.doc.instances.len(), 1);
+        let first = ed.doc.instances.values().next().map(|i| i.id.clone()).unwrap_or_default();
+        ed.transact(&db, Transaction::new("Remove first", vec![Operation::InstanceDelete { id: first }]));
         let comp = ed.doc.components.keys().next().cloned().unwrap_or_default();
         ed.select(None);
         ed.insert_instance(&db, &comp);
@@ -2232,6 +2340,36 @@ mod tests {
         assert!(ed.doc.instances.is_empty());
         ed.undo(&db);
         assert_eq!(ed.doc.instances.len(), 1);
+    }
+
+    #[test]
+    fn shaders_draw_at_the_cameras_resolution_and_hold_still_off_screen() {
+        let (db, mut ed) = editor();
+        ed.viewport = [0.0, 0.0, 800.0, 600.0];
+        let Some(name) = sheet_shaders::all().first().map(|s| s.name.clone()) else { panic!("a shader") };
+        ed.insert_shader(&db, &name);
+        let plan = |ed: &Editor| ed.shader_plan.as_ref().map(|p| p.2.clone()).unwrap_or_default();
+        ed.set_camera([0.0, 0.0], 1.0);
+        assert_eq!(plan(&ed).len(), 1, "{:?}", ed.status);
+        let full = plan(&ed)[0].0;
+        ed.set_camera([0.0, 0.0], 0.25);
+        assert!(plan(&ed)[0].0 < full, "zoomed out draws fewer pixels");
+        ed.set_camera([-1.0e6, -1.0e6], 1.0);
+        assert!(plan(&ed)[0].1, "off screen holds a still frame");
+    }
+
+    #[test]
+    fn folded_layers_stay_folded_when_the_design_opens_again() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 200.0, 100.0, "Card");
+        let frame = ed.selected.clone().unwrap_or_default();
+        ed.toggle_collapsed(&db, &frame);
+        let Ok(rec) = db.get(&ed.design.id) else { panic!("get") };
+        let mut again = Editor::open(rec.summary, rec.document, sheet_shaders::Player::spawn(), sheet_render::Images::default());
+        again.load_collapsed(&db);
+        assert!(again.collapsed.contains(&frame));
+        again.toggle_collapsed(&db, &frame);
+        assert_eq!(db.collapsed_layers(&ed.design.id).ok(), Some(Vec::new()));
     }
 
     #[test]

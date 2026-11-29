@@ -228,6 +228,8 @@ impl App {
                 let mut ed = background.remove(k);
                 // It missed agents' writes and its shaders while it was behind.
                 ed.reload(db);
+                // The player drew another screen meanwhile: hand it this one's plan again.
+                ed.shader_plan = None;
                 ed.sync_shaders();
                 ed.refresh_comments(db);
                 Ok(ed)
@@ -239,6 +241,7 @@ impl App {
                 ed.refresh_branches(db);
                 ed.refresh_comments(db);
                 ed.refresh_versions(db);
+                ed.load_collapsed(db);
                 Box::new(ed)
             }),
         };
