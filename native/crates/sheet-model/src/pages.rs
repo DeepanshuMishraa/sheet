@@ -65,3 +65,58 @@ impl Document {
         }
     }
 }
+
+/// Where a layer dropped on another row goes: before it, inside it (last child), or after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropZone {
+    Before,
+    Inside,
+    After,
+}
+
+impl Document {
+    /// The parent and order a layer dragged onto `target` takes, as the TS `planLayerMove`
+    /// decides it. `None` for the target drops it at the end of `page`'s top level. Refuses
+    /// (returns `None`) a drop onto itself, into its own subtree, or of a page node.
+    pub fn plan_layer_move(&self, id: &str, target: Option<(&str, DropZone)>, page: &PageId) -> Option<(Option<NodeId>, f64)> {
+        self.nodes.get(id)?;
+        if self.is_page_node(id) {
+            return None;
+        }
+        let Some((target, zone)) = target else {
+            let parent = page.clone();
+            let order = self.ordered_children(parent.as_deref()).into_iter().filter(|n| n.id() != id).map(Node::order).fold(0.0, f64::max) + 1024.0;
+            return Some((parent, order));
+        };
+        // The target, or any of its ancestors, being `id` makes a cycle.
+        let mut cur = Some(target);
+        while let Some(c) = cur {
+            if c == id {
+                return None;
+            }
+            cur = self.nodes.get(c).and_then(Node::parent_id);
+        }
+        let t = self.nodes.get(target)?;
+        if zone == DropZone::Inside || self.is_page_node(target) {
+            if !matches!(t, Node::Element(_)) {
+                return None;
+            }
+            let order = self.ordered_children(Some(target)).into_iter().filter(|n| n.id() != id).map(Node::order).fold(0.0, f64::max) + 1024.0;
+            return Some((Some(target.to_owned()), order));
+        }
+        let parent = t.parent_id().map(str::to_owned);
+        let sibs: Vec<f64> = self.ordered_children(parent.as_deref()).into_iter().filter(|n| n.id() != id).map(Node::order).collect();
+        let at = t.order();
+        let order = match zone {
+            DropZone::Before => match sibs.iter().rev().find(|o| **o < at) {
+                Some(prev) => (prev + at) / 2.0,
+                None => at - 1024.0,
+            },
+            _ => match sibs.iter().find(|o| **o > at) {
+                Some(next) => (at + next) / 2.0,
+                None => at + 1024.0,
+            },
+        };
+        Some((parent, order))
+    }
+}

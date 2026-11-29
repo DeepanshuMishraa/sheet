@@ -37,16 +37,40 @@ fn top_bar(t: &Theme, ed: &Editor) -> El {
     for page in ed.doc.pages() {
         let on = page.id == ed.page;
         let id = page.id.clone();
+        let key = format!("page/{}", page.id.as_deref().unwrap_or("main"));
+        if let Some((editing, edit)) = &ed.page_edit
+            && *editing == page.id
+        {
+            pages = pages.child(el().w(140.0).child(field_input(
+                t,
+                text_input(edit, ty::SM)
+                    .key(format!("{key}/name"))
+                    .w_full()
+                    .color(t.ink)
+                    .on_edit(|s: &mut App| s.editor_edit(|e| e.page_edit.as_mut().map(|(_, edit)| edit)))
+                    .on_submit(|s: &mut App, _tx| s.with_editor(|e, db| e.rename_page(db))),
+                &format!("{key}/name"),
+            )));
+            continue;
+        }
+        let rename_id = page.id.clone();
+        let name = page.name.clone();
         pages = pages.child(
-            ghost(t, &format!("page/{}", page.id.as_deref().unwrap_or("main")), page.name.clone())
+            ghost(t, &key, page.name.clone())
                 .fill(if on { t.hover } else { Color::TRANSPARENT })
                 .on_press(move |s: &mut App| {
                     if let Some(e) = s.editor_mut() {
                         e.set_page(id.clone());
                     }
+                })
+                .on_double_press(move |s: &mut App| {
+                    if let Some(e) = s.editor_mut() {
+                        e.page_edit = Some((rename_id.clone(), rune::TextEdit::new(name.clone())));
+                    }
                 }),
         );
     }
+    pages = pages.child(ghost(t, "page/new", "+").help("Add a page").on_press(|s: &mut App| s.with_editor(|e, db| e.add_page(db))));
     // Main and each open branch; the one being edited is filled.
     let mut branches = row().gap(2.0).items_center().px(3.0).py(3.0).radius(9.0).fill(t.well);
     let on_main = ed.branch.is_none();
@@ -134,15 +158,30 @@ fn top_bar(t: &Theme, ed: &Editor) -> El {
                 e.fit();
             }
         }))
-        .child(primary(t, "frame", "Frame").on_press(|s: &mut App| s.with_editor(|e, db| e.add_frame(db, 1440.0, 900.0, "Desktop"))))
+        .child(primary(t, "frame", "Frame").help("Pick a frame size").on_press(|s: &mut App| {
+            if let Some(e) = s.editor_mut() {
+                let next = if e.left == LeftTab::Frames { LeftTab::Layers } else { LeftTab::Frames };
+                e.set_left(next);
+            }
+        }))
 }
 
-fn layer_row(t: &Theme, ed: &Editor, index: &sheet_model::Index, id: &NodeId, depth: usize, out: &mut Vec<El>) {
-    let Some(node) = ed.doc.nodes.get(id) else { return };
+const LAYER_ROW: f32 = 28.0;
+
+/// The zone of a row a pointer `y` points into its height falls in.
+fn drop_zone(frac: f32, can_nest: bool) -> sheet_model::pages::DropZone {
+    use sheet_model::pages::DropZone;
+    if !can_nest {
+        return if frac < 0.5 { DropZone::Before } else { DropZone::After };
+    }
+    if frac < 0.25 { DropZone::Before } else if frac > 0.75 { DropZone::After } else { DropZone::Inside }
+}
+
+fn layer_row(t: &Theme, ed: &Editor, index: &sheet_model::Index, row_at: usize, id: &NodeId, depth: usize) -> El {
+    let Some(node) = ed.doc.nodes.get(id) else { return el() };
     let kids = index.children(id);
-    let element_kids: Vec<&NodeId> = kids.iter().filter(|k| matches!(ed.doc.nodes.get(*k), Some(Node::Element(_)))).collect();
-    // A text node that is an element's only child is that element's label, not a layer.
-    let shown_kids: Vec<&NodeId> = if element_kids.is_empty() && kids.len() == 1 { Vec::new() } else { kids.iter().collect() };
+    let element_kids = kids.iter().filter(|k| matches!(ed.doc.nodes.get(*k), Some(Node::Element(_)))).count();
+    let has_kids = !(element_kids == 0 && kids.len() <= 1);
     let open = !ed.collapsed.contains(id);
     let selected = ed.selected.as_ref() == Some(id);
     let glyph = match node {
@@ -157,7 +196,7 @@ fn layer_row(t: &Theme, ed: &Editor, index: &sheet_model::Index, id: &NodeId, de
         },
     };
     let caret_id = id.clone();
-    let caret = if shown_kids.is_empty() {
+    let caret = if !has_kids {
         el().w(14.0)
     } else {
         el().w(14.0).h(20.0).center().child(chevron(open, t.muted_fg)).on_press(move |s: &mut App| {
@@ -168,47 +207,72 @@ fn layer_row(t: &Theme, ed: &Editor, index: &sheet_model::Index, id: &NodeId, de
             }
         })
     };
-    let pick = id.clone();
-    out.push(
-        row()
-            .key(format!("layer/{id}"))
-            .w_full()
-            .h(28.0)
-            .pl(8.0 + depth as f32 * 14.0)
-            .pr(8.0)
-            .gap(6.0)
-            .items_center()
-            .radius(6.0)
-            .fill(if selected { t.accent.alpha(if t.dark { 0.16 } else { 0.08 }) } else { Color::TRANSPARENT })
-            .hover(t.hover)
-            .on_press(move |s: &mut App| {
-                if let Some(e) = s.editor_mut() {
-                    e.select(Some(pick.clone()));
+    use sheet_model::pages::DropZone;
+    let drop = match ed.layer_drop {
+        Some(Some((i, z))) if i == row_at => Some(z),
+        _ => None,
+    };
+    let edge = |z: DropZone| if drop == Some(z) { 2.0 } else { 0.0 };
+    let drag_id = id.clone();
+    row()
+        .key(format!("layer/{id}"))
+        .w_full()
+        .h(LAYER_ROW)
+        .pl(8.0 + depth as f32 * 14.0)
+        .pr(8.0)
+        .gap(6.0)
+        .items_center()
+        .radius(6.0)
+        .fill(if drop == Some(DropZone::Inside) { t.accent.alpha(0.22) } else if selected { t.accent.alpha(if t.dark { 0.16 } else { 0.08 }) } else { Color::TRANSPARENT })
+        .border_sides([edge(DropZone::Before), 0.0, edge(DropZone::After), 0.0], t.accent)
+        .hover(t.hover)
+        .on_drag(move |s: &mut App, d: &mut Drag, _tx: &mut Tx| {
+            let id = drag_id.clone();
+            match d.phase {
+                Phase::Down => {
+                    if let Some(e) = s.editor_mut() {
+                        e.select(Some(id));
+                    }
                 }
-            })
-            .child(caret)
-            .child(el().w(14.0).center().child(label(glyph, ty::XS, t.muted_fg)))
-            .child(label(ed.doc.layer_name(id), ty::SM, t.ink).truncate().grow(1.0).min_w(0.0)),
-    );
-    if open && out.len() < 3000 {
-        for k in shown_kids {
-            layer_row(t, ed, index, k, depth + 1, out);
-        }
-    }
+                Phase::Move => {
+                    let Some(e) = s.editor_mut() else { return };
+                    if d.dy.abs() < 4.0 {
+                        e.layer_drop = None;
+                        return;
+                    }
+                    let rows = e.layer_rows();
+                    let at = row_at as f32 + (d.y / LAYER_ROW).floor();
+                    e.layer_drop = Some(if at < 0.0 {
+                        Some((0, DropZone::Before))
+                    } else if (at as usize) < rows.len() {
+                        let i = at as usize;
+                        let frac = d.y / LAYER_ROW - (d.y / LAYER_ROW).floor();
+                        let nest = matches!(e.doc.nodes.get(&rows[i].0), Some(Node::Element(_)));
+                        Some((i, drop_zone(frac, nest)))
+                    } else {
+                        None
+                    });
+                }
+                Phase::Up => {
+                    let Some(e) = s.editor_mut() else { return };
+                    let Some(drop) = e.layer_drop.take() else { return };
+                    if d.cancelled() {
+                        return;
+                    }
+                    let rows = e.layer_rows();
+                    let target = drop.and_then(|(i, z)| rows.get(i).map(|(t, _)| (t.clone(), z)));
+                    s.with_editor(|e, db| e.move_layer(db, &id, target.as_ref().map(|(t, z)| (t.as_str(), *z))));
+                }
+            }
+        })
+        .child(caret)
+        .child(el().w(14.0).center().child(label(glyph, ty::XS, t.muted_fg)))
+        .child(label(ed.doc.layer_name(id), ty::SM, t.ink).truncate().grow(1.0).min_w(0.0))
 }
 
 fn layers(t: &Theme, ed: &Editor) -> El {
     let index = ed.doc.index();
-    let mut rows = Vec::new();
-    for root in ed.doc.visible_roots(&ed.page) {
-        if ed.page.as_deref() == Some(root.as_str()) {
-            for k in index.children(&root) {
-                layer_row(t, ed, &index, k, 0, &mut rows);
-            }
-        } else {
-            layer_row(t, ed, &index, &root, 0, &mut rows);
-        }
-    }
+    let rows: Vec<El> = ed.layer_rows().iter().enumerate().map(|(i, (id, depth))| layer_row(t, ed, &index, i, id, *depth)).collect();
     let list = if rows.is_empty() {
         col().w_full().px(12.0).py(4.0).child(
             col().w_full().padding(16.0).radius(10.0).border(1.0, t.line).border_dash(4.0, 3.0).items_center().gap(10.0)
@@ -216,7 +280,8 @@ fn layers(t: &Theme, ed: &Editor) -> El {
                 .child(ghost(t, "empty/frame", "Add a frame").fill(t.surface_2).on_press(|s: &mut App| s.with_editor(|e, db| e.add_frame(db, 1440.0, 900.0, "Desktop")))),
         )
     } else {
-        col().w_full().px(4.0).children(rows)
+        let top_level = matches!(ed.layer_drop, Some(None));
+        col().w_full().px(4.0).children(rows).child(el().w_full().h(2.0).fill(if top_level { t.accent } else { Color::TRANSPARENT }))
     };
     col().w_full().grow(1.0).min_h(0.0)
         .child(col().key("layers").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list))
@@ -371,12 +436,52 @@ fn shaders(t: &Theme, ed: &Editor) -> El {
     col().key("shaders").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(grid)
 }
 
+/// The Frame tool: every size by group, folded until opened. A press adds the frame and goes
+/// back to the layers.
+fn frames(t: &Theme, ed: &Editor) -> El {
+    let mut list = col().w_full().gap(2.0).px(6.0).py(6.0);
+    for g in sheet_model::frames::FRAME_PRESET_GROUPS {
+        let open = ed.preset_groups_open.contains(g.id);
+        let gid = g.id;
+        list = list.child(
+            row().key(format!("presets/{}", g.id)).w_full().h(28.0).px(6.0).gap(6.0).items_center().radius(6.0).hover(t.hover)
+                .on_press(move |s: &mut App| {
+                    if let Some(e) = s.editor_mut()
+                        && !e.preset_groups_open.remove(gid)
+                    {
+                        e.preset_groups_open.insert(gid);
+                    }
+                })
+                .child(chevron(open, t.muted_fg))
+                .child(label(g.label, ty::SM, t.ink)),
+        );
+        if open {
+            for p in g.presets {
+                let p = *p;
+                list = list.child(
+                    row().key(format!("preset/{}/{}", g.id, p.name)).w_full().h(26.0).pl(26.0).pr(8.0).items_center().radius(6.0).hover(t.hover)
+                        .on_press(move |s: &mut App| {
+                            s.with_editor(|e, db| {
+                                e.add_frame(db, p.width as f32, p.height as f32, p.name);
+                                e.set_left(LeftTab::Layers);
+                            })
+                        })
+                        .child(label(p.name, ty::SM, t.ink).truncate().grow(1.0).min_w(0.0))
+                        .child(label(format!("{}×{}", p.width, p.height), ty::XS, t.muted_fg)),
+                );
+            }
+        }
+    }
+    col().w_full().grow(1.0).min_h(0.0).child(col().key("frames").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list))
+}
+
 fn left_panel(t: &Theme, ed: &Editor) -> El {
     let body = match ed.left {
         LeftTab::Layers => layers(t, ed),
         LeftTab::Assets => assets(t, ed),
         LeftTab::Icons => icons(t, ed),
         LeftTab::Shaders => shaders(t, ed),
+        LeftTab::Frames => frames(t, ed),
     };
     col().w(LEFT).h_full().fill(t.surface).border_sides([0.0, 1.0, 0.0, 0.0], t.line).child(left_tabs(t, ed)).child(body)
 }
@@ -386,6 +491,17 @@ fn inspector(t: &Theme, ed: &Editor) -> El {
     match &ed.selected {
         None => {
             body = body.child(label("Select a layer to see its properties.", ty::SM, t.muted_fg).wrap().w_full());
+            body = body.child(el().h(6.0)).child(label("Page colour", ty::LABEL, t.ink)).child(field_input(
+                t,
+                text_input(&ed.stage_edit, ty::SM)
+                    .key("page/stage")
+                    .w_full()
+                    .color(t.ink)
+                    .on_edit(|s: &mut App| s.editor_edit(|e| Some(&mut e.stage_edit)))
+                    .on_submit(|s: &mut App, _| s.with_editor(|e, db| e.commit_stage(db))),
+                "page/stage",
+            ));
+            body = body.child(label("The colour behind this page's frames. Empty for none.", ty::XS, t.muted_fg).wrap().w_full());
             body = body.child(el().h(12.0)).child(label(format!("{} layers on this design", ed.doc.node_count()), ty::XS, t.muted_fg));
         }
         Some(id) => {

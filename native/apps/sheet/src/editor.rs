@@ -133,6 +133,14 @@ pub struct Editor {
     /// Text being edited in place on the canvas.
     pub canvas_text: Option<CanvasText>,
     pub review: Option<Review>,
+    /// Where a dragged layer would land: the row under the pointer and the zone, or `None` with
+    /// the pointer past the last row (the page's top level).
+    pub layer_drop: Option<Option<(usize, sheet_model::pages::DropZone)>>,
+    /// A page tab being renamed: its page and the field.
+    pub page_edit: Option<(PageId, TextEdit)>,
+    pub stage_edit: TextEdit,
+    /// Frame size groups unfolded in the Frames list (they start folded).
+    pub preset_groups_open: HashSet<&'static str>,
 }
 
 /// A branch under review before it applies: the comparison and the side picked per conflict.
@@ -160,6 +168,8 @@ pub enum LeftTab {
     Assets,
     Icons,
     Shaders,
+    /// The Frame tool's size list.
+    Frames,
 }
 
 /// The right panel's tabs.
@@ -237,6 +247,7 @@ impl Editor {
     pub fn open(design: DesignSummary, doc: Document, player: sheet_shaders::Player, images: sheet_render::Images) -> Editor {
         let page = None;
         let (styled, layout) = lay_out(&doc, &page, &images);
+        let stage_edit = TextEdit::new(doc.stage_color(&page).unwrap_or(""));
         let mut ed = Editor {
             design,
             doc,
@@ -287,6 +298,10 @@ impl Editor {
             export_selection: false,
             canvas_text: None,
             review: None,
+            layer_drop: None,
+            page_edit: None,
+            stage_edit,
+            preset_groups_open: HashSet::new(),
         };
         ed.sync_shaders();
         ed
@@ -523,6 +538,7 @@ impl Editor {
     pub fn set_page(&mut self, page: PageId) {
         self.page = page;
         self.selected = None;
+        self.stage_edit = TextEdit::new(self.doc.stage_color(&self.page).unwrap_or(""));
         self.relayout();
         self.fitted = false;
     }
@@ -1312,6 +1328,121 @@ impl Editor {
             Ok(()) => self.design.name = name,
             Err(e) => self.status = Some(e.to_string()),
         }
+    }
+
+    /// The layers panel's rows top to bottom, with their depth, as `layer_row` draws them.
+    pub fn layer_rows(&self) -> Vec<(NodeId, usize)> {
+        fn walk(ed: &Editor, index: &sheet_model::Index, id: &NodeId, depth: usize, collapse: bool, out: &mut Vec<(NodeId, usize)>) {
+            if out.len() >= 3000 {
+                return;
+            }
+            out.push((id.clone(), depth));
+            let kids = index.children(id);
+            let element_kids = kids.iter().filter(|k| matches!(ed.doc.nodes.get(*k), Some(Node::Element(_)))).count();
+            // A text node that is an element's only child is that element's label, not a layer.
+            if element_kids == 0 && kids.len() == 1 {
+                return;
+            }
+            if collapse && ed.collapsed.contains(id) {
+                return;
+            }
+            for k in kids {
+                walk(ed, index, k, depth + 1, collapse, out);
+            }
+        }
+        let index = self.doc.index();
+        let mut out = Vec::new();
+        for root in self.doc.visible_roots(&self.page) {
+            if self.page.as_deref() == Some(root.as_str()) {
+                for k in index.children(&root) {
+                    walk(self, &index, k, 0, true, &mut out);
+                }
+            } else {
+                walk(self, &index, &root, 0, true, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Moves layer `id` where a drop on the layers panel puts it, keeping a free-positioned
+    /// layer where it is on the page.
+    pub fn move_layer(&mut self, db: &Db, id: &str, target: Option<(&str, sheet_model::pages::DropZone)>) {
+        if !self.editable(id) {
+            return;
+        }
+        if let Some((t, _)) = target
+            && self.doc.bound_index().contains_key(t)
+        {
+            self.status = Some("Layers inside a component instance cannot be moved by hand.".into());
+            return;
+        }
+        let Some((parent, order)) = self.doc.plan_layer_move(id, target, &self.page) else { return };
+        let mut ops = vec![Operation::NodeMove { id: id.to_owned(), parent_id: parent.clone(), order }];
+        let old_parent = self.doc.nodes.get(id).and_then(Node::parent_id).map(str::to_owned);
+        if old_parent != parent
+            && let Some(e) = self.doc.element(id)
+            && e.styles.get("position").map(String::as_str) == Some("absolute")
+            && let Some(&b) = self.layout.by_node.get(id)
+        {
+            let [x, y, ..] = self.layout.boxes[b].rect;
+            let origin = parent.as_ref().filter(|p| self.page.as_ref() != Some(*p)).and_then(|p| self.layout.by_node.get(p)).map(|&i| {
+                let r = self.layout.boxes[i].rect;
+                [r[0], r[1]]
+            });
+            let [ox, oy] = origin.unwrap_or([0.0, 0.0]);
+            let mut at = BTreeMap::new();
+            at.insert("left".to_owned(), Some(fmt_px((x - ox).round())));
+            at.insert("top".to_owned(), Some(fmt_px((y - oy).round())));
+            ops.push(Operation::NodePatch { id: id.to_owned(), patch: NodePatch::Element { tag: None, attributes: BTreeMap::new(), styles: at } });
+        }
+        self.transact(db, Transaction::new("Move layer", ops));
+    }
+
+    /// Adds an open page after the last one and shows it.
+    pub fn add_page(&mut self, db: &Db) {
+        let n = self.doc.pages().len() + 1;
+        let (w, h) = self.doc.page_box();
+        let order = self.doc.ordered_roots().iter().filter_map(|r| self.doc.nodes.get(r)).map(Node::order).fold(0.0, f64::max) + 1024.0;
+        let node = sheet_model::frames::page_node(sheet_model::frames::PageSpec { name: &format!("Page {n}"), order, width: w, height: h, background: None, open: true });
+        let id = node.id().to_owned();
+        self.transact(db, Transaction::new("Add page", vec![Operation::NodeInsert { node }]));
+        if self.doc.nodes.contains_key(&id) {
+            self.set_page(Some(id));
+        }
+    }
+
+    pub fn rename_page(&mut self, db: &Db) {
+        let Some((page, edit)) = self.page_edit.take() else { return };
+        let name = edit.text.trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        let op = match &page {
+            None => Operation::PageSetName { name: Some(name) },
+            Some(id) => {
+                let mut attributes = BTreeMap::new();
+                attributes.insert(sheet_model::PAGE_ATTRIBUTE.to_owned(), Some(name));
+                Operation::NodePatch { id: id.clone(), patch: NodePatch::Element { tag: None, attributes, styles: BTreeMap::new() } }
+            }
+        };
+        self.transact(db, Transaction::new("Rename page", vec![op]));
+    }
+
+    /// Sets the colour behind this page's frames; an empty field clears it.
+    pub fn commit_stage(&mut self, db: &Db) {
+        let raw = self.stage_edit.text.trim().to_owned();
+        let color = if raw.is_empty() {
+            None
+        } else if sheet_css::color::parse_color(&raw).is_some() {
+            Some(raw)
+        } else {
+            self.status = Some(format!("“{raw}” is not a colour. Use a CSS colour such as #f4f1ea, or leave it empty for none."));
+            return;
+        };
+        if color.as_deref() == self.doc.stage_color(&self.page) {
+            return;
+        }
+        self.transact(db, Transaction::new("Page colour", vec![Operation::PageSetStage { page_id: self.page.clone(), color }]));
     }
 
     /// Adds a frame from the frame tool, beside what is on the page.

@@ -205,3 +205,25 @@ mod components {
         assert!(matches!(op, Operation::InstanceSetOverride { value: Override::CustomProperties { .. }, .. }));
     }
 }
+
+#[test]
+fn layer_moves_nest_reorder_and_refuse_cycles() {
+    use crate::pages::DropZone;
+    let doc = sample();
+    // `a` into its own child `b` would be a cycle; onto itself too.
+    assert_eq!(doc.plan_layer_move("a", Some(("b", DropZone::Inside)), &None), None);
+    assert_eq!(doc.plan_layer_move("a", Some(("a", DropZone::After)), &None), None);
+    // `b` before `a` lands at the top level, ordered ahead of it.
+    let (parent, order) = doc.plan_layer_move("b", Some(("a", DropZone::Before)), &None).expect("before");
+    assert_eq!(parent, None);
+    assert!(order < 1.0);
+    // `b` dropped on empty space goes to the end of the page.
+    let (parent, order) = doc.plan_layer_move("b", None, &None).expect("top level");
+    assert_eq!(parent, None);
+    assert!(order > 1.0);
+    // Text cannot hold children.
+    assert_eq!(doc.plan_layer_move("a", Some(("t", DropZone::Inside)), &None), None);
+    let tx = Transaction::new("Move layer", vec![Operation::NodeMove { id: "b".into(), parent_id: parent, order }]);
+    let moved = doc.apply(&tx).expect("move applies").document;
+    assert_eq!(moved.ordered_roots(), vec!["a".to_owned(), "b".to_owned()]);
+}
