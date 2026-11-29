@@ -16,36 +16,38 @@ loopback MCP server the app starts.
 ## Project Structure
 
 ```
-native/apps/sheet          The Rune app: design browser, editor, panels, settings
-native/crates/sheet-model  Web document, pages, frames, components, typed transactions + inverses, merge, diff, export
-native/crates/sheet-css    CSS values, selectors, cascade, computed styles
-native/crates/sheet-layout CSS layout on Taffy; inline formatting
-native/crates/sheet-render Painting laid-out boxes as Rune elements; offscreen PNG/JPG captures
-native/crates/sheet-db     SQLite schema, designs, branches (drafts), versions, comments, assets, transaction log
-native/crates/sheet-server MCP over Streamable HTTP (127.0.0.1:4100) and stdio; presence; /ready, /api/asset/:id, /api/handoff/:token
-native/crates/sheet-icons  Hugeicons and Lucide data, search, svg nodes
-native/crates/sheet-shaders Paper shaders: GLSL → WGSL via naga, GPU renderer, live player
-native/crates/sheet-setup  Writes MCP config for Claude Code, Codex, Cursor, opencode, VS Code, …
-apps/site                  The website (Vite + React, Cloudflare)
-skills/sheet-design-guide  The agent skill; copy changes to ~/.agents/skills and ~/.claude/skills
+apps/native/apps/sheet          The Rune app: design browser, editor, panels, settings
+apps/native/crates/sheet-model  Web document, pages, frames, components, typed transactions + inverses, merge, diff, export
+apps/native/crates/sheet-css    CSS values, selectors, cascade, computed styles
+apps/native/crates/sheet-layout CSS layout on Taffy; inline formatting
+apps/native/crates/sheet-render Painting laid-out boxes as Rune elements; offscreen PNG/JPG captures
+apps/native/crates/sheet-db     SQLite schema, designs, branches (drafts), versions, comments, assets, transaction log
+apps/native/crates/sheet-server MCP over Streamable HTTP (127.0.0.1:4100) and stdio; presence; /ready, /api/asset/:id, /api/handoff/:token
+apps/native/crates/sheet-icons  Hugeicons and Lucide data, search, svg nodes
+apps/native/crates/sheet-shaders Paper shaders: GLSL → WGSL via naga, GPU renderer, live player
+apps/native/crates/sheet-setup  Writes MCP config for Claude Code, Codex, Cursor, opencode, VS Code, …
+apps/site                       The website (Vite + React, Cloudflare)
+skills/sheet-design-guide       The agent skill; copy changes to ~/.agents/skills and ~/.claude/skills
 ```
 
-See `native/README.md` for crate details and headless snapshot tooling.
+See `apps/native/README.md` for crate details and headless snapshot tooling.
 
 ---
 
 ## Commands
 
+Rust commands run from `apps/native`; the site has its own `package.json`.
+
 | Command | Purpose |
 |---------|---------|
-| `bun run dev` | The app (`cargo run -p sheet`); starts the MCP server |
-| `bun run dev:mcp` | MCP server alone on `127.0.0.1:4100` |
-| `bun run dev:stdio` | MCP over stdio |
-| `bun run test` | `cargo test --workspace` |
-| `bun run check` | `cargo check --workspace` |
-| `bun run build` | Release `sheet` and `sheet-mcp` |
-| `native/scripts/bundle-macos.sh <version>` | `Sheet.app` + DMG |
-| `bun run dev:site` | The website |
+| `cargo run -p sheet` | The app; starts the MCP server |
+| `cargo run -p sheet-server --bin sheet-mcp` | MCP server alone on `127.0.0.1:4100` |
+| `cargo run -p sheet-server --bin sheet-mcp -- --stdio` | MCP over stdio |
+| `cargo test --workspace` | Every crate's tests |
+| `cargo check --workspace` | Typecheck |
+| `cargo build --release -p sheet -p sheet-server` | Release `sheet` and `sheet-mcp` |
+| `scripts/bundle-macos.sh <version>` | `Sheet.app` + DMG |
+| `bun install && bun run dev` (in `apps/site`) | The website |
 
 `SHEET_DATA_DIR` points the app and server at another database folder (use a
 copy when scripting edits). Headless: `target/debug/sheet --snap out.png --scene editor --settle`.
@@ -81,7 +83,7 @@ which builds macOS (DMG), Windows (zip) and Linux (tar.gz).
 - Rust 2024, `#![forbid(unsafe_code)]` where present, no `unwrap` on fallible paths in app code; errors as values with messages that say what to do next.
 - Match neighbouring code; keep crates acyclic (`sheet-model` imports no db, render or app code).
 - Tests live in each crate's `tests.rs`; add one for new model or server behavior.
-- Run `bun run test` before claiming done.
+- Run `cargo test --workspace` before claiming done.
 
 ## Commits
 
@@ -91,13 +93,13 @@ Conventional Commits with scopes: `feat(native): …`, `fix(server): …`, `chor
 
 | Goal | Start here |
 |------|------------|
-| Node types, document shape | `native/crates/sheet-model/src/lib.rs` |
-| Transactions, inverses | `native/crates/sheet-model/src/ops.rs` |
-| Branch merge | `native/crates/sheet-model/src/merge.rs`, `native/crates/sheet-db/src/branches.rs` |
-| Pages, frames | `native/crates/sheet-model/src/pages.rs`, `frames.rs` |
-| Editor state and actions | `native/apps/sheet/src/editor.rs` |
-| Editor views | `native/apps/sheet/src/editor_view.rs`, `panels.rs` |
-| Settings | `native/apps/sheet/src/settings.rs` |
-| MCP tools | `native/crates/sheet-server/src/tools.rs` (+ `tools.json`) |
-| Hand-off links | `native/crates/sheet-server/src/handoff.rs` |
-| Schema | `native/crates/sheet-db/src/lib.rs` |
+| Node types, document shape | `apps/native/crates/sheet-model/src/lib.rs` |
+| Transactions, inverses | `apps/native/crates/sheet-model/src/ops.rs` |
+| Branch merge | `apps/native/crates/sheet-model/src/merge.rs`, `apps/native/crates/sheet-db/src/branches.rs` |
+| Pages, frames | `apps/native/crates/sheet-model/src/pages.rs`, `frames.rs` |
+| Editor state and actions | `apps/native/apps/sheet/src/editor.rs` |
+| Editor views | `apps/native/apps/sheet/src/editor_view.rs`, `panels.rs` |
+| Settings | `apps/native/apps/sheet/src/settings.rs` |
+| MCP tools | `apps/native/crates/sheet-server/src/tools.rs` (+ `tools.json`) |
+| Hand-off links | `apps/native/crates/sheet-server/src/handoff.rs` |
+| Schema | `apps/native/crates/sheet-db/src/lib.rs` |

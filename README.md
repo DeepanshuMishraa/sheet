@@ -18,14 +18,15 @@ opencode over MCP and they mutate the same document through typed transactions.
 
 ## Quick start
 
-Needs Rust (the toolchain is pinned in `native/rust-toolchain.toml`).
+Needs Rust (the toolchain is pinned in `apps/native/rust-toolchain.toml`).
 
 ```bash
-bun run dev              # the app; it starts the MCP server on 127.0.0.1:4100
-bun run dev:mcp          # the MCP server alone, while the window is closed
-bun run dev:stdio        # MCP over stdio, for clients that spawn it
-bun run build            # release binaries: sheet and sheet-mcp
-bun run test             # every crate's tests
+cd apps/native
+cargo run -p sheet                                  # the app; starts the MCP server on 127.0.0.1:4100
+cargo run -p sheet-server --bin sheet-mcp           # the MCP server alone
+cargo run -p sheet-server --bin sheet-mcp -- --stdio  # MCP over stdio
+cargo build --release -p sheet -p sheet-server      # release binaries
+cargo test --workspace                              # every crate's tests
 ```
 
 Point an MCP client at `http://127.0.0.1:4100/mcp`. Settings › Agents in the
@@ -43,19 +44,19 @@ npx skills add https://github.com/DeepanshuMishraa/sheet/tree/main/skills/sheet-
 
 | Path | Role |
 |------|------|
-| `native/apps/sheet` | The Rune app: design browser, editor, settings |
-| `native/crates/sheet-model` | Web document, typed transactions with inverses, merge, export |
-| `native/crates/sheet-css` | CSS values, selectors, cascade, computed styles |
-| `native/crates/sheet-layout` | CSS layout on Taffy, inline text |
-| `native/crates/sheet-render` | Painting, thumbnails, offscreen PNG/JPG captures |
-| `native/crates/sheet-db` | SQLite schema, designs, branches, versions, comments, assets |
-| `native/crates/sheet-server` | MCP (HTTP and stdio), presence, assets, hand-off links |
-| `native/crates/sheet-icons` | Hugeicons and Lucide |
-| `native/crates/sheet-shaders` | Paper shaders on the GPU |
-| `native/crates/sheet-setup` | Agent config installer |
+| `apps/native/apps/sheet` | The Rune app: design browser, editor, settings |
+| `apps/native/crates/sheet-model` | Web document, typed transactions with inverses, merge, export |
+| `apps/native/crates/sheet-css` | CSS values, selectors, cascade, computed styles |
+| `apps/native/crates/sheet-layout` | CSS layout on Taffy, inline text |
+| `apps/native/crates/sheet-render` | Painting, thumbnails, offscreen PNG/JPG captures |
+| `apps/native/crates/sheet-db` | SQLite schema, designs, branches, versions, comments, assets |
+| `apps/native/crates/sheet-server` | MCP (HTTP and stdio), presence, assets, hand-off links |
+| `apps/native/crates/sheet-icons` | Hugeicons and Lucide |
+| `apps/native/crates/sheet-shaders` | Paper shaders on the GPU |
+| `apps/native/crates/sheet-setup` | Agent config installer |
 | `apps/site` | The website |
 
-See [AGENTS.md](./AGENTS.md) and [native/README.md](./native/README.md).
+See [AGENTS.md](./AGENTS.md) and [apps/native/README.md](./apps/native/README.md).
 
 **Stack:** Rust · [Rune](https://github.com/anomalyco/rune) · Taffy · wgpu · SQLite
 

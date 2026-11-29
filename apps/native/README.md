@@ -5,8 +5,8 @@ The TypeScript app this replaced is gone; the SQLite file and the document JSON 
 shape, so databases it wrote open unchanged.
 
 ```sh
-bun run dev                 # the app (or: cargo run --manifest-path native/Cargo.toml -p sheet)
-bun run test                # every crate's tests
+cargo run -p sheet          # the app
+cargo test --workspace      # every crate's tests
 scripts/bundle-macos.sh 1.2.0  # Sheet.app and a DMG from the release build
 cargo run -p sheet-server --bin sheet-mcp            # the MCP server alone, for agents while the window is closed
 cargo run -p sheet-server --bin sheet-mcp -- --stdio # MCP over stdio, for clients that spawn it

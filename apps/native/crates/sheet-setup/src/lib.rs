@@ -188,13 +188,13 @@ pub fn is_installed(agent: Agent, home: &Path) -> bool {
 
 /// The skill's files, embedded so the app can install it without the repository.
 pub const SKILL_FILES: &[(&str, &str)] = &[
-    ("SKILL.md", include_str!("../../../../skills/sheet-design-guide/SKILL.md")),
-    ("agents/openai.yaml", include_str!("../../../../skills/sheet-design-guide/agents/openai.yaml")),
-    ("references/design-craft.md", include_str!("../../../../skills/sheet-design-guide/references/design-craft.md")),
-    ("references/tool-workflows.md", include_str!("../../../../skills/sheet-design-guide/references/tool-workflows.md")),
-    ("references/web-authoring.md", include_str!("../../../../skills/sheet-design-guide/references/web-authoring.md")),
-    ("references/web-schema.md", include_str!("../../../../skills/sheet-design-guide/references/web-schema.md")),
-    ("references/worked-examples.md", include_str!("../../../../skills/sheet-design-guide/references/worked-examples.md")),
+    ("SKILL.md", include_str!("../../../../../skills/sheet-design-guide/SKILL.md")),
+    ("agents/openai.yaml", include_str!("../../../../../skills/sheet-design-guide/agents/openai.yaml")),
+    ("references/design-craft.md", include_str!("../../../../../skills/sheet-design-guide/references/design-craft.md")),
+    ("references/tool-workflows.md", include_str!("../../../../../skills/sheet-design-guide/references/tool-workflows.md")),
+    ("references/web-authoring.md", include_str!("../../../../../skills/sheet-design-guide/references/web-authoring.md")),
+    ("references/web-schema.md", include_str!("../../../../../skills/sheet-design-guide/references/web-schema.md")),
+    ("references/worked-examples.md", include_str!("../../../../../skills/sheet-design-guide/references/worked-examples.md")),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

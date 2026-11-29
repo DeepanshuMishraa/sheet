@@ -66,17 +66,17 @@ jobs:
 
       - uses: swatinem/rust-cache@v2
         with:
-          workspaces: native
+          workspaces: apps/native
 
       - name: Stamp the version
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          perl -0pi -e "s/(\[workspace\.package\][^\[]*?version = )\"[^\"]*\"/\$1\"$VERSION\"/s" native/Cargo.toml
-          grep -n '^version' native/Cargo.toml
+          perl -0pi -e "s/(\[workspace\.package\][^\[]*?version = )\"[^\"]*\"/\$1\"$VERSION\"/s" apps/native/Cargo.toml
+          grep -n '^version' apps/native/Cargo.toml
 
       - name: Build
-        run: cargo build --release -p sheet -p sheet-server --manifest-path native/Cargo.toml
+        run: cargo build --release -p sheet -p sheet-server --manifest-path apps/native/Cargo.toml
 
       - name: Package
         id: package
@@ -85,18 +85,18 @@ jobs:
         run: |
           case "$RUNNER_OS" in
             macOS)
-              native/scripts/bundle-macos.sh "$VERSION"
-              echo "file=native/target/bundle/Sheet-macos-arm64.dmg" >> "$GITHUB_OUTPUT" ;;
+              apps/native/scripts/bundle-macos.sh "$VERSION"
+              echo "file=apps/native/target/bundle/Sheet-macos-arm64.dmg" >> "$GITHUB_OUTPUT" ;;
             Windows)
               mkdir -p dist/Sheet
-              cp native/target/release/sheet.exe dist/Sheet/Sheet.exe
-              cp native/target/release/sheet-mcp.exe dist/Sheet/
+              cp apps/native/target/release/sheet.exe dist/Sheet/Sheet.exe
+              cp apps/native/target/release/sheet-mcp.exe dist/Sheet/
               (cd dist && 7z a ../Sheet-windows-x64.zip Sheet)
               echo "file=Sheet-windows-x64.zip" >> "$GITHUB_OUTPUT" ;;
             Linux)
               mkdir -p dist/Sheet
-              cp native/target/release/sheet native/target/release/sheet-mcp dist/Sheet/
-              cp native/apps/sheet/icons/icon.png dist/Sheet/sheet.png
+              cp apps/native/target/release/sheet apps/native/target/release/sheet-mcp dist/Sheet/
+              cp apps/native/apps/sheet/icons/icon.png dist/Sheet/sheet.png
               tar -C dist -czf Sheet-linux-x64.tar.gz Sheet
               echo "file=Sheet-linux-x64.tar.gz" >> "$GITHUB_OUTPUT" ;;
           esac
