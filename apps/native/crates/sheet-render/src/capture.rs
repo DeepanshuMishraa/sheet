@@ -104,6 +104,35 @@ impl crate::Media for Frames {
 
 /// Renders every shader box laid out in `layout` once, at `scale` device pixels per px.
 pub fn shader_stills(gpu: &Gpu, doc: &Document, styled: &StyledTree, layout: &Layout, scale: f32) -> Frames {
+    shader_stills_at(gpu, doc, styled, layout, scale.max(2.0))
+}
+
+/// Page 1 of `doc` (already laid out as `styled`/`layout`) fitted into a `size` box with
+/// `pad` CSS px around it, drawn once at `ratio` device pixels per px: an image the file list
+/// shows in place of thousands of live elements. `None` when the page draws nothing.
+pub fn thumbnail(doc: Rc<Document>, styled: StyledTree, layout: Layout, size: (f32, f32), pad: f32, ratio: f32, images: &crate::Images) -> Result<Option<rune::Pixels>, CaptureError> {
+    let Some(b) = content_bounds(&layout) else { return Ok(None) };
+    let (w, h) = size;
+    let k = ((w - pad * 2.0) / b[2].max(1.0)).min((h - pad * 2.0) / b[3].max(1.0)).min(1.0);
+    // The page's own coordinates that land at the thumbnail's top-left corner, at scale `k`.
+    let region = [b[0] - ((w - b[2] * k) / 2.0) / k, b[1] - ((h - b[3] * k) / 2.0) / k, w / k, h / k];
+    let stage = doc.stage_color(&None).and_then(parse_color).map(|c| color(c.resolve(sheet_css::Rgba::BLACK)));
+    let gpu = gpu()?;
+    let shaders = shader_stills_at(&gpu, &doc, &styled, &layout, (k * ratio).clamp(0.25, 2.0));
+    let scene = Scene { doc, styled, layout, region, background: stage.unwrap_or(Color::TRANSPARENT), shaders, images: images.clone() };
+    let (pw, ph) = ((w * ratio).ceil() as u32, (h * ratio).ceil() as u32);
+    // The scene lays out at page size and the device scale shrinks it into the thumbnail.
+    let mut rt = Runtime::new(scene, view, (region[2], region[3]), rune::Env::new(false, k * ratio));
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, pw.max(1), ph.max(1));
+    rt.frame(0.0);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    let px = rune::Pixels::new();
+    px.set(pw.max(1), ph.max(1), target.read(&gpu.device));
+    Ok(Some(px))
+}
+
+fn shader_stills_at(gpu: &Gpu, doc: &Document, styled: &StyledTree, layout: &Layout, scale: f32) -> Frames {
     let mut out = Frames::default();
     let mut renderer: Option<sheet_shaders::Renderer> = None;
     for b in layout.boxes.iter().filter(|b| !b.anonymous) {
@@ -111,7 +140,7 @@ pub fn shader_stills(gpu: &Gpu, doc: &Document, styled: &StyledTree, layout: &La
         let Some((shader, params)) = sheet_shaders::info(doc.nodes.get(id)) else { continue };
         let r = renderer.get_or_insert_with(|| sheet_shaders::Renderer::new(gpu));
         // A shader that cannot draw leaves its box as plain CSS, as the TS editor does.
-        if let Ok(f) = r.render(shader, &params, (b.rect[2], b.rect[3]), scale.max(2.0), sheet_shaders::STILL_SECONDS) {
+        if let Ok(f) = r.render(shader, &params, (b.rect[2], b.rect[3]), scale, sheet_shaders::STILL_SECONDS) {
             let px = rune::Pixels::new();
             px.set(f.width, f.height, f.rgba);
             out.0.insert(id.to_owned(), px);

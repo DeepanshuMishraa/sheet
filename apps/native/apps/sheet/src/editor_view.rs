@@ -1043,13 +1043,20 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
         .stage_color(&ed.page)
         .and_then(sheet_css::color::parse_color)
         .map(|c| sheet_render::color(c.resolve(sheet_css::Rgba::BLACK)));
-    let world = memo("world", (ed.version, selected.clone(), t.dark), move || {
-        let paint = Paint { layout: &layout, styled: &styled, doc: &doc, media: &ed.shader_frames, images: &ed.images };
-        let live = |id: &str| -> Option<El> {
-            (selected.as_deref() == Some(id)).then(|| el().absolute(0.0, 0.0).live_offset(&drag_live))
-        };
-        paint.world(None, &live)
-    });
+    // Each top-level frame is its own memo: a live resize lays out and repaints one frame,
+    // and selecting rebuilds only the frames the selection leaves or enters.
+    let paint = Paint { layout: &layout, styled: &styled, doc: &doc, media: &ed.shader_frames, images: &ed.images };
+    let live = |id: &str| -> Option<El> { (selected.as_deref() == Some(id)).then(|| el().absolute(0.0, 0.0).live_offset(&drag_live)) };
+    let selected_root = selected.as_deref().and_then(|s| ed.top_root(&layout, s));
+    let mut world = el().size(layout.size.0, layout.size.1);
+    for (n, r) in paint.roots().into_iter().enumerate() {
+        let id = styled.nodes[layout.boxes[r].styled].node_id().map(str::to_owned);
+        let live_gen = if id.is_some() && id == ed.live_root { ed.live_gen } else { 0 };
+        let holds_selection = if id.is_some() && id == selected_root { selected.clone() } else { None };
+        let key = format!("root/{}", id.as_deref().map_or_else(|| n.to_string(), str::to_owned));
+        let (paint, live) = (&paint, &live);
+        world = world.child(memo(key, (ed.canvas_gen, live_gen, holds_selection, t.dark), move || paint.boxed(r, [0.0, 0.0], live).unwrap_or_else(el)));
+    }
     let world = el().key("camera").absolute(0.0, 0.0).live_offset(&ed.live_pan).live_scale(&ed.live_zoom).origin(0.0, 0.0).child(world);
 
     // Nothing on the canvas springs: the outlines, handles and labels are rebuilt at each

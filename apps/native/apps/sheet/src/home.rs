@@ -1,43 +1,51 @@
-//! The design browser: every file as a tile with a live preview, plus search and archive.
+//! The design browser: every file as a tile with a drawn thumbnail, plus search and archive.
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rune::{Cx, El, ScrollSpec, col, el, memo, row};
+use rune::{Cx, El, ScrollSpec, col, el, row};
 use sheet_db::{DesignSummary, Listing};
-use sheet_layout::Layout;
-use sheet_css::StyledTree;
-use sheet_model::Document;
 
 use crate::App;
 use crate::menu::{Anchor, Item, Menu};
-use sheet_render::{Paint, content_bounds};
 use crate::theme::{Theme, ty};
 use crate::theme::mo;
 use crate::widgets::{Seg, card, empty, icon_button, label, primary, segmented, theme_toggle, vibrant};
 
-pub struct Preview {
-    doc: Document,
-    styled: StyledTree,
-    layout: Layout,
+/// A file's thumbnail, drawn once into an image: one element per tile instead of the
+/// design's thousands, so the file list commits, lays out and scrolls cheaply.
+pub enum Preview {
+    /// The page draws nothing.
+    Empty,
+    Image(rune::Pixels),
 }
+
+/// A built thumbnail and what it shows: the file's revision and the image generation it was
+/// drawn with (images decode after the first draw, which then draws again).
+pub struct Thumb {
+    pub revision: i64,
+    pub images: u64,
+    /// `None` for a file that could not be read or drawn.
+    pub preview: Option<Rc<Preview>>,
+}
+
+/// The thumbnail box in a tile, in points, and its margin around the page.
+const THUMB: (f32, f32) = (248.0, 160.0);
+const THUMB_PAD: f32 = 12.0;
 
 pub struct Home {
     pub listing: Listing,
     pub designs: Vec<DesignSummary>,
-    /// Laid-out thumbnails by design id, with the revision they show; `None` for a file that
-    /// could not be read.
-    pub previews: HashMap<String, (i64, Option<Rc<Preview>>)>,
+    /// Thumbnails by design id.
+    pub previews: HashMap<String, Thumb>,
     pub error: Option<String>,
     pub images: sheet_render::Images,
     pub player: sheet_shaders::Player,
-    /// Still frames of the shaders in the thumbnails, by node id.
-    pub shader_frames: sheet_render::Frames,
 }
 
 impl Home {
     pub fn new(images: sheet_render::Images, player: sheet_shaders::Player) -> Home {
-        Home { listing: Listing::Active, designs: Vec::new(), previews: HashMap::new(), error: None, images, player, shader_frames: sheet_render::Frames::default() }
+        Home { listing: Listing::Active, designs: Vec::new(), previews: HashMap::new(), error: None, images, player }
     }
 
     /// Lists the files again and drops previews that are out of date. The previews themselves
@@ -51,56 +59,57 @@ impl Home {
             Err(e) => self.error = Some(e.to_string()),
         }
         let current: HashMap<&str, i64> = self.designs.iter().map(|d| (d.id.as_str(), d.revision)).collect();
-        let before = self.previews.len();
-        self.previews.retain(|id, (rev, _)| current.get(id.as_str()) == Some(rev));
-        if self.previews.len() != before {
-            self.sync_shaders();
-        }
+        self.previews.retain(|id, t| current.get(id.as_str()) == Some(&t.revision));
     }
 
-    /// Whether some listed file has no preview yet.
+    /// Whether some listed file has no thumbnail, or one drawn before images it shows arrived.
     pub fn previews_pending(&self) -> bool {
-        self.designs.iter().any(|d| !self.previews.contains_key(&d.id))
+        let generation = self.images.generation();
+        self.designs.iter().any(|d| self.previews.get(&d.id).is_none_or(|t| t.images != generation))
     }
 
-    /// Lays out missing previews, newest first, for about `budget` of wall time (at least
-    /// one). Returns whether any was built; a file that can't be read is skipped and shows
-    /// an empty tile.
+    /// Draws missing (then image-stale) thumbnails, newest first, for about `budget` of wall
+    /// time (at least one). Returns whether any was drawn; a stale one stays up until its
+    /// replacement is ready, and a file that can't be read shows an empty tile.
     pub fn build_previews(&mut self, db: &sheet_db::Db, budget: std::time::Duration) -> bool {
         let start = std::time::Instant::now();
+        let generation = self.images.generation();
+        let mut todo: Vec<(bool, String, i64)> = self
+            .designs
+            .iter()
+            .filter_map(|d| match self.previews.get(&d.id) {
+                None => Some((false, d.id.clone(), d.revision)),
+                Some(t) if t.images != generation => Some((true, d.id.clone(), d.revision)),
+                Some(_) => None,
+            })
+            .collect();
+        // Missing ones first; `sort_by_key` is stable, so newest first within each group.
+        todo.sort_by_key(|(stale, ..)| *stale);
         let mut built = false;
-        let missing: Vec<(String, i64)> = self.designs.iter().filter(|d| !self.previews.contains_key(&d.id)).map(|d| (d.id.clone(), d.revision)).collect();
-        for (id, rev) in missing {
+        for (_, id, revision) in todo {
             if built && start.elapsed() > budget {
                 break;
             }
-            let preview = db.get(&id).ok().map(|rec| {
+            let preview = db.get(&id).ok().and_then(|rec| {
                 let (styled, layout) = sheet_render::lay_out(&rec.document, &None, &self.images);
-                Rc::new(Preview { doc: rec.document, styled, layout })
+                match sheet_render::thumbnail(Rc::new(rec.document), styled, layout, THUMB, THUMB_PAD, 2.0, &self.images) {
+                    Ok(Some(px)) => Some(Rc::new(Preview::Image(px))),
+                    Ok(None) => Some(Rc::new(Preview::Empty)),
+                    Err(e) => {
+                        eprintln!("[sheet] the thumbnail of design {id} could not be drawn ({e}); its tile stays empty");
+                        None
+                    }
+                }
             });
-            // An unreadable file is kept as `None` so it isn't retried every frame.
-            self.previews.insert(id, (rev, preview));
+            self.previews.insert(id, Thumb { revision, images: generation, preview });
             built = true;
-        }
-        if built {
-            self.sync_shaders();
         }
         built
     }
 
+    /// Thumbnails are images; the file list runs no live shaders, so the player stops.
     pub fn sync_shaders(&mut self) {
-        // Shader boxes in the thumbnails show one still frame each.
-        let mut jobs = Vec::new();
-        for (design, (_, p)) in &self.previews {
-            let Some(p) = p else { continue };
-            for b in p.layout.boxes.iter().filter(|b| !b.anonymous) {
-                let Some(id) = p.styled.nodes[b.styled].node_id() else { continue };
-                if let Some((shader, params)) = sheet_shaders::info(p.doc.nodes.get(id)) {
-                    jobs.push(sheet_shaders::Job { key: format!("{design}/{id}"), shader, params, size: (b.rect[2], b.rect[3]), scale: 0.5, still: true });
-                }
-            }
-        }
-        self.shader_frames = sheet_render::Frames(self.player.set_jobs(jobs).into_iter().filter_map(|(k, v)| k.split_once('/').map(|(_, n)| (n.to_owned(), v))).collect());
+        self.player.set_jobs(Vec::new());
     }
 }
 
@@ -114,23 +123,12 @@ fn ago(ms: i64) -> String {
     }
 }
 
-fn preview(t: &Theme, p: &Preview, w: f32, h: f32, media: &sheet_render::Frames, images: &sheet_render::Images) -> El {
-    let paint = Paint { layout: &p.layout, styled: &p.styled, doc: &p.doc, media, images };
-    let stage = p.doc.stage_color(&None).and_then(sheet_css::color::parse_color).map(|c| sheet_render::color(c.resolve(sheet_css::Rgba::BLACK)));
-    let Some(b) = content_bounds(&p.layout) else {
-        return el().size(w, h).center().child(label("Empty", ty::XS, t.muted_fg));
-    };
-    let pad = 12.0;
-    let k = ((w - pad * 2.0) / b[2].max(1.0)).min((h - pad * 2.0) / b[3].max(1.0)).min(1.0);
-    let ox = (w - b[2] * k) / 2.0 - b[0] * k;
-    let oy = (h - b[3] * k) / 2.0 - b[1] * k;
-    let world = paint.world(None, &|_| None).scale(k).origin(0.0, 0.0).absolute(ox, oy);
-    // Thousands of boxes per thumbnail: draw them once into a texture and reuse it.
-    let mut frame = el().size(w, h).clip_rounded(12.0).cache();
-    if let Some(bg) = stage {
-        frame = frame.fill(bg);
+fn preview(t: &Theme, p: &Preview) -> El {
+    let (w, h) = THUMB;
+    match p {
+        Preview::Empty => el().size(w, h).center().child(label("Empty", ty::XS, t.muted_fg)),
+        Preview::Image(px) => el().size(w, h).radius(8.0).pixels(px),
     }
-    frame.child(world)
 }
 
 fn file_menu(anchor: Anchor, id: String, archived: bool) -> Menu {
@@ -170,18 +168,14 @@ impl App {
     }
 }
 
-fn tile(t: &Theme, home: &Home, d: &DesignSummary, p: Option<&Rc<Preview>>, archived: bool, menu_key: Option<&str>) -> El {
-    let (w, h) = (248.0, 160.0);
+fn tile(t: &Theme, d: &DesignSummary, p: Option<&Rc<Preview>>, archived: bool, menu_key: Option<&str>) -> El {
+    let (w, h) = THUMB;
     let id_open = d.id.clone();
     let id_menu = d.id.clone();
     let id_more = d.id.clone();
     let more_key = format!("more/{}", d.id);
     let thumb = match p {
-        Some(p) => {
-            let p = p.clone();
-            let (media, images) = (&home.shader_frames, &home.images);
-            memo(format!("thumb/{}", d.id), (d.revision, t.dark, images.generation()), move || preview(t, &p, w, h, media, images))
-        }
+        Some(p) => preview(t, p),
         None => el().size(w, h),
     };
     // The button stays lit while its menu is open.
@@ -259,7 +253,7 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
     };
     let mut grid = row().w_full().flex_wrap().gap(12.0);
     for d in &shown {
-        grid = grid.child(tile(t, home, d, home.previews.get(&d.id).and_then(|(_, p)| p.as_ref()), archived, menu_key));
+        grid = grid.child(tile(t, d, home.previews.get(&d.id).and_then(|t| t.preview.as_ref()), archived, menu_key));
     }
     let body = if shown.is_empty() {
         if archived {

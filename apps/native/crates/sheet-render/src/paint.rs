@@ -457,6 +457,12 @@ impl Paint<'_> {
         Some(e)
     }
 
+    /// The page's top-level boxes in paint order, for drawing each one on its own (and
+    /// rebuilding only the ones that changed).
+    pub fn roots(&self) -> Vec<usize> {
+        self.layout.boxes.first().map(|root| self.ordered(&root.children)).unwrap_or_default()
+    }
+
     /// The whole page as one element of the page's laid-out size.
     pub fn world(&self, background: Option<Color>, live: &dyn Fn(&str) -> Option<El>) -> El {
         let Some(root) = self.layout.boxes.first() else { return el() };

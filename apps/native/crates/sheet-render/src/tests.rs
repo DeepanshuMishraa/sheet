@@ -163,3 +163,30 @@ fn bundled_fonts_register_under_their_css_names() {
         assert!(names.iter().any(|n| n == family), "{family}: {names:?}");
     }
 }
+
+
+#[test]
+fn relaying_out_one_free_root_matches_a_full_layout() {
+    let before = doc();
+    let (styled, layout) = lay_out(&before, &None, no_images());
+    // Resize the free frame; its child keeps its own box.
+    let mut after = before.clone();
+    if let Some(sheet_model::Node::Element(e)) = after.nodes.get_mut("f") {
+        e.styles.insert("width".into(), "260px".into());
+        e.styles.insert("left".into(), "120px".into());
+    }
+    let Some((st, lay)) = relayout_root(&after, &None, no_images(), &styled, &layout, "f") else { panic!("an absolute root relays out alone") };
+    let (_, full) = lay_out(&after, &None, no_images());
+    for id in ["f", "b"] {
+        let (Some(&a), Some(&b)) = (lay.by_node.get(id), full.by_node.get(id)) else { panic!("{id} is laid out") };
+        assert_eq!(lay.boxes[a].rect, full.boxes[b].rect, "{id}");
+        assert_eq!(st.nodes[lay.boxes[a].styled].node_id(), Some(id));
+    }
+    assert_eq!(lay.boxes[0].children.len(), layout.boxes[0].children.len(), "one root replaced, none added");
+    // A root in normal flow depends on its siblings: the caller lays the page out instead.
+    let (styled2, layout2) = lay_out(&before, &Some("p".into()), no_images());
+    let flow = layout2.boxes.first().and_then(|r| r.children.first()).and_then(|&c| styled2.nodes[layout2.boxes[c].styled].node_id().map(str::to_owned));
+    if let Some(flow) = flow {
+        assert!(relayout_root(&before, &Some("p".into()), no_images(), &styled2, &layout2, &flow).is_none());
+    }
+}

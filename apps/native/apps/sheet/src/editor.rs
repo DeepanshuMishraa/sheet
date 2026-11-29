@@ -141,6 +141,13 @@ pub struct Editor {
     /// What the shader player was last told (layout version, gallery open, each box's scale and
     /// stillness); `sync_shaders` skips repeats. `None` makes the next call send it again.
     pub shader_plan: Option<(u64, bool, Vec<(f32, bool)>)>,
+    /// Bumped on every full layout; the canvas memoizes each top-level frame on it.
+    pub canvas_gen: u64,
+    /// During a live resize or restyle: the press-time layout that previews splice one
+    /// frame into, the frame being laid out again, and a counter for its redraws.
+    pub live_base: Option<(Rc<StyledTree>, Rc<Layout>)>,
+    pub live_root: Option<NodeId>,
+    pub live_gen: u64,
     /// The page's shader boxes (id, page rect, shader, params) for a layout version.
     pub shader_boxes: (u64, Vec<(NodeId, [f32; 4], &'static sheet_shaders::Shader, sheet_shaders::Params)>),
     pub review: Option<Review>,
@@ -419,6 +426,10 @@ impl Editor {
             export_selection: false,
             canvas_text: None,
             shader_plan: None,
+            canvas_gen: 0,
+            live_base: None,
+            live_root: None,
+            live_gen: 0,
             shader_boxes: (0, Vec::new()),
             review: None,
             layer_drop: None,
@@ -741,6 +752,9 @@ impl Editor {
         self.styled = Rc::new(styled);
         self.layout = Rc::new(layout);
         self.version += 1;
+        self.canvas_gen += 1;
+        self.live_base = None;
+        self.live_root = None;
         self.sync_dirty();
         self.sync_shaders();
         if let Some(id) = &self.selected
@@ -993,13 +1007,11 @@ impl Editor {
         }
         let Gesture::Styling { id, base, styles: held } = &mut self.gesture else { return };
         *held = styles.clone();
+        let id = id.clone();
         let tx = Transaction::new("Style", vec![Operation::NodePatch { id: id.clone(), patch: NodePatch::Element { tag: None, attributes: BTreeMap::new(), styles } }]);
         if let Ok(result) = base.apply(&tx) {
             self.doc = Rc::new(result.document);
-            let (styled, layout) = lay_out(&self.doc, &self.page, &self.images);
-            self.styled = Rc::new(styled);
-            self.layout = Rc::new(layout);
-            self.version += 1;
+            self.lay_out_live(&id);
         }
     }
 
@@ -1442,16 +1454,53 @@ impl Editor {
     pub fn preview_resize(&mut self, delta: [f32; 2], keep_ratio: bool) {
         let Gesture::Resizing { id, handle, start, origin, base, styles } = &mut self.gesture else { return };
         *styles = resize_styles(*handle, *start, *origin, delta, keep_ratio);
+        let id = id.clone();
         let tx = Transaction::new("Resize", vec![Operation::NodePatch {
             id: id.clone(),
             patch: NodePatch::Element { tag: None, attributes: BTreeMap::new(), styles: styles.clone() },
         }]);
         if let Ok(result) = base.apply(&tx) {
             self.doc = Rc::new(result.document);
-            let (styled, layout) = lay_out(&self.doc, &self.page, &self.images);
-            self.styled = Rc::new(styled);
-            self.layout = Rc::new(layout);
-            self.version += 1;
+            self.lay_out_live(&id);
+        }
+    }
+
+    /// Lays out a live preview that changed `id`: only its top-level frame when that frame is
+    /// free-placed (spliced into the press-time layout), else the whole page. The release
+    /// commits and lays the page out in full, so what is saved is exact.
+    fn lay_out_live(&mut self, id: &str) {
+        let base = self.live_base.get_or_insert_with(|| (self.styled.clone(), self.layout.clone())).clone();
+        let root = self.top_root(&base.1, id);
+        let partial = root.as_deref().and_then(|r| sheet_render::relayout_root(&self.doc, &self.page, &self.images, &base.0, &base.1, r));
+        match (root, partial) {
+            (Some(root), Some((styled, layout))) => {
+                self.styled = Rc::new(styled);
+                self.layout = Rc::new(layout);
+                self.live_root = Some(root);
+                self.live_gen += 1;
+            }
+            _ => {
+                let (styled, layout) = lay_out(&self.doc, &self.page, &self.images);
+                self.styled = Rc::new(styled);
+                self.layout = Rc::new(layout);
+                self.canvas_gen += 1;
+                self.live_root = None;
+                self.live_base = None;
+            }
+        }
+        self.version += 1;
+    }
+
+    /// The top-level frame of `layout` that `id` is drawn in (itself, or its nearest ancestor
+    /// that is a child of the page box).
+    pub fn top_root(&self, layout: &Layout, id: &str) -> Option<NodeId> {
+        let tops = &layout.boxes.first()?.children;
+        let mut at = id;
+        loop {
+            if layout.by_node.get(at).is_some_and(|b| tops.contains(b)) {
+                return Some(at.to_owned());
+            }
+            at = self.doc.nodes.get(at)?.parent_id()?;
         }
     }
 
@@ -2623,6 +2672,24 @@ mod tests {
         assert!(!ed.right_open);
         ed.set_right(&db, RightTab::Comments);
         assert!(ed.right_open, "Comments opens the panel");
+    }
+
+    #[test]
+    fn a_live_resize_lays_out_one_frame_and_the_release_saves_it() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 200.0, 100.0, "A");
+        ed.add_frame(&db, 120.0, 80.0, "B");
+        let b = ed.selected.clone().unwrap_or_default();
+        let before = ed.canvas_gen;
+        ed.begin_resize([1, 1]);
+        ed.preview_resize([30.0, 20.0], false);
+        assert_eq!(ed.live_root.as_deref(), Some(b.as_str()), "only the resized frame is laid out again");
+        assert_eq!(ed.canvas_gen, before, "the other frames keep their drawing");
+        let live = ed.layout.by_node.get(&b).map(|&i| ed.layout.boxes[i].rect);
+        ed.end_resize(&db, false);
+        assert!(ed.live_root.is_none() && ed.canvas_gen > before, "the release lays the page out in full");
+        assert_eq!(ed.layout.by_node.get(&b).map(|&i| ed.layout.boxes[i].rect), live, "the preview matched the saved layout");
+        assert_eq!(style(&ed, &b, "width").as_deref(), Some("150px"));
     }
 
     #[test]
