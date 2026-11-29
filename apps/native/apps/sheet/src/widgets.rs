@@ -102,26 +102,44 @@ pub struct Seg {
     pub help: Option<String>,
 }
 
-/// A segmented control: the chosen option sits on a raised pill that slides between options.
-/// `pick` runs with the pressed option's id.
+/// A segmented control: a recessed track, and the chosen option on a raised, lit pill that
+/// slides between options. `pick` runs with the pressed option's id.
 pub fn segmented(t: &Theme, key: &str, segs: Vec<Seg>, chosen: &str, pick: impl Fn(&mut App, &'static str, &mut Tx) + Clone + 'static) -> El {
-    let mut bar = row().key(key.to_owned()).w_full().h(30.0).padding(2.0).gap(2.0).radius(8.0).fill(t.well);
+    // The group is one raised slab in its own tone (no outline): lit along its top, a soft
+    // drop below. The chosen option rises further on its pill.
+    let (slab, lit, drop) = if t.dark {
+        (rune::color::hex("#2b2b2b").unwrap_or(t.surface_2), Color::WHITE.alpha(0.06), Color::BLACK.alpha(0.45))
+    } else {
+        (rune::color::hex("#e6e6e3").unwrap_or(t.secondary), Color::WHITE.alpha(0.8), Color::BLACK.alpha(0.06))
+    };
+    let mut bar = row().key(key.to_owned()).w_full().h(34.0).padding(3.0).gap(2.0).radius(11.0).fill(slab)
+        .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 0.0, spread: 0.0, color: lit, inset: true })
+        .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 3.0, spread: 0.0, color: drop, inset: false })
+        .animated_changes();
+    let pill_id = format!("{key}/pill");
     for s in segs {
         let on = s.id == chosen;
         let id = s.id;
         let pick = pick.clone();
-        let mut cell = el().grow(1.0).h_full().radius(6.0).center().focusable(true).on_press_tx(move |a: &mut App, tx: &mut Tx| pick(a, id, tx));
+        // Each option is at least as wide as its label (and icon) plus breathing room; spare
+        // width is shared out, so text never crowds its neighbours.
+        let text_w = if s.label.is_empty() { 0.0 } else { rune::text::measure(&s.label, &[], ty::SM, None).0 };
+        let natural = text_w + if s.icon.is_some() { 15.0 } else { 0.0 } + if s.icon.is_some() && text_w > 0.0 { 6.0 } else { 0.0 } + 16.0;
+        let mut cell = el().grow(1.0).min_w(natural).h_full().radius(8.0).center().focusable(true).press_scale(mo::PRESS).on_press_tx(move |a: &mut App, tx: &mut Tx| pick(a, id, tx));
         if on {
-            // The raised pill under the chosen option; it moves at once.
+            // The raised pill: lit from above (a lighter top, a bright inner edge), an edge
+            // ring, a tight contact shadow and a soft drop. It slides to the next choice.
             let [highlight, contact, _] = elevation(t);
+            let (top, bottom) = if t.dark { (t.surface_2.mix(Color::WHITE, 0.07), t.surface_2) } else { (Color::WHITE, t.surface_2) };
             cell = cell.child(
-                el().absolute(0.0, 0.0).w_full().h_full().radius(6.0).fill(t.surface_2)
-                    .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: t.edge, inset: false })
+                el().key(pill_id.clone()).matched(pill_id.clone()).matched_in_place().matched_motion(rune::Spring::new(0.28, 0.0))
+                    .absolute(0.0, 0.0).w_full().h_full().radius(8.0).fill(bottom).gradient(top, bottom)
                     .box_shadow(highlight)
-                    .box_shadow(contact),
+                    .box_shadow(contact)
+                    .box_shadow(rune::Shadow { x: 0.0, y: 3.0, blur: 8.0, spread: -2.0, color: t.shadow.alpha(if t.dark { 0.9 } else { 0.5 }), inset: false }),
             );
         } else {
-            cell = cell.hover(t.hover);
+            cell = cell.hover(t.hover).motion(mo::HOVER);
         }
         let ink = if on { t.ink } else { t.muted_fg };
         let mut inner = row().gap(6.0).items_center();
@@ -216,14 +234,22 @@ pub fn toast(t: &Theme, key: &str, message: &str, notice: Notice, close: impl Fn
         Notice::Info => ("check", t.success),
         Notice::Error => ("info", t.destructive),
     };
-    let badge = el().size(20.0, 20.0).radius(10.0).center().fill(tint.alpha(0.14)).child(icon(mark, 12.0, tint));
-    floating(t, row().key(key.to_owned()).max_w(440.0).shrink().min_w(0.0).min_h(40.0).pl(10.0).pr(4.0).py(4.0).gap(10.0).radius(10.0).items_center())
+    // A small raised tile for the mark: tinted, edged and lit from above like the rest.
+    let [highlight, _, _] = elevation(t);
+    let badge = el().size(26.0, 26.0).radius(8.0).center().fill(tint.alpha(if t.dark { 0.18 } else { 0.12 }))
+        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: tint.alpha(0.18), inset: true })
+        .box_shadow(highlight)
+        .child(icon(mark, 14.0, tint));
+    // The message keeps its natural width up to 380 points and wraps past it, so a short
+    // notice reads on one line instead of a word per line.
+    floating(t, row().key(key.to_owned()).min_h(44.0).pl(9.0).pr(6.0).py(6.0).gap(10.0).radius(12.0).items_center())
         .animated_changes()
-        .transition(Transition::offset(0.0, 8.0).combined(Transition::opacity()))
+        .transition(Transition::offset(0.0, 8.0).combined(Transition::scale(0.97)).combined(Transition::opacity()))
         .transition_motion(mo::ENTER, mo::EXIT)
         .child(badge)
-        .child(label(message.to_owned(), ty::SM, t.ink).wrap().grow(1.0).shrink().min_w(0.0).py(6.0))
-        .child(pressable(t, el().size(28.0, 28.0).radius(7.0).center()).key(format!("{key}/close")).label("Dismiss").child(icon("close", 12.0, t.muted_fg)).on_press(close))
+        .child(label(message.to_owned(), ty::SM, t.ink).wrap().max_w(380.0).py(4.0))
+        .child(el().w(1.0).h(18.0).fill(t.line))
+        .child(pressable(t, el().size(26.0, 26.0).radius(7.0).center()).key(format!("{key}/close")).label("Dismiss").help("Dismiss").child(icon("close", 11.0, t.muted_fg)).on_press(close))
 }
 
 /// Where a slider drag is: still moving, or let go (with whether it was cancelled).

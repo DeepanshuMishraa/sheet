@@ -95,6 +95,13 @@ impl Document {
         out
     }
 
+    /// One subtree's DOM as code to paste elsewhere: no `data-sheet-node` ids.
+    pub fn portable_node_html(&self, id: &str) -> String {
+        let mut out = String::new();
+        self.write_node(&self.index(), id, &mut out, false);
+        out
+    }
+
     /// Every stylesheet in cascade order; rules sharing conditions share one at-rule block.
     pub fn to_css(&self) -> String {
         self.ordered_stylesheets().into_iter().map(sheet_css).collect()

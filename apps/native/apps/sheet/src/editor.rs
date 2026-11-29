@@ -166,6 +166,17 @@ pub struct Editor {
     pub right_open: bool,
     /// The inspector's raw CSS list, folded by default.
     pub css_open: bool,
+    /// A numeric field being scrubbed (its label dragged): the field and its value at the press.
+    pub scrub: Option<(String, f32)>,
+    /// Whether the commit dialog is open.
+    pub committing: bool,
+    /// Whether New design made this design in this session: left empty, it is discarded
+    /// when its tab closes.
+    pub created_here: bool,
+    /// The document the next commit counts from (the last commit, or where it began).
+    pub head: Option<Rc<Document>>,
+    /// Whether anything changed since `head`: Commit is enabled only then.
+    pub dirty: bool,
 }
 
 /// A layer a drawing tool makes: where it goes (page points), whether it takes that size or
@@ -417,6 +428,11 @@ impl Editor {
             left_open: true,
             right_open: false,
             css_open: false,
+            scrub: None,
+            committing: false,
+            created_here: false,
+            head: None,
+            dirty: true,
         };
         ed.sync_shaders();
         ed.refresh_rows();
@@ -457,45 +473,80 @@ impl Editor {
         }
     }
 
+    /// The commits of what is open (Main's, or the open branch's) and what the next commit
+    /// counts from, so Commit knows whether anything changed.
     pub fn refresh_versions(&mut self, db: &Db) {
-        match db.versions(&self.design.id) {
+        let target = self.branch.as_ref().map(|b| b.id.clone());
+        match db.commits(&self.design.id, target.as_deref()) {
             Ok(v) => self.versions = v,
             Err(e) => self.status = Some(e.to_string()),
         }
+        self.head = db.head(&self.design.id, target.as_deref(), &self.doc).ok().map(Rc::new);
+        self.sync_dirty();
     }
 
-    /// Saves the current document as a named version of Main.
+    /// Whether the document differs from the last commit. Unknown (no head read) counts as
+    /// changed, so Commit is never wrongly disabled.
+    fn sync_dirty(&mut self) {
+        self.dirty = self.head.as_ref().is_none_or(|h| !h.diff(&self.doc).is_empty());
+    }
+
+    /// Commits the current document to what is open (Main or the branch) under the typed
+    /// message, or "Commit N" when it is empty. Closes the commit dialog when it saves.
     pub fn save_version(&mut self, db: &Db) {
-        if self.branch.is_some() {
-            self.status = Some("Versions are kept for Main. Apply this branch to Main, then save a version there.".into());
-            return;
-        }
+        self.refresh_versions(db);
         let name = self.version_name.text.trim().to_owned();
-        let name = if name.is_empty() { format!("Version {}", self.versions.len() + 1) } else { name };
-        match db.commit_version(&self.design.id, &name, &self.doc, true) {
-            Ok(Some(_)) => {
+        let name = if name.is_empty() { format!("Commit {}", self.versions.len() + 1) } else { name };
+        let target = self.branch.as_ref().map(|b| b.id.clone());
+        match db.commit(&self.design.id, target.as_deref(), &name, &self.doc, true) {
+            Ok(Some(v)) => {
                 self.version_name = TextEdit::new("");
-                self.status = None;
+                self.committing = false;
+                self.status = Some(format!("Committed \u{201c}{}\u{201d} to {} (+{} \u{2212}{} ~{}).", v.message, self.target_name(), v.added, v.removed, v.changed));
             }
-            Ok(None) => self.status = Some("Nothing changed since the last version, so none was saved.".into()),
+            Ok(None) => self.status = Some(format!("Nothing changed on {} since its last commit, so nothing was committed.", self.target_name())),
             Err(e) => self.status = Some(e.to_string()),
         }
         self.refresh_versions(db);
     }
 
-    /// Restores a version onto Main (the second press; the first asks to confirm).
+    /// What is open, as people read it: "Main" or the branch's name.
+    pub fn target_name(&self) -> String {
+        self.branch.as_ref().map_or_else(|| "Main".to_owned(), |b| b.name.clone())
+    }
+
+    /// Opens or closes the commit dialog.
+    pub fn toggle_commit(&mut self, db: &Db) {
+        if self.committing {
+            self.committing = false;
+            return;
+        }
+        self.refresh_versions(db);
+        if self.dirty {
+            self.committing = true;
+        } else {
+            self.status = Some(format!("Nothing changed on {} since its last commit.", self.target_name()));
+        }
+    }
+
+    /// Checks out a commit of what is open, Main or the branch (the second press; the first
+    /// asks to confirm). The document before it stays reachable: commit it first to keep it.
     pub fn restore_version(&mut self, db: &Db, id: &str) {
         if self.confirm_restore.as_deref() != Some(id) {
             self.confirm_restore = Some(id.to_owned());
             return;
         }
         self.confirm_restore = None;
-        if self.branch.is_some() {
-            self.switch_branch(db, None);
-        }
-        match db.restore_version(&self.design.id, id, self.design.revision) {
+        let restored = match &self.branch {
+            Some(b) => db.restore_draft_version(&self.design.id, &b.id, id, b.revision),
+            None => db.restore_version(&self.design.id, id, self.design.revision),
+        };
+        match restored {
             Ok((revision, doc)) => {
-                self.design.revision = revision;
+                match &mut self.branch {
+                    Some(b) => b.revision = revision,
+                    None => self.design.revision = revision,
+                }
                 self.doc = Rc::new(doc);
                 // The restore replaced the document wholesale; old inverses no longer apply.
                 self.undo.clear();
@@ -504,7 +555,7 @@ impl Editor {
                 self.relayout();
                 self.status = None;
             }
-            Err(e) => self.status = Some(format!("{e}. The version was not restored.")),
+            Err(e) => self.status = Some(format!("{e}. The commit was not checked out; {} is as it was.", self.target_name())),
         }
     }
 
@@ -643,6 +694,7 @@ impl Editor {
         self.styled = Rc::new(styled);
         self.layout = Rc::new(layout);
         self.version += 1;
+        self.sync_dirty();
         self.sync_shaders();
         if let Some(id) = &self.selected
             && !self.doc.nodes.contains_key(id)
@@ -1029,6 +1081,7 @@ impl Editor {
                 self.selected = None;
                 self.relayout();
                 self.refresh_branches(db);
+                self.refresh_versions(db);
             }
             Err(e) => self.status = Some(e.to_string()),
         }
@@ -1041,9 +1094,11 @@ impl Editor {
         }
     }
 
+    /// A new branch of what is open: of Main, or of the open branch (with its work so far).
     pub fn create_branch(&mut self, db: &Db) {
         let name = format!("Branch {}", self.branches.len() + 1);
-        match db.create_draft(&self.design.id, &name) {
+        let from = self.branch.as_ref().map(|b| b.id.clone());
+        match db.create_draft_from(&self.design.id, &name, from.as_deref()) {
             Ok(d) => self.switch_branch(db, Some(&d.id)),
             Err(e) => self.status = Some(e.to_string()),
         }
@@ -1197,9 +1252,59 @@ impl Editor {
             })
             .collect();
         let name = self.doc.layer_name(&id);
+        self.define(db, name, fresh[&id].clone(), template);
+    }
+
+    /// Defines component `name` from `template`, a subtree rooted at `root` off every page.
+    fn define(&mut self, db: &Db, name: String, root: NodeId, template: Vec<Node>) -> Option<String> {
         let sheet = sheet_model::StyleSheet { id: sheet_model::new_id("stylesheet"), name: format!("component:{name}"), order: 1024.0, rules: Default::default(), rule_order: Vec::new() };
-        let component = sheet_model::Component { id: sheet_model::new_id("component"), name: name.clone(), template_root_ids: vec![fresh[&id].clone()], stylesheet_id: Some(sheet.id.clone()), description: None };
+        let component = sheet_model::Component { id: sheet_model::new_id("component"), name: name.clone(), template_root_ids: vec![root], stylesheet_id: Some(sheet.id.clone()), description: None };
+        let id = component.id.clone();
+        let before = self.doc.components.len();
         self.transact(db, Transaction::new(format!("Define {name}"), vec![Operation::ComponentDefine { component, template, stylesheet: Some(sheet) }]));
+        (self.doc.components.len() > before).then_some(id)
+    }
+
+    /// A new component from nothing: a labelled button to restyle, placed as an instance.
+    pub fn new_component(&mut self, db: &Db) {
+        let n = self.doc.components.len() + 1;
+        let name = format!("Component {n}");
+        let (root, text) = (sheet_model::new_id("element"), sheet_model::new_id("text"));
+        let styles: BTreeMap<String, String> = [
+            ("display", "inline-flex"),
+            ("align-items", "center"),
+            ("justify-content", "center"),
+            ("gap", "8px"),
+            ("padding", "10px 18px"),
+            ("border-radius", "10px"),
+            ("background", "#171717"),
+            ("color", "#ffffff"),
+            ("font-size", "14px"),
+            ("font-weight", "500"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let template = vec![
+            Node::Element(sheet_model::ElementNode { id: root.clone(), parent_id: None, order: 1.0, namespace: sheet_model::Namespace::Html, tag: "div".into(), attributes: BTreeMap::new(), styles }),
+            Node::Text(sheet_model::TextNode { id: text, parent_id: Some(root.clone()), order: 1.0, text: "Button".into() }),
+        ];
+        if let Some(c) = self.define(db, name, root, template) {
+            self.insert_instance(db, &c);
+        }
+    }
+
+    /// A component's template as HTML to paste into a codebase.
+    pub fn component_code(&self, component: &str) -> Option<String> {
+        let c = self.doc.components.get(component)?;
+        let root = c.template_root_ids.first()?;
+        Some(self.doc.portable_node_html(root))
+    }
+
+    /// Deletes a component; refused (with the reason in the status line) while instances use it.
+    pub fn delete_component(&mut self, db: &Db, component: &str) {
+        let name = self.doc.components.get(component).map(|c| c.name.clone()).unwrap_or_default();
+        self.transact(db, Transaction::new(format!("Delete {name}"), vec![Operation::ComponentDelete { id: component.to_owned() }]));
     }
 
     /// An instance of `component`: inside the selected element, or placed like an insert.
@@ -1342,6 +1447,56 @@ impl Editor {
             }
         };
         self.set_styles(db, BTreeMap::from([(prop, css)]), "Edit style");
+    }
+
+    /// Whether field `name` holds a number a drag on its label can scrub.
+    pub fn scrubs(name: &str) -> bool {
+        QUICK.iter().any(|(k, kind)| *k == name && matches!(kind, FieldKind::Length | FieldKind::Rotation | FieldKind::Percent))
+    }
+
+    /// Starts a scrub on field `name`: its value now is what it holds, else what the layout
+    /// computes, else the property's default.
+    pub fn begin_scrub(&mut self, name: &str) {
+        let Some(&(_, kind)) = QUICK.iter().find(|(k, _)| *k == name) else { return };
+        if !Editor::scrubs(name) {
+            return;
+        }
+        let typed = self.quick.iter().find(|f| f.name == name).and_then(|f| crate::props::number(&f.edit.text));
+        let fallback = if kind == FieldKind::Percent { 100.0 } else { 0.0 };
+        let start = typed.or_else(|| self.computed(name).and_then(|c| c.parse().ok())).unwrap_or(fallback);
+        self.scrub = Some((name.to_owned(), start));
+    }
+
+    /// Moves a scrub to `delta` units from where it started, restyling live; sizes stay at
+    /// zero or more and opacity within 0–100.
+    pub fn scrub_to(&mut self, delta: f32) {
+        let Some((name, start)) = self.scrub.clone() else { return };
+        let Some(&(_, kind)) = QUICK.iter().find(|(k, _)| *k == name) else { return };
+        let mut v = (start + delta).round();
+        if kind == FieldKind::Percent {
+            v = v.clamp(0.0, 100.0);
+        } else if !matches!(name.as_str(), "left" | "top" | "rotation" | "letter-spacing") {
+            v = v.max(0.0);
+        }
+        let text = format!("{v}");
+        if let Some(f) = self.quick.iter_mut().find(|f| f.name == name) {
+            f.edit = TextEdit::new(text.clone());
+        }
+        let (prop, css) = match kind {
+            FieldKind::Rotation => ("transform".to_owned(), crate::props::with_rotation(self.style("transform"), v)),
+            FieldKind::Percent => (name.clone(), (v < 100.0).then(|| format!("{}", v / 100.0))),
+            _ => (name.clone(), Some(crate::props::length(&text))),
+        };
+        self.preview_styles(BTreeMap::from([(prop, css)]));
+    }
+
+    /// Ends a scrub: saves it as one undo step, or puts the layer back when `cancelled`.
+    pub fn end_scrub(&mut self, db: &Db, cancelled: bool) {
+        if self.scrub.take().is_none() {
+            return;
+        }
+        self.end_style_preview(db, cancelled, "Edit style");
+        self.sync_fields();
     }
 
     /// The computed value of `name` on the selection, for a field's placeholder.
@@ -1990,6 +2145,71 @@ mod tests {
         let Ok(rec) = db.get(&d.id) else { panic!("get") };
         let ed = Editor::open(rec.summary, rec.document, sheet_shaders::Player::spawn(), sheet_render::Images::default());
         (db, ed)
+    }
+
+    #[test]
+    fn scrubbing_a_field_previews_then_saves_one_step() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 200.0, 100.0, "Card");
+        let steps = ed.undo.len();
+        ed.begin_scrub("width");
+        ed.scrub_to(15.0);
+        assert_eq!(ed.style("width"), Some("215px"), "previews live");
+        ed.scrub_to(-500.0);
+        assert_eq!(ed.style("width"), Some("0px"), "sizes stop at zero");
+        ed.scrub_to(40.0);
+        ed.end_scrub(&db, false);
+        assert_eq!(ed.style("width"), Some("240px"));
+        assert_eq!(ed.undo.len(), steps + 1, "one undo step");
+        ed.begin_scrub("width");
+        ed.scrub_to(10.0);
+        ed.end_scrub(&db, true);
+        assert_eq!(ed.style("width"), Some("240px"), "a cancelled scrub puts it back");
+        ed.begin_scrub("fill");
+        assert!(ed.scrub.is_none(), "colours do not scrub");
+    }
+
+    #[test]
+    fn commits_follow_the_open_branch_and_branches_nest() {
+        let (db, mut ed) = editor();
+        ed.create_branch(&db);
+        let a = ed.branch.clone().map(|b| b.id).unwrap_or_default();
+        ed.refresh_versions(&db);
+        assert!(!ed.dirty, "a fresh branch has nothing to commit");
+        ed.add_frame(&db, 100.0, 100.0, "On A");
+        assert!(ed.dirty, "an edit enables Commit");
+        ed.save_version(&db);
+        assert_eq!(ed.versions.len(), 1, "{:?}", ed.status);
+        assert!(!ed.dirty, "committing clears it");
+        ed.toggle_commit(&db);
+        assert!(!ed.committing, "nothing to commit keeps the dialog shut");
+        assert_eq!(db.versions(&ed.design.id).map(|v| v.len()).ok(), Some(0), "Main's history is untouched");
+        // A branch made on A starts with A's work.
+        ed.create_branch(&db);
+        assert_ne!(ed.branch.as_ref().map(|b| b.id.clone()), Some(a.clone()));
+        assert_eq!(ed.doc.node_count(), 1);
+        assert!(ed.versions.is_empty(), "a new branch has its own history");
+        // Back on A, checking out its commit restores it after a delete.
+        ed.switch_branch(&db, Some(&a));
+        ed.select(ed.doc.nodes.keys().next().cloned());
+        ed.delete_selected(&db);
+        assert_eq!(ed.doc.node_count(), 0);
+        let c = ed.versions[0].id.clone();
+        ed.restore_version(&db, &c);
+        ed.restore_version(&db, &c);
+        assert_eq!(ed.doc.node_count(), 1, "{:?}", ed.status);
+    }
+
+    #[test]
+    fn a_blank_component_is_defined_and_placed() {
+        let (db, mut ed) = editor();
+        ed.new_component(&db);
+        assert_eq!(ed.doc.components.len(), 1, "{:?}", ed.status);
+        assert_eq!(ed.doc.instances.len(), 1);
+        let id = ed.doc.components.keys().next().cloned().unwrap_or_default();
+        assert!(ed.component_code(&id).is_some_and(|html| html.contains("Button") && !html.contains("data-sheet-node")));
+        ed.delete_component(&db, &id);
+        assert_eq!(ed.doc.components.len(), 1, "refused while an instance uses it");
     }
 
     #[test]

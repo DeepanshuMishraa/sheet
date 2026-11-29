@@ -22,29 +22,7 @@ const LAYER_ROW: f32 = 28.0;
 // ---------------------------------------------------------------------------------------------
 // Titlebar
 
-fn titlebar(t: &Theme, ed: &Editor, leading: f32) -> El {
-    let name: El = match &ed.name_edit {
-        Some(edit) => el().w(220.0).child(field_input(
-            t,
-            text_input(edit, ty::MEDIUM)
-                .key("design-name")
-                .w_full()
-                .color(t.ink)
-                .on_edit(|s: &mut App| s.editor_edit(|e| Some(e.name_edit.get_or_insert_with(|| rune::TextEdit::new("")))))
-                .on_submit(|s: &mut App, _tx| s.with_editor(|e, db| e.rename(db))),
-            "design-name",
-        )),
-        None => label(ed.design.name.clone(), ty::MEDIUM, t.ink)
-            .truncate()
-            .max_w(280.0)
-            .key("design-title")
-            .help("Double-click to rename")
-            .on_double_press(|s: &mut App| {
-                if let Some(e) = s.editor_mut() {
-                    e.name_edit = Some(rune::TextEdit::new(e.design.name.clone()));
-                }
-            }),
-    };
+fn titlebar(t: &Theme, s: &App, ed: &Editor, leading: f32) -> El {
     let branch = match &ed.branch {
         Some(b) => b.name.clone(),
         None => "Main".to_owned(),
@@ -88,18 +66,86 @@ fn titlebar(t: &Theme, ed: &Editor, leading: f32) -> El {
         .gap(6.0)
         .items_center()
         .window_drag()
-        .child(icon_button(t, "back", "back", "All files").on_press(|s: &mut App| s.close_editor()))
         .child(panel_toggle(t, "panel/left", "sidebar", ed.left_open, if ed.left_open { "Hide layers" } else { "Show layers" }).on_press(|s: &mut App| {
             if let Some(e) = s.editor_mut() {
                 e.left_open = !e.left_open;
             }
         }))
-        .child(el().w(2.0))
-        .child(name)
-        .child(label("/", ty::SM, t.muted_fg.alpha(0.6)))
+        .child(crate::widgets::vdivider(t))
+        .child(crate::tabs::strip(t, s))
+        .child(el().grow(1.0).min_w(8.0))
         .child(branch_chip)
-        .child(el().grow(1.0))
         .child(agents)
+        .child(commit_button(t, ed))
+}
+
+/// The titlebar's Commit button: records what is open (Main or the branch) in its history.
+fn commit_button(t: &Theme, ed: &Editor) -> El {
+    if !ed.dirty {
+        // Nothing to commit: a quiet, inert button.
+        return row().key("commit/open").h(28.0).pl(8.0).pr(10.0).gap(6.0).radius(8.0).items_center().fill(t.well)
+            .help(format!("No changes on {} since its last commit", ed.target_name()))
+            .child(icon("check", 14.0, t.muted_fg.alpha(0.6)))
+            .child(label("Commit", ty::MEDIUM, t.muted_fg.alpha(0.6)));
+    }
+    let [highlight, contact, _] = crate::theme::elevation(t);
+    row().key("commit/open").h(28.0).pl(8.0).pr(10.0).gap(6.0).radius(8.0).items_center()
+        .fill(t.accent)
+        .box_shadow(highlight)
+        .box_shadow(contact)
+        .hover(t.accent_fg.alpha(0.1))
+        .press(t.accent_fg.alpha(0.16))
+        .focusable(true).press_scale(mo::PRESS).motion(mo::HOVER)
+        .help(format!("Commit {}  ⌘S", ed.target_name()))
+        .child(icon("check", 14.0, t.accent_fg))
+        .child(label("Commit", ty::MEDIUM, t.accent_fg))
+        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+            s.with_editor(|e, db| e.toggle_commit(db));
+            if s.editor().is_some_and(|e| e.committing) {
+                tx.focus("version-name", false);
+            }
+        })
+}
+
+/// The commit dialog: a message, what it goes to, and the last few commits there.
+fn commit_dialog(t: &Theme, ed: &Editor) -> El {
+    let input = text_input(&ed.version_name, ty::MEDIUM)
+        .key("version-name")
+        .w_full()
+        .color(t.ink)
+        .placeholder(format!("Commit {}", ed.versions.len() + 1), t.muted_fg)
+        .label("Commit message")
+        .on_edit(|s: &mut App| s.editor_edit(|e| Some(&mut e.version_name)))
+        .on_submit(|s: &mut App, _| s.with_editor(|e, db| e.save_version(db)));
+    let mut recent = col().w_full().gap(2.0);
+    for v in ed.versions.iter().take(4) {
+        recent = recent.child(
+            row().key(format!("commit/recent/{}", v.id)).w_full().h(26.0).gap(8.0).items_center()
+                .child(el().size(6.0, 6.0).radius(3.0).fill(t.muted_fg.alpha(0.6)))
+                .child(label(v.message.clone(), ty::SM, t.ink).truncate().grow(1.0).min_w(0.0))
+                .child(label(crate::panels::ago(v.created_at), ty::XS, t.muted_fg)),
+        );
+    }
+    if ed.versions.is_empty() {
+        recent = recent.child(label(format!("No commits on {} yet.", ed.target_name()), ty::XS, t.muted_fg));
+    }
+    col().w(420.0).padding(18.0).gap(12.0)
+        .child(row().w_full().gap(8.0).items_center()
+            .child(label("Commit", ty::TITLE, t.ink).grow(1.0))
+            .child(row().h(24.0).pl(6.0).pr(8.0).gap(6.0).radius(7.0).items_center().fill(t.well).border(1.0, t.line)
+                .child(icon("branch", 13.0, t.muted_fg))
+                .child(label(ed.target_name(), ty::SM, t.ink))))
+        .child(label("Saves the design as it is now in this branch's history. Check out any commit later from History.", ty::SM, t.muted_fg).wrap().w_full())
+        .child(field_input(t, input, "version-name").h(34.0))
+        .child(col().w_full().gap(4.0).child(label("Recent", ty::LABEL, t.muted_fg)).child(recent))
+        .child(row().w_full().gap(6.0).pt(4.0)
+            .child(el().grow(1.0))
+            .child(ghost(t, "commit/cancel", "Cancel").on_press(|s: &mut App| {
+                if let Some(e) = s.editor_mut() {
+                    e.committing = false;
+                }
+            }))
+            .child(primary(t, "commit/save", "Commit").on_press(|s: &mut App| s.with_editor(|e, db| e.save_version(db)))))
 }
 
 /// A titlebar button that opens or closes a side panel; lit while the panel is open.
@@ -114,7 +160,11 @@ fn branch_menu(ed: &Editor) -> Menu {
         let name = if b.status == sheet_db::branches::Status::Proposed { format!("{} · proposed", b.name) } else { b.name.clone() };
         m = m.item(Item::new(format!("branch:{}", b.id), name).checked(on));
     }
-    m = m.separator().item(Item::new("branch-new", "New branch").icon("plus"));
+    let from = match &ed.branch {
+        Some(b) => format!("New branch from {}", b.name),
+        None => "New branch from Main".to_owned(),
+    };
+    m = m.separator().item(Item::new("branch-new", from).icon("plus")).item(Item::new("branch-commit", "Commit…").icon("check").keys("mod+s"));
     if ed.branch.is_some() {
         m = m
             .separator()
@@ -326,23 +376,59 @@ fn layers(t: &Theme, ed: &Editor) -> El {
 fn components(t: &Theme, ed: &Editor) -> El {
     let mut list = col().w_full().gap(1.0).px(8.0).pb(8.0);
     if ed.doc.components.is_empty() {
-        list = list.child(label("Select a layer, then + to make it a component.", ty::XS, t.muted_fg).wrap().w_full().px(4.0).pb(4.0));
+        list = list.child(label("Reusable parts agents and you place again and again. Press + to start one, or make one from the selection.", ty::XS, t.muted_fg).wrap().w_full().px(4.0).pb(4.0));
     }
     for c in ed.doc.components.values() {
-        let id = c.id.clone();
+        let (id, menu_id) = (c.id.clone(), c.id.clone());
         let uses = ed.doc.instances.values().filter(|i| i.component_id == c.id).count();
         list = list.child(
             row().key(format!("component/{}", c.id)).w_full().h(LAYER_ROW).px(8.0).gap(8.0).items_center().radius(6.0).hover(t.hover).focusable(true).press_scale(mo::PRESS)
-                .help("Insert an instance")
+                .help("Insert an instance · right-click for more")
                 .child(icon("component", 14.0, t.ink))
                 .child(label(c.name.clone(), ty::SM, t.ink).truncate().grow(1.0).min_w(0.0))
                 .child(label(format!("{uses}"), ty::MONO_XS, t.muted_fg))
-                .on_press(move |s: &mut App| s.with_editor(|e, db| e.insert_instance(db, &id))),
+                .on_press(move |s: &mut App| s.with_editor(|e, db| e.insert_instance(db, &id)))
+                .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut Tx| s.open_menu(component_menu(&menu_id, p.into()))),
         );
     }
+    let selected = ed.selected.as_ref().is_some_and(|id| matches!(ed.doc.nodes.get(id), Some(Node::Element(_))));
+    let add = icon_button(t, "component/new", "plus", "New component").on_press(move |s: &mut App| {
+        let m = Menu::new("component/new", |s: &mut App, picked, _| match picked {
+            "blank" => s.with_editor(|e, db| e.new_component(db)),
+            "selection" => s.with_editor(|e, db| e.define_component(db)),
+            _ => {}
+        })
+        .item(Item::new("blank", "New component").icon("component"))
+        .item(Item::new("selection", "From selection").icon("layers").enabled(selected));
+        s.open_menu(m);
+    });
     col().w_full().max_h(200.0).border_sides([1.0, 0.0, 0.0, 0.0], t.line)
-        .child(section(t, "Components", Some(icon_button(t, "component/new", "plus", "Make a component from the selection").on_press(|s: &mut App| s.with_editor(|e, db| e.define_component(db))))).px(12.0).pt(4.0))
+        .child(section(t, "Components", Some(add)).px(12.0).pt(4.0))
         .child(col().key("components").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list))
+}
+
+/// A component's menu: place it, copy its code, or delete it.
+fn component_menu(id: &str, at: crate::menu::Anchor) -> Menu {
+    let id = id.to_owned();
+    Menu::new(at, move |s: &mut App, picked, tx: &mut Tx| match picked {
+        "insert" => s.with_editor(|e, db| e.insert_instance(db, &id)),
+        "code" => {
+            let Some(e) = s.editor_mut() else { return };
+            match e.component_code(&id) {
+                Some(html) => {
+                    tx.copy_rich(rune::ClipboardContent::new(html));
+                    e.status = Some("Copied the component's HTML.".into());
+                }
+                None => e.status = Some("This component has no template to copy.".into()),
+            }
+        }
+        "delete" => s.with_editor(|e, db| e.delete_component(db, &id)),
+        _ => {}
+    })
+    .item(Item::new("insert", "Insert instance").icon("plus"))
+    .item(Item::new("code", "Copy as HTML").icon("copy"))
+    .separator()
+    .item(Item::new("delete", "Delete component").icon("trash").destructive())
 }
 
 fn left_panel(t: &Theme, ed: &Editor) -> El {
@@ -413,7 +499,7 @@ fn right_panel(t: &Theme, ed: &Editor) -> El {
         RightTab::History => crate::panels::history(t, ed),
         RightTab::Export => crate::panels::export(t, ed),
     };
-    col().w(RIGHT).h_full().min_h(0.0).child(row().w_full().h(BAR).px(10.0).items_center().window_drag().child(tabs)).child(content)
+    col().w(RIGHT).h_full().min_h(0.0).child(row().w_full().h(BAR).px(8.0).items_center().window_drag().child(tabs)).child(content)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -577,6 +663,11 @@ impl App {
         match id {
             "branch:main" => self.with_editor(|e, db| e.switch_branch(db, None)),
             "branch-new" => self.with_editor(|e, db| e.create_branch(db)),
+            "branch-commit" => self.with_editor(|e, db| {
+                if !e.committing {
+                    e.toggle_commit(db);
+                }
+            }),
             "branch-apply" => self.with_editor(|e, db| e.apply_branch(db)),
             "branch-close" => self.with_editor(|e, db| e.close_branch(db)),
             other => {
@@ -616,10 +707,17 @@ pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
     if !ed.right_open {
         panels = panels.pr(8.0);
     }
-    let main = col().grow(1.0).min_w(0.0).h_full().child(titlebar(t, ed, leading)).child(panels);
+    let main = col().grow(1.0).min_w(0.0).h_full().child(titlebar(t, s, ed, leading)).child(panels);
     let mut root = row().w_full().h_full().child(main);
     if ed.right_open {
         root = root.child(right_panel(t, ed));
+    }
+    if ed.committing {
+        root = root.child(modal(t, "commit", commit_dialog(t, ed), |s: &mut App| {
+            if let Some(e) = s.editor_mut() {
+                e.committing = false;
+            }
+        }));
     }
     if let Some(r) = crate::panels::review(t, ed) {
         root = root.child(modal(t, "review", r, |s: &mut App| {
@@ -866,7 +964,7 @@ fn overlay(t: &Theme, ed: &Editor) -> El {
         ];
         for (handle, [hx, hy, hw, hh], cursor) in edges {
             layer = layer.child(
-                el().key(format!("resize:{}{}", handle[0], handle[1])).absolute(hx, hy).size(hw.max(1.0), hh.max(1.0)).cursor(cursor)
+                el().key(format!("resize:{}{}", handle[0], handle[1])).absolute(hx, hy).size(hw.max(1.0), hh.max(1.0)).cursor(cursor).live_offset(&ed.drag_screen)
                     .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| s.resize_drag(handle, d, tx)),
             );
         }
@@ -875,7 +973,7 @@ fn overlay(t: &Theme, ed: &Editor) -> El {
             let cx = if hx < 0 { x } else { x + w };
             let cy = if hy < 0 { y } else { y + h };
             layer = layer.child(
-                el().key(format!("resize:{hx}{hy}")).absolute(cx - 4.0, cy - 4.0).size(8.0, 8.0).radius(2.0).fill(Color::WHITE).border(1.5, t.selection).cursor(cursor)
+                el().key(format!("resize:{hx}{hy}")).absolute(cx - 4.0, cy - 4.0).size(8.0, 8.0).radius(2.0).fill(Color::WHITE).border(1.5, t.selection).cursor(cursor).live_offset(&ed.drag_screen)
                     .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| s.resize_drag([hx, hy], d, tx)),
             );
         }

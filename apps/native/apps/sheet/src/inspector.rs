@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use rune::{Color, El, TextStyle, Tx, col, el, row, text_input};
+use rune::{Color, Cursor, El, TextStyle, Tx, col, el, row, text_input};
 use sheet_model::Node;
 
 use crate::App;
@@ -40,11 +40,29 @@ fn quick(t: &Theme, ed: &Editor, name: &'static str, prefix: Prefix, hint: &str)
                 s.with_editor(|e, db| e.commit_quick(db, name));
             }
         });
-    let mut well = row().key(format!("prop/q/{name}/well")).grow(1.0).min_w(0.0).h(28.0).pl(8.0).pr(6.0).gap(6.0).radius(7.0).items_center().fill(t.well).border(1.0, t.line);
-    well = match prefix {
-        Prefix::Letter(l) => well.child(label(l, ty::XS, t.muted_fg).w(10.0)),
-        Prefix::Icon(i) => well.child(icon(i, 13.0, t.muted_fg)),
-        Prefix::None => well,
+    let mut well = row().key(format!("prop/q/{name}/well")).grow(1.0).min_w(0.0).h(28.0).pr(6.0).gap(6.0).radius(7.0).items_center().fill(t.well).border(1.0, t.line);
+    let mark = match prefix {
+        Prefix::Letter(l) => Some(label(l, ty::XS, t.muted_fg)),
+        Prefix::Icon(i) => Some(icon(i, 13.0, t.muted_fg)),
+        Prefix::None => None,
+    };
+    well = match mark {
+        // The prefix is the scrub handle, as in Figma: drag it left or right to change the
+        // number, 1 per point, 10 with Shift. It previews live and saves once on release.
+        Some(m) if Editor::scrubs(name) => well.child(
+            row().key(format!("prop/q/{name}/scrub")).h_full().pl(8.0).pr(2.0).items_center().cursor(Cursor::ResizeEw).label("Drag to change")
+                .child(m)
+                .on_drag(move |s: &mut App, d: &mut rune::Drag, tx: &mut Tx| {
+                    let step = if tx.mods().shift { 10.0 } else { 1.0 };
+                    s.with_editor(|e, db| match d.phase {
+                        rune::Phase::Down => e.begin_scrub(name),
+                        rune::Phase::Move => e.scrub_to(d.dx.round() * step),
+                        rune::Phase::Up => e.end_scrub(db, d.cancelled()),
+                    });
+                }),
+        ),
+        Some(m) => well.pl(8.0).child(m),
+        None => well.pl(8.0),
     };
     well.child(el().grow(1.0).min_w(0.0).child(input))
 }

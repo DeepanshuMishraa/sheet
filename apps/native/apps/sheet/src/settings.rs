@@ -39,6 +39,9 @@ pub struct Settings {
     /// Whether each of `Agent::ALL` points at Sheet, read from their config files on a thread
     /// when Settings opens (some are large); `None` until that answers.
     pub connected: Arc<Mutex<Option<[bool; sheet_setup::Agent::ALL.len()]>>>,
+    /// What the threads had answered when the window last drew, so a poll redraws only when
+    /// an answer arrives rather than on every tick while one is pending.
+    seen: (Option<[bool; sheet_setup::Agent::ALL.len()]>, UpdateState),
 }
 
 impl Settings {
@@ -52,12 +55,22 @@ impl Settings {
                 *s = Some(found);
             }
         });
-        Settings { section: Section::Appearance, messages: Vec::new(), update: Arc::new(Mutex::new(UpdateState::Idle)), connected }
+        Settings { section: Section::Appearance, messages: Vec::new(), update: Arc::new(Mutex::new(UpdateState::Idle)), connected, seen: (None, UpdateState::Idle) }
     }
 
-    /// Whether the agent status check is still running.
-    pub fn checking_agents(&self) -> bool {
-        self.connected.lock().is_ok_and(|c| c.is_none())
+    /// Whether a thread is still working (the agent check or an update check).
+    pub fn busy(&self) -> bool {
+        self.connected.lock().is_ok_and(|c| c.is_none()) || self.update.lock().is_ok_and(|u| *u == UpdateState::Checking)
+    }
+
+    /// Whether a thread answered since the last call: the only time Settings needs a redraw.
+    pub fn arrived(&mut self) -> bool {
+        let now = (self.connected.lock().ok().and_then(|c| *c), self.update.lock().map(|u| u.clone()).unwrap_or(UpdateState::Idle));
+        if now == self.seen {
+            return false;
+        }
+        self.seen = now;
+        true
     }
 }
 
@@ -191,13 +204,33 @@ impl App {
     }
 }
 
+/// A page's title and what it is for.
 fn heading(t: &Theme, title: &str, hint: &str) -> El {
-    col().w_full().gap(4.0).pb(4.0).child(label(title, ty::TITLE, t.ink)).child(label(hint, ty::SM, t.muted_fg).wrap().w_full())
+    col().w_full().gap(4.0).pb(16.0)
+        .child(label(title, rune::TextStyle { size: 18.0, ..ty::TITLE }, t.ink))
+        .child(label(hint, ty::SM, t.muted_fg).wrap().w_full())
+}
+
+/// Rows on one raised card, split by inset hairlines, as macOS groups its settings.
+fn group(t: &Theme, rows: Vec<El>) -> El {
+    let [highlight, contact, _] = crate::theme::elevation(t);
+    let mut card = col().w_full().radius(10.0).fill(t.surface)
+        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: t.edge, inset: false })
+        .box_shadow(highlight)
+        .box_shadow(contact);
+    let last = rows.len().saturating_sub(1);
+    for (k, r) in rows.into_iter().enumerate() {
+        card = card.child(r);
+        if k != last {
+            card = card.child(el().w_full().pl(14.0).child(el().w_full().h(1.0).fill(t.line)));
+        }
+    }
+    col().w_full().pb(18.0).child(card)
 }
 
 /// A settings row: what it is on the left, its control on the right.
 fn setting(t: &Theme, title: &str, hint: &str, control: El) -> El {
-    row().w_full().py(12.0).gap(16.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line)
+    row().w_full().min_h(52.0).px(14.0).py(10.0).gap(16.0).items_center()
         .child(col().grow(1.0).min_w(0.0).gap(2.0).child(label(title, ty::MEDIUM, t.ink)).child(label(hint, ty::XS, t.muted_fg).wrap().w_full()))
         .child(control)
 }
@@ -239,10 +272,10 @@ fn general(t: &Theme, app: &App) -> El {
                 .on_press(move |s: &mut App| s.set_prefs(|p| p.accent = a)),
         );
     }
-    let mut page = col().w_full()
-        .child(heading(t, "General", "How Sheet looks."))
-        .child(setting(t, "Appearance", "Light, dark, or follow the system.", themes))
-        .child(setting(t, "Accent", "Marks selection, focus and whatever is live.", accents));
+    let mut rows = vec![
+        setting(t, "Appearance", "Light, dark, or follow the system.", themes),
+        setting(t, "Accent", "Marks selection, focus and whatever is live.", accents),
+    ];
     // Only macOS draws the material behind the panels; elsewhere they are solid.
     if cfg!(target_os = "macos") {
         let v = app.prefs.vibrancy;
@@ -254,15 +287,15 @@ fn general(t: &Theme, app: &App) -> El {
                 crate::widgets::Slide::Moving => s.prefs.vibrancy = value,
             }
         });
-        let control = row().gap(10.0).items_center().child(el().w(200.0).child(slider)).child(label(format!("{}%", (v * 100.0).round()), ty::MONO_SM, t.muted_fg).w(36.0));
-        page = page.child(setting(t, "Vibrancy", "How much of the desktop shows through the side panels.", control));
+        let control = row().gap(10.0).items_center().child(el().w(180.0).child(slider)).child(label(format!("{}%", (v * 100.0).round()), ty::MONO_SM, t.muted_fg).w(36.0));
+        rows.push(setting(t, "Vibrancy", "How much of the desktop shows through the side panels.", control));
     }
-    page
+    col().w_full().child(heading(t, "General", "How Sheet looks.")).child(group(t, rows))
 }
 
 fn agents(t: &Theme, app: &App) -> El {
     let found = app.settings.as_ref().and_then(|s| s.connected.lock().ok().and_then(|c| *c));
-    let mut list = col().w_full();
+    let mut list = Vec::new();
     for (i, agent) in sheet_setup::Agent::ALL.into_iter().enumerate() {
         let connected = found.map(|f| f[i]);
         let button = if connected == Some(true) { secondary(t, &format!("settings/agent/{}", agent.id()), "Reconnect") } else { primary(t, &format!("settings/agent/{}", agent.id()), "Connect") };
@@ -271,8 +304,8 @@ fn agents(t: &Theme, app: &App) -> El {
             Some(false) => "Not connected",
             None => "Checking…",
         };
-        list = list.child(
-            row().w_full().py(10.0).gap(10.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line)
+        list.push(
+            row().w_full().h(48.0).px(14.0).gap(10.0).items_center()
                 .child(el().size(8.0, 8.0).radius(4.0).fill(if connected == Some(true) { t.success } else { t.input }))
                 .child(label(agent.label(), ty::MEDIUM, t.ink).grow(1.0))
                 .child(label(status, ty::XS, t.muted_fg))
@@ -285,13 +318,16 @@ fn agents(t: &Theme, app: &App) -> El {
     };
     col().w_full()
         .child(heading(t, "Agents", &server))
-        .child(list)
-        .child(setting(t, "Design skill", "Teaches agents how to build and check designs here. Installs into every agent's skills folder on this machine.", secondary(t, "settings/skill", "Install skill").on_press(|s: &mut App| s.install_skill())))
+        .child(group(t, list))
+        .child(group(t, vec![setting(t, "Design skill", "Teaches agents how to build and check designs here. Installs into every agent's skills folder on this machine.", secondary(t, "settings/skill", "Install skill").on_press(|s: &mut App| s.install_skill()))]))
 }
 
 fn shortcuts(t: &Theme) -> El {
-    let mut list = col().w_full();
+    let mut list = Vec::new();
     for (keys, what) in [
+        ("⌘K", "Search designs"),
+        ("⌘S", "Commit"),
+        ("⌘W", "Close the design tab"),
         ("V", "Select"),
         ("H", "Hand"),
         ("F", "Add a frame"),
@@ -307,9 +343,9 @@ fn shortcuts(t: &Theme) -> El {
         ("⌘+  ⌘-  ⌘0", "Zoom in, out, to fit"),
         ("⌘,", "Settings"),
     ] {
-        list = list.child(row().w_full().h(36.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line).child(label(what, ty::SM, t.ink).grow(1.0)).child(kbd(t, keys)));
+        list.push(row().w_full().h(36.0).px(14.0).items_center().child(label(what, ty::SM, t.ink).grow(1.0)).child(kbd(t, keys)));
     }
-    col().w_full().child(heading(t, "Shortcuts", "Double-click text on the canvas to edit it in place; right-click a layer for everything else.")).child(list)
+    col().w_full().child(heading(t, "Shortcuts", "Double-click text on the canvas to edit it in place; drag a field's label to scrub its number; right-click a layer for everything else.")).child(group(t, list))
 }
 
 fn about(t: &Theme, app: &App) -> El {
@@ -333,20 +369,28 @@ fn about(t: &Theme, app: &App) -> El {
     };
     col().w_full()
         .child(heading(t, "About", &format!("Sheet {}. Your designs live in one SQLite file on this machine.", env!("CARGO_PKG_VERSION"))))
-        .child(setting(t, "Updates", &line, control))
-        .child(setting(t, "Data", &sheet_db::default_path().display().to_string(), el()))
+        .child(group(t, vec![setting(t, "Updates", &line, control), setting(t, "Data", &sheet_db::default_path().display().to_string(), el())]))
 }
 
 pub fn view(t: &Theme, app: &App, s: &Settings) -> El {
-    let mut nav = col().w(196.0).h_full().gap(2.0).padding(10.0).pt(16.0).fill(t.background).border_sides([0.0, 1.0, 0.0, 0.0], t.line);
+    let mut nav = col().w(188.0).h_full().gap(2.0).px(10.0).pt(14.0).fill(if t.dark { Color::BLACK.alpha(0.18) } else { t.well.alpha(0.55) }).border_sides([0.0, 1.0, 0.0, 0.0], t.line)
+        .child(label("Settings", ty::LABEL, t.muted_fg).px(8.0).pb(8.0));
     for (sec, name, glyph) in [(Section::Appearance, "General", "appearance"), (Section::Agents, "Agents", "bot"), (Section::Shortcuts, "Shortcuts", "keyboard"), (Section::Updates, "About", "info")] {
         let on = s.section == sec;
+        let mut item = row().key(format!("settings/nav/{name}")).w_full().h(32.0).px(8.0).gap(10.0).radius(8.0).items_center().focusable(true).press_scale(mo::PRESS).motion(mo::HOVER);
+        if on {
+            // The page on screen sits on a raised pill, as the segmented controls do.
+            let [highlight, contact, _] = crate::theme::elevation(t);
+            item = item.fill(t.float)
+                .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: t.edge, inset: false })
+                .box_shadow(highlight)
+                .box_shadow(contact);
+        } else {
+            item = item.hover(t.hover);
+        }
         nav = nav.child(
-            row().key(format!("settings/nav/{name}")).w_full().h(30.0).px(8.0).gap(8.0).radius(8.0).items_center().focusable(true).motion(mo::HOVER)
-                .fill(if on { t.hover } else { Color::TRANSPARENT })
-                .hover(t.hover)
-                .child(icon(glyph, 16.0, if on { t.ink } else { t.muted_fg }))
-                .child(label(name, ty::SM, if on { t.ink } else { t.muted_fg }))
+            item.child(icon(glyph, 16.0, if on { t.ink } else { t.muted_fg }))
+                .child(label(name, if on { ty::MEDIUM } else { ty::SM }, if on { t.ink } else { t.muted_fg }))
                 .on_press(move |a: &mut App| {
                     if let Some(st) = a.settings.as_mut() {
                         st.section = sec;
@@ -361,12 +405,16 @@ pub fn view(t: &Theme, app: &App, s: &Settings) -> El {
         Section::Shortcuts => shortcuts(t),
         Section::Updates => about(t, app),
     };
-    let mut content = col().w_full().gap(4.0).px(28.0).pt(24.0).pb(28.0).child(body);
-    for m in &s.messages {
-        content = content.child(row().w_full().mt(8.0).px(10.0).py(8.0).radius(8.0).fill(t.well).child(label(m.clone(), ty::XS, t.muted_fg).wrap().w_full()));
+    let mut content = col().w_full().px(28.0).pt(26.0).pb(24.0).child(body);
+    if !s.messages.is_empty() {
+        let mut notes = col().w_full().gap(4.0).px(12.0).py(10.0).radius(10.0).fill(t.well).border(1.0, t.line);
+        for m in &s.messages {
+            notes = notes.child(label(m.clone(), ty::XS, t.muted_fg).wrap().w_full());
+        }
+        content = content.child(notes);
     }
     // Switching sections swaps the page at once; only the sheet itself fades in and out.
-    let panel = row().w(780.0).h(540.0).fill(t.surface).instant_changes()
+    let panel = row().w(720.0).h(520.0).fill(t.background).instant_changes()
         .child(nav)
         .child(
             el().grow(1.0).h_full().min_w(0.0)

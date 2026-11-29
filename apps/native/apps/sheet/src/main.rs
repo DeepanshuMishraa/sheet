@@ -11,6 +11,8 @@ mod home;
 mod icons;
 mod menu;
 mod inspector;
+mod palette;
+mod tabs;
 mod panels;
 mod props;
 mod settings;
@@ -75,6 +77,14 @@ pub struct App {
     pub clipboard: Vec<sheet_model::Node>,
     /// The theme the last view was built with, for rows a virtual list builds later.
     pub view_theme: std::cell::Cell<Theme>,
+    /// Designs open in tabs but not on screen. `tab_order` holds the strip's order.
+    pub background: Vec<Box<Editor>>,
+    /// The open tabs' design ids, in the order the strip shows them.
+    pub tab_order: Vec<String>,
+    /// The ⌘K palette, while it is open.
+    pub palette: Option<palette::Palette>,
+    /// A design waiting on Delete's confirmation: its id and name.
+    pub confirm_delete: Option<(String, String)>,
 }
 
 /// Asset bytes read from the database at `path`; each read opens its own connection, since
@@ -128,6 +138,10 @@ impl App {
             settings: None,
             clipboard: Vec::new(),
             view_theme: std::cell::Cell::new(Theme::dark()),
+            background: Vec::new(),
+            tab_order: Vec::new(),
+            palette: None,
+            confirm_delete: None,
         }
     }
 
@@ -192,13 +206,6 @@ impl App {
         }
     }
 
-    pub fn home_search(&mut self) -> &mut TextEdit {
-        match &mut self.screen {
-            Screen::Home(h) => &mut h.search,
-            Screen::Editor(_) => &mut self.scratch,
-        }
-    }
-
     pub fn show_listing(&mut self, listing: Listing) {
         self.with_home(|h, db| {
             h.listing = listing;
@@ -206,28 +213,53 @@ impl App {
         });
     }
 
+    /// Shows design `id` in its tab: the one on screen, a tab behind it brought forward, or a
+    /// new tab. The screen it replaces stays open behind it.
     pub fn open(&mut self, id: &str) {
-        let Ok(db) = &self.db else { return };
         self.menu = None;
-        match db.get(id) {
-            Ok(rec) => {
+        self.palette = None;
+        if self.editor().is_some_and(|e| e.design.id == id) {
+            return;
+        }
+        let App { db, background, images, player, .. } = self;
+        let Ok(db) = db else { return };
+        let opened = match background.iter().position(|e| e.design.id == id) {
+            Some(k) => {
+                let mut ed = background.remove(k);
+                // It missed agents' writes and its shaders while it was behind.
+                ed.reload(db);
+                ed.sync_shaders();
+                ed.refresh_comments(db);
+                Ok(ed)
+            }
+            None => db.get(id).map(|rec| {
                 // Images only the closed screen used are dropped once the design is laid out.
-                let (player, images) = (self.player.clone(), self.images.clone());
-                let mut ed = self.images.sweep(|| Editor::open(rec.summary, rec.document, player, images));
+                let (player, imgs) = (player.clone(), images.clone());
+                let mut ed = images.sweep(|| Editor::open(rec.summary, rec.document, player, imgs));
                 ed.refresh_branches(db);
                 ed.refresh_comments(db);
-                if let Screen::Home(h) = std::mem::replace(&mut self.screen, Screen::Editor(Box::new(ed))) {
-                    self.parked_home = Some(h);
+                ed.refresh_versions(db);
+                Box::new(ed)
+            }),
+        };
+        match opened {
+            Ok(ed) => {
+                if !self.tab_order.iter().any(|t| t == id) {
+                    self.tab_order.push(id.to_owned());
+                }
+                match std::mem::replace(&mut self.screen, Screen::Editor(ed)) {
+                    Screen::Home(h) => self.parked_home = Some(h),
+                    Screen::Editor(prev) => self.background.push(prev),
                 }
             }
-            Err(e) => {
-                if let Screen::Home(h) = &mut self.screen {
-                    h.error = Some(e.to_string());
-                }
-            }
+            Err(e) => match &mut self.screen {
+                Screen::Home(h) => h.error = Some(e.to_string()),
+                Screen::Editor(ed) => ed.status = Some(format!("That design could not be opened ({e}). This one is unchanged.")),
+            },
         }
     }
 
+    /// Goes to the file browser; the open design stays in its tab.
     pub fn close_editor(&mut self) {
         self.menu = None;
         let mut home = self.parked_home.take().unwrap_or_else(|| Home::new(self.images.clone(), self.player.clone()));
@@ -237,23 +269,80 @@ impl App {
         }
         // The editor's shader jobs replaced the thumbnails' stills; ask for them again.
         home.sync_shaders();
-        // Dropping the editor here frees its document, layout, history and shader jobs.
-        self.screen = Screen::Home(home);
+        if let Screen::Editor(ed) = std::mem::replace(&mut self.screen, Screen::Home(home)) {
+            self.background.push(ed);
+        }
     }
 
+    /// The Home tab: the file browser. A new design left empty is discarded on the way.
+    pub fn go_home(&mut self) {
+        let empty_new = self.editor().filter(|e| e.created_here && e.doc.nodes.is_empty()).map(|e| e.design.id.clone());
+        self.close_editor();
+        if let Some(id) = empty_new {
+            self.close_tab(&id);
+        }
+    }
+
+    /// Closes design `id`'s tab, freeing its document, layout and history. A design made here
+    /// and left empty is discarded. Closing the tab on screen shows the next one, or the files.
+    pub fn close_tab(&mut self, id: &str) {
+        self.menu = None;
+        let Some(at) = self.tab_order.iter().position(|t| t == id) else { return };
+        self.tab_order.remove(at);
+        let closed = if self.editor().is_some_and(|e| e.design.id == id) {
+            let next = self.tab_order.get(at).or_else(|| self.tab_order.last()).cloned();
+            let current = match next {
+                Some(n) => {
+                    self.open(&n);
+                    self.background.iter().position(|e| e.design.id == id).map(|k| self.background.remove(k))
+                }
+                None => {
+                    self.close_editor();
+                    self.background.pop()
+                }
+            };
+            current
+        } else {
+            self.background.iter().position(|e| e.design.id == id).map(|k| self.background.remove(k))
+        };
+        if let (Some(ed), Ok(db)) = (closed, &self.db)
+            && ed.created_here
+            && ed.doc.nodes.is_empty()
+        {
+            // Never designed in: as if New design had not been pressed.
+            let _ = db.set_archived(id, true).and_then(|_| db.delete(id));
+            self.with_home(|h, db| h.refresh(db));
+        }
+    }
+
+    /// A new, empty design in a new tab. It is kept only once something is added to it.
     pub fn create(&mut self) {
         let created = match &self.db {
             Ok(db) => db.create("Untitled").map_err(|e| e.to_string()),
             Err(e) => Err(e.clone()),
         };
         match created {
-            Ok(d) => self.open(&d.id),
+            Ok(d) => {
+                self.open(&d.id);
+                if let Some(e) = self.editor_mut() {
+                    e.created_here = true;
+                }
+            }
             Err(e) => {
                 if let Screen::Home(h) = &mut self.screen {
                     h.error = Some(e);
                 }
             }
         }
+    }
+
+    /// Deletes design `id` for good, after the confirmation dialog: its tab closes first.
+    pub fn delete_design(&mut self, id: &str) {
+        self.confirm_delete = None;
+        if self.tab_order.iter().any(|t| t == id) {
+            self.close_tab(id);
+        }
+        self.home_action(|db| db.set_archived(id, true).and_then(|_| db.delete(id)));
     }
 
     fn home_action(&mut self, f: impl FnOnce(&Db) -> Result<(), sheet_db::DbError>) {
@@ -308,11 +397,13 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let presence = s.presence.clone();
     let mut changed = false;
     let due_home = clock - s.last_home_poll > 2.0;
-    // An update check and the agent status answer from threads; redraw until they do.
-    if let Some(st) = &s.settings
-        && (st.update.lock().is_ok_and(|u| *u == settings::UpdateState::Checking) || st.checking_agents())
-    {
-        changed = true;
+    // An update check and the agent status answer from threads: look often while one is
+    // pending, and redraw only when an answer lands.
+    if let Some(st) = s.settings.as_mut() {
+        if st.busy() {
+            tx.wake_after(std::time::Duration::from_millis(100));
+        }
+        changed |= st.arrived();
     }
     let App { db, screen, last_home_poll, .. } = s;
     let Ok(db) = db else { return false };
@@ -385,6 +476,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     // `instant_changes`: layout, text, mounts and screen switches land at once instead of on
     // Rune's default springs and fades. Menus, dialogs and toasts opt back in.
     let mut root = el().key("root").w_full().h_full().instant_changes().child(screen);
+    if let Some(p) = &s.palette {
+        root = root.child(palette::view(&s.theme(cx), p));
+    }
     if let Some(st) = &s.settings {
         root = root.child(settings::view(&s.theme(cx), s, st));
     }
@@ -405,8 +499,36 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.menu = None;
     }
     if let Key::Command(',') = ev.key {
+        s.palette = None;
         s.open_settings();
         return true;
+    }
+    if s.palette.is_some() {
+        if ev.key == Key::Escape {
+            s.palette = None;
+        }
+        return ev.key == Key::Escape;
+    }
+    if s.confirm_delete.is_some() {
+        if ev.key == Key::Escape {
+            s.confirm_delete = None;
+        }
+        return ev.key == Key::Escape;
+    }
+    match &ev.key {
+        Key::Command(c) if c.eq_ignore_ascii_case(&'k') && s.settings.is_none() => {
+            s.open_palette(tx);
+            return true;
+        }
+        // ⌘W closes the design tab on screen.
+        Key::Command(c) if c.eq_ignore_ascii_case(&'w') && s.settings.is_none() => {
+            if let Some(id) = s.editor().map(|e| e.design.id.clone()) {
+                s.close_tab(&id);
+                return true;
+            }
+            return false;
+        }
+        _ => {}
     }
     if s.settings.is_some() {
         if ev.key == Key::Escape {
@@ -415,7 +537,23 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
+    if ev.key == Key::Escape
+        && let Some(e) = s.editor_mut()
+        && e.committing
+    {
+        e.committing = false;
+        return true;
+    }
     match (&ev.key, ev.mods) {
+        (Key::Command(c), _) if c.eq_ignore_ascii_case(&'s') && s.editor().is_some() => {
+            s.with_editor(|e, db| {
+                if !e.committing {
+                    e.toggle_commit(db);
+                }
+            });
+            tx.focus("version-name", false);
+            true
+        }
         (Key::Command(c), _) if c.eq_ignore_ascii_case(&'c') && !in_field => {
             let copied = match s.editor_mut() {
                 Some(e) => e.copy_selection(),

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rune::{Cx, El, ScrollSpec, TextEdit, col, el, memo, row};
+use rune::{Cx, El, ScrollSpec, col, el, memo, row};
 use sheet_db::{DesignSummary, Listing};
 use sheet_layout::Layout;
 use sheet_css::StyledTree;
@@ -25,7 +25,6 @@ pub struct Preview {
 pub struct Home {
     pub listing: Listing,
     pub designs: Vec<DesignSummary>,
-    pub search: TextEdit,
     /// Laid-out thumbnails by design id, with the revision they show; `None` for a file that
     /// could not be read.
     pub previews: HashMap<String, (i64, Option<Rc<Preview>>)>,
@@ -38,7 +37,7 @@ pub struct Home {
 
 impl Home {
     pub fn new(images: sheet_render::Images, player: sheet_shaders::Player) -> Home {
-        Home { listing: Listing::Active, designs: Vec::new(), search: TextEdit::new(""), previews: HashMap::new(), error: None, images, player, shader_frames: sheet_render::Frames::default() }
+        Home { listing: Listing::Active, designs: Vec::new(), previews: HashMap::new(), error: None, images, player, shader_frames: sheet_render::Frames::default() }
     }
 
     /// Lists the files again and drops previews that are out of date. The previews themselves
@@ -143,6 +142,7 @@ fn file_menu(anchor: Anchor, id: String, archived: bool) -> Menu {
             .item(Item::new("duplicate", "Duplicate").icon("copy"))
             .separator()
             .item(Item::new("archive", "Archive").icon("archive"))
+            .item(Item::new("delete-confirm", "Delete…").icon("trash").destructive())
     }
 }
 
@@ -154,6 +154,13 @@ impl App {
             "archive" => self.archive(id),
             "restore" => self.restore(id),
             "delete" => self.delete_forever(id),
+            "delete-confirm" => {
+                let name = match &self.screen {
+                    crate::Screen::Home(h) => h.designs.iter().find(|d| d.id == id).map(|d| d.name.clone()),
+                    crate::Screen::Editor(_) => None,
+                };
+                self.confirm_delete = Some((id.to_owned(), name.unwrap_or_else(|| "this design".into())));
+            }
             _ => {}
         }
     }
@@ -217,21 +224,16 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
     let t = &s.theme(cx);
     s.view_theme.set(*t);
     let leading = cx.chrome_insets().leading;
-    let query = home.search.text.to_ascii_lowercase();
-    let shown: Vec<&DesignSummary> = home.designs.iter().filter(|d| query.is_empty() || d.name.to_ascii_lowercase().contains(&query)).collect();
+    let shown: Vec<&DesignSummary> = home.designs.iter().collect();
     let archived = home.listing == Listing::Archived;
 
-    let search = row().w(320.0).h(30.0).px(10.0).radius(8.0).items_center().gap(8.0).fill(t.well).border(1.0, t.line)
+    // Search opens the ⌘K palette.
+    let search = row().key("search").w(320.0).shrink().min_w(160.0).h(30.0).pl(10.0).pr(5.0).radius(8.0).items_center().gap(8.0).fill(t.well).border(1.0, t.line)
+        .hover(t.hover).focusable(true).motion(mo::HOVER).label("Search files")
         .child(crate::icons::icon("search", 15.0, t.muted_fg))
-        .child(el().grow(1.0).child(
-            rune::text_input(&home.search, ty::SM)
-                .key("search")
-                .w_full()
-                .color(t.ink)
-                .placeholder("Search files", t.muted_fg)
-                .label("Search files")
-                .on_edit(|s: &mut App| s.home_search()),
-        ));
+        .child(label("Search files", ty::SM, t.muted_fg).grow(1.0))
+        .child(crate::widgets::kbd(t, "⌘K"))
+        .on_press_tx(|s: &mut App, tx: &mut rune::Tx| s.open_palette(tx));
     let tabs = el().w(200.0).child(segmented(
         t,
         "home-tabs",
@@ -243,7 +245,7 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
         |s: &mut App, id, _| s.show_listing(if id == "archived" { Listing::Archived } else { Listing::Active }),
     ));
     let bar = row().w_full().h(48.0).pl(leading.max(12.0) + 8.0).pr(12.0).items_center().gap(10.0).window_drag()
-        .child(tabs)
+        .child(crate::tabs::strip(t, s))
         .child(el().grow(1.0))
         .child(search)
         .child(el().grow(1.0))
@@ -260,9 +262,7 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
         grid = grid.child(tile(t, home, d, home.previews.get(&d.id).and_then(|(_, p)| p.as_ref()), archived, menu_key));
     }
     let body = if shown.is_empty() {
-        if !query.is_empty() {
-            empty(t, "No files match", &format!("Nothing is named like “{}”.", home.search.text), None)
-        } else if archived {
+        if archived {
             empty(t, "Nothing archived", "Files you archive wait here until you restore them or delete them for good.", None)
         } else {
             empty(t, "Design with your agent, or by hand", "Start a design here, or connect an agent in Settings › Agents and ask it to make one.", Some(primary(t, "new-empty", "New design").on_press(|s: &mut App| s.create())))
@@ -279,9 +279,32 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
     main = main
         .child(row().w_full().items_center().gap(8.0).px(6.0).pb(14.0)
             .child(label(if archived { "Archived" } else { "Recent" }, ty::TITLE, t.ink))
-            .child(label(format!("{}", shown.len()), ty::MONO_SM, t.muted_fg)))
+            .child(label(format!("{}", shown.len()), ty::MONO_SM, t.muted_fg))
+            .child(el().grow(1.0))
+            .child(tabs))
         .child(body);
 
     let content = card(t, col().grow(1.0).min_h(0.0).w_full()).child(col().key("home/scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(main));
-    vibrant(t, col().w_full().h_full().child(bar).child(row().w_full().grow(1.0).min_h(0.0).px(8.0).pb(8.0).child(content)))
+    let mut root = col().w_full().h_full().child(bar).child(row().w_full().grow(1.0).min_h(0.0).px(8.0).pb(8.0).child(content));
+    if let Some((id, name)) = &s.confirm_delete {
+        root = root.child(confirm_delete(t, id, name));
+    }
+    vibrant(t, root)
+}
+
+/// Delete's confirmation: it cannot be undone, so it says so and asks once.
+fn confirm_delete(t: &Theme, id: &str, name: &str) -> El {
+    let id = id.to_owned();
+    let panel = col().w(380.0).padding(20.0).gap(10.0)
+        .child(row().gap(10.0).items_center()
+            .child(el().size(32.0, 32.0).radius(9.0).center().fill(t.destructive.alpha(0.12)).child(crate::icons::icon("trash", 16.0, t.destructive)))
+            .child(label(format!("Delete \u{201c}{name}\u{201d}?"), ty::MEDIUM, t.ink).truncate().grow(1.0).min_w(0.0)))
+        .child(label("The design, its branches, commits and comments are removed from this Mac for good. This cannot be undone. Archive it instead to keep a way back.", ty::SM, t.muted_fg).wrap().w_full())
+        .child(row().w_full().gap(6.0).pt(6.0)
+            .child(el().grow(1.0))
+            .child(crate::widgets::ghost(t, "delete/cancel", "Cancel").on_press(|s: &mut App| s.confirm_delete = None))
+            .child(row().key("delete/confirm").h(28.0).px(12.0).radius(8.0).items_center().fill(t.destructive).hover(rune::Color::WHITE.alpha(0.1)).focusable(true).press_scale(mo::PRESS).motion(mo::HOVER)
+                .child(label("Delete", ty::MEDIUM, rune::Color::WHITE))
+                .on_press(move |s: &mut App| s.delete_design(&id))));
+    crate::widgets::modal(t, "delete", panel, |s: &mut App| s.confirm_delete = None)
 }

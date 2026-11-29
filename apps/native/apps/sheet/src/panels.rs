@@ -5,6 +5,7 @@ use rune::{Color, El, ScrollSpec, col, el, row, text_input};
 use crate::App;
 use crate::editor::{Editor, ExportFormat};
 use crate::theme::{Theme, ty};
+use crate::icons::icon;
 use crate::widgets::{field_input, ghost, label, primary};
 
 pub fn ago(ms: i64) -> String {
@@ -81,32 +82,48 @@ pub fn history(t: &Theme, ed: &Editor) -> El {
         .key("version-name")
         .w_full()
         .color(t.ink)
-        .placeholder("Name this version", t.muted_fg)
+        .placeholder("Commit message", t.muted_fg)
         .on_edit(|s: &mut App| s.editor_edit(|e| Some(&mut e.version_name)))
         .on_submit(|s: &mut App, _| s.with_editor(|e, db| e.save_version(db)));
+    let target = ed.target_name();
     let mut body = col().w_full().gap(8.0).px(12.0).py(10.0)
+        .child(row().w_full().gap(6.0).items_center()
+            .child(icon("branch", 13.0, t.muted_fg))
+            .child(label(target.clone(), ty::MEDIUM, t.ink).truncate().grow(1.0).min_w(0.0))
+            .child(label(format!("{} commits", ed.versions.len()), ty::XS, t.muted_fg)))
         .child(field_input(t, input, "version-name"))
-        .child(primary(t, "version/save", "Save version").on_press(|s: &mut App| s.with_editor(|e, db| e.save_version(db))));
+        .child(if ed.dirty {
+            primary(t, "version/save", format!("Commit to {target}")).on_press(|s: &mut App| s.with_editor(|e, db| e.save_version(db)))
+        } else {
+            row().key("version/save").h(28.0).px(12.0).radius(8.0).items_center().justify_center().fill(t.well).child(label("No changes to commit", ty::MEDIUM, t.muted_fg.alpha(0.7)))
+        });
     if ed.versions.is_empty() {
-        body = body.child(label("No versions yet. Save one to have a point to return to; applying a branch saves one too.", ty::XS, t.muted_fg).wrap().w_full());
+        let hint = if ed.branch.is_some() { "No commits on this branch yet. Commit to keep a point you can check out again." } else { "No commits yet. Commit to keep a point you can check out again; applying a branch commits too." };
+        body = body.child(label(hint, ty::XS, t.muted_fg).wrap().w_full());
     }
-    for v in &ed.versions {
+    // A timeline: a dot per commit on a rail, newest at the top.
+    let last = ed.versions.len().saturating_sub(1);
+    for (k, v) in ed.versions.iter().enumerate() {
         let id = v.id.clone();
         let confirming = ed.confirm_restore.as_deref() == Some(v.id.as_str());
-        body = body.child(
-            card(t).key(format!("version/{}", v.id))
-                .child(row().w_full().items_center().gap(6.0)
-                    .child(label(v.message.clone(), ty::SM, t.ink).truncate().grow(1.0).min_w(0.0))
-                    .child(label(ago(v.created_at), ty::XS, t.muted_fg)))
-                .child(row().w_full().items_center().gap(8.0)
-                    .child(label(format!("+{}", v.added), ty::XS, rune::color::hex("#16a34a").unwrap_or(t.ink)))
-                    .child(label(format!("−{}", v.removed), ty::XS, t.destructive))
-                    .child(label(format!("~{}", v.changed), ty::XS, t.muted_fg))
-                    .child(el().grow(1.0))
-                    .child(ghost(t, &format!("version/restore/{}", v.id), if confirming { "Restore now?" } else { "Restore" })
-                        .fill(if confirming { t.destructive.alpha(0.15) } else { Color::TRANSPARENT })
-                        .on_press(move |s: &mut App| s.with_editor(|e, db| e.restore_version(db, &id))))),
-        );
+        let rail = col().w(14.0).h_full().items_center()
+            .child(el().w(1.5).h(10.0).fill(if k == 0 { Color::TRANSPARENT } else { t.line }))
+            .child(el().size(9.0, 9.0).radius(5.0).fill(if k == 0 { t.accent } else { t.surface }).border(1.5, if k == 0 { t.accent } else { t.muted_fg.alpha(0.6) }))
+            .child(el().w(1.5).grow(1.0).fill(if k == last { Color::TRANSPARENT } else { t.line }));
+        let entry = col().grow(1.0).min_w(0.0).gap(4.0).py(6.0)
+            .child(row().w_full().items_center().gap(6.0)
+                .child(label(v.message.clone(), ty::SM, t.ink).truncate().grow(1.0).min_w(0.0))
+                .child(label(ago(v.created_at), ty::XS, t.muted_fg)))
+            .child(row().w_full().items_center().gap(8.0)
+                .child(label(format!("+{}", v.added), ty::MONO_XS, t.success))
+                .child(label(format!("−{}", v.removed), ty::MONO_XS, t.destructive))
+                .child(label(format!("~{}", v.changed), ty::MONO_XS, t.muted_fg))
+                .child(el().grow(1.0))
+                .child(ghost(t, &format!("version/restore/{}", v.id), if confirming { "Check out now?" } else { "Check out" })
+                    .help("Put the design back as it was at this commit. Commit first to keep what is there now.")
+                    .fill(if confirming { t.destructive.alpha(0.15) } else { Color::TRANSPARENT })
+                    .on_press(move |s: &mut App| s.with_editor(|e, db| e.restore_version(db, &id)))));
+        body = body.child(row().key(format!("version/{}", v.id)).w_full().gap(8.0).child(rail).child(entry));
     }
     col().key("history").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body)
 }

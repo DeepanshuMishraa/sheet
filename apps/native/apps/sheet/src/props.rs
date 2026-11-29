@@ -49,6 +49,14 @@ pub fn percent(input: &str) -> Option<u8> {
     Some(v.round().clamp(0.0, 100.0) as u8)
 }
 
+/// The number a field shows, read as a scrub's start: `12`, `12px`, `45°` and `40%` read;
+/// other units (`2rem`, `auto`) do not.
+pub fn number(input: &str) -> Option<f32> {
+    let s = input.trim();
+    let s = s.strip_suffix("px").or_else(|| s.strip_suffix('°')).or_else(|| s.strip_suffix('%')).unwrap_or(s);
+    s.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
 /// A length typed as a bare number gets `px`; anything else is kept as typed.
 pub fn length(input: &str) -> String {
     let s = input.trim();
@@ -204,6 +212,12 @@ mod tests {
         assert_eq!(length("50%"), "50%");
         assert_eq!(bare_px("12px"), "12");
         assert_eq!(bare_px("2rem"), "2rem");
+        assert_eq!(number("12"), Some(12.0));
+        assert_eq!(number(" 12px "), Some(12.0));
+        assert_eq!(number("45°"), Some(45.0));
+        assert_eq!(number("-3.5"), Some(-3.5));
+        assert_eq!(number("2rem"), None);
+        assert_eq!(number(""), None);
     }
 
     #[test]

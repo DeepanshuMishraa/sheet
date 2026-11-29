@@ -43,6 +43,13 @@ fn html_export_preserves_the_page_stage_color() {
 }
 
 #[test]
+fn portable_node_html_is_one_subtree_without_ids() {
+    let doc = sample();
+    assert_eq!(doc.portable_node_html("b"), "<span>hi</span>");
+    assert!(doc.node_html("b").contains("data-sheet-node=\"b\""));
+}
+
+#[test]
 fn rejects_a_missing_parent() {
     let json = r#"{"model":"web","schemaVersion":3,"id":"d","name":"D","nodes":{
       "x":{"kind":"text","id":"x","parentId":"nope","order":1,"text":""}},"roots":[]}"#;

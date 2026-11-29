@@ -126,17 +126,52 @@ impl Db {
 
     /// A branch of Main as it is now.
     pub fn create_draft(&self, design: &str, name: &str) -> Result<Draft, DbError> {
-        let main = self.get(design)?;
+        self.create_draft_from(design, name, None)
+    }
+
+    /// A branch of Main (`from` = None) or of another branch, as it is now. A branch of a
+    /// branch shares its parent's base, so applying it to Main brings the parent's work along.
+    pub fn create_draft_from(&self, design: &str, name: &str, from: Option<&str>) -> Result<Draft, DbError> {
+        let (base, doc, base_revision) = match from {
+            None => {
+                let main = self.get(design)?;
+                (main.document.to_json(), main.document.to_json(), main.summary.revision)
+            }
+            Some(parent) => {
+                let (p, base, doc) = self.draft(design, parent)?;
+                (base.to_json(), doc.to_json(), p.base_revision)
+            }
+        };
         let id = sheet_model::new_id("draft");
         let now = now_ms();
-        let json = main.document.to_json();
         self.conn
             .execute(
-                "INSERT INTO design_draft (id, design_id, user_id, name, description, status, base_shapes, shapes, base_pages, pages, canvas_version, base_canvas_version, base_canvas_document, canvas_document, base_revision, revision, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, '', 'active', '[]', '[]', '[]', '[]', 3, 3, ?5, ?5, ?6, 0, ?7, ?7)",
-                params![id, design, LOCAL_USER, name, json, main.summary.revision, now],
+                "INSERT INTO design_draft (id, design_id, user_id, name, description, status, base_shapes, shapes, base_pages, pages, canvas_version, base_canvas_version, base_canvas_document, canvas_document, base_revision, revision, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, '', 'active', '[]', '[]', '[]', '[]', 3, 3, ?5, ?6, ?7, 0, ?8, ?8)",
+                params![id, design, LOCAL_USER, name, base, doc, base_revision, now],
             )
             .map_err(sql("create branch"))?;
-        Ok(Draft { id, name: name.into(), description: String::new(), status: Status::Active, base_revision: main.summary.revision, revision: 0, proposed_at: None, applied_at: None, closed_at: None, created_at: now, updated_at: now })
+        Ok(Draft { id, name: name.into(), description: String::new(), status: Status::Active, base_revision, revision: 0, proposed_at: None, applied_at: None, closed_at: None, created_at: now, updated_at: now })
+    }
+
+    /// Puts commit `version`'s document back on an active branch, if the branch is still at
+    /// `expected`.
+    pub fn restore_draft_version(&self, design: &str, id: &str, version: &str, expected: i64) -> Result<(i64, Document), DbError> {
+        let (draft, _, _) = self.draft(design, id)?;
+        if draft.status != Status::Active {
+            return Err(conflict(design, format!("branch `{}` is {}; only an active branch can check out a commit (reopen it first)", draft.name, draft.status.as_str())));
+        }
+        let doc = self.version_document(version)?;
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE design_draft SET canvas_document = ?1, revision = revision + 1, updated_at = ?2 WHERE id = ?3 AND design_id = ?4 AND user_id = ?5 AND revision = ?6",
+                params![doc.to_json(), now_ms(), id, design, LOCAL_USER, expected],
+            )
+            .map_err(sql("restore branch commit"))?;
+        if changed != 1 {
+            return Err(DbError::Conflict { design: design.into(), expected, actual: draft.revision });
+        }
+        Ok((expected + 1, doc))
     }
 
     /// Moves a branch between statuses; refused from any status not in `from`.
@@ -258,5 +293,32 @@ mod tests {
         assert_eq!(db.get(&d.id).map(|r| r.document.node_count()).ok(), Some(1));
         assert_eq!(db.versions(&d.id).map(|v| v.len()).ok(), Some(2));
         assert!(db.transition_draft(&d.id, &b.id, &[Status::Active, Status::Proposed], Status::Closed, None).is_err(), "applied is final");
+    }
+
+    #[test]
+    fn branch_commits_nested_branches_and_checkout() {
+        let Ok(db) = Db::in_memory() else { panic!("db") };
+        let Ok(d) = db.create("Card") else { panic!("create") };
+        let Ok(a) = db.create_draft(&d.id, "A") else { panic!("branch") };
+        let node = frame_node(FrameSpec { parent: None, order: 1.0, name: "F", width: 10.0, height: 10.0, left: 0.0, top: 0.0 });
+        let tx = Transaction::new("Add", vec![Operation::NodeInsert { node }]);
+        let Ok(Applied::Applied { document, .. }) = db.apply_draft_tx(&d.id, &a.id, 0, &tx) else { panic!("edit") };
+        // A branch's first commit counts from where it branched, and stays off Main's history.
+        let Ok(Some(c1)) = db.commit(&d.id, Some(&a.id), "Add frame", &document, true) else { panic!("commit") };
+        assert_eq!((c1.added, c1.removed), (1, 0));
+        assert!(matches!(db.commit(&d.id, Some(&a.id), "Again", &document, true), Ok(None)));
+        assert_eq!(db.commits(&d.id, Some(&a.id)).map(|v| v.len()).ok(), Some(1));
+        assert_eq!(db.versions(&d.id).map(|v| v.len()).ok(), Some(0));
+        // A branch of A starts from A's work and shares A's base with Main.
+        let Ok(b) = db.create_draft_from(&d.id, "B", Some(&a.id)) else { panic!("nested") };
+        let Ok((_, base, doc)) = db.draft(&d.id, &b.id) else { panic!("read") };
+        assert_eq!((base.node_count(), doc.node_count()), (0, 1));
+        assert_eq!(db.compare_draft(&d.id, &b.id).map(|c| c.summary.added).ok(), Some(1));
+        // Checking out an older commit on A writes it as A's next revision.
+        let empty = Transaction::new("Clear", vec![Operation::NodeDelete { id: document.nodes.keys().next().cloned().unwrap_or_default() }]);
+        assert!(db.apply_draft_tx(&d.id, &a.id, 1, &empty).is_ok());
+        let Ok((rev, back)) = db.restore_draft_version(&d.id, &a.id, &c1.id, 2) else { panic!("checkout") };
+        assert_eq!((rev, back.node_count()), (3, 1));
+        assert!(db.restore_draft_version(&d.id, &a.id, &c1.id, 2).is_err(), "a stale revision is refused");
     }
 }

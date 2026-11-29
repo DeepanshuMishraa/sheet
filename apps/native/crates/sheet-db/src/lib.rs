@@ -306,13 +306,19 @@ impl Db {
         Ok(DesignSummary { revision: 1, node_count: doc.node_count(), ..copy })
     }
 
+    /// Main's versions, newest first.
     pub fn versions(&self, design: &str) -> Result<Vec<VersionSummary>, DbError> {
+        self.commits(design, None)
+    }
+
+    /// The versions (commits) of Main (`draft` = None) or of one branch, newest first.
+    pub fn commits(&self, design: &str, draft: Option<&str>) -> Result<Vec<VersionSummary>, DbError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, message, created_at, added, removed, changed FROM design_version WHERE design_id = ?1 AND user_id = ?2 AND draft_id IS NULL ORDER BY created_at DESC")
+            .prepare("SELECT id, message, created_at, added, removed, changed FROM design_version WHERE design_id = ?1 AND user_id = ?2 AND draft_id IS ?3 ORDER BY created_at DESC, rowid DESC")
             .map_err(sql("list versions"))?;
         let rows = stmt
-            .query_map(params![design, LOCAL_USER], |r| {
+            .query_map(params![design, LOCAL_USER, draft], |r| {
                 Ok(VersionSummary { id: r.get(0)?, message: r.get(1)?, created_at: r.get(2)?, added: r.get(3)?, removed: r.get(4)?, changed: r.get(5)? })
             })
             .map_err(sql("list versions"))?;
@@ -333,23 +339,18 @@ impl Db {
     /// Saves `doc` as a named version of Main, counting what changed since the last one.
     /// Returns `None` when nothing changed and `skip_unchanged` asks to skip it.
     pub fn commit_version(&self, design: &str, message: &str, doc: &Document, skip_unchanged: bool) -> Result<Option<VersionSummary>, DbError> {
+        self.commit(design, None, message, doc, skip_unchanged)
+    }
+
+    /// Commits `doc` to Main (`draft` = None) or to a branch: a named version counted against
+    /// that target's last commit (a branch's first commit counts from where it branched).
+    /// Returns `None` when nothing changed and `skip_unchanged` asks to skip it.
+    pub fn commit(&self, design: &str, draft: Option<&str>, message: &str, doc: &Document, skip_unchanged: bool) -> Result<Option<VersionSummary>, DbError> {
         let message = message.trim();
         if message.is_empty() || message.chars().count() > 200 {
-            return Err(DbError::Invalid("A version needs a name of 1 to 200 characters. Nothing was saved.".into()));
+            return Err(DbError::Invalid("A commit needs a message of 1 to 200 characters. Nothing was saved.".into()));
         }
-        let latest: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT canvas_document FROM design_version WHERE design_id = ?1 AND user_id = ?2 AND draft_id IS NULL AND canvas_document IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 1",
-                params![design, LOCAL_USER],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(sql("read latest version"))?;
-        let previous = match latest {
-            Some(json) => Document::parse(&json).map_err(|source| DbError::Document { design: design.into(), source })?,
-            None => Document::empty(doc.id.clone(), doc.name.clone(), 0.0),
-        };
+        let previous = self.head(design, draft, doc)?;
         let diff = previous.diff(doc);
         if skip_unchanged && diff.is_empty() {
             return Ok(None);
@@ -358,11 +359,30 @@ impl Db {
         let at = now_ms();
         self.conn
             .execute(
-                "INSERT INTO design_version (id, design_id, draft_id, user_id, message, shapes, pages, canvas_version, canvas_document, added, removed, changed, created_at) VALUES (?1, ?2, NULL, ?3, ?4, '[]', '[]', 3, ?5, ?6, ?7, ?8, ?9)",
-                params![id, design, LOCAL_USER, message, doc.to_json(), diff.added, diff.removed, diff.changed, at],
+                "INSERT INTO design_version (id, design_id, draft_id, user_id, message, shapes, pages, canvas_version, canvas_document, added, removed, changed, created_at) VALUES (?1, ?2, ?3, ?4, ?5, '[]', '[]', 3, ?6, ?7, ?8, ?9, ?10)",
+                params![id, design, draft, LOCAL_USER, message, doc.to_json(), diff.added, diff.removed, diff.changed, at],
             )
             .map_err(sql("save version"))?;
         Ok(Some(VersionSummary { id, message: message.to_owned(), created_at: at, added: diff.added, removed: diff.removed, changed: diff.changed }))
+    }
+
+    /// What a commit to Main (`draft` = None) or a branch is counted against: its last commit,
+    /// else where the branch began, else (Main with no commits) an empty document like `doc`.
+    pub fn head(&self, design: &str, draft: Option<&str>, doc: &Document) -> Result<Document, DbError> {
+        let latest: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT canvas_document FROM design_version WHERE design_id = ?1 AND user_id = ?2 AND draft_id IS ?3 AND canvas_document IS NOT NULL ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![design, LOCAL_USER, draft],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql("read latest version"))?;
+        Ok(match (latest, draft) {
+            (Some(json), _) => Document::parse(&json).map_err(|source| DbError::Document { design: design.into(), source })?,
+            (None, Some(b)) => self.draft(design, b)?.1,
+            (None, None) => Document::empty(doc.id.clone(), doc.name.clone(), 0.0),
+        })
     }
 
     /// Puts version `version`'s document back on Main, if Main is still at `expected`.
