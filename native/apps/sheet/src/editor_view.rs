@@ -230,12 +230,15 @@ fn components(t: &Theme, ed: &Editor) -> El {
 }
 
 fn left_tabs(t: &Theme, ed: &Editor) -> El {
-    let mut tabs = row().w_full().gap(2.0).px(8.0).py(8.0).border_sides([0.0, 0.0, 1.0, 0.0], t.line);
-    for (tab, name) in [(LeftTab::Layers, "Layers"), (LeftTab::Icons, "Icons"), (LeftTab::Shaders, "Shaders")] {
+    let mut tabs = row().w_full().gap(0.0).px(6.0).py(8.0).border_sides([0.0, 0.0, 1.0, 0.0], t.line);
+    for (tab, name) in [(LeftTab::Layers, "Layers"), (LeftTab::Assets, "Assets"), (LeftTab::Icons, "Icons"), (LeftTab::Shaders, "Shaders")] {
         tabs = tabs.child(ghost(t, &format!("left/{name}"), name).fill(if ed.left == tab { t.hover } else { Color::TRANSPARENT }).on_press(move |s: &mut App| {
-            if let Some(e) = s.editor_mut() {
+            s.with_editor(|e, db| {
+                if tab == LeftTab::Assets {
+                    e.refresh_assets(db);
+                }
                 e.set_left(tab);
-            }
+            });
         }));
     }
     tabs
@@ -291,6 +294,44 @@ fn icons(t: &Theme, ed: &Editor) -> El {
         .child(col().key("icons").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(grid))
 }
 
+/// The Assets tab: images uploaded to this database; press one to insert it.
+fn assets(t: &Theme, ed: &Editor) -> El {
+    let upload = primary(t, "assets/upload", "Upload images").on_press_tx(|_: &mut App, tx: &mut rune::Tx| {
+        let options = rune::FileDialogOptions { title: "Upload images".into(), ..Default::default() }.filter("Images", &["png", "jpg", "jpeg", "gif", "webp"]);
+        tx.open_files(options, |s: &mut App, result, _| match result {
+            Ok(Some(paths)) => s.with_editor(|e, db| e.upload_assets(db, &paths)),
+            Ok(None) => {}
+            Err(err) => {
+                if let Some(e) = s.editor_mut() {
+                    e.status = Some(format!("The file dialog could not open ({err}). Nothing was uploaded."));
+                }
+            }
+        });
+    });
+    let (w, h) = crate::editor::GALLERY_TILE;
+    let mut grid = row().w_full().flex_wrap().gap(8.0).px(12.0).pb(12.0);
+    for a in &ed.assets {
+        let mut tile = el().size(w, h).radius(8.0).clip_rounded(8.0).fill(t.well);
+        if let Some((px, _)) = ed.images.get(&a.src()) {
+            tile = tile.child(el().size(w, h).pixels_fit(&px, rune::SurfaceFit::Fit));
+        }
+        let (item, del) = (a.clone(), a.id.clone());
+        grid = grid.child(
+            col().key(format!("asset/{}", a.id)).gap(4.0)
+                .child(tile.focusable(true).help(format!("{} · {} KB", a.name, a.size / 1024)).on_press(move |s: &mut App| s.with_editor(|e, db| e.insert_asset(db, &item))))
+                .child(row().w(w).items_center().gap(4.0)
+                    .child(label(a.name.clone(), ty::XS, t.muted_fg).truncate().grow(1.0).min_w(0.0))
+                    .child(label("×", ty::XS, t.muted_fg).key(format!("asset-delete/{}", a.id)).help("Delete this asset").on_press(move |s: &mut App| s.with_editor(|e, db| e.delete_asset(db, &del))))),
+        );
+    }
+    if ed.assets.is_empty() {
+        grid = grid.child(label("No images yet. Upload PNG, JPG, GIF or WebP files up to 5 MB.", ty::XS, t.muted_fg).wrap().w_full());
+    }
+    col().w_full().grow(1.0).min_h(0.0)
+        .child(col().w_full().px(12.0).py(10.0).child(upload))
+        .child(col().key("assets").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(grid))
+}
+
 /// The Shaders tab: every shader running live; press one to place it on the page.
 fn shaders(t: &Theme, ed: &Editor) -> El {
     let (w, h) = crate::editor::GALLERY_TILE;
@@ -314,6 +355,7 @@ fn shaders(t: &Theme, ed: &Editor) -> El {
 fn left_panel(t: &Theme, ed: &Editor) -> El {
     let body = match ed.left {
         LeftTab::Layers => layers(t, ed),
+        LeftTab::Assets => assets(t, ed),
         LeftTab::Icons => icons(t, ed),
         LeftTab::Shaders => shaders(t, ed),
     };
@@ -506,7 +548,7 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
         .and_then(sheet_css::color::parse_color)
         .map(|c| sheet_render::color(c.resolve(sheet_css::Rgba::BLACK)));
     let world = memo("world", (ed.version, selected.clone(), t.dark), move || {
-        let paint = Paint { layout: &layout, styled: &styled, doc: &doc, media: &ed.shader_frames };
+        let paint = Paint { layout: &layout, styled: &styled, doc: &doc, media: &ed.shader_frames, images: &ed.images };
         let live = |id: &str| -> Option<El> {
             (selected.as_deref() == Some(id)).then(|| el().absolute(0.0, 0.0).live_offset(&drag_live))
         };

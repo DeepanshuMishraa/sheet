@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod b64;
 pub mod branches;
 
 use std::path::{Path, PathBuf};
@@ -26,6 +27,8 @@ pub enum DbError {
     NotArchived { design: String },
     Apply { design: String, source: sheet_model::ApplyError },
     Branch { design: String, detail: String },
+    /// Input refused before anything was written; the message says why.
+    Invalid(String),
 }
 
 impl std::fmt::Display for DbError {
@@ -40,6 +43,7 @@ impl std::fmt::Display for DbError {
             DbError::NotArchived { design } => write!(f, "design `{design}` is not archived; archive it before deleting it for good"),
             DbError::Apply { design, source } => write!(f, "design `{design}`: {source}"),
             DbError::Branch { design, detail } => write!(f, "design `{design}`: {detail}. Nothing was changed"),
+            DbError::Invalid(msg) => f.write_str(msg),
         }
     }
 }
@@ -410,6 +414,40 @@ impl Db {
             .query_row("SELECT revision FROM design WHERE id = ?1 AND user_id = ?2", params![design, LOCAL_USER], |r| r.get(0))
             .optional()
             .map_err(sql("read revision"))
+    }
+
+    /// The largest asset the TS app accepted, kept so both open the same files.
+    pub const MAX_ASSET_BYTES: usize = 5 * 1024 * 1024;
+
+    /// Stores image bytes as an asset; returns its id, served at `/api/asset/<id>`.
+    pub fn create_asset(&self, name: &str, media_type: &str, bytes: &[u8]) -> Result<String, DbError> {
+        if bytes.len() > Self::MAX_ASSET_BYTES {
+            return Err(DbError::Invalid(format!("\"{name}\" is {:.1} MB; assets are limited to 5 MB. Nothing was saved.", bytes.len() as f64 / 1_048_576.0)));
+        }
+        if !media_type.starts_with("image/") {
+            return Err(DbError::Invalid(format!("\"{name}\" is {media_type}, not an image. Nothing was saved.")));
+        }
+        let id = sheet_model::new_id("asset");
+        self.conn
+            .execute(
+                "INSERT INTO asset (id, user_id, name, media_type, size, storage_key, data, created_at) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)",
+                params![id, LOCAL_USER, name, media_type, bytes.len() as i64, b64::encode(bytes), now_ms()],
+            )
+            .map_err(sql("save asset"))?;
+        Ok(id)
+    }
+
+    pub fn delete_asset(&self, id: &str) -> Result<(), DbError> {
+        self.conn.execute("DELETE FROM asset WHERE id = ?1 AND user_id = ?2", params![id, LOCAL_USER]).map_err(sql("delete asset"))?;
+        Ok(())
+    }
+
+    /// An asset's media type and decoded bytes.
+    pub fn asset_bytes(&self, id: &str) -> Result<Option<(String, Vec<u8>)>, DbError> {
+        Ok(self.asset(id)?.and_then(|(media, data)| {
+            let body = data.split_once(',').map(|(_, b)| b).unwrap_or(&data);
+            b64::decode(body).map(|bytes| (media, bytes))
+        }))
     }
 
     pub fn asset(&self, id: &str) -> Result<Option<(String, String)>, DbError> {

@@ -8,7 +8,6 @@ import {
   createWebText,
   type WebDocument,
 } from '@sheet/canvas/web-model'
-import { iconNodes } from '@sheet/canvas/web-icons'
 import { cacheShortcuts } from '../lib/shortcuts'
 import { WebCanvasEditor } from './web-editor'
 
@@ -127,8 +126,17 @@ function unstubPointerCapture() {
 function iconFixture() {
   const document = createWebDocument('Icon UI', 'icon-ui')
   document.nodes.card = createWebElement('div', { id: 'card', order: 1_024, styles: { width: '800px', height: '600px' } })
-  const nodes = iconNodes('lucide', 'heart', { parentId: 'card', order: 1_024, color: '#ff0000' })
-  for (const node of nodes ?? []) document.nodes[node.id] = node
+  // The shape the native icon insert writes (sheet-icons): an svg tagged with its library and name.
+  const svg = createWebElement('svg', {
+    namespace: 'svg',
+    parentId: 'card',
+    order: 1_024,
+    attributes: { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '2', 'data-icon-library': 'lucide', 'data-icon-name': 'Heart' },
+    styles: { width: '24px', height: '24px', color: '#ff0000' },
+  })
+  document.nodes[svg.id] = svg
+  const path = createWebElement('path', { namespace: 'svg', parentId: svg.id, order: 1_024, attributes: { d: 'M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5' } })
+  document.nodes[path.id] = path
   document.roots = ['card']
   return assertWebDocument(document)
 }

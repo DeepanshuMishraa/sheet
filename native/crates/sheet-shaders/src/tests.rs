@@ -122,7 +122,7 @@ fn the_player_fills_every_job() {
         return;
     }
     let player = Player::spawn();
-    let jobs: Vec<Job> = all().iter().map(|s| Job { key: s.name.clone(), shader: s, params: s.defaults(), size: (104.0, 78.0), scale: 2.0 }).collect();
+    let jobs: Vec<Job> = all().iter().map(|s| Job { key: s.name.clone(), shader: s, params: s.defaults(), size: (104.0, 78.0), scale: 2.0, still: false }).collect();
     let px = player.set_jobs(jobs.clone());
     let started = std::time::Instant::now();
     while px.values().any(|p| p.size().0 == 0) && started.elapsed().as_secs() < 20 {

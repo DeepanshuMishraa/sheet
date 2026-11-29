@@ -24,6 +24,8 @@ pub struct Job {
     pub size: (f32, f32),
     /// Device pixels per px.
     pub scale: f32,
+    /// Draw one still frame even if the shader moves (thumbnails).
+    pub still: bool,
 }
 
 impl Job {
@@ -32,7 +34,7 @@ impl Job {
     }
 
     fn animated(&self) -> bool {
-        self.params.number("speed") != 0.0
+        !self.still && self.params.number("speed") != 0.0
     }
 }
 

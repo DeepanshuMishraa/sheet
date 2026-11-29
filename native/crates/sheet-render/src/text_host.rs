@@ -40,7 +40,7 @@ pub fn family(css: &str) -> Family {
             "monospace" | "ui-monospace" | "sfmono-regular" | "menlo" | "monaco" | "consolas" => {
                 return if named.is_empty() { Family::SystemMono } else { Family::Named(intern(&named.join(", "))) };
             }
-            "sans-serif" | "system-ui" | "-apple-system" | "blinkmacsystemfont" | "ui-sans-serif" | "inter" => {
+            "sans-serif" | "system-ui" | "-apple-system" | "blinkmacsystemfont" | "ui-sans-serif" => {
                 return if named.is_empty() { Family::Sans } else { Family::Named(intern(&named.join(", "))) };
             }
             _ => named.push(p.to_owned()),

@@ -40,7 +40,6 @@ import {
 import { ConnectAgent } from './connect-agent'
 import { FramePresetsPanel } from './frame-presets-panel'
 import { frameNode, freeFrameSpot, NEW_FRAME_SIZE, type FramePreset } from '@sheet/canvas/web-frames'
-import { IconsPanel } from './icon-panel'
 import {
   AlignmentGrid,
   IconToggle,
@@ -53,10 +52,9 @@ import {
   writeShadows,
   type SelectionColor,
 } from './inspector-controls'
-import { ShaderGallery } from './shader-panel'
 import { documentFonts, firstFamily, SYSTEM_FONT_STACKS, type DocumentFont } from '../lib/fonts'
-import { iconInfo, iconStyleOperation, isIconNode, type IconLibrary } from '@sheet/canvas/web-icon-style'
-import { isShaderNode, prewarmShaderThumbnails, shaderInfo, shaderNode, shaderPatchOperation, type ShaderName } from '@sheet/canvas/web-shaders'
+import { iconInfo, iconStyleOperation, isIconNode } from '@sheet/canvas/web-icon-style'
+import { isShaderNode, prewarmShaderThumbnails, shaderInfo, shaderPatchOperation } from '@sheet/canvas/web-shaders'
 import { Button } from '@sheet/ui/button'
 import { cn } from '@sheet/ui/utils'
 import {
@@ -99,12 +97,11 @@ import {
   type LayerKind,
 } from '@sheet/canvas/web-pages'
 import { WebDocumentView } from '@sheet/canvas/web-react'
-import { AssetsPanel, assetSrc } from './assets-panel'
 import { useRegisterOpenTab } from '../lib/open-tabs'
 import { useChromeSlots } from './chrome-slots'
 import { createPortal } from 'react-dom'
 import { PanelResizer, usePanelWidth } from './panel-resize'
-import { PanelSegment, PanelTabs } from './panel-tabs'
+import { PanelTabs } from './panel-tabs'
 import { useRegisterCommands, type AppCommand } from '../lib/command-registry'
 import { Sound } from '@sheet/ui/sound'
 import { useDesignComments } from '../lib/use-comments'
@@ -2568,32 +2565,6 @@ export function WebCanvasEditor({
     }])
   }, [transact])
 
-  /**
-   * Where something new that is not a frame goes: inside the selected frame,
-   * centred, when one is selected; otherwise top level, beside what is there.
-   * Either way it is free-positioned, so it can be moved and resized at once.
-   */
-  const placeInsert = useCallback((width: number, height: number) => {
-    const current = documentRef.current
-    const pageParent = canvasParentId(pageIdRef.current)
-    const selected = selectedRef.current ? current.nodes[selectedRef.current] : null
-    const holdsChildren =
-      selected?.kind === 'element' &&
-      !boundNodeIndex(current.instances).has(selected.id) &&
-      ['frame', 'frame-row', 'frame-column', 'element'].includes(layerKind(selected))
-    if (selected?.kind === 'element' && holdsChildren) {
-      const frameWidth = parsePxAuthored(selected.styles.width)
-      const frameHeight = parsePxAuthored(selected.styles.height)
-      return {
-        parentId: selected.id,
-        x: frameWidth === null ? 24 : Math.max(0, Math.round((frameWidth - width) / 2)),
-        y: frameHeight === null ? 24 : Math.max(0, Math.round((frameHeight - height) / 2)),
-      }
-    }
-    const spot = freeFrameSpot(current, pageParent)
-    return { parentId: pageParent, x: spot.x, y: spot.y }
-  }, [])
-
   const insertElement = useCallback((tag: (typeof ELEMENT_TAGS)[number], point?: { x: number; y: number }, frame = false, size?: { width: number; height: number }, attributes?: Record<string, string>, parentOverride?: string | null) => {
     const selected = selectedRef.current
       ? documentRef.current.nodes[selectedRef.current]
@@ -2636,28 +2607,6 @@ export function WebCanvasEditor({
     setPageSelected(false)
     transact(`Insert <${tag}>`, operations)
   }, [transact])
-
-  const insertLibraryIcon = useCallback(async (icon: { library: IconLibrary; name: string }) => {
-    const { iconNodes } = await import('@sheet/canvas/web-icons')
-    const place = placeInsert(24, 24)
-    const nodes = iconNodes(icon.library, icon.name, {
-      parentId: place.parentId,
-      order: nextOrder(documentRef.current, place.parentId),
-      left: place.x,
-      top: place.y,
-    })
-    const svg = nodes?.[0]
-    if (!nodes || !svg) {
-      setNotice(`The ${icon.library} icon "${icon.name}" could not be found. Nothing was inserted.`)
-      return
-    }
-    selectedRef.current = svg.id
-    setSelectedId(svg.id)
-    setPageSelected(false)
-    transact(`Insert ${icon.name} icon`, nodes.map((node) => ({ type: 'node.insert' as const, node })))
-    setTool('select')
-    setLeftTab('design')
-  }, [placeInsert, setTool, transact])
 
   const selectionColors = useMemo(() => {
     if (!selectedId || !document.nodes[selectedId]) return []
@@ -3264,24 +3213,6 @@ export function WebCanvasEditor({
    * Place a shader the way a frame is placed: top level, free-positioned beside
    * what is there, selected and in view, so it can be moved and resized at once.
    */
-  const insertShader = useCallback((name: ShaderName) => {
-    const parentId = canvasParentId(pageIdRef.current)
-    const origin = freeFrameSpot(documentRef.current, parentId)
-    const node = shaderNode(name, {
-      parentId,
-      order: nextOrder(documentRef.current, parentId),
-      left: origin.x,
-      top: origin.y,
-    })
-    selectedRef.current = node.id
-    setSelectedId(node.id)
-    setPageSelected(false)
-    transact(`Insert ${name} shader`, [{ type: 'node.insert', node }])
-    setTool('select')
-    Sound.success()
-    revealBox({ ...origin, width: 400, height: 300 })
-  }, [revealBox, setTool, transact])
-
   const fitCamera = useCallback((width: number, height: number): Camera | null => {
     const stage = stageRef.current
     if (!stage || stage.clientWidth === 0 || stage.clientHeight === 0) return null
@@ -4060,31 +3991,9 @@ export function WebCanvasEditor({
                 </div>
               </div>
             ) : leftTab === 'assets' ? (
-              <div className="flex min-h-0 flex-1 flex-col">
-                <div className="px-3 pt-2.5">
-                  <PanelSegment
-                    label="Asset kind"
-                    value={assetsKind}
-                    onChange={setAssetsKind}
-                    options={[
-                      { value: 'images', label: 'Images' },
-                      { value: 'icons', label: 'Icons' },
-                    ]}
-                  />
-                </div>
-                <div key={assetsKind} className="app-page-enter flex min-h-0 flex-1 flex-col">
-                  {assetsKind === 'images' ? (
-                    <AssetsPanel onInsert={(asset) => {
-                      const place = placeInsert(240, 160)
-                      insertElement('img', { x: place.x, y: place.y }, false, undefined, { src: assetSrc(asset), alt: asset.name }, place.parentId)
-                      setLeftTab('design')
-                      setTool('select')
-                    }} />
-                  ) : (
-                    <IconsPanel onInsert={insertLibraryIcon} />
-                  )}
-                </div>
-              </div>
+              <p className="px-3 py-3 text-xs text-muted-foreground">
+                Images, icons and shaders moved to the native Sheet app.
+              </p>
             ) : (
               <ThemePanel document={document} transact={transact} />
             )}
@@ -4707,7 +4616,6 @@ export function WebCanvasEditor({
         ) : null}
       </div>
 
-      <ShaderGallery open={shadersOpen} onOpenChange={setShadersOpen} onPick={insertShader} />
 
       {/* Connect Agent Dialog */}
       <Dialog open={connectAgentOpen} onOpenChange={setConnectAgentOpen}>

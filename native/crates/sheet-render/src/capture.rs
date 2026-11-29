@@ -35,7 +35,7 @@ impl ImageFormat {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CaptureOptions<'a> {
     /// A node to capture alone; `None` captures Page 1.
     pub root: Option<&'a str>,
@@ -44,6 +44,8 @@ pub struct CaptureOptions<'a> {
     /// Device pixels per CSS px.
     pub pixel_ratio: f32,
     pub format: ImageFormat,
+    /// Where `<img>` and `url()` images come from; captures load remote ones inline.
+    pub images: &'a crate::Images,
 }
 
 #[derive(Clone, Debug)]
@@ -87,6 +89,7 @@ struct Scene {
     background: Color,
     /// Each shader box's still frame, rendered before the scene is drawn.
     shaders: Frames,
+    images: crate::Images,
 }
 
 /// Pixels by node id.
@@ -118,7 +121,7 @@ pub fn shader_stills(gpu: &Gpu, doc: &Document, styled: &StyledTree, layout: &La
 }
 
 fn view(s: &Scene, _: &mut Cx<Scene>) -> El {
-    let paint = Paint { layout: &s.layout, styled: &s.styled, doc: &s.doc, media: &s.shaders };
+    let paint = Paint { layout: &s.layout, styled: &s.styled, doc: &s.doc, media: &s.shaders, images: &s.images };
     let world = paint.world(None, &|_| None).absolute(-s.region[0], -s.region[1]);
     el().size(s.region[2], s.region[3]).fill(s.background).clip_rounded(0.0).child(world)
 }
@@ -151,7 +154,7 @@ fn scene(doc: Rc<Document>, opts: &CaptureOptions<'_>) -> Result<Scene, CaptureE
         None => (opts.width, page_box(&doc, &None).1),
         Some(_) => page_box(&doc, &page),
     };
-    let (styled, layout) = lay_out_in(&doc, &page, size);
+    let (styled, layout) = lay_out_in(&doc, &page, size, opts.images);
     let stage = doc.stage_color(&page).and_then(parse_color).map(|c| color(c.resolve(sheet_css::Rgba::BLACK)));
     let region = match opts.root {
         Some(id) => layout
@@ -163,7 +166,7 @@ fn scene(doc: Rc<Document>, opts: &CaptureOptions<'_>) -> Result<Scene, CaptureE
             .ok_or_else(|| CaptureError::NotDrawn(id.to_owned()))?,
         None => content_bounds(&layout).unwrap_or([0.0, 0.0, size.0, size.1]),
     };
-    Ok(Scene { doc, styled, layout, region, background: stage.unwrap_or(Color::WHITE), shaders: Frames::default() })
+    Ok(Scene { doc, styled, layout, region, background: stage.unwrap_or(Color::WHITE), shaders: Frames::default(), images: opts.images.clone() })
 }
 
 /// Renders `opts.root` (or Page 1) of `doc` to an encoded image.

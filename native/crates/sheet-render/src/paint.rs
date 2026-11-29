@@ -17,6 +17,7 @@ pub struct Paint<'a> {
     pub doc: &'a Document,
     /// Pixels for boxes whose content is drawn elsewhere (shaders), by node id.
     pub media: &'a dyn Media,
+    pub images: &'a crate::Images,
 }
 
 /// What a box draws that is not CSS: a shader's current frame.
@@ -84,7 +85,7 @@ fn stops(list: &[Stop], current: sheet_css::Rgba, line: f32) -> Vec<(f32, Color)
         .collect()
 }
 
-fn background_layer(img: &Image, s: &ComputedStyle, w: f32, h: f32, size: Option<&String>) -> Option<El> {
+fn background_layer(img: &Image, s: &ComputedStyle, w: f32, h: f32, size: Option<&String>, images: &crate::Images) -> Option<El> {
     let base = el().absolute(0.0, 0.0).size(w, h).corners(corners(s, w, h));
     // A layer tiled by `background-size` (grid paper, dots) repeats its first tile.
     let tile = size.and_then(|sz| {
@@ -141,8 +142,35 @@ fn background_layer(img: &Image, s: &ComputedStyle, w: f32, h: f32, size: Option
             let st = stops(st, s.color, w.max(h));
             st.first().map(|(_, c)| base.fill(*c))
         }
-        Image::Url(_) => None,
+        Image::Url(src) => {
+            let (px, natural) = images.get(src)?;
+            let layer = base.clip_corners(corners(s, w, h));
+            Some(match size.map(|z| z.trim()) {
+                Some("cover") => layer.child(el().size(w, h).pixels_fit(&px, rune::SurfaceFit::Fill)),
+                Some("contain") => layer.child(el().size(w, h).pixels_fit(&px, rune::SurfaceFit::Fit)),
+                _ => match tile {
+                    Some((tw, th)) => layer.pixels_wrap(&px, [0.0, 0.0, tw, th], rune::PixelsWrap::Repeat),
+                    // `auto`: the image at its own size, repeated, as CSS draws it.
+                    None => layer.pixels_wrap(&px, [0.0, 0.0, natural.0, natural.1], rune::PixelsWrap::Repeat),
+                },
+            })
+        }
     }
+}
+
+/// Where an image of `natural` size lands in a `w`×`h` box under `object-fit`.
+fn fitted(fit: sheet_css::style::ObjectFit, natural: (f32, f32), w: f32, h: f32) -> [f32; 4] {
+    use sheet_css::style::ObjectFit;
+    let (nw, nh) = (natural.0.max(1.0), natural.1.max(1.0));
+    let k = match fit {
+        ObjectFit::Fill => return [0.0, 0.0, w, h],
+        ObjectFit::Contain => (w / nw).min(h / nh),
+        ObjectFit::Cover => (w / nw).max(h / nh),
+        ObjectFit::None => 1.0,
+        ObjectFit::ScaleDown => (w / nw).min(h / nh).min(1.0),
+    };
+    let (dw, dh) = (nw * k, nh * k);
+    [(w - dw) / 2.0, (h - dh) / 2.0, dw, dh]
 }
 
 fn svg_paint(value: Option<&String>, inherited: Option<Color>, current: sheet_css::Rgba) -> Option<Color> {
@@ -376,7 +404,7 @@ impl Paint<'_> {
                     e = e.origin(s.transform_origin[0], s.transform_origin[1]);
                 }
                 for (k, img) in s.background_images.iter().enumerate().rev() {
-                    if let Some(layer) = background_layer(img, s, w, h, s.background_size.get(k)) {
+                    if let Some(layer) = background_layer(img, s, w, h, s.background_size.get(k), self.images) {
                         e = e.child(layer);
                     }
                 }
@@ -392,8 +420,16 @@ impl Paint<'_> {
             Content::Svg => {
                 e = e.child(svg(self, b).absolute(0.0, 0.0));
             }
-            Content::Image { .. } => {
-                e = e.child(el().absolute(0.0, 0.0).size(w, h).fill(Color::BLACK.alpha(0.06)).corners(corners(s, w, h)));
+            Content::Image { src } => {
+                let frame = el().absolute(0.0, 0.0).size(w, h).clip_corners(corners(s, w, h));
+                e = e.child(match self.images.get(src) {
+                    Some((px, natural)) => {
+                        let [x, y, dw, dh] = fitted(s.object_fit, natural, w, h);
+                        frame.child(el().absolute(x, y).size(dw, dh).pixels(&px))
+                    }
+                    // Loading, or broken: a quiet box the image's size, as a browser leaves.
+                    None => frame.fill(Color::BLACK.alpha(0.06)),
+                });
             }
             Content::Field(run) => {
                 let pl = s.padding.left.fixed().unwrap_or(0.0) + s.border.left.used_width();

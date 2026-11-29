@@ -27,11 +27,15 @@ pub struct Home {
     pub previews: HashMap<String, (i64, Rc<Preview>)>,
     pub error: Option<String>,
     pub menu: Option<String>,
+    pub images: sheet_render::Images,
+    pub player: sheet_shaders::Player,
+    /// Still frames of the shaders in the thumbnails, by node id.
+    pub shader_frames: sheet_render::Frames,
 }
 
 impl Home {
-    pub fn new() -> Home {
-        Home { listing: Listing::Active, designs: Vec::new(), search: TextEdit::new(""), previews: HashMap::new(), error: None, menu: None }
+    pub fn new(images: sheet_render::Images, player: sheet_shaders::Player) -> Home {
+        Home { listing: Listing::Active, designs: Vec::new(), search: TextEdit::new(""), previews: HashMap::new(), error: None, menu: None, images, player, shader_frames: sheet_render::Frames::default() }
     }
 
     pub fn refresh(&mut self, db: &sheet_db::Db) {
@@ -49,7 +53,7 @@ impl Home {
                 Some(p) => p,
                 None => match db.get(&d.id) {
                     Ok(rec) => {
-                        let (styled, layout) = sheet_render::lay_out(&rec.document, &None);
+                        let (styled, layout) = sheet_render::lay_out(&rec.document, &None, &self.images);
                         (d.revision, Rc::new(Preview { doc: rec.document, styled, layout }))
                     }
                     Err(_) => continue,
@@ -58,6 +62,17 @@ impl Home {
             keep.insert(d.id.clone(), entry);
         }
         self.previews = keep;
+        // Shader boxes in the thumbnails show one still frame each.
+        let mut jobs = Vec::new();
+        for (design, (_, p)) in &self.previews {
+            for b in p.layout.boxes.iter().filter(|b| !b.anonymous) {
+                let Some(id) = p.styled.nodes[b.styled].node_id() else { continue };
+                if let Some((shader, params)) = sheet_shaders::info(p.doc.nodes.get(id)) {
+                    jobs.push(sheet_shaders::Job { key: format!("{design}/{id}"), shader, params, size: (b.rect[2], b.rect[3]), scale: 0.5, still: true });
+                }
+            }
+        }
+        self.shader_frames = sheet_render::Frames(self.player.set_jobs(jobs).into_iter().filter_map(|(k, v)| k.split_once('/').map(|(_, n)| (n.to_owned(), v))).collect());
     }
 }
 
@@ -71,8 +86,8 @@ fn ago(ms: i64) -> String {
     }
 }
 
-fn preview(t: &Theme, p: &Preview, w: f32, h: f32) -> El {
-    let paint = Paint { layout: &p.layout, styled: &p.styled, doc: &p.doc, media: &sheet_render::NoMedia };
+fn preview(t: &Theme, p: &Preview, w: f32, h: f32, media: &sheet_render::Frames, images: &sheet_render::Images) -> El {
+    let paint = Paint { layout: &p.layout, styled: &p.styled, doc: &p.doc, media, images };
     let stage = p.doc.stage_color(&None).and_then(sheet_css::color::parse_color).map(|c| sheet_render::color(c.resolve(sheet_css::Rgba::BLACK)));
     let Some(b) = content_bounds(&p.layout) else {
         return el().size(w, h).center().child(label("Empty", ty::XS, t.muted_fg));
@@ -89,14 +104,15 @@ fn preview(t: &Theme, p: &Preview, w: f32, h: f32) -> El {
     frame.child(world)
 }
 
-fn tile(t: &Theme, d: &DesignSummary, p: Option<&Rc<Preview>>, archived: bool) -> El {
+fn tile(t: &Theme, home: &Home, d: &DesignSummary, p: Option<&Rc<Preview>>, archived: bool) -> El {
     let (w, h) = (236.0, 148.0);
     let id = d.id.clone();
     let id_open = d.id.clone();
     let thumb = match p {
         Some(p) => {
             let p = p.clone();
-            memo(format!("thumb/{}", d.id), (d.revision, t.dark), move || preview(t, &p, w, h))
+            let (media, images) = (&home.shader_frames, &home.images);
+            memo(format!("thumb/{}", d.id), (d.revision, t.dark, images.generation()), move || preview(t, &p, w, h, media, images))
         }
         None => el().size(w, h),
     };
@@ -171,7 +187,7 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
 
     let mut grid = row().w_full().flex_wrap().gap(16.0);
     for d in &shown {
-        grid = grid.child(tile(t, d, home.previews.get(&d.id).map(|(_, p)| p), archived));
+        grid = grid.child(tile(t, home, d, home.previews.get(&d.id).map(|(_, p)| p), archived));
     }
     let body = if shown.is_empty() {
         col().w_full().items_center().py(80.0).gap(8.0)

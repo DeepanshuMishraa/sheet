@@ -97,10 +97,14 @@ fn slug(name: &str) -> String {
 }
 
 /// Renders the capture `args` asks for (rootId, width, pixelRatio).
-fn shoot(doc: Document, args: &Value, format: ImageFormat) -> Result<sheet_render::Captured, ToolError> {
+fn shoot(db: &Db, doc: Document, args: &Value, format: ImageFormat) -> Result<sheet_render::Captured, ToolError> {
     let width = args.get("width").and_then(Value::as_f64).unwrap_or(1440.0).clamp(200.0, 3840.0) as f32;
     let pixel_ratio = args.get("pixelRatio").and_then(Value::as_f64).unwrap_or(1.0).clamp(1.0, 2.0) as f32;
-    let opts = CaptureOptions { root: opt_str(args, "rootId"), width, pixel_ratio, format };
+    // The design's own assets, read now: the capture runs on this thread with this connection.
+    let assets: std::collections::HashMap<String, Vec<u8>> =
+        sheet_render::asset_ids_in(&doc).into_iter().filter_map(|id| db.asset_bytes(&id).ok().flatten().map(|(_, b)| (id, b))).collect();
+    let images = sheet_render::Images::new(std::sync::Arc::new(move |id: &str| assets.get(id).cloned()), false);
+    let opts = CaptureOptions { root: opt_str(args, "rootId"), width, pixel_ratio, format, images: &images };
     Ok(sheet_render::capture(std::rc::Rc::new(doc), &opts)?)
 }
 
@@ -290,7 +294,7 @@ impl Ctx<'_> {
                     "json" => Ok(text("json", "application/json", serde_json::to_string_pretty(&rec.document)?)),
                     f @ ("png" | "jpg") => {
                         let format = if f == "png" { ImageFormat::Png } else { ImageFormat::Jpeg };
-                        let shot = shoot(rec.document, args, format)?;
+                        let shot = shoot(db, rec.document, args, format)?;
                         Ok(json!({
                             "filename": format!("{base}.{f}"), "mimeType": format.mime(), "encoding": "base64",
                             "data": crate::base64_encode(&shot.bytes), "width": shot.width, "height": shot.height, "revision": rec.summary.revision,
@@ -474,7 +478,7 @@ impl Ctx<'_> {
                 let design = str_arg(args, "designId")?;
                 let rec = db.get(design)?;
                 let root = opt_str(args, "rootId");
-                let shot = shoot(rec.document, args, ImageFormat::Png)?;
+                let shot = shoot(db, rec.document, args, ImageFormat::Png)?;
                 let meta = json!({
                     "mimeType": "image/png", "width": shot.width, "height": shot.height, "revision": rec.summary.revision,
                     "target": { "designId": design, "draftId": null, "rootId": root }, "skippedImages": [],

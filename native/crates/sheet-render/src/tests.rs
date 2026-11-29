@@ -22,8 +22,13 @@ fn doc() -> Document {
     }
 }
 
+fn no_images() -> &'static Images {
+    static I: std::sync::OnceLock<Images> = std::sync::OnceLock::new();
+    I.get_or_init(Images::default)
+}
+
 fn opts(root: Option<&str>, ratio: f32) -> CaptureOptions<'_> {
-    CaptureOptions { root, width: 1440.0, pixel_ratio: ratio, format: ImageFormat::Png }
+    CaptureOptions { root, width: 1440.0, pixel_ratio: ratio, format: ImageFormat::Png, images: no_images() }
 }
 
 fn decode(c: &Captured) -> image::RgbaImage {
@@ -103,4 +108,45 @@ fn a_shader_box_captures_its_frame() {
     // Its default is cyan to white on black: the middle is bright and not the frame's red.
     let mid = img.get_pixel(50, 40);
     assert!(!near(mid, [255, 0, 0]) && mid.0[1] > 120, "{mid:?}");
+}
+
+fn red_png_data_url() -> String {
+    let img = image::RgbaImage::from_pixel(4, 2, image::Rgba([255, 0, 0, 255]));
+    let mut bytes = Vec::new();
+    let _ = image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png);
+    format!("data:image/png;base64,{}", sheet_db::b64::encode(&bytes))
+}
+
+#[test]
+fn images_size_their_box_and_draw() {
+    let mut d = doc();
+    let src = red_png_data_url();
+    d.nodes.insert("img".into(), sheet_model::Node::Element(sheet_model::ElementNode {
+        id: "img".into(), parent_id: Some("f".into()), order: 5.0, namespace: sheet_model::Namespace::Html, tag: "img".into(),
+        attributes: [("src".to_owned(), src)].into(), styles: [("width".to_owned(), "80px".to_owned())].into(),
+    }));
+    let Some(c) = capture_or_skip(d, &opts(Some("img"), 1.0)) else { return };
+    // 4×2 natural size: an 80px width gives a 40px height.
+    assert_eq!((c.width, c.height), (80, 40));
+    assert!(near(decode(&c).get_pixel(40, 20), [255, 0, 0]));
+}
+
+#[test]
+fn asset_sources_name_their_ids() {
+    assert_eq!(images::asset_id("/api/asset/asset_1?x=1"), Some("asset_1"));
+    assert_eq!(images::asset_id("asset:abc"), Some("abc"));
+    assert_eq!(images::asset_id("https://x/y.png"), None);
+    let assets: AssetSource = std::sync::Arc::new(|id: &str| (id == "a").then(Vec::new));
+    let store = Images::new(assets, false);
+    assert!(store.get("/api/asset/a").is_none(), "empty bytes do not decode");
+    assert!(store.error("/api/asset/a").is_some_and(|e| e.contains("decode")));
+    assert!(store.get("/api/asset/missing").is_none());
+}
+
+#[test]
+fn bundled_fonts_register_under_their_css_names() {
+    for (file, family) in [(&include_bytes!("../fonts/inter-latin.ttf")[..], "Inter"), (&include_bytes!("../fonts/paper-mono.ttf")[..], "Paper Mono"), (&include_bytes!("../fonts/playfair-display-latin.ttf")[..], "Playfair Display")] {
+        let names = rune::text::add_font(file.to_vec());
+        assert!(names.iter().any(|n| n == family), "{family}: {names:?}");
+    }
 }

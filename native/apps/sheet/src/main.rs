@@ -44,13 +44,23 @@ pub struct App {
     pub scratch_text: TextEdit,
     /// Draws live shaders for whichever design is open.
     pub player: sheet_shaders::Player,
+    /// Decoded images (assets, data URLs, remote), shared by the browser and the editor.
+    pub images: sheet_render::Images,
+}
+
+/// Asset bytes read from the database at `path`; each read opens its own connection, since
+/// remote and asset images also load on worker threads.
+fn asset_source(path: std::path::PathBuf) -> sheet_render::AssetSource {
+    std::sync::Arc::new(move |id: &str| Db::open(&path).ok()?.asset_bytes(id).ok().flatten().map(|(_, b)| b))
 }
 
 impl App {
     fn init() -> App {
         let path = sheet_db::default_path();
         let db = Db::open(&path).map_err(|e| e.to_string());
-        let mut home = Home::new();
+        let images = sheet_render::Images::new(asset_source(path.clone()), true);
+        let player = sheet_shaders::Player::spawn();
+        let mut home = Home::new(images.clone(), player.clone());
         match &db {
             Ok(db) => home.refresh(db),
             Err(e) => home.error = Some(e.clone()),
@@ -73,7 +83,8 @@ impl App {
             theme_choice: ThemeChoice::System,
             scratch: TextEdit::new(""),
             scratch_text: TextEdit::new(""),
-            player: sheet_shaders::Player::spawn(),
+            player,
+            images,
         }
     }
 
@@ -141,7 +152,7 @@ impl App {
         let Ok(db) = &self.db else { return };
         match db.get(id) {
             Ok(rec) => {
-                let mut ed = Editor::open(rec.summary, rec.document, self.player.clone());
+                let mut ed = Editor::open(rec.summary, rec.document, self.player.clone(), self.images.clone());
                 ed.refresh_branches(db);
                 self.screen = Screen::Editor(Box::new(ed));
             }
@@ -154,7 +165,7 @@ impl App {
     }
 
     pub fn close_editor(&mut self) {
-        let mut home = Home::new();
+        let mut home = Home::new(self.images.clone(), self.player.clone());
         if let Ok(db) = &self.db {
             home.refresh(db);
         }
@@ -235,6 +246,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             {
                 changed |= e.reload(db);
             }
+            changed |= e.images_arrived();
             let agents = presence.in_design(&e.design.id, now);
             if agents != e.agents {
                 e.agents = agents;

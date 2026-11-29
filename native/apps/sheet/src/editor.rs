@@ -114,6 +114,10 @@ pub struct Editor {
     /// Draws the shaders on screen; its frames are what the canvas shows for them.
     pub player: sheet_shaders::Player,
     pub shader_frames: sheet_render::Frames,
+    /// Decoded images, shared with the app; `images_seen` is the generation laid out last.
+    pub images: sheet_render::Images,
+    pub images_seen: u64,
+    pub assets: Vec<AssetItem>,
 }
 
 /// A gallery tile's size in px.
@@ -123,8 +127,23 @@ pub const GALLERY_TILE: (f32, f32) = (104.0, 78.0);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeftTab {
     Layers,
+    Assets,
     Icons,
     Shaders,
+}
+
+/// An uploaded image in the Assets tab.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssetItem {
+    pub id: String,
+    pub name: String,
+    pub size: i64,
+}
+
+impl AssetItem {
+    pub fn src(&self) -> String {
+        format!("/api/asset/{}", self.id)
+    }
 }
 
 pub const MIN_ZOOM: f32 = 0.05;
@@ -140,9 +159,9 @@ fn fmt_px(v: f32) -> String {
 }
 
 impl Editor {
-    pub fn open(design: DesignSummary, doc: Document, player: sheet_shaders::Player) -> Editor {
+    pub fn open(design: DesignSummary, doc: Document, player: sheet_shaders::Player, images: sheet_render::Images) -> Editor {
         let page = None;
-        let (styled, layout) = lay_out(&doc, &page);
+        let (styled, layout) = lay_out(&doc, &page, &images);
         let mut ed = Editor {
             design,
             doc,
@@ -178,6 +197,9 @@ impl Editor {
             icon_library: None,
             player,
             shader_frames: sheet_render::Frames::default(),
+            images_seen: images.generation(),
+            images,
+            assets: Vec::new(),
         };
         ed.sync_shaders();
         ed
@@ -190,12 +212,12 @@ impl Editor {
         for b in self.layout.boxes.iter().filter(|b| !b.anonymous) {
             let Some(id) = self.styled.nodes[b.styled].node_id() else { continue };
             if let Some((shader, params)) = sheet_shaders::info(self.doc.nodes.get(id)) {
-                jobs.push(sheet_shaders::Job { key: id.to_owned(), shader, params, size: (b.rect[2], b.rect[3]), scale: 2.0 });
+                jobs.push(sheet_shaders::Job { key: id.to_owned(), shader, params, size: (b.rect[2], b.rect[3]), scale: 2.0, still: false });
             }
         }
         if self.left == LeftTab::Shaders {
             for shader in sheet_shaders::all() {
-                jobs.push(sheet_shaders::Job { key: format!("gallery/{}", shader.name), shader, params: shader.defaults(), size: GALLERY_TILE, scale: 2.0 });
+                jobs.push(sheet_shaders::Job { key: format!("gallery/{}", shader.name), shader, params: shader.defaults(), size: GALLERY_TILE, scale: 2.0, still: false });
             }
         }
         self.shader_frames = sheet_render::Frames(self.player.set_jobs(jobs));
@@ -204,6 +226,63 @@ impl Editor {
     pub fn set_left(&mut self, tab: LeftTab) {
         self.left = tab;
         self.sync_shaders();
+    }
+
+    pub fn refresh_assets(&mut self, db: &Db) {
+        match db.assets() {
+            Ok(list) => self.assets = list.into_iter().map(|(id, name, _, size)| AssetItem { id, name, size }).collect(),
+            Err(e) => self.status = Some(e.to_string()),
+        }
+    }
+
+    /// Uploads image files as assets. A file that is not an image or is too large is skipped
+    /// and named in the status line; the others still upload.
+    pub fn upload_assets(&mut self, db: &Db, paths: &[std::path::PathBuf]) {
+        let mut problems = Vec::new();
+        for path in paths {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
+            let media = match path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).as_deref() {
+                Some("png") => "image/png",
+                Some("jpg" | "jpeg") => "image/jpeg",
+                Some("gif") => "image/gif",
+                Some("webp") => "image/webp",
+                _ => {
+                    problems.push(format!("{name} is not a PNG, JPG, GIF or WebP image"));
+                    continue;
+                }
+            };
+            match std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| db.create_asset(&name, media, &bytes).map_err(|e| e.to_string())) {
+                Ok(_) => {}
+                Err(e) => problems.push(e),
+            }
+        }
+        self.status = if problems.is_empty() { None } else { Some(format!("Some files were not uploaded: {}.", problems.join("; "))) };
+        self.refresh_assets(db);
+    }
+
+    pub fn delete_asset(&mut self, db: &Db, id: &str) {
+        if let Err(e) = db.delete_asset(id) {
+            self.status = Some(e.to_string());
+        }
+        self.images.forget(&format!("/api/asset/{id}"));
+        self.refresh_assets(db);
+    }
+
+    /// An `<img>` of the asset, placed like any insert, 240×160 and cropped to fill.
+    pub fn insert_asset(&mut self, db: &Db, asset: &AssetItem) {
+        let (parent, x, y) = self.place_insert(240.0, 160.0);
+        let mut attributes = BTreeMap::new();
+        attributes.insert("src".to_owned(), asset.src());
+        attributes.insert("alt".to_owned(), asset.name.clone());
+        let mut styles = BTreeMap::new();
+        for (k, v) in [("position", "absolute".to_owned()), ("left", fmt_px(x as f32)), ("top", fmt_px(y as f32)), ("width", "240px".to_owned()), ("height", "160px".to_owned()), ("object-fit", "cover".to_owned())] {
+            styles.insert(k.to_owned(), v);
+        }
+        let id = sheet_model::new_id("element");
+        let node = Node::Element(sheet_model::ElementNode { id: id.clone(), parent_id: parent.clone(), order: self.doc.next_order(parent.as_deref()), namespace: sheet_model::Namespace::Html, tag: "img".into(), attributes, styles });
+        self.transact(db, Transaction::new("Insert image", vec![Operation::NodeInsert { node }]));
+        self.select(Some(id));
+        self.set_left(LeftTab::Layers);
     }
 
     /// A shader from the gallery: top level and free-positioned, placed like a frame.
@@ -217,8 +296,19 @@ impl Editor {
         self.set_left(LeftTab::Layers);
     }
 
+    /// Lays out again when an image arrived since the last layout; true when it did.
+    pub fn images_arrived(&mut self) -> bool {
+        let g = self.images.generation();
+        if g == self.images_seen {
+            return false;
+        }
+        self.images_seen = g;
+        self.relayout();
+        true
+    }
+
     fn relayout(&mut self) {
-        let (styled, layout) = lay_out(&self.doc, &self.page);
+        let (styled, layout) = lay_out(&self.doc, &self.page, &self.images);
         self.styled = Rc::new(styled);
         self.layout = Rc::new(layout);
         self.version += 1;
@@ -687,7 +777,7 @@ impl Editor {
         }]);
         if let Ok(result) = base.apply(&tx) {
             self.doc = result.document;
-            let (styled, layout) = lay_out(&self.doc, &self.page);
+            let (styled, layout) = lay_out(&self.doc, &self.page, &self.images);
             self.styled = Rc::new(styled);
             self.layout = Rc::new(layout);
             self.version += 1;
@@ -868,7 +958,7 @@ mod tests {
         let Ok(db) = Db::in_memory() else { panic!("db") };
         let Ok(d) = db.create("Test") else { panic!("create") };
         let Ok(rec) = db.get(&d.id) else { panic!("get") };
-        let ed = Editor::open(rec.summary, rec.document, sheet_shaders::Player::spawn());
+        let ed = Editor::open(rec.summary, rec.document, sheet_shaders::Player::spawn(), sheet_render::Images::default());
         (db, ed)
     }
 
