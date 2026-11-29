@@ -119,15 +119,13 @@ pub fn segmented(t: &Theme, key: &str, segs: Vec<Seg>, chosen: &str, pick: impl 
         let pick = pick.clone();
         let mut cell = el().grow(1.0).h_full().radius(6.0).center().focusable(true).on_press_tx(move |a: &mut App, tx: &mut Tx| pick(a, id, tx));
         if on {
-            // One indicator per control, matched across rebuilds so it glides to the new option.
+            // The raised pill under the chosen option; it moves at once.
             let [highlight, contact, _] = elevation(t);
             cell = cell.child(
                 el().absolute(0.0, 0.0).w_full().h_full().radius(6.0).fill(t.surface_2)
                     .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: t.edge, inset: false })
                     .box_shadow(highlight)
-                    .box_shadow(contact)
-                    .matched(format!("{key}/indicator"))
-                    .matched_motion(mo::GLIDE),
+                    .box_shadow(contact),
             );
         } else {
             cell = cell.hover(t.hover);
@@ -194,20 +192,45 @@ pub fn floating(t: &Theme, e: El) -> El {
 pub fn modal(t: &Theme, key: &str, panel: El, dismiss: impl Fn(&mut App) + 'static) -> El {
     el().key(format!("{key}/backdrop")).absolute(0.0, 0.0).w_full().h_full().fill(Color::BLACK.alpha(if t.dark { 0.45 } else { 0.25 })).center()
         .motion(Spring::NONE)
+        .animated_changes()
         .transition(Transition::opacity())
         .transition_motion(mo::FADE_IN, mo::FADE_OUT)
         .on_press(dismiss)
         .child(floating(t, panel.key(key.to_owned()).radius(12.0).clip_rounded(12.0)).on_press(|_: &mut App| {}))
 }
 
-/// A notice at the bottom of the canvas that rises in; `close` dismisses it.
-pub fn toast(t: &Theme, key: &str, message: &str, error: bool, close: impl Fn(&mut App) + 'static) -> El {
-    floating(t, row().key(key.to_owned()).max_w(520.0).min_h(40.0).pl(14.0).pr(6.0).py(6.0).gap(10.0).radius(12.0).items_center())
-        .transition(Transition::offset(0.0, 10.0).combined(Transition::opacity()))
+/// What a notice reports, which sets its mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notice {
+    Info,
+    Error,
+}
+
+impl Notice {
+    /// Errors read as such from their wording ("not", "could not", "failed"): the editor's
+    /// status line carries both kinds as plain text.
+    pub fn of(message: &str) -> Notice {
+        let m = message.to_ascii_lowercase();
+        let failed = [" not ", "n't ", "could not", "failed", "error", "refused", "no hand-off"].iter().any(|w| m.contains(w));
+        if failed { Notice::Error } else { Notice::Info }
+    }
+}
+
+/// A notice that rises from the bottom of the canvas: a mark, the message (wrapping, up to
+/// 440 points wide but never wider than its container), and a dismiss button.
+pub fn toast(t: &Theme, key: &str, message: &str, notice: Notice, close: impl Fn(&mut App) + 'static) -> El {
+    let (mark, tint) = match notice {
+        Notice::Info => ("check", t.success),
+        Notice::Error => ("info", t.destructive),
+    };
+    let badge = el().size(20.0, 20.0).radius(10.0).center().fill(tint.alpha(0.14)).child(icon(mark, 12.0, tint));
+    floating(t, row().key(key.to_owned()).max_w(440.0).shrink().min_w(0.0).min_h(40.0).pl(10.0).pr(4.0).py(4.0).gap(10.0).radius(10.0).items_center())
+        .animated_changes()
+        .transition(Transition::offset(0.0, 8.0).combined(Transition::opacity()))
         .transition_motion(mo::ENTER, mo::EXIT)
-        .child(el().size(8.0, 8.0).radius(4.0).fill(if error { t.destructive } else { t.success }))
-        .child(label(message.to_owned(), ty::SM, t.ink).wrap().grow(1.0).min_w(0.0))
-        .child(pressable(t, el().size(26.0, 26.0).radius(6.0).center()).key(format!("{key}/close")).help("Dismiss").child(icon("close", 14.0, t.muted_fg)).on_press(close))
+        .child(badge)
+        .child(label(message.to_owned(), ty::SM, t.ink).wrap().grow(1.0).shrink().min_w(0.0).py(6.0))
+        .child(pressable(t, el().size(28.0, 28.0).radius(7.0).center()).key(format!("{key}/close")).label("Dismiss").child(icon("close", 12.0, t.muted_fg)).on_press(close))
 }
 
 /// A thin rule between groups.

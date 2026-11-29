@@ -228,18 +228,22 @@ pub mod ty {
 /// hover outlines, typing). Rune turns these off under Reduce Motion.
 pub mod mo {
     use rune::{Curve, Easing, Spring};
+    // Everything else lands at once: the window root sets `instant_changes`, so layout,
+    // text and mounts never spring or fade on their own. Only menus, dialogs and toasts opt
+    // back in (`animated_changes`) for their short entrance and exit.
     /// Strong ease-out (`cubic-bezier(0.23, 1, 0.32, 1)`): fast start, gentle landing.
     pub const OUT: Easing = Easing::cubic(0.23, 1.0, 0.32, 1.0);
     /// Hover and pressed fills: quick enough to feel immediate.
     pub const HOVER: Spring = Spring::new(0.14, 0.0);
-    /// Indicators that slide between options (tabs, segmented controls).
-    pub const GLIDE: Spring = Spring::new(0.26, 0.0);
     /// Popovers, menus and dialogs coming in, and going out faster than they came.
     pub const ENTER: Curve = Curve::tween(0.2, OUT);
     pub const EXIT: Curve = Curve::tween(0.13, Easing::EASE_IN);
     /// Dialogs: a short fade and nothing else, so opening one never feels like a wait.
     pub const FADE_IN: Curve = Curve::tween(0.12, OUT);
     pub const FADE_OUT: Curve = Curve::tween(0.08, Easing::EASE_IN);
+    /// Menus: quicker than a popover, so a pick never waits on the panel.
+    pub const MENU_IN: Curve = Curve::tween(0.12, OUT);
+    pub const MENU_OUT: Curve = Curve::tween(0.07, Easing::EASE_IN);
     /// A pressed button's scale.
     pub const PRESS: f32 = 0.97;
 }

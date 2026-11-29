@@ -10,6 +10,7 @@ use sheet_css::StyledTree;
 use sheet_model::Document;
 
 use crate::App;
+use crate::menu::{Anchor, Item, Menu};
 use sheet_render::{Paint, content_bounds};
 use crate::theme::{Theme, ty};
 use crate::theme::mo;
@@ -25,9 +26,10 @@ pub struct Home {
     pub listing: Listing,
     pub designs: Vec<DesignSummary>,
     pub search: TextEdit,
-    pub previews: HashMap<String, (i64, Rc<Preview>)>,
+    /// Laid-out thumbnails by design id, with the revision they show; `None` for a file that
+    /// could not be read.
+    pub previews: HashMap<String, (i64, Option<Rc<Preview>>)>,
     pub error: Option<String>,
-    pub menu: Option<String>,
     pub images: sheet_render::Images,
     pub player: sheet_shaders::Player,
     /// Still frames of the shaders in the thumbnails, by node id.
@@ -36,9 +38,11 @@ pub struct Home {
 
 impl Home {
     pub fn new(images: sheet_render::Images, player: sheet_shaders::Player) -> Home {
-        Home { listing: Listing::Active, designs: Vec::new(), search: TextEdit::new(""), previews: HashMap::new(), error: None, menu: None, images, player, shader_frames: sheet_render::Frames::default() }
+        Home { listing: Listing::Active, designs: Vec::new(), search: TextEdit::new(""), previews: HashMap::new(), error: None, images, player, shader_frames: sheet_render::Frames::default() }
     }
 
+    /// Lists the files again and drops previews that are out of date. The previews themselves
+    /// are built by [`Home::build_previews`] a few per frame, so the window shows at once.
     pub fn refresh(&mut self, db: &sheet_db::Db) {
         match db.list(self.listing) {
             Ok(list) => {
@@ -47,25 +51,49 @@ impl Home {
             }
             Err(e) => self.error = Some(e.to_string()),
         }
-        let mut keep = HashMap::new();
-        for d in &self.designs {
-            let fresh = self.previews.get(&d.id).filter(|(rev, _)| *rev == d.revision).cloned();
-            let entry = match fresh {
-                Some(p) => p,
-                None => match db.get(&d.id) {
-                    Ok(rec) => {
-                        let (styled, layout) = sheet_render::lay_out(&rec.document, &None, &self.images);
-                        (d.revision, Rc::new(Preview { doc: rec.document, styled, layout }))
-                    }
-                    Err(_) => continue,
-                },
-            };
-            keep.insert(d.id.clone(), entry);
+        let current: HashMap<&str, i64> = self.designs.iter().map(|d| (d.id.as_str(), d.revision)).collect();
+        let before = self.previews.len();
+        self.previews.retain(|id, (rev, _)| current.get(id.as_str()) == Some(rev));
+        if self.previews.len() != before {
+            self.sync_shaders();
         }
-        self.previews = keep;
+    }
+
+    /// Whether some listed file has no preview yet.
+    pub fn previews_pending(&self) -> bool {
+        self.designs.iter().any(|d| !self.previews.contains_key(&d.id))
+    }
+
+    /// Lays out missing previews, newest first, for about `budget` of wall time (at least
+    /// one). Returns whether any was built; a file that can't be read is skipped and shows
+    /// an empty tile.
+    pub fn build_previews(&mut self, db: &sheet_db::Db, budget: std::time::Duration) -> bool {
+        let start = std::time::Instant::now();
+        let mut built = false;
+        let missing: Vec<(String, i64)> = self.designs.iter().filter(|d| !self.previews.contains_key(&d.id)).map(|d| (d.id.clone(), d.revision)).collect();
+        for (id, rev) in missing {
+            if built && start.elapsed() > budget {
+                break;
+            }
+            let preview = db.get(&id).ok().map(|rec| {
+                let (styled, layout) = sheet_render::lay_out(&rec.document, &None, &self.images);
+                Rc::new(Preview { doc: rec.document, styled, layout })
+            });
+            // An unreadable file is kept as `None` so it isn't retried every frame.
+            self.previews.insert(id, (rev, preview));
+            built = true;
+        }
+        if built {
+            self.sync_shaders();
+        }
+        built
+    }
+
+    pub fn sync_shaders(&mut self) {
         // Shader boxes in the thumbnails show one still frame each.
         let mut jobs = Vec::new();
         for (design, (_, p)) in &self.previews {
+            let Some(p) = p else { continue };
             for b in p.layout.boxes.iter().filter(|b| !b.anonymous) {
                 let Some(id) = p.styled.nodes[b.styled].node_id() else { continue };
                 if let Some((shader, params)) = sheet_shaders::info(p.doc.nodes.get(id)) {
@@ -106,19 +134,15 @@ fn preview(t: &Theme, p: &Preview, w: f32, h: f32, media: &sheet_render::Frames,
     frame.child(world)
 }
 
-fn file_menu(archived: bool) -> rune::PopupMenu {
-    use rune::{PopupItem, PopupMenu};
+fn file_menu(anchor: Anchor, id: String, archived: bool) -> Menu {
+    let menu = Menu::new(anchor, move |s: &mut App, action, _| s.file_action(&id, action));
     if archived {
-        PopupMenu::new()
-            .item(PopupItem::new("restore", "Restore").symbol("arrow.uturn.backward"))
-            .separator()
-            .item(PopupItem::new("delete", "Delete forever…").symbol("trash"))
+        menu.item(Item::new("restore", "Restore").icon("history")).separator().item(Item::new("delete", "Delete forever").icon("trash").destructive())
     } else {
-        PopupMenu::new()
-            .item(PopupItem::new("open", "Open").symbol("arrow.up.forward.app"))
-            .item(PopupItem::new("duplicate", "Duplicate").symbol("plus.square.on.square"))
+        menu.item(Item::new("open", "Open").icon("file"))
+            .item(Item::new("duplicate", "Duplicate").icon("copy"))
             .separator()
-            .item(PopupItem::new("archive", "Archive").symbol("archivebox"))
+            .item(Item::new("archive", "Archive").icon("archive"))
     }
 }
 
@@ -134,16 +158,12 @@ impl App {
         }
     }
 
-    fn open_file_menu(&mut self, tx: &mut rune::Tx, id: String, archived: bool, anchor: rune::PopupAnchor) {
-        tx.popup_menu(file_menu(archived), anchor, move |s: &mut App, picked, _| {
-            if let Some(action) = picked {
-                s.file_action(&id, action);
-            }
-        });
+    fn open_file_menu(&mut self, id: String, archived: bool, anchor: Anchor) {
+        self.open_menu(file_menu(anchor, id, archived));
     }
 }
 
-fn tile(t: &Theme, home: &Home, d: &DesignSummary, p: Option<&Rc<Preview>>, archived: bool) -> El {
+fn tile(t: &Theme, home: &Home, d: &DesignSummary, p: Option<&Rc<Preview>>, archived: bool, menu_key: Option<&str>) -> El {
     let (w, h) = (248.0, 160.0);
     let id_open = d.id.clone();
     let id_menu = d.id.clone();
@@ -157,10 +177,13 @@ fn tile(t: &Theme, home: &Home, d: &DesignSummary, p: Option<&Rc<Preview>>, arch
         }
         None => el().size(w, h),
     };
+    // The button stays lit while its menu is open.
+    let menu_open = menu_key == Some(more_key.as_str());
     let more = el().key(more_key.clone()).size(26.0, 26.0).radius(6.0).center().hover(t.hover).focusable(true).press_scale(mo::PRESS).motion(mo::HOVER)
-        .help("More")
+        .fill(if menu_open { t.hover } else { rune::Color::TRANSPARENT })
+        .label("More")
         .child(crate::icons::icon("more", 16.0, t.muted_fg))
-        .on_press_tx(move |s: &mut App, tx: &mut rune::Tx| s.open_file_menu(tx, id_more.clone(), archived, more_key.clone().into()));
+        .on_press(move |s: &mut App| s.open_file_menu(id_more.clone(), archived, Anchor::Key(more_key.clone())));
     col()
         .key(format!("tile/{}", d.id))
         .w(w + 12.0)
@@ -170,13 +193,12 @@ fn tile(t: &Theme, home: &Home, d: &DesignSummary, p: Option<&Rc<Preview>>, arch
         .motion(mo::HOVER)
         .press_scale(0.985)
         .focusable(true)
-        .help(if archived { "Restore to open it" } else { "Open" })
         .on_press(move |s: &mut App| {
             if !archived {
                 s.open(&id_open);
             }
         })
-        .on_secondary_press(move |s: &mut App, p: rune::PointerPress, tx: &mut rune::Tx| s.open_file_menu(tx, id_menu.clone(), archived, p.into()))
+        .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut rune::Tx| s.open_file_menu(id_menu.clone(), archived, p.into()))
         .child(
             el().size(w, h).radius(8.0).fill(t.canvas)
                 .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: t.edge, inset: false })
@@ -229,9 +251,13 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
         .child(theme_toggle(t, "theme"))
         .child(icon_button(t, "settings", "settings", "Settings  ⌘,").on_press(|s: &mut App| s.open_settings()));
 
+    let menu_key = match s.menu.as_ref().map(|m| &m.anchor) {
+        Some(Anchor::Key(k)) => Some(k.as_str()),
+        _ => None,
+    };
     let mut grid = row().w_full().flex_wrap().gap(12.0);
     for d in &shown {
-        grid = grid.child(tile(t, home, d, home.previews.get(&d.id).map(|(_, p)| p), archived));
+        grid = grid.child(tile(t, home, d, home.previews.get(&d.id).and_then(|(_, p)| p.as_ref()), archived, menu_key));
     }
     let body = if shown.is_empty() {
         if !query.is_empty() {

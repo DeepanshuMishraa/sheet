@@ -28,11 +28,19 @@ enum Slot {
     Failed(String),
 }
 
+/// A slot and the sweep epoch it was last used in.
+struct Entry {
+    slot: Slot,
+    used: u64,
+}
+
 #[derive(Clone)]
 pub struct Images {
-    slots: Arc<Mutex<HashMap<String, Slot>>>,
+    slots: Arc<Mutex<HashMap<String, Entry>>>,
     assets: AssetSource,
     generation: Arc<AtomicU64>,
+    /// Moves at each [`Images::sweep`]; a slot not used since is dropped.
+    epoch: Arc<AtomicU64>,
     background: bool,
 }
 
@@ -45,7 +53,37 @@ impl Default for Images {
 impl Images {
     /// `background`: load remote images on a thread instead of inline.
     pub fn new(assets: AssetSource, background: bool) -> Images {
-        Images { slots: Arc::default(), assets, generation: Arc::default(), background }
+        Images { slots: Arc::default(), assets, generation: Arc::default(), epoch: Arc::default(), background }
+    }
+
+    /// Runs `f` (laying out what the screen now shows) and then drops every decoded image
+    /// `f` did not ask for, so images of a design that was closed don't stay in memory for
+    /// the session. Loads still in flight are kept. A dropped image decodes again if it is
+    /// asked for later.
+    pub fn sweep<R>(&self, f: impl FnOnce() -> R) -> R {
+        let epoch = self.epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        let out = f();
+        if let Ok(mut slots) = self.slots.lock() {
+            slots.retain(|_, e| e.used >= epoch || matches!(e.slot, Slot::Loading));
+            slots.shrink_to_fit();
+        }
+        out
+    }
+
+    /// How many images are held, decoded or not.
+    pub fn len(&self) -> usize {
+        self.slots.lock().map(|s| s.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn insert(&self, src: String, slot: Slot) {
+        let used = self.epoch.load(Ordering::Relaxed);
+        if let Ok(mut slots) = self.slots.lock() {
+            slots.insert(src, Entry { slot, used });
+        }
     }
 
     /// Moves each time an image finishes loading (or fails), so a view can lay out again.
@@ -60,25 +98,23 @@ impl Images {
             return None;
         }
         {
-            let slots = self.slots.lock().ok()?;
-            match slots.get(src) {
-                Some(Slot::Ready { pixels, size }) => return Some((pixels.clone(), *size)),
-                Some(_) => return None,
-                None => {}
+            let mut slots = self.slots.lock().ok()?;
+            if let Some(e) = slots.get_mut(src) {
+                e.used = self.epoch.load(Ordering::Relaxed);
+                return match &e.slot {
+                    Slot::Ready { pixels, size } => Some((pixels.clone(), *size)),
+                    _ => None,
+                };
             }
         }
         let remote = src.starts_with("http://") || src.starts_with("https://");
         if remote && self.background {
-            if let Ok(mut slots) = self.slots.lock() {
-                slots.insert(src.to_owned(), Slot::Loading);
-            }
+            self.insert(src.to_owned(), Slot::Loading);
             let me = self.clone();
             let owned = src.to_owned();
             let _ = std::thread::Builder::new().name("sheet-image".into()).spawn(move || {
                 let slot = load(&owned, &me.assets);
-                if let Ok(mut slots) = me.slots.lock() {
-                    slots.insert(owned, slot);
-                }
+                me.insert(owned, slot);
                 me.generation.fetch_add(1, Ordering::Relaxed);
             });
             return None;
@@ -88,15 +124,13 @@ impl Images {
             Slot::Ready { pixels, size } => Some((pixels.clone(), *size)),
             _ => None,
         };
-        if let Ok(mut slots) = self.slots.lock() {
-            slots.insert(src.to_owned(), slot);
-        }
+        self.insert(src.to_owned(), slot);
         out
     }
 
     /// Why `src` did not load, when it failed.
     pub fn error(&self, src: &str) -> Option<String> {
-        match self.slots.lock().ok()?.get(src.trim()) {
+        match self.slots.lock().ok()?.get(src.trim()).map(|e| &e.slot) {
             Some(Slot::Failed(e)) => Some(e.clone()),
             _ => None,
         }

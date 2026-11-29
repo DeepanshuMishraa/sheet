@@ -144,6 +144,19 @@ fn asset_sources_name_their_ids() {
 }
 
 #[test]
+fn a_sweep_keeps_only_the_images_the_new_screen_uses() {
+    let store = Images::default();
+    let red = red_png_data_url();
+    let other = red.replacen("data:image/png", "data:image/png;x=1", 1);
+    assert!(store.get(&red).is_some() && store.get(&other).is_some());
+    assert_eq!(store.len(), 2);
+    let kept = store.sweep(|| store.get(&red).is_some());
+    assert!(kept);
+    assert_eq!(store.len(), 1, "the image the screen no longer shows is dropped");
+    assert!(store.get(&other).is_some(), "a dropped image decodes again on use");
+}
+
+#[test]
 fn bundled_fonts_register_under_their_css_names() {
     for (file, family) in [(&include_bytes!("../fonts/inter-latin.ttf")[..], "Inter"), (&include_bytes!("../fonts/paper-mono.ttf")[..], "Paper Mono"), (&include_bytes!("../fonts/playfair-display-latin.ttf")[..], "Playfair Display")] {
         let names = rune::text::add_font(file.to_vec());

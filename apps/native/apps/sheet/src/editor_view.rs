@@ -2,15 +2,16 @@
 //! canvas in a raised card with a floating toolbar, and the inspector on the right. The side
 //! panels sit on the window's vibrancy; the canvas card is solid.
 
-use rune::{Color, Cursor, Cx, Drag, El, GrowthSpec, MagnifyEvent, Phase, PointerButton, PopupItem, PopupMenu, ScrollSpec, Shortcut, Tx, WheelEvent, col, el, memo, row, text_input};
+use rune::{Color, Cursor, Cx, Drag, El, GrowthSpec, MagnifyEvent, Phase, PointerButton, ScrollSpec, Tx, WheelEvent, col, el, memo, row, text_input};
 use sheet_model::pages::DropZone;
 use sheet_model::{Node, NodeId};
 
 use crate::App;
 use crate::editor::{Editor, Gesture, LeftTab, QUICK, RightTab, Tool};
 use crate::icons::icon;
+use crate::menu::{Item, Menu};
 use crate::theme::{Theme, mo, ty};
-use crate::widgets::{Seg, card, chevron, divider, empty, field, field_input, floating, ghost, ghost_icon, icon_button, label, modal, primary, section, segmented, theme_toggle, toast, tool, vdivider, vibrant};
+use crate::widgets::{Notice, Seg, card, chevron, divider, empty, field, field_input, floating, ghost, ghost_icon, icon_button, label, modal, primary, section, segmented, theme_toggle, toast, tool, vdivider, vibrant};
 use sheet_render::Paint;
 
 const LEFT: f32 = 260.0;
@@ -51,17 +52,14 @@ fn titlebar(t: &Theme, ed: &Editor, leading: f32) -> El {
     let branch_chip = row().key("branch-menu").h(26.0).pl(8.0).pr(6.0).gap(6.0).radius(8.0).items_center()
         .fill(if ed.branch.is_some() { t.accent.alpha(0.12) } else { Color::TRANSPARENT })
         .hover(t.hover).focusable(true).press_scale(mo::PRESS).motion(mo::HOVER)
-        .help("Branches")
+        .label("Branches")
         .child(icon("branch", 14.0, t.muted_fg))
         .child(label(branch, ty::SM, t.ink))
         .child(chevron(true, t.muted_fg))
-        .on_press_tx(|s: &mut App, tx: &mut Tx| {
-            let Some(e) = s.editor_mut() else { return };
-            tx.popup_menu(branch_menu(e), "branch-menu", |s: &mut App, picked, _| {
-                if let Some(id) = picked {
-                    s.branch_action(id);
-                }
-            });
+        .on_press(|s: &mut App| {
+            let Some(e) = s.editor() else { return };
+            let m = branch_menu(e);
+            s.open_menu(m);
         });
     // One avatar per agent in this design.
     let mut agents = row().gap(-6.0).items_center();
@@ -119,19 +117,19 @@ fn titlebar(t: &Theme, ed: &Editor, leading: f32) -> El {
         .child(icon_button(t, "open-settings", "settings", "Settings  ⌘,").on_press(|s: &mut App| s.open_settings()))
 }
 
-fn branch_menu(ed: &Editor) -> PopupMenu {
-    let mut m = PopupMenu::new().item(PopupItem::new("branch:main", "Main").checked(ed.branch.is_none()));
+fn branch_menu(ed: &Editor) -> Menu {
+    let mut m = Menu::new("branch-menu", |s: &mut App, id, _| s.branch_action(id)).heading("Branches").item(Item::new("branch:main", "Main").checked(ed.branch.is_none()));
     for b in &ed.branches {
         let on = ed.branch.as_ref().is_some_and(|x| x.id == b.id);
         let name = if b.status == sheet_db::branches::Status::Proposed { format!("{} · proposed", b.name) } else { b.name.clone() };
-        m = m.item(PopupItem::new(format!("branch:{}", b.id), name).checked(on));
+        m = m.item(Item::new(format!("branch:{}", b.id), name).checked(on));
     }
-    m = m.separator().item(PopupItem::new("branch-new", "New branch").symbol("plus"));
+    m = m.separator().item(Item::new("branch-new", "New branch").icon("plus"));
     if ed.branch.is_some() {
         m = m
             .separator()
-            .item(PopupItem::new("branch-apply", "Apply to Main…").symbol("arrow.triangle.merge"))
-            .item(PopupItem::new("branch-close", "Close branch").symbol("xmark"));
+            .item(Item::new("branch-apply", "Apply to Main…").icon("branch"))
+            .item(Item::new("branch-close", "Close branch").icon("close").destructive());
     }
     m
 }
@@ -208,11 +206,11 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
         .fill(fill)
         .border_sides([edge(DropZone::Before), 0.0, edge(DropZone::After), 0.0], t.selection)
         .hover(if selected { fill } else { t.hover })
-        .on_secondary_press(move |s: &mut App, p: rune::PointerPress, tx: &mut Tx| {
+        .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut Tx| {
             if let Some(e) = s.editor_mut() {
                 e.select(Some(menu_id.clone()));
             }
-            s.open_layer_menu(tx, p);
+            s.open_layer_menu(p);
         })
         .on_drag(move |s: &mut App, d: &mut Drag, _tx: &mut Tx| {
             let id = drag_id.clone();
@@ -573,19 +571,23 @@ fn right_panel(t: &Theme, ed: &Editor) -> El {
 // ---------------------------------------------------------------------------------------------
 // The canvas card: toolbar, zoom, notices
 
-/// The frame sizes the `#` tool offers. Item ids must be unique across submenus (Rune refuses
-/// to open a menu with a repeated id), so the two shortcuts at the top get their own prefix.
-fn frame_menu() -> PopupMenu {
-    let mut m = PopupMenu::new()
-        .item(PopupItem::new("quick:Desktop", "Desktop  1440 × 900"))
-        .item(PopupItem::new("quick:iPhone 16", "iPhone 16  393 × 852"))
-        .separator();
+/// The frame sizes the `#` tool offers, grouped under captions in one scrolling list. Item
+/// ids are unique (rows are keyed by them), so the two shortcuts at the top get their own
+/// prefix.
+fn frame_menu() -> Menu {
+    let mut m = Menu::new("tool/frame", |s: &mut App, picked, _| {
+        let Some(name) = picked.strip_prefix("frame:").or_else(|| picked.strip_prefix("quick:")) else { return };
+        let found = sheet_model::frames::find_preset(name).map(|p| (p.width as f32, p.height as f32, p.name));
+        let (w, h, n) = found.unwrap_or((1440.0, 900.0, "Desktop"));
+        s.with_editor(|e, db| e.add_frame(db, w, h, n));
+    })
+    .item(Item::new("quick:Desktop", "Desktop  1440 × 900"))
+    .item(Item::new("quick:iPhone 16", "iPhone 16  393 × 852"));
     for g in sheet_model::frames::FRAME_PRESET_GROUPS {
-        let mut sub = PopupMenu::new();
+        m = m.separator().heading(g.label);
         for p in g.presets {
-            sub = sub.item(PopupItem::new(format!("frame:{}", p.name), format!("{}  {} × {}", p.name, p.width, p.height)));
+            m = m.item(Item::new(format!("frame:{}", p.name), format!("{}  {} × {}", p.name, p.width, p.height)));
         }
-        m = m.submenu(g.label, sub);
     }
     m
 }
@@ -605,7 +607,7 @@ fn toolbar(t: &Theme, ed: &Editor) -> El {
         .child(el().w(4.0))
         .child(vdivider(t))
         .child(el().w(4.0))
-        .child(tool(t, "tool/frame", "hash", false).help("Frame  F").on_press_tx(|s: &mut App, tx: &mut Tx| s.open_frame_menu(tx)))
+        .child(tool(t, "tool/frame", "hash", false).help("Frame  F").on_press(|s: &mut App| s.open_frame_menu()))
         .child(tool(t, "tool/image", "image", false).help("Images").on_press(|s: &mut App| s.with_editor(|e, db| {
             e.refresh_assets(db);
             e.set_left(LeftTab::Assets);
@@ -638,28 +640,24 @@ fn zoom_pill(t: &Theme, ed: &Editor) -> El {
         }))
         .child(
             row().key("zoom/menu").h(28.0).w(52.0).radius(6.0).center().hover(t.hover).focusable(true).motion(mo::HOVER)
-                .help("Zoom")
+                .label("Zoom")
                 .child(label(pct, ty::MONO_SM, t.ink))
-                .on_press_tx(|_: &mut App, tx: &mut Tx| {
-                    let menu = PopupMenu::new()
-                        .item(PopupItem::new("fit", "Zoom to fit").keys("mod+0"))
-                        .separator()
-                        .item(PopupItem::new("0.5", "50%"))
-                        .item(PopupItem::new("1", "100%"))
-                        .item(PopupItem::new("2", "200%"));
-                    tx.popup_menu(menu, "zoom/menu", |s: &mut App, picked, _| {
+                .on_press(|s: &mut App| {
+                    let menu = Menu::new("zoom/menu", |s: &mut App, picked, _| {
                         let Some(e) = s.editor_mut() else { return };
-                        match picked {
-                            Some("fit") => e.fit(),
-                            Some(z) => {
-                                if let Ok(z) = z.parse::<f32>() {
-                                    let c = [e.viewport[2] / 2.0, e.viewport[3] / 2.0];
-                                    e.zoom_about(c, z / e.zoom);
-                                }
-                            }
-                            None => {}
+                        if picked == "fit" {
+                            e.fit();
+                        } else if let Ok(z) = picked.parse::<f32>() {
+                            let c = [e.viewport[2] / 2.0, e.viewport[3] / 2.0];
+                            e.zoom_about(c, z / e.zoom);
                         }
-                    });
+                    })
+                    .item(Item::new("fit", "Zoom to fit").keys("mod+0"))
+                    .separator()
+                    .item(Item::new("0.5", "50%"))
+                    .item(Item::new("1", "100%"))
+                    .item(Item::new("2", "200%"));
+                    s.open_menu(menu);
                 }),
         )
         .child(icon_button(t, "zoom/in", "plus", "Zoom in  ⌘+").on_press(|s: &mut App| {
@@ -672,42 +670,34 @@ fn zoom_pill(t: &Theme, ed: &Editor) -> El {
 
 /// The layer menu (right-click on the canvas or a layer), as the screenshot's menus: icons,
 /// shortcuts, groups split by rules, the destructive action last.
-pub fn layer_menu(ed: &Editor, has_clipboard: bool) -> PopupMenu {
+pub fn layer_menu(ed: &Editor, has_clipboard: bool, at: rune::PointerPress) -> Menu {
     let any = ed.selected.is_some();
-    PopupMenu::new()
-        .item(PopupItem::new("copy", "Copy").symbol("doc.on.doc").keys("mod+c").enabled(any))
-        .item(PopupItem::new("paste", "Paste").symbol("doc.on.clipboard").keys("mod+v").enabled(has_clipboard))
-        .item(PopupItem::new("duplicate", "Duplicate").symbol("plus.square.on.square").keys("mod+d").enabled(any))
+    Menu::new(at, |s: &mut App, id, _| s.layer_action(id))
+        .item(Item::new("copy", "Copy").icon("copy").keys("mod+c").enabled(any))
+        .item(Item::new("paste", "Paste").icon("file").keys("mod+v").enabled(has_clipboard))
+        .item(Item::new("duplicate", "Duplicate").icon("plus").keys("mod+d").enabled(any))
         .separator()
-        .item(PopupItem::new("group", "Group").symbol("square.on.square.dashed").keys("mod+g").enabled(any))
-        .item(PopupItem::new("ungroup", "Ungroup").symbol("square.dashed").enabled(any))
-        .item(PopupItem::new("forward", "Bring forward").symbol("square.2.layers.3d.top.filled").enabled(any))
-        .item(PopupItem::new("backward", "Send backward").symbol("square.2.layers.3d.bottom.filled").enabled(any))
+        .item(Item::new("group", "Group").icon("layers").keys("mod+g").enabled(any))
+        .item(Item::new("ungroup", "Ungroup").keys("mod+shift+g").enabled(any))
+        .item(Item::new("forward", "Bring forward").keys("]").enabled(any))
+        .item(Item::new("backward", "Send backward").keys("[").enabled(any))
         .separator()
-        .item(PopupItem::new("component", "Make component").symbol("square.grid.2x2").enabled(any))
-        .item(PopupItem::new("comment", "Comment").symbol("bubble.left").enabled(any))
+        .item(Item::new("component", "Make component").icon("component").enabled(any))
+        .item(Item::new("comment", "Comment").icon("comment").enabled(any))
         .separator()
-        .item(PopupItem::new("delete", "Delete").symbol("trash").enabled(any))
+        .item(Item::new("delete", "Delete").icon("trash").keys("⌫").enabled(any).destructive())
 }
 
 impl App {
-    pub fn open_layer_menu(&mut self, tx: &mut Tx, at: rune::PointerPress) {
+    pub fn open_layer_menu(&mut self, at: rune::PointerPress) {
         let has_clipboard = !self.clipboard.is_empty();
         let Some(e) = self.editor() else { return };
-        tx.popup_menu(layer_menu(e, has_clipboard), at, |s: &mut App, picked, _| {
-            if let Some(id) = picked {
-                s.layer_action(id);
-            }
-        });
+        let m = layer_menu(e, has_clipboard, at);
+        self.open_menu(m);
     }
 
-    pub fn open_frame_menu(&mut self, tx: &mut Tx) {
-        tx.popup_menu(frame_menu(), "tool/frame", |s: &mut App, picked, _| {
-            let Some(name) = picked.and_then(|p| p.strip_prefix("frame:").or_else(|| p.strip_prefix("quick:"))) else { return };
-            let found = sheet_model::frames::find_preset(name).map(|p| (p.width as f32, p.height as f32, p.name));
-            let (w, h, n) = found.unwrap_or((1440.0, 900.0, "Desktop"));
-            s.with_editor(|e, db| e.add_frame(db, w, h, n));
-        });
+    pub fn open_frame_menu(&mut self) {
+        self.open_menu(frame_menu());
     }
 
     pub fn layer_action(&mut self, id: &str) {
@@ -758,9 +748,9 @@ pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
     let leading = cx.chrome_insets().leading;
     let mut center = el().grow(1.0).h_full().min_w(0.0)
         .child(canvas(t, ed))
-        .child(col().pin(Some(0.0), None, Some(0.0), Some(16.0)).items_center().gap(10.0)
+        .child(col().pin(Some(0.0), None, Some(0.0), Some(16.0)).px(16.0).items_center().gap(10.0)
             .child(match &ed.status {
-                Some(msg) => toast(t, "status", msg, false, |s: &mut App| {
+                Some(msg) => toast(t, "status", msg, Notice::of(msg), |s: &mut App| {
                     if let Some(e) = s.editor_mut() {
                         e.status = None;
                     }
@@ -1085,20 +1075,22 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
             if e.mods.cmd || e.mods.ctrl {
                 ed.zoom_about([e.x, e.y], (1.0 - e.dy / 200.0).clamp(0.5, 2.0));
             } else {
-                // A pan only moves live values: nothing in the view reads the pan.
-                ed.set_camera([ed.pan[0] - e.dx, ed.pan[1] - e.dy], ed.zoom);
+                // Rune's wheel deltas already say which way the content moves (with the
+                // fingers under natural scrolling), and the pan is the content's offset, so
+                // they add. A pan only moves live values: nothing in the view reads the pan.
+                ed.set_camera([ed.pan[0] + e.dx, ed.pan[1] + e.dy], ed.zoom);
                 tx.live_only();
             }
             true
         })
-        .on_secondary_press(|s: &mut App, p: rune::PointerPress, tx: &mut Tx| {
+        .on_secondary_press(|s: &mut App, p: rune::PointerPress, _tx: &mut Tx| {
             if let Some(ed) = s.editor_mut() {
                 let hit = ed.hit(ed.to_page([p.x - ed.viewport[0], p.y - ed.viewport[1]])).map(|h| ed.pick(&h));
                 if hit.is_some() {
                     ed.select(hit);
                 }
             }
-            s.open_layer_menu(tx, p);
+            s.open_layer_menu(p);
         })
         .on_magnify(|s: &mut App, e: MagnifyEvent, _tx| {
             let Some(ed) = s.editor_mut() else { return false };
@@ -1181,41 +1173,14 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx) {
     }
 }
 
-/// A menu item's shortcut hint, from an accelerator string such as `mod+c`.
-trait Keys {
-    fn keys(self, accel: &str) -> Self;
-}
-
-impl Keys for PopupItem {
-    fn keys(self, accel: &str) -> Self {
-        match accel.parse::<Shortcut>() {
-            Ok(s) => self.key_equivalent(s),
-            Err(_) => self,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use rune::{PopupEntry, PopupMenu};
-
-    fn ids(m: &PopupMenu, out: &mut Vec<String>) {
-        for e in m.entries() {
-            match e {
-                PopupEntry::Item(i) => out.push(i.id().to_owned()),
-                PopupEntry::Submenu { menu, .. } => ids(menu, out),
-                _ => {}
-            }
-        }
-    }
-
-    /// Rune will not open a menu with a repeated id, which left the `#` tool doing nothing.
+    /// Menu rows are keyed by their ids; a repeated id would make two rows one.
     #[test]
     fn frame_menu_ids_are_unique() {
-        let mut all = Vec::new();
-        ids(&super::frame_menu(), &mut all);
+        let menu = super::frame_menu();
         let mut seen = std::collections::HashSet::new();
-        let repeats: Vec<&String> = all.iter().filter(|id| !seen.insert(id.as_str())).collect();
+        let repeats: Vec<&str> = menu.ids().filter(|id| !seen.insert(*id)).collect();
         assert!(repeats.is_empty(), "repeated frame menu ids: {repeats:?}");
     }
 }

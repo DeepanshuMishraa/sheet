@@ -9,6 +9,7 @@ mod editor;
 mod editor_view;
 mod home;
 mod icons;
+mod menu;
 mod panels;
 mod settings;
 mod theme;
@@ -52,6 +53,11 @@ pub struct App {
     pub server: Result<std::net::SocketAddr, String>,
     last_home_poll: f64,
     pub screen: Screen,
+    /// The file browser while a design is open, kept with its laid-out thumbnails so going
+    /// back is instant and only changed files lay out again.
+    parked_home: Option<Home>,
+    /// The open menu, if any (`menu.rs`).
+    pub menu: Option<menu::Menu>,
     pub theme_choice: ThemeChoice,
     /// Where text inputs bind when the screen they were built for has gone (a stale handler).
     pub scratch: TextEdit,
@@ -82,14 +88,21 @@ impl App {
         let prefs = settings::Prefs::load();
         let images = sheet_render::Images::new(asset_source(path.clone()), true);
         let player = sheet_shaders::Player::spawn();
+        // Headless runs (snapshots, scripts) leave the port to the real app.
+        let headless = std::env::args().any(|a| matches!(a.as_str(), "--snap" | "--script" | "--tree" | "--list-scenes"));
         let mut home = Home::new(images.clone(), player.clone());
         match &db {
-            Ok(db) => home.refresh(db),
+            Ok(db) => {
+                home.refresh(db);
+                // The window shows first; `poll` lays the thumbnails out a few per frame.
+                // A snapshot has no frames after the first, so it lays them all out now.
+                if headless {
+                    home.build_previews(db, std::time::Duration::MAX);
+                }
+            }
             Err(e) => home.error = Some(e.clone()),
         }
         let presence = sheet_server::Presence::default();
-        // Headless runs (snapshots, scripts) leave the port to the real app.
-        let headless = std::env::args().any(|a| matches!(a.as_str(), "--snap" | "--script" | "--tree" | "--list-scenes"));
         let server = if headless || db.is_err() {
             Err("not started".into())
         } else {
@@ -102,6 +115,8 @@ impl App {
             server,
             last_home_poll: 0.0,
             screen: Screen::Home(home),
+            parked_home: None,
+            menu: None,
             theme_choice: prefs.theme,
             scratch: TextEdit::new(""),
             scratch_text: TextEdit::new(""),
@@ -191,12 +206,17 @@ impl App {
 
     pub fn open(&mut self, id: &str) {
         let Ok(db) = &self.db else { return };
+        self.menu = None;
         match db.get(id) {
             Ok(rec) => {
-                let mut ed = Editor::open(rec.summary, rec.document, self.player.clone(), self.images.clone());
+                // Images only the closed screen used are dropped once the design is laid out.
+                let (player, images) = (self.player.clone(), self.images.clone());
+                let mut ed = self.images.sweep(|| Editor::open(rec.summary, rec.document, player, images));
                 ed.refresh_branches(db);
                 ed.refresh_comments(db);
-                self.screen = Screen::Editor(Box::new(ed));
+                if let Screen::Home(h) = std::mem::replace(&mut self.screen, Screen::Editor(Box::new(ed))) {
+                    self.parked_home = Some(h);
+                }
             }
             Err(e) => {
                 if let Screen::Home(h) = &mut self.screen {
@@ -207,10 +227,15 @@ impl App {
     }
 
     pub fn close_editor(&mut self) {
-        let mut home = Home::new(self.images.clone(), self.player.clone());
+        self.menu = None;
+        let mut home = self.parked_home.take().unwrap_or_else(|| Home::new(self.images.clone(), self.player.clone()));
         if let Ok(db) = &self.db {
             home.refresh(db);
+            home.build_previews(db, std::time::Duration::from_millis(12));
         }
+        // The editor's shader jobs replaced the thumbnails' stills; ask for them again.
+        home.sync_shaders();
+        // Dropping the editor here frees its document, layout, history and shader jobs.
         self.screen = Screen::Home(home);
     }
 
@@ -273,7 +298,10 @@ impl App {
 /// Watches the store: an agent's write reloads the open design, and the file list follows
 /// new, renamed and removed designs.
 fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
-    tx.wake_after(std::time::Duration::from_millis(400));
+    // The editor follows agents' writes closely; the file list only looks every two seconds,
+    // so it wakes the app half as often.
+    let every = if matches!(s.screen, Screen::Editor(_)) { 400 } else { 1000 };
+    tx.wake_after(std::time::Duration::from_millis(every));
     let now = sheet_db::now_ms();
     let presence = s.presence.clone();
     let mut changed = false;
@@ -320,18 +348,26 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 changed = true;
             }
         }
-        Screen::Home(h) if due_home => {
-            *last_home_poll = clock;
-            let before: Vec<(String, i64, String)> = h.designs.iter().map(|d| (d.id.clone(), d.revision, d.name.clone())).collect();
-            if let Ok(list) = db.list(h.listing) {
-                let after: Vec<(String, i64, String)> = list.iter().map(|d| (d.id.clone(), d.revision, d.name.clone())).collect();
-                if before != after {
-                    h.refresh(db);
-                    changed = true;
+        Screen::Home(h) => {
+            if due_home {
+                *last_home_poll = clock;
+                if let Ok(list) = db.list(h.listing) {
+                    let same = list.len() == h.designs.len()
+                        && list.iter().zip(&h.designs).all(|(a, b)| a.id == b.id && a.revision == b.revision && a.name == b.name);
+                    if !same {
+                        h.refresh(db);
+                        changed = true;
+                    }
+                }
+            }
+            // Thumbnails lay out a few per frame (about 8 ms of each), newest first.
+            if h.previews_pending() {
+                changed |= h.build_previews(db, std::time::Duration::from_millis(8));
+                if h.previews_pending() {
+                    tx.wake_after(std::time::Duration::from_millis(1));
                 }
             }
         }
-        Screen::Home(_) => {}
     }
     changed
 }
@@ -344,15 +380,28 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     };
     // The same root either way: wrapping the screen only while Settings is open moved every
     // element under a new parent, so the whole screen faded out and back in behind the dialog.
-    let root = el().key("root").w_full().h_full().child(screen);
-    match &s.settings {
-        Some(st) => root.child(settings::view(&s.theme(cx), s, st)),
-        None => root,
+    // `instant_changes`: layout, text, mounts and screen switches land at once instead of on
+    // Rune's default springs and fades. Menus, dialogs and toasts opt back in.
+    let mut root = el().key("root").w_full().h_full().instant_changes().child(screen);
+    if let Some(st) = &s.settings {
+        root = root.child(settings::view(&s.theme(cx), s, st));
     }
+    if let Some(m) = &s.menu {
+        root = root.child(menu::view(&s.theme(cx), m));
+    }
+    root
 }
 
 fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let in_field = tx.focused().is_some_and(|k| k.starts_with("prop/") || k.starts_with("page/") || matches!(k, "search" | "design-name" | "canvas-text" | "icon-search" | "comment-draft" | "version-name"));
+    if s.menu.is_some() {
+        if ev.key == Key::Escape {
+            s.menu = None;
+            return true;
+        }
+        // Any other shortcut acts on the window as usual, and the menu closes.
+        s.menu = None;
+    }
     if let Key::Command(',') = ev.key {
         s.open_settings();
         return true;
@@ -438,7 +487,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         (Key::Text(t), m) if t == "f" && !in_field && !m.cmd && s.editor().is_some() => {
-            s.open_frame_menu(tx);
+            s.open_frame_menu();
             true
         }
         (Key::Text(t), _) if t == " " && !in_field => {

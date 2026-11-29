@@ -70,5 +70,9 @@ debug = false
 opt-level = 2
 
 [profile.release]
+# Thin LTO across crates (layout, CSS and painting call through several per frame), no
+# incremental artefacts, and no symbol tables in the shipped binary so it loads faster.
 codegen-units = 16
-incremental = true
+incremental = false
+lto = "thin"
+strip = "symbols"
