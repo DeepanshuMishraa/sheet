@@ -550,12 +550,113 @@ impl Editor {
         self.replay(db, false);
     }
 
+    /// Restyles `id`. On a node bound to a component instance the change becomes that
+    /// instance's override (merged over the one it has), as the TS editor does.
     pub fn patch_styles(&mut self, db: &Db, id: &str, styles: BTreeMap<String, Option<String>>, label: &str) {
+        if let Some(b) = self.doc.bound_index().get(id).cloned() {
+            let current = self.doc.instances.get(&b.instance).and_then(|i| i.overrides.get(id)).cloned();
+            let mut properties = match current {
+                None => BTreeMap::new(),
+                Some(sheet_model::Override::CustomProperties { properties }) => properties,
+                Some(_) => {
+                    self.status = Some("This part of the instance already has a different override; clear it before restyling it.".into());
+                    return;
+                }
+            };
+            properties.extend(styles);
+            let op = Operation::InstanceSetOverride { instance_id: b.instance, id: id.to_owned(), value: sheet_model::Override::CustomProperties { properties } };
+            self.transact(db, Transaction::new(format!("{label} (override)"), vec![op]));
+            return;
+        }
         let tx = Transaction::new(label, vec![Operation::NodePatch {
             id: id.to_owned(),
             patch: NodePatch::Element { tag: None, attributes: BTreeMap::new(), styles },
         }]);
         self.transact(db, tx);
+    }
+
+    /// The instance the selection belongs to, with its component's name.
+    pub fn selected_instance(&self) -> Option<(&sheet_model::Instance, String, bool)> {
+        let id = self.selected.as_deref()?;
+        let b = self.doc.bound_index().get(id).cloned()?;
+        let inst = self.doc.instances.get(&b.instance)?;
+        let name = self.doc.components.get(&inst.component_id).map(|c| c.name.clone()).unwrap_or_default();
+        Some((inst, name, inst.overrides.contains_key(id)))
+    }
+
+    pub fn clear_override(&mut self, db: &Db) {
+        let Some(id) = self.selected.clone() else { return };
+        let Some(b) = self.doc.bound_index().get(&id).cloned() else { return };
+        self.transact(db, Transaction::new("Clear override", vec![Operation::InstanceClearOverride { instance_id: b.instance, id }]));
+    }
+
+    /// Makes a component from the selected element: its subtree, copied as the template.
+    pub fn define_component(&mut self, db: &Db) {
+        let Some(id) = self.selected.clone() else {
+            self.status = Some("Select an element to make a component from it.".into());
+            return;
+        };
+        if !matches!(self.doc.nodes.get(&id), Some(Node::Element(_))) {
+            self.status = Some("Select an element, not text, to make a component from it.".into());
+            return;
+        }
+        let index = self.doc.index();
+        let mut ids = vec![id.clone()];
+        ids.extend(self.doc.descendants(&index, &id));
+        let bound = self.doc.bound_index();
+        if ids.iter().any(|n| bound.contains_key(n)) {
+            self.status = Some("Components are made from ordinary layers, not from an instance's content.".into());
+            return;
+        }
+        let fresh: std::collections::HashMap<String, String> = ids.iter().map(|n| (n.clone(), sheet_model::new_id(if matches!(self.doc.nodes.get(n), Some(Node::Text(_))) { "text" } else { "element" }))).collect();
+        let template: Vec<Node> = ids
+            .iter()
+            .filter_map(|n| self.doc.nodes.get(n).cloned())
+            .map(|mut node| {
+                let new_id = fresh[node.id()].clone();
+                let parent = if node.id() == id { None } else { node.parent_id().map(|p| fresh[p].clone()) };
+                match &mut node {
+                    Node::Element(e) => {
+                        e.id = new_id;
+                        e.parent_id = parent;
+                        if e.id == fresh[&id] {
+                            // The template root sits off the page; a position belongs to instances.
+                            for k in ["position", "left", "top"] {
+                                e.styles.remove(k);
+                            }
+                        }
+                    }
+                    Node::Text(t) => {
+                        t.id = new_id;
+                        t.parent_id = parent;
+                    }
+                }
+                node
+            })
+            .collect();
+        let name = self.doc.layer_name(&id);
+        let sheet = sheet_model::StyleSheet { id: sheet_model::new_id("stylesheet"), name: format!("component:{name}"), order: 1024.0, rules: Default::default(), rule_order: Vec::new() };
+        let component = sheet_model::Component { id: sheet_model::new_id("component"), name: name.clone(), template_root_ids: vec![fresh[&id].clone()], stylesheet_id: Some(sheet.id.clone()), description: None };
+        self.transact(db, Transaction::new(format!("Define {name}"), vec![Operation::ComponentDefine { component, template, stylesheet: Some(sheet) }]));
+    }
+
+    /// An instance of `component`: inside the selected element, or placed like an insert.
+    pub fn insert_instance(&mut self, db: &Db, component: &str) {
+        let (parent, x, y) = self.place_insert(0.0, 0.0);
+        let order = self.doc.next_order(parent.as_deref());
+        let before: std::collections::HashSet<String> = self.doc.instances.keys().cloned().collect();
+        let name = self.doc.components.get(component).map(|c| c.name.clone()).unwrap_or_default();
+        self.transact(db, Transaction::new(format!("Insert {name}"), vec![Operation::InstanceCreate { id: None, component_id: component.to_owned(), parent_id: parent, order }]));
+        // Place it free like other inserts: a left/top override on its root.
+        let made = self.doc.instances.values().find(|i| !before.contains(&i.id)).map(|i| i.root_id.clone());
+        if let Some(root) = made {
+            let mut at = BTreeMap::new();
+            at.insert("position".to_owned(), Some("absolute".to_owned()));
+            at.insert("left".to_owned(), Some(fmt_px(x as f32)));
+            at.insert("top".to_owned(), Some(fmt_px(y as f32)));
+            self.patch_styles(db, &root, at, "Place instance");
+            self.select(Some(root));
+        }
     }
 
     pub fn commit_move(&mut self, db: &Db, id: &str, left: f32, top: f32) {
@@ -610,6 +711,15 @@ impl Editor {
             self.status = Some("A page's root can't be deleted from the canvas; delete the page instead.".into());
             return;
         }
+        if let Some(inst) = self.doc.instance_rooted_at(&id).map(|i| i.id.clone()) {
+            self.select(None);
+            self.transact(db, Transaction::new("Delete instance", vec![Operation::InstanceDelete { id: inst }]));
+            return;
+        }
+        if self.doc.bound_index().contains_key(&id) {
+            self.status = Some("This layer is part of a component instance. Delete the whole instance, or edit the component.".into());
+            return;
+        }
         self.transact(db, Transaction::new("Delete", vec![Operation::NodeDelete { id }]));
     }
 
@@ -657,6 +767,11 @@ impl Editor {
         };
         let Some(target) = target else { return };
         if matches!(self.doc.nodes.get(&target), Some(Node::Text(t)) if t.text == text) {
+            return;
+        }
+        if let Some(b) = self.doc.bound_index().get(&target).cloned() {
+            let op = Operation::InstanceSetOverride { instance_id: b.instance, id: target, value: sheet_model::Override::Text { text } };
+            self.transact(db, Transaction::new("Override text", vec![op]));
             return;
         }
         self.transact(db, Transaction::new("Edit text", vec![Operation::NodePatch { id: target, patch: NodePatch::Text { text } }]));
@@ -747,6 +862,36 @@ mod tests {
 
     fn get(m: &BTreeMap<String, Option<String>>, k: &str) -> Option<String> {
         m.get(k).cloned().flatten()
+    }
+
+    fn editor() -> (Db, Editor) {
+        let Ok(db) = Db::in_memory() else { panic!("db") };
+        let Ok(d) = db.create("Test") else { panic!("create") };
+        let Ok(rec) = db.get(&d.id) else { panic!("get") };
+        let ed = Editor::open(rec.summary, rec.document, sheet_shaders::Player::spawn());
+        (db, ed)
+    }
+
+    #[test]
+    fn a_component_from_the_selection_and_its_instance() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 200.0, 100.0, "Card");
+        let frame = ed.selected.clone().unwrap_or_default();
+        ed.define_component(&db);
+        assert_eq!(ed.doc.components.len(), 1, "{:?}", ed.status);
+        assert_eq!(ed.doc.roots, vec![frame.clone()], "the template stays off the page");
+        let comp = ed.doc.components.keys().next().cloned().unwrap_or_default();
+        ed.select(None);
+        ed.insert_instance(&db, &comp);
+        assert_eq!(ed.doc.instances.len(), 1, "{:?}", ed.status);
+        let root = ed.selected.clone().unwrap_or_default();
+        // Moving the instance overrides it; its template keeps no position.
+        assert!(matches!(ed.doc.instances.values().next().and_then(|i| i.overrides.get(&root)), Some(sheet_model::Override::CustomProperties { .. })));
+        assert_eq!(ed.doc.element(&root).and_then(|e| e.styles.get("position")).map(String::as_str), Some("absolute"));
+        ed.delete_selected(&db);
+        assert!(ed.doc.instances.is_empty());
+        ed.undo(&db);
+        assert_eq!(ed.doc.instances.len(), 1);
     }
 
     #[test]

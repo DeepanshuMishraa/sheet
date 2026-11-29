@@ -76,3 +76,118 @@ fn operations_use_the_ts_json_tags() {
     let json = serde_json::to_string(&op).unwrap_or_default();
     assert_eq!(json, r#"{"type":"node.move","id":"a","parentId":null,"order":3.0}"#);
 }
+
+mod components {
+    use super::*;
+    use crate::{Component, Override};
+
+    fn el(id: &str, parent: Option<&str>, tag: &str) -> Node {
+        Node::Element(ElementNode { id: id.into(), parent_id: parent.map(Into::into), order: 1.0, namespace: Namespace::Html, tag: tag.into(), attributes: Default::default(), styles: Default::default() })
+    }
+    fn text(id: &str, parent: &str, t: &str) -> Node {
+        Node::Text(TextNode { id: id.into(), parent_id: Some(parent.into()), order: 1.0, text: t.into() })
+    }
+    fn run(doc: &Document, ops: Vec<Operation>) -> crate::TransactionResult {
+        match doc.apply(&Transaction::new("t", ops)) {
+            Ok(r) => r,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    fn texts(doc: &Document) -> Vec<String> {
+        let mut v: Vec<String> = doc.nodes.values().filter_map(|n| if let Node::Text(t) = n { Some(t.text.clone()) } else { None }).collect();
+        v.sort();
+        v
+    }
+
+    /// A design with a page frame `f`, and a `Button` component (div > "Go").
+    fn with_button() -> Document {
+        let doc = Document::empty("d", "D", 0.0);
+        let doc = run(&doc, vec![Operation::NodeInsert { node: el("f", None, "div") }]).document;
+        run(&doc, vec![Operation::ComponentDefine {
+            component: Component { id: "c".into(), name: "Button".into(), template_root_ids: vec!["t".into()], stylesheet_id: None, description: None },
+            template: vec![el("t", None, "button"), text("tt", "t", "Go")],
+            stylesheet: None,
+        }])
+        .document
+    }
+
+    #[test]
+    fn templates_stay_off_the_page() {
+        let doc = with_button();
+        assert_eq!(doc.roots, vec!["f".to_owned()]);
+        assert_eq!(doc.template_owner("tt").as_deref(), Some("c"));
+        assert_eq!(doc.template_owner("f"), None);
+    }
+
+    #[test]
+    fn instances_follow_their_template_and_keep_overrides() {
+        let doc = with_button();
+        let r = run(&doc, vec![
+            Operation::InstanceCreate { id: Some("i1".into()), component_id: "c".into(), parent_id: Some("f".into()), order: 1.0 },
+            Operation::InstanceCreate { id: Some("i2".into()), component_id: "c".into(), parent_id: Some("f".into()), order: 2.0 },
+        ]);
+        let doc = r.document;
+        assert_eq!(texts(&doc), vec!["Go", "Go", "Go"]);
+        let live_text = doc.instances["i1"].bindings.iter().find(|(_, t)| t.as_str() == "tt").map(|(l, _)| l.clone()).unwrap_or_default();
+
+        // A bound node refuses a direct patch; an override diverges it.
+        assert!(matches!(doc.apply(&Transaction::new("x", vec![Operation::NodePatch { id: live_text.clone(), patch: NodePatch::Text { text: "No".into() } }])), Err(ApplyError::BoundToComponent { .. })));
+        let doc = run(&doc, vec![Operation::InstanceSetOverride { instance_id: "i1".into(), id: live_text.clone(), value: Override::Text { text: "Buy".into() } }]).document;
+
+        // Editing the template reaches the other instance, not the overridden text.
+        let edited = run(&doc, vec![Operation::NodePatch { id: "tt".into(), patch: NodePatch::Text { text: "Start".into() } }]);
+        assert_eq!(texts(&edited.document), vec!["Buy", "Start", "Start"]);
+        // Undo puts every copy back.
+        let undone = run(&edited.document, edited.inverse.operations.clone()).document;
+        assert_eq!(texts(&undone), vec!["Buy", "Go", "Go"]);
+
+        // A template insert appears in each instance.
+        let added = run(&doc, vec![Operation::NodeInsert { node: text("t2", "t", "!") }]).document;
+        assert_eq!(texts(&added).iter().filter(|t| t.as_str() == "!").count(), 3);
+    }
+
+    #[test]
+    fn deleting_an_instance_undoes_exactly() {
+        let doc = with_button();
+        let doc = run(&doc, vec![Operation::InstanceCreate { id: Some("i".into()), component_id: "c".into(), parent_id: Some("f".into()), order: 1.0 }]).document;
+        let gone = run(&doc, vec![Operation::InstanceDelete { id: "i".into() }]);
+        assert!(gone.document.instances.is_empty());
+        assert_eq!(texts(&gone.document), vec!["Go"]);
+        let back = run(&gone.document, gone.inverse.operations.clone()).document;
+        assert_eq!(back.instances, doc.instances);
+        assert_eq!(back.nodes.len(), doc.nodes.len());
+    }
+
+    #[test]
+    fn a_component_with_instances_cannot_be_deleted_and_undo_redefines_it() {
+        let doc = with_button();
+        let used = run(&doc, vec![Operation::InstanceCreate { id: None, component_id: "c".into(), parent_id: None, order: 9.0 }]).document;
+        assert!(used.apply(&Transaction::new("x", vec![Operation::ComponentDelete { id: "c".into() }])).is_err());
+        let gone = run(&doc, vec![Operation::ComponentDelete { id: "c".into() }]);
+        assert!(gone.document.components.is_empty() && !gone.document.nodes.contains_key("t"));
+        let back = run(&gone.document, gone.inverse.operations.clone()).document;
+        assert_eq!(back.components, doc.components);
+        assert_eq!(back.roots, vec!["f".to_owned()]);
+    }
+
+    #[test]
+    fn nesting_a_component_in_itself_is_refused() {
+        let doc = with_button();
+        assert!(doc.apply(&Transaction::new("x", vec![Operation::InstanceCreate { id: None, component_id: "c".into(), parent_id: Some("t".into()), order: 2.0 }])).is_err());
+    }
+
+    #[test]
+    fn components_round_trip_the_ts_json() {
+        let doc = with_button();
+        let doc = run(&doc, vec![Operation::InstanceCreate { id: Some("i".into()), component_id: "c".into(), parent_id: Some("f".into()), order: 1.0 }]).document;
+        let json = doc.to_json();
+        assert!(json.contains("\"templateRootIds\":[\"t\"]") && json.contains("\"componentId\":\"c\""));
+        let Ok(again) = Document::parse(&json) else { panic!("parses") };
+        assert_eq!(again, doc);
+        let op: Operation = match serde_json::from_str(r#"{"type":"instance.setOverride","instanceId":"i","id":"x","override":{"kind":"custom-properties","properties":{"--c":"red","--d":null}}}"#) {
+            Ok(o) => o,
+            Err(e) => panic!("{e}"),
+        };
+        assert!(matches!(op, Operation::InstanceSetOverride { value: Override::CustomProperties { .. }, .. }));
+    }
+}

@@ -199,7 +199,34 @@ fn layers(t: &Theme, ed: &Editor) -> El {
     } else {
         col().w_full().px(4.0).children(rows)
     };
-    col().key("layers").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list)
+    col().w_full().grow(1.0).min_h(0.0)
+        .child(col().key("layers").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list))
+        .child(components(t, ed))
+}
+
+/// Components under the layers: make one from the selection, insert an instance.
+fn components(t: &Theme, ed: &Editor) -> El {
+    let mut list = col().w_full().gap(2.0).px(8.0).pb(10.0);
+    if ed.doc.components.is_empty() {
+        list = list.child(label("Select an element, then + to make it a component.", ty::XS, t.muted_fg).wrap().w_full().px(4.0));
+    }
+    for c in ed.doc.components.values() {
+        let id = c.id.clone();
+        let uses = ed.doc.instances.values().filter(|i| i.component_id == c.id).count();
+        list = list.child(
+            row().key(format!("component/{}", c.id)).w_full().h(28.0).px(8.0).gap(6.0).items_center().radius(6.0).hover(t.hover).focusable(true)
+                .help("Insert an instance")
+                .child(label("❖", ty::XS, t.accent))
+                .child(label(c.name.clone(), ty::SM, t.ink).truncate().grow(1.0).min_w(0.0))
+                .child(label(format!("{uses}"), ty::XS, t.muted_fg))
+                .on_press(move |s: &mut App| s.with_editor(|e, db| e.insert_instance(db, &id))),
+        );
+    }
+    col().w_full().max_h(220.0).border_sides([1.0, 0.0, 0.0, 0.0], t.line)
+        .child(row().w_full().px(12.0).py(6.0).items_center()
+            .child(label("Components", ty::LABEL, t.muted_fg).grow(1.0))
+            .child(ghost(t, "component/new", "+").help("Make a component from the selection").on_press(|s: &mut App| s.with_editor(|e, db| e.define_component(db)))))
+        .child(col().key("components").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list))
 }
 
 fn left_tabs(t: &Theme, ed: &Editor) -> El {
@@ -311,6 +338,21 @@ fn inspector(t: &Theme, ed: &Editor) -> El {
                 let [x, y, w, h] = ed.layout.boxes[i].rect;
                 let cell = |k: &str, v: f32| col().grow(1.0).gap(2.0).child(label(k, ty::XS, t.muted_fg)).child(label(format!("{}", (v * 10.0).round() / 10.0), ty::SM, t.ink));
                 body = body.child(row().w_full().gap(8.0).pt(6.0).child(cell("X", x)).child(cell("Y", y)).child(cell("W", w)).child(cell("H", h)));
+            }
+            if let Some((inst, name, overridden)) = ed.selected_instance() {
+                let is_root = inst.root_id == *id;
+                let mut card = col().w_full().gap(6.0).mt(6.0).padding(10.0).radius(8.0).fill(t.well)
+                    .child(row().gap(6.0).items_center().child(label("❖", ty::XS, t.accent)).child(label(format!("Instance of {name}"), ty::SM, t.ink)))
+                    .child(label(if overridden { "This layer overrides the component." } else if is_root { "Edits here override this instance only." } else { "Follows the component. Edits override it here." }, ty::XS, t.muted_fg).wrap().w_full());
+                let mut actions = row().gap(4.0);
+                if overridden {
+                    actions = actions.child(ghost(t, "instance/clear", "Clear override").on_press(|s: &mut App| s.with_editor(|e, db| e.clear_override(db))));
+                }
+                if is_root {
+                    actions = actions.child(ghost(t, "instance/delete", "Delete instance").on_press(|s: &mut App| s.with_editor(|e, db| e.delete_selected(db))));
+                }
+                card = card.child(actions);
+                body = body.child(card);
             }
             if let Some(edit) = &ed.text_edit {
                 body = body.child(el().h(6.0)).child(label("Text", ty::LABEL, t.ink)).child(field_input(

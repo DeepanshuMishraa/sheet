@@ -2,11 +2,11 @@
 //!
 //! The JSON shape matches `@sheet/canvas/web-model` exactly, so a document saved by the
 //! TypeScript app opens here and a document saved here opens there. Components and
-//! instances are carried through untouched (`serde_json::Value`) until the native editor
-//! grows their tools.
+//! instances live in `components`.
 
 #![forbid(unsafe_code)]
 
+pub mod components;
 mod export;
 pub mod merge;
 pub mod frames;
@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
+pub use components::{Binding, Component, Instance, Override};
 pub use ops::{ApplyError, Operation, Transaction, TransactionResult};
 pub use pages::{Page, PageId};
 
@@ -83,6 +84,12 @@ impl Node {
         match self {
             Node::Element(e) => e.order,
             Node::Text(t) => t.order,
+        }
+    }
+    fn set_id(&mut self, id: NodeId) {
+        match self {
+            Node::Element(e) => e.id = id,
+            Node::Text(t) => t.id = id,
         }
     }
     fn set_place(&mut self, parent: Option<NodeId>, order: f64) {
@@ -188,9 +195,9 @@ pub struct Document {
     #[serde(default)]
     pub stylesheet_order: Vec<String>,
     #[serde(default)]
-    pub components: serde_json::Map<String, serde_json::Value>,
+    pub components: std::collections::BTreeMap<String, Component>,
     #[serde(default)]
-    pub instances: serde_json::Map<String, serde_json::Value>,
+    pub instances: std::collections::BTreeMap<String, Instance>,
     #[serde(default)]
     pub metadata: Metadata,
 }
