@@ -82,6 +82,69 @@ impl Theme {
     pub fn of(dark: bool) -> Theme {
         if dark { Theme::dark() } else { Theme::light() }
     }
+
+    /// The palette with `accent` spent on selection, focus and whatever is live.
+    pub fn with_accent(mut self, accent: Accent) -> Theme {
+        let (light, dark, dark_ink) = accent.colors();
+        self.accent = hex(if self.dark { dark } else { light });
+        self.accent_fg = if self.dark { hex(dark_ink) } else { Color::WHITE };
+        if accent != Accent::Mono {
+            self.selection = self.accent;
+        }
+        self
+    }
+}
+
+/// The accent hues on offer, as `@sheet/shell/lib/accent` has them. Mono is the default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Accent {
+    #[default]
+    Mono,
+    Orange,
+    Blue,
+    Violet,
+    Green,
+    Pink,
+    Teal,
+}
+
+impl Accent {
+    pub const ALL: [Accent; 7] = [Accent::Mono, Accent::Orange, Accent::Blue, Accent::Violet, Accent::Green, Accent::Pink, Accent::Teal];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Accent::Mono => "mono",
+            Accent::Orange => "orange",
+            Accent::Blue => "blue",
+            Accent::Violet => "violet",
+            Accent::Green => "green",
+            Accent::Pink => "pink",
+            Accent::Teal => "teal",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<Accent> {
+        Accent::ALL.into_iter().find(|a| a.id() == id)
+    }
+
+    /// Light fill, dark fill, and the ink that reads on the dark fill.
+    fn colors(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Accent::Mono => ("#0d0d0d", "#ececea", "#0d0d0d"),
+            Accent::Orange => ("#f0541a", "#ff6a2b", "#ffffff"),
+            Accent::Blue => ("#2563eb", "#4d8dff", "#ffffff"),
+            Accent::Violet => ("#7c3aed", "#9a77ff", "#ffffff"),
+            Accent::Green => ("#0f9d58", "#1fb86b", "#ffffff"),
+            Accent::Pink => ("#db2777", "#f0549b", "#ffffff"),
+            Accent::Teal => ("#0d8f86", "#14a89d", "#ffffff"),
+        }
+    }
+
+    /// The swatch shown in Settings.
+    pub fn swatch(self, dark: bool) -> Color {
+        let (l, d, _) = self.colors();
+        hex(if dark { d } else { l })
+    }
 }
 
 /// The interface type scale, in Sheet's UI stack: Paper Mono, then the system's monospace.

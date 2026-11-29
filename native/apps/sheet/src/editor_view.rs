@@ -108,6 +108,7 @@ fn top_bar(t: &Theme, ed: &Editor) -> El {
         .child(branches)
         .child(branch_actions)
         .child(agents)
+        .child(ghost(t, "open-settings", "Settings").on_press(|s: &mut App| s.open_settings()))
         .child(ghost(t, "undo", "Undo").on_press(|s: &mut App| s.with_editor(|e, db| e.undo(db))))
         .child(ghost(t, "redo", "Redo").on_press(|s: &mut App| s.with_editor(|e, db| e.redo(db))))
         .child(ghost(t, "fit", zoom).on_press(|s: &mut App| {

@@ -3260,7 +3260,9 @@ dependencies = [
  "sheet-model",
  "sheet-render",
  "sheet-server",
+ "sheet-setup",
  "sheet-shaders",
+ "ureq",
 ]
 
 [[package]]
@@ -3333,6 +3335,13 @@ dependencies = [
  "sheet-render",
  "sheet-shaders",
  "tiny_http",
+]
+
+[[package]]
+name = "sheet-setup"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
@@ -3941,6 +3950,8 @@ dependencies = [
  "once_cell",
  "rustls",
  "rustls-pki-types",
+ "serde",
+ "serde_json",
  "url",
  "webpki-roots 0.26.11",
 ]

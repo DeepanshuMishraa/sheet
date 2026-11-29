@@ -9,10 +9,11 @@ mod editor;
 mod editor_view;
 mod home;
 mod panels;
+mod settings;
 mod theme;
 mod widgets;
 
-use rune::{AppSpec, Cx, Drag, El, Key, KeyEvent, TextEdit, Tx};
+use rune::{AppSpec, Cx, Drag, El, Key, KeyEvent, TextEdit, Tx, el};
 use sheet_db::{Db, Listing};
 
 use crate::editor::Editor;
@@ -47,6 +48,11 @@ pub struct App {
     pub player: sheet_shaders::Player,
     /// Decoded images (assets, data URLs, remote), shared by the browser and the editor.
     pub images: sheet_render::Images,
+    pub prefs: settings::Prefs,
+    /// The Settings sheet, while it is open.
+    pub settings: Option<settings::Settings>,
+    /// Layers copied with ⌘C, as their subtrees (parents first).
+    pub clipboard: Vec<sheet_model::Node>,
 }
 
 /// Asset bytes read from the database at `path`; each read opens its own connection, since
@@ -59,6 +65,7 @@ impl App {
     fn init() -> App {
         let path = sheet_db::default_path();
         let db = Db::open(&path).map_err(|e| e.to_string());
+        let prefs = settings::Prefs::load();
         let images = sheet_render::Images::new(asset_source(path.clone()), true);
         let player = sheet_shaders::Player::spawn();
         let mut home = Home::new(images.clone(), player.clone());
@@ -81,27 +88,38 @@ impl App {
             server,
             last_home_poll: 0.0,
             screen: Screen::Home(home),
-            theme_choice: ThemeChoice::System,
+            theme_choice: prefs.theme,
             scratch: TextEdit::new(""),
             scratch_text: TextEdit::new(""),
             player,
             images,
+            prefs,
+            settings: None,
+            clipboard: Vec::new(),
         }
     }
 
     pub fn theme(&self, cx: &Cx<App>) -> Theme {
-        match self.theme_choice {
+        let base = match self.theme_choice {
             ThemeChoice::System => Theme::of(cx.system_dark()),
             ThemeChoice::Light => Theme::light(),
             ThemeChoice::Dark => Theme::dark(),
+        };
+        base.with_accent(self.prefs.accent)
+    }
+
+    pub fn open_settings(&mut self) {
+        if self.settings.is_none() {
+            self.settings = Some(settings::Settings::default());
         }
     }
 
     pub fn toggle_theme(&mut self) {
-        self.theme_choice = match self.theme_choice {
+        let next = match self.theme_choice {
             ThemeChoice::Dark => ThemeChoice::Light,
             _ => ThemeChoice::Dark,
         };
+        self.set_prefs(|p| p.theme = next);
     }
 
     pub fn editor_mut(&mut self) -> Option<&mut Editor> {
@@ -238,6 +256,12 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let presence = s.presence.clone();
     let mut changed = false;
     let due_home = clock - s.last_home_poll > 2.0;
+    // An update check answers from a thread; redraw until it does.
+    if let Some(st) = &s.settings
+        && st.update.lock().is_ok_and(|u| *u == settings::UpdateState::Checking)
+    {
+        changed = true;
+    }
     let App { db, screen, last_home_poll, .. } = s;
     let Ok(db) = db else { return false };
     match screen {
@@ -279,15 +303,61 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
 }
 
 fn view(s: &App, cx: &mut Cx<App>) -> El {
-    match &s.screen {
+    let screen = match &s.screen {
         Screen::Home(h) => home::view(s, h, cx),
         Screen::Editor(e) => editor_view::view(s, e, cx),
+    };
+    match &s.settings {
+        Some(st) => {
+            let t = s.theme(cx);
+            el().w_full().h_full().child(screen).child(settings::view(&t, s, st))
+        }
+        None => screen,
     }
 }
 
 fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let in_field = tx.focused().is_some_and(|k| k.starts_with("prop/") || matches!(k, "search" | "design-name" | "canvas-text" | "icon-search" | "comment-draft" | "version-name"));
+    if let Key::Command(',') = ev.key {
+        s.open_settings();
+        return true;
+    }
+    if s.settings.is_some() {
+        if ev.key == Key::Escape {
+            s.settings = None;
+            return true;
+        }
+        return false;
+    }
     match (&ev.key, ev.mods) {
+        (Key::Command(c), _) if c.eq_ignore_ascii_case(&'c') && !in_field => {
+            let copied = match s.editor_mut() {
+                Some(e) => e.copy_selection(),
+                None => return false,
+            };
+            if !copied.is_empty() {
+                s.clipboard = copied;
+            }
+            true
+        }
+        (Key::Command(c), _) if c.eq_ignore_ascii_case(&'v') && !in_field => {
+            let clip = s.clipboard.clone();
+            s.with_editor(|e, db| e.paste(db, &clip));
+            true
+        }
+        (Key::Command(c), _) if c.eq_ignore_ascii_case(&'d') && !in_field => {
+            s.with_editor(|e, db| e.duplicate(db));
+            true
+        }
+        (Key::Command(c), m) if c.eq_ignore_ascii_case(&'g') && !in_field => {
+            if m.shift { s.with_editor(|e, db| e.ungroup(db)) } else { s.with_editor(|e, db| e.group(db)) }
+            true
+        }
+        (Key::Text(t), _) if (t == "]" || t == "[") && !in_field => {
+            let up = t == "]";
+            s.with_editor(|e, db| e.restack(db, up));
+            true
+        }
         (Key::Command(c), m) if c.eq_ignore_ascii_case(&'z') => {
             if m.shift { s.with_editor(|e, db| e.redo(db)) } else { s.with_editor(|e, db| e.undo(db)) }
             true

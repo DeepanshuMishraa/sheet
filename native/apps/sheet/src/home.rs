@@ -163,7 +163,8 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
         .child(el().grow(1.0))
         .child(ghost(t, "tab/files", "Files").fill(if archived { Color::TRANSPARENT } else { t.hover }).on_press(|s: &mut App| s.show_listing(Listing::Active)))
         .child(ghost(t, "tab/archived", "Archived").fill(if archived { t.hover } else { Color::TRANSPARENT }).on_press(|s: &mut App| s.show_listing(Listing::Archived)))
-        .child(ghost(t, "theme", if t.dark { "Light" } else { "Dark" }).on_press(|s: &mut App| s.toggle_theme()));
+        .child(ghost(t, "theme", if t.dark { "Light" } else { "Dark" }).on_press(|s: &mut App| s.toggle_theme()))
+        .child(ghost(t, "settings", "Settings").on_press(|s: &mut App| s.open_settings()));
 
     let search = row().w(560.0).h(48.0).px(16.0).radius(16.0).items_center().gap(10.0).fill(t.surface)
         .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: t.edge, inset: false })

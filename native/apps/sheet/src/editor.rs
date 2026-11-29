@@ -1036,6 +1036,183 @@ impl Editor {
         self.patch_styles(db, &id, styles, "Add style");
     }
 
+    /// The selection's subtree, parents first, for ⌘C. Empty with nothing (or a page) selected.
+    pub fn copy_selection(&self) -> Vec<Node> {
+        let Some(id) = self.selected.as_deref() else { return Vec::new() };
+        if self.page.as_deref() == Some(id) || !self.doc.nodes.contains_key(id) {
+            return Vec::new();
+        }
+        let index = self.doc.index();
+        std::iter::once(id.to_owned()).chain(self.doc.descendants(&index, id)).filter_map(|n| self.doc.nodes.get(&n).cloned()).collect()
+    }
+
+    /// Inserts copied layers with fresh ids under `parent`, nudged 16px when free-positioned.
+    fn insert_copy(&mut self, db: &Db, nodes: &[Node], parent: Option<NodeId>, label: &str) {
+        let Some(first) = nodes.first() else { return };
+        let fresh: std::collections::HashMap<&str, String> = nodes.iter().map(|n| (n.id(), sheet_model::new_id(if matches!(n, Node::Text(_)) { "text" } else { "element" }))).collect();
+        let order = self.doc.next_order(parent.as_deref());
+        let mut ops = Vec::new();
+        for n in nodes {
+            let mut n = n.clone();
+            let is_root = n.id() == first.id();
+            let new_parent = if is_root { parent.clone() } else { n.parent_id().and_then(|p| fresh.get(p).cloned()) };
+            match &mut n {
+                Node::Element(e) => {
+                    e.id = fresh[e.id.as_str()].clone();
+                    e.parent_id = new_parent;
+                    if is_root {
+                        e.order = order;
+                        for k in ["left", "top"] {
+                            if let Some(v) = px(e.styles.get(k)) {
+                                e.styles.insert(k.to_owned(), fmt_px(v + 16.0));
+                            }
+                        }
+                    }
+                }
+                Node::Text(t) => {
+                    t.id = fresh[t.id.as_str()].clone();
+                    t.parent_id = new_parent;
+                    if is_root {
+                        t.order = order;
+                    }
+                }
+            }
+            ops.push(Operation::NodeInsert { node: n });
+        }
+        let root = fresh[first.id()].clone();
+        self.transact(db, Transaction::new(label, ops));
+        if self.doc.nodes.contains_key(&root) {
+            self.select(Some(root));
+        }
+    }
+
+    /// Pastes beside the selection (in its parent), or into the page with nothing selected.
+    pub fn paste(&mut self, db: &Db, nodes: &[Node]) {
+        if nodes.is_empty() {
+            return;
+        }
+        let parent = match self.selected.as_deref().and_then(|s| self.doc.nodes.get(s)) {
+            Some(n) if self.page.as_deref() == Some(n.id()) => Some(n.id().to_owned()),
+            Some(n) => n.parent_id().map(str::to_owned),
+            None => self.page.clone(),
+        };
+        if parent.as_deref().is_some_and(|p| self.doc.bound_index().contains_key(p)) {
+            self.status = Some("Layers can't be pasted into a component instance; paste beside it instead.".into());
+            return;
+        }
+        self.insert_copy(db, nodes, parent, "Paste");
+    }
+
+    pub fn duplicate(&mut self, db: &Db) {
+        let nodes = self.copy_selection();
+        let Some(first) = nodes.first() else { return };
+        if self.doc.bound_index().contains_key(first.id()) && self.doc.instance_rooted_at(first.id()).is_none() {
+            self.status = Some("Part of a component instance can't be duplicated on its own; duplicate the whole instance.".into());
+            return;
+        }
+        let parent = first.parent_id().map(str::to_owned);
+        self.insert_copy(db, &nodes, parent, "Duplicate");
+    }
+
+    fn editable(&mut self, id: &str) -> bool {
+        if self.doc.bound_index().contains_key(id) {
+            self.status = Some("This layer belongs to a component instance; edit the component instead.".into());
+            return false;
+        }
+        if self.page.as_deref() == Some(id) {
+            return false;
+        }
+        true
+    }
+
+    /// Wraps the selection in a group: a plain box in its place, keeping where it sits.
+    pub fn group(&mut self, db: &Db) {
+        let Some(id) = self.selected.clone() else { return };
+        if !self.editable(&id) {
+            return;
+        }
+        let Some(node) = self.doc.nodes.get(&id).cloned() else { return };
+        let gid = sheet_model::new_id("element");
+        let mut gstyles = BTreeMap::new();
+        let mut ops = Vec::new();
+        if let Node::Element(e) = &node
+            && matches!(e.styles.get("position").map(String::as_str), Some("absolute"))
+        {
+            // The group takes the box's place on the page; the box sits at its origin.
+            for k in ["position", "left", "top", "width", "height"] {
+                if let Some(v) = e.styles.get(k) {
+                    gstyles.insert(k.to_owned(), v.clone());
+                }
+            }
+            let mut zero = BTreeMap::new();
+            zero.insert("left".to_owned(), Some("0px".to_owned()));
+            zero.insert("top".to_owned(), Some("0px".to_owned()));
+            ops.push(Operation::NodePatch { id: id.clone(), patch: NodePatch::Element { tag: None, attributes: BTreeMap::new(), styles: zero } });
+        }
+        let mut attrs = BTreeMap::new();
+        attrs.insert(sheet_model::NAME_ATTRIBUTE.to_owned(), "Group".to_owned());
+        let group = Node::Element(sheet_model::ElementNode { id: gid.clone(), parent_id: node.parent_id().map(str::to_owned), order: node.order(), namespace: sheet_model::Namespace::Html, tag: "div".into(), attributes: attrs, styles: gstyles });
+        ops.insert(0, Operation::NodeInsert { node: group });
+        ops.push(Operation::NodeMove { id: id.clone(), parent_id: Some(gid.clone()), order: 1024.0 });
+        self.transact(db, Transaction::new("Group", ops));
+        self.select(Some(gid));
+    }
+
+    /// Moves a group's children into its place and removes the group.
+    pub fn ungroup(&mut self, db: &Db) {
+        let Some(id) = self.selected.clone() else { return };
+        if !self.editable(&id) {
+            return;
+        }
+        let Some(Node::Element(g)) = self.doc.nodes.get(&id).cloned() else { return };
+        let kids: Vec<Node> = self.doc.ordered_children(Some(&id)).into_iter().cloned().collect();
+        if kids.is_empty() {
+            return;
+        }
+        let absolute = g.styles.get("position").map(String::as_str) == Some("absolute");
+        let (gl, gt) = (px(g.styles.get("left")).unwrap_or(0.0), px(g.styles.get("top")).unwrap_or(0.0));
+        let step = 1.0 / (kids.len() as f64 + 1.0);
+        let mut ops = Vec::new();
+        for (k, kid) in kids.iter().enumerate() {
+            ops.push(Operation::NodeMove { id: kid.id().to_owned(), parent_id: g.parent_id.clone(), order: g.order + step * k as f64 });
+            if absolute
+                && let Node::Element(e) = kid
+                && e.styles.get("position").map(String::as_str) == Some("absolute")
+            {
+                let mut at = BTreeMap::new();
+                at.insert("left".to_owned(), Some(fmt_px(px(e.styles.get("left")).unwrap_or(0.0) + gl)));
+                at.insert("top".to_owned(), Some(fmt_px(px(e.styles.get("top")).unwrap_or(0.0) + gt)));
+                ops.push(Operation::NodePatch { id: e.id.clone(), patch: NodePatch::Element { tag: None, attributes: BTreeMap::new(), styles: at } });
+            }
+        }
+        ops.push(Operation::NodeDelete { id: id.clone() });
+        let first = kids[0].id().to_owned();
+        self.transact(db, Transaction::new("Ungroup", ops));
+        self.select(Some(first));
+    }
+
+    /// Swaps the selection with its next (`up`) or previous sibling in paint order.
+    pub fn restack(&mut self, db: &Db, up: bool) {
+        let Some(id) = self.selected.clone() else { return };
+        if !self.editable(&id) {
+            return;
+        }
+        let Some(node) = self.doc.nodes.get(&id) else { return };
+        let parent = node.parent_id().map(str::to_owned);
+        let sibs: Vec<(NodeId, f64)> = self.doc.ordered_children(parent.as_deref()).into_iter().map(|n| (n.id().to_owned(), n.order())).collect();
+        let Some(i) = sibs.iter().position(|(s, _)| *s == id) else { return };
+        let j = if up { i + 1 } else { i.wrapping_sub(1) };
+        let Some((other, other_order)) = sibs.get(j).cloned() else { return };
+        if self.doc.bound_index().contains_key(&other) {
+            return;
+        }
+        let mine = sibs[i].1;
+        self.transact(db, Transaction::new(if up { "Bring forward" } else { "Send backward" }, vec![
+            Operation::NodeMove { id: id.clone(), parent_id: parent.clone(), order: other_order },
+            Operation::NodeMove { id: other, parent_id: parent, order: mine },
+        ]));
+    }
+
     /// The text node a press on `id` edits: itself, or an element's only text child.
     pub fn text_target(&self, id: &str) -> Option<(NodeId, NodeId)> {
         match self.doc.nodes.get(id)? {
@@ -1201,6 +1378,41 @@ mod tests {
         assert!(ed.doc.instances.is_empty());
         ed.undo(&db);
         assert_eq!(ed.doc.instances.len(), 1);
+    }
+
+    #[test]
+    fn copy_paste_duplicate_group_and_restack() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 120.0, 80.0, "A");
+        let a = ed.selected.clone().unwrap_or_default();
+        ed.add_frame(&db, 120.0, 80.0, "B");
+        let b = ed.selected.clone().unwrap_or_default();
+        ed.select(Some(a.clone()));
+        let clip = ed.copy_selection();
+        assert_eq!(clip.len(), 1);
+        ed.paste(&db, &clip);
+        assert_eq!(ed.doc.roots.len(), 3);
+        let pasted = ed.selected.clone().unwrap_or_default();
+        let left = |ed: &Editor, id: &str| ed.doc.element(id).and_then(|e| e.styles.get("left")).cloned();
+        assert_ne!(left(&ed, &pasted), left(&ed, &a), "a paste is nudged");
+        ed.duplicate(&db);
+        assert_eq!(ed.doc.roots.len(), 4);
+
+        ed.select(Some(b.clone()));
+        let before = left(&ed, &b);
+        ed.group(&db);
+        let g = ed.selected.clone().unwrap_or_default();
+        assert_eq!(ed.doc.nodes.get(&b).and_then(|n| n.parent_id().map(str::to_owned)), Some(g.clone()));
+        assert_eq!(left(&ed, &g), before, "the group takes the box's place");
+        ed.ungroup(&db);
+        assert!(!ed.doc.nodes.contains_key(&g));
+        assert_eq!(left(&ed, &b), before, "ungrouping puts it back");
+
+        ed.select(Some(a.clone()));
+        let order = |ed: &Editor| ed.doc.roots.iter().position(|r| *r == a);
+        let was = order(&ed);
+        ed.restack(&db, true);
+        assert_eq!(order(&ed), was.map(|w| w + 1));
     }
 
     #[test]
