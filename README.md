@@ -11,25 +11,25 @@
 Arrange structured UI nodes on a canvas. Connect Claude, Codex, Cursor, or
 opencode over MCP and they mutate the same document through typed transactions.
 
-- **Agent-native** — 35 MCP tools over the same engine the editor uses
+- **Agent-native** — 34 MCP tools over the same engine the editor uses
 - **Local-first** — one SQLite file, one loopback server, no accounts
 - **Versioned** — history, plus isolated drafts you can merge back
-- **One-way export** — HTML, React/TSX, JSON, PNG
+- **One-way export** — HTML, JSON, PNG, JPG
 
 ## Quick start
 
+Needs Rust (the toolchain is pinned in `native/rust-toolchain.toml`).
+
 ```bash
-bun install
-bun run dev              # local server on :4100
-bun run dev:desktop      # native window (needs Rust + Tauri prerequisites)
+bun run dev              # the app; it starts the MCP server on 127.0.0.1:4100
+bun run dev:mcp          # the MCP server alone, while the window is closed
+bun run dev:stdio        # MCP over stdio, for clients that spawn it
+bun run build            # release binaries: sheet and sheet-mcp
+bun run test             # every crate's tests
 ```
 
-Point an MCP client at `http://127.0.0.1:4100/mcp`. The Integrations page in
-the app shows ready-made snippets.
-
-`bun run build:desktop` produces the packaged app with the server compiled in.
-
-Windows users: see [windows/README.md](./windows/README.md) for quick setup, PowerShell scripts (`setup.ps1`, `run.ps1`, `build.ps1`), and development workflows.
+Point an MCP client at `http://127.0.0.1:4100/mcp`. Settings › Agents in the
+app writes the config for Claude Code, Codex, Cursor, opencode and others.
 
 ## Design guide skill
 
@@ -43,21 +43,21 @@ npx skills add https://github.com/DeepanshuMishraa/sheet/tree/main/skills/sheet-
 
 | Path | Role |
 |------|------|
-| `apps/desktop` | Tauri host + Vite interface |
-| `apps/mcp` | Local server: MCP, oRPC, assets, handoffs, SSE |
-| `packages/canvas` | Document model, engine, merge, renderer, import, export |
-| `packages/editor` | Editor shell, panels, client sync |
-| `packages/shell` | Design browser, settings, integrations |
-| `packages/agent` | Shared canvas tool vocabulary for MCP and handoff |
-| `packages/rpc` | oRPC router, storage, history, handoff |
-| `packages/db` | Drizzle schema, `bun:sqlite` client, migrations |
-| `packages/realtime` | Wire protocol and in-process event bus |
-| `packages/platform` | Client runtime: API and link origins |
-| `packages/ui` | Design-system primitives and tokens |
+| `native/apps/sheet` | The Rune app: design browser, editor, settings |
+| `native/crates/sheet-model` | Web document, typed transactions with inverses, merge, export |
+| `native/crates/sheet-css` | CSS values, selectors, cascade, computed styles |
+| `native/crates/sheet-layout` | CSS layout on Taffy, inline text |
+| `native/crates/sheet-render` | Painting, thumbnails, offscreen PNG/JPG captures |
+| `native/crates/sheet-db` | SQLite schema, designs, branches, versions, comments, assets |
+| `native/crates/sheet-server` | MCP (HTTP and stdio), presence, assets, hand-off links |
+| `native/crates/sheet-icons` | Hugeicons and Lucide |
+| `native/crates/sheet-shaders` | Paper shaders on the GPU |
+| `native/crates/sheet-setup` | Agent config installer |
+| `apps/site` | The website |
 
-See [AGENTS.md](./AGENTS.md) for architecture and contribution rules.
+See [AGENTS.md](./AGENTS.md) and [native/README.md](./native/README.md).
 
-**Stack:** Bun · React 19 · Tauri · Drizzle + SQLite · oRPC
+**Stack:** Rust · [Rune](https://github.com/anomalyco/rune) · Taffy · wgpu · SQLite
 
 ## Credits
 

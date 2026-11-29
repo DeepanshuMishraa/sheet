@@ -1,9 +1,9 @@
 name: Release
 
-# Publishing a GitHub release builds the Apple Silicon app, the Windows x64 app
-# and the Linux x64 app, and attaches all three, plus the signed update bundles
-# and the `latest.json` the in-app updater reads, to that same release. The app
-# version comes from the tag, so there is nothing to bump.
+# Publishing a GitHub release builds the native app (Rust + Rune) for Apple
+# Silicon, Windows x64 and Linux x64 and attaches each under a fixed name the
+# website links to. The version comes from the tag. The app's Updates screen
+# reads the latest release from the GitHub API.
 
 on:
   release:
@@ -15,7 +15,6 @@ on:
         required: true
         type: string
 
-# Uploading to the release needs write access; the built-in token is enough.
 permissions:
   contents: write
 
@@ -24,136 +23,23 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-macos:
-    name: macOS arm64
-    runs-on: macos-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Resolve version from tag
-        id: version
-        env:
-          TAG: ${{ github.event.release.tag_name || inputs.tag }}
-        run: |
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Tag must use the vX.Y.Z format, got $TAG"
-            exit 1
-          fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-
-      - uses: oven-sh/setup-bun@v2
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin
-
-      - uses: swatinem/rust-cache@v2
-        with:
-          workspaces: apps/desktop/src-tauri
-
-      - run: bun install --frozen-lockfile
-
-      # The app is ad-hoc signed (`signingIdentity: "-"` in tauri.conf.json), not
-      # notarized. Updates are authenticated by the minisign key instead: the
-      # private half is the TAURI_SIGNING_PRIVATE_KEY secret, the public half is
-      # compiled into the app.
-      - name: Build and attach to the release
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          projectPath: apps/desktop
-          tauriScript: bunx tauri
-          tagName: ${{ steps.version.outputs.tag }}
-          releaseDraft: false
-          uploadUpdaterJson: true
-          args: --target aarch64-apple-darwin --config '{"version":"${{ steps.version.outputs.version }}"}'
-
-      # The DMG is named after its version; the website links to a fixed name.
-      - name: Add the fixed-name download
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.version.outputs.tag }}
-        run: |
-          dmg="$(ls apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg | head -1)"
-          cp "$dmg" Sheet-macos-arm64.dmg
-          gh release upload "$TAG" Sheet-macos-arm64.dmg --clobber --repo "${{ github.repository }}"
-
-  # Serialized after macOS so both tauri-action runs merge their platform entry
-  # into the same `latest.json` instead of each writing a file with one platform.
-  build-windows:
-    name: Windows x64
-    needs: build-macos
-    runs-on: windows-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Resolve version from tag
-        id: version
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64
+            os: macos-latest
+          - name: Windows x64
+            os: windows-latest
+          - name: Linux x64
+            os: ubuntu-22.04
+    defaults:
+      run:
         shell: bash
-        env:
-          TAG: ${{ github.event.release.tag_name || inputs.tag }}
-        run: |
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Tag must use the vX.Y.Z format, got $TAG"
-            exit 1
-          fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-
-      - uses: oven-sh/setup-bun@v2
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      - uses: swatinem/rust-cache@v2
-        with:
-          workspaces: apps/desktop/src-tauri
-
-      - run: bun install --frozen-lockfile
-
-      # NSIS only: the updater reads the NSIS entry from `latest.json`, and a
-      # single installer keeps the fixed-name download unambiguous. Updates use
-      # the same minisign key as macOS.
-      - name: Build and attach to the release
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          projectPath: apps/desktop
-          tauriScript: bunx tauri
-          tagName: ${{ steps.version.outputs.tag }}
-          releaseDraft: false
-          uploadUpdaterJson: true
-          updaterJsonPreferNsis: true
-          args: --target x86_64-pc-windows-msvc --bundles nsis --config '{"version":"${{ steps.version.outputs.version }}"}'
-
-      # The installer is named after its version; the website links to a fixed name.
-      - name: Add the fixed-name download
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.version.outputs.tag }}
-        run: |
-          installer="$(ls apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe | head -1)"
-          cp "$installer" Sheet-windows-x64.exe
-          gh release upload "$TAG" Sheet-windows-x64.exe --clobber --repo "${{ github.repository }}"
-
-  # Also serialized: the `linux-x86_64` platform entry is merged into the same
-  # `latest.json`. Ubuntu 22.04 keeps the glibc floor low enough for AppImage.
-  build-linux:
-    name: Linux x64
-    needs: build-windows
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -169,58 +55,54 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
-      # Tauri's Linux prerequisites: WebKitGTK 4.1, the AppIndicator library the
-      # tray/indicator code links against, and the rest of the bundler's needs.
       - name: Install Linux dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            libxdo-dev \
-            libssl-dev \
-            patchelf \
-            build-essential \
-            curl \
-            wget \
-            file
-
-      - uses: oven-sh/setup-bun@v2
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libvulkan-dev libfontconfig1-dev libdbus-1-dev build-essential
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-gnu
 
       - uses: swatinem/rust-cache@v2
         with:
-          workspaces: apps/desktop/src-tauri
+          workspaces: native
 
-      - run: bun install --frozen-lockfile
-
-      # AppImage is the only format the Linux updater can replace in place, so
-      # it is the one that must be built; the deb is a convenience package.
-      - name: Build and attach to the release
-        uses: tauri-apps/tauri-action@v0
+      - name: Stamp the version
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          projectPath: apps/desktop
-          tauriScript: bunx tauri
-          tagName: ${{ steps.version.outputs.tag }}
-          releaseDraft: false
-          uploadUpdaterJson: true
-          args: --target x86_64-unknown-linux-gnu --bundles appimage,deb --config '{"version":"${{ steps.version.outputs.version }}"}'
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          perl -0pi -e "s/(\[workspace\.package\][^\[]*?version = )\"[^\"]*\"/\$1\"$VERSION\"/s" native/Cargo.toml
+          grep -n '^version' native/Cargo.toml
 
-      # The AppImage is named after its version; the fixed name is the stable
-      # link a download button can point at.
-      - name: Add the fixed-name download
+      - name: Build
+        run: cargo build --release -p sheet -p sheet-server --manifest-path native/Cargo.toml
+
+      - name: Package
+        id: package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          case "$RUNNER_OS" in
+            macOS)
+              native/scripts/bundle-macos.sh "$VERSION"
+              echo "file=native/target/bundle/Sheet-macos-arm64.dmg" >> "$GITHUB_OUTPUT" ;;
+            Windows)
+              mkdir -p dist/Sheet
+              cp native/target/release/sheet.exe dist/Sheet/Sheet.exe
+              cp native/target/release/sheet-mcp.exe dist/Sheet/
+              (cd dist && 7z a ../Sheet-windows-x64.zip Sheet)
+              echo "file=Sheet-windows-x64.zip" >> "$GITHUB_OUTPUT" ;;
+            Linux)
+              mkdir -p dist/Sheet
+              cp native/target/release/sheet native/target/release/sheet-mcp dist/Sheet/
+              cp native/apps/sheet/icons/icon.png dist/Sheet/sheet.png
+              tar -C dist -czf Sheet-linux-x64.tar.gz Sheet
+              echo "file=Sheet-linux-x64.tar.gz" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      - name: Attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
-        run: |
-          appimage="$(ls apps/desktop/src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage | head -1)"
-          cp "$appimage" Sheet-linux-x64.AppImage
-          gh release upload "$TAG" Sheet-linux-x64.AppImage --clobber --repo "${{ github.repository }}"
+        run: gh release upload "$TAG" "${{ steps.package.outputs.file }}" --clobber --repo "${{ github.repository }}"

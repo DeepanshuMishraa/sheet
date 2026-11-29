@@ -108,14 +108,14 @@ export function DownloadDialog({
           </>
         ) : target === 'linux' ? (
           <p className="muted">
-            Make the AppImage executable, then run it:{' '}
-            <code>chmod +x Sheet-linux-x64.AppImage &amp;&amp; ./Sheet-linux-x64.AppImage</code>. If it
-            will not start, your system may need <strong>libfuse2</strong>.
+            Unpack it, then run Sheet:{' '}
+            <code>tar xzf Sheet-linux-x64.tar.gz &amp;&amp; ./Sheet/sheet</code>. It needs a Vulkan
+            driver and Wayland or X11.
           </p>
         ) : (
           <p className="muted">
-            Sheet is not code-signed yet, so Windows SmartScreen will warn about an unrecognised app
-            the first time. Click <strong>More info</strong> in the warning, then{' '}
+            Unzip it and run <code>Sheet.exe</code>. Sheet is not code-signed yet, so Windows
+            SmartScreen will warn about an unrecognised app the first time. Click <strong>More info</strong> in the warning, then{' '}
             <strong>Run anyway</strong>.
           </p>
         )}
@@ -126,7 +126,7 @@ export function DownloadDialog({
           {target === 'macos'
             ? 'Apple Silicon Macs only.'
             : target === 'linux'
-              ? 'Linux x86_64 (AppImage).'
+              ? 'Linux x86_64 (tar.gz).'
               : 'Windows 10 or 11, 64-bit.'}
         </p>
 

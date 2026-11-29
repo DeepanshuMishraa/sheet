@@ -1,50 +1,25 @@
 {
   "name": "sheet",
   "license": "AGPL-3.0-or-later",
-  "devDependencies": {
-    "@testing-library/react": "^16.3.2",
-    "@types/bun": "^1.3.14",
-    "chromium-bidi": "14.0.0",
-    "jsdom": "^28.1.0",
-    "playwright-core": "^1.61.1",
-    "typescript": "catalog:",
-    "vite": "^8.1.5",
-    "vitest": "4.1.6"
-  },
   "packageManager": "bun@1.3.14",
   "private": true,
   "scripts": {
-    "dev": "bun run dev:native",
-    "dev:web": "bun run scripts/dev.ts --web",
-    "dev:desktop": "bun run dev:native",
-    "dev:tauri": "bun run scripts/dev.ts",
+    "dev": "cd native && cargo run -p sheet",
+    "dev:mcp": "cd native && cargo run -p sheet-server --bin sheet-mcp",
     "dev:stdio": "cd native && cargo run -p sheet-server --bin sheet-mcp -- --stdio",
-    "build:desktop": "bun run --cwd apps/desktop build",
-    "build:server": "bun run --cwd apps/mcp build:server",
-    "check:desktop": "bun run --cwd apps/desktop check",
-    "dev:native": "cd native && cargo run -p sheet",
-    "build:native": "cd native && cargo build --release --locked -p sheet -p sheet-server",
-    "test:native": "cd native && cargo test --workspace",
-    "test": "vitest run",
-    "generate-routes": "bun run --cwd apps/desktop generate-routes",
-    "db:generate": "bun run --cwd packages/db generate",
-    "db:migrate": "bun run --cwd packages/db migrate",
-    "db:studio": "bun run --cwd packages/db studio",
-    "assets:backfill-urls": "bun run --cwd packages/rpc backfill-asset-urls"
+    "build": "cd native && cargo build --release --locked -p sheet -p sheet-server",
+    "bundle:macos": "native/scripts/bundle-macos.sh",
+    "test": "cd native && cargo test --workspace",
+    "check": "cd native && cargo check --workspace",
+    "dev:site": "bun run --cwd apps/site dev",
+    "build:site": "bun run --cwd apps/site build"
   },
-  "trustedDependencies": [
-    "esbuild",
-    "lightningcss"
-  ],
   "type": "module",
   "workspaces": {
     "packages": [
-      "apps/*",
-      "packages/*"
+      "apps/*"
     ],
     "catalog": {
-      "drizzle-orm": "^0.45.2",
-      "zod": "^4.4.3",
       "typescript": "^6.0.3"
     }
   }

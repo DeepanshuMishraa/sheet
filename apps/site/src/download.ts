@@ -8,8 +8,8 @@ export const REPO = 'https://github.com/DeepanshuMishraa/sheet'
  */
 const FILES = {
   macos: 'Sheet-macos-arm64.dmg',
-  windows: 'Sheet-windows-x64.exe',
-  linux: 'Sheet-linux-x64.AppImage',
+  windows: 'Sheet-windows-x64.zip',
+  linux: 'Sheet-linux-x64.tar.gz',
 } as const
 
 export type DownloadTarget = keyof typeof FILES

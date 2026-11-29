@@ -3317,7 +3317,7 @@ dependencies = [
 
 [[package]]
 name = "sheet"
-version = "0.1.0"
+version = "1.2.0"
 dependencies = [
  "rune",
  "rune-kit",
@@ -3336,7 +3336,7 @@ dependencies = [
 
 [[package]]
 name = "sheet-css"
-version = "0.1.0"
+version = "1.2.0"
 dependencies = [
  "serde_json",
  "sheet-model",
@@ -3344,7 +3344,7 @@ dependencies = [
 
 [[package]]
 name = "sheet-db"
-version = "0.1.0"
+version = "1.2.0"
 dependencies = [
  "rusqlite",
  "serde_json",
@@ -3353,7 +3353,7 @@ dependencies = [
 
 [[package]]
 name = "sheet-icons"
-version = "0.1.0"
+version = "1.2.0"
 dependencies = [
  "miniz_oxide 0.8.9",
  "serde_json",
@@ -3362,7 +3362,7 @@ dependencies = [
 
 [[package]]
 name = "sheet-layout"
-version = "0.1.0"
+version = "1.2.0"
 dependencies = [
  "sheet-css",
  "sheet-model",
@@ -3371,7 +3371,7 @@ dependencies = [
 
 [[package]]
 name = "sheet-model"
-version = "0.1.0"
+version = "1.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3379,7 +3379,7 @@ dependencies = [
 
 [[package]]
 name = "sheet-render"
-version = "0.1.0"
+version = "1.2.0"
 dependencies = [
  "image",
  "rune",
@@ -3394,7 +3394,7 @@ dependencies = [
 
 [[package]]
 name = "sheet-server"
-version = "0.1.0"
+version = "1.2.0"
 dependencies = [
  "getrandom 0.2.17",
  "hmac",
@@ -3413,14 +3413,14 @@ dependencies = [
 
 [[package]]
 name = "sheet-setup"
-version = "0.1.0"
+version = "1.2.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "sheet-shaders"
-version = "0.1.0"
+version = "1.2.0"
 dependencies = [
  "image",
  "naga",

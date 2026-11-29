@@ -1,12 +1,13 @@
 # Sheet, native
 
-Sheet rebuilt in Rust on [Rune](https://github.com/anomalyco/rune): no webview, no Node, no
-Tauri. It reads and writes the same SQLite file as the TypeScript desktop app, so both open
-the same designs.
+Sheet in Rust on [Rune](https://github.com/anomalyco/rune): no webview, no Node, no Tauri.
+The TypeScript app this replaced is gone; the SQLite file and the document JSON keep its
+shape, so databases it wrote open unchanged.
 
 ```sh
-bun run dev:native          # the app (or: cargo run --manifest-path native/Cargo.toml -p sheet)
-bun run test:native         # every crate's tests
+bun run dev                 # the app (or: cargo run --manifest-path native/Cargo.toml -p sheet)
+bun run test                # every crate's tests
+scripts/bundle-macos.sh 1.2.0  # Sheet.app and a DMG from the release build
 cargo run -p sheet-server --bin sheet-mcp            # the MCP server alone, for agents while the window is closed
 cargo run -p sheet-server --bin sheet-mcp -- --stdio # MCP over stdio, for clients that spawn it
 ```
@@ -42,22 +43,18 @@ with fills, per-side borders, radii, shadows, gradients (tiled when `background-
 opacity layers, clipping, transforms, blur, inline SVG as vector shapes, rich text, and live
 shader frames.
 
-## Parity with the TS app
+## What the app does
 
-Done: opening every stored design, the design browser (search, new, duplicate, archive,
-restore, delete for good), pages, layers tree, selection that goes one level deeper per click,
-moving and resizing frames (eight handles, Shift keeps the ratio), adding frames, inline-style
-inspector and text editing, branches (create, switch, edit, apply to Main, close), undo and
-redo through inverses, dark and light themes, agents editing live over MCP with avatars,
-the Icons tab (search, both libraries, insert), the Shaders tab (every shader live, insert),
-shaders animating on the canvas, and screenshots and PNG/JPG export rendered offscreen.
+The design browser (search, new, duplicate, archive, restore, delete for good); pages (add,
+rename, page colour); the layers tree with drag to nest or reorder; selection one level deeper
+per click; moving and resizing (eight handles, Shift keeps the ratio); the frame size list;
+inspector and on-canvas text editing; copy, paste, duplicate, group, restack; components and
+instances; images and the Assets tab; Icons and Shaders tabs; branches with conflict-by-conflict
+review; undo and redo through inverses; comments, history and export panels; hand-off links;
+settings (appearance, accents, agents, shortcuts, updates); agents editing live over MCP with
+avatars.
 
-MCP: all 34 tools of the TS manifest, over HTTP and stdio. The TS MCP server is gone;
-`apps/mcp` keeps only the TS editor's API and answers `/mcp` with `410`.
+MCP: 34 tools over HTTP and stdio.
 
-Not yet: conflict-by-conflict branch review in the editor, components and instances (kept
-intact, not editable),
-on-canvas text editing, comments, history, export and assets panels, the
-settings window, images (drawn as placeholders), web fonts bundled as woff2, container
-queries, `display: inline` boxes with padding inside text, shaders in the design browser's
-thumbnails, and the editor's "Connect an agent" installer.
+Not yet: HTML paste import, motion (transitions and animations) editing in the inspector,
+container queries, `display: inline` boxes with padding inside text.

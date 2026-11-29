@@ -1,7 +1,7 @@
 # Web document and transaction schema
 
 Exact shapes for `getWebDocument` and `applyWebTransaction`. Grounded in
-`packages/canvas/src/web-model.ts`, `web-css.ts`, and `web-components.ts`.
+`native/crates/sheet-model/src/` (`lib.rs`, `ops.rs`, `components.rs`).
 
 ## Contents
 
