@@ -340,6 +340,16 @@ impl StyledTree {
                     // (important, origin, specificity, order) → later wins.
                     let mut decls: Vec<((bool, u8, Specificity, usize), &str, &str)> = Vec::new();
                     let mut seq = 0usize;
+                    let svg = matches!(node, Some(Node::Element(e)) if e.namespace == sheet_model::Namespace::Svg);
+                    const SVG_PAINT: &[&str] = &["fill", "stroke", "color", "fill-opacity", "stroke-opacity", "stroke-width", "stroke-linecap", "opacity"];
+                    if let Some(Node::Element(e)) = node.filter(|_| svg) {
+                        for &property in SVG_PAINT {
+                            if let Some(value) = e.attributes.get(property) {
+                                decls.push(((false, 0, Specificity::default(), seq), property, value));
+                                seq += 1;
+                            }
+                        }
+                    }
                     for rule in &sheets.rules {
                         let best = rule.selectors.iter().filter(|s| matches(s, el)).map(|s| s.specificity).max();
                         if let Some(spec) = best {
@@ -406,10 +416,15 @@ impl StyledTree {
                     let (source, attributes) = match node {
                         Some(Node::Element(e)) => {
                             ua_defaults(&e.tag, &declared, &mut style);
-                            (
-                                Source::Element { id: e.id.clone(), tag: e.tag.to_ascii_lowercase(), svg: e.namespace == sheet_model::Namespace::Svg },
-                                e.attributes.clone(),
-                            )
+                            let mut attributes = e.attributes.clone();
+                            if svg {
+                                for &property in SVG_PAINT {
+                                    if let Some(value) = declared.remove(property) {
+                                        attributes.insert(property.to_owned(), value);
+                                    }
+                                }
+                            }
+                            (Source::Element { id: e.id.clone(), tag: e.tag.to_ascii_lowercase(), svg }, attributes)
                         }
                         _ => {
                             rem = style.font_size;

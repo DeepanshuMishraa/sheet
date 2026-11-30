@@ -15,12 +15,17 @@ impl Paint {
     /// The solid colour a CSS value names, or `None` for gradients, images and `currentColor`.
     pub fn parse(css: &str) -> Option<Paint> {
         let sheet_css::color::ColorValue::Rgba(c) = sheet_css::color::parse_color(css)? else { return None };
+        Some(Self::from_rgba(c))
+    }
+
+    pub fn from_rgba(c: Rgba) -> Self {
         let hex = c.with_alpha(1.0).to_hex().trim_start_matches('#').to_ascii_uppercase();
-        Some(Paint { hex, alpha: (c.a * 100.0).round().clamp(0.0, 100.0) as u8 })
+        Paint { hex, alpha: (c.a * 100.0).round().clamp(0.0, 100.0) as u8 }
     }
 
     pub fn rgba(&self) -> Option<Rgba> {
         let h = self.hex.trim().trim_start_matches('#');
+        if !h.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
         let h = match h.len() {
             3 => h.chars().flat_map(|c| [c, c]).collect::<String>(),
             6 => h.to_owned(),
@@ -183,6 +188,90 @@ pub fn pen_bounds(points: &[PenPoint]) -> [f32; 4] {
 
 fn round2(v: f32) -> f32 {
     (v * 100.0).round() / 100.0
+}
+
+/// An editable CSS shadow layer. The inspector leaves unfamiliar syntax in its manual field.
+#[derive(Clone)]
+pub struct ShadowLayer {
+    pub index: usize,
+    pub lengths: [f32; 4],
+    pub color: Option<String>,
+    pub inset: bool,
+}
+
+pub fn shadow_parts<'a>(property: &str, value: &'a str) -> Vec<&'a str> {
+    use sheet_css::tokens::{split_top, split_ws};
+    if value.trim().is_empty() || value.trim() == "none" {
+        Vec::new()
+    } else if property == "filter" {
+        split_ws(value)
+    } else {
+        split_top(value, ',')
+    }
+}
+
+impl ShadowLayer {
+    pub fn parse(property: &str, index: usize, raw: &str) -> Option<Self> {
+        use sheet_css::tokens::{function, split_ws};
+        let raw = if property == "filter" {
+            let (name, body) = function(raw)?;
+            if name != "drop-shadow" { return None; }
+            body
+        } else {
+            raw
+        };
+        let mut lengths = [0.0; 4];
+        let mut count = 0;
+        let mut color = None;
+        let mut inset = false;
+        let box_shadow = property == "box-shadow";
+        for token in split_ws(raw) {
+            if box_shadow && token == "inset" && !inset {
+                inset = true;
+            } else if let Some(value) = token.strip_suffix("px").or_else(|| (token == "0").then_some(token)).and_then(number) {
+                if count >= if box_shadow { 4 } else { 3 } { return None; }
+                lengths[count] = value;
+                count += 1;
+            } else if color.is_none() && sheet_css::color::parse_color(token).is_some() {
+                color = Some(token.to_owned());
+            } else {
+                return None;
+            }
+        }
+        (count >= 2 && lengths[2] >= 0.0).then_some(Self { index, lengths, color, inset })
+    }
+
+    pub fn replace(&self, property: &str, raw: &str) -> Option<String> {
+        let mut parts: Vec<String> = shadow_parts(property, raw).into_iter().map(str::to_owned).collect();
+        let [x, y, blur, spread] = self.lengths;
+        let mut layer = format!("{x}px {y}px {blur}px");
+        if property == "box-shadow" {
+            layer.push_str(&format!(" {spread}px"));
+        }
+        if let Some(color) = &self.color {
+            layer.push(' ');
+            layer.push_str(color);
+        }
+        if self.inset {
+            layer.push_str(" inset");
+        }
+        *parts.get_mut(self.index)? = if property == "filter" { format!("drop-shadow({layer})") } else { layer };
+        Some(parts.join(if property == "filter" { " " } else { ", " }))
+    }
+}
+
+pub fn replace_drop_shadow(value: &str, shadow: Option<&str>) -> Option<String> {
+    let mut parts = shadow_parts("filter", value);
+    parts.retain(|part| !sheet_css::tokens::function(part).is_some_and(|(name, _)| name == "drop-shadow"));
+    parts.extend(shadow);
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// A single dimension with its authored unit. Expressions and mixed values stay editable as text.
+pub fn dimension(value: &str) -> Option<(f32, &str)> {
+    let unit = ["vmin", "vmax", "rem", "px", "em", "ch", "ex", "vw", "vh", "pt", "pc", "cm", "mm", "in", "%"]
+        .into_iter().find(|unit| value.ends_with(unit))?;
+    Some((number(value.strip_suffix(unit)?)?, unit))
 }
 
 #[cfg(test)]

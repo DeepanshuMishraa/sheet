@@ -226,6 +226,9 @@ impl Notice {
     /// message that says what went wrong is never shown as a success), then completions,
     /// else a plain note.
     pub fn of(message: &str) -> Notice {
+        if message.starts_with("Committed “") {
+            return Notice::Success;
+        }
         let m = format!(" {} ", message.to_ascii_lowercase());
         let failed = [
             " not ", "n't ", "cannot", "could not", "unable", "failed", "error", "refused", "invalid", "no such", "missing", "must ", "nothing was",

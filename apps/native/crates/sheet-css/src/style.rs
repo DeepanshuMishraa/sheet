@@ -245,6 +245,9 @@ pub struct ComputedStyle {
     /// `background-size` per layer, raw (the paint pass resolves it against the box).
     pub background_size: Vec<String>,
     pub shadows: Vec<Shadow>,
+    pub text_shadows: Vec<Shadow>,
+    /// `filter: drop-shadow(…)` layers, drawn under the shape itself.
+    pub drop_shadows: Vec<Shadow>,
     pub transforms: Vec<Transform>,
     pub transform_origin: [f32; 2],
     pub filter_blur: f32,
@@ -317,6 +320,8 @@ impl ComputedStyle {
             background_images: Vec::new(),
             background_size: Vec::new(),
             shadows: Vec::new(),
+            text_shadows: Vec::new(),
+            drop_shadows: Vec::new(),
             transforms: Vec::new(),
             transform_origin: [0.5, 0.5],
             filter_blur: 0.0,
@@ -345,6 +350,7 @@ impl ComputedStyle {
         let mut s = ComputedStyle::root();
         s.display = Display::Inline;
         s.color = self.color;
+        s.text_shadows = self.text_shadows.clone();
         s.font_size = self.font_size;
         s.font_weight = self.font_weight;
         s.font_family = self.font_family.clone();
@@ -681,6 +687,10 @@ pub fn compute(declared: &BTreeMap<String, String>, parent: &ComputedStyle, rem:
             "background-image" => s.background_images = parse_images(v),
             "background-size" => s.background_size = crate::tokens::split_top(v, ',').into_iter().map(str::to_owned).collect(),
             "box-shadow" => s.shadows = parse_shadows(v, &u),
+            "text-shadow" => {
+                s.text_shadows = crate::tokens::split_top(v, ',').into_iter()
+                    .filter_map(|layer| crate::paint::parse_drop_shadow(layer, &u)).collect();
+            }
             "transform" => s.transforms = parse_transforms(v, &u),
             "translate" => s.transforms.extend(parse_transforms(&format!("translate({})", split_ws(v).join(",")), &u)),
             "scale" => s.transforms.extend(parse_transforms(&format!("scale({})", split_ws(v).join(",")), &u)),
@@ -704,6 +714,12 @@ pub fn compute(declared: &BTreeMap<String, String>, parent: &ComputedStyle, rem:
                 });
                 if name == "filter" {
                     s.filter_blur = blur.unwrap_or(0.0);
+                    s.drop_shadows = split_ws(v)
+                        .into_iter()
+                        .filter_map(crate::tokens::function)
+                        .filter(|(name, _)| name == "drop-shadow")
+                        .filter_map(|(_, body)| crate::paint::parse_drop_shadow(body, &u))
+                        .collect();
                 } else {
                     s.backdrop_blur = blur.unwrap_or(0.0);
                 }

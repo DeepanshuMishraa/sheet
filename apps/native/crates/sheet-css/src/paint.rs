@@ -175,6 +175,24 @@ pub fn parse_images(s: &str) -> Vec<Image> {
     split_top(s, ',').into_iter().filter_map(parse_image).collect()
 }
 
+pub(crate) fn parse_drop_shadow(s: &str, u: &Units) -> Option<Shadow> {
+    let mut lengths = [0.0; 3];
+    let mut count = 0;
+    let mut color = None;
+    for part in split_ws(s) {
+        if let Some(value) = parse_length(part, u).and_then(|l| l.fixed()).filter(|v| v.is_finite()) {
+            *lengths.get_mut(count)? = value;
+            count += 1;
+        } else if color.is_none() {
+            color = Some(parse_color(part)?);
+        } else {
+            return None;
+        }
+    }
+    let [x, y, blur] = lengths;
+    (count >= 2 && blur >= 0.0).then_some(Shadow { x, y, blur, color: color.unwrap_or(ColorValue::Current), spread: 0.0, inset: false })
+}
+
 pub fn parse_shadows(s: &str, u: &Units) -> Vec<Shadow> {
     if s.trim().eq_ignore_ascii_case("none") {
         return Vec::new();

@@ -141,6 +141,31 @@ mod components {
     }
 
     #[test]
+    fn a_whole_instance_can_move_and_undo_without_changing_its_bindings() {
+        let result = run(&with_button(), vec![
+            Operation::InstanceCreate { id: Some("i".into()), component_id: "c".into(), parent_id: Some("f".into()), order: 1.0 },
+        ]);
+        let doc = result.document;
+        let instance = &doc.instances["i"];
+        let root = &instance.root_id;
+        let child = instance.bindings.keys().find(|id| *id != root).expect("bound child");
+        let move_to = |id: &str, parent_id: Option<String>| Operation::NodeMove { id: id.into(), parent_id, order: 2.0 };
+
+        let moved = run(&doc, vec![move_to(root, None)]);
+        assert_eq!(moved.document.nodes[root].parent_id(), None);
+        assert_eq!(moved.document.nodes[child].parent_id(), Some(root.as_str()));
+        assert_eq!(moved.document.instances["i"], *instance);
+        let undone = run(&moved.document, moved.inverse.operations);
+        assert_eq!(undone.document.nodes[root], doc.nodes[root]);
+        assert_eq!(undone.document.instances["i"], *instance);
+
+        let invalid = Transaction::new("Move child", vec![move_to(child, None)]);
+        assert!(matches!(doc.apply(&invalid), Err(ApplyError::BoundToComponent { .. })));
+        let invalid = Transaction::new("Move into instance", vec![move_to("f", Some(root.clone()))]);
+        assert!(matches!(doc.apply(&invalid), Err(ApplyError::BoundToComponent { .. })));
+    }
+
+    #[test]
     fn instances_follow_their_template_and_keep_overrides() {
         let doc = with_button();
         let r = run(&doc, vec![

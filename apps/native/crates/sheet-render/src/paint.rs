@@ -1,7 +1,7 @@
 //! Laid-out boxes → Rune elements: the design drawn the way a browser draws its HTML and CSS.
 
 use rune::{Align, Color, El, LineCap, Shadow, Shape, el, rich};
-use sheet_css::cascade::{Source, StyledTree};
+use sheet_css::cascade::StyledTree;
 use sheet_css::color::{ColorValue, parse_color};
 use sheet_css::length::Length;
 use sheet_css::paint::{Image, Stop, Transform};
@@ -173,23 +173,44 @@ fn fitted(fit: sheet_css::style::ObjectFit, natural: (f32, f32), w: f32, h: f32)
     [(w - dw) / 2.0, (h - dh) / 2.0, dw, dh]
 }
 
-fn svg_paint(value: Option<&String>, inherited: Option<Color>, current: sheet_css::Rgba) -> Option<Color> {
-    match value.map(|v| v.trim()) {
-        None => inherited,
-        Some("none") | Some("transparent") => None,
-        Some(v) if v.starts_with("url(") => inherited,
-        Some(v) => parse_color(v).map(|c| match c {
-            ColorValue::Current => color(current),
-            ColorValue::Rgba(c) => color(c),
-        }),
+#[derive(Clone, Copy)]
+enum SvgPaint {
+    None,
+    Solid(ColorValue),
+    PaintServer(Option<ColorValue>),
+}
+
+impl SvgPaint {
+    fn from_value(value: Option<&String>, inherited: Self) -> Self {
+        match value.map(|v| v.trim()) {
+            None | Some("inherit" | "unset" | "revert") => inherited,
+            Some("none") => Self::None,
+            Some(v) if v.starts_with("url(") => {
+                let fallback = v.rsplit_once(')').map(|(_, fallback)| fallback.trim()).unwrap_or("");
+                let paint = if fallback.is_empty() { inherited.color() } else { parse_color(fallback) };
+                Self::PaintServer(paint)
+            }
+            Some(v) => parse_color(v).map_or(inherited, Self::Solid),
+        }
+    }
+
+    fn color(self) -> Option<ColorValue> {
+        match self {
+            Self::None => None,
+            Self::Solid(color) => Some(color),
+            Self::PaintServer(fallback) => fallback,
+        }
+    }
+
+    fn rgba(self, current: sheet_css::Rgba) -> Option<sheet_css::Rgba> {
+        self.color().map(|color| color.resolve(current))
     }
 }
 
-/// An SVG attribute, or the same-named inline style, which wins.
-fn svg_attr<'b>(doc: &'b Document, styled: &'b StyledTree, i: usize, name: &str) -> Option<&'b String> {
-    let node = &styled.nodes[i];
-    let id = node.node_id()?;
-    doc.element(id).and_then(|e| e.styles.get(name)).or_else(|| node.attributes.get(name))
+fn svg_alpha(value: Option<&String>) -> Option<f32> {
+    let value = value?.trim();
+    let (value, scale) = value.strip_suffix('%').map_or((value, 1.0), |v| (v, 100.0));
+    value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| (v / scale).clamp(0.0, 1.0))
 }
 
 fn num(v: Option<&String>) -> f32 {
@@ -198,8 +219,10 @@ fn num(v: Option<&String>) -> f32 {
 
 #[derive(Clone, Copy)]
 struct SvgInherit {
-    fill: Option<Color>,
-    stroke: Option<Color>,
+    fill: SvgPaint,
+    stroke: SvgPaint,
+    fill_alpha: f32,
+    stroke_alpha: f32,
     width: f32,
     opacity: f32,
     round: bool,
@@ -243,34 +266,89 @@ pub fn shape_d<'v>(tag: &str, a: &dyn Fn(&str) -> Option<&'v String>) -> Option<
     }
 }
 
-fn svg_shape(p: &Paint<'_>, i: usize, inh: SvgInherit, mut shape: Shape) -> Shape {
-    let node = &p.styled.nodes[i];
-    let current = node.style.color;
-    let fill = svg_paint(svg_attr(p.doc, p.styled, i, "fill"), inh.fill, current);
-    let stroke = svg_paint(svg_attr(p.doc, p.styled, i, "stroke"), inh.stroke, current);
-    let width = svg_attr(p.doc, p.styled, i, "stroke-width").and_then(|w| w.trim_end_matches("px").parse().ok()).unwrap_or(inh.width);
-    let opacity = inh.opacity * svg_attr(p.doc, p.styled, i, "opacity").and_then(|o| o.parse::<f32>().ok()).unwrap_or(1.0);
-    let round = svg_attr(p.doc, p.styled, i, "stroke-linecap").map(|c| c == "round").unwrap_or(inh.round);
-    let here = SvgInherit { fill, stroke, width, opacity, round };
-    let a = |k: &str| svg_attr(p.doc, p.styled, i, k);
-    let d = node.tag().and_then(|tag| shape_d(tag, &a));
-    if let Some(d) = d {
-        let closed_ok = node.tag() != Some("line") && node.tag() != Some("polyline");
-        if let Some(f) = here.fill.filter(|_| closed_ok || node.tag() == Some("polyline")) {
-            shape = shape.fill_svg(&d, f.alpha(f.a * opacity));
-        }
-        if let Some(s) = here.stroke
-            && width > 0.0
-        {
-            shape = shape.stroke_svg(&d, width, if round { LineCap::Round } else { LineCap::Butt }, s.alpha(s.a * opacity));
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SvgPaintKind {
+    Fill,
+    Stroke,
+}
+
+impl SvgPaintKind {
+    pub fn property(self) -> &'static str {
+        match self {
+            Self::Fill => "fill",
+            Self::Stroke => "stroke",
         }
     }
-    for &c in &node.children {
-        if matches!(p.styled.nodes[c].source, Source::Element { .. }) {
-            shape = svg_shape(p, c, here, shape);
+}
+
+struct SvgPath<'a> {
+    id: &'a str,
+    data: String,
+    fill: Option<sheet_css::Rgba>,
+    stroke: Option<sheet_css::Rgba>,
+    editable_fill: bool,
+    editable_stroke: bool,
+    width: f32,
+    round: bool,
+    opacity: f32,
+    fill_alpha: f32,
+    stroke_alpha: f32,
+}
+
+fn svg_paths<'a>(styled: &'a StyledTree, root: usize, visit: &mut impl FnMut(SvgPath<'a>)) {
+    fn walk<'a>(styled: &'a StyledTree, i: usize, inh: SvgInherit, root: bool, visit: &mut impl FnMut(SvgPath<'a>)) {
+        let node = &styled.nodes[i];
+        let (Some(tag), Some(id)) = (node.tag(), node.node_id()) else { return };
+        if matches!(tag, "defs" | "symbol" | "clippath" | "mask" | "pattern" | "marker" | "filter") || node.style.display == sheet_css::style::Display::None {
+            return;
+        }
+        let a = |k: &str| node.attributes.get(k);
+        let here = SvgInherit {
+            fill: SvgPaint::from_value(a("fill"), inh.fill),
+            stroke: SvgPaint::from_value(a("stroke"), inh.stroke),
+            fill_alpha: svg_alpha(a("fill-opacity")).unwrap_or(inh.fill_alpha),
+            stroke_alpha: svg_alpha(a("stroke-opacity")).unwrap_or(inh.stroke_alpha),
+            width: a("stroke-width").and_then(|w| w.trim_end_matches("px").parse().ok()).unwrap_or(inh.width),
+            // The outer layout box applies the SVG root opacity.
+            opacity: if root { 1.0 } else { inh.opacity * node.style.opacity },
+            round: a("stroke-linecap").map(|c| c == "round").unwrap_or(inh.round),
+        };
+        if node.style.visible && let Some(data) = shape_d(tag, &a) {
+            let can_fill = tag != "line";
+            visit(SvgPath {
+                id, data, width: here.width, round: here.round, opacity: here.opacity,
+                fill: here.fill.rgba(node.style.color).filter(|_| can_fill),
+                stroke: here.stroke.rgba(node.style.color).filter(|_| here.width > 0.0),
+                editable_fill: can_fill && !matches!(here.fill, SvgPaint::PaintServer(_)),
+                editable_stroke: here.width > 0.0 && !matches!(here.stroke, SvgPaint::PaintServer(_)),
+                fill_alpha: here.fill_alpha, stroke_alpha: here.stroke_alpha,
+            });
+        }
+        for &child in &node.children {
+            walk(styled, child, here, false, visit);
         }
     }
-    shape
+    walk(styled, root, SvgInherit {
+        fill: SvgPaint::Solid(ColorValue::Rgba(sheet_css::Rgba::BLACK)), stroke: SvgPaint::None,
+        fill_alpha: 1.0, stroke_alpha: 1.0, width: 1.0, opacity: 1.0, round: false,
+    }, true, visit);
+}
+
+/// Paint on drawable SVG shapes, including inherited colours and resolved currentColor.
+/// Empty paints are included so the inspector can add them back to a shape.
+pub fn svg_paints(styled: &StyledTree, id: &str) -> Vec<(String, SvgPaintKind, Option<sheet_css::Rgba>)> {
+    let mut paints = Vec::new();
+    if let Some(&root) = styled.by_id.get(id) {
+        svg_paths(styled, root, &mut |p| {
+            if p.editable_fill {
+                paints.push((p.id.to_owned(), SvgPaintKind::Fill, p.fill));
+            }
+            if p.editable_stroke {
+                paints.push((p.id.to_owned(), SvgPaintKind::Stroke, p.stroke));
+            }
+        });
+    }
+    paints
 }
 
 fn svg(p: &Paint<'_>, b: &LaidBox) -> El {
@@ -282,25 +360,48 @@ fn svg(p: &Paint<'_>, b: &LaidBox) -> El {
         .map(|v| v.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|x| x.parse().ok()).collect())
         .unwrap_or_default();
     let (vw, vh) = if vb.len() == 4 && vb[2] > 0.0 && vb[3] > 0.0 { (vb[2], vb[3]) } else { (w.max(1.0), h.max(1.0)) };
-    let root = SvgInherit {
-        fill: Some(Color::BLACK),
-        stroke: None,
-        width: 1.0,
-        opacity: 1.0,
-        round: false,
+    let mut geometry = Vec::new();
+    svg_paths(p.styled, b.styled, &mut |path| geometry.push(path));
+    let paths = |ink: Option<Color>| {
+        let mut shape = Shape::new().view_box(vw, vh);
+        for path in &geometry {
+            let tint = |paint: sheet_css::Rgba, alpha: f32| match ink {
+                Some(ink) => ink.alpha(paint.a * alpha * path.opacity),
+                None => color(paint.with_alpha(paint.a * alpha * path.opacity)),
+            };
+            if let Some(fill) = path.fill {
+                shape = shape.fill_svg(&path.data, tint(fill, path.fill_alpha));
+            }
+            if let Some(stroke) = path.stroke {
+                let cap = if path.round { LineCap::Round } else { LineCap::Butt };
+                shape = shape.stroke_svg(&path.data, path.width, cap, tint(stroke, path.stroke_alpha));
+            }
+        }
+        shape
     };
-    let shape = svg_shape(p, b.styled, root, Shape::new().view_box(vw, vh));
-    el().size(w, h).shape(shape)
+    let mut svg = el().size(w, h);
+    for shadow in node.style.drop_shadows.iter().rev() {
+        let ink = color(shadow.color.resolve(node.style.color));
+        svg = svg.child(el().absolute(shadow.x, shadow.y).size(w, h).shape(paths(Some(ink))).layer_opacity(ink.a).blur(shadow.blur));
+    }
+    svg.child(el().absolute(0.0, 0.0).size(w, h).shape(paths(None)))
 }
 
-fn text_el(run: &TextRun, w: f32, h: f32) -> El {
+fn text_el(run: &TextRun, w: f32, h: f32, tint: Option<Color>) -> El {
     let mut sp = spans(run);
     if run.underline {
         let mut s = rune::text::Span::new(0, run.text.len());
         s.underline = Some(color(run.base.color));
         sp.push(s);
     }
-    let mut t = rich(run.text.clone(), sp).font(style(run)).color(color(run.base.color)).w(w + 0.5).h(h);
+    if let Some(tint) = tint {
+        for span in &mut sp {
+            span.color = span.color.map(|color| tint.alpha(tint.a * color.a));
+            span.underline = span.underline.map(|color| tint.alpha(tint.a * color.a));
+        }
+    }
+    let ink = tint.map_or_else(|| color(run.base.color), |tint| tint.alpha(tint.a * run.base.color.a));
+    let mut t = rich(run.text.clone(), sp).font(style(run)).color(ink).w(w + 0.5).h(h);
     t = match run.align {
         TextAlign::Center => t.align(Align::Center),
         TextAlign::End => t.align(Align::End),
@@ -344,7 +445,14 @@ impl Paint<'_> {
             e = e.key(id.to_owned());
         }
         match &b.content {
-            Content::Text(run) => return Some(e.child(text_el(run, w, h).absolute(0.0, 0.0))),
+            Content::Text(run) => {
+                for shadow in s.text_shadows.iter().rev() {
+                    let ink = color(shadow.color.resolve(run.base.color));
+                    let text = text_el(run, w, h, Some(ink));
+                    e = e.child(el().absolute(shadow.x, shadow.y).size(w, h).blur(shadow.blur).child(text));
+                }
+                return Some(e.child(text_el(run, w, h, None).absolute(0.0, 0.0)));
+            }
             _ if b.anonymous => {}
             _ => {
                 if !s.visible || s.opacity <= 0.001 {
@@ -373,7 +481,7 @@ impl Paint<'_> {
                     e = e.box_shadow(Shadow { x: sh.x, y: sh.y, blur: sh.blur, spread: sh.spread, color: color(sh.color.resolve(s.color)), inset: sh.inset });
                 }
                 if s.opacity < 0.999 {
-                    e = if b.children.is_empty() { e.opacity(s.opacity) } else { e.layer_opacity(s.opacity) };
+                    e = if b.children.is_empty() && !matches!(b.content, Content::Svg) { e.opacity(s.opacity) } else { e.layer_opacity(s.opacity) };
                 }
                 if s.filter_blur > 0.0 {
                     e = e.blur(s.filter_blur);
@@ -438,7 +546,7 @@ impl Paint<'_> {
                 let inner_w = (w - pl - pr).max(0.0);
                 let line = run.base.line_height;
                 let top = if run.wrap { pt } else { ((h - line) / 2.0).max(0.0) };
-                e = e.child(text_el(run, inner_w, line).absolute(pl, top));
+                e = e.child(text_el(run, inner_w, line, None).absolute(pl, top));
             }
             _ => {}
         }

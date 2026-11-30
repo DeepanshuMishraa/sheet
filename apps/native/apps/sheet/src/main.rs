@@ -63,6 +63,7 @@ pub struct App {
     parked_home: Option<Home>,
     /// The open menu, if any (`menu.rs`).
     pub menu: Option<menu::Menu>,
+    pub paint_picker: Option<inspector::PaintPicker>,
     pub theme_choice: ThemeChoice,
     /// Where text inputs bind when the screen they were built for has gone (a stale handler).
     pub scratch: TextEdit,
@@ -130,6 +131,7 @@ impl App {
             screen: Screen::Home(home),
             parked_home: None,
             menu: None,
+            paint_picker: None,
             theme_choice: prefs.theme,
             scratch: TextEdit::new(""),
             scratch_text: TextEdit::new(""),
@@ -486,6 +488,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     if let Some(st) = &s.settings {
         root = root.child(settings::view(&s.theme(cx), s, st));
     }
+    if let Some(picker) = &s.paint_picker {
+        root = root.child(inspector::paint_picker(&s.theme(cx), picker));
+    }
     if let Some(m) = &s.menu {
         root = root.child(menu::view(&s.theme(cx), m));
     }
@@ -493,6 +498,14 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
 }
 
 fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.paint_picker.is_some() {
+        if ev.key == Key::Escape {
+            inspector::close_paint_picker(s, false);
+            return true;
+        }
+        // Keep canvas shortcuts out of the picker. Focused controls handle their own keys.
+        return false;
+    }
     let in_field = tx.focused().is_some_and(|k| k.starts_with("prop/") || k.starts_with("page/") || (k.starts_with("component/") && k.ends_with("/name")) || k.starts_with("var/") || k.starts_with("svg/") || matches!(k, "search" | "design-name" | "canvas-text" | "icon-search" | "comment-draft" | "version-name"));
     if s.menu.is_some() {
         if ev.key == Key::Escape {

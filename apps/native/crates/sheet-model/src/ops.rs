@@ -319,11 +319,13 @@ impl Document {
                 }
                 Operation::NodeMove { id, parent_id, order } => {
                     let bound = doc.bound_index();
-                    if bound.contains_key(id) {
-                        return Err(ApplyError::BoundToComponent { id: id.clone() });
-                    }
                     let current = doc.nodes.get(id).ok_or_else(|| ApplyError::MissingNode { id: id.clone(), op: "node.move" })?;
                     let (prev_parent, prev_order) = (current.parent_id().map(str::to_owned), current.order());
+                    if bound.contains_key(id)
+                        && (doc.instance_rooted_at(id).is_none() || prev_parent.as_ref().is_some_and(|p| bound.contains_key(p)))
+                    {
+                        return Err(ApplyError::BoundToComponent { id: id.clone() });
+                    }
                     if let Some(parent) = parent_id {
                         if bound.contains_key(parent) {
                             return Err(ApplyError::BoundToComponent { id: parent.clone() });

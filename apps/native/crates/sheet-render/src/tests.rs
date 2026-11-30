@@ -78,6 +78,32 @@ fn a_bounded_page_captures_its_own_box() {
 }
 
 #[test]
+fn svg_drop_shadow_draws_the_shape_and_keeps_the_clear_corners() {
+    let mut d = doc();
+    let svg = sheet_model::ElementNode {
+        id: "svg".into(), parent_id: Some("f".into()), order: 2.0, namespace: sheet_model::Namespace::Svg, tag: "svg".into(),
+        attributes: [("viewBox".to_owned(), "0 0 100 100".to_owned())].into(),
+        styles: [
+            ("width", "100px"), ("height", "100px"), ("position", "absolute"), ("left", "60px"), ("top", "10px"),
+            ("color", "#0000ff"), ("filter", "drop-shadow(32px 0 2px #00ff00)"),
+        ].into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect(),
+    };
+    let circle = sheet_model::ElementNode {
+        id: "circle".into(), parent_id: Some("svg".into()), order: 1.0, namespace: sheet_model::Namespace::Svg, tag: "circle".into(),
+        attributes: [("cx", "25"), ("cy", "30"), ("r", "16"), ("fill", "currentColor")]
+            .into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect(),
+        styles: Default::default(),
+    };
+    d.nodes.insert(svg.id.clone(), sheet_model::Node::Element(svg));
+    d.nodes.insert(circle.id.clone(), sheet_model::Node::Element(circle));
+    let Some(captured) = capture_or_skip(d, &opts(Some("f"), 1.0)) else { return };
+    let img = decode(&captured);
+    assert!(near(img.get_pixel(85, 40), [0, 0, 255]), "the circle uses currentColor");
+    assert!(near(img.get_pixel(117, 40), [0, 255, 0]), "the offset circle casts a green shadow: {:?}", img.get_pixel(117, 40));
+    assert!(near(img.get_pixel(132, 62), [255, 0, 0]), "the corner outside the shadow stays red");
+}
+
+#[test]
 fn jpeg_encodes() {
     let o = CaptureOptions { format: ImageFormat::Jpeg, ..opts(Some("f"), 1.0) };
     let Some(c) = capture_or_skip(doc(), &o) else { return };

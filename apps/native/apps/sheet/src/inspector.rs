@@ -5,16 +5,19 @@
 
 use std::collections::BTreeMap;
 
-use rune::{Color, Cursor, El, TextStyle, Tx, col, el, row, text_input};
+use rune::{Align, Color, Cursor, El, Side, TextStyle, Tx, col, el, row, text_input};
+use rune_kit::{ColorPicker, Hsv, Kit};
 use sheet_model::Node;
+use sheet_render::SvgPaintKind;
 
 use crate::App;
-use crate::editor::{Editor, covered};
+use crate::editor::{Editor, Gesture, covered};
 use crate::icons::icon;
 use crate::menu::{Item, Menu};
+use crate::props::{Paint, ShadowLayer, dimension, replace_drop_shadow, shadow_parts};
 use crate::theme::{Theme, mo, ty};
 use crate::variables::Edit as VarEdit;
-use crate::widgets::{Seg, Slide, empty, field, field_input, ghost, icon_button, label, segmented, slider};
+use crate::widgets::{Seg, Slide, empty, field, field_input, floating, ghost, icon_button, label, primary, segmented, slider};
 
 /// What sits before a field's value: a letter (X, W), an icon, or nothing.
 #[derive(Clone, Copy)]
@@ -30,6 +33,7 @@ fn quick(t: &Theme, ed: &Editor, name: &'static str, prefix: Prefix, hint: &str)
     let Some(k) = ed.quick.iter().position(|f| f.name == name) else { return el() };
     let hint = ed.computed(name).unwrap_or_else(|| hint.to_owned());
     let input = text_input(&ed.quick[k].edit, ty::MONO_SM)
+        .single_line()
         .key(format!("prop/q/{name}"))
         .w_full()
         .color(t.ink)
@@ -65,6 +69,9 @@ fn quick(t: &Theme, ed: &Editor, name: &'static str, prefix: Prefix, hint: &str)
         Some(m) => well.pl(8.0).child(m),
         None => well.pl(8.0),
     };
+    if name == "border-radius" && let Some(value) = ed.style(name).filter(|value| value.contains("var(")) {
+        well = well.help(value.to_owned());
+    }
     well.child(el().grow(1.0).min_w(0.0).child(input))
 }
 
@@ -107,10 +114,6 @@ fn add_remove(t: &Theme, key: &str, present: bool, add: BTreeMap<String, Option<
 
 fn styles(pairs: &[(&str, &str)]) -> BTreeMap<String, Option<String>> {
     pairs.iter().map(|(k, v)| ((*k).to_owned(), Some((*v).to_owned()))).collect()
-}
-
-fn px_of(v: Option<&str>) -> Option<f32> {
-    v.and_then(|v| v.trim().strip_suffix("px").unwrap_or(v.trim()).parse().ok())
 }
 
 pub fn view(t: &Theme, ed: &Editor) -> El {
@@ -342,22 +345,36 @@ fn variables(t: &Theme, ed: &Editor) -> El {
             c = c.child(row().w_full().h(28.0).pt(6.0).items_center().child(label(v.kind.title(), ty::SM, t.muted_fg)));
         }
         let mark = match (v.kind, v.color) {
-            (crate::variables::Kind::Color, Some(rgba)) => {
-                let fill = sheet_render::color(rgba);
-                // Translucent colours show half solid, half over a check, as the reference does.
-                let solid = sheet_render::color(rgba.with_alpha(1.0));
-                if rgba.a < 0.999 {
-                    row().size(16.0, 16.0).radius(4.0).border(1.0, t.line).clip_rounded(4.0)
-                        .child(el().w(8.0).h_full().fill(solid))
-                        .child(el().w(8.0).h_full().fill(t.well).child(el().w_full().h_full().fill(fill)))
-                } else {
-                    el().size(16.0, 16.0).radius(4.0).fill(fill).border(1.0, t.line)
-                }
-            }
+            (crate::variables::Kind::Color, Some(rgba)) => swatch(t, format!("var/swatch/{}", v.name), Paint::from_rgba(rgba), "Pick variable colour", PaintTarget::Variable(v.name.clone()))
+                .size(18.0, 18.0).radius(4.0).clip_rounded(4.0),
             (crate::variables::Kind::Dimension, _) => icon("corners", 14.0, t.muted_fg),
             (crate::variables::Kind::FontFamily, _) => icon("type", 14.0, t.muted_fg),
             (crate::variables::Kind::FontWeight, _) => label("AG", ty::MONO_XS, t.muted_fg),
             _ => icon("sliders", 14.0, t.muted_fg),
+        };
+        let mark = if let Some((start, unit)) = dimension(&v.value) {
+            let (name, unit) = (v.name.clone(), unit.to_owned());
+            el().key(format!("var/scrub/{name}")).size(20.0, 24.0).center()
+                .cursor(Cursor::ResizeEw).label(format!("Drag to change {}", v.name)).child(mark)
+                .on_drag(move |s: &mut App, d: &mut rune::Drag, tx: &mut Tx| {
+                    let step = if tx.mods().shift { 10.0 } else { 1.0 };
+                    s.with_editor(|e, db| match d.phase {
+                        rune::Phase::Down => {}
+                        rune::Phase::Move => {
+                            let value = start + d.dx.round() * step;
+                            if value != start || matches!(e.gesture, Gesture::Variable { .. }) {
+                                e.preview_variable(&name, format!("{value}{unit}"));
+                            }
+                        }
+                        rune::Phase::Up => e.finish_variable_preview(db, d.cancelled()),
+                    });
+                })
+        } else {
+            el().size(20.0, 24.0).center().child(mark)
+        };
+        let display = match &ed.gesture {
+            Gesture::Variable { name, value, .. } if *name == v.name => value.clone(),
+            _ => v.display(),
         };
         let name_cell = match &ed.var_edit {
             Some(VarEdit::Name { name, field }) if *name == v.name => {
@@ -378,7 +395,7 @@ fn variables(t: &Theme, ed: &Editor) -> El {
             _ => {
                 let (n, raw, kind) = (v.name.clone(), v.value.clone(), v.kind);
                 let cell = row().key(format!("var/show/{}", v.name)).h(24.0).px(4.0).gap(4.0).radius(4.0).items_center().hover(t.hover).focusable(true)
-                    .child(label(v.display(), ty::MONO_SM, t.muted_fg).truncate().max_w(140.0));
+                    .child(label(display, ty::MONO_SM, t.muted_fg).truncate().max_w(140.0));
                 match kind {
                     // Fonts pick from the installed families; weights from the named stops.
                     crate::variables::Kind::FontFamily => cell.child(icon("chevron-down", 10.0, t.muted_fg)).on_press(move |s: &mut App| s.open_menu(font_variable_menu(&n, &raw))),
@@ -396,7 +413,7 @@ fn variables(t: &Theme, ed: &Editor) -> El {
         c = c.child(
             row().key(format!("variables/{}", v.name)).w_full().h(30.0).gap(8.0).items_center()
                 .help(format!("var(--{}): {}", v.name, v.value))
-                .child(el().size(16.0, 16.0).center().child(mark))
+                .child(mark)
                 .child(name_cell)
                 .child(value_cell)
                 .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut Tx| s.open_menu(variable_menu(&menu_name, &menu_value, p))),
@@ -523,17 +540,23 @@ pub(crate) fn svg_icons(t: &Theme, ed: &Editor) -> El {
 fn selection(t: &Theme, ed: &Editor, id: String) -> El {
     let Some(target) = ed.style_target() else { return col().w_full() };
     let text = ed.is_text();
-    let svg = ed.doc.element(&target).is_some_and(|e| e.namespace == sheet_model::Namespace::Svg);
+    let svg = ed.is_svg();
     let tag = match ed.doc.nodes.get(&id) {
         Some(Node::Element(e)) => e.tag.clone(),
         Some(Node::Text(_)) => "text".into(),
         None => String::new(),
     };
+    let name = ed.doc.layer_name(&id);
+    let name = if svg && name == tag {
+        ed.doc.element(&id).and_then(|el| el.attributes.get("data-icon-name")).cloned().unwrap_or(name)
+    } else {
+        name
+    };
     let glyph_name = ed.doc.nodes.get(&id).map(|n| crate::editor_view::layer_glyph(n, 1)).unwrap_or("app-window");
     let mut body = col().w_full().child(
         row().w_full().px(12.0).py(10.0).gap(8.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line)
             .child(icon(glyph_name, 16.0, t.ink))
-            .child(label(ed.doc.layer_name(&id), ty::MEDIUM, t.ink).truncate().grow(1.0).min_w(0.0))
+            .child(label(name, ty::MEDIUM, t.ink).truncate().grow(1.0).min_w(0.0))
             .child(row().h(20.0).px(6.0).radius(6.0).items_center().fill(t.well).child(label(tag, ty::MONO_XS, t.muted_fg))),
     );
     if let Some(c) = component(t, ed, &id) {
@@ -543,14 +566,21 @@ fn selection(t: &Theme, ed: &Editor, id: String) -> El {
     if !text && !svg {
         body = body.child(auto_layout(t, ed)).child(radius(t, ed));
     }
-    body = body.child(blending(t, ed)).child(fill(t, ed, text));
+    body = body.child(blending(t, ed));
+    if svg {
+        let (fill, colors) = svg_fill(t, ed);
+        body = body.child(fill);
+        if let Some(colors) = colors { body = body.child(colors); }
+    } else {
+        body = body.child(fill(t, ed, text));
+    }
     if text {
         body = body.child(type_section(t, ed));
     }
     if !text && !svg {
         body = body.child(border(t, ed));
     }
-    body = body.child(shadow(t, ed, text)).child(css(t, ed));
+    body = body.child(shadow(t, ed, text, svg)).child(css(t, ed));
     body
 }
 
@@ -715,7 +745,7 @@ fn auto_layout(t: &Theme, ed: &Editor) -> El {
 }
 
 fn radius(t: &Theme, ed: &Editor) -> El {
-    let current = px_of(ed.style("border-radius")).unwrap_or(0.0);
+    let current = ed.computed("border-radius").and_then(|v| v.parse().ok()).unwrap_or(0.0);
     let max = ed.style_target().and_then(|id| ed.layout.by_node.get(&id).map(|&i| ed.layout.boxes[i].rect)).map(|r| (r[2].min(r[3]) / 2.0).round()).unwrap_or(100.0).max(1.0);
     let s = slider(t, "radius/slider", current / max, move |s: &mut App, v, phase, _| {
         let r = (v * max).round();
@@ -726,7 +756,7 @@ fn radius(t: &Theme, ed: &Editor) -> El {
     });
     section(t, "Radius", true, None, Some(row().w_full().gap(8.0).items_center()
         .child(el().grow(1.0).min_w(0.0).child(s))
-        .child(el().w(72.0).child(quick(t, ed, "border-radius", Prefix::Icon("corners"), "0")))))
+        .child(el().w(96.0).child(quick(t, ed, "border-radius", Prefix::Icon("corners"), "0")))))
 }
 
 fn blending(t: &Theme, ed: &Editor) -> El {
@@ -743,51 +773,278 @@ fn blending(t: &Theme, ed: &Editor) -> El {
         .child(el().w(72.0).child(quick(t, ed, "opacity", Prefix::Icon("droplet"), "100")))))
 }
 
+#[derive(Clone)]
+enum PaintTarget {
+    Fill,
+    Border,
+    Shadow(&'static str, ShadowLayer, String),
+    Svg(SvgPaintKind, Option<sheet_css::Rgba>),
+    Variable(String),
+}
+
+pub struct PaintPicker {
+    anchor: String,
+    trigger: String,
+    target: PaintTarget,
+    design: String,
+    selection: Option<String>,
+    hsv: Hsv,
+    alpha: u8,
+    hex: rune::TextEdit,
+}
+
+impl PaintPicker {
+    fn preview(&self, e: &mut Editor) {
+        if e.design.id != self.design || e.selected != self.selection { return; }
+        let paint = Paint { hex: self.hsv.hex(), alpha: self.alpha };
+        let Some(css) = paint.css() else { return };
+        let (property, value) = match &self.target {
+            PaintTarget::Fill => (e.fill_property(), Some(css)),
+            PaintTarget::Border => ("border-color", Some(css)),
+            PaintTarget::Shadow(property, shadow, raw) => {
+                let mut shadow = shadow.clone();
+                shadow.color = Some(css);
+                (*property, shadow.replace(property, raw))
+            }
+            PaintTarget::Svg(kind, old) => {
+                e.preview_svg_paint(*kind, *old, &css);
+                return;
+            }
+            PaintTarget::Variable(name) => {
+                e.preview_variable(name, css);
+                return;
+            }
+        };
+        e.preview_styles(BTreeMap::from([(property.to_owned(), value)]));
+    }
+}
+
+fn preview_picker(s: &mut App, edit: impl FnOnce(&mut PaintPicker)) {
+    let Some(mut picker) = s.paint_picker.take() else { return };
+    edit(&mut picker);
+    if let Some(e) = s.editor_mut() { picker.preview(e); }
+    s.paint_picker = Some(picker);
+}
+
+pub fn close_paint_picker(s: &mut App, apply: bool) {
+    let Some(picker) = s.paint_picker.take() else { return };
+    s.with_editor(|e, db| {
+        if e.design.id != picker.design || e.selected != picker.selection { return; }
+        match picker.target {
+            PaintTarget::Variable(_) => e.finish_variable_preview(db, !apply),
+            _ => e.end_style_preview(db, !apply, "Edit colour"),
+        }
+    });
+}
+
+fn swatch(t: &Theme, key: String, paint: Paint, help: &str, target: PaintTarget) -> El {
+    let tint = paint.rgba().map(sheet_render::color).unwrap_or(Color::TRANSPARENT);
+    el().key(key.clone()).size(28.0, 28.0).radius(7.0).clip_rounded(7.0).fill(t.well).border(1.0, t.border)
+        .child(el().w_full().h_full().radius(7.0).fill(tint).border(1.0, t.edge))
+        .cursor(Cursor::Pointer).focusable(true).label(help.to_owned()).help(help.to_owned())
+        .on_press(move |s: &mut App| {
+            let Some(e) = s.editor() else { return };
+            let hsv = Hsv::from_hex(&paint.hex).unwrap_or_default();
+            s.paint_picker = Some(PaintPicker {
+                anchor: if matches!(target, PaintTarget::Svg(_, Some(_))) { "svg/colour-list".into() } else { key.clone() },
+                trigger: key.clone(),
+                target: target.clone(),
+                design: e.design.id.clone(),
+                selection: e.selected.clone(),
+                hsv,
+                alpha: paint.alpha,
+                hex: rune::TextEdit::new(hsv.hex()),
+            });
+        })
+}
+
+pub fn paint_picker(t: &Theme, picker: &PaintPicker) -> El {
+    let kit = Kit::neutral(t.dark);
+    let color = ColorPicker::new(picker.hsv).size(216.0, 150.0)
+        .on_change(|s: &mut App, hsv, _| {
+            preview_picker(s, |picker| picker.hsv = hsv);
+        })
+        .hex_field(&picker.hex, |s: &mut App| {
+            s.paint_picker.as_mut().map_or(&mut s.scratch, |picker| &mut picker.hex)
+        })
+        .build(&kit);
+    let alpha = slider(t, "paint-picker/opacity", f32::from(picker.alpha) / 100.0, |s, value, phase, _| {
+        if matches!(phase, Slide::Moving) {
+            preview_picker(s, |picker| picker.alpha = (value * 100.0).round() as u8);
+        }
+    });
+    floating(t, col().key("paint-picker").w(240.0).padding(12.0).radius(10.0).gap(10.0))
+        .label("Colour picker")
+        .child(color)
+        .child(row().w_full().gap(8.0).items_center()
+            .child(label("Opacity", ty::XS, t.muted_fg))
+            .child(el().grow(1.0).min_w(0.0).child(alpha))
+            .child(label(format!("{}%", picker.alpha), ty::MONO_XS, t.ink).w(30.0)))
+        .child(row().w_full().gap(6.0)
+            .child(el().grow(1.0))
+            .child(ghost(t, "paint-picker/cancel", "Cancel").on_press(|s: &mut App| close_paint_picker(s, false)))
+            .child(primary(t, "paint-picker/apply", "Apply").on_press(|s: &mut App| {
+                close_paint_picker(s, true);
+            })))
+        .focus_return(picker.trigger.clone())
+        .anchored_fit(picker.anchor.clone(), Side::Left, Align::Start, 8.0)
+        .modal(true, |s: &mut App| close_paint_picker(s, false))
+}
+
+fn fill_fields(t: &Theme, ed: &Editor, paint: Paint, target: PaintTarget) -> El {
+    row().w_full().gap(6.0).items_center()
+        .child(swatch(t, "fill/swatch".into(), paint, "Pick fill colour", target))
+        .child(quick(t, ed, "fill", Prefix::Letter("#"), "FFFFFF"))
+        .child(el().w(64.0).child(quick(t, ed, "fill-alpha", Prefix::Letter("%"), "100")))
+}
+
 fn fill(t: &Theme, ed: &Editor, text: bool) -> El {
     let prop = ed.fill_property();
     let value = ed.style(prop);
-    let present = value.is_some();
-    let add = BTreeMap::from([(prop.to_owned(), Some(if text { "#1c1c1c" } else { "#d9d9d9" }.to_owned()))]);
-    let remove: &'static [&'static str] = if text { &["color"] } else { &["background"] };
-    let toggle = add_remove(t, "fill", present, add, remove, "Fill");
-    let Some(value) = value else {
-        return section(t, "Fill", false, Some(toggle), None);
-    };
-    let body = match crate::props::Paint::parse(value) {
-        Some(p) => {
-            let swatch = p.rgba().map(sheet_render::color).unwrap_or(Color::TRANSPARENT);
-            row().w_full().gap(6.0).items_center()
-                .child(el().size(28.0, 28.0).radius(7.0).fill(swatch).border(1.0, t.line))
-                .child(quick(t, ed, "fill", Prefix::Letter("#"), "FFFFFF"))
-                .child(el().w(64.0).child(quick(t, ed, "fill-alpha", Prefix::None, "100")))
+    let add = styles(&[(prop, if text { "#1c1c1c" } else { "#d9d9d9" })]);
+    let toggle = add_remove(t, "fill", value.is_some(), add, if text { &["color"] } else { &["background"] }, "Fill");
+    let body = value.map(|value| match ed.fill_paint() {
+        Some(paint) => fill_fields(t, ed, paint, PaintTarget::Fill),
+        None => row().w_full().h(28.0).px(8.0).radius(7.0).items_center().fill(t.well).border(1.0, t.line)
+            .child(label(value.to_owned(), ty::MONO_XS, t.muted_fg).truncate()),
+    });
+    section(t, "Fill", value.is_some(), Some(toggle), body)
+}
+
+fn svg_fill(t: &Theme, ed: &Editor) -> (El, Option<El>) {
+    let paints = ed.svg_paints();
+    let fill_kind = ed.svg_fill_kind(&paints);
+    let mut colors = Vec::new();
+    for (_, kind, color) in &paints {
+        if let Some(color) = color && !colors.contains(&(*kind, *color)) {
+            colors.push((*kind, *color));
         }
-        // A gradient or an image: shown as written; the CSS list below edits it.
-        None => row().w_full().h(28.0).px(8.0).radius(7.0).items_center().fill(t.well).border(1.0, t.line).child(label(value.to_owned(), ty::MONO_XS, t.muted_fg).truncate()),
+    }
+    let fills: Vec<_> = colors.iter().filter(|(kind, _)| *kind == fill_kind).collect();
+    let has_fill = !fills.is_empty();
+    let can_fill = paints.iter().any(|(_, kind, _)| *kind == fill_kind);
+    let control = can_fill.then(|| icon_button(t, "svg/fill/toggle", if has_fill { "minus" } else { "plus" },
+        if has_fill { "Remove SVG paint" } else { "Add SVG paint" }).on_press(move |s: &mut App| {
+            s.with_editor(|e, db| e.set_svg_paint(db, fill_kind, None, if has_fill { "none" } else { "#d9d9d9" }));
+        }));
+    let title = if fill_kind == SvgPaintKind::Stroke { "Stroke" } else { "Fill" };
+    let body = match fills.as_slice() {
+        [(_, color)] => Some(fill_fields(t, ed, Paint::from_rgba(*color), PaintTarget::Svg(fill_kind, None))),
+        [] => None,
+        _ => Some(row().w_full().gap(6.0).items_center()
+            .child(swatch(t, "fill/swatch".into(), Paint::from_rgba(fills[0].1), "Set a single SVG paint colour", PaintTarget::Svg(fill_kind, None)))
+            .child(quick(t, ed, "fill", Prefix::Letter("#"), "Mixed"))),
     };
-    section(t, "Fill", true, Some(toggle), Some(body))
+    let mut list = col().key("svg/colour-list").w_full().gap(5.0);
+    let has_colors = !colors.is_empty();
+    for (i, (kind, color)) in colors.into_iter().enumerate() {
+        let paint = Paint::from_rgba(color);
+        list = list.child(row().w_full().gap(8.0).items_center()
+            .child(swatch(t, format!("svg/colour/{i}"), paint.clone(), "Edit SVG colour", PaintTarget::Svg(kind, Some(color))))
+            .child(label(if kind == SvgPaintKind::Fill { "Fill" } else { "Stroke" }, ty::XS, t.muted_fg).grow(1.0))
+            .child(label(format!("#{}", paint.hex), ty::MONO_SM, t.ink)));
+    }
+    (section(t, title, has_fill, control, body), has_colors.then(|| section(t, "SVG colours", true, None, Some(list))))
 }
 
 fn border(t: &Theme, ed: &Editor) -> El {
-    let present = ed.style("border-width").is_some() || ed.style("border").is_some();
+    use sheet_css::style::BorderStyle;
+    let current = ed.style_target().and_then(|id| ed.styled.by_id.get(&id)).map(|&i| ed.styled.nodes[i].style.border.top);
+    let present = ed.style("border-width").is_some() || ed.style("border").is_some() || current.is_some_and(|border| border.style != BorderStyle::None);
     let add = styles(&[("border-width", "1px"), ("border-style", "solid"), ("border-color", "#1c1c1c")]);
     let toggle = add_remove(t, "border", present, add, &["border", "border-width", "border-style", "border-color"], "Border");
     if !present {
         return section(t, "Border", false, Some(toggle), None);
     }
-    section(t, "Border", true, Some(toggle), Some(row().w_full().gap(6.0)
-        .child(el().w(80.0).child(quick(t, ed, "border-width", Prefix::Letter("W"), "1")))
-        .child(quick(t, ed, "border-color", Prefix::None, "#1c1c1c"))))
+    let paint = current.map(|b| Paint::from_rgba(b.color)).unwrap_or_else(|| Paint { hex: "1C1C1C".into(), alpha: 100 });
+    let selected = match current.map(|b| b.style) {
+        Some(BorderStyle::Dashed) => "Dashed",
+        Some(BorderStyle::Dotted) => "Dotted",
+        Some(BorderStyle::Double) => "Double",
+        _ => "Solid",
+    };
+    let style = row().key("border/style").h(26.0).px(8.0).gap(6.0).items_center().radius(7.0).fill(t.well).border(1.0, t.line)
+        .focusable(true).label("Border style")
+        .child(label(selected, ty::SM, t.ink).grow(1.0))
+        .child(icon("chevron-down", 10.0, t.muted_fg))
+        .on_press(move |s: &mut App| {
+            let mut menu = Menu::new("border/style", |s, id, _| s.with_editor(|e, db| e.set_style(db, "border-style", Some(id.to_owned()))));
+            for item in ["Solid", "Dashed", "Dotted"] {
+                menu = menu.item(Item::new(item.to_ascii_lowercase(), item).checked(selected == item));
+            }
+            s.open_menu(menu);
+        });
+    let color_hint = format!("#{}", paint.hex);
+    section(t, "Border", true, Some(toggle), Some(col().w_full().gap(6.0)
+        .child(row().w_full().gap(6.0).items_center()
+            .child(el().w(62.0).child(quick(t, ed, "border-width", Prefix::Letter("W"), "1")))
+            .child(swatch(t, "border/swatch".into(), paint, "Pick border colour", PaintTarget::Border))
+            .child(quick(t, ed, "border-color", Prefix::None, &color_hint)))
+        .child(style)))
 }
 
-fn shadow(t: &Theme, ed: &Editor, text: bool) -> El {
-    let (prop, default): (&'static str, &str) = if text { ("text-shadow", "0 1px 2px rgba(0, 0, 0, 0.25)") } else { ("box-shadow", "0 4px 12px rgba(0, 0, 0, 0.15)") };
-    let present = ed.style(prop).is_some();
-    let remove: &'static [&'static str] = if text { &["text-shadow"] } else { &["box-shadow"] };
-    let toggle = add_remove(t, "shadow", present, styles(&[(prop, default)]), remove, "Shadow");
+fn shadow(t: &Theme, ed: &Editor, text: bool, svg: bool) -> El {
+    let (prop, default): (&'static str, &str) = if svg {
+        ("filter", "drop-shadow(0 4px 12px rgba(0, 0, 0, 0.25))")
+    } else if text {
+        ("text-shadow", "0 1px 2px rgba(0, 0, 0, 0.25)")
+    } else {
+        ("box-shadow", "0 4px 12px rgba(0, 0, 0, 0.15)")
+    };
+    let raw = ed.style(prop).unwrap_or("");
+    let parts = shadow_parts(prop, raw);
+    let present = if svg {
+        parts.iter().any(|part| sheet_css::tokens::function(part).is_some_and(|(name, _)| name == "drop-shadow"))
+    } else {
+        !parts.is_empty()
+    };
+    let toggle = icon_button(t, "shadow/toggle", if present { "minus" } else { "plus" },
+        if present { "Remove shadow" } else { "Add shadow" })
+        .on_press(move |s: &mut App| s.with_editor(|e, db| {
+            let value = if svg {
+                replace_drop_shadow(e.style(prop).unwrap_or(""), (!present).then_some(default))
+            } else {
+                (!present).then(|| default.to_owned())
+            };
+            e.set_style(db, prop, value);
+        }));
     if !present {
         return section(t, "Shadow", false, Some(toggle), None);
     }
-    section(t, "Shadow", true, Some(toggle), Some(quick(t, ed, prop, Prefix::None, default)))
+    let mut body = col().w_full().gap(6.0);
+    for (i, part) in parts.into_iter().enumerate() {
+        if let Some(layer) = ShadowLayer::parse(prop, i, part) {
+            let current = ed.style_target().and_then(|id| ed.styled.by_id.get(&id)).map(|&i| ed.styled.nodes[i].style.color);
+            let paint = layer.color.as_deref().and_then(Paint::parse)
+                .unwrap_or_else(|| Paint::from_rgba(current.unwrap_or(sheet_css::Rgba::BLACK)));
+            let mut fields = row().w_full().gap(4.0).items_center()
+                .child(swatch(t, format!("shadow/{i}/colour"), paint, "Pick shadow colour", PaintTarget::Shadow(prop, layer.clone(), raw.to_owned())));
+            for (axis, (short, title)) in [("X", "Horizontal offset"), ("Y", "Vertical offset"), ("B", "Blur"), ("S", "Spread")]
+                .into_iter().take(if prop == "box-shadow" { 4 } else { 3 }).enumerate()
+            {
+                let (layer, raw) = (layer.clone(), raw.to_owned());
+                fields = fields.child(row().key(format!("shadow/{i}/{axis}")).min_w(0.0).grow(1.0).h(28.0).px(4.0).gap(3.0).items_center()
+                    .radius(6.0).fill(t.well).border(1.0, t.line).cursor(Cursor::ResizeEw).help(title).label(title)
+                    .child(label(short, ty::MONO_XS, t.muted_fg))
+                    .child(label(format!("{}", layer.lengths[axis]), ty::MONO_XS, t.ink).truncate())
+                    .on_drag(move |s: &mut App, d: &mut rune::Drag, tx: &mut Tx| {
+                        let step = if tx.mods().shift { 10.0 } else { 1.0 };
+                        s.with_editor(|e, db| match d.phase {
+                            rune::Phase::Down => d.data = layer.lengths[axis],
+                            rune::Phase::Move => {
+                                let mut layer = layer.clone();
+                                let v = d.data + d.dx.round() * step;
+                                layer.lengths[axis] = if axis == 2 { v.max(0.0) } else { v };
+                                e.preview_styles(BTreeMap::from([(prop.to_owned(), layer.replace(prop, &raw))]));
+                            }
+                            rune::Phase::Up => e.end_style_preview(db, d.cancelled(), "Edit shadow"),
+                        });
+                    }));
+            }
+            body = body.child(fields);
+        }
+    }
+    section(t, "Shadow", true, Some(toggle), Some(body.child(quick(t, ed, prop, Prefix::None, default))))
 }
 
 const WEIGHTS: [(&str, &str); 9] = [
@@ -914,13 +1171,14 @@ fn css(t: &Theme, ed: &Editor) -> El {
                 e.css_open = !e.css_open;
             }
         });
-    let rest = ed.fields.iter().filter(|f| !covered(&f.name)).count();
+    let show = |name: &str| !covered(name) || (ed.is_svg() && matches!(name, "background" | "color" | "box-shadow"));
+    let rest = ed.fields.iter().filter(|f| show(&f.name)).count();
     let title = if rest > 0 { format!("CSS  {rest}") } else { "CSS".to_owned() };
     if !open {
         return section(t, &title, false, Some(toggle), None);
     }
     let mut all = col().w_full().gap(4.0);
-    for (k, f) in ed.fields.iter().enumerate().filter(|(_, f)| !covered(&f.name)) {
+    for (k, f) in ed.fields.iter().enumerate().filter(|(_, f)| show(&f.name)) {
         let name = f.name.clone();
         let input = text_input(&f.edit, ty::MONO_SM)
             .key(format!("prop/{}", f.name))

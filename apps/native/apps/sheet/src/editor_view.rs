@@ -210,7 +210,7 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
     let Some(node) = ed.doc.nodes.get(&id) else { return el() };
     let kids = ed.index.children(&id);
     let element_kids = kids.iter().filter(|k| matches!(ed.doc.nodes.get(*k), Some(Node::Element(_)))).count();
-    let has_kids = !(element_kids == 0 && kids.len() <= 1);
+    let has_kids = !ed.instance_roots.contains(&id) && !(element_kids == 0 && kids.len() <= 1);
     let open = !ed.collapsed.contains(&id);
     let selected = ed.selected.as_ref() == Some(&id);
     let hovered = ed.hovered.as_ref() == Some(&id);
@@ -230,7 +230,7 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
     let drag_id = id.clone();
     let menu_id = id.clone();
     // Instances (and everything bound inside one) read in the component colour.
-    let instance_root = ed.doc.instance_rooted_at(&id).is_some();
+    let instance_root = ed.instance_roots.contains(&id);
     let tint = ed.in_instance.contains(&id).then_some(t.component);
     let glyph = if instance_root { "component" } else { layer_glyph(node, depth) };
     let fill = if drop == Some(DropZone::Inside) {
@@ -281,7 +281,7 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
                     } else if (at as usize) < rows.len() {
                         let i = at as usize;
                         let frac = d.y / LAYER_ROW - (d.y / LAYER_ROW).floor();
-                        let nest = matches!(e.doc.nodes.get(&rows[i].0), Some(Node::Element(_)));
+                        let nest = !e.instance_roots.contains(&rows[i].0) && matches!(e.doc.nodes.get(&rows[i].0), Some(Node::Element(_)));
                         Some((i, drop_zone(frac, nest)))
                     } else {
                         None
@@ -1253,6 +1253,7 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx) {
             // deep, not the layer one click deeper.
             if d.clicks >= 2
                 && let Some(id) = &deepest
+                && !ed.in_instance.contains(id)
                 && ed.begin_canvas_text(id)
             {
                 let owner = ed.canvas_text.as_ref().map(|c| c.owner.clone());
@@ -1271,7 +1272,7 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx) {
                     Some((left, top)) => Gesture::Moving { id: id.to_owned(), left, top, moved: [0.0, 0.0] },
                     // Laid out in the flow: drag to reorder (⌥ to place freely). Pages and
                     // content bound to a component instance stay put.
-                    None if matches!(ed.doc.nodes.get(id), Some(Node::Element(_))) && ed.page.as_deref() != Some(id) && !ed.doc.bound_index().contains_key(id) => {
+                    None if matches!(ed.doc.nodes.get(id), Some(Node::Element(_))) && ed.can_move(id) => {
                         Gesture::Reordering { id: id.to_owned(), moved: [0.0, 0.0], drop: None }
                     }
                     None => Gesture::Inert,
