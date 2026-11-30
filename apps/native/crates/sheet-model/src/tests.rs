@@ -192,6 +192,18 @@ mod components {
     }
 
     #[test]
+    fn renaming_a_component_undoes_and_refuses_blank_names() {
+        let doc = with_button();
+        let before = doc.components["c"].name.clone();
+        let renamed = run(&doc, vec![Operation::ComponentRename { id: "c".into(), name: "  Primary button ".into() }]);
+        assert_eq!(renamed.document.components["c"].name, "Primary button");
+        let back = run(&renamed.document, renamed.inverse.operations.clone()).document;
+        assert_eq!(back.components["c"].name, before);
+        assert!(doc.apply(&Transaction::new("x", vec![Operation::ComponentRename { id: "c".into(), name: " ".into() }])).is_err());
+        assert!(doc.apply(&Transaction::new("x", vec![Operation::ComponentRename { id: "nope".into(), name: "A".into() }])).is_err());
+    }
+
+    #[test]
     fn nesting_a_component_in_itself_is_refused() {
         let doc = with_button();
         assert!(doc.apply(&Transaction::new("x", vec![Operation::InstanceCreate { id: None, component_id: "c".into(), parent_id: Some("t".into()), order: 2.0 }])).is_err());
@@ -233,4 +245,69 @@ fn layer_moves_nest_reorder_and_refuse_cycles() {
     let tx = Transaction::new("Move layer", vec![Operation::NodeMove { id: "b".into(), parent_id: parent, order }]);
     let moved = doc.apply(&tx).expect("move applies").document;
     assert_eq!(moved.ordered_roots(), vec!["a".to_owned(), "b".to_owned()]);
+}
+
+mod variables {
+    use super::*;
+    use crate::variables::{VariableError, rename_references};
+    use std::collections::BTreeMap;
+
+    fn apply(doc: &Document, ops: Vec<Operation>) -> (Document, crate::Transaction) {
+        match doc.apply(&Transaction::new("vars", ops)) {
+            Ok(r) => (r.document, r.inverse),
+            Err(e) => panic!("{e}"),
+        }
+    }
+    fn set(pairs: &[(&str, Option<&str>)]) -> BTreeMap<String, Option<String>> {
+        pairs.iter().map(|(k, v)| ((*k).to_owned(), v.map(str::to_owned))).collect()
+    }
+
+    #[test]
+    fn the_first_variable_makes_a_theme_root_rule_and_undo_removes_it() {
+        let doc = sample();
+        let ops = doc.variable_ops(&set(&[("ink", Some(" #111113 ")), ("gap", Some("16px"))])).unwrap_or_default();
+        let (doc2, inverse) = apply(&doc, ops);
+        assert_eq!(doc2.variables(), [("gap".to_owned(), "16px".to_owned()), ("ink".to_owned(), "#111113".to_owned())].into_iter().collect());
+        let sheet = doc2.ordered_stylesheets()[0];
+        assert_eq!((sheet.name.as_str(), sheet.ordered_rules()[0].selector.as_str()), ("theme", ":root"));
+        // A second call reuses that rule instead of making another sheet.
+        let (doc3, _) = apply(&doc2, doc2.variable_ops(&set(&[("line", Some("#ddd"))])).unwrap_or_default());
+        assert_eq!(doc3.stylesheets.len(), 1);
+        assert_eq!(doc3.variables().len(), 3);
+        let (back, _) = apply(&doc2, inverse.operations);
+        assert!(back.variables().is_empty() && back.stylesheets.is_empty());
+    }
+
+    #[test]
+    fn edits_and_deletes_land_where_the_variable_is_declared() {
+        let (doc, _) = apply(&sample(), sample().variable_ops(&set(&[("ink", Some("#111"))])).unwrap_or_default());
+        let (doc, _) = apply(&doc, doc.variable_ops(&set(&[("ink", Some("#222"))])).unwrap_or_default());
+        assert_eq!(doc.variables().get("ink").map(String::as_str), Some("#222"));
+        let (doc, _) = apply(&doc, doc.variable_ops(&set(&[("ink", None)])).unwrap_or_default());
+        assert!(doc.variables().is_empty());
+        assert_eq!(doc.variable_ops(&set(&[("ink", None)])), Err(VariableError::Missing { name: "ink".into() }));
+        assert!(matches!(doc.variable_ops(&set(&[("--ink", Some("#000"))])), Err(VariableError::BadName { .. })));
+        assert!(matches!(doc.variable_ops(&set(&[("ink", Some("red; color: blue"))])), Err(VariableError::BadValue { .. })));
+    }
+
+    #[test]
+    fn renaming_moves_the_declaration_and_every_reference() {
+        let doc = sample();
+        let (doc, _) = apply(&doc, doc.variable_ops(&set(&[("ink", Some("#111")), ("ink-2", Some("#222")), ("text", Some("var(--ink)"))])).unwrap_or_default());
+        let mut styles = BTreeMap::new();
+        styles.insert("color".to_owned(), Some("var(--ink, black)".to_owned()));
+        styles.insert("border-color".to_owned(), Some("var(--ink-2)".to_owned()));
+        let (doc, _) = apply(&doc, vec![Operation::NodePatch { id: "a".into(), patch: NodePatch::Element { tag: None, attributes: BTreeMap::new(), styles } }]);
+        let (renamed, inverse) = apply(&doc, doc.rename_variable_ops("ink", "fg").unwrap_or_default());
+        let vars = renamed.variables();
+        assert_eq!((vars.get("fg").map(String::as_str), vars.get("ink")), (Some("#111"), None));
+        assert_eq!(vars.get("text").map(String::as_str), Some("var(--fg)"));
+        let a = renamed.element("a").map(|e| e.styles.clone()).unwrap_or_default();
+        assert_eq!(a.get("color").map(String::as_str), Some("var(--fg, black)"));
+        assert_eq!(a.get("border-color").map(String::as_str), Some("var(--ink-2)"), "another variable is untouched");
+        let (back, _) = apply(&renamed, inverse.operations);
+        assert_eq!(back.variables(), doc.variables());
+        assert_eq!(doc.rename_variable_ops("ink", "ink-2"), Err(VariableError::Exists { name: "ink-2".into() }));
+        assert_eq!(rename_references("calc(var(--ink) + var(--inkwell))", "ink", "fg").as_deref(), Some("calc(var(--fg) + var(--inkwell))"));
+    }
 }

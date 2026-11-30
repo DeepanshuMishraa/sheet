@@ -86,6 +86,8 @@ pub enum Operation {
     },
     #[serde(rename = "component.delete")]
     ComponentDelete { id: String },
+    #[serde(rename = "component.rename")]
+    ComponentRename { id: String, name: String },
     #[serde(rename = "instance.create", rename_all = "camelCase")]
     InstanceCreate {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -477,6 +479,15 @@ impl Document {
                         sync_stylesheet_order(&mut doc);
                     }
                     inverse.push(Operation::ComponentDelete { id: component.id.clone() });
+                }
+                Operation::ComponentRename { id, name } => {
+                    let name = name.trim();
+                    if name.is_empty() || name.chars().count() > 200 {
+                        return Err(comp("a component name needs 1 to 200 characters"));
+                    }
+                    let component = doc.components.get_mut(id).ok_or_else(|| comp(format!("component {id} does not exist")))?;
+                    let prev = std::mem::replace(&mut component.name, name.to_owned());
+                    inverse.push(Operation::ComponentRename { id: id.clone(), name: prev });
                 }
                 Operation::ComponentDelete { id } => {
                     let component = doc.components.get(id).cloned().ok_or_else(|| comp(format!("component {id} does not exist")))?;

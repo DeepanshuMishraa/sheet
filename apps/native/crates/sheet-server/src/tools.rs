@@ -108,6 +108,31 @@ fn shoot(db: &Db, doc: Document, args: &Value, format: ImageFormat) -> Result<sh
     Ok(sheet_render::capture(std::rc::Rc::new(doc), &opts)?)
 }
 
+/// Where an icon goes: `parentId`, else the `pageId` root, else Page 1's only top-level frame
+/// (refused when there are several), else top level beside the page's other objects; with the
+/// free spot it takes when it is top level.
+fn icon_place(doc: &Document, args: &Value) -> Result<(Option<String>, Option<(f64, f64)>), ToolError> {
+    let parent = match (opt_str(args, "parentId"), opt_str(args, "pageId")) {
+        (Some(p), _) => {
+            if doc.element(p).is_none() {
+                return Err(ToolError(format!("Parent \"{p}\" is not an element in this design. Nothing was inserted.")));
+            }
+            Some(p.to_owned())
+        }
+        (None, Some(page)) if doc.is_page_node(page) => Some(page.to_owned()),
+        (None, Some(page)) => return Err(ToolError(format!("`{page}` is not a page of this design; call listPages for page ids. Nothing was inserted."))),
+        (None, None) => {
+            let frames: Vec<_> = doc.visible_roots(&None).into_iter().filter(|id| doc.element(id).is_some()).collect();
+            if frames.len() > 1 {
+                return Err(ToolError(format!("Page 1 has {} top-level frames. Pass parentId to say which frame the icon goes in. Nothing was inserted.", frames.len())));
+            }
+            frames.into_iter().next()
+        }
+    };
+    let at = if parent.is_none() { Some(doc.free_frame_spot(None)) } else { None };
+    Ok((parent, at))
+}
+
 fn version_json(v: &VersionSummary) -> Value {
     json!({ "id": v.id, "message": v.message, "createdAt": iso(v.created_at), "added": v.added, "removed": v.removed, "changed": v.changed })
 }
@@ -244,26 +269,7 @@ impl Ctx<'_> {
         let library = sheet_icons::Library::parse(library).ok_or_else(|| ToolError(format!("`library` must be hugeicons or lucide, not \"{library}\". Nothing was inserted.")))?;
         let name = str_arg(args, "name")?;
         let (doc, read_at) = load(db, design, draft)?;
-        let parent = match (opt_str(args, "parentId"), opt_str(args, "pageId")) {
-            (Some(p), _) => {
-                if doc.element(p).is_none() {
-                    return Err(ToolError(format!("Parent \"{p}\" is not an element in this design. Nothing was inserted.")));
-                }
-                Some(p.to_owned())
-            }
-            (None, Some(page)) if doc.is_page_node(page) => Some(page.to_owned()),
-            (None, Some(page)) => return Err(ToolError(format!("`{page}` is not a page of this design; call listPages for page ids. Nothing was inserted."))),
-            (None, None) => {
-                // Page 1 has no root: the only frame takes the icon, none leaves it top level,
-                // and with several the agent is asked rather than one picked for it.
-                let frames: Vec<_> = doc.visible_roots(&None).into_iter().filter(|id| doc.element(id).is_some()).collect();
-                if frames.len() > 1 {
-                    return Err(ToolError(format!("Page 1 has {} top-level frames. Pass parentId to say which frame the icon goes in. Nothing was inserted.", frames.len())));
-                }
-                frames.into_iter().next()
-            }
-        };
-        let at = if parent.is_none() { Some(doc.free_frame_spot(None)) } else { None };
+        let (parent, at) = icon_place(&doc, args)?;
         let opts = sheet_icons::Options {
             parent: parent.clone(),
             order: doc.next_order(parent.as_deref()),
@@ -281,6 +287,81 @@ impl Ctx<'_> {
         let ops = nodes.into_iter().map(|node| Operation::NodeInsert { node }).collect();
         let (revision, changed) = apply_ops(db, design, draft, read_at, &format!("Insert {name} icon"), ops, &self.agent.name)?;
         Ok(json!({ "nodeId": id, "result": { "applied": true, "revision": revision, "changedNodeIds": changed } }))
+    }
+
+    /// An icon drawn from SVG markup the agent sends, placed as `insertIcon` places one.
+    fn insert_svg(&self, args: &Value) -> Out {
+        let db = self.db;
+        let design = str_arg(args, "designId")?;
+        let draft = opt_str(args, "draftId");
+        let root = sheet_icons::svg::parse(str_arg(args, "svg")?)?;
+        let (doc, read_at) = load(db, design, draft)?;
+        let (parent, placed) = icon_place(&doc, args)?;
+        let num = |k: &str| args.get(k).and_then(Value::as_f64);
+        let at = match (num("left"), num("top")) {
+            (Some(l), Some(t)) => Some((l, t)),
+            _ => placed,
+        };
+        let opts = sheet_icons::Options {
+            parent: parent.clone(),
+            order: doc.next_order(parent.as_deref()),
+            size: num("size").filter(|s| *s > 0.0 && *s <= 2048.0),
+            color: opt_str(args, "color").map(str::to_owned),
+            stroke_width: None,
+            at,
+        };
+        let name = opt_str(args, "name").unwrap_or("SVG icon");
+        let nodes = sheet_icons::svg::custom_nodes(&root, name, &opts);
+        let id = nodes.first().map(|n| n.id().to_owned()).unwrap_or_default();
+        let ops = nodes.into_iter().map(|node| Operation::NodeInsert { node }).collect();
+        let (revision, changed) = apply_ops(db, design, draft, read_at, &format!("Insert {name} icon"), ops, &self.agent.name)?;
+        Ok(json!({ "nodeId": id, "result": { "applied": true, "revision": revision, "changedNodeIds": changed } }))
+    }
+
+    /// Sets, deletes and renames design variables (theme tokens) in one undoable step.
+    fn set_variables(&self, args: &Value) -> Out {
+        let db = self.db;
+        let design = str_arg(args, "designId")?;
+        let draft = opt_str(args, "draftId");
+        let bare = |k: &str| k.trim().trim_start_matches("--").to_owned();
+        let mut changes: BTreeMap<String, Option<String>> = BTreeMap::new();
+        if let Some(map) = args.get("variables").and_then(Value::as_object) {
+            for (k, v) in map {
+                let value = match v {
+                    Value::Null => None,
+                    Value::String(s) => Some(s.clone()),
+                    Value::Number(n) => Some(n.to_string()),
+                    _ => return Err(ToolError(format!("The value for --{} must be a string (or null to delete it). Nothing was changed.", bare(k)))),
+                };
+                changes.insert(bare(k), value);
+            }
+        }
+        let renames: Vec<(String, String)> = args
+            .get("rename")
+            .and_then(Value::as_object)
+            .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|to| (bare(k), bare(to)))).collect())
+            .unwrap_or_default();
+        if changes.is_empty() && renames.is_empty() {
+            return Err(ToolError("Pass `variables` ({ name: value | null }) and/or `rename` ({ old: new }). Nothing was changed.".into()));
+        }
+        let (doc, read_at) = load(db, design, draft)?;
+        // Plan step by step on a scratch copy so later steps see earlier ones.
+        let mut plan = doc.clone();
+        let mut ops = Vec::new();
+        for (from, to) in &renames {
+            let step = plan.rename_variable_ops(from, to)?;
+            plan = plan.apply(&Transaction::new("plan", step.clone()))?.document;
+            ops.extend(step);
+        }
+        if !changes.is_empty() {
+            ops.extend(plan.variable_ops(&changes)?);
+        }
+        if ops.is_empty() {
+            return Ok(json!({ "applied": false, "revision": read_at, "variables": doc.variables(), "reason": "Nothing changed." }));
+        }
+        let (revision, _) = apply_ops(db, design, draft, read_at, "Set variables", ops, &self.agent.name)?;
+        let (after, _) = load(db, design, draft)?;
+        Ok(json!({ "applied": true, "revision": revision, "variables": after.variables() }))
     }
 
     pub fn call(&self, name: &str, args: &Value) -> Out {
@@ -567,6 +648,12 @@ impl Ctx<'_> {
                 Ok(Value::Array(found.into_iter().map(|m| json!({ "library": m.library.id(), "name": m.name })).collect()))
             }
             "insertIcon" => self.insert_icon(args),
+            "insertSvg" => self.insert_svg(args),
+            "listVariables" => {
+                let (doc, revision) = load(db, str_arg(args, "designId")?, opt_str(args, "draftId"))?;
+                Ok(json!({ "revision": revision, "variables": doc.variables() }))
+            }
+            "setVariables" => self.set_variables(args),
             "styleIcon" => {
                 let design = str_arg(args, "designId")?;
                 let draft = opt_str(args, "draftId");

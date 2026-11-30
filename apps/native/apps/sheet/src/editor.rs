@@ -115,8 +115,8 @@ pub struct Editor {
     /// What the left panel shows.
     pub left: LeftTab,
     pub icon_query: TextEdit,
-    /// The icon set the Icons tab searches; `None` searches both.
-    pub icon_library: Option<sheet_icons::Library>,
+    /// What the Icons tab shows: every library, one, or the design's own SVG icons.
+    pub icon_filter: IconFilter,
     /// Draws the shaders on screen; its frames are what the canvas shows for them.
     pub player: sheet_shaders::Player,
     pub shader_frames: sheet_render::Frames,
@@ -157,6 +157,8 @@ pub struct Editor {
     /// A page tab being renamed: its page and the field.
     pub page_edit: Option<(PageId, TextEdit)>,
     pub stage_edit: TextEdit,
+    /// The page colour's opacity in percent.
+    pub stage_alpha_edit: TextEdit,
     /// The inspector's structured fields (position, appearance, type) for the selection.
     pub quick: Vec<PropField>,
     /// Bumped whenever `rows` is rebuilt, so the virtual layer list rekeys.
@@ -165,6 +167,21 @@ pub struct Editor {
     /// document, page or folding changes rather than on every frame.
     pub index: Rc<sheet_model::Index>,
     pub rows: Rc<Vec<(NodeId, usize)>>,
+    /// Nodes that belong to a component instance (roots and bound clones), drawn in the
+    /// component colour in the layers panel and on the canvas. Rebuilt with `rows`.
+    pub in_instance: Rc<std::collections::HashSet<NodeId>>,
+    /// The design's custom properties for the Variables panel. Rebuilt with `rows`.
+    pub variables: Rc<Vec<crate::variables::Variable>>,
+    pub variables_open: bool,
+    /// The Variables panel's open edit, if any, and its search field (open when `Some`).
+    pub var_edit: Option<crate::variables::Edit>,
+    pub var_search: Option<TextEdit>,
+    /// `icons_in_use`, rebuilt with `rows`.
+    pub icons_used: Rc<Vec<UsedIcon>>,
+    /// The "Create icon from SVG" dialog, while open.
+    pub svg_draft: Option<SvgDraft>,
+    /// A component being renamed in the Components panel: its id and the field.
+    pub component_edit: Option<(String, TextEdit)>,
     pub tool: Tool,
     /// When the current status message appeared, so a notice can leave on its own.
     pub status_seen: Option<(String, f64)>,
@@ -217,6 +234,42 @@ impl<'a> Drawn<'a> {
 pub struct Review {
     pub comparison: sheet_db::branches::Comparison,
     pub picks: BTreeMap<String, sheet_model::merge::Side>,
+}
+
+/// The Icons tab's filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconFilter {
+    All,
+    Library(sheet_icons::Library),
+    /// Icons made from SVG code in this design, and the form that makes one.
+    Svg,
+}
+
+/// Where an icon in the design comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconSource {
+    Library(sheet_icons::Library),
+    /// Made from SVG markup (`data-icon-library="svg"`).
+    Custom,
+}
+
+/// One icon the design uses, with every node that draws it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsedIcon {
+    pub source: IconSource,
+    pub name: String,
+    pub ids: Vec<NodeId>,
+}
+
+/// The "Create icon from SVG" dialog's fields.
+pub struct SvgDraft {
+    pub name: TextEdit,
+    pub code: TextEdit,
+}
+
+/// A name for an icon made from markup: its root `id` or `aria-label`, else "SVG icon".
+fn svg_name(root: &sheet_icons::svg::SvgElement) -> String {
+    root.attributes.get("aria-label").or_else(|| root.attributes.get("id")).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "SVG icon".into())
 }
 
 /// An in-place text edit: the text node, the element whose box it draws in, and the field.
@@ -408,7 +461,7 @@ impl Editor {
             branches: Vec::new(),
             left: LeftTab::Layers,
             icon_query: TextEdit::new(""),
-            icon_library: None,
+            icon_filter: IconFilter::All,
             player,
             shader_frames: sheet_render::Frames::default(),
             images_seen: images.generation(),
@@ -435,10 +488,19 @@ impl Editor {
             layer_drop: None,
             page_edit: None,
             stage_edit,
+            stage_alpha_edit: TextEdit::new("100"),
             quick: Vec::new(),
             rows_gen: 0,
             index: Rc::new(sheet_model::Index::default()),
             rows: Rc::new(Vec::new()),
+            in_instance: Rc::new(Default::default()),
+            variables: Rc::new(Vec::new()),
+            variables_open: true,
+            var_edit: None,
+            var_search: None,
+            icons_used: Rc::new(Vec::new()),
+            svg_draft: None,
+            component_edit: None,
             tool: Tool::Select,
             status_seen: None,
             pen: Vec::new(),
@@ -454,6 +516,7 @@ impl Editor {
         };
         ed.sync_shaders();
         ed.refresh_rows();
+        ed.sync_stage_fields();
         ed
     }
 
@@ -771,6 +834,9 @@ impl Editor {
         self.index = Rc::new(self.doc.index());
         self.rows = Rc::new(self.layer_rows());
         self.rows_gen += 1;
+        self.in_instance = Rc::new(self.doc.instances.values().flat_map(|i| std::iter::once(i.root_id.clone()).chain(i.bindings.keys().cloned())).collect());
+        self.variables = Rc::new(crate::variables::Variable::collect(&self.doc));
+        self.icons_used = Rc::new(self.icons_in_use());
     }
 
     /// Folds or unfolds a layer in the layers panel, and remembers it for the next open.
@@ -799,10 +865,54 @@ impl Editor {
         }
     }
 
+    /// Refills the page colour and opacity fields from the document.
+    pub fn sync_stage_fields(&mut self) {
+        self.stage_edit = TextEdit::new(self.stage_rgba().map(|c| c.with_alpha(1.0).to_hex().trim_start_matches('#').to_uppercase()).unwrap_or_else(|| self.doc.stage_color(&self.page).unwrap_or("").to_owned()));
+        self.stage_alpha_edit = TextEdit::new(self.stage_rgba().map(|c| format!("{}", (c.a * 100.0).round() as i32)).unwrap_or_else(|| "100".into()));
+    }
+
+    /// This page's stage colour, resolved.
+    pub fn stage_rgba(&self) -> Option<sheet_css::Rgba> {
+        self.doc.stage_color(&self.page).and_then(sheet_css::color::parse_color).map(|c| c.resolve(sheet_css::Rgba::BLACK))
+    }
+
+    fn set_stage_rgba(&mut self, db: &Db, c: sheet_css::Rgba, label: &str) {
+        let hex = c.to_hex();
+        if self.doc.stage_color(&self.page) != Some(hex.as_str()) {
+            self.transact(db, Transaction::new(label, vec![Operation::PageSetStage { page_id: self.page.clone(), color: Some(hex) }]));
+        }
+        self.sync_stage_fields();
+    }
+
+    /// Sets the page colour's opacity from its field (0–100 %).
+    pub fn commit_stage_alpha(&mut self, db: &Db) {
+        let raw = self.stage_alpha_edit.text.trim().trim_end_matches('%').trim().to_owned();
+        let Some(pct) = raw.parse::<f32>().ok().filter(|p| (0.0..=100.0).contains(p)) else {
+            self.status = Some(format!("“{raw}” is not an opacity. Use a number from 0 to 100."));
+            self.sync_stage_fields();
+            return;
+        };
+        let Some(c) = self.stage_rgba() else {
+            self.status = Some("Set a page colour first, then its opacity.".into());
+            return;
+        };
+        self.set_stage_rgba(db, c.with_alpha(pct / 100.0), "Page colour opacity");
+    }
+
+    /// Hides the page colour (opacity 0, keeping the colour) or shows it again at full opacity.
+    pub fn toggle_stage_visible(&mut self, db: &Db) {
+        let Some(c) = self.stage_rgba() else {
+            self.status = Some("This page has no colour to hide. Type one in the Page field first.".into());
+            return;
+        };
+        let shown = c.a > 0.001;
+        self.set_stage_rgba(db, c.with_alpha(if shown { 0.0 } else { 1.0 }), if shown { "Hide page colour" } else { "Show page colour" });
+    }
+
     pub fn set_page(&mut self, page: PageId) {
         self.page = page;
         self.selected = None;
-        self.stage_edit = TextEdit::new(self.doc.stage_color(&self.page).unwrap_or(""));
+        self.sync_stage_fields();
         self.relayout();
         self.fitted = false;
     }
@@ -904,6 +1014,49 @@ impl Editor {
             cur = self.doc.nodes.get(c).and_then(Node::parent_id);
         }
         d
+    }
+
+    /// Selects `id`, switching to the page it is on first.
+    pub fn reveal(&mut self, id: &str) {
+        let mut top = id.to_owned();
+        while let Some(p) = self.doc.nodes.get(&top).and_then(|n| n.parent_id()) {
+            top = p.to_owned();
+        }
+        let page = self.doc.is_page_node(&top).then_some(top);
+        if page != self.page {
+            self.set_page(page);
+        }
+        self.select(Some(id.to_owned()));
+    }
+
+    /// The icons placed in this design (library ones and ones made from SVG), once each by
+    /// source and name, with the nodes that draw them, in name order.
+    pub fn icons_in_use(&self) -> Vec<UsedIcon> {
+        let mut found: BTreeMap<(String, &'static str), (IconSource, Vec<NodeId>)> = BTreeMap::new();
+        for node in self.doc.nodes.values() {
+            let Node::Element(e) = node else { continue };
+            if e.tag != "svg" {
+                continue;
+            }
+            let (Some(lib), Some(name)) = (e.attributes.get("data-icon-library"), e.attributes.get("data-icon-name")) else { continue };
+            let source = match sheet_icons::Library::parse(lib) {
+                Some(l) => IconSource::Library(l),
+                None if lib == sheet_icons::svg::CUSTOM_LIBRARY => IconSource::Custom,
+                None => continue,
+            };
+            let key = match source {
+                IconSource::Library(l) => l.id(),
+                IconSource::Custom => sheet_icons::svg::CUSTOM_LIBRARY,
+            };
+            found.entry((name.clone(), key)).or_insert((source, Vec::new())).1.push(e.id.clone());
+        }
+        found
+            .into_iter()
+            .map(|((name, _), (source, mut ids))| {
+                ids.sort();
+                UsedIcon { source, name, ids }
+            })
+            .collect()
     }
 
     pub fn select(&mut self, id: Option<NodeId>) {
@@ -1407,6 +1560,63 @@ impl Editor {
         Some(self.doc.portable_node_html(root))
     }
 
+    /// Renames the component `component_edit` holds; a blank name leaves it as it was.
+    pub fn rename_component(&mut self, db: &Db) {
+        let Some((id, edit)) = self.component_edit.take() else { return };
+        let name = edit.text.trim().to_owned();
+        if name.is_empty() || self.doc.components.get(&id).is_some_and(|c| c.name == name) {
+            return;
+        }
+        self.transact(db, Transaction::new(format!("Rename component to {name}"), vec![Operation::ComponentRename { id, name }]));
+    }
+
+    /// Applies one change to the design's variables as one undo step; a refusal (bad name or
+    /// value) goes to the status line and changes nothing.
+    fn change_variables(&mut self, db: &Db, label: String, planned: Result<Vec<Operation>, sheet_model::variables::VariableError>) {
+        match planned {
+            Ok(ops) if ops.is_empty() => {}
+            Ok(ops) => self.transact(db, Transaction::new(label, ops)),
+            Err(e) => self.status = Some(e.to_string()),
+        }
+    }
+
+    /// Saves the variable edit the panel holds (a value, a rename, or a new variable).
+    pub fn commit_variable(&mut self, db: &Db) {
+        use crate::variables::Edit;
+        let Some(edit) = self.var_edit.take() else { return };
+        match edit {
+            Edit::Value { name, field } => {
+                let value = field.text.trim().to_owned();
+                if self.doc.variables().get(&name) == Some(&value) {
+                    return;
+                }
+                let planned = self.doc.variable_ops(&[(name.clone(), Some(value))].into_iter().collect());
+                self.change_variables(db, format!("Set --{name}"), planned);
+            }
+            Edit::Name { name, field } => {
+                let to = field.text.trim().trim_start_matches("--").to_owned();
+                let planned = self.doc.rename_variable_ops(&name, &to);
+                self.change_variables(db, format!("Rename --{name} to --{to}"), planned);
+            }
+            Edit::New { name, value } => {
+                let name = name.text.trim().trim_start_matches("--").to_owned();
+                if self.doc.variables().contains_key(&name) {
+                    self.status = Some(sheet_model::variables::VariableError::Exists { name }.to_string());
+                    return;
+                }
+                let planned = self.doc.variable_ops(&[(name.clone(), Some(value.text.clone()))].into_iter().collect());
+                self.change_variables(db, format!("Add --{name}"), planned);
+            }
+        }
+    }
+
+    /// Removes variable `name` from every rule that declares it. Styles that still use it fall
+    /// back as CSS does; undo brings it back.
+    pub fn delete_variable(&mut self, db: &Db, name: &str) {
+        let planned = self.doc.variable_ops(&[(name.to_owned(), None)].into_iter().collect());
+        self.change_variables(db, format!("Delete --{name}"), planned);
+    }
+
     /// Deletes a component; refused (with the reason in the status line) while instances use it.
     pub fn delete_component(&mut self, db: &Db, component: &str) {
         let name = self.doc.components.get(component).map(|c| c.name.clone()).unwrap_or_default();
@@ -1872,10 +2082,119 @@ impl Editor {
         true
     }
 
-    /// Saves the in-place edit (an override on instance content), and ends it.
+    /// Saves the in-place edit (an override on instance content), and ends it. Text that is
+    /// SVG markup (`<svg …>…</svg>`) becomes an icon in the text layer's place instead.
     pub fn commit_canvas_text(&mut self, db: &Db) {
         let Some(ct) = self.canvas_text.take() else { return };
+        let mut refused = None;
+        if sheet_icons::svg::looks_like_svg(&ct.edit.text) && !self.doc.bound_index().contains_key(&ct.owner) {
+            match self.text_to_svg(&ct.owner, &ct.edit.text) {
+                Ok((id, ops)) => {
+                    self.transact(db, Transaction::new("Turn SVG text into an icon", ops));
+                    if self.doc.nodes.contains_key(&id) {
+                        self.select(Some(id));
+                    }
+                    return;
+                }
+                Err(e) => refused = Some(e),
+            }
+        }
         self.set_text(db, &ct.text, ct.edit.text.clone());
+        // Kept as typed so it can be fixed; said after the save, which clears the status line.
+        if let Some(e) = refused {
+            self.status = Some(format!("{e} The text was kept as typed."));
+        }
+    }
+
+    /// The operations replacing text layer `owner` with an icon drawn from `markup`, in the
+    /// same parent, order and position; with the new icon's id.
+    fn text_to_svg(&self, owner: &str, markup: &str) -> Result<(NodeId, Vec<Operation>), sheet_icons::svg::SvgError> {
+        let root = sheet_icons::svg::parse(markup)?;
+        let Some(Node::Element(o)) = self.doc.nodes.get(owner) else { return Err(sheet_icons::svg::SvgError::Empty) };
+        let px = |k: &str| o.styles.get(k).and_then(|v| v.trim().trim_end_matches("px").parse::<f64>().ok());
+        let at = (o.styles.get("position").map(String::as_str) == Some("absolute")).then(|| (px("left").unwrap_or(0.0), px("top").unwrap_or(0.0)));
+        let opts = sheet_icons::Options { parent: o.parent_id.clone(), order: o.order, at, ..Default::default() };
+        let nodes = sheet_icons::svg::custom_nodes(&root, &svg_name(&root), &opts);
+        let id = nodes.first().map(|n| n.id().to_owned()).unwrap_or_default();
+        let mut ops = vec![Operation::NodeDelete { id: owner.to_owned() }];
+        ops.extend(nodes.into_iter().map(|node| Operation::NodeInsert { node }));
+        Ok((id, ops))
+    }
+
+    /// Inserts an icon drawn from SVG `markup`, named `name` (else its `<title>`-less id or
+    /// "Icon"), where a library icon would go. False, with the reason in the status line, when
+    /// the markup is refused.
+    pub fn insert_svg(&mut self, db: &Db, markup: &str, name: &str) -> bool {
+        let root = match sheet_icons::svg::parse(markup) {
+            Ok(r) => r,
+            Err(e) => {
+                self.status = Some(e.to_string());
+                return false;
+            }
+        };
+        let (parent, x, y) = self.place_insert(24.0, 24.0);
+        let opts = sheet_icons::Options { order: self.doc.next_order(parent.as_deref()), parent, at: Some((x, y)), ..Default::default() };
+        let name = if name.trim().is_empty() { svg_name(&root) } else { name.trim().to_owned() };
+        let nodes = sheet_icons::svg::custom_nodes(&root, &name, &opts);
+        let id = nodes.first().map(|n| n.id().to_owned()).unwrap_or_default();
+        self.transact(db, Transaction::new(format!("Insert {name} icon"), nodes.into_iter().map(|node| Operation::NodeInsert { node }).collect()));
+        if !self.doc.nodes.contains_key(&id) {
+            return false;
+        }
+        self.select(Some(id));
+        true
+    }
+
+    /// Places another copy of icon `source` (its svg and every shape under it, with new ids)
+    /// where a library icon would go, and selects it.
+    pub fn insert_icon_copy(&mut self, db: &Db, source: &str) {
+        let Some(Node::Element(root)) = self.doc.nodes.get(source).cloned() else {
+            self.status = Some("That icon is no longer in the design. Nothing was inserted.".into());
+            return;
+        };
+        let (parent, x, y) = self.place_insert(24.0, 24.0);
+        let index = self.doc.index();
+        let mut ids = vec![source.to_owned()];
+        ids.extend(self.doc.descendants(&index, source));
+        let fresh: std::collections::HashMap<String, String> = ids.iter().map(|n| (n.clone(), sheet_model::new_id("element"))).collect();
+        let mut ops = Vec::new();
+        for n in &ids {
+            let Some(mut node) = self.doc.nodes.get(n).cloned() else { continue };
+            match &mut node {
+                Node::Element(e) if e.id == source => {
+                    e.id = fresh[source].clone();
+                    e.parent_id = parent.clone();
+                    e.order = self.doc.next_order(parent.as_deref());
+                    e.styles.insert("position".into(), "absolute".into());
+                    e.styles.insert("left".into(), format!("{}px", x.round()));
+                    e.styles.insert("top".into(), format!("{}px", y.round()));
+                }
+                Node::Element(e) => {
+                    e.parent_id = e.parent_id.as_ref().map(|p| fresh[p].clone());
+                    e.id = fresh[&e.id].clone();
+                }
+                Node::Text(t) => {
+                    t.parent_id = t.parent_id.as_ref().map(|p| fresh[p].clone());
+                    t.id = fresh[&t.id].clone();
+                }
+            }
+            ops.push(Operation::NodeInsert { node });
+        }
+        let name = root.attributes.get("data-icon-name").cloned().unwrap_or_else(|| "icon".into());
+        let id = fresh[source].clone();
+        self.transact(db, Transaction::new(format!("Insert {name} icon"), ops));
+        if self.doc.nodes.contains_key(&id) {
+            self.select(Some(id));
+        }
+    }
+
+    /// Creates the icon the SVG dialog holds, and closes it when that worked.
+    pub fn create_svg_icon(&mut self, db: &Db) {
+        let Some(d) = &self.svg_draft else { return };
+        let (code, name) = (d.code.text.clone(), d.name.text.clone());
+        if self.insert_svg(db, &code, &name) {
+            self.svg_draft = None;
+        }
     }
 
     fn set_text(&mut self, db: &Db, target: &str, text: String) {
@@ -2016,18 +2335,24 @@ impl Editor {
     /// Sets the colour behind this page's frames; an empty field clears it.
     pub fn commit_stage(&mut self, db: &Db) {
         let raw = self.stage_edit.text.trim().to_owned();
+        // The field shows hex without its `#`, as the reference does; accept it either way.
+        let bare_hex = matches!(raw.len(), 3 | 4 | 6 | 8) && raw.chars().all(|c| c.is_ascii_hexdigit());
+        let typed = if bare_hex { format!("#{raw}") } else { raw.clone() };
         let color = if raw.is_empty() {
             None
-        } else if sheet_css::color::parse_color(&raw).is_some() {
-            Some(raw)
+        } else if let Some(c) = sheet_css::color::parse_color(&typed) {
+            // A colour typed without its own alpha keeps the opacity the page had.
+            let c = c.resolve(sheet_css::Rgba::BLACK);
+            let keep = if c.a >= 0.999 { self.stage_rgba().map_or(1.0, |old| old.a) } else { c.a };
+            Some(c.with_alpha(keep).to_hex())
         } else {
-            self.status = Some(format!("“{raw}” is not a colour. Use a CSS colour such as #f4f1ea, or leave it empty for none."));
+            self.status = Some(format!("“{raw}” is not a colour. Use a CSS colour such as F4F1EA or #f4f1ea, or leave it empty for none."));
             return;
         };
-        if color.as_deref() == self.doc.stage_color(&self.page) {
-            return;
+        if color.as_deref() != self.doc.stage_color(&self.page) {
+            self.transact(db, Transaction::new("Page colour", vec![Operation::PageSetStage { page_id: self.page.clone(), color }]));
         }
-        self.transact(db, Transaction::new("Page colour", vec![Operation::PageSetStage { page_id: self.page.clone(), color }]));
+        self.sync_stage_fields();
     }
 
     /// Adds a frame from the frame tool, beside what is on the page.
@@ -2353,6 +2678,116 @@ mod tests {
         assert!(ed.component_code(&id).is_some_and(|html| html.contains("Button") && !html.contains("data-sheet-node")));
         ed.delete_component(&db, &id);
         assert_eq!(ed.doc.components.len(), 1, "refused while an instance uses it");
+    }
+
+    #[test]
+    fn the_variables_panel_adds_edits_renames_and_deletes() {
+        use crate::variables::Edit;
+        let (db, mut ed) = editor();
+        ed.var_edit = Some(Edit::New { name: TextEdit::new("--brand"), value: TextEdit::new(" #2563eb ") });
+        ed.commit_variable(&db);
+        assert_eq!(ed.variables.iter().map(|v| (v.name.as_str(), v.display())).collect::<Vec<_>>(), vec![("brand", "#2563EB".to_owned())]);
+        ed.var_edit = Some(Edit::New { name: TextEdit::new("brand"), value: TextEdit::new("red") });
+        ed.commit_variable(&db);
+        assert!(ed.status.as_deref().is_some_and(|s| s.contains("already has")), "{:?}", ed.status);
+        ed.var_edit = Some(Edit::Value { name: "brand".into(), field: TextEdit::new("#000") });
+        ed.commit_variable(&db);
+        assert_eq!(ed.doc.variables().get("brand").map(String::as_str), Some("#000"));
+        ed.var_edit = Some(Edit::Name { name: "brand".into(), field: TextEdit::new("accent") });
+        ed.commit_variable(&db);
+        assert_eq!(ed.doc.variables().keys().cloned().collect::<Vec<_>>(), vec!["accent".to_owned()]);
+        ed.delete_variable(&db, "accent");
+        assert!(ed.variables.is_empty());
+        ed.undo(&db);
+        assert_eq!(ed.variables.len(), 1, "undo brings it back");
+        ed.var_edit = Some(Edit::Value { name: "accent".into(), field: TextEdit::new("") });
+        ed.commit_variable(&db);
+        assert!(ed.status.as_deref().is_some_and(|s| s.contains("must be")), "an empty value is refused");
+    }
+
+    #[test]
+    fn svg_code_becomes_an_icon_from_the_dialog_and_from_canvas_text() {
+        let (db, mut ed) = editor();
+        let svg = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="9"/></svg>"#;
+        ed.svg_draft = Some(SvgDraft { name: TextEdit::new("Ring"), code: TextEdit::new(svg) });
+        ed.create_svg_icon(&db);
+        assert!(ed.svg_draft.is_none(), "{:?}", ed.status);
+        assert_eq!(ed.icons_used.iter().map(|u| (u.source, u.name.as_str())).collect::<Vec<_>>(), vec![(IconSource::Custom, "Ring")]);
+        // Pressing it in the Icons tab places another copy with its own ids.
+        let first = ed.icons_used[0].ids[0].clone();
+        ed.insert_icon_copy(&db, &first);
+        assert_eq!(ed.icons_used[0].ids.len(), 2, "{:?}", ed.status);
+        let copy = ed.selected.clone().unwrap_or_default();
+        assert!(copy != first && ed.index.children(&copy).len() == 1, "the circle came along");
+        ed.svg_draft = Some(SvgDraft { name: TextEdit::new(""), code: TextEdit::new("<svg><script/></svg>") });
+        ed.create_svg_icon(&db);
+        assert!(ed.svg_draft.is_some() && ed.status.as_deref().is_some_and(|s| s.contains("script")), "a refused one stays open with the reason");
+
+        // A text layer whose text is SVG turns into an icon in its place on Enter.
+        ed.select(None);
+        assert!(ed.add_text(&db, [300.0, 40.0]));
+        let owner = ed.canvas_text.as_ref().map(|c| c.owner.clone()).unwrap_or_default();
+        if let Some(ct) = ed.canvas_text.as_mut() {
+            ct.edit = TextEdit::new(svg);
+        }
+        ed.commit_canvas_text(&db);
+        assert!(!ed.doc.nodes.contains_key(&owner), "the text layer is replaced");
+        let icon = ed.selected.clone().unwrap_or_default();
+        assert_eq!(ed.doc.element(&icon).map(|e| e.tag.as_str()), Some("svg"));
+        assert_eq!(ed.doc.element(&icon).and_then(|e| e.styles.get("left")).map(String::as_str), Some("300px"));
+        assert_eq!(ed.icons_used.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(), vec!["Ring", "SVG icon"], "it joins the Icons list");
+        ed.undo(&db);
+        assert!(ed.doc.nodes.contains_key(&owner), "one undo brings the text back");
+
+        // Broken markup stays text, with the reason.
+        assert!(ed.add_text(&db, [300.0, 120.0]));
+        if let Some(ct) = ed.canvas_text.as_mut() {
+            ct.edit = TextEdit::new("<svg><path d='M0 0'></svg>");
+        }
+        ed.commit_canvas_text(&db);
+        assert!(ed.status.as_deref().is_some_and(|s| s.contains("kept as typed")), "{:?}", ed.status);
+    }
+
+    #[test]
+    fn the_page_colour_has_an_opacity_and_an_eye() {
+        let (db, mut ed) = editor();
+        ed.stage_edit = TextEdit::new("F5F5F5");
+        ed.commit_stage(&db);
+        assert_eq!(ed.doc.stage_color(&None), Some("#f5f5f5"), "{:?}", ed.status);
+        ed.stage_alpha_edit = TextEdit::new("50 %");
+        ed.commit_stage_alpha(&db);
+        assert_eq!(ed.doc.stage_color(&None), Some("#f5f5f580"));
+        ed.stage_edit = TextEdit::new("#000000");
+        ed.commit_stage(&db);
+        assert_eq!(ed.doc.stage_color(&None), Some("#00000080"), "a new colour keeps the opacity");
+        ed.toggle_stage_visible(&db);
+        assert_eq!(ed.stage_alpha_edit.text, "0");
+        ed.toggle_stage_visible(&db);
+        assert_eq!(ed.doc.stage_color(&None), Some("#000000"));
+        ed.stage_alpha_edit = TextEdit::new("140");
+        ed.commit_stage_alpha(&db);
+        assert!(ed.status.is_some() && ed.doc.stage_color(&None) == Some("#000000"));
+    }
+
+    #[test]
+    fn a_new_component_is_tinted_and_renamed() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 200.0, 100.0, "Card");
+        ed.define_component(&db);
+        let root = ed.selected.clone().unwrap_or_default();
+        assert!(ed.in_instance.contains(&root), "the instance draws in the component colour");
+        let id = ed.doc.components.keys().next().cloned().unwrap_or_default();
+        assert_eq!(ed.doc.components[&id].name, "Card", "named after the layer it came from");
+        ed.component_edit = Some((id.clone(), TextEdit::new("  Profile card ")));
+        ed.rename_component(&db);
+        assert_eq!(ed.doc.components[&id].name, "Profile card");
+        ed.component_edit = Some((id.clone(), TextEdit::new("")));
+        ed.rename_component(&db);
+        assert_eq!(ed.doc.components[&id].name, "Profile card", "a blank name changes nothing");
+        ed.undo(&db);
+        assert_eq!(ed.doc.components[&id].name, "Card");
+        ed.delete_selected(&db);
+        assert!(ed.in_instance.is_empty());
     }
 
     #[test]

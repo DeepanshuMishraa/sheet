@@ -176,10 +176,12 @@ When you are not alone:
    constraints, and required states. If the prompt is underspecified, choose a
    coherent direction and state it briefly; do not default to a generic
    dashboard.
-5. **Establish the system.** Reuse existing stylesheets, custom properties
-   (`--color-*`, `--space-*`), classes, and components. For a new design, create
-   a `theme` stylesheet with custom properties on `:root` and reusable class
-   rules before repeating values.
+5. **Establish the system: theme tokens on every design.** `listVariables`
+   and reuse what exists. For a new design (or one without tokens), call
+   `setVariables` before any screen: colours, spacing, radii, font families
+   and weights. They appear in the editor's Variables panel, where the person
+   edits them, so every colour, size and font a token covers must be written as
+   `var(--name)`, never as a raw value. Then add reusable class rules.
 6. **Build in meaningful batches.** Start with `createFrame` on Page 1 (see
    "Page 1 starts empty"); each variant or extra screen is another `createFrame`.
    Then one `applyWebTransaction` per coherent section inside that

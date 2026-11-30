@@ -13,6 +13,7 @@ pub mod merge;
 pub mod frames;
 pub mod ops;
 pub mod pages;
+pub mod variables;
 
 use std::collections::{BTreeMap, HashMap};
 

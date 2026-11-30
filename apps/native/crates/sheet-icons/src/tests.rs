@@ -43,3 +43,66 @@ fn style_patches_only_what_is_asked() {
     assert!(!styles.contains_key("color"));
     assert_eq!(attributes.get("stroke-width"), Some(&Some("1.25".to_owned())));
 }
+
+mod custom_svg {
+    use crate::svg::{SvgError, custom_nodes, looks_like_svg, parse, preview};
+    use crate::Options;
+    use sheet_model::{Document, Node, Operation, Transaction};
+
+    const HEART: &str = r##"<?xml version="1.0"?>
+<!-- from a designer -->
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" onload="alert(1)">
+  <title>Heart</title>
+  <g style="stroke-width: 2; fill: none">
+    <path d="M12 21 3 12a5 5 0 0 1 9-6 5 5 0 0 1 9 6z" stroke-linecap="round"/>
+    <circle cx="12" cy="9" r="1" fill="url(#g)"/>
+  </g>
+  <defs><linearGradient id="g"><stop offset="0" stop-color="#f0f"/></linearGradient></defs>
+</svg>"##;
+
+    #[test]
+    fn markup_becomes_an_icon_tree() {
+        assert!(looks_like_svg(HEART) && looks_like_svg("<svg viewBox='0 0 1 1'/>"));
+        assert!(!looks_like_svg("svg is great") && !looks_like_svg("<svgx>"));
+        let root = match parse(HEART) {
+            Ok(r) => r,
+            Err(e) => panic!("{e}"),
+        };
+        assert!(!root.attributes.contains_key("onload") && !root.attributes.contains_key("xmlns"));
+        assert_eq!(root.children.iter().map(|c| c.tag.as_str()).collect::<Vec<_>>(), vec!["g", "defs"], "title is dropped");
+        assert_eq!(root.children[0].styles.get("stroke-width").map(String::as_str), Some("2"));
+
+        let nodes = custom_nodes(&root, " Heart ", &Options { size: Some(48.0), ..Default::default() });
+        let Some(Node::Element(svg)) = nodes.first().cloned() else { panic!("svg first") };
+        assert_eq!((svg.attributes.get("data-icon-library").map(String::as_str), svg.attributes.get("data-icon-name").map(String::as_str)), (Some("svg"), Some("Heart")));
+        assert_eq!((svg.styles.get("width").map(String::as_str), svg.styles.get("height").map(String::as_str)), (Some("48px"), Some("48px")));
+        assert!(!svg.attributes.contains_key("width"), "size moves to styles");
+        assert_eq!(nodes.len(), 7, "svg, g, path, circle, defs, linearGradient, stop");
+
+        // It inserts into a document and previews with inherited paint.
+        let mut doc = Document::empty("d", "D", 0.0);
+        doc = match doc.apply(&Transaction::new("Insert", nodes.into_iter().map(|node| Operation::NodeInsert { node }).collect())) {
+            Ok(r) => r.document,
+            Err(e) => panic!("{e}"),
+        };
+        let (shapes, vb) = preview(&doc, &svg.id);
+        assert_eq!(vb, (24.0, 24.0));
+        assert_eq!(shapes.len(), 2);
+        assert_eq!(shapes[0].1.get("stroke-width").map(String::as_str), Some("2"));
+    }
+
+    #[test]
+    fn unsafe_or_broken_markup_is_refused() {
+        assert_eq!(parse("  "), Err(SvgError::Empty));
+        assert_eq!(parse("<div></div>"), Err(SvgError::NotSvg));
+        assert_eq!(parse("<svg><script>alert(1)</script></svg>"), Err(SvgError::Unsupported { tag: "script".into() }));
+        assert_eq!(parse("<svg><foreignObject/></svg>"), Err(SvgError::Unsupported { tag: "foreignObject".into() }));
+        assert!(matches!(parse("<svg><path d='M0 0'></svg>"), Err(SvgError::Malformed { .. })));
+        assert!(matches!(parse("<svg></svg><svg></svg>"), Err(SvgError::Malformed { .. })));
+        let linked = match parse("<svg><path d='M0 0' fill='url(https://x.test/a.svg#p)' href='https://x.test'/></svg>") {
+            Ok(r) => r,
+            Err(e) => panic!("{e}"),
+        };
+        assert!(linked.children[0].attributes.get("fill").is_none() && linked.children[0].attributes.get("href").is_none());
+    }
+}

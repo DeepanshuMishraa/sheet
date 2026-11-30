@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod svg;
+
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 

@@ -9,7 +9,7 @@ use sheet_server::AgentKind;
 use sheet_setup::Agent;
 
 use crate::App;
-use crate::editor::{Editor, Gesture, LeftTab, RightTab, Tool};
+use crate::editor::{Editor, Gesture, IconFilter, LeftTab, RightTab, Tool};
 use crate::icons::{agent_logo, icon};
 use crate::menu::{Item, Menu};
 use crate::theme::{Theme, mo, ty};
@@ -229,10 +229,14 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
     let edge = |z: DropZone| if drop == Some(z) { 2.0 } else { 0.0 };
     let drag_id = id.clone();
     let menu_id = id.clone();
+    // Instances (and everything bound inside one) read in the component colour.
+    let instance_root = ed.doc.instance_rooted_at(&id).is_some();
+    let tint = ed.in_instance.contains(&id).then_some(t.component);
+    let glyph = if instance_root { "component" } else { layer_glyph(node, depth) };
     let fill = if drop == Some(DropZone::Inside) {
         t.selection.alpha(0.18)
     } else if selected {
-        t.selection.alpha(if t.dark { 0.22 } else { 0.12 })
+        tint.unwrap_or(t.selection).alpha(if t.dark { 0.22 } else { 0.12 })
     } else if hovered {
         t.hover
     } else {
@@ -296,8 +300,8 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
             }
         })
         .child(caret)
-        .child(el().size(16.0, 16.0).center().child(icon(layer_glyph(node, depth), 14.0, if selected { t.ink } else { t.muted_fg })))
-        .child(label(ed.doc.layer_name(&id), ty::SM, t.ink).truncate().grow(1.0).min_w(0.0))
+        .child(el().size(16.0, 16.0).center().child(icon(glyph, 14.0, tint.unwrap_or(if selected { t.ink } else { t.muted_fg }))))
+        .child(label(ed.doc.layer_name(&id), ty::SM, tint.unwrap_or(t.ink)).truncate().grow(1.0).min_w(0.0))
 }
 
 fn pages(t: &Theme, ed: &Editor) -> El {
@@ -380,16 +384,43 @@ fn layers(t: &Theme, ed: &Editor) -> El {
 fn components(t: &Theme, ed: &Editor) -> El {
     let mut list = col().w_full().gap(1.0).px(8.0).pb(8.0);
     if ed.doc.components.is_empty() {
-        list = list.child(label("Reusable parts agents and you place again and again. Press + to start one, or make one from the selection.", ty::XS, t.muted_fg).wrap().w_full().px(4.0).pb(4.0));
+        let cap = |k: &str| el().px(5.0).h(18.0).radius(4.0).center().fill(t.well).border(1.0, t.line).child(label(k.to_owned(), ty::MONO_XS, t.muted_fg));
+        let mac = cfg!(target_os = "macos");
+        let keys = if mac { ["⌘", "⌥", "K"] } else { ["Ctrl", "Alt", "K"] };
+        list = list.child(
+            col().w_full().py(16.0).gap(10.0).items_center()
+                .child(icon("component", 18.0, t.muted_fg))
+                .child(row().gap(4.0).items_center()
+                    .child(label("Select layers and press", ty::XS, t.muted_fg))
+                    .child(cap(keys[0])).child(cap(keys[1])).child(cap(keys[2])))
+                .child(label("to make a component", ty::XS, t.muted_fg)),
+        );
     }
     for c in ed.doc.components.values() {
+        if let Some((editing, edit)) = &ed.component_edit
+            && *editing == c.id
+        {
+            let key = format!("component/{}/name", c.id);
+            list = list.child(field_input(
+                t,
+                text_input(edit, ty::SM)
+                    .key(key.clone())
+                    .autofocus()
+                    .w_full()
+                    .color(t.ink)
+                    .on_edit(|s: &mut App| s.editor_edit(|e| e.component_edit.as_mut().map(|(_, edit)| edit)))
+                    .on_submit(|s: &mut App, _tx| s.with_editor(|e, db| e.rename_component(db))),
+                &key,
+            ));
+            continue;
+        }
         let (id, menu_id) = (c.id.clone(), c.id.clone());
         let uses = ed.doc.instances.values().filter(|i| i.component_id == c.id).count();
         list = list.child(
-            row().key(format!("component/{}", c.id)).w_full().h(LAYER_ROW).px(8.0).gap(8.0).items_center().radius(6.0).hover(t.hover).focusable(true).press_scale(mo::PRESS)
-                .help("Insert an instance · right-click for more")
-                .child(icon("component", 14.0, t.ink))
-                .child(label(c.name.clone(), ty::SM, t.ink).truncate().grow(1.0).min_w(0.0))
+            row().key(format!("component/{}", c.id)).w_full().h(LAYER_ROW).px(8.0).gap(8.0).items_center().radius(6.0).hover(t.component.alpha(0.08)).focusable(true).press_scale(mo::PRESS)
+                .help("Click to insert an instance · right-click to rename, copy or delete")
+                .child(icon("component", 14.0, t.component))
+                .child(label(c.name.clone(), ty::SM, t.component).truncate().grow(1.0).min_w(0.0))
                 .child(label(format!("{uses}"), ty::MONO_XS, t.muted_fg))
                 .on_press(move |s: &mut App| s.with_editor(|e, db| e.insert_instance(db, &id)))
                 .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut Tx| s.open_menu(component_menu(&menu_id, p.into()))),
@@ -406,7 +437,8 @@ fn components(t: &Theme, ed: &Editor) -> El {
         .item(Item::new("selection", "From selection").icon("layers").enabled(selected));
         s.open_menu(m);
     });
-    col().w_full().max_h(200.0).border_sides([1.0, 0.0, 0.0, 0.0], t.line)
+    // A floor so a long layers list never squeezes the components down to their header.
+    col().w_full().min_h(140.0).max_h(220.0).border_sides([1.0, 0.0, 0.0, 0.0], t.line)
         .child(section(t, "Components", Some(add)).px(12.0).pt(4.0))
         .child(col().key("components").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list))
 }
@@ -426,10 +458,18 @@ fn component_menu(id: &str, at: crate::menu::Anchor) -> Menu {
                 None => e.status = Some("This component has no template to copy.".into()),
             }
         }
+        "rename" => {
+            if let Some(e) = s.editor_mut() {
+                let name = e.doc.components.get(&id).map(|c| c.name.clone()).unwrap_or_default();
+                e.component_edit = Some((id.clone(), rune::TextEdit::new(name)));
+            }
+            tx.focus(&format!("component/{id}/name"), false);
+        }
         "delete" => s.with_editor(|e, db| e.delete_component(db, &id)),
         _ => {}
     })
     .item(Item::new("insert", "Insert instance").icon("plus"))
+    .item(Item::new("rename", "Rename"))
     .item(Item::new("code", "Copy as HTML").icon("copy"))
     .separator()
     .item(Item::new("delete", "Delete component").icon("trash").destructive())
@@ -619,7 +659,7 @@ pub fn layer_menu(ed: &Editor, has_clipboard: bool, at: rune::PointerPress) -> M
         .item(Item::new("forward", "Bring forward").keys("]").enabled(any))
         .item(Item::new("backward", "Send backward").keys("[").enabled(any))
         .separator()
-        .item(Item::new("component", "Make component").icon("component").enabled(any))
+        .item(Item::new("component", "Create component").icon("component").keys("mod+alt+k").enabled(any))
         .item(Item::new("comment", "Comment").icon("comment").enabled(any))
         .separator()
         .item(Item::new("delete", "Delete").icon("trash").keys("⌫").enabled(any).destructive())
@@ -747,18 +787,30 @@ fn icons(t: &Theme, ed: &Editor) -> El {
         "icon-search",
     );
     let mut libs = row().gap(2.0);
-    for (lib, name) in [(None, "All".to_owned())].into_iter().chain(sheet_icons::Library::ALL.map(|l| (Some(l), l.label().to_owned()))) {
-        libs = libs.child(ghost(t, &format!("icon-lib/{name}"), name).fill(if ed.icon_library == lib { t.hover } else { Color::TRANSPARENT }).on_press(move |s: &mut App| {
+    let filters = [(IconFilter::All, "All".to_owned())]
+        .into_iter()
+        .chain(sheet_icons::Library::ALL.map(|l| (IconFilter::Library(l), l.label().to_owned())))
+        .chain([(IconFilter::Svg, "SVG".to_owned())]);
+    for (filter, name) in filters {
+        libs = libs.child(ghost(t, &format!("icon-lib/{name}"), name).fill(if ed.icon_filter == filter { t.hover } else { Color::TRANSPARENT }).on_press(move |s: &mut App| {
             if let Some(e) = s.editor_mut() {
-                e.icon_library = lib;
+                e.icon_filter = filter;
             }
         }));
     }
+    let top = col().w_full().gap(6.0).px(12.0).pt(8.0).pb(8.0).child(search).child(libs);
+    let library = match ed.icon_filter {
+        IconFilter::Svg => {
+            return col().w_full().grow(1.0).min_h(0.0).child(top).child(col().key("icons").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(crate::inspector::svg_icons(t, ed)));
+        }
+        IconFilter::All => None,
+        IconFilter::Library(l) => Some(l),
+    };
     let query = ed.icon_query.text.clone();
-    let found = sheet_icons::search(&query, ed.icon_library, 240);
+    let found = sheet_icons::search(&query, library, 240);
     let ink = t.ink;
     let hover = t.hover;
-    let grid = memo(format!("icon-grid/{query}/{:?}", ed.icon_library), (query.clone(), ed.icon_library.map(|l| l.id()), t.dark), move || {
+    let grid = memo(format!("icon-grid/{query}/{:?}", library), (query.clone(), library.map(|l| l.id()), t.dark), move || {
         let mut grid = row().w_full().flex_wrap().gap(2.0).px(8.0).pb(12.0);
         for m in &found {
             let Some(icon) = sheet_icons::icon(m.library, &m.name) else { continue };
@@ -779,7 +831,7 @@ fn icons(t: &Theme, ed: &Editor) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(col().w_full().gap(6.0).px(12.0).pt(8.0).pb(8.0).child(search).child(libs))
+        .child(top)
         .child(col().key("icons").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(grid))
 }
 
@@ -944,20 +996,26 @@ fn overlay(t: &Theme, ed: &Editor) -> El {
         && ed.selected.as_ref() != Some(h)
         && let Some([x, y, w, hh]) = rect_of(h)
     {
-        layer = layer.child(el().absolute(x, y).size(w.max(1.0), hh.max(1.0)).border(1.0, t.selection.alpha(0.6)));
+        let tint = if ed.in_instance.contains(h) { t.component } else { t.selection };
+        layer = layer.child(el().absolute(x, y).size(w.max(1.0), hh.max(1.0)).border(1.0, tint.alpha(0.6)));
     }
     if let Some(sel) = &ed.selected
         && ed.canvas_text.is_none()
         && let Some([x, y, w, h]) = rect_of(sel)
     {
-        let name = ed.doc.layer_name(sel);
+        // A selected instance (or part of one) is outlined in the component colour.
+        let tint = if ed.in_instance.contains(sel) { t.component } else { t.selection };
+        let name = match ed.doc.instance_rooted_at(sel).and_then(|i| ed.doc.components.get(&i.component_id)) {
+            Some(c) => c.name.clone(),
+            None => ed.doc.layer_name(sel),
+        };
         let size = if let Some(&i) = ed.layout.by_node.get(sel) {
             let r = ed.layout.boxes[i].rect;
             format!("{} × {}", r[2].round(), r[3].round())
         } else {
             String::new()
         };
-        let outline = el().absolute(x, y).size(w.max(1.0), h.max(1.0)).border(1.5, t.selection).live_offset(&ed.drag_screen);
+        let outline = el().absolute(x, y).size(w.max(1.0), h.max(1.0)).border(1.5, tint).live_offset(&ed.drag_screen);
         layer = layer.child(outline);
         // Edges first (thin strips), corners over them (the squares people grab).
         let edges: [([i8; 2], [f32; 4], Cursor); 4] = [
@@ -977,14 +1035,16 @@ fn overlay(t: &Theme, ed: &Editor) -> El {
             let cx = if hx < 0 { x } else { x + w };
             let cy = if hy < 0 { y } else { y + h };
             layer = layer.child(
-                el().key(format!("resize:{hx}{hy}")).absolute(cx - 4.0, cy - 4.0).size(8.0, 8.0).radius(2.0).fill(Color::WHITE).border(1.5, t.selection).cursor(cursor).live_offset(&ed.drag_screen)
+                el().key(format!("resize:{hx}{hy}")).absolute(cx - 4.0, cy - 4.0).size(8.0, 8.0).radius(2.0).fill(Color::WHITE).border(1.5, tint).cursor(cursor).live_offset(&ed.drag_screen)
                     .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| s.resize_drag([hx, hy], d, tx)),
             );
         }
         layer = layer
-            .child(label(name, ty::XS, t.selection).absolute(x, (y - 18.0).max(2.0)).live_offset(&ed.drag_screen))
+            // Above the box, as frame titles sit: these are page coordinates before the pan, so
+            // clamping to the layer's top would push a frame at y = 0's label inside it.
+            .child(label(name, ty::XS, tint).truncate().max_w(w.max(80.0)).absolute(x, y - 17.0).live_offset(&ed.drag_screen))
             .child(el().absolute(x + w / 2.0 - 40.0, y + h + 6.0).w(80.0).center().child(
-                el().px(6.0).py(2.0).radius(6.0).fill(t.selection).child(label(size, ty::MONO_XS, Color::WHITE)),
+                el().px(6.0).py(2.0).radius(6.0).fill(tint).child(label(size, ty::MONO_XS, Color::WHITE)),
             ).live_offset(&ed.drag_screen));
     }
     if let Gesture::Drawing { start, now } = &ed.gesture {

@@ -25,6 +25,8 @@ pub struct Theme {
     pub input: Color,
     pub destructive: Color,
     pub selection: Color,
+    /// Components and their instances: layer rows, canvas outlines, the component panel.
+    pub component: Color,
     /// The tint laid over the window's vibrancy (macOS sidebar material), or the solid colour
     /// where there is none.
     pub vibrancy: Color,
@@ -64,6 +66,7 @@ impl Theme {
             input: hex("#dcdcd9"),
             destructive: hex("#dc2626"),
             selection: hex("#2563eb"),
+            component: hex("#a33ee0"),
             vibrancy: hex("#f3f3f2").alpha(0.55),
             card: hex("#ffffff"),
             float: hex("#ffffff"),
@@ -94,6 +97,7 @@ impl Theme {
             input: hex("#363636"),
             destructive: hex("#f87171"),
             selection: hex("#4d8dff"),
+            component: hex("#c77dff"),
             vibrancy: hex("#1c1c1c").alpha(0.7),
             card: hex("#212121"),
             float: hex("#262626"),

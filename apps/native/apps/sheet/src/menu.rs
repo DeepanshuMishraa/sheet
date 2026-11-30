@@ -197,6 +197,6 @@ impl App {
 /// A shortcut as menus show it.
 fn chord(accel: &str) -> String {
     let mac = cfg!(target_os = "macos");
-    let s = accel.replace("mod+", if mac { "⌘" } else { "Ctrl+" }).replace("shift+", if mac { "⇧" } else { "Shift+" });
+    let s = accel.replace("mod+", if mac { "⌘" } else { "Ctrl+" }).replace("alt+", if mac { "⌥" } else { "Alt+" }).replace("shift+", if mac { "⇧" } else { "Shift+" });
     s.to_uppercase()
 }

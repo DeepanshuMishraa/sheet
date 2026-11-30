@@ -53,7 +53,9 @@ your next `applyWebTransaction`.
 | `listFramePresets` / `createFrame` | The editor's frame sizes (Phone, Tablet, Desktop, Presentation, Smartwatch, Paper, Social media), and a top-level frame of one of them or of any size |
 | `createPage` | New isolated page, only when the user asks for pages |
 | `applyWebTransaction` | All structural edits: nodes, stylesheets, rules, components, instances |
+| `listVariables` / `setVariables` | Read, then create, change, delete (`null`) or `rename` the design's theme tokens; rename rewrites every `var()` |
 | `searchIcons` / `insertIcon` / `styleIcon` | Find, place, and restyle library icons |
+| `insertSvg` | Place an icon or logo from your own `<svg>` markup; listed with the design's icons, restyled with `styleIcon` |
 | `listShaders` / `insertShader` / `styleShader` | Discover, place, and tune Paper shaders |
 
 ### Visual and delivery
@@ -81,22 +83,31 @@ your next `applyWebTransaction`.
 
 1. Pass the capability gate.
 2. `createDesign` with a concise product-oriented name. Note the `designId`.
-3. `getWebDocument` to get the starting `revision` (an empty document).
+3. **Theme tokens first.** `setVariables` with the design's tokens, names
+   without `--`: colours (`bg`, `surface`, `text`, `text-2`, `text-3`, `line`,
+   `accent`, `accent-text`), spacing and radii (`space-2`, `space-4`,
+   `radius`), font families (`font-sans`, `font-mono`) and weights
+   (`weight-regular`, `weight-strong`). They land in a `:root` rule of a
+   `theme` stylesheet and show in the editor's Variables panel, where the
+   person edits them. From here on, style with `var(--name)`, never raw hex or
+   px a token covers. Then `getWebDocument` for the current `revision`.
 4. `createFrame` with a preset from `listFramePresets` (for example
    `"iPhone 16"`) or a width and height. Page 1 starts empty and has no edge,
    and the frame lands on it white, free-positioned and named, exactly as the
    editor's Frame tool makes one. Keep the returned `nodeId`. Each additional
    screen or variant is another `createFrame`, which sets itself about 48px to
    the right of the last; never a child of the first and never a bigger frame.
-   Then one `applyWebTransaction` with the theme stylesheet (custom properties
-   on `:root`, base typography, reusable classes) and the frame's first
-   content, inserted with `parentId: nodeId`. Use `createPage` only when the
+   Then one `applyWebTransaction` with base typography and reusable classes
+   (built on the variables) and the frame's first content, inserted with
+   `parentId: nodeId`. Use `createPage` only when the
    user asks for separate pages.
 5. Add sections with one transaction each: nodes first, then the rules that
    style them.
 6. Define components (`component.define`) for genuinely repeated structures, then
    place them with `instance.create`.
-7. Add icons with `insertIcon` and any shader backdrops with `insertShader`.
+7. Add icons with `insertIcon` (library) or `insertSvg` (your own SVG markup,
+   such as a logo; shapes, groups and gradients only, with `currentColor` so
+   `styleIcon` can recolour it), and any shader backdrops with `insertShader`.
 8. `getWebScreenshot`; inspect it with the vision or non-vision path below.
 9. Patch the largest verified issues, then render again.
 10. Return the design's editor URL from `listDesigns`.

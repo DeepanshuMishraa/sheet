@@ -222,6 +222,41 @@ fn subtree_reads_and_branch_commits() {
 }
 
 #[test]
+fn agents_set_theme_tokens_and_insert_svg_icons() {
+    let dir = std::env::temp_dir().join(sheet_model::new_id("sheet-test"));
+    let Ok(addr) = crate::spawn("127.0.0.1:0", dir.join("sheet.db"), crate::Presence::default()) else { panic!("server starts") };
+    let (sid, init) = post(addr, None, &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "clientInfo": { "name": "claude-code" } } }));
+    assert!(init.pointer("/result/instructions").and_then(Value::as_str).is_some_and(|s| s.contains("setVariables")), "agents are told to make tokens");
+    let (d, _) = call(addr, &sid, "createDesign", json!({ "name": "Tokens" }));
+    let design = d["id"].as_str().unwrap_or("").to_owned();
+
+    let (set, err) = call(addr, &sid, "setVariables", json!({ "designId": design, "variables": { "--ink": "#111113", "text": "var(--ink)", "radius": "12px", "weight": 600 } }));
+    assert!(!err && set["applied"] == json!(true), "{set}");
+    assert_eq!(set["variables"]["text"], json!("var(--ink)"));
+    assert_eq!(set["variables"]["weight"], json!("600"));
+    let (renamed, err) = call(addr, &sid, "setVariables", json!({ "designId": design, "rename": { "ink": "fg" }, "variables": { "radius": null } }));
+    assert!(!err, "{renamed}");
+    assert_eq!(renamed["variables"], json!({ "fg": "#111113", "text": "var(--fg)", "weight": "600" }));
+    let (listed, _) = call(addr, &sid, "listVariables", json!({ "designId": design }));
+    assert_eq!(listed["variables"], renamed["variables"]);
+    let (bad, err) = call(addr, &sid, "setVariables", json!({ "designId": design, "variables": { "x": "red; color: blue" } }));
+    assert!(err, "{bad}");
+
+    let (frame, _) = call(addr, &sid, "createFrame", json!({ "designId": design }));
+    let frame = frame["frameId"].as_str().unwrap_or("").to_owned();
+    let svg = r#"<svg viewBox="0 0 16 16" fill="currentColor"><path d="M0 0h16v16H0z"/></svg>"#;
+    let (icon, err) = call(addr, &sid, "insertSvg", json!({ "designId": design, "svg": svg, "name": "Logo", "parentId": frame, "size": 32 }));
+    assert!(!err, "{icon}");
+    let id = icon["nodeId"].as_str().unwrap_or("").to_owned();
+    let (doc, _) = call(addr, &sid, "getWebDocument", json!({ "designId": design, "rootId": id }));
+    assert_eq!(doc["document"]["nodes"][&id]["attributes"]["data-icon-library"], json!("svg"));
+    assert_eq!(doc["document"]["nodes"][&id]["styles"]["width"], json!("32px"));
+    let (refused, err) = call(addr, &sid, "insertSvg", json!({ "designId": design, "svg": "<svg><script>alert(1)</script></svg>", "parentId": frame }));
+    assert!(err && refused.as_str().is_some_and(|s| s.contains("<script>")), "{refused}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn base64_round_trips() {
     for n in 0..8 {
         let bytes: Vec<u8> = (0..n).map(|i| (i * 37 + 11) as u8).collect();

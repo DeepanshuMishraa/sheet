@@ -17,6 +17,7 @@ mod panels;
 mod props;
 mod settings;
 mod theme;
+mod variables;
 mod widgets;
 
 use rune::{AppSpec, Cx, Drag, El, Key, KeyEvent, TextEdit, Tx, el};
@@ -492,7 +493,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
 }
 
 fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let in_field = tx.focused().is_some_and(|k| k.starts_with("prop/") || k.starts_with("page/") || matches!(k, "search" | "design-name" | "canvas-text" | "icon-search" | "comment-draft" | "version-name"));
+    let in_field = tx.focused().is_some_and(|k| k.starts_with("prop/") || k.starts_with("page/") || (k.starts_with("component/") && k.ends_with("/name")) || k.starts_with("var/") || k.starts_with("svg/") || matches!(k, "search" | "design-name" | "canvas-text" | "icon-search" | "comment-draft" | "version-name"));
     if s.menu.is_some() {
         if ev.key == Key::Escape {
             s.menu = None;
@@ -519,6 +520,14 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return ev.key == Key::Escape;
     }
     match &ev.key {
+        // ⌘⌥K makes a component from the selection; ⌘K alone opens the palette.
+        Key::Command(c) if c.eq_ignore_ascii_case(&'k') && ev.mods.alt && s.settings.is_none() => {
+            if !in_field && s.editor().is_some() {
+                s.with_editor(|e, db| e.define_component(db));
+                return true;
+            }
+            return false;
+        }
         Key::Command(c) if c.eq_ignore_ascii_case(&'k') && s.settings.is_none() => {
             s.open_palette(tx);
             return true;
@@ -624,6 +633,12 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     return true;
                 }
                 e.name_edit = None;
+                if e.component_edit.take().is_some() || e.page_edit.take().is_some() || e.var_edit.take().is_some() || e.svg_draft.take().is_some() {
+                    return true;
+                }
+                if e.var_search.take().is_some() {
+                    return true;
+                }
                 if e.tool != editor::Tool::Select && e.tool != editor::Tool::Hand {
                     e.tool = editor::Tool::Select;
                     return true;
@@ -682,6 +697,33 @@ fn scene_inspector(s: &mut App) {
     }
 }
 
+/// The first top-level frame made into a component and selected: the component colour in
+/// the layers, on the canvas and in the Components panel. Writes to the database, so run it
+/// on a copy (`SHEET_DATA_DIR`).
+fn scene_component(s: &mut App) {
+    scene_inspector(s);
+    s.with_editor(|e, db| e.define_component(db));
+}
+
+/// The left Icons tab on its SVG filter (one SVG icon made, the form open), and nothing
+/// selected so the Design tab shows Variables (folded) and the Page colour row. Writes to
+/// the database, so run it on a copy (`SHEET_DATA_DIR`).
+fn scene_panels(s: &mut App) {
+    scene_editor(s);
+    s.with_editor(|e, db| {
+        e.insert_svg(db, "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><path d=\"M12 3l9 18H3z\"/></svg>", "Delta");
+    });
+    if let Some(e) = s.editor_mut() {
+        e.select(None);
+        e.left = editor::LeftTab::Icons;
+        e.icon_filter = editor::IconFilter::Svg;
+        e.right = editor::RightTab::Design;
+        e.right_open = true;
+        e.variables_open = false;
+        e.svg_draft = Some(editor::SvgDraft { name: rune::TextEdit::new("Logo"), code: rune::TextEdit::new("<svg viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"9\"/></svg>") });
+    }
+}
+
 /// The editor with a text layer selected: the inspector's type controls.
 fn scene_inspector_text(s: &mut App) {
     scene_editor(s);
@@ -701,7 +743,7 @@ fn scene_dark(s: &mut App) {
 
 fn main() {
     let spec = AppSpec::<App> {
-        scenes: &[("editor", scene_editor), ("inspector", scene_inspector), ("inspector-text", scene_inspector_text), ("dark", scene_dark), ("settings", scene_settings)],
+        scenes: &[("editor", scene_editor), ("inspector", scene_inspector), ("inspector-text", scene_inspector_text), ("component", scene_component), ("panels", scene_panels), ("dark", scene_dark), ("settings", scene_settings)],
         min_size: Some((960.0, 620.0)),
         on_key: Some(on_key),
         poll: Some(poll),

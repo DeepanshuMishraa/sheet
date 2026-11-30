@@ -15,7 +15,7 @@ use sheet_model::{Document, PageId};
 
 pub use capture::{CaptureError, CaptureOptions, Captured, Frames, ImageFormat, capture, shader_stills, thumbnail};
 pub use images::{AssetSource, Images, asset_ids_in};
-pub use paint::{Media, NoMedia, Paint, content_bounds, icon_el, shape_d};
+pub use paint::{Media, NoMedia, Paint, content_bounds, icon_el, icon_el_in, shape_d};
 pub use text_host::{RuneHost, color};
 
 /// The styled tree and layout of everything drawn on `page`; images size from `images`.
