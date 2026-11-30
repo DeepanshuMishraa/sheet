@@ -58,14 +58,16 @@ impl Home {
             }
             Err(e) => self.error = Some(e.to_string()),
         }
-        let current: HashMap<&str, i64> = self.designs.iter().map(|d| (d.id.as_str(), d.revision)).collect();
-        self.previews.retain(|id, t| current.get(id.as_str()) == Some(&t.revision));
+        // Keep both listings' thumbnails until their design changes or is permanently deleted.
+        if !self.previews.is_empty() && let Ok(revisions) = db.design_revisions() {
+            self.previews.retain(|id, thumb| revisions.get(id) == Some(&thumb.revision));
+        }
     }
 
     /// Whether some listed file has no thumbnail, or one drawn before images it shows arrived.
     pub fn previews_pending(&self) -> bool {
         let generation = self.images.generation();
-        self.designs.iter().any(|d| self.previews.get(&d.id).is_none_or(|t| t.images != generation))
+        self.designs.iter().any(|d| self.previews.get(&d.id).is_none_or(|t| t.revision != d.revision || t.images != generation))
     }
 
     /// Draws missing (then image-stale) thumbnails, newest first, for about `budget` of wall
@@ -78,9 +80,8 @@ impl Home {
             .designs
             .iter()
             .filter_map(|d| match self.previews.get(&d.id) {
-                None => Some((false, d.id.clone(), d.revision)),
-                Some(t) if t.images != generation => Some((true, d.id.clone(), d.revision)),
-                Some(_) => None,
+                Some(t) if t.revision == d.revision => (t.images != generation).then(|| (true, d.id.clone(), d.revision)),
+                _ => Some((false, d.id.clone(), d.revision)),
             })
             .collect();
         // Missing ones first; `sort_by_key` is stable, so newest first within each group.
@@ -301,4 +302,34 @@ fn confirm_delete(t: &Theme, id: &str, name: &str) -> El {
                 .child(label("Delete", ty::MEDIUM, rune::Color::WHITE))
                 .on_press(move |s: &mut App| s.delete_design(&id))));
     crate::widgets::modal(t, "delete", panel, |s: &mut App| s.confirm_delete = None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_listings_keeps_thumbnails_until_a_design_changes() {
+        let Ok(db) = sheet_db::Db::in_memory() else { panic!("db") };
+        let (Ok(a), Ok(b)) = (db.create("A"), db.create("B")) else { panic!("create") };
+        assert!(db.set_archived(&b.id, true).is_ok());
+        let mut home = Home::new(sheet_render::Images::default(), sheet_shaders::Player::spawn());
+        home.refresh(&db);
+        for d in [&a, &b] {
+            let Ok(rec) = db.get(&d.id) else { panic!("get") };
+            home.previews.insert(d.id.clone(), Thumb { revision: rec.summary.revision, images: home.images.generation(), preview: None });
+        }
+        home.listing = Listing::Archived;
+        home.refresh(&db);
+        assert!(!home.previews_pending());
+        home.listing = Listing::Active;
+        home.refresh(&db);
+        assert!(!home.previews_pending());
+        let Ok(rec) = db.get(&a.id) else { panic!("get") };
+        assert!(db.save(&a.id, &rec.document, rec.summary.revision).is_ok());
+        assert!(db.delete(&b.id).is_ok());
+        home.refresh(&db);
+        assert!(home.previews_pending());
+        assert!(home.previews.is_empty());
+    }
 }

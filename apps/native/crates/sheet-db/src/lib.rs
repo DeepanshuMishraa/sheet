@@ -204,6 +204,13 @@ impl Db {
         rows.collect::<Result<Vec<_>, _>>().map_err(sql("read design rows"))
     }
 
+    /// Revisions across both listings, without loading canvas documents.
+    pub fn design_revisions(&self) -> Result<std::collections::HashMap<String, i64>, DbError> {
+        let mut stmt = self.conn.prepare("SELECT id, revision FROM design WHERE user_id = ?1").map_err(sql("list design revisions"))?;
+        let rows = stmt.query_map(params![LOCAL_USER], |r| Ok((r.get(0)?, r.get(1)?))).map_err(sql("list design revisions"))?;
+        rows.collect::<Result<_, _>>().map_err(sql("read design revisions"))
+    }
+
     pub fn get(&self, id: &str) -> Result<DesignRecord, DbError> {
         let row: Option<(String, i64, Option<i64>, i64, i64, Option<String>)> = self
             .conn
