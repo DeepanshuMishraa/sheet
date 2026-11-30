@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 use sheet_db::branches::{BranchApply, Draft, Status, resolutions};
-use sheet_db::{Applied, Db, Listing, now_ms};
+use sheet_db::{Applied, Db, Listing, VersionSummary, now_ms};
 use sheet_model::frames::{FRAME_PRESET_GROUPS, FrameSpec, NEW_FRAME_SIZE, PageSpec, find_preset, frame_node, page_node};
 use sheet_model::{Document, Node, Operation, Transaction};
 
@@ -108,6 +108,36 @@ fn shoot(db: &Db, doc: Document, args: &Value, format: ImageFormat) -> Result<sh
     Ok(sheet_render::capture(std::rc::Rc::new(doc), &opts)?)
 }
 
+fn version_json(v: &VersionSummary) -> Value {
+    json!({ "id": v.id, "message": v.message, "createdAt": iso(v.created_at), "added": v.added, "removed": v.removed, "changed": v.changed })
+}
+
+/// The document cut down to `root` and its descendants, so an agent editing one frame
+/// does not read every other frame. Stylesheets, components and instances stay whole.
+fn subtree(mut doc: Document, root: &str) -> Result<Document, ToolError> {
+    if !doc.nodes.contains_key(root) {
+        return Err(ToolError(format!("Node \"{root}\" is not in this design; omit rootId to read the whole document, or pass a pageId or frame id from it.")));
+    }
+    let index = doc.index();
+    let mut keep: std::collections::HashSet<String> = doc.descendants(&index, root).into_iter().collect();
+    keep.insert(root.to_owned());
+    doc.nodes.retain(|id, _| keep.contains(id));
+    doc.roots = vec![root.to_owned()];
+    Ok(doc)
+}
+
+/// Where `exportDesign` may write: an absolute path in a folder that already exists.
+fn export_path(raw: &str) -> Result<std::path::PathBuf, ToolError> {
+    let path = std::path::PathBuf::from(raw);
+    if !path.is_absolute() {
+        return Err(ToolError(format!("`path` must be absolute, not \"{raw}\". Nothing was exported.")));
+    }
+    match path.parent() {
+        Some(dir) if dir.is_dir() => Ok(path),
+        _ => Err(ToolError(format!("The folder for \"{raw}\" does not exist. Create it first, or pick another path. Nothing was exported."))),
+    }
+}
+
 fn draft_json(d: &Draft) -> Value {
     json!({
         "id": d.id, "name": d.name, "description": d.description, "status": d.status.as_str(),
@@ -117,10 +147,10 @@ fn draft_json(d: &Draft) -> Value {
     })
 }
 
-/// Applies `ops` to the target as one transaction at its current revision.
-fn apply_ops(db: &Db, design: &str, draft: Option<&str>, label: &str, ops: Vec<Operation>, author: &str) -> Result<(i64, Vec<String>), ToolError> {
-    let (_, current) = load(db, design, draft)?;
-    match apply_target(db, design, draft, current, &Transaction::new(label, ops), author)? {
+/// Applies `ops` to the target as one transaction at `expected`, the revision the caller
+/// read the document at (so a write never parses the document a second time up front).
+fn apply_ops(db: &Db, design: &str, draft: Option<&str>, expected: i64, label: &str, ops: Vec<Operation>, author: &str) -> Result<(i64, Vec<String>), ToolError> {
+    match apply_target(db, design, draft, expected, &Transaction::new(label, ops), author)? {
         Applied::Applied { revision, changed, .. } => Ok((revision, changed)),
         Applied::Stale { revision } => Err(ToolError(format!("The design changed (now at revision {revision}) so nothing was applied. Read it again and retry."))),
         Applied::Duplicate { revision } => Ok((revision, Vec::new())),
@@ -174,7 +204,7 @@ impl Ctx<'_> {
             let names: Vec<&str> = sheet_shaders::all().iter().map(|s| s.name.as_str()).collect();
             ToolError(format!("There is no shader called \"{name}\"; listShaders names them: {}. Nothing was inserted.", names.join(", ")))
         })?;
-        let (doc, _) = load(db, design, draft)?;
+        let (doc, read_at) = load(db, design, draft)?;
         let explicit = opt_str(args, "parentId");
         let parent = match (explicit, opt_str(args, "pageId")) {
             (Some(p), _) => {
@@ -202,7 +232,7 @@ impl Ctx<'_> {
             at: left.zip(top),
         });
         let id = node.id().to_owned();
-        let (revision, changed) = apply_ops(db, design, draft, &format!("Insert {name} shader"), vec![Operation::NodeInsert { node }], &self.agent.name)?;
+        let (revision, changed) = apply_ops(db, design, draft, read_at, &format!("Insert {name} shader"), vec![Operation::NodeInsert { node }], &self.agent.name)?;
         Ok(json!({ "nodeId": id, "result": { "applied": true, "revision": revision, "changedNodeIds": changed } }))
     }
 
@@ -213,7 +243,7 @@ impl Ctx<'_> {
         let library = str_arg(args, "library")?;
         let library = sheet_icons::Library::parse(library).ok_or_else(|| ToolError(format!("`library` must be hugeicons or lucide, not \"{library}\". Nothing was inserted.")))?;
         let name = str_arg(args, "name")?;
-        let (doc, _) = load(db, design, draft)?;
+        let (doc, read_at) = load(db, design, draft)?;
         let parent = match (opt_str(args, "parentId"), opt_str(args, "pageId")) {
             (Some(p), _) => {
                 if doc.element(p).is_none() {
@@ -249,14 +279,13 @@ impl Ctx<'_> {
         };
         let id = nodes[0].id().to_owned();
         let ops = nodes.into_iter().map(|node| Operation::NodeInsert { node }).collect();
-        let (revision, changed) = apply_ops(db, design, draft, &format!("Insert {name} icon"), ops, &self.agent.name)?;
+        let (revision, changed) = apply_ops(db, design, draft, read_at, &format!("Insert {name} icon"), ops, &self.agent.name)?;
         Ok(json!({ "nodeId": id, "result": { "applied": true, "revision": revision, "changedNodeIds": changed } }))
     }
 
     pub fn call(&self, name: &str, args: &Value) -> Out {
         let db = self.db;
         match name {
-            "getUsage" => Ok(json!({ "plan": "local", "unlimited": true, "used": 0 })),
             "listDesigns" => {
                 let now = now_ms();
                 let mut list = db.list(Listing::Active)?;
@@ -277,6 +306,10 @@ impl Ctx<'_> {
                     Some(draft) => load(db, id, Some(draft))?,
                     None => (rec.document, rec.summary.revision),
                 };
+                let document = match opt_str(args, "rootId") {
+                    Some(root) => subtree(document, root)?,
+                    None => document,
+                };
                 Ok(json!({ "status": "ready", "designId": id, "name": rec.summary.name, "revision": revision, "document": document }))
             }
             "getWebHTML" => {
@@ -290,21 +323,47 @@ impl Ctx<'_> {
             "applyWebTransaction" => self.apply_web_transaction(args),
             "exportDesign" => {
                 let design = str_arg(args, "designId")?;
+                let format = str_arg(args, "format")?;
+                if !matches!(format, "html" | "png" | "jpg" | "json") {
+                    return Err(ToolError(format!("`format` must be html, png, jpg or json, not \"{format}\". Nothing was exported.")));
+                }
+                // Checked before rendering so a bad path never costs a capture.
+                let target = match opt_str(args, "path") {
+                    Some(p) => Some(export_path(p)?),
+                    None => None,
+                };
                 let (document, revision) = load(db, design, opt_str(args, "draftId"))?;
-                let base = slug(&document.name);
-                let text = |ext: &str, mime: &str, data: String| json!({ "filename": format!("{base}.{ext}"), "mimeType": mime, "encoding": "utf8", "data": data, "revision": revision });
-                match str_arg(args, "format")? {
-                    "html" => Ok(text("html", "text/html", document.to_page())),
-                    "json" => Ok(text("json", "application/json", serde_json::to_string_pretty(&document)?)),
-                    f @ ("png" | "jpg") => {
-                        let format = if f == "png" { ImageFormat::Png } else { ImageFormat::Jpeg };
-                        let shot = shoot(db, document, args, format)?;
-                        Ok(json!({
-                            "filename": format!("{base}.{f}"), "mimeType": format.mime(), "encoding": "base64",
-                            "data": crate::base64_encode(&shot.bytes), "width": shot.width, "height": shot.height, "revision": revision,
-                        }))
+                let filename = format!("{}.{format}", slug(&document.name));
+                let (mime, bytes, size) = match format {
+                    "html" => ("text/html", document.to_page().into_bytes(), None),
+                    "json" => ("application/json", serde_json::to_string_pretty(&document)?.into_bytes(), None),
+                    _ => {
+                        let image = if format == "png" { ImageFormat::Png } else { ImageFormat::Jpeg };
+                        let shot = shoot(db, document, args, image)?;
+                        (image.mime(), shot.bytes, Some((shot.width, shot.height)))
                     }
-                    other => Err(ToolError(format!("`format` must be html, png, jpg or json, not \"{other}\". Nothing was exported."))),
+                };
+                let mut meta = json!({ "filename": filename, "mimeType": mime, "bytes": bytes.len(), "revision": revision });
+                if let Some((w, h)) = size {
+                    meta["width"] = json!(w);
+                    meta["height"] = json!(h);
+                }
+                if let Some(path) = target {
+                    std::fs::write(&path, &bytes).map_err(|e| ToolError(format!("Could not write the export to {} ({e}). The design is unchanged; pass a path in a folder you can write to.", path.display())))?;
+                    meta["path"] = json!(path.display().to_string());
+                    return Ok(meta);
+                }
+                match size {
+                    // An image block, not base64 text: clients show it and models read it as an image.
+                    Some(_) => Ok(json!({ CONTENT_KEY: [
+                        { "type": "image", "data": crate::base64_encode(&bytes), "mimeType": mime },
+                        { "type": "text", "text": meta.to_string() },
+                    ] })),
+                    None => {
+                        meta["encoding"] = json!("utf8");
+                        meta["data"] = json!(String::from_utf8_lossy(&bytes));
+                        Ok(meta)
+                    }
                 }
             }
             "createDesign" => {
@@ -326,14 +385,18 @@ impl Ctx<'_> {
                 Ok(json!({ "id": id, "archived": true, "note": "The design is archived: it leaves every list, and the owner can restore it or delete it for good from the Archived tab." }))
             }
             "listVersions" => {
-                if opt_str(args, "draftId").is_some() {
-                    return Err(ToolError("A branch has no saved versions of its own here; list Main's versions by omitting draftId.".into()));
-                }
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 50) as usize;
-                let versions = db.versions(str_arg(args, "designId")?)?;
-                Ok(Value::Array(
-                    versions.into_iter().take(limit).map(|v| json!({ "id": v.id, "message": v.message, "createdAt": iso(v.created_at), "added": v.added, "removed": v.removed, "changed": v.changed })).collect(),
-                ))
+                let versions = db.commits(str_arg(args, "designId")?, opt_str(args, "draftId"))?;
+                Ok(Value::Array(versions.into_iter().take(limit).map(|v| version_json(&v)).collect()))
+            }
+            "commitVersion" => {
+                let design = str_arg(args, "designId")?;
+                let draft = opt_str(args, "draftId");
+                let (doc, revision) = load(db, design, draft)?;
+                match db.commit(design, draft, str_arg(args, "message")?, &doc, true)? {
+                    Some(v) => Ok(json!({ "committed": true, "revision": revision, "version": version_json(&v) })),
+                    None => Ok(json!({ "committed": false, "revision": revision, "reason": "Nothing changed since the last version." })),
+                }
             }
             "listPages" => {
                 let (doc, revision) = load(db, str_arg(args, "designId")?, opt_str(args, "draftId"))?;
@@ -348,7 +411,7 @@ impl Ctx<'_> {
             "createPage" => {
                 let design = str_arg(args, "designId")?;
                 let draft = opt_str(args, "draftId");
-                let (doc, _) = load(db, design, draft)?;
+                let (doc, read_at) = load(db, design, draft)?;
                 let n = doc.pages().len() + 1;
                 let default_name = format!("Page {n}");
                 let name = opt_str(args, "name").unwrap_or(&default_name);
@@ -356,7 +419,7 @@ impl Ctx<'_> {
                 let height = args.get("height").and_then(Value::as_f64).unwrap_or(sheet_model::pages::DEFAULT_PAGE_HEIGHT);
                 let node = page_node(PageSpec { name, order: doc.next_order(None), width, height, background: opt_str(args, "background"), open: false });
                 let id = node.id().to_owned();
-                let (revision, changed) = apply_ops(db, design, draft, "Create page", vec![Operation::NodeInsert { node }], &self.agent.name)?;
+                let (revision, changed) = apply_ops(db, design, draft, read_at, "Create page", vec![Operation::NodeInsert { node }], &self.agent.name)?;
                 Ok(json!({ "pageId": id, "name": name, "revision": revision, "changedNodeIds": changed }))
             }
             "listFramePresets" => Ok(Value::Array(
@@ -368,7 +431,7 @@ impl Ctx<'_> {
             "createFrame" => {
                 let design = str_arg(args, "designId")?;
                 let draft = opt_str(args, "draftId");
-                let (doc, _) = load(db, design, draft)?;
+                let (doc, read_at) = load(db, design, draft)?;
                 let preset = match opt_str(args, "preset") {
                     Some(p) => Some(find_preset(p).ok_or_else(|| ToolError(format!("No frame preset is called `{p}`; call listFramePresets for the names. Nothing was inserted.")))?),
                     None => None,
@@ -393,7 +456,7 @@ impl Ctx<'_> {
                     top: args.get("top").and_then(Value::as_f64).unwrap_or(fy),
                 });
                 let id = node.id().to_owned();
-                let (revision, changed) = apply_ops(db, design, draft, "Create frame", vec![Operation::NodeInsert { node }], &self.agent.name)?;
+                let (revision, changed) = apply_ops(db, design, draft, read_at, "Create frame", vec![Operation::NodeInsert { node }], &self.agent.name)?;
                 Ok(json!({ "frameId": id, "name": name, "width": width, "height": height, "revision": revision, "changedNodeIds": changed }))
             }
             "listComments" => {
@@ -508,7 +571,7 @@ impl Ctx<'_> {
                 let design = str_arg(args, "designId")?;
                 let draft = opt_str(args, "draftId");
                 let node = str_arg(args, "nodeId")?;
-                let (doc, _) = load(db, design, draft)?;
+                let (doc, read_at) = load(db, design, draft)?;
                 if !sheet_icons::is_icon(doc.nodes.get(node)) {
                     return Err(ToolError(format!("Node \"{node}\" is not an icon. Pass the nodeId insertIcon returned; nothing was changed.")));
                 }
@@ -518,7 +581,7 @@ impl Ctx<'_> {
                     stroke_width: args.get("strokeWidth").and_then(Value::as_f64),
                 };
                 let op = sheet_icons::style_operation(node, &style).ok_or_else(|| ToolError("Pass at least one of color, size or strokeWidth. Nothing was changed.".into()))?;
-                let (revision, changed) = apply_ops(db, design, draft, "Style icon", vec![op], &self.agent.name)?;
+                let (revision, changed) = apply_ops(db, design, draft, read_at, "Style icon", vec![op], &self.agent.name)?;
                 Ok(json!({ "applied": true, "revision": revision, "changedNodeIds": changed }))
             }
             "listShaders" => Ok(Value::Array(
@@ -529,14 +592,14 @@ impl Ctx<'_> {
                 let design = str_arg(args, "designId")?;
                 let draft = opt_str(args, "draftId");
                 let node = str_arg(args, "nodeId")?;
-                let (doc, _) = load(db, design, draft)?;
+                let (doc, read_at) = load(db, design, draft)?;
                 if !sheet_shaders::is_shader(doc.nodes.get(node)) {
                     return Err(ToolError(format!("Node \"{node}\" is not a shader. Pass the nodeId insertShader returned; nothing was changed.")));
                 }
                 let size = |k: &str| args.get(k).and_then(Value::as_f64).filter(|v| *v > 0.0 && *v <= 8192.0);
                 let op = sheet_shaders::patch_operation(doc.nodes.get(node), args.get("params"), size("width"), size("height"))
                     .ok_or_else(|| ToolError("Pass at least one of params, width or height. Nothing was changed.".into()))?;
-                let (revision, changed) = apply_ops(db, design, draft, "Style shader", vec![op], &self.agent.name)?;
+                let (revision, changed) = apply_ops(db, design, draft, read_at, "Style shader", vec![op], &self.agent.name)?;
                 Ok(json!({ "applied": true, "revision": revision, "changedNodeIds": changed }))
             }
             _ => Err(ToolError(format!("There is no tool called `{name}`; tools/list names every tool."))),

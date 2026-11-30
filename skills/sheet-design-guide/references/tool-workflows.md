@@ -35,14 +35,13 @@ your next `applyWebTransaction`.
 
 | Tool | Use |
 |---|---|
-| `getUsage` | Usage status; local-first, never consumes anything |
 | `listDesigns` | Discover designs and editor URLs. Start here |
-| `getWebDocument` | Full document plus `revision`; the authored source of truth |
+| `getWebDocument` | Document plus `revision`; the authored source of truth. Pass `rootId` (a pageId or frame id) to read one subtree and save tokens |
 | `getWebHTML` | Serialized DOM only; cheap for reviewing markup |
 | `getWebCSS` | Serialized stylesheets in cascade order |
 | `listAssets` | Uploaded image assets (use as `/api/asset/<id>`) |
 | `listPages` | Pages: `pageId`, name, size |
-| `listVersions` | History for Main or a branch |
+| `listVersions` | Saved versions (commits) of Main, or of a branch with `draftId` |
 | `listComments` | Comments pinned to elements: open by default, filter by `nodeId`, `status` (`open`, `resolved`, `all`); each carries the element's current tag, id, class, and text |
 | `finishWork` | Call once when the task in a design is done: removes your avatar and cursor from the editor straight away. Does not change the design |
 | `listAgents` | Optional: who you are, and every other agent present in the design (what it is doing, whether it is mid-call, the `nodeIds` it is touching). Every design tool result already ends with a note when another agent is present, and `listDesigns` lists the agents in each design |
@@ -62,7 +61,7 @@ your next `applyWebTransaction`.
 | Tool | Use |
 |---|---|
 | `getWebScreenshot` | Real PNG of the document, or one page via `rootId = pageId`, at a width and pixel ratio |
-| `exportDesign` | `html`, `png`, `jpg`, or `json` file payload |
+| `exportDesign` | `html`, `png`, `jpg`, or `json`; pass an absolute `path` to write the file and get only metadata back |
 
 ### Design and branch lifecycle
 
@@ -76,6 +75,7 @@ your next `applyWebTransaction`.
 | `proposeBranch` / `reopenBranch` | Freeze for review / make editable again |
 | `applyBranch` | Merge with exact revisions and conflict choices |
 | `closeBranch` | Discard without applying (`confirmed: true`) |
+| `commitVersion` | Save Main or a branch (`draftId`) as a named version; skipped when nothing changed |
 
 ## Create a new design
 
@@ -201,14 +201,17 @@ Do not pretend to inspect pixels.
 
 ## Export
 
-`exportDesign { designId, format, rootId?, width?, pixelRatio? }`:
+`exportDesign { designId, format, path?, rootId?, width?, pixelRatio? }`:
 
-- `html`: one self-contained page (all DOM and CSS), returned as text
-- `png` / `jpg`: base64 image
+- `html`: one self-contained page (all DOM and CSS)
+- `png` / `jpg`: a rendered image
 - `json`: the authored web document
 
-The result carries `filename`, `mimeType`, `encoding` (`utf8` or `base64`), and
-`data`. Exports are one-way: they never round-trip into the editor. Shader nodes
+To save a file, pass an absolute `path` (its folder must exist): the server
+writes it and returns only `filename`, `mimeType`, `bytes`, and `path`. This is
+the cheapest export. Without `path`, `html` and `json` come back as text in
+`data` (`encoding: "utf8"`), and `png` / `jpg` come back as an image block plus
+the metadata. Exports are one-way: they never round-trip into the editor. Shader nodes
 export as empty boxes in HTML and JSON, and as one still frame in PNG and JPG.
 
 ## Failure guide

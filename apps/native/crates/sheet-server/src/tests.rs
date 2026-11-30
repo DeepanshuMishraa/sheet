@@ -144,17 +144,81 @@ fn screenshots_and_image_exports_render_the_design() {
     let meta: Value = serde_json::from_str(r.pointer("/result/content/1/text").and_then(Value::as_str).unwrap_or("")).unwrap_or(Value::Null);
     assert_eq!((meta["width"].as_u64(), meta["height"].as_u64()), (Some(640), Some(400)));
 
-    let (jpg, err) = call(addr, &sid, "exportDesign", json!({ "designId": design, "format": "jpg" }));
-    assert!(!err, "{jpg}");
-    assert_eq!(jpg["filename"], json!("shot-me.jpg"));
-    assert_eq!(jpg["encoding"], json!("base64"));
-    assert_eq!(crate::base64_decode(jpg["data"].as_str().unwrap_or("")).unwrap_or_default()[..2], [0xFF, 0xD8]);
+    // Image exports come back as an image block, never as base64 text the model must read.
+    let (_, r) = post(addr, Some(&sid), &json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": { "name": "exportDesign", "arguments": { "designId": design, "format": "jpg" } } }));
+    assert_eq!(r.pointer("/result/content/0/type").and_then(Value::as_str), Some("image"), "{r}");
+    assert_eq!(r.pointer("/result/content/0/mimeType").and_then(Value::as_str), Some("image/jpeg"));
+    let jpg = r.pointer("/result/content/0/data").and_then(Value::as_str).and_then(crate::base64_decode).unwrap_or_default();
+    assert_eq!(jpg[..2], [0xFF, 0xD8]);
+    let meta: Value = serde_json::from_str(r.pointer("/result/content/1/text").and_then(Value::as_str).unwrap_or("")).unwrap_or(Value::Null);
+    assert_eq!(meta["filename"], json!("shot-me.jpg"));
 
     let (html, _) = call(addr, &sid, "exportDesign", json!({ "designId": design, "format": "html" }));
     assert_eq!((html["filename"].as_str(), html["encoding"].as_str()), (Some("shot-me.html"), Some("utf8")));
 
+    // With a path the file lands on disk and only its metadata comes back.
+    let out = dir.join("out.png");
+    let (saved, err) = call(addr, &sid, "exportDesign", json!({ "designId": design, "format": "png", "path": out.display().to_string() }));
+    assert!(!err && saved.get("data").is_none(), "{saved}");
+    assert_eq!(std::fs::read(&out).unwrap_or_default().get(1..4), Some(&b"PNG"[..]));
+    let (relative, err) = call(addr, &sid, "exportDesign", json!({ "designId": design, "format": "html", "path": "out.html" }));
+    assert!(err, "relative paths are refused ({relative})");
+
     let (missing, err) = call(addr, &sid, "getWebScreenshot", json!({ "designId": design, "rootId": "nope" }));
     assert!(err, "{missing}");
+}
+
+#[test]
+fn every_listed_tool_is_served() {
+    let tools: Value = serde_json::from_str(include_str!("tools.json")).unwrap_or(Value::Null);
+    let tools = tools.as_array().cloned().unwrap_or_default();
+    assert!(tools.len() > 30, "tools.json parses");
+    let db = sheet_db::Db::in_memory().unwrap_or_else(|e| panic!("db: {e}"));
+    let agent = crate::Agent { session: "s".into(), kind: crate::AgentKind::Other, name: "Agent".into() };
+    let presence = crate::Presence::default();
+    let ctx = crate::tools::Ctx { db: &db, agent: &agent, presence: &presence };
+    for tool in &tools {
+        let name = tool["name"].as_str().unwrap_or("");
+        assert!(tool["inputSchema"]["type"] == json!("object"), "{name} has an object schema");
+        if let Err(e) = ctx.call(name, &json!({})) {
+            assert!(!e.0.starts_with("There is no tool"), "{name} is listed but not served");
+        }
+    }
+}
+
+#[test]
+fn subtree_reads_and_branch_commits() {
+    let dir = std::env::temp_dir().join(sheet_model::new_id("sheet-test"));
+    let Ok(addr) = crate::spawn("127.0.0.1:0", dir.join("sheet.db"), crate::Presence::default()) else { panic!("server starts") };
+    let (sid, _) = post(addr, None, &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "clientInfo": { "name": "codex" } } }));
+    let (d, _) = call(addr, &sid, "createDesign", json!({ "name": "Parts" }));
+    let design = d["id"].as_str().unwrap_or("").to_owned();
+    let (a, _) = call(addr, &sid, "createFrame", json!({ "designId": design, "name": "A" }));
+    let (b, _) = call(addr, &sid, "createFrame", json!({ "designId": design, "name": "B" }));
+    let (a, b) = (a["frameId"].as_str().unwrap_or("").to_owned(), b["frameId"].as_str().unwrap_or("").to_owned());
+
+    let (part, err) = call(addr, &sid, "getWebDocument", json!({ "designId": design, "rootId": a }));
+    assert!(!err, "{part}");
+    assert_eq!(part["document"]["roots"], json!([a]));
+    assert!(part["document"]["nodes"].get(&a).is_some() && part["document"]["nodes"].get(&b).is_none());
+    let (_, err) = call(addr, &sid, "getWebDocument", json!({ "designId": design, "rootId": "missing" }));
+    assert!(err);
+
+    let (br, _) = call(addr, &sid, "createBranch", json!({ "designId": design, "name": "Try" }));
+    let draft = br["id"].as_str().unwrap_or("").to_owned();
+    let tx = json!({ "id": "t1", "label": "Tint", "operations": [{ "type": "node.patch", "id": a, "patch": { "kind": "element", "styles": { "background": "#123" } } }] });
+    let (_, err) = call(addr, &sid, "applyWebTransaction", json!({ "designId": design, "draftId": draft, "expectedRevision": 0, "transaction": tx }));
+    assert!(!err);
+    let (commit, err) = call(addr, &sid, "commitVersion", json!({ "designId": design, "draftId": draft, "message": "Tinted A" }));
+    assert!(!err && commit["committed"] == json!(true), "{commit}");
+    let (again, _) = call(addr, &sid, "commitVersion", json!({ "designId": design, "draftId": draft, "message": "Again" }));
+    assert_eq!(again["committed"], json!(false));
+    let (versions, err) = call(addr, &sid, "listVersions", json!({ "designId": design, "draftId": draft }));
+    assert!(!err, "{versions}");
+    assert_eq!(versions.as_array().map(|v| v.iter().map(|x| x["message"].clone()).collect::<Vec<_>>()), Some(vec![json!("Tinted A")]));
+    let (main, _) = call(addr, &sid, "listVersions", json!({ "designId": design }));
+    assert!(main.as_array().is_some_and(|v| v.iter().all(|x| x["message"] != json!("Tinted A"))), "{main}");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
