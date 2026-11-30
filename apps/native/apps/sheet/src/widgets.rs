@@ -210,46 +210,83 @@ pub fn modal(t: &Theme, key: &str, panel: El, dismiss: impl Fn(&mut App) + 'stat
         .child(floating(t, panel.key(key.to_owned()).radius(12.0).clip_rounded(12.0)).on_press(|_: &mut App| {}))
 }
 
-/// What a notice reports, which sets its mark.
+/// What a notice reports, which sets its mark and tint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Notice {
+    /// Something the person asked for happened ("Copied…", "Saved…").
+    Success,
+    /// Neither: a hint or a state.
     Info,
+    /// Something was refused or failed; the message says what to do.
     Error,
 }
 
 impl Notice {
-    /// Errors read as such from their wording ("not", "could not", "failed"): the editor's
-    /// status line carries both kinds as plain text.
+    /// The kind a status line reads as, from its wording: refusals and failures first (a
+    /// message that says what went wrong is never shown as a success), then completions,
+    /// else a plain note.
     pub fn of(message: &str) -> Notice {
-        let m = message.to_ascii_lowercase();
-        let failed = [" not ", "n't ", "could not", "failed", "error", "refused", "no hand-off"].iter().any(|w| m.contains(w));
-        if failed { Notice::Error } else { Notice::Info }
+        let m = format!(" {} ", message.to_ascii_lowercase());
+        let failed = [
+            " not ", "n't ", "cannot", "could not", "unable", "failed", "error", "refused", "invalid", "no such", "missing", "must ", "nothing was",
+            "left as it was", "too many", "limit", "already", "no hand-off", "is not a", "kept as typed", "only ", " instead",
+        ];
+        let done = ["copied", "saved", "created", "committed", "applied", "added", "exported", "renamed", "restored", "inserted", "uploaded", "deleted", "moved"];
+        if failed.iter().any(|w| m.contains(w)) {
+            Notice::Error
+        } else if done.iter().any(|w| m.contains(w)) {
+            Notice::Success
+        } else {
+            Notice::Info
+        }
     }
 }
 
-/// A notice that rises from the bottom of the canvas: a mark, the message (wrapping, up to
-/// 440 points wide but never wider than its container), and a dismiss button.
+/// A notice that rises from the bottom of the canvas: a raised card sized to its message
+/// (one line when it fits, wrapping up to 420 points), a tinted mark, and a dismiss button
+/// that stays beside the text, never across the canvas.
 pub fn toast(t: &Theme, key: &str, message: &str, notice: Notice, close: impl Fn(&mut App) + 'static) -> El {
     let (mark, tint) = match notice {
-        Notice::Info => ("check", t.success),
+        Notice::Success => ("check", t.success),
+        Notice::Info => ("info", t.ink),
         Notice::Error => ("info", t.destructive),
     };
-    // A small raised tile for the mark: tinted, edged and lit from above like the rest.
-    let [highlight, _, _] = elevation(t);
-    let badge = el().size(26.0, 26.0).radius(8.0).center().fill(tint.alpha(if t.dark { 0.18 } else { 0.12 }))
-        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: tint.alpha(0.18), inset: true })
+    let [highlight, contact, ambient] = elevation(t);
+    // The mark: a lit, tinted tile with an inner edge, like a key cap.
+    let badge = el().size(28.0, 28.0).radius(8.0).center().fill(tint.alpha(if t.dark { 0.20 } else { 0.11 }))
+        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: tint.alpha(if t.dark { 0.32 } else { 0.22 }), inset: true })
+        .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 0.0, spread: 0.0, color: Color::WHITE.alpha(if t.dark { 0.10 } else { 0.6 }), inset: true })
+        .child(icon(mark, 15.0, tint));
+    let close = pressable(t, el().size(26.0, 26.0).radius(7.0).center())
+        .key(format!("{key}/close"))
+        .label("Dismiss")
+        .help("Dismiss")
+        .child(icon("close", 11.0, t.muted_fg))
+        .on_press(close);
+    // An error carries a hairline of its tint around the card, so it reads at a glance.
+    let ring = match notice {
+        Notice::Error => tint.alpha(if t.dark { 0.38 } else { 0.24 }),
+        _ => t.edge,
+    };
+    row().key(key.to_owned())
+        .max_w(520.0)
+        .min_w(0.0)
+        .pl(10.0).pr(6.0).py(8.0).gap(10.0)
+        .radius(14.0)
+        .items_center()
+        .fill(t.float)
+        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: ring, inset: false })
         .box_shadow(highlight)
-        .child(icon(mark, 14.0, tint));
-    // The message keeps its natural width up to 380 points and wraps past it, so a short
-    // notice reads on one line instead of a word per line.
-    floating(t, row().key(key.to_owned()).min_h(44.0).pl(9.0).pr(6.0).py(6.0).gap(10.0).radius(12.0).items_center())
+        .box_shadow(contact)
+        .box_shadow(ambient)
+        // A deeper cast below than the other floating chrome: the toast sits above it.
+        .box_shadow(rune::Shadow { x: 0.0, y: 12.0, blur: 28.0, spread: -8.0, color: Color::BLACK.alpha(if t.dark { 0.55 } else { 0.18 }), inset: false })
         .animated_changes()
-        .transition(Transition::offset(0.0, 8.0).combined(Transition::scale(0.97)).combined(Transition::opacity()))
+        .transition(Transition::offset(0.0, 10.0).combined(Transition::scale(0.96)).combined(Transition::opacity()))
         .transition_motion(mo::ENTER, mo::EXIT)
         .child(badge)
-        .child(label(message.to_owned(), ty::SM, t.ink).wrap().max_w(380.0).py(4.0))
-        .child(el().w(1.0).h(18.0).fill(t.line))
-        .child(pressable(t, el().size(26.0, 26.0).radius(7.0).center()).key(format!("{key}/close")).label("Dismiss").help("Dismiss").child(icon("close", 11.0, t.muted_fg)).on_press(close))
+        .child(label(message.to_owned(), ty::SM, t.ink).wrap().max_w(420.0).min_w(0.0).shrink().py(3.0))
+        .child(close)
 }
 
 /// Where a slider drag is: still moving, or let go (with whether it was cancelled).

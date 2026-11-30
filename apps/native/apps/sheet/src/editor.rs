@@ -20,6 +20,9 @@ pub enum Gesture {
     Panning { pan_at_press: [f32; 2] },
     /// Moving a free-positioned box; `left`/`top` are its authored values at the press.
     Moving { id: NodeId, left: f32, top: f32, moved: [f32; 2] },
+    /// Moving a layer laid out in the flow: it reorders (or changes container) where it is
+    /// dropped, or with ⌥ held is placed freely. `drop` is the slot under the pointer now.
+    Reordering { id: NodeId, moved: [f32; 2], drop: Option<FlowDrop> },
     /// A drag that started on nothing movable: a no-op until release.
     Inert,
     /// Resizing from a handle. `handle` is -1, 0 or 1 per axis (left/none/right, top/none/bottom);
@@ -32,6 +35,22 @@ pub enum Gesture {
     Pen,
     /// A control (a slider) restyling `id` live from `base`; release saves `styles` once.
     Styling { id: NodeId, base: Rc<Document>, styles: BTreeMap<String, Option<String>> },
+}
+
+/// A flow layer's landing place: its new parent and order, and the drop line (page points).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlowDrop {
+    pub parent: NodeId,
+    pub order: f64,
+    pub line: [f32; 4],
+}
+
+/// The direction a container lays its children out in, for finding a drop slot.
+#[derive(Clone, Copy)]
+enum Flow {
+    Row,
+    Column,
+    Grid,
 }
 
 impl Gesture {
@@ -173,6 +192,11 @@ pub struct Editor {
     /// The design's custom properties for the Variables panel. Rebuilt with `rows`.
     pub variables: Rc<Vec<crate::variables::Variable>>,
     pub variables_open: bool,
+    /// The variables the selected layer (and its contents) use; `None` with nothing selected.
+    /// Kept in step with the selection and every relayout.
+    pub selection_vars: Option<Rc<Vec<crate::variables::Variable>>>,
+    /// Show every variable even while something is selected.
+    pub vars_all: bool,
     /// The Variables panel's open edit, if any, and its search field (open when `Some`).
     pub var_edit: Option<crate::variables::Edit>,
     pub var_search: Option<TextEdit>,
@@ -234,6 +258,44 @@ impl<'a> Drawn<'a> {
 pub struct Review {
     pub comparison: sheet_db::branches::Comparison,
     pub picks: BTreeMap<String, sheet_model::merge::Side>,
+}
+
+/// A database error as the person reads it in a toast: what happened and what to do, in
+/// sentences, without ids or operation names (those stay in the agent-facing message).
+pub fn say(e: &sheet_db::DbError) -> String {
+    use sheet_model::ApplyError as A;
+    let nothing = "Nothing was changed.";
+    match e {
+        sheet_db::DbError::Apply { source, .. } => match source {
+            A::Component { reason } => {
+                let mut s = sentences(reason);
+                s.push(' ');
+                s.push_str(nothing);
+                s
+            }
+            A::BoundToComponent { .. } => format!("That layer belongs to a component instance. Edit the component, or override it on this instance. {nothing}"),
+            A::BadParent { reason, .. } => format!("That layer can't go there: {reason}. {nothing}"),
+            A::TooManyNodes => format!("This design is at its {} layer limit. Delete some layers first. {nothing}", sheet_model::MAX_NODES),
+            _ => format!("The design changed under this edit, so it wasn't applied. Try it again. {nothing}"),
+        },
+        sheet_db::DbError::Branch { detail, .. } => format!("{} {nothing}", sentences(detail)),
+        other => other.to_string(),
+    }
+}
+
+/// `a; b` as `A. B.`: clauses joined by semicolons read as sentences.
+fn sentences(s: &str) -> String {
+    s.split(';')
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && *p != "the document was left as it was")
+        .map(|p| {
+            let mut c = p.chars();
+            let first = c.next().map(|f| f.to_uppercase().collect::<String>()).unwrap_or_default();
+            let body = format!("{first}{}", c.as_str());
+            if body.ends_with(['.', '!', '?']) { body } else { format!("{body}.") }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The Icons tab's filter.
@@ -496,6 +558,8 @@ impl Editor {
             in_instance: Rc::new(Default::default()),
             variables: Rc::new(Vec::new()),
             variables_open: true,
+            selection_vars: None,
+            vars_all: false,
             var_edit: None,
             var_search: None,
             icons_used: Rc::new(Vec::new()),
@@ -703,14 +767,14 @@ impl Editor {
 
     pub fn resolve_comment(&mut self, db: &Db, id: &str, resolved: bool) {
         if let Err(e) = db.set_comment_resolved(&self.design.id, id, resolved) {
-            self.status = Some(e.to_string());
+            self.status = Some(say(&e));
         }
         self.refresh_comments(db);
     }
 
     pub fn delete_comment(&mut self, db: &Db, id: &str) {
         if let Err(e) = db.delete_comment(&self.design.id, id) {
-            self.status = Some(e.to_string());
+            self.status = Some(say(&e));
         }
         self.refresh_comments(db);
     }
@@ -765,7 +829,7 @@ impl Editor {
 
     pub fn delete_asset(&mut self, db: &Db, id: &str) {
         if let Err(e) = db.delete_asset(id) {
-            self.status = Some(e.to_string());
+            self.status = Some(say(&e));
         }
         self.images.forget(&format!("/api/asset/{id}"));
         self.refresh_assets(db);
@@ -837,6 +901,12 @@ impl Editor {
         self.in_instance = Rc::new(self.doc.instances.values().flat_map(|i| std::iter::once(i.root_id.clone()).chain(i.bindings.keys().cloned())).collect());
         self.variables = Rc::new(crate::variables::Variable::collect(&self.doc));
         self.icons_used = Rc::new(self.icons_in_use());
+        self.sync_selection_vars();
+    }
+
+    /// Recomputes `selection_vars` from the styled tree the canvas already built.
+    pub fn sync_selection_vars(&mut self) {
+        self.selection_vars = self.selected.as_ref().map(|id| Rc::new(crate::variables::used_by(&self.variables, &self.doc, &self.index, &self.styled, id)));
     }
 
     /// Folds or unfolds a layer in the layers panel, and remembers it for the next open.
@@ -1016,6 +1086,22 @@ impl Editor {
         d
     }
 
+    /// Unfolds every layer above `id` in the layers panel (for this session; the remembered
+    /// folding is untouched) and returns its row there.
+    pub fn expand_to(&mut self, id: &str) -> Option<usize> {
+        let mut opened = false;
+        let mut cur = self.doc.nodes.get(id).and_then(Node::parent_id).map(str::to_owned);
+        while let Some(c) = cur {
+            opened |= self.collapsed.remove(&c);
+            cur = self.doc.nodes.get(&c).and_then(Node::parent_id).map(str::to_owned);
+        }
+        if opened {
+            self.rows = Rc::new(self.layer_rows());
+            self.rows_gen += 1;
+        }
+        self.rows.iter().position(|(r, _)| r == id)
+    }
+
     /// Selects `id`, switching to the page it is on first.
     pub fn reveal(&mut self, id: &str) {
         let mut top = id.to_owned();
@@ -1067,6 +1153,9 @@ impl Editor {
             }
             self.selected = id;
             self.sync_fields();
+            self.sync_selection_vars();
+            // A new selection shows its own variables again.
+            self.vars_all = false;
         }
     }
 
@@ -1223,7 +1312,7 @@ impl Editor {
                     self.reload(db);
                 }
                 Err(e) => {
-                    self.status = Some(e.to_string());
+                    self.status = Some(say(&e));
                     return None;
                 }
             }
@@ -1282,7 +1371,7 @@ impl Editor {
             }
             Ok(None) => false,
             Err(e) => {
-                self.status = Some(e.to_string());
+                self.status = Some(say(&e));
                 false
             }
         }
@@ -1342,7 +1431,7 @@ impl Editor {
         let comparison = match db.compare_draft(&self.design.id, &b.id) {
             Ok(c) => c,
             Err(e) => {
-                self.status = Some(e.to_string());
+                self.status = Some(say(&e));
                 return;
             }
         };
@@ -1560,6 +1649,50 @@ impl Editor {
         Some(self.doc.portable_node_html(root))
     }
 
+    /// Turns the instance the selection belongs to into ordinary layers that look exactly as
+    /// it does now (overrides included), in its place, as one undo step. The component itself
+    /// stays; this copy just stops following it, so its layers can be moved and restyled.
+    pub fn detach_instance(&mut self, db: &Db) {
+        let Some(sel) = self.selected.clone() else { return };
+        let inst = match self.doc.bound_index().get(&sel) {
+            Some(b) => self.doc.instances.get(&b.instance).cloned(),
+            None => self.doc.instance_rooted_at(&sel).cloned(),
+        };
+        let Some(inst) = inst else {
+            self.status = Some("Select a component instance to detach it.".into());
+            return;
+        };
+        let index = self.doc.index();
+        let mut ids = vec![inst.root_id.clone()];
+        ids.extend(self.doc.descendants(&index, &inst.root_id));
+        let fresh: std::collections::HashMap<String, String> =
+            ids.iter().map(|n| (n.clone(), sheet_model::new_id(if matches!(self.doc.nodes.get(n), Some(Node::Text(_))) { "text" } else { "element" }))).collect();
+        let mut ops = vec![Operation::InstanceDelete { id: inst.id.clone() }];
+        for n in &ids {
+            let Some(mut node) = self.doc.nodes.get(n).cloned() else { continue };
+            let is_root = *n == inst.root_id;
+            match &mut node {
+                Node::Element(e) => {
+                    e.id = fresh[n].clone();
+                    if !is_root {
+                        e.parent_id = e.parent_id.as_ref().map(|p| fresh.get(p).cloned().unwrap_or_else(|| p.clone()));
+                    }
+                }
+                Node::Text(t) => {
+                    t.id = fresh[n].clone();
+                    t.parent_id = t.parent_id.as_ref().map(|p| fresh.get(p).cloned().unwrap_or_else(|| p.clone()));
+                }
+            }
+            ops.push(Operation::NodeInsert { node });
+        }
+        let name = self.doc.components.get(&inst.component_id).map(|c| c.name.clone()).unwrap_or_else(|| "instance".into());
+        let root = fresh[&inst.root_id].clone();
+        self.transact(db, Transaction::new(format!("Detach {name}"), ops));
+        if self.doc.nodes.contains_key(&root) {
+            self.select(Some(root));
+        }
+    }
+
     /// Renames the component `component_edit` holds; a blank name leaves it as it was.
     pub fn rename_component(&mut self, db: &Db) {
         let Some((id, edit)) = self.component_edit.take() else { return };
@@ -1610,6 +1743,15 @@ impl Editor {
         }
     }
 
+    /// Sets variable `name` to `value` (a picked font or weight) as one undo step.
+    pub fn set_variable(&mut self, db: &Db, name: &str, value: &str) {
+        if self.doc.variables().get(name).map(String::as_str) == Some(value) {
+            return;
+        }
+        let planned = self.doc.variable_ops(&[(name.to_owned(), Some(value.to_owned()))].into_iter().collect());
+        self.change_variables(db, format!("Set --{name}"), planned);
+    }
+
     /// Removes variable `name` from every rule that declares it. Styles that still use it fall
     /// back as CSS does; undo brings it back.
     pub fn delete_variable(&mut self, db: &Db, name: &str) {
@@ -1640,6 +1782,140 @@ impl Editor {
             self.patch_styles(db, &root, at, "Place instance");
             self.select(Some(root));
         }
+    }
+
+    /// The deepest box at page point `p` outside `skip` (the dragged layer and its subtree).
+    fn hit_outside(&self, p: [f32; 2], skip: &std::collections::HashSet<NodeId>) -> Option<NodeId> {
+        fn walk(ed: &Editor, i: usize, p: [f32; 2], skip: &std::collections::HashSet<NodeId>, best: &mut Option<usize>) {
+            let b = &ed.layout.boxes[i];
+            let id = ed.styled.nodes[b.styled].node_id();
+            if id.is_some_and(|n| skip.contains(n)) {
+                return;
+            }
+            let [x, y, w, h] = b.rect;
+            let inside = p[0] >= x && p[0] <= x + w && p[1] >= y && p[1] <= y + h;
+            if ed.styled.nodes[b.styled].style.overflow_x != sheet_css::style::Overflow::Visible && !inside {
+                return;
+            }
+            if inside && !b.anonymous && i != 0 && id.is_some() {
+                *best = Some(i);
+            }
+            for &c in &b.children {
+                walk(ed, c, p, skip, best);
+            }
+        }
+        let mut best = None;
+        walk(self, 0, p, skip, &mut best);
+        self.styled.nodes[self.layout.boxes[best?].styled].node_id().map(str::to_owned)
+    }
+
+    /// Where dropping layer `id` (laid out in the flow, not free-positioned) at page point `p`
+    /// puts it: into the container under the pointer, at the slot the pointer is in along that
+    /// container's flow (flex direction, grid reading order, or top to bottom). `None` over
+    /// nothing it can go in, or where it already is.
+    pub fn plan_flow_drop(&self, id: &str, p: [f32; 2]) -> Option<FlowDrop> {
+        let index = self.index.clone();
+        let mut skip: std::collections::HashSet<NodeId> = self.doc.descendants(&index, id).into_iter().collect();
+        skip.insert(id.to_owned());
+        let target = self.hit_outside(p, &skip)?;
+        let holds = |n: &str| {
+            self.doc.element(n).is_some_and(|e| {
+                e.namespace == sheet_model::Namespace::Html
+                    && !matches!(e.tag.as_str(), "img" | "input" | "textarea" | "video" | "canvas" | "br" | "hr")
+                    && index.children(n).iter().any(|c| !skip.contains(c) && matches!(self.doc.nodes.get(c), Some(Node::Element(_))))
+            })
+        };
+        let parent = if holds(&target) { target } else { self.doc.nodes.get(&target)?.parent_id()?.to_owned() };
+        let bound = self.doc.bound_index();
+        if bound.contains_key(&parent) || self.doc.element(&parent).is_none() {
+            return None;
+        }
+        let style = &self.styled.nodes[*self.styled.by_id.get(&parent)?].style;
+        let flow = if style.display.is_grid() {
+            Flow::Grid
+        } else if style.display.is_flex() && matches!(style.flex_direction, sheet_css::style::FlexDirection::Row | sheet_css::style::FlexDirection::RowReverse) {
+            Flow::Row
+        } else {
+            Flow::Column
+        };
+        let rect = |n: &str| self.layout.by_node.get(n).map(|&i| self.layout.boxes[i].rect);
+        let kids: Vec<(NodeId, f64, [f32; 4])> = index
+            .children(&parent)
+            .iter()
+            .filter(|c| !skip.contains(*c))
+            .filter_map(|c| Some((c.clone(), self.doc.nodes.get(c)?.order(), rect(c)?)))
+            .collect();
+        let before = |r: &[f32; 4]| match flow {
+            Flow::Row => r[0] + r[2] / 2.0 < p[0],
+            Flow::Column => r[1] + r[3] / 2.0 < p[1],
+            Flow::Grid => r[1] + r[3] < p[1] || (r[1] <= p[1] && r[0] + r[2] / 2.0 < p[0]),
+        };
+        let k = kids.iter().take_while(|(_, _, r)| before(r)).count();
+        let order = match (k.checked_sub(1).and_then(|i| kids.get(i)), kids.get(k)) {
+            (Some(a), Some(b)) => (a.1 + b.1) / 2.0,
+            (Some(a), None) => a.1 + 1024.0,
+            (None, Some(b)) => b.1 - 1024.0,
+            (None, None) => 1024.0,
+        };
+        // Already there: same parent, between the same neighbours.
+        let node = self.doc.nodes.get(id)?;
+        if node.parent_id() == Some(parent.as_str()) {
+            let now = index.children(&parent).iter().filter(|c| *c != id).take_while(|c| self.doc.nodes.get(*c).is_some_and(|n| n.order() < node.order())).count();
+            if now == k {
+                return None;
+            }
+        }
+        // The drop line: the leading edge of the slot's next sibling, else after the last one,
+        // else along the top of the empty container.
+        let horizontal_line = !matches!(flow, Flow::Row);
+        let line = match (kids.get(k), k.checked_sub(1).and_then(|i| kids.get(i))) {
+            (Some((_, _, r)), _) if horizontal_line => [r[0], r[1] - 1.0, r[2], 2.0],
+            (Some((_, _, r)), _) => [r[0] - 1.0, r[1], 2.0, r[3]],
+            (None, Some((_, _, r))) if horizontal_line => [r[0], r[1] + r[3] - 1.0, r[2], 2.0],
+            (None, Some((_, _, r))) => [r[0] + r[2] - 1.0, r[1], 2.0, r[3]],
+            (None, None) => {
+                let r = rect(&parent)?;
+                [r[0], r[1], r[2], 2.0]
+            }
+        };
+        Some(FlowDrop { parent, order, line })
+    }
+
+    /// Moves flow layer `id` to `drop` as one undo step.
+    pub fn commit_flow_drop(&mut self, db: &Db, id: &str, drop: FlowDrop) {
+        if !self.editable(id) {
+            return;
+        }
+        self.transact(db, Transaction::new("Move layer", vec![Operation::NodeMove { id: id.to_owned(), parent_id: Some(drop.parent), order: drop.order }]));
+    }
+
+    /// Takes flow layer `id` out of the flow (⌥-drag): `position: absolute` where it was
+    /// dropped, `moved` page points from where it was laid out, measured from its containing
+    /// block (the nearest positioned ancestor).
+    pub fn commit_free_drop(&mut self, db: &Db, id: &str, moved: [f32; 2]) {
+        if !self.editable(id) {
+            return;
+        }
+        let Some(&b) = self.layout.by_node.get(id) else { return };
+        let [x, y, ..] = self.layout.boxes[b].rect;
+        let mut origin = [0.0, 0.0];
+        let mut cur = self.doc.nodes.get(id).and_then(Node::parent_id).map(str::to_owned);
+        while let Some(c) = cur {
+            let positioned = self.styled.by_id.get(&c).is_some_and(|&i| self.styled.nodes[i].style.position != sheet_css::style::Position::Static);
+            if positioned && self.page.as_deref() != Some(c.as_str()) {
+                if let Some(&cb) = self.layout.by_node.get(&c) {
+                    let r = self.layout.boxes[cb].rect;
+                    origin = [r[0], r[1]];
+                }
+                break;
+            }
+            cur = self.doc.nodes.get(&c).and_then(Node::parent_id).map(str::to_owned);
+        }
+        let mut styles = BTreeMap::new();
+        styles.insert("position".to_owned(), Some("absolute".to_owned()));
+        styles.insert("left".to_owned(), Some(fmt_px((x + moved[0] - origin[0]).round())));
+        styles.insert("top".to_owned(), Some(fmt_px((y + moved[1] - origin[1]).round())));
+        self.patch_styles(db, id, styles, "Place freely");
     }
 
     pub fn commit_move(&mut self, db: &Db, id: &str, left: f32, top: f32) {
@@ -2746,6 +3022,130 @@ mod tests {
         }
         ed.commit_canvas_text(&db);
         assert!(ed.status.as_deref().is_some_and(|s| s.contains("kept as typed")), "{:?}", ed.status);
+    }
+
+    #[test]
+    fn toasts_read_errors_as_errors_in_plain_words() {
+        use crate::widgets::Notice;
+        let e = sheet_db::DbError::Apply {
+            design: "design_2483344ac7f4c88a2e2472c0614431d9".into(),
+            source: sheet_model::ApplyError::Component { reason: "an instance cannot go inside another instance's content; edit that component's template instead".into() },
+        };
+        let said = say(&e);
+        assert_eq!(said, "An instance cannot go inside another instance's content. Edit that component's template instead. Nothing was changed.");
+        assert!(!said.contains("design_"), "no ids reach the person");
+        assert_eq!(Notice::of(&said), Notice::Error);
+        assert_eq!(Notice::of(&e.to_string()), Notice::Error, "the raw form is an error too");
+        assert_eq!(Notice::of("Copied the component's HTML."), Notice::Success);
+        assert_eq!(Notice::of("Select an element to make a component from it."), Notice::Info);
+        assert_eq!(Notice::of("This layer belongs to a component instance; edit the component instead."), Notice::Error, "a redirect is a refusal");
+    }
+
+    /// A frame laid out as a flex column holding three 50px boxes, `a`, `b`, `c`.
+    fn flow_frame(db: &Db, ed: &mut Editor) -> NodeId {
+        ed.add_frame(db, 400.0, 400.0, "Flow");
+        let frame = ed.selected.clone().unwrap_or_default();
+        let mut styles = BTreeMap::new();
+        styles.insert("display".to_owned(), Some("flex".to_owned()));
+        styles.insert("flex-direction".to_owned(), Some("column".to_owned()));
+        ed.patch_styles(db, &frame, styles, "Flow");
+        let kid = |id: &str, order: f64| {
+            Operation::NodeInsert {
+                node: Node::Element(sheet_model::ElementNode {
+                    id: id.into(),
+                    parent_id: Some(frame.clone()),
+                    order,
+                    namespace: sheet_model::Namespace::Html,
+                    tag: "div".into(),
+                    attributes: BTreeMap::new(),
+                    styles: [("height".to_owned(), "50px".to_owned()), ("width".to_owned(), "100px".to_owned())].into_iter().collect(),
+                }),
+            }
+        };
+        ed.transact(db, Transaction::new("Kids", vec![kid("a", 1.0), kid("b", 2.0), kid("c", 3.0)]));
+        frame
+    }
+
+    fn kids(ed: &Editor, parent: &str) -> Vec<String> {
+        ed.index.children(parent).to_vec()
+    }
+
+    #[test]
+    fn flow_layers_reorder_where_they_are_dropped() {
+        let (db, mut ed) = editor();
+        let frame = flow_frame(&db, &mut ed);
+        assert_eq!(kids(&ed, &frame), vec!["a", "b", "c"]);
+        assert!(ed.movable("a").is_none(), "a flow box is not free-positioned");
+        let c = ed.layout.boxes[ed.layout.by_node["c"]].rect;
+        // Below the middle of `c`: after it.
+        let drop = ed.plan_flow_drop("a", [c[0] + 10.0, c[1] + c[3] - 5.0]);
+        let Some(drop) = drop else { panic!("a slot below c") };
+        assert_eq!(drop.parent, frame);
+        ed.commit_flow_drop(&db, "a", drop);
+        assert_eq!(kids(&ed, &frame), vec!["b", "c", "a"]);
+        // Where it already is: nothing to do.
+        let a = ed.layout.boxes[ed.layout.by_node["a"]].rect;
+        assert!(ed.plan_flow_drop("a", [a[0] + 10.0, a[1] + a[3] - 5.0]).is_none());
+        ed.undo(&db);
+        assert_eq!(kids(&ed, &frame), vec!["a", "b", "c"], "one undo puts it back");
+
+        // ⌥-drag takes it out of the flow, where it was dropped, from the frame's corner.
+        let b = ed.layout.boxes[ed.layout.by_node["b"]].rect;
+        let f = ed.layout.boxes[ed.layout.by_node[&frame]].rect;
+        ed.commit_free_drop(&db, "b", [30.0, 40.0]);
+        assert_eq!(style(&ed, "b", "position").as_deref(), Some("absolute"));
+        assert_eq!(style(&ed, "b", "left"), Some(fmt_px((b[0] + 30.0 - f[0]).round())));
+        assert_eq!(style(&ed, "b", "top"), Some(fmt_px((b[1] + 40.0 - f[1]).round())));
+        assert!(ed.movable("b").is_some(), "now it drags freely");
+    }
+
+    #[test]
+    fn the_variables_panel_follows_the_selection() {
+        let (db, mut ed) = editor();
+        let frame = flow_frame(&db, &mut ed);
+        let vars = [("ink", Some("#111")), ("text", Some("var(--ink)")), ("gap", Some("8px")), ("font-sans", Some("Inter, sans-serif"))];
+        let ops = ed.doc.variable_ops(&vars.iter().map(|(k, v)| ((*k).to_owned(), v.map(str::to_owned))).collect()).unwrap_or_default();
+        ed.transact(&db, Transaction::new("Vars", ops));
+        let mut styles = BTreeMap::new();
+        styles.insert("color".to_owned(), Some("var(--text)".to_owned()));
+        ed.patch_styles(&db, "b", styles, "Tint");
+        let names = |ed: &Editor| ed.selection_vars.as_ref().map(|v| v.iter().map(|x| x.name.clone()).collect::<Vec<_>>());
+        ed.select(Some("b".into()));
+        assert_eq!(names(&ed), Some(vec!["ink".to_owned(), "text".to_owned()]), "var() chains reach the base token");
+        ed.select(Some("a".into()));
+        assert_eq!(names(&ed), Some(Vec::new()));
+        ed.select(Some(frame.clone()));
+        assert_eq!(names(&ed), Some(vec!["ink".to_owned(), "text".to_owned()]), "a container shows what is inside it");
+        ed.select(None);
+        assert_eq!(names(&ed), None, "nothing selected shows every variable");
+
+        // Picking an installed font replaces the first family and keeps the fallbacks.
+        ed.set_variable(&db, "font-sans", "\"Geist\", sans-serif");
+        assert_eq!(ed.doc.variables().get("font-sans").map(String::as_str), Some("\"Geist\", sans-serif"));
+    }
+
+    #[test]
+    fn a_detached_instance_is_ordinary_movable_layers() {
+        let (db, mut ed) = editor();
+        let frame = flow_frame(&db, &mut ed);
+        ed.select(Some(frame.clone()));
+        ed.define_component(&db);
+        let inst_root = ed.selected.clone().unwrap_or_default();
+        assert!(ed.in_instance.contains(&inst_root) && ed.doc.instances.len() == 1);
+        let inner = ed.index.children(&inst_root).first().cloned().unwrap_or_default();
+        assert!(ed.plan_flow_drop(&inner, [0.0, 0.0]).is_none() || ed.doc.bound_index().contains_key(&inner), "bound layers stay put");
+        ed.select(Some(inner));
+        ed.detach_instance(&db);
+        assert!(ed.doc.instances.is_empty(), "{:?}", ed.status);
+        assert_eq!(ed.doc.components.len(), 1, "the component stays");
+        let root = ed.selected.clone().unwrap_or_default();
+        assert!(!ed.in_instance.contains(&root));
+        assert_eq!(ed.index.children(&root).len(), 3, "its three boxes came along");
+        let first = ed.index.children(&root)[0].clone();
+        let last = ed.layout.boxes[ed.layout.by_node[&ed.index.children(&root)[2]]].rect;
+        assert!(ed.plan_flow_drop(&first, [last[0] + 5.0, last[1] + last[3] - 2.0]).is_some(), "and they reorder now");
+        ed.undo(&db);
+        assert_eq!(ed.doc.instances.len(), 1, "one undo makes it an instance again");
     }
 
     #[test]

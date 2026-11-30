@@ -57,6 +57,16 @@ fn cascade_vars_and_inheritance() {
 }
 
 #[test]
+fn each_node_records_the_variables_its_winning_declarations_use() {
+    let t = styled();
+    let names = |id: &str| t.nodes[t.by_id[id]].uses.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(names("card"), vec!["accent", "pad"]);
+    // `padding` from `.card > .btn` names `--missing` (its fallback applies).
+    assert_eq!(names("btn"), vec!["missing"]);
+    assert!(names("title").is_empty() && names("t").is_empty());
+}
+
+#[test]
 fn real_designs_style_without_panicking() {
     let path = std::env::var("SHEET_TEST_DB_DUMP").ok();
     let Some(path) = path else { return };

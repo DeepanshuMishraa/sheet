@@ -660,6 +660,7 @@ pub fn layer_menu(ed: &Editor, has_clipboard: bool, at: rune::PointerPress) -> M
         .item(Item::new("backward", "Send backward").keys("[").enabled(any))
         .separator()
         .item(Item::new("component", "Create component").icon("component").keys("mod+alt+k").enabled(any))
+        .item(Item::new("detach", "Detach instance").enabled(ed.selected.as_ref().is_some_and(|s| ed.in_instance.contains(s))))
         .item(Item::new("comment", "Comment").icon("comment").enabled(any))
         .separator()
         .item(Item::new("delete", "Delete").icon("trash").keys("⌫").enabled(any).destructive())
@@ -697,6 +698,7 @@ impl App {
             "forward" => self.with_editor(|e, db| e.restack(db, true)),
             "backward" => self.with_editor(|e, db| e.restack(db, false)),
             "component" => self.with_editor(|e, db| e.define_component(db)),
+            "detach" => self.with_editor(|e, db| e.detach_instance(db)),
             "comment" => self.with_editor(|e, db| e.set_right(db, RightTab::Comments)),
             "delete" => self.with_editor(|e, db| e.delete_selected(db)),
             _ => {}
@@ -992,6 +994,12 @@ fn overlay(t: &Theme, ed: &Editor) -> El {
                 })),
         );
     }
+    // Where a dragged flow layer will land: a line in the gap it will take.
+    if let Gesture::Reordering { drop: Some(drop), .. } = &ed.gesture {
+        let [x, y, w, h] = drop.line;
+        let z = ed.zoom;
+        layer = layer.child(el().absolute(x * z, y * z).size((w * z).max(2.0), (h * z).max(2.0)).radius(1.0).fill(t.selection));
+    }
     if let Some(h) = &ed.hovered
         && ed.selected.as_ref() != Some(h)
         && let Some([x, y, w, hh]) = rect_of(h)
@@ -1254,10 +1262,34 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx) {
                 return;
             }
             ed.select(hit.clone());
-            ed.gesture = match hit.as_deref().and_then(|id| ed.movable(id).map(|(l, t)| (id.to_owned(), l, t))) {
-                Some((id, left, top)) => Gesture::Moving { id, left, top, moved: [0.0, 0.0] },
+            // The layers panel follows: unfold down to the layer and bring its row into view.
+            if let Some(row) = hit.as_deref().and_then(|id| ed.expand_to(id)) {
+                tx.scroll_to_y("layers", (row as f32 * LAYER_ROW - 3.0 * LAYER_ROW).max(0.0));
+            }
+            ed.gesture = match hit.as_deref() {
+                Some(id) => match ed.movable(id) {
+                    Some((left, top)) => Gesture::Moving { id: id.to_owned(), left, top, moved: [0.0, 0.0] },
+                    // Laid out in the flow: drag to reorder (⌥ to place freely). Pages and
+                    // content bound to a component instance stay put.
+                    None if matches!(ed.doc.nodes.get(id), Some(Node::Element(_))) && ed.page.as_deref() != Some(id) && !ed.doc.bound_index().contains_key(id) => {
+                        Gesture::Reordering { id: id.to_owned(), moved: [0.0, 0.0], drop: None }
+                    }
+                    None => Gesture::Inert,
+                },
                 None => Gesture::Inert,
             };
+        }
+        Phase::Move if matches!(ed.gesture, Gesture::Reordering { .. }) => {
+            let moved = [d.dx / ed.zoom, d.dy / ed.zoom];
+            let free = tx.mods().alt;
+            let id = match &ed.gesture {
+                Gesture::Reordering { id, .. } => id.clone(),
+                _ => return,
+            };
+            let plan = if free { None } else { ed.plan_flow_drop(&id, at) };
+            ed.gesture = Gesture::Reordering { id, moved, drop: plan };
+            ed.drag_live.set(moved);
+            ed.drag_screen.set([d.dx, d.dy]);
         }
         Phase::Move => match &mut ed.gesture {
             Gesture::Drawing { now, .. } => *now = at,
@@ -1282,6 +1314,13 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx) {
             match gesture {
                 Gesture::Moving { id, left, top, moved } if !d.cancelled() && (moved[0].abs() > 0.01 || moved[1].abs() > 0.01) => {
                     ed.commit_move(db, &id, (left + moved[0]).round(), (top + moved[1]).round());
+                }
+                Gesture::Reordering { id, moved, drop } if !d.cancelled() && (moved[0].abs() > 2.0 || moved[1].abs() > 2.0) => {
+                    if tx.mods().alt {
+                        ed.commit_free_drop(db, &id, moved);
+                    } else if let Some(drop) = drop {
+                        ed.commit_flow_drop(db, &id, drop);
+                    }
                 }
                 Gesture::Drawing { start, now } if !d.cancelled() => ed.add_rect(db, drag_rect(start, now)),
                 _ => {}

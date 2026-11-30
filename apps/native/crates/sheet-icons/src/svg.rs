@@ -371,6 +371,42 @@ fn push_children(children: &[SvgElement], parent: &NodeId, out: &mut Vec<Node>) 
     }
 }
 
+/// Parsed markup's shapes flattened for a preview, as `preview` does for a placed icon.
+pub fn markup_preview(root: &SvgElement) -> (Vec<Shape>, (f32, f32)) {
+    fn walk(e: &SvgElement, inherited: &BTreeMap<String, String>, out: &mut Vec<Shape>) {
+        if matches!(e.tag.as_str(), "defs" | "clipPath" | "mask" | "linearGradient" | "radialGradient" | "symbol") {
+            return;
+        }
+        let mut here = inherited.clone();
+        for k in ["fill", "stroke", "stroke-width"] {
+            if let Some(v) = e.styles.get(k).or_else(|| e.attributes.get(k)) {
+                here.insert(k.to_owned(), v.clone());
+            }
+        }
+        if matches!(e.tag.as_str(), "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon") {
+            let mut attrs = e.attributes.clone();
+            for (k, v) in &here {
+                attrs.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            attrs.entry("fill".into()).or_insert_with(|| "currentColor".into());
+            out.push((e.tag.clone(), attrs));
+        }
+        for c in &e.children {
+            walk(c, &here, out);
+        }
+    }
+    let vb: Vec<f32> = root.attributes.get("viewBox").map(|v| v.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
+    let size = if vb.len() == 4 && vb[2] > 0.0 && vb[3] > 0.0 {
+        (vb[2], vb[3])
+    } else {
+        let n = |k: &str| root.attributes.get(k).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok()).filter(|v| *v > 0.0);
+        (n("width").unwrap_or(24.0), n("height").unwrap_or(24.0))
+    };
+    let mut out = Vec::new();
+    walk(root, &BTreeMap::new(), &mut out);
+    (out, size)
+}
+
 /// A custom icon's shapes flattened for a small monochrome preview, with the fill and stroke
 /// they inherit from their groups, and its viewBox size.
 pub fn preview(doc: &Document, svg: &str) -> (Vec<Shape>, (f32, f32)) {

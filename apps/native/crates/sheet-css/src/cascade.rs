@@ -25,6 +25,22 @@ pub struct Styled {
     pub children: Vec<usize>,
     pub style: ComputedStyle,
     pub attributes: BTreeMap<String, String>,
+    /// The custom properties (without `--`) this node's winning declarations name in
+    /// `var()`, sorted; empty for most nodes, so it costs no allocation.
+    pub uses: Vec<Rc<str>>,
+}
+
+/// The variable names `var(--name…)` references in `value`, without `--`.
+fn var_refs<'v>(value: &'v str, out: &mut Vec<&'v str>) {
+    let mut rest = value;
+    while let Some(at) = rest.find("var(--") {
+        let after = &rest[at + 6..];
+        let end = after.find(|c: char| c == ')' || c == ',' || c.is_whitespace()).unwrap_or(after.len());
+        if end > 0 {
+            out.push(&after[..end]);
+        }
+        rest = &after[end..];
+    }
 }
 
 impl Styled {
@@ -318,7 +334,7 @@ impl StyledTree {
             let (node, parent) = order[i];
             let parent_style = parent.map(|p| nodes[p].style.clone()).unwrap_or_else(ComputedStyle::root);
             let parent_vars = parent.map(|p| vars[p].clone()).unwrap_or_default();
-            let (source, attributes, style, own_vars) = match node {
+            let (source, attributes, style, own_vars, uses) = match node {
                 None | Some(Node::Element(_)) => {
                     let el = El { shape: &shape, i };
                     // (important, origin, specificity, order) → later wins.
@@ -360,6 +376,22 @@ impl StyledTree {
                     }
                     let own_vars = if has_custom { Rc::new(own) } else { parent_vars.clone() };
 
+                    // The winning value of each property (decls are sorted, later wins), for
+                    // the variables this node uses.
+                    let mut winners: HashMap<&str, &str> = HashMap::new();
+                    for (_, k, v) in &decls {
+                        if !k.starts_with("--") {
+                            winners.insert(k, v);
+                        }
+                    }
+                    let mut refs: Vec<&str> = Vec::new();
+                    for v in winners.values().filter(|v| v.contains("var(")) {
+                        var_refs(v, &mut refs);
+                    }
+                    refs.sort_unstable();
+                    refs.dedup();
+                    let uses: Vec<Rc<str>> = refs.into_iter().map(Rc::from).collect();
+
                     let mut declared: BTreeMap<String, String> = BTreeMap::new();
                     for (_, k, v) in &decls {
                         if k.starts_with("--") {
@@ -384,12 +416,12 @@ impl StyledTree {
                             (Source::Scope, BTreeMap::new())
                         }
                     };
-                    (source, attributes, style, own_vars)
+                    (source, attributes, style, own_vars, uses)
                 }
                 Some(Node::Text(t)) => {
                     let mut style = parent_style.inherit();
                     style.display = crate::style::Display::Inline;
-                    (Source::Text { id: t.id.clone(), text: t.text.clone() }, BTreeMap::new(), style, parent_vars.clone())
+                    (Source::Text { id: t.id.clone(), text: t.text.clone() }, BTreeMap::new(), style, parent_vars.clone(), Vec::new())
                 }
             };
             if let Some(id) = match &source {
@@ -399,7 +431,7 @@ impl StyledTree {
                 by_id.insert(id, i);
             }
             vars.push(own_vars);
-            nodes.push(Styled { source, parent, children: children_of[i].clone(), style, attributes });
+            nodes.push(Styled { source, parent, children: children_of[i].clone(), style, attributes, uses });
         }
         StyledTree { nodes, by_id }
     }

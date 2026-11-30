@@ -139,18 +139,27 @@ fn fold_head(t: &Theme, key: &str, title: &str, count: Option<usize>, open: bool
 
 /// A one-line field for the panels' inline edits, focused when it appears.
 fn inline_field(t: &Theme, key: &str, edit: &rune::TextEdit, mono: bool, placeholder: &str, access: fn(&mut Editor) -> Option<&mut rune::TextEdit>, submit: impl Fn(&mut App, &mut Tx) + 'static) -> El {
-    field_input(
-        t,
-        text_input(edit, if mono { ty::MONO_SM } else { ty::SM })
-            .key(key.to_owned())
-            .autofocus()
-            .w_full()
-            .color(t.ink)
-            .placeholder(placeholder.to_owned(), t.muted_fg)
-            .on_edit(move |s: &mut App| s.editor_edit(access))
-            .on_submit(submit),
-        key,
-    )
+    field_input(t, inline_input(t, edit, key, mono, placeholder, access).on_submit(submit), key)
+}
+
+/// One line that never wraps, so a long value scrolls inside the field instead of spilling
+/// over the panel.
+fn inline_input(t: &Theme, edit: &rune::TextEdit, key: &str, mono: bool, placeholder: &str, access: fn(&mut Editor) -> Option<&mut rune::TextEdit>) -> El {
+    text_input(edit, if mono { ty::MONO_SM } else { ty::SM })
+        .single_line()
+        .key(key.to_owned())
+        .autofocus()
+        .w_full()
+        .color(t.ink)
+        .placeholder(placeholder.to_owned(), t.muted_fg)
+        .on_edit(move |s: &mut App| s.editor_edit(access))
+}
+
+/// An inline edit of an existing variable: Return saves, and so does clicking away, so a
+/// field never stays open over the list.
+fn variable_field(t: &Theme, key: &str, edit: &rune::TextEdit, mono: bool, access: fn(&mut Editor) -> Option<&mut rune::TextEdit>) -> El {
+    let save = |s: &mut App, _tx: &mut Tx| s.with_editor(|e, db| e.commit_variable(db));
+    field_input(t, inline_input(t, edit, key, mono, "", access).on_submit(save).on_focus_lost(save), key)
 }
 
 fn var_value(e: &mut Editor) -> Option<&mut rune::TextEdit> {
@@ -179,6 +188,46 @@ fn var_new_value(e: &mut Editor) -> Option<&mut rune::TextEdit> {
 }
 fn var_search(e: &mut Editor) -> Option<&mut rune::TextEdit> {
     e.var_search.as_mut()
+}
+
+/// The installed font families for a font variable. Picking one replaces the stack's first
+/// family and keeps its fallbacks; every `var()` user restyles on the canvas at once.
+fn font_variable_menu(name: &str, value: &str) -> Menu {
+    let (name, value) = (name.to_owned(), value.to_owned());
+    let current = value.split(',').next().unwrap_or("").trim().trim_matches(['"', '\'']).to_owned();
+    let families = rune::text::installed_families();
+    let mut m = Menu::new(format!("var/show/{name}").as_str(), move |s: &mut App, family: &str, _: &mut Tx| {
+        let rest: Vec<&str> = value.split(',').skip(1).map(str::trim).filter(|f| !f.is_empty()).collect();
+        let fallback = if rest.is_empty() {
+            let mono = rune::text::installed_families().iter().any(|f| f.name() == family && f.monospace());
+            vec![if mono { "monospace" } else { "sans-serif" }]
+        } else {
+            rest
+        };
+        let css = std::iter::once(format!("\"{family}\"")).chain(fallback.into_iter().map(str::to_owned)).collect::<Vec<_>>().join(", ");
+        let name = name.clone();
+        s.with_editor(move |e, db| e.set_variable(db, &name, &css));
+    });
+    if families.is_empty() {
+        m = m.item(Item::new("none", "No installed fonts were found").enabled(false));
+    }
+    for f in families {
+        m = m.item(Item::new(f.name(), f.name()).checked(f.name().eq_ignore_ascii_case(&current)));
+    }
+    m
+}
+
+/// The weight stops for a font-weight variable.
+fn weight_variable_menu(name: &str, value: &str) -> Menu {
+    let (name, current) = (name.to_owned(), value.trim().to_owned());
+    let mut m = Menu::new(format!("var/show/{name}").as_str(), move |s: &mut App, picked: &str, _: &mut Tx| {
+        let (name, picked) = (name.clone(), picked.to_owned());
+        s.with_editor(move |e, db| e.set_variable(db, &name, &picked));
+    });
+    for (w, label) in [("100", "Thin"), ("200", "Extra light"), ("300", "Light"), ("400", "Regular"), ("500", "Medium"), ("600", "Semibold"), ("700", "Bold"), ("800", "Extra bold"), ("900", "Black")] {
+        m = m.item(Item::new(w, format!("{w}  {label}")).checked(current == w));
+    }
+    m
 }
 
 /// A variable's right-click menu: edit, rename, copy its `var()`, delete.
@@ -227,7 +276,10 @@ fn variables(t: &Theme, ed: &Editor) -> El {
         }
         tx.focus("var/new/name", false);
     });
-    let head = fold_head(t, "variables", "Variables", Some(ed.variables.len()), open, |s: &mut App| {
+    // With a layer selected, the panel lists what that layer (and what is inside it) uses.
+    let scoped = ed.selection_vars.as_ref().filter(|_| !ed.vars_all);
+    let pool: &[crate::variables::Variable] = scoped.map_or(ed.variables.as_slice(), |v| v.as_slice());
+    let head = fold_head(t, "variables", "Variables", Some(pool.len()), open, |s: &mut App| {
         if let Some(e) = s.editor_mut() {
             e.variables_open = !e.variables_open;
         }
@@ -235,6 +287,24 @@ fn variables(t: &Theme, ed: &Editor) -> El {
     let mut c = col().w_full().px(12.0).pt(6.0).pb(if open { 12.0 } else { 6.0 }).gap(2.0).border_sides([0.0, 0.0, 1.0, 0.0], t.line).child(head);
     if !open {
         return c;
+    }
+    if let (Some(sel), Some(used)) = (&ed.selected, &ed.selection_vars) {
+        let (text, toggle) = if ed.vars_all {
+            (format!("All {} in the design", ed.variables.len()), "Selection")
+        } else {
+            (format!("Used by {} · {} of {}", ed.doc.layer_name(sel), used.len(), ed.variables.len()), "Show all")
+        };
+        c = c.child(
+            row().w_full().h(24.0).gap(6.0).items_center()
+                .child(label(text, ty::XS, t.muted_fg).truncate().grow(1.0).min_w(0.0))
+                .child(row().key("var/scope").h(22.0).px(6.0).radius(5.0).items_center().hover(t.hover).focusable(true)
+                    .child(label(toggle, ty::XS, t.ink))
+                    .on_press(|s: &mut App| {
+                        if let Some(e) = s.editor_mut() {
+                            e.vars_all = !e.vars_all;
+                        }
+                    })),
+        );
     }
     if let Some(q) = &ed.var_search {
         c = c.child(el().w_full().pb(4.0).child(inline_field(t, "var/search", q, false, "Search by name or value", var_search, |_s: &mut App, _tx: &mut Tx| {})));
@@ -254,9 +324,15 @@ fn variables(t: &Theme, ed: &Editor) -> El {
         );
     }
     let query = ed.var_search.as_ref().map(|q| q.text.clone()).unwrap_or_default();
-    let shown: Vec<&crate::variables::Variable> = ed.variables.iter().filter(|v| v.matches(&query)).collect();
+    let shown: Vec<&crate::variables::Variable> = pool.iter().filter(|v| v.matches(&query)).collect();
     if shown.is_empty() {
-        let note = if ed.variables.is_empty() { "No variables yet. Press + to add a colour, size or font the whole design can share." } else { "No variable matches the search." };
+        let note = if ed.variables.is_empty() {
+            "No variables yet. Press + to add a colour, size or font the whole design can share."
+        } else if !query.trim().is_empty() {
+            "No variable matches the search."
+        } else {
+            "This layer uses no variables. Its values are written in directly."
+        };
         c = c.child(label(note, ty::XS, t.muted_fg).wrap().w_full().py(4.0));
     }
     let mut group = None;
@@ -285,7 +361,7 @@ fn variables(t: &Theme, ed: &Editor) -> El {
         };
         let name_cell = match &ed.var_edit {
             Some(VarEdit::Name { name, field }) if *name == v.name => {
-                el().grow(1.0).min_w(0.0).child(inline_field(t, &format!("var/name/{}", v.name), field, false, "Name", var_name, |s: &mut App, _tx: &mut Tx| s.with_editor(|e, db| e.commit_variable(db))))
+                el().grow(1.0).min_w(0.0).child(variable_field(t, &format!("var/name/{}", v.name), field, false, var_name))
             }
             _ => {
                 let (n, n2) = (v.name.clone(), v.name.clone());
@@ -298,19 +374,22 @@ fn variables(t: &Theme, ed: &Editor) -> El {
             }
         };
         let value_cell = match &ed.var_edit {
-            Some(VarEdit::Value { name, field }) if *name == v.name => {
-                el().w(150.0).child(inline_field(t, &format!("var/value/{}", v.name), field, true, "Value", var_value, |s: &mut App, _tx: &mut Tx| s.with_editor(|e, db| e.commit_variable(db))))
-            }
+            Some(VarEdit::Value { name, field }) if *name == v.name => el().w(150.0).child(variable_field(t, &format!("var/value/{}", v.name), field, true, var_value)),
             _ => {
-                let (n, raw) = (v.name.clone(), v.value.clone());
-                row().key(format!("var/show/{}", v.name)).h(24.0).px(4.0).radius(4.0).items_center().hover(t.hover).cursor(Cursor::Text)
-                    .child(label(v.display(), ty::MONO_SM, t.muted_fg).truncate().max_w(140.0))
-                    .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                let (n, raw, kind) = (v.name.clone(), v.value.clone(), v.kind);
+                let cell = row().key(format!("var/show/{}", v.name)).h(24.0).px(4.0).gap(4.0).radius(4.0).items_center().hover(t.hover).focusable(true)
+                    .child(label(v.display(), ty::MONO_SM, t.muted_fg).truncate().max_w(140.0));
+                match kind {
+                    // Fonts pick from the installed families; weights from the named stops.
+                    crate::variables::Kind::FontFamily => cell.child(icon("chevron-down", 10.0, t.muted_fg)).on_press(move |s: &mut App| s.open_menu(font_variable_menu(&n, &raw))),
+                    crate::variables::Kind::FontWeight => cell.child(icon("chevron-down", 10.0, t.muted_fg)).on_press(move |s: &mut App| s.open_menu(weight_variable_menu(&n, &raw))),
+                    _ => cell.cursor(Cursor::Text).on_press_tx(move |s: &mut App, tx: &mut Tx| {
                         if let Some(e) = s.editor_mut() {
                             e.var_edit = Some(VarEdit::Value { name: n.clone(), field: rune::TextEdit::new(raw.clone()) });
                         }
                         tx.focus(&format!("var/value/{n}"), false);
-                    })
+                    }),
+                }
             }
         };
         let (menu_name, menu_value) = (v.name.clone(), v.value.clone());
@@ -336,23 +415,50 @@ fn svg_icon_name(e: &mut Editor) -> Option<&mut rune::TextEdit> {
 /// The "Create from SVG code" form: a name and a code box; Create parses the markup and
 /// places the icon, or says what in it was refused.
 fn svg_draft(t: &Theme, d: &crate::editor::SvgDraft) -> El {
+    // A code area: Return breaks the line as an editor does, ⌘Return creates the icon.
     let code = rune::auto_grow(
         text_input(&d.code, ty::MONO_XS)
             .key("svg/code")
             .autofocus()
             .w_full()
             .color(t.ink)
-            .placeholder("<svg viewBox=\"0 0 24 24\">…</svg>", t.muted_fg)
+            .placeholder("<svg viewBox=\"0 0 24 24\">\n  <path d=\"…\" />\n</svg>", t.muted_fg)
             .on_edit(|s: &mut App| s.editor_edit(svg_code))
-            .on_submit(|s: &mut App, _tx: &mut Tx| s.with_editor(|e, db| e.create_svg_icon(db))),
-        5,
+            .on_submit(|s: &mut App, tx: &mut Tx| {
+                if tx.mods().cmd {
+                    s.with_editor(|e, db| e.create_svg_icon(db));
+                } else {
+                    s.editor_edit(svg_code).insert("\n");
+                }
+            }),
         12,
+        24,
     );
-    col().w_full().gap(6.0).py(6.0)
-        .child(label("Paste SVG code. Shapes, groups and gradients become an editable icon; scripts and links are left out.", ty::XS, t.muted_fg).wrap().w_full())
+    // The header reads the markup as it is typed: a live preview, or what is wrong with it.
+    let text = d.code.text.trim();
+    let (status, preview) = if text.is_empty() {
+        ("Paste or type an <svg> element".to_owned(), None)
+    } else {
+        match sheet_icons::svg::parse(text) {
+            Ok(root) => {
+                let (shapes, vb) = sheet_icons::svg::markup_preview(&root);
+                (format!("{} shape{} · ready", shapes.len(), if shapes.len() == 1 { "" } else { "s" }), Some(sheet_render::icon_el_in(&shapes, vb, 16.0, 1.5, t.ink)))
+            }
+            Err(e) => (e.to_string().split(". ").next().unwrap_or("").to_owned(), None),
+        }
+    };
+    let ok = preview.is_some();
+    let head = row().w_full().h(30.0).px(10.0).gap(8.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line)
+        .child(label("SVG", ty::MONO_XS, t.muted_fg))
+        .child(label(status, ty::XS, if ok || text.is_empty() { t.muted_fg } else { t.destructive }).truncate().grow(1.0).min_w(0.0))
+        .child(el().size(22.0, 22.0).radius(5.0).center().fill(t.surface).border(1.0, t.line).child(preview.unwrap_or_else(el)));
+    let area = col().key("svg/code/well").w_full().radius(8.0).fill(t.well).border(1.0, t.line).clip_rounded(8.0)
+        .child(head)
+        .child(el().w_full().px(10.0).py(8.0).cursor(Cursor::Text).child(code));
+    col().w_full().gap(8.0).py(6.0)
         .child(inline_field(t, "svg/name", &d.name, false, "Icon name (optional)", svg_icon_name, |_s: &mut App, tx: &mut Tx| tx.focus("svg/code", false)))
-        // Its own well: `field_input` is one line tall, and the code box grows to 12 lines.
-        .child(col().key("svg/code/well").w_full().px(8.0).py(6.0).radius(6.0).fill(t.well).border(1.0, t.line).child(code))
+        .child(area)
+        .child(label("Shapes, groups and gradients become an editable icon; scripts and links are left out. ⌘Return creates it.", ty::XS, t.muted_fg).wrap().w_full())
         .child(row().gap(6.0)
             .child(crate::widgets::primary(t, "svg/create", "Create icon").on_press(|s: &mut App| s.with_editor(|e, db| e.create_svg_icon(db))))
             .child(ghost(t, "svg/cancel", "Cancel").on_press(|s: &mut App| {
@@ -495,7 +601,14 @@ fn component(t: &Theme, ed: &Editor, id: &str) -> Option<El> {
     if is_root {
         actions = actions.child(ghost(t, "instance/delete", "Delete instance").on_press(|s: &mut App| s.with_editor(|e, db| e.delete_selected(db))));
     }
-    let note = if overridden { "This layer overrides the component." } else if is_root { "Edits here override this instance only." } else { "Follows the component. Edits override it here." };
+    actions = actions.child(ghost(t, "instance/detach", "Detach").help("Turn this instance into ordinary layers you can move and restyle freely").on_press(|s: &mut App| s.with_editor(|e, db| e.detach_instance(db))));
+    let note = if overridden {
+        "This layer overrides the component."
+    } else if is_root {
+        "Edits here override this instance only. Detach it to move its layers freely."
+    } else {
+        "Follows the component. Edits override it here; detach to rearrange it."
+    };
     Some(section(t, "Component", true, None, Some(col().w_full().gap(6.0)
         .child(row().gap(6.0).items_center().child(icon("component", 14.0, t.ink)).child(label(format!("Instance of {name}"), ty::SM, t.ink)))
         .child(label(note, ty::XS, t.muted_fg).wrap().w_full())

@@ -741,9 +741,30 @@ fn scene_dark(s: &mut App) {
     s.theme_choice = ThemeChoice::Dark;
 }
 
+/// A long error toast over the inspector in light, with a deep layer selected so the
+/// Variables panel lists what it uses; `toast-dark` is the same in dark.
+fn scene_toast(s: &mut App) {
+    s.theme_choice = ThemeChoice::Light;
+    scene_inspector(s);
+    if let Some(e) = s.editor_mut() {
+        // The deepest layer that uses a variable, so the panel shows its scoped list.
+        let pick = e.styled.nodes.iter().rev().find(|n| !n.uses.is_empty()).and_then(|n| n.node_id().map(str::to_owned));
+        if let Some(id) = pick {
+            e.select(Some(id.clone()));
+            e.expand_to(&id);
+        }
+        e.status = Some("An instance cannot go inside another instance's content. Edit that component's template instead. Nothing was changed.".into());
+    }
+}
+
+fn scene_toast_dark(s: &mut App) {
+    scene_toast(s);
+    s.theme_choice = ThemeChoice::Dark;
+}
+
 fn main() {
     let spec = AppSpec::<App> {
-        scenes: &[("editor", scene_editor), ("inspector", scene_inspector), ("inspector-text", scene_inspector_text), ("component", scene_component), ("panels", scene_panels), ("dark", scene_dark), ("settings", scene_settings)],
+        scenes: &[("editor", scene_editor), ("inspector", scene_inspector), ("inspector-text", scene_inspector_text), ("component", scene_component), ("panels", scene_panels), ("toast", scene_toast), ("toast-dark", scene_toast_dark), ("dark", scene_dark), ("settings", scene_settings)],
         min_size: Some((960.0, 620.0)),
         on_key: Some(on_key),
         poll: Some(poll),

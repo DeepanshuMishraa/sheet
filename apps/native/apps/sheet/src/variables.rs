@@ -72,6 +72,34 @@ impl Variable {
     }
 }
 
+/// The variables layer `root` and everything inside it use (as the cascade recorded them in
+/// `styled`), following `var()` chains to the tokens they lean on, in panel order.
+pub fn used_by(all: &[Variable], doc: &Document, index: &sheet_model::Index, styled: &sheet_css::cascade::StyledTree, root: &str) -> Vec<Variable> {
+    let mut ids = vec![root.to_owned()];
+    ids.extend(doc.descendants(index, root));
+    let mut names: std::collections::HashSet<String> = ids
+        .iter()
+        .filter_map(|id| styled.by_id.get(id))
+        .flat_map(|&i| styled.nodes[i].uses.iter().map(|s| s.to_string()))
+        .collect();
+    // `--text: var(--ink)` used means `--ink` is used too.
+    let values: std::collections::HashMap<&str, &str> = all.iter().map(|v| (v.name.as_str(), v.value.as_str())).collect();
+    let mut todo: Vec<String> = names.iter().cloned().collect();
+    while let Some(n) = todo.pop() {
+        let Some(v) = values.get(n.as_str()) else { continue };
+        let mut rest = *v;
+        while let Some(at) = rest.find("var(--") {
+            let after = &rest[at + 6..];
+            let end = after.find(|c: char| c == ')' || c == ',' || c.is_whitespace()).unwrap_or(after.len());
+            if names.insert(after[..end].to_owned()) {
+                todo.push(after[..end].to_owned());
+            }
+            rest = &after[end..];
+        }
+    }
+    all.iter().filter(|v| names.contains(&v.name)).cloned().collect()
+}
+
 /// What the Variables panel is editing: one variable's value, one's name, or a new one.
 pub enum Edit {
     Value { name: String, field: rune::TextEdit },
