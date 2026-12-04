@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde_json::{Value, json};
 use sheet_db::now_ms;
 use sheet_layout::Layout;
-use sheet_model::code::Styling;
+use sheet_model::code::{Lang, Styling};
 use sheet_model::html::Target;
 use sheet_model::{Document, Node, NodeId, Operation, Override, PropKind, PropValue};
 
@@ -300,7 +300,12 @@ impl Ctx<'_> {
             "tailwind" => Styling::Tailwind,
             other => return Err(ToolError(format!("`format` must be react or tailwind, not \"{other}\". Nothing was exported."))),
         };
-        let code = doc.to_react(opt_str(args, "rootId"), styling).map_err(ToolError)?;
+        let lang = match opt_str(args, "language").unwrap_or("tsx") {
+            "tsx" => Lang::Tsx,
+            "jsx" => Lang::Jsx,
+            other => return Err(ToolError(format!("`language` must be tsx or jsx, not \"{other}\". Nothing was exported."))),
+        };
+        let code = doc.to_react(opt_str(args, "rootId"), styling, lang).map_err(ToolError)?;
         if let Some(raw) = opt_str(args, "path") {
             let path = std::path::PathBuf::from(raw);
             if !path.is_absolute() || !path.parent().is_some_and(std::path::Path::is_dir) {

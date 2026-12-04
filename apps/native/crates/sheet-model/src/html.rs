@@ -9,10 +9,11 @@
 //! attributes set props, `style` places it, and its children fill the `children` slot (or the
 //! slot an element's `slot="name"` names).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::components::{PropKind, PropValue};
 use crate::ops::Operation;
+use crate::tailwind;
 use crate::{Condition, Document, ElementNode, Namespace, Node, NodeId, StyleRule, StyleSheet, TextNode, new_id};
 
 /// At most this many nodes per import, so one call cannot fill the document.
@@ -42,7 +43,7 @@ pub struct Import {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Raw {
+pub(crate) enum Raw {
     El { tag: String, attrs: Vec<(String, String)>, children: Vec<Raw> },
     Text(String),
 }
@@ -439,9 +440,53 @@ struct Builder<'d> {
     placed: Vec<(NodeId, String, BTreeMap<String, String>)>,
     count: usize,
     warnings: Vec<String>,
+    /// Class names the design's or the import's CSS defines; they stay plain classes.
+    defined: HashSet<String>,
+    /// Rules for Tailwind variant utilities, one per class.
+    tailwind_rules: Vec<(String, BTreeMap<String, String>, Vec<Condition>)>,
+    /// Whether any Tailwind utility was read.
+    tailwind: bool,
 }
 
 impl Builder<'_> {
+    fn new<'d>(doc: &'d Document, css_rules: &[(String, BTreeMap<String, String>, Vec<Condition>)]) -> Builder<'d> {
+        let components = doc.components.values().map(|c| (squash(&c.name), c.id.clone())).collect();
+        let mut defined = HashSet::new();
+        for sheet in doc.stylesheets.values().filter(|s| s.name != tailwind::STYLESHEET && s.name != tailwind::BASE_STYLESHEET) {
+            for rule in sheet.rules.values() {
+                tailwind::selector_classes(&rule.selector, &mut defined);
+            }
+        }
+        for (selector, ..) in css_rules {
+            tailwind::selector_classes(selector, &mut defined);
+        }
+        Builder { doc, components, nodes: Vec::new(), later: Vec::new(), placed: Vec::new(), count: 0, warnings: Vec::new(), defined, tailwind_rules: Vec::new(), tailwind: false }
+    }
+
+    /// Tailwind utilities in `class` read into `styles` (inline `style` still wins); what
+    /// stays a class is kept.
+    fn classes(&mut self, attributes: &mut BTreeMap<String, String>, styles: &mut BTreeMap<String, String>) {
+        let Some(class) = attributes.get("class") else { return };
+        let read = tailwind::read(class, &self.defined);
+        if !read.tailwind {
+            return;
+        }
+        self.tailwind = true;
+        let mut merged = read.styles;
+        merged.extend(std::mem::take(styles));
+        *styles = merged;
+        if read.keep.is_empty() {
+            attributes.remove("class");
+        } else {
+            attributes.insert("class".into(), read.keep.join(" "));
+        }
+        for rule in read.rules {
+            if !self.tailwind_rules.iter().any(|r| r.0 == rule.0 && r.2 == rule.2) {
+                self.tailwind_rules.push(rule);
+            }
+        }
+    }
+
     fn too_many(&mut self) -> bool {
         self.count += 1;
         self.count > MAX_IMPORT_NODES
@@ -490,7 +535,8 @@ impl Builder<'_> {
                 }
                 let svg = svg || tag.eq_ignore_ascii_case("svg");
                 let tag_name = if svg { tag.clone() } else { tag.to_ascii_lowercase() };
-                let (attributes, styles) = self.attributes(attrs, svg);
+                let (mut attributes, mut styles) = self.attributes(attrs, svg);
+                self.classes(&mut attributes, &mut styles);
                 let id = new_id("element");
                 let namespace = if svg { Namespace::Svg } else { Namespace::Html };
                 self.nodes.push(Node::Element(ElementNode { id: id.clone(), parent_id: parent, order, namespace, tag: tag_name, attributes, styles }));
@@ -594,11 +640,58 @@ impl Builder<'_> {
     }
 }
 
+/// Where a new stylesheet goes among the others.
+#[derive(Clone, Copy)]
+enum Placement {
+    First,
+    Last,
+}
+
 impl Document {
+    /// Adds `rules` to the stylesheet called `name` (made at `placement` when missing), after
+    /// its rules; with `dedupe`, rules it already has (same selector and conditions) are
+    /// skipped. Returns how many were added.
+    fn add_rules(&self, operations: &mut Vec<Operation>, name: &str, placement: Placement, rules: Vec<(String, BTreeMap<String, String>, Vec<Condition>)>, dedupe: bool) -> usize {
+        if rules.is_empty() {
+            return 0;
+        }
+        let existing = self.stylesheets.values().find(|s| s.name == name);
+        let sheet_id = match existing {
+            Some(s) => s.id.clone(),
+            None => {
+                let id = new_id("stylesheet");
+                let pending = operations.iter().filter_map(|op| if let Operation::StylesheetInsert { stylesheet } = op { Some(stylesheet.order) } else { None });
+                let orders: Vec<f64> = self.stylesheets.values().map(|s| s.order).chain(pending).collect();
+                let order = match placement {
+                    Placement::First => orders.iter().copied().fold(f64::INFINITY, f64::min).min(1.0) - 1.0,
+                    Placement::Last => orders.iter().copied().fold(0.0, f64::max) + 1.0,
+                };
+                operations.push(Operation::StylesheetInsert { stylesheet: StyleSheet { id: id.clone(), name: name.into(), order, rules: HashMap::new(), rule_order: Vec::new() } });
+                id
+            }
+        };
+        let mut order = existing.map(|s| s.rules.values().map(|r| r.order).fold(0.0, f64::max)).unwrap_or(0.0);
+        let mut added = 0;
+        for (selector, declarations, conditions) in rules {
+            if dedupe && existing.is_some_and(|s| s.rules.values().any(|r| r.selector == selector && r.conditions == conditions)) {
+                continue;
+            }
+            order += 1.0;
+            added += 1;
+            operations.push(Operation::RuleInsert { stylesheet_id: sheet_id.clone(), rule: StyleRule { id: new_id("rule"), selector, declarations, conditions, order } });
+        }
+        added
+    }
+
     /// Plans `html` (markup with optional `<style>` blocks) as one transaction at `target`.
     pub fn import_html(&self, html: &str, target: Target<'_>) -> Result<Import, String> {
         let mut warnings = Vec::new();
         let (raws, css) = parse(html, &mut warnings);
+        self.import_raw(&raws, &css, target, warnings)
+    }
+
+    /// Plans parsed markup and its CSS as one transaction at `target`.
+    pub(crate) fn import_raw(&self, raws: &[Raw], css: &str, target: Target<'_>, mut warnings: Vec<String>) -> Result<Import, String> {
         let (parent, base_order, replaced) = match target {
             Target::Append { parent } => {
                 if let Some(p) = parent {
@@ -621,12 +714,12 @@ impl Document {
                 (node.parent_id().map(str::to_owned), node.order(), Some(node.clone()))
             }
         };
-        let components = self.components.values().map(|c| (squash(&c.name), c.id.clone())).collect();
-        let mut b = Builder { doc: self, components, nodes: Vec::new(), later: Vec::new(), placed: Vec::new(), count: 0, warnings: Vec::new() };
+        let rules = parse_css(css, &mut warnings);
+        let mut b = Builder::new(self, &rules);
         let mut roots = Vec::new();
         let step = if replaced.is_some() { 1.0 / (raws.len() as f64 + 1.0) } else { 1024.0 };
         let mut order = base_order;
-        for raw in &raws {
+        for raw in raws {
             let len = b.nodes.len() + b.later.len();
             if let Some(id) = b.node(raw, parent.clone(), order, false) {
                 roots.push(id);
@@ -652,6 +745,10 @@ impl Document {
             if !roots.contains(&e.id) {
                 continue;
             }
+            // Tailwind's base styles apply inside a marked subtree.
+            if b.tailwind {
+                e.attributes.insert(tailwind::MARK.into(), String::new());
+            }
             if let Some(place) = replaced_place.as_ref().filter(|p| !p.is_empty()) {
                 if !e.styles.contains_key("position") {
                     e.styles.extend(place.clone());
@@ -673,26 +770,14 @@ impl Document {
             });
         }
 
-        // Rules go to the import stylesheet, after its rules.
-        let rules = parse_css(&css, &mut warnings);
-        let rule_count = rules.len();
-        if !rules.is_empty() {
-            let existing = self.stylesheets.values().find(|s| s.name == IMPORT_STYLESHEET);
-            let sheet_id = match existing {
-                Some(s) => s.id.clone(),
-                None => {
-                    let id = new_id("stylesheet");
-                    let order = self.stylesheets.values().map(|s| s.order).fold(0.0, f64::max) + 1.0;
-                    operations.push(Operation::StylesheetInsert { stylesheet: StyleSheet { id: id.clone(), name: IMPORT_STYLESHEET.into(), order, rules: HashMap::new(), rule_order: Vec::new() } });
-                    id
-                }
-            };
-            let mut order = existing.map(|s| s.rules.values().map(|r| r.order).fold(0.0, f64::max)).unwrap_or(0.0);
-            for (selector, declarations, conditions) in rules {
-                order += 1.0;
-                operations.push(Operation::RuleInsert { stylesheet_id: sheet_id.clone(), rule: StyleRule { id: new_id("rule"), selector, declarations, conditions, order } });
-            }
+        // Rules go to the import stylesheet, after its rules; Tailwind's base goes first and
+        // its variant rules last.
+        let mut rule_count = rules.len();
+        if b.tailwind {
+            rule_count += self.add_rules(&mut operations, tailwind::BASE_STYLESHEET, Placement::First, tailwind::preflight().into_iter().map(|(s, d)| (s, d, Vec::new())).collect(), true);
         }
+        self.add_rules(&mut operations, IMPORT_STYLESHEET, Placement::Last, rules, false);
+        rule_count += self.add_rules(&mut operations, tailwind::STYLESHEET, Placement::Last, std::mem::take(&mut b.tailwind_rules), true);
         operations.extend(nodes.into_iter().map(|node| Operation::NodeInsert { node }));
         operations.extend(b.later);
         // Instances are placed by an override on their root, as the editor places them.

@@ -24,6 +24,9 @@ fn escape_attr(s: &str, out: &mut String) {
     }
 }
 
+/// Tailwind v3's browser build: its scales match the ones Sheet reads and writes.
+const TAILWIND_CDN: &str = "https://cdn.tailwindcss.com/3.4.17";
+
 const VOID: &[&str] = &["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
 
 fn declarations(map: &std::collections::BTreeMap<String, String>) -> String {
@@ -31,7 +34,7 @@ fn declarations(map: &std::collections::BTreeMap<String, String>) -> String {
 }
 
 impl Document {
-    fn write_node(&self, index: &crate::Index, id: &str, out: &mut String, include_node_ids: bool) {
+    fn write_node(&self, index: &crate::Index, id: &str, out: &mut String, include_node_ids: bool, tailwind: bool) {
         match self.nodes.get(id) {
             Some(Node::Text(t)) => escape_text(&t.text, out),
             Some(Node::Element(e)) => {
@@ -42,14 +45,24 @@ impl Document {
                     escape_attr(&e.id, out);
                     out.push('"');
                 }
-                for (k, v) in &e.attributes {
+                let mut attributes = e.attributes.clone();
+                // Tailwind: styles as utilities beside the classes kept for variants.
+                if tailwind {
+                    attributes.remove(crate::tailwind::MARK);
+                    let tw = crate::tailwind::classes(&e.styles);
+                    let class = [attributes.remove("class").unwrap_or_default(), tw].into_iter().filter(|c| !c.is_empty()).collect::<Vec<_>>().join(" ");
+                    if !class.is_empty() {
+                        attributes.insert("class".into(), class);
+                    }
+                }
+                for (k, v) in &attributes {
                     out.push(' ');
                     out.push_str(k);
                     out.push_str("=\"");
                     escape_attr(v, out);
                     out.push('"');
                 }
-                if !e.styles.is_empty() {
+                if !tailwind && !e.styles.is_empty() {
                     out.push_str(" style=\"");
                     escape_attr(&declarations(&e.styles), out);
                     out.push('"');
@@ -59,7 +72,7 @@ impl Document {
                     return;
                 }
                 for c in index.children(id) {
-                    self.write_node(index, c, out, include_node_ids);
+                    self.write_node(index, c, out, include_node_ids, tailwind);
                 }
                 out.push_str("</");
                 out.push_str(&e.tag);
@@ -83,7 +96,7 @@ impl Document {
         let index = self.index();
         let mut out = String::new();
         for root in self.ordered_roots() {
-            self.write_node(&index, &root, &mut out, include_node_ids);
+            self.write_node(&index, &root, &mut out, include_node_ids, false);
         }
         out
     }
@@ -91,14 +104,14 @@ impl Document {
     /// One subtree's authored DOM.
     pub fn node_html(&self, id: &str) -> String {
         let mut out = String::new();
-        self.write_node(&self.index(), id, &mut out, true);
+        self.write_node(&self.index(), id, &mut out, true, false);
         out
     }
 
     /// One subtree's DOM as code to paste elsewhere: no `data-sheet-node` ids.
     pub fn portable_node_html(&self, id: &str) -> String {
         let mut out = String::new();
-        self.write_node(&self.index(), id, &mut out, false);
+        self.write_node(&self.index(), id, &mut out, false, false);
         out
     }
 
@@ -107,19 +120,46 @@ impl Document {
         self.ordered_stylesheets().into_iter().map(sheet_css).collect()
     }
 
+    /// Every stylesheet but Sheet's Tailwind ones, which real Tailwind replaces.
+    pub fn css_without_tailwind(&self) -> String {
+        self.ordered_stylesheets().into_iter().filter(|s| s.name != crate::tailwind::STYLESHEET && s.name != crate::tailwind::BASE_STYLESHEET).map(sheet_css).collect()
+    }
+
     /// A self-contained page: the document's CSS (scoped as the editor scopes it) and DOM.
     pub fn to_page(&self) -> String {
+        self.page(false)
+    }
+
+    /// A self-contained page styled with Tailwind classes (from its CDN) plus the rules no
+    /// utility covers.
+    pub fn to_tailwind_page(&self) -> String {
+        self.page(true)
+    }
+
+    fn page(&self, tailwind: bool) -> String {
         let mut page = String::from("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>");
         escape_text(&self.name, &mut page);
-        page.push_str("</title><style>body{margin:0;color:#000;font-family:Arial,sans-serif;background:");
+        page.push_str("</title>");
+        if tailwind {
+            // `dark:` follows Sheet's modes, as on the canvas.
+            page.push_str(&format!("<script src=\"{TAILWIND_CDN}\"></script><script>tailwind.config={{darkMode:[\"selector\",'[data-theme=\"dark\"]']}}</script>"));
+        }
+        page.push_str("<style>body{margin:0;color:#000;font-family:Arial,sans-serif;background:");
         let stage = self.stage_color(&None)
             .filter(|color| color.strip_prefix('#').is_some_and(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())))
             .unwrap_or("#fff");
         page.push_str(stage);
         page.push('}');
-        page.push_str(&self.to_css());
+        if tailwind {
+            page.push_str(&self.css_without_tailwind());
+        } else {
+            page.push_str(&self.to_css());
+        }
         page.push_str("</style></head><body>");
-        page.push_str(&self.portable_html());
+        let index = self.index();
+        for root in self.ordered_roots() {
+            self.write_node(&index, &root, &mut page, false, tailwind);
+        }
         page.push_str("</body></html>");
         page
     }

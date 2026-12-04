@@ -120,3 +120,32 @@ fn filter_reads_blur_brightness_and_drop_shadows_together() {
     assert_eq!((a.filter_blur, a.brightness, a.drop_shadows.len()), (4.0, 1.2, 1));
     assert_eq!(t.nodes[t.by_id["b"]].style.brightness, 0.5);
 }
+
+#[test]
+fn tailwind_variants_breakpoints_dark_mode_and_preflight_cascade() {
+    let html = r#"<div class="p-2 md:p-10 hover:p-1 space-y-3 bg-white dark:bg-black"><h2 class="font-bold">A</h2><p>B</p></div><div data-theme="dark"><p class="bg-white dark:bg-black">C</p></div>"#;
+    let empty = Document::empty("d", "D", 0.0);
+    let plan = match empty.import_html(html, sheet_model::html::Target::Append { parent: None }) {
+        Ok(p) => p,
+        Err(e) => panic!("{e}"),
+    };
+    let d = match empty.apply(&sheet_model::Transaction::new("Import", plan.operations)) {
+        Ok(r) => r.document,
+        Err(e) => panic!("{e:?}"),
+    };
+    let el = |tag: &str, nth: usize| d.nodes.values().filter_map(|n| n.as_element()).filter(|e| e.tag == tag).nth(nth).map(|e| e.id.clone()).unwrap_or_default();
+    let style = |t: &StyledTree, id: &str| t.nodes[t.by_id[id]].style.clone();
+    let wide = StyledTree::build(&d, &d.roots, Env { viewport: (1440.0, 900.0) });
+    let narrow = StyledTree::build(&d, &d.roots, Env { viewport: (400.0, 900.0) });
+    let card = plan.roots[0].clone();
+    assert_eq!(style(&wide, &card).padding.top, Length::px(40.0), "md:p-10 beats the inline p-2 at 1440px");
+    assert_eq!(style(&narrow, &card).padding.top, Length::px(8.0));
+    assert_eq!(style(&wide, &card).background_color.to_hex(), "#ffffff");
+    let (h2, ps) = (el("h2", 0), [el("p", 0), el("p", 1)]);
+    assert_eq!(style(&wide, &h2).margin.top, Length::px(0.0), "preflight resets heading margins");
+    assert_eq!(style(&wide, &h2).font_weight, 700.0);
+    let tops: Vec<Length> = ps.iter().map(|p| style(&wide, p).margin.top).collect();
+    assert!(tops.contains(&Length::px(12.0)), "space-y-3 spaces the second child: {tops:?}");
+    let dark_p = ps.iter().find(|p| d.nodes.get(p.as_str()).and_then(|n| n.parent_id()).is_some_and(|parent| parent != card)).cloned().unwrap_or_default();
+    assert_eq!(style(&wide, &dark_p).background_color.to_hex(), "#000000", "dark: follows data-theme");
+}

@@ -60,7 +60,7 @@ impl Editor {
     /// The selection (or the whole page with nothing selected) as a React module.
     pub fn selection_code(&self, styling: Styling) -> Result<String, String> {
         let root = self.selected.as_deref().filter(|id| self.page.as_deref() != Some(*id));
-        self.doc.to_react(root, styling)
+        self.doc.to_react(root, styling, sheet_model::code::Lang::Tsx)
     }
 }
 

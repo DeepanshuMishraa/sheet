@@ -695,7 +695,8 @@ mod html_import {
 
     #[test]
     fn react_export_writes_components_with_props_and_instances_as_tags() {
-        use crate::code::{Styling, tailwind};
+        use crate::code::Styling;
+        use crate::tailwind::classes as tailwind;
         let mut doc = Document::empty("d", "Pricing page", 0.0);
         let el = |id: &str, parent: Option<&str>, tag: &str| Node::Element(ElementNode { id: id.into(), parent_id: parent.map(Into::into), order: 1.0, namespace: Namespace::Html, tag: tag.into(), attributes: Default::default(), styles: [("display".to_owned(), "flex".to_owned())].into() });
         doc = doc
@@ -718,22 +719,116 @@ mod html_import {
             .expect("component")
             .document;
         let (doc, plan) = import(&doc, r#"<main style="width: 800px"><PrimaryButton label="Buy {now}" size="lg"><i>*</i></PrimaryButton></main>"#, Target::Append { parent: None });
-        let tsx = doc.to_react(Some(&plan.roots[0]), Styling::Inline).expect("export");
+        let tsx = doc.to_react(Some(&plan.roots[0]), Styling::Inline, crate::code::Lang::Tsx).expect("export");
         assert!(tsx.contains("export function PrimaryButton({ label, size = \"sm\", children, style }: PrimaryButtonProps)"), "{tsx}");
         assert!(tsx.contains("size?: \"sm\" | \"lg\";") && tsx.contains("children?: ReactNode;"), "{tsx}");
         assert!(tsx.contains("data-size={size}") && tsx.contains("{label}") && tsx.contains("label ??= \"Go\";"), "{tsx}");
         assert!(tsx.contains("<PrimaryButton label=\"Buy {now}\" size=\"lg\">"), "{tsx}");
         assert!(tsx.contains("<i style={{ display: \"flex\" }} />") || tsx.contains("<i>"), "slot content is the instance's children: {tsx}");
         assert!(tsx.contains("export default function Main()"), "{tsx}");
-        let tw = doc.to_react(Some(&plan.roots[0]), Styling::Tailwind).expect("tailwind export");
+        let tw = doc.to_react(Some(&plan.roots[0]), Styling::Tailwind, crate::code::Lang::Tsx).expect("tailwind export");
         assert!(tw.contains("<main className=\"w-[800px]\">"), "the frame's canvas spot is left out: {tw}");
         let classes = tailwind(&[("gap".to_owned(), "8px".to_owned()), ("color".to_owned(), "var(--ink)".to_owned()), ("padding".to_owned(), "4px 8px".to_owned())].into());
-        assert_eq!(classes, "[color:var(--ink)] gap-[8px] [padding:4px_8px]");
+        assert_eq!(classes, "py-1 px-2 text-[var(--ink)] gap-2");
+    }
+
+    #[test]
+    fn tailwind_classes_become_styles_and_variant_rules_and_export_back() {
+        use crate::code::{Lang, Styling};
+        let html = r#"<style>.card { color: red }</style><section class="card flex flex-col gap-4 p-6 bg-white hover:bg-blue-50 md:p-10 dark:bg-slate-900" style="width: 400px"><h2 class="text-xl font-bold">Studio</h2></section>"#;
+        let (doc, plan) = import(&Document::empty("d", "D", 0.0), html, Target::Append { parent: None });
+        let root = doc.element(&plan.roots[0]).expect("section");
+        assert_eq!(root.styles.get("padding").map(String::as_str), Some("24px"));
+        assert_eq!(root.styles.get("width").map(String::as_str), Some("400px"), "inline style still wins");
+        assert_eq!(root.attributes.get("class").map(String::as_str), Some("card hover:bg-blue-50 md:p-10 dark:bg-slate-900"));
+        assert!(root.attributes.contains_key(crate::tailwind::MARK));
+        let sheet = |name: &str| doc.stylesheets.values().find(|s| s.name == name).expect(name);
+        assert_eq!(sheet(crate::tailwind::STYLESHEET).rules.len(), 3);
+        assert!(sheet(crate::tailwind::BASE_STYLESHEET).order < sheet(crate::html::IMPORT_STYLESHEET).order);
+        // A second import does not repeat rules.
+        let (again, _) = import(&doc, r#"<a class="hover:bg-blue-50 px-2">x</a>"#, Target::Append { parent: None });
+        assert_eq!(again.stylesheets.values().find(|s| s.name == crate::tailwind::STYLESHEET).map(|s| s.rules.len()), Some(3));
+
+        let tw = doc.to_react(Some(&plan.roots[0]), Styling::Tailwind, Lang::Jsx).expect("export");
+        assert!(tw.contains("className=\"card hover:bg-blue-50 md:p-10 dark:bg-slate-900 flex flex-col p-6 bg-white gap-4 w-[400px]\""), "{tw}");
+        assert!(tw.contains("text-xl font-bold") && !tw.contains("data-tailwind") && !tw.contains("import type") && !tw.contains("class~="), "{tw}");
+        let page = doc.to_tailwind_page();
+        assert!(page.contains("cdn.tailwindcss.com") && page.contains("class=\"text-xl font-bold\"") && !page.contains("style=\""), "{page}");
+        // Exported classes read back to the same styles.
+        let (back, plan) = import(&Document::empty("d", "D", 0.0), &format!("<section class=\"{}\"></section>", crate::tailwind::classes(&root.styles)), Target::Append { parent: None });
+        let mut want = root.styles.clone();
+        let mut got = back.element(&plan.roots[0]).expect("section").styles.clone();
+        for s in [&mut want, &mut got] {
+            for k in ["position", "left", "top"] {
+                s.remove(k);
+            }
+        }
+        assert_eq!(got, want);
     }
 
     #[test]
     fn text_whitespace_collapses_like_css() {
         let (doc, _) = import(&Document::empty("d", "D", 0.0), "<p>\n    Hello\n    world\n</p>", Target::Append { parent: None });
         assert_eq!(texts(&doc), vec!["Hello world"]);
+    }
+}
+
+mod tailwind_classes {
+    use std::collections::{BTreeMap, HashSet};
+
+    use crate::Condition;
+    use crate::tailwind::{classes, read};
+
+    fn styles(class: &str) -> BTreeMap<String, String> {
+        read(class, &HashSet::new()).styles
+    }
+
+    fn pairs(p: &[(&str, &str)]) -> BTreeMap<String, String> {
+        p.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+    }
+
+    #[test]
+    fn utilities_read_as_css() {
+        assert_eq!(styles("flex flex-col gap-4 p-6"), pairs(&[("display", "flex"), ("flex-direction", "column"), ("gap", "16px"), ("padding", "24px")]));
+        assert_eq!(styles("px-2.5 -mt-1 w-1/2 max-w-md h-screen"), pairs(&[("padding-left", "10px"), ("padding-right", "10px"), ("margin-top", "-4px"), ("width", "50%"), ("max-width", "448px"), ("height", "100vh")]));
+        assert_eq!(styles("text-sm font-semibold text-gray-900 tracking-tight"), pairs(&[("font-size", "14px"), ("line-height", "20px"), ("font-weight", "600"), ("color", "#111827"), ("letter-spacing", "-0.025em")]));
+        assert_eq!(styles("bg-blue-500/50 rounded-xl border border-black/10"), pairs(&[("background", "rgba(59, 130, 246, 0.5)"), ("border-radius", "12px"), ("border-width", "1px"), ("border-color", "rgba(0, 0, 0, 0.1)")]));
+        assert_eq!(styles("bg-[var(--accent)] text-(--ink) text-[13px] w-[812px] [mix-blend-mode:multiply]"), pairs(&[("background", "var(--accent)"), ("color", "var(--ink)"), ("font-size", "13px"), ("width", "812px"), ("mix-blend-mode", "multiply")]));
+        assert_eq!(styles("grid grid-cols-3 col-span-2 shadow-md"), pairs(&[("display", "grid"), ("grid-template-columns", "repeat(3, minmax(0, 1fr))"), ("grid-column", "span 2 / span 2"), ("box-shadow", "0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -2px rgba(0, 0, 0, 0.1)")]));
+        assert_eq!(styles("bg-gradient-to-r from-indigo-500 to-pink-500"), pairs(&[("background", "linear-gradient(to right, #6366f1, #ec4899)")]));
+        assert_eq!(styles("grid-cols-[1fr_2fr]"), pairs(&[("grid-template-columns", "1fr 2fr")]));
+    }
+
+    #[test]
+    fn variants_become_rules_and_unknown_classes_stay() {
+        let defined: HashSet<String> = ["card".to_owned()].into_iter().collect();
+        let c = read("card hover:bg-blue-600 md:p-8 dark:text-white space-y-2 my-thing", &defined);
+        assert_eq!(c.keep, vec!["card", "hover:bg-blue-600", "md:p-8", "dark:text-white", "space-y-2", "my-thing"]);
+        assert!(c.styles.is_empty());
+        assert_eq!(c.rules[0].0, "[class~=\"hover:bg-blue-600\"]:hover");
+        assert_eq!(c.rules[0].1.get("background").map(String::as_str), Some("#2563eb !important"));
+        assert_eq!(c.rules[1].2, vec![Condition::Media { query: "(min-width: 768px)".into() }]);
+        assert!(c.rules[2].0.starts_with("[data-theme=\"dark\"]"));
+        assert_eq!(c.rules[3].0, "[class~=\"space-y-2\"] > * + *");
+    }
+
+    #[test]
+    fn styles_write_back_as_the_same_utilities() {
+        for class in [
+            "flex flex-col items-center gap-4 p-6",
+            "text-sm font-semibold text-gray-900",
+            "w-full max-w-md rounded-xl bg-white shadow-md",
+            "px-4 py-2 border border-zinc-200",
+            "bg-[var(--accent)] text-[var(--ink)] w-[812px]",
+            "absolute -top-2 left-1/2 z-10 opacity-50",
+            "truncate leading-tight tracking-wide",
+        ] {
+            let s = styles(class);
+            let back = classes(&s);
+            assert_eq!(styles(&back), s, "{class} → {back}");
+        }
+        assert_eq!(classes(&pairs(&[("padding", "16px 24px")])), "py-4 px-6");
+        assert_eq!(classes(&pairs(&[("font-size", "var(--size-lg)")])), "text-[length:var(--size-lg)]");
+        assert_eq!(styles("text-[length:var(--size-lg)]"), pairs(&[("font-size", "var(--size-lg)")]));
     }
 }

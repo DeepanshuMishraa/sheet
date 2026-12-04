@@ -19,6 +19,18 @@ pub enum Styling {
     Tailwind,
 }
 
+/// The module's language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lang {
+    /// TypeScript: typed props.
+    Tsx,
+    /// Plain JavaScript.
+    Jsx,
+}
+
+/// The attribute on the element that holds several exported frames; importing unwraps it.
+pub const CANVAS_ATTRIBUTE: &str = "data-sheet-canvas";
+
 /// A JS identifier in PascalCase from a layer or component name.
 pub fn pascal(name: &str) -> String {
     let mut out = String::new();
@@ -109,98 +121,10 @@ fn style_object(styles: &BTreeMap<String, String>) -> String {
     format!("{{ {} }}", pairs.join(", "))
 }
 
-/// Tailwind classes for `styles`: utilities where one says exactly the same, else an
-/// arbitrary property (`[gap:8px]`, spaces as `_`).
-pub fn tailwind(styles: &BTreeMap<String, String>) -> String {
-    let mut out = Vec::new();
-    for (k, v) in styles {
-        let v = v.trim();
-        let exact = match (k.as_str(), v) {
-            ("display", "flex") => Some("flex"),
-            ("display", "inline-flex") => Some("inline-flex"),
-            ("display", "grid") => Some("grid"),
-            ("display", "block") => Some("block"),
-            ("display", "inline-block") => Some("inline-block"),
-            ("display", "inline") => Some("inline"),
-            ("display", "none") => Some("hidden"),
-            ("flex-direction", "column") => Some("flex-col"),
-            ("flex-direction", "row") => Some("flex-row"),
-            ("flex-wrap", "wrap") => Some("flex-wrap"),
-            ("align-items", "center") => Some("items-center"),
-            ("align-items", "flex-start" | "start") => Some("items-start"),
-            ("align-items", "flex-end" | "end") => Some("items-end"),
-            ("align-items", "stretch") => Some("items-stretch"),
-            ("align-items", "baseline") => Some("items-baseline"),
-            ("justify-content", "center") => Some("justify-center"),
-            ("justify-content", "space-between") => Some("justify-between"),
-            ("justify-content", "space-around") => Some("justify-around"),
-            ("justify-content", "flex-start" | "start") => Some("justify-start"),
-            ("justify-content", "flex-end" | "end") => Some("justify-end"),
-            ("position", "absolute") => Some("absolute"),
-            ("position", "relative") => Some("relative"),
-            ("position", "fixed") => Some("fixed"),
-            ("position", "sticky") => Some("sticky"),
-            ("text-align", "center") => Some("text-center"),
-            ("text-align", "left") => Some("text-left"),
-            ("text-align", "right") => Some("text-right"),
-            ("font-weight", "400") => Some("font-normal"),
-            ("font-weight", "500") => Some("font-medium"),
-            ("font-weight", "600") => Some("font-semibold"),
-            ("font-weight", "700") => Some("font-bold"),
-            ("overflow", "hidden") => Some("overflow-hidden"),
-            ("flex-shrink", "0") => Some("shrink-0"),
-            ("flex-grow", "1") => Some("grow"),
-            ("box-sizing", "border-box") => Some("box-border"),
-            _ => None,
-        };
-        if let Some(c) = exact {
-            out.push(c.to_owned());
-            continue;
-        }
-        let arb = v.replace('_', "\\_").replace(' ', "_");
-        // Lengths with an unambiguous utility; colours and the rest as arbitrary properties.
-        let prefix = match k.as_str() {
-            "width" => Some("w"),
-            "height" => Some("h"),
-            "min-width" => Some("min-w"),
-            "min-height" => Some("min-h"),
-            "max-width" => Some("max-w"),
-            "max-height" => Some("max-h"),
-            "gap" => Some("gap"),
-            "row-gap" => Some("gap-y"),
-            "column-gap" => Some("gap-x"),
-            "padding" => Some("p"),
-            "padding-top" => Some("pt"),
-            "padding-right" => Some("pr"),
-            "padding-bottom" => Some("pb"),
-            "padding-left" => Some("pl"),
-            "margin" => Some("m"),
-            "margin-top" => Some("mt"),
-            "margin-right" => Some("mr"),
-            "margin-bottom" => Some("mb"),
-            "margin-left" => Some("ml"),
-            "top" => Some("top"),
-            "left" => Some("left"),
-            "right" => Some("right"),
-            "bottom" => Some("bottom"),
-            "border-radius" => Some("rounded"),
-            "line-height" => Some("leading"),
-            "letter-spacing" => Some("tracking"),
-            "z-index" => Some("z"),
-            "opacity" => Some("opacity"),
-            _ => None,
-        };
-        out.push(match prefix {
-            Some(p) if !v.contains(' ') || v.starts_with("calc(") => format!("{p}-[{arb}]"),
-            _ => format!("[{k}:{arb}]"),
-        });
-    }
-    out.join(" ")
-}
-
 struct Writer<'d> {
     doc: &'d Document,
     styling: Styling,
+    lang: Lang,
     /// Component id → its JSX name.
     names: HashMap<String, String>,
     /// Components to define, found while writing.
@@ -219,6 +143,10 @@ impl Writer<'_> {
             if k == "class" || k == crate::NAME_ATTRIBUTE || k == crate::PAGE_ATTRIBUTE || k.starts_with("data-sheet") || extra.iter().any(|(x, _)| x == k) {
                 continue;
             }
+            // Real Tailwind brings its own base styles.
+            if k == crate::tailwind::MARK && self.styling == Styling::Tailwind {
+                continue;
+            }
             parts.push(format!("{}={}", jsx_attr(k, svg), js_string(v)));
         }
         for (k, expr) in extra {
@@ -226,7 +154,7 @@ impl Writer<'_> {
         }
         match self.styling {
             Styling::Tailwind if !e.styles.is_empty() => {
-                let tw = tailwind(&e.styles);
+                let tw = crate::tailwind::classes(&e.styles);
                 class = if class.is_empty() { tw } else { format!("{class} {tw}") };
                 if let Some(s) = style_prop {
                     parts.push(format!("style={{{s}}}"));
@@ -442,17 +370,17 @@ impl Writer<'_> {
             }
         }
         let desc = c.description.as_ref().map(|d| format!("/** {} */\n", d.replace("*/", "* /"))).unwrap_or_default();
-        format!(
-            "export type {name}Props = {{\n{}\n}};\n\n{desc}export function {name}({{ {} }}: {name}Props) {{\n{defaults}  return (\n{body}  );\n}}\n",
-            fields.join("\n"),
-            params.join(", ")
-        )
+        let params = params.join(", ");
+        match self.lang {
+            Lang::Tsx => format!("export type {name}Props = {{\n{}\n}};\n\n{desc}export function {name}({{ {params} }}: {name}Props) {{\n{defaults}  return (\n{body}  );\n}}\n", fields.join("\n")),
+            Lang::Jsx => format!("{desc}export function {name}({{ {params} }}) {{\n{defaults}  return (\n{body}  );\n}}\n"),
+        }
     }
 }
 
 impl Document {
-    /// The design, or the subtree at `root`, as a React module (TSX).
-    pub fn to_react(&self, root: Option<&str>, styling: Styling) -> Result<String, String> {
+    /// The design, or the subtree at `root`, as a React module.
+    pub fn to_react(&self, root: Option<&str>, styling: Styling, lang: Lang) -> Result<String, String> {
         let roots: Vec<NodeId> = match root {
             Some(r) if self.nodes.contains_key(r) => vec![r.to_owned()],
             Some(r) => return Err(format!("`{r}` is not in this design. Omit rootId to export Page 1, or pass a frame id. Nothing was exported.")),
@@ -476,7 +404,7 @@ impl Document {
         };
         let main = if taken.contains(&main) { format!("{main}Page") } else { main };
         let frames = if root.is_some() { roots.iter().filter(|r| self.nodes.get(*r).and_then(Node::parent_id).is_none_or(|p| self.is_page_node(p))).cloned().collect() } else { BTreeSet::new() };
-        let mut w = Writer { doc: self, styling, names, used: BTreeSet::new(), index: self.index(), frames };
+        let mut w = Writer { doc: self, styling, lang, names, used: BTreeSet::new(), index: self.index(), frames };
         let mut page = String::new();
         let wrap = roots.len() != 1;
         for r in &roots {
@@ -489,8 +417,15 @@ impl Document {
             defined.insert(next.clone());
             defs.push(w.definition(&next));
         }
-        let css = self.to_css();
-        let mut out = format!("// {} — exported from Sheet.\nimport type {{ CSSProperties, ReactNode }} from \"react\";\n\n", self.name);
+        let css = match styling {
+            Styling::Inline => self.to_css(),
+            Styling::Tailwind => self.css_without_tailwind(),
+        };
+        let mut out = format!("// {} — exported from Sheet.\n", self.name);
+        if lang == Lang::Tsx && !defs.is_empty() {
+            out.push_str("import type { CSSProperties, ReactNode } from \"react\";\n");
+        }
+        out.push('\n');
         if !css.trim().is_empty() {
             out.push_str(&format!("export const css = {};\n\n", serde_json::to_string(&css).unwrap_or_default()));
         }
@@ -501,7 +436,7 @@ impl Document {
         let style_tag = if css.trim().is_empty() { String::new() } else { "      <style>{css}</style>\n".into() };
         out.push_str(&format!("export default function {main}() {{\n  return (\n    <>\n{style_tag}"));
         if wrap {
-            out.push_str("      <div style={{ position: \"relative\" }}>\n");
+            out.push_str(&format!("      <div {CANVAS_ATTRIBUTE} style={{{{ position: \"relative\" }}}}>\n"));
             out.push_str(&page);
             out.push_str("      </div>\n");
         } else {
