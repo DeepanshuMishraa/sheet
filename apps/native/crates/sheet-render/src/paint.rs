@@ -18,6 +18,8 @@ pub struct Paint<'a> {
     /// Pixels for boxes whose content is drawn elsewhere (shaders), by node id.
     pub media: &'a dyn Media,
     pub images: &'a crate::Images,
+    /// A subtree drawn separately by the editor during a drag.
+    pub skip: Option<&'a str>,
 }
 
 /// What a box draws that is not CSS: a shader's current frame.
@@ -436,6 +438,9 @@ impl Paint<'_> {
     pub fn boxed(&self, i: usize, parent: [f32; 2], live: &dyn Fn(&str) -> Option<El>) -> Option<El> {
         let b = &self.layout.boxes[i];
         let node = &self.styled.nodes[b.styled];
+        if !b.anonymous && self.skip.is_some_and(|id| node.node_id() == Some(id)) {
+            return None;
+        }
         let s = &node.style;
         let [x, y, w, h] = b.rect;
         let mut e = el().absolute(x - parent[0], y - parent[1]).size(w.max(0.0), h.max(0.0));

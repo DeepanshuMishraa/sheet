@@ -1,6 +1,6 @@
 //! The cascade: which declarations win on each box, `var()` substitution, and the styled tree.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use sheet_model::{Condition, Document, Node, NodeId};
@@ -274,6 +274,53 @@ pub struct Env {
 impl StyledTree {
     /// Styles `roots` (one page's top-level nodes) under the document scope.
     pub fn build(doc: &Document, roots: &[NodeId], env: Env) -> StyledTree {
+        Self::build_inner(doc, roots, env, None)
+    }
+
+    /// CSS overrides for declarations that change when a subtree is reparented.
+    pub fn reparented_styles(before: &Document, after: &Document, page: &sheet_model::PageId, env: Env, root: &str) -> BTreeMap<NodeId, BTreeMap<String, Option<String>>> {
+        let mut ids: HashSet<_> = before.descendants(&before.index(), root).into_iter().collect();
+        ids.insert(root.to_owned());
+        let old = Self::subtree_declarations(before, page, env, root, &ids);
+        let mut new = Self::subtree_declarations(after, page, env, root, &ids);
+        let mut overrides = BTreeMap::new();
+        for (id, old) in old {
+            let Some(mut new) = new.remove(&id) else { continue };
+            let mut changed = BTreeMap::new();
+            for (name, mut value) in old {
+                let next = new.remove(&name);
+                let (old_value, important) = split_important(&value);
+                if next.as_ref().is_some_and(|next| split_important(next).0 == old_value) {
+                    continue;
+                }
+                if !important && next.is_some_and(|next| split_important(&next).1) {
+                    value.push_str(" !important");
+                }
+                changed.insert(name, Some(value));
+            }
+            for (name, value) in new {
+                let (_, important) = split_important(&value);
+                changed.insert(name, Some(if important { "revert !important" } else { "revert" }.into()));
+            }
+            if !changed.is_empty() {
+                overrides.insert(id, changed);
+            }
+        }
+        overrides
+    }
+
+    fn subtree_declarations(doc: &Document, page: &sheet_model::PageId, env: Env, root: &str, ids: &HashSet<NodeId>) -> HashMap<NodeId, BTreeMap<String, String>> {
+        let mut declarations = HashMap::new();
+        Self::build_inner(doc, &doc.visible_roots(page), env, Some((root, ids, &mut declarations)));
+        declarations
+    }
+
+    fn build_inner(
+        doc: &Document,
+        roots: &[NodeId],
+        env: Env,
+        mut capture: Option<(&str, &HashSet<NodeId>, &mut HashMap<NodeId, BTreeMap<String, String>>)>,
+    ) -> StyledTree {
         let sheets = Sheets::compile(doc, env.viewport);
         let index = doc.index();
 
@@ -403,19 +450,36 @@ impl StyledTree {
                     let uses: Vec<Rc<str>> = refs.into_iter().map(Rc::from).collect();
 
                     let mut declared: BTreeMap<String, String> = BTreeMap::new();
-                    for (_, k, v) in &decls {
+                    let mut captured = match (node, capture.as_mut()) {
+                        (Some(Node::Element(e)), Some((_, ids, _))) if ids.contains(&e.id) => Some(BTreeMap::new()),
+                        _ => None,
+                    };
+                    for ((important, ..), k, v) in &decls {
                         if k.starts_with("--") {
                             continue;
                         }
                         let Some(v) = substitute(v, &own_vars, 0) else { continue };
                         for (lk, lv) in expand(k, &v) {
-                            declared.insert(lk, lv);
+                            if let Some(captured) = &mut captured {
+                                captured.insert(lk.clone(), if *important { format!("{lv} !important") } else { lv.clone() });
+                            }
+                            if lv.eq_ignore_ascii_case("revert") {
+                                declared.remove(&lk);
+                            } else {
+                                declared.insert(lk, lv);
+                            }
                         }
                     }
                     let mut style = compute(&declared, &parent_style, rem, env.viewport);
                     let (source, attributes) = match node {
                         Some(Node::Element(e)) => {
                             ua_defaults(&e.tag, &declared, &mut style);
+                            if let (Some(mut values), Some((root, _, snapshots))) = (captured, capture.as_mut()) {
+                                if e.id == *root {
+                                    capture_inherited_text(&style, &mut values);
+                                }
+                                snapshots.insert(e.id.clone(), values);
+                            }
                             let mut attributes = e.attributes.clone();
                             if svg {
                                 for &property in SVG_PAINT {
@@ -449,6 +513,49 @@ impl StyledTree {
             nodes.push(Styled { source, parent, children: children_of[i].clone(), style, attributes, uses });
         }
         StyledTree { nodes, by_id }
+    }
+}
+
+/// Seed the moved subtree's inherited typography from its root's current values.
+fn capture_inherited_text(style: &ComputedStyle, values: &mut BTreeMap<String, String>) {
+    use crate::style::{LineHeight, TextAlign, TextTransform, WhiteSpace};
+    let line_height = match style.line_height {
+        LineHeight::Normal => "normal".to_owned(),
+        LineHeight::Px(px) => format!("{px}px"),
+        LineHeight::Factor(factor) => factor.to_string(),
+    };
+    let align = match style.text_align {
+        TextAlign::Start => "start",
+        TextAlign::Center => "center",
+        TextAlign::End => "end",
+        TextAlign::Justify => "justify",
+    };
+    let transform = match style.text_transform {
+        TextTransform::None => "none",
+        TextTransform::Upper => "uppercase",
+        TextTransform::Lower => "lowercase",
+        TextTransform::Capitalize => "capitalize",
+    };
+    let white_space = match style.white_space {
+        WhiteSpace::Normal => "normal",
+        WhiteSpace::NoWrap => "nowrap",
+        WhiteSpace::Pre => "pre",
+        WhiteSpace::PreWrap => "pre-wrap",
+        WhiteSpace::PreLine => "pre-line",
+    };
+    for (name, value) in [
+        ("font-family", style.font_family.clone()),
+        ("font-size", format!("{}px", style.font_size)),
+        ("font-weight", style.font_weight.to_string()),
+        ("font-style", if style.italic { "italic".into() } else { "normal".into() }),
+        ("line-height", line_height),
+        ("letter-spacing", format!("{}px", style.letter_spacing)),
+        ("color", style.color.to_hex()),
+        ("text-align", align.into()),
+        ("text-transform", transform.into()),
+        ("white-space", white_space.into()),
+    ] {
+        values.entry(name.to_owned()).or_insert(value);
     }
 }
 

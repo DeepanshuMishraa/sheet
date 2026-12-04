@@ -16,16 +16,25 @@ use sheet_render::lay_out;
 fn style_operation(doc: &Document, id: &str, styles: BTreeMap<String, Option<String>>) -> Option<Operation> {
     if let Some(binding) = doc.bound_index().remove(id) {
         let instance = doc.instances.get(&binding.instance)?;
-        let mut properties = match instance.overrides.get(id) {
-            None => BTreeMap::new(),
-            Some(sheet_model::Override::CustomProperties { properties }) => properties.clone(),
+        use sheet_model::Override;
+        let value = match instance.overrides.get(id) {
+            None => Override::CustomProperties { properties: styles },
+            Some(Override::CustomProperties { properties }) => {
+                let mut properties = properties.clone();
+                properties.extend(styles);
+                Override::CustomProperties { properties }
+            }
+            Some(Override::Attributes { attributes, properties }) => {
+                let mut properties = properties.clone();
+                properties.extend(styles);
+                Override::Attributes { attributes: attributes.clone(), properties }
+            }
             Some(_) => return None,
         };
-        properties.extend(styles);
         Some(Operation::InstanceSetOverride {
             instance_id: binding.instance,
             id: id.to_owned(),
-            value: sheet_model::Override::CustomProperties { properties },
+            value,
         })
     } else {
         Some(Operation::NodePatch { id: id.to_owned(), patch: NodePatch::Element { tag: None, attributes: BTreeMap::new(), styles } })
@@ -1661,8 +1670,7 @@ impl Editor {
     }
 
     /// Makes a component from the selected element: its subtree, copied as the template, and
-    /// the element itself replaced in place by the component's first instance (one undo step
-    /// for the swap, one for its position).
+    /// the element itself replaced in place by the component's first instance.
     pub fn define_component(&mut self, db: &Db) {
         let Some(id) = self.selected.clone() else {
             self.status = Some("Select an element to make a component from it.".into());
@@ -1714,20 +1722,7 @@ impl Editor {
             .collect();
         let name = self.doc.layer_name(&id);
         let (component, define) = Self::define_op(&name, fresh[&id].clone(), template);
-        let instance = sheet_model::new_id("instance");
-        self.transact(
-            db,
-            Transaction::new(
-                format!("Make {name} a component"),
-                vec![define, Operation::NodeDelete { id }, Operation::InstanceCreate { id: Some(instance.clone()), component_id: component, parent_id: parent, order }],
-            ),
-        );
-        let Some(root) = self.doc.instances.get(&instance).map(|i| i.root_id.clone()) else { return };
-        // The template keeps no position; the instance takes the element's, as an override.
-        if !place.is_empty() {
-            self.patch_styles(db, &root, place, "Place instance");
-        }
-        self.select(Some(root));
+        self.create_placed_instance(db, format!("Make {name} a component"), component, parent, order, place, vec![define, Operation::NodeDelete { id }]);
     }
 
     /// The operation defining component `name` from `template` (rooted at `root`, off every
@@ -1930,17 +1925,28 @@ impl Editor {
     pub fn insert_instance(&mut self, db: &Db, component: &str) {
         let (parent, x, y) = self.place_insert(0.0, 0.0);
         let order = self.doc.next_order(parent.as_deref());
-        let before: std::collections::HashSet<String> = self.doc.instances.keys().cloned().collect();
         let name = self.doc.components.get(component).map(|c| c.name.clone()).unwrap_or_default();
-        self.transact(db, Transaction::new(format!("Insert {name}"), vec![Operation::InstanceCreate { id: None, component_id: component.to_owned(), parent_id: parent, order }]));
-        // Place it free like other inserts: a left/top override on its root.
-        let made = self.doc.instances.values().find(|i| !before.contains(&i.id)).map(|i| i.root_id.clone());
-        if let Some(root) = made {
-            let mut at = BTreeMap::new();
-            at.insert("position".to_owned(), Some("absolute".to_owned()));
-            at.insert("left".to_owned(), Some(fmt_px(x as f32)));
-            at.insert("top".to_owned(), Some(fmt_px(y as f32)));
-            self.patch_styles(db, &root, at, "Place instance");
+        let place = BTreeMap::from([
+            ("position".to_owned(), Some("absolute".to_owned())),
+            ("left".to_owned(), Some(fmt_px(x as f32))),
+            ("top".to_owned(), Some(fmt_px(y as f32))),
+        ]);
+        self.create_placed_instance(db, format!("Insert {name}"), component.to_owned(), parent, order, place, Vec::new());
+    }
+
+    fn create_placed_instance(&mut self, db: &Db, label: String, component_id: String, parent_id: PageId, order: f64, properties: BTreeMap<String, Option<String>>, mut ops: Vec<Operation>) {
+        let instance_id = sheet_model::new_id("instance");
+        let root = sheet_model::new_id("element");
+        ops.push(Operation::InstanceCreate { id: Some(instance_id.clone()), root_id: Some(root.clone()), component_id, parent_id, order });
+        if !properties.is_empty() {
+            ops.push(Operation::InstanceSetOverride {
+                instance_id,
+                id: root.clone(),
+                value: sheet_model::Override::CustomProperties { properties },
+            });
+        }
+        self.transact(db, Transaction::new(label, ops));
+        if self.doc.nodes.contains_key(&root) {
             self.select(Some(root));
         }
     }
@@ -2052,6 +2058,73 @@ impl Editor {
         if self.can_move(id) {
             self.transact(db, Transaction::new("Move layer", vec![Operation::NodeMove { id: id.to_owned(), parent_id: drop.parent, order: drop.order }]));
         }
+    }
+
+    pub fn nested_instance(&self, id: &str) -> bool {
+        self.instance_roots.contains(id) && self.doc.nodes.get(id).and_then(Node::parent_id) != self.page.as_deref()
+    }
+
+    /// A nested instance can leave its frame when dropped beyond the frame or a clipping ancestor.
+    pub fn instance_leaves_frame(&self, id: &str, pointer: [f32; 2]) -> bool {
+        if !self.nested_instance(id) {
+            return false;
+        }
+        let mut parent = self.doc.nodes.get(id).and_then(Node::parent_id);
+        while let Some(id) = parent.filter(|id| Some(*id) != self.page.as_deref()) {
+            parent = self.doc.nodes.get(id).and_then(Node::parent_id);
+            if let Some(&i) = self.layout.by_node.get(id) {
+                let b = &self.layout.boxes[i];
+                let style = &self.styled.nodes[b.styled].style;
+                let [x, y, w, h] = b.rect;
+                let outside = pointer[0] < x || pointer[0] > x + w || pointer[1] < y || pointer[1] > y + h;
+                if outside
+                    && (parent == self.page.as_deref()
+                        || style.overflow_x != sheet_css::style::Overflow::Visible
+                        || style.overflow_y != sheet_css::style::Overflow::Visible)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Drops the same instance directly on the page at its previewed position.
+    pub fn commit_instance_canvas_drop(&mut self, db: &Db, id: &str, moved: [f32; 2]) {
+        let Some(&i) = self.layout.by_node.get(id) else { return };
+        let [x, y, w, h] = self.layout.boxes[i].rect;
+        // A box stretched by its former parent can otherwise collapse on the open canvas.
+        let styles = BTreeMap::from([
+            ("position".to_owned(), Some("absolute".to_owned())),
+            ("left".to_owned(), Some(fmt_px((x + moved[0]).round()))),
+            ("top".to_owned(), Some(fmt_px((y + moved[1]).round()))),
+            ("right".to_owned(), Some("auto".to_owned())),
+            ("bottom".to_owned(), Some("auto".to_owned())),
+            ("box-sizing".to_owned(), Some("border-box".to_owned())),
+            ("width".to_owned(), Some(fmt_px(w))),
+            ("height".to_owned(), Some(fmt_px(h))),
+        ]);
+        let parent_id = self.page.clone();
+        let order = self.doc.next_order(parent_id.as_deref());
+        let mut tx = Transaction::new("Move instance onto canvas", vec![Operation::NodeMove { id: id.to_owned(), parent_id, order }]);
+        let moved = match self.doc.apply(&tx) {
+            Ok(moved) => moved.document,
+            Err(error) => {
+                self.status = Some(error.to_string());
+                return;
+            }
+        };
+        let env = sheet_css::Env { viewport: sheet_render::page_box(&self.doc, &self.page) };
+        let mut patches = StyledTree::reparented_styles(&self.doc, &moved, &self.page, env, id);
+        patches.entry(id.to_owned()).or_default().extend(styles);
+        for (node, styles) in patches {
+            let Some(op) = style_operation(&self.doc, &node, styles) else {
+                self.status = Some("This instance has an override that prevents preserving its appearance. Clear the override before moving it out of the frame.".into());
+                return;
+            };
+            tx.operations.push(op);
+        }
+        self.transact(db, tx);
     }
 
     /// Takes flow layer `id` out of the flow (⌥-drag): `position: absolute` where it was
@@ -3347,6 +3420,106 @@ mod tests {
     }
 
     #[test]
+    fn dropping_a_component_on_the_canvas_keeps_its_frame_styles() {
+        let (db, mut ed) = editor();
+        let frame = flow_frame(&db, &mut ed);
+        let mut nodes = Vec::new();
+        for (id, classes) in [(&frame[..], "mobile"), ("a", "card")] {
+            nodes.push(Operation::NodePatch {
+                id: id.into(),
+                patch: NodePatch::Element { tag: None, styles: Default::default(), attributes: [("class".into(), Some(classes.into()))].into() },
+            });
+        }
+        let title = Node::Element(sheet_model::ElementNode {
+            id: "title".into(), parent_id: Some("a".into()), order: 1.0,
+            namespace: sheet_model::Namespace::Html, tag: "h2".into(), attributes: Default::default(), styles: Default::default(),
+        });
+        nodes.push(Operation::NodeInsert { node: title });
+        let sheet = sheet_model::StyleSheet { id: "responsive".into(), name: "Responsive".into(), order: 1.0, rules: Default::default(), rule_order: Vec::new() };
+        nodes.push(Operation::StylesheetInsert { stylesheet: sheet });
+        for (index, (selector, declarations)) in [
+            (".card", &[("display", "flex"), ("flex-direction", "row")][..]),
+            (".card h2", &[("font-size", "54px")]),
+            (".mobile", &[("font-family", "Georgia")]),
+            (".mobile .card", &[("flex-direction", "column"), ("padding", "8px")]),
+            (".mobile .card h2", &[("font-size", "34px")]),
+            (".card:last-child h2", &[("margin-top", "50px !important")]),
+        ].into_iter().enumerate() {
+            nodes.push(Operation::RuleInsert {
+                stylesheet_id: "responsive".into(),
+                rule: sheet_model::StyleRule {
+                    id: format!("responsive-{index}"), order: index as f64, selector: selector.into(), conditions: Vec::new(),
+                    declarations: declarations.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect(),
+                },
+            });
+        }
+        ed.transact(&db, Transaction::new("Responsive card", nodes));
+        ed.select(Some("a".into()));
+        ed.define_component(&db);
+        let root = ed.selected.clone().expect("instance selected");
+        let title = ed.index.children(&root)[0].clone();
+        let instance = ed.doc.instance_rooted_at(&root).expect("instance").id.clone();
+        let attributes = sheet_model::Override::Attributes {
+            attributes: [("aria-label".into(), Some("Card title".into()))].into(),
+            properties: Default::default(),
+        };
+        ed.transact(&db, Transaction::new("Label title", vec![
+            Operation::InstanceSetOverride { instance_id: instance.clone(), id: title.clone(), value: attributes.clone() },
+        ]));
+        let before = ed.styled.nodes[ed.styled.by_id[&title]].style.clone();
+        assert_eq!(before.font_size, 34.0);
+
+        ed.commit_instance_canvas_drop(&db, &root, [500.0, 0.0]);
+        let card_style = &ed.styled.nodes[ed.styled.by_id[&root]].style;
+        let title_style = &ed.styled.nodes[ed.styled.by_id[&title]].style;
+        assert_eq!(title_style.font_size, before.font_size);
+        assert_eq!(title_style.font_family, before.font_family);
+        assert_eq!(title_style.margin.top, before.margin.top);
+        assert_eq!(ed.doc.element(&title).expect("title").attributes["aria-label"], "Card title");
+        assert_eq!(card_style.flex_direction, sheet_css::style::FlexDirection::Column);
+        assert_eq!(card_style.padding.left.fixed(), Some(8.0));
+        ed.undo(&db);
+        assert_eq!(ed.doc.nodes[&root].parent_id(), Some(frame.as_str()));
+        assert_eq!(ed.doc.instances[&instance].overrides, BTreeMap::from([(title, attributes)]));
+    }
+
+    #[test]
+    fn a_component_drag_out_of_a_frame_lands_on_the_page() {
+        for absolute in [false, true] {
+            let (db, mut ed) = editor();
+            let frame = flow_frame(&db, &mut ed);
+            if absolute {
+                ed.commit_free_drop(&db, "a", [12.0, 16.0]);
+                ed.patch_styles(&db, "a", BTreeMap::from([
+                    ("width".into(), None),
+                    ("height".into(), None),
+                    ("right".into(), Some("20px".into())),
+                    ("bottom".into(), Some("20px".into())),
+                ]), "Stretch to frame edges");
+            }
+            let original = ed.layout.boxes[ed.layout.by_node["a"]].rect;
+            ed.select(Some("a".into()));
+            ed.define_component(&db);
+            let root = ed.selected.clone().expect("selected instance");
+            assert_eq!(ed.layout.boxes[ed.layout.by_node[&root]].rect, original);
+            let instance = ed.doc.instance_rooted_at(&root).expect("instance").id.clone();
+            let [x, y, w, h] = original;
+            assert!(!ed.instance_leaves_frame(&root, [x + 1.0, y + 1.0]));
+            let moved = [500.0, 50.0];
+            assert!(ed.instance_leaves_frame(&root, [x + moved[0], y + moved[1]]));
+            let revision = ed.design.revision;
+            ed.commit_instance_canvas_drop(&db, &root, moved);
+            assert_eq!(ed.design.revision, revision + 1);
+            assert!(ed.doc.roots.contains(&root));
+            assert_eq!(ed.layout.boxes[ed.layout.by_node[&root]].rect, [x + moved[0], y + moved[1], w, h]);
+            assert_eq!(ed.doc.instances[&instance].root_id, root);
+            ed.undo(&db);
+            assert_eq!(ed.doc.nodes[&root].parent_id(), Some(frame.as_str()));
+            assert_eq!(ed.layout.boxes[ed.layout.by_node[&root]].rect, original);
+        }
+    }
+
+    #[test]
     fn a_dimension_variable_previews_without_a_write_and_undoes_in_one_step() {
         let (db, mut ed) = editor();
         ed.add_frame(&db, 200.0, 120.0, "Card");
@@ -3472,19 +3645,19 @@ mod tests {
         let (db, mut ed) = editor();
         ed.add_frame(&db, 200.0, 100.0, "Card");
         let frame = ed.selected.clone().unwrap_or_default();
-        let at = (style(&ed, &frame, "left"), style(&ed, &frame, "top"));
+        let at = ed.layout.boxes[ed.layout.by_node[&frame]].rect;
+        let revision = ed.design.revision;
         ed.define_component(&db);
         assert_eq!(ed.doc.components.len(), 1, "{:?}", ed.status);
         // The frame became the first instance, in its place and at its position.
         let first = ed.selected.clone().unwrap_or_default();
         assert_eq!(ed.doc.roots, vec![first.clone()], "the template stays off the page; the instance replaces the frame");
         assert!(ed.doc.instance_rooted_at(&first).is_some());
-        assert_eq!((style(&ed, &first, "left"), style(&ed, &first, "top")), at);
-        ed.undo(&db);
+        assert_eq!(ed.layout.boxes[ed.layout.by_node[&first]].rect, at);
+        assert_eq!(ed.design.revision, revision + 1, "conversion and placement save together");
         ed.undo(&db);
         assert_eq!(ed.doc.roots, vec![frame.clone()], "undo brings the frame back");
         assert!(ed.doc.components.is_empty() && ed.doc.instances.is_empty());
-        ed.redo(&db);
         ed.redo(&db);
         assert_eq!(ed.doc.instances.len(), 1);
         let first = ed.doc.instances.values().next().map(|i| i.id.clone()).unwrap_or_default();

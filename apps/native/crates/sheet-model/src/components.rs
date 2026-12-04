@@ -37,7 +37,11 @@ pub enum Override {
     #[serde(rename = "text")]
     Text { text: String },
     #[serde(rename = "attributes")]
-    Attributes { attributes: BTreeMap<String, Option<String>> },
+    Attributes {
+        attributes: BTreeMap<String, Option<String>>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        properties: BTreeMap<String, Option<String>>,
+    },
     #[serde(rename = "custom-properties")]
     CustomProperties { properties: BTreeMap<String, Option<String>> },
 }
@@ -188,7 +192,10 @@ pub fn live_from_template(template: &Node, live: &Node, ov: Option<&Override>) -
             match ov {
                 None => {}
                 Some(Override::Text { .. }) => return Err(format!("a text override cannot apply to element {}", l.id)),
-                Some(Override::Attributes { attributes }) => merge_record(&mut e.attributes, attributes),
+                Some(Override::Attributes { attributes, properties }) => {
+                    merge_record(&mut e.attributes, attributes);
+                    merge_record(&mut e.styles, properties);
+                }
                 Some(Override::CustomProperties { properties }) => merge_record(&mut e.styles, properties),
             }
             Ok(Node::Element(e))

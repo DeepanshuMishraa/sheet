@@ -146,7 +146,7 @@ fn shader_stills_at(gpu: &Gpu, doc: &Document, styled: &StyledTree, layout: &Lay
 }
 
 fn view(s: &Scene, _: &mut Cx<Scene>) -> El {
-    let paint = Paint { layout: &s.layout, styled: &s.styled, doc: &s.doc, media: &s.shaders, images: &s.images };
+    let paint = Paint { layout: &s.layout, styled: &s.styled, doc: &s.doc, media: &s.shaders, images: &s.images, skip: None };
     let world = paint.world(None, &|_| None).absolute(-s.region[0], -s.region[1]);
     el().size(s.region[2], s.region[3]).fill(s.background).clip_rounded(0.0).child(world)
 }

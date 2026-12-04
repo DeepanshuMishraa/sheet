@@ -1119,9 +1119,14 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
         .map(|c| sheet_render::color(c.resolve(sheet_css::Rgba::BLACK)));
     // Each top-level frame is its own memo: a live resize lays out and repaints one frame,
     // and selecting rebuilds only the frames the selection leaves or enters.
-    let paint = Paint { layout: &layout, styled: &styled, doc: &doc, media: &ed.shader_frames, images: &ed.images };
+    let lifted = match &ed.gesture {
+        Gesture::Moving { id, .. } | Gesture::Reordering { id, .. } if ed.nested_instance(id) => Some(id.as_str()),
+        _ => None,
+    };
+    let paint = Paint { layout: &layout, styled: &styled, doc: &doc, media: &ed.shader_frames, images: &ed.images, skip: lifted };
     let live = |id: &str| -> Option<El> { (selected.as_deref() == Some(id)).then(|| el().absolute(0.0, 0.0).live_offset(&drag_live)) };
     let selected_root = selected.as_deref().and_then(|s| ed.top_root(&layout, s));
+    let lifted_root = lifted.and_then(|id| ed.top_root(&layout, id));
     let mut world = el().size(layout.size.0, layout.size.1);
     for (n, r) in paint.roots().into_iter().enumerate() {
         let id = styled.nodes[layout.boxes[r].styled].node_id().map(str::to_owned);
@@ -1129,9 +1134,15 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
         let holds_selection = if id.is_some() && id == selected_root { selected.clone() } else { None };
         let key = format!("root/{}", id.as_deref().map_or_else(|| n.to_string(), str::to_owned));
         let (paint, live) = (&paint, &live);
-        world = world.child(memo(key.clone(), (ed.canvas_gen, live_gen, holds_selection, t.dark), move || {
+        let lifting = if id.is_some() && id == lifted_root { lifted } else { None };
+        world = world.child(memo(key.clone(), (ed.canvas_gen, live_gen, holds_selection, t.dark, lifting), move || {
             paint.boxed(r, [0.0, 0.0], live).unwrap_or_else(el).key(key)
         }));
+    }
+    if let Some(i) = lifted.and_then(|id| layout.by_node.get(id))
+        && let Some(preview) = (Paint { skip: None, ..paint }).boxed(*i, [0.0, 0.0], &|_| None)
+    {
+        world = world.child(el().key("instance-drag-preview").absolute(0.0, 0.0).live_offset(&drag_live).child(preview));
     }
     let world = el().key("camera").absolute(0.0, 0.0).live_offset(&ed.live_pan).live_scale(&ed.live_zoom).origin(0.0, 0.0).child(world);
 
@@ -1289,7 +1300,11 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx) {
                 Gesture::Reordering { id, .. } => id.clone(),
                 _ => return,
             };
-            let plan = if free { None } else { ed.plan_flow_drop(&id, at) };
+            let plan = if free {
+                None
+            } else {
+                ed.plan_flow_drop(&id, at).filter(|drop| drop.parent != ed.page || !ed.instance_leaves_frame(&id, at))
+            };
             ed.gesture = Gesture::Reordering { id, moved, drop: plan };
             ed.drag_live.set(moved);
             ed.drag_screen.set([d.dx, d.dy]);
@@ -1316,10 +1331,17 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx) {
             ed.drag_screen.set([0.0, 0.0]);
             match gesture {
                 Gesture::Moving { id, left, top, moved } if !d.cancelled() && (moved[0].abs() > 0.01 || moved[1].abs() > 0.01) => {
-                    ed.commit_move(db, &id, (left + moved[0]).round(), (top + moved[1]).round());
+                    if ed.instance_leaves_frame(&id, at) {
+                        ed.commit_instance_canvas_drop(db, &id, moved);
+                    } else {
+                        ed.commit_move(db, &id, (left + moved[0]).round(), (top + moved[1]).round());
+                    }
                 }
                 Gesture::Reordering { id, moved, drop } if !d.cancelled() && (moved[0].abs() > 2.0 || moved[1].abs() > 2.0) => {
-                    if tx.mods().alt {
+                    let free = tx.mods().alt;
+                    if (free || drop.as_ref().is_none_or(|drop| drop.parent == ed.page)) && ed.instance_leaves_frame(&id, at) {
+                        ed.commit_instance_canvas_drop(db, &id, moved);
+                    } else if free {
                         ed.commit_free_drop(db, &id, moved);
                     } else if let Some(drop) = drop {
                         ed.commit_flow_drop(db, &id, drop);

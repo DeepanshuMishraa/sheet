@@ -92,6 +92,9 @@ pub enum Operation {
     InstanceCreate {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
+        /// Lets a later operation in the same transaction address the new root.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_id: Option<NodeId>,
         component_id: String,
         parent_id: Option<NodeId>,
         order: f64,
@@ -515,7 +518,7 @@ impl Document {
                     }
                     inverse.push(Operation::ComponentDefine { component, template: removed, stylesheet: sheet });
                 }
-                Operation::InstanceCreate { id, component_id, parent_id, order } => {
+                Operation::InstanceCreate { id, root_id, component_id, parent_id, order } => {
                     let component = doc.components.get(component_id).cloned().ok_or_else(|| comp(format!("component {component_id} does not exist")))?;
                     if doc.instances.len() >= components::MAX_INSTANCES {
                         return Err(comp("the document has too many instances"));
@@ -523,6 +526,10 @@ impl Document {
                     let record_id = id.clone().unwrap_or_else(|| crate::new_id("instance"));
                     if doc.instances.contains_key(&record_id) {
                         return Err(comp(format!("instance {record_id} already exists")));
+                    }
+                    let root_id = root_id.clone().unwrap_or_else(|| crate::new_id("element"));
+                    if doc.nodes.contains_key(&root_id) {
+                        return Err(ApplyError::NodeExists { id: root_id });
                     }
                     if let Some(p) = parent_id {
                         if !matches!(doc.nodes.get(p), Some(Node::Element(_))) {
@@ -540,7 +547,7 @@ impl Document {
                         }
                         // A placeholder in the template, expanded in every instance of its owner.
                         let placeholder = Node::Element(crate::ElementNode {
-                            id: crate::new_id("element"),
+                            id: root_id,
                             parent_id: Some(parent.clone()),
                             order: *order,
                             namespace: crate::Namespace::Html,
@@ -567,7 +574,6 @@ impl Document {
                             components::expand_nested(&mut doc, &nested, &cid, &mut changed, 2).map_err(comp)?;
                         }
                     } else {
-                        let root_id = crate::new_id("element");
                         doc.nodes.insert(
                             root_id.clone(),
                             Node::Element(crate::ElementNode { id: root_id.clone(), parent_id: parent_id.clone(), order: *order, ..template_root.clone() }),

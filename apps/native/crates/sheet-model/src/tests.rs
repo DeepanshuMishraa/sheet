@@ -141,9 +141,30 @@ mod components {
     }
 
     #[test]
+    fn a_supplied_instance_root_can_be_placed_in_the_creating_transaction() {
+        let doc = with_button();
+        let op: Operation = serde_json::from_value(serde_json::json!({
+            "type": "instance.create", "id": "i", "rootId": "button",
+            "componentId": "c", "parentId": "f", "order": 1.0
+        })).expect("instance create with a stable root");
+        let place = Operation::InstanceSetOverride {
+            instance_id: "i".into(),
+            id: "button".into(),
+            value: Override::CustomProperties { properties: [("left".into(), Some("20px".into()))].into() },
+        };
+        let made = run(&doc, vec![op.clone(), place]);
+        assert_eq!(made.document.instances["i"].root_id, "button");
+        assert_eq!(made.document.element("button").expect("root").styles["left"], "20px");
+        assert_eq!(run(&made.document, made.inverse.operations).document.nodes, doc.nodes);
+
+        let duplicate = Operation::InstanceCreate { id: Some("other".into()), root_id: Some("button".into()), component_id: "c".into(), parent_id: None, order: 2.0 };
+        assert!(made.document.apply(&Transaction::new("Duplicate root", vec![duplicate])).is_err());
+    }
+
+    #[test]
     fn a_whole_instance_can_move_and_undo_without_changing_its_bindings() {
         let result = run(&with_button(), vec![
-            Operation::InstanceCreate { id: Some("i".into()), component_id: "c".into(), parent_id: Some("f".into()), order: 1.0 },
+            Operation::InstanceCreate { id: Some("i".into()), root_id: None, component_id: "c".into(), parent_id: Some("f".into()), order: 1.0 },
         ]);
         let doc = result.document;
         let instance = &doc.instances["i"];
@@ -169,8 +190,8 @@ mod components {
     fn instances_follow_their_template_and_keep_overrides() {
         let doc = with_button();
         let r = run(&doc, vec![
-            Operation::InstanceCreate { id: Some("i1".into()), component_id: "c".into(), parent_id: Some("f".into()), order: 1.0 },
-            Operation::InstanceCreate { id: Some("i2".into()), component_id: "c".into(), parent_id: Some("f".into()), order: 2.0 },
+            Operation::InstanceCreate { id: Some("i1".into()), root_id: None, component_id: "c".into(), parent_id: Some("f".into()), order: 1.0 },
+            Operation::InstanceCreate { id: Some("i2".into()), root_id: None, component_id: "c".into(), parent_id: Some("f".into()), order: 2.0 },
         ]);
         let doc = r.document;
         assert_eq!(texts(&doc), vec!["Go", "Go", "Go"]);
@@ -195,7 +216,7 @@ mod components {
     #[test]
     fn deleting_an_instance_undoes_exactly() {
         let doc = with_button();
-        let doc = run(&doc, vec![Operation::InstanceCreate { id: Some("i".into()), component_id: "c".into(), parent_id: Some("f".into()), order: 1.0 }]).document;
+        let doc = run(&doc, vec![Operation::InstanceCreate { id: Some("i".into()), root_id: None, component_id: "c".into(), parent_id: Some("f".into()), order: 1.0 }]).document;
         let gone = run(&doc, vec![Operation::InstanceDelete { id: "i".into() }]);
         assert!(gone.document.instances.is_empty());
         assert_eq!(texts(&gone.document), vec!["Go"]);
@@ -207,7 +228,7 @@ mod components {
     #[test]
     fn a_component_with_instances_cannot_be_deleted_and_undo_redefines_it() {
         let doc = with_button();
-        let used = run(&doc, vec![Operation::InstanceCreate { id: None, component_id: "c".into(), parent_id: None, order: 9.0 }]).document;
+        let used = run(&doc, vec![Operation::InstanceCreate { id: None, root_id: None, component_id: "c".into(), parent_id: None, order: 9.0 }]).document;
         assert!(used.apply(&Transaction::new("x", vec![Operation::ComponentDelete { id: "c".into() }])).is_err());
         let gone = run(&doc, vec![Operation::ComponentDelete { id: "c".into() }]);
         assert!(gone.document.components.is_empty() && !gone.document.nodes.contains_key("t"));
@@ -231,13 +252,13 @@ mod components {
     #[test]
     fn nesting_a_component_in_itself_is_refused() {
         let doc = with_button();
-        assert!(doc.apply(&Transaction::new("x", vec![Operation::InstanceCreate { id: None, component_id: "c".into(), parent_id: Some("t".into()), order: 2.0 }])).is_err());
+        assert!(doc.apply(&Transaction::new("x", vec![Operation::InstanceCreate { id: None, root_id: None, component_id: "c".into(), parent_id: Some("t".into()), order: 2.0 }])).is_err());
     }
 
     #[test]
     fn components_round_trip_the_ts_json() {
         let doc = with_button();
-        let doc = run(&doc, vec![Operation::InstanceCreate { id: Some("i".into()), component_id: "c".into(), parent_id: Some("f".into()), order: 1.0 }]).document;
+        let doc = run(&doc, vec![Operation::InstanceCreate { id: Some("i".into()), root_id: None, component_id: "c".into(), parent_id: Some("f".into()), order: 1.0 }]).document;
         let json = doc.to_json();
         assert!(json.contains("\"templateRootIds\":[\"t\"]") && json.contains("\"componentId\":\"c\""));
         let Ok(again) = Document::parse(&json) else { panic!("parses") };
@@ -247,6 +268,12 @@ mod components {
             Err(e) => panic!("{e}"),
         };
         assert!(matches!(op, Operation::InstanceSetOverride { value: Override::CustomProperties { .. }, .. }));
+        let legacy = serde_json::json!({"kind":"attributes","attributes":{"aria-label":"Open"}});
+        let attributes: Override = serde_json::from_value(legacy.clone()).expect("legacy attribute override");
+        assert_eq!(serde_json::to_value(attributes).expect("serialize legacy override"), legacy);
+        let placed = serde_json::json!({"kind":"attributes","attributes":{"aria-label":"Open"},"properties":{"font-size":"34px"}});
+        let attributes: Override = serde_json::from_value(placed.clone()).expect("attribute override with styles");
+        assert_eq!(serde_json::to_value(attributes).expect("serialize attribute override with styles"), placed);
     }
 }
 
