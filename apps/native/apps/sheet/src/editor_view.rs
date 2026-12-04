@@ -675,6 +675,26 @@ impl App {
         self.open_menu(m);
     }
 
+    /// The layers under the pointer, deepest first; picking one selects it.
+    pub fn open_layer_picker(&mut self, at: rune::PointerPress) {
+        let Some(e) = self.editor() else { return };
+        let hits = e.hits_at(e.to_page([at.x - e.viewport[0], at.y - e.viewport[1]]));
+        if hits.is_empty() {
+            return;
+        }
+        let mut m = Menu::new(at, |s: &mut App, id, _| {
+            let id = id.to_owned();
+            if let Some(e) = s.editor_mut() {
+                e.select(Some(id));
+            }
+        });
+        for id in &hits {
+            let glyph = e.doc.nodes.get(id).map(|n| layer_glyph(n, 1)).unwrap_or("app-window");
+            m = m.item(Item::new(id, e.doc.layer_name(id)).icon(glyph).checked(e.selected.as_deref() == Some(id.as_str())));
+        }
+        self.open_menu(m);
+    }
+
     pub fn open_frame_menu(&mut self) {
         self.open_menu(frame_menu());
     }
@@ -1178,7 +1198,12 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
             }
             true
         })
-        .on_secondary_press(|s: &mut App, p: rune::PointerPress, _tx: &mut Tx| {
+        .on_secondary_press(|s: &mut App, p: rune::PointerPress, tx: &mut Tx| {
+            // ⌘ right-click lists every layer under the pointer, to reach a buried one.
+            if tx.mods().cmd {
+                s.open_layer_picker(p);
+                return;
+            }
             if let Some(ed) = s.editor_mut() {
                 let hit = ed.hit(ed.to_page([p.x - ed.viewport[0], p.y - ed.viewport[1]])).map(|h| ed.pick(&h));
                 if hit.is_some() {

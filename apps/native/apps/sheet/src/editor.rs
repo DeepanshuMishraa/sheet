@@ -523,7 +523,7 @@ fn px(v: Option<&String>) -> Option<f32> {
     v.and_then(|v| v.trim().strip_suffix("px").unwrap_or(v.trim()).parse::<f32>().ok())
 }
 
-fn fmt_px(v: f32) -> String {
+pub(crate) fn fmt_px(v: f32) -> String {
     let r = (v * 100.0).round() / 100.0;
     if r.fract() == 0.0 { format!("{}px", r as i64) } else { format!("{r}px") }
 }
@@ -1098,6 +1098,39 @@ impl Editor {
         self.styled.nodes[b.styled].node_id().map(str::to_owned)
     }
 
+    /// Every layer drawn at page point `p`, deepest first, as the selection would take it: a
+    /// node inside a component instance counts as its instance, listed once.
+    pub fn hits_at(&self, p: [f32; 2]) -> Vec<NodeId> {
+        fn walk(l: &Layout, st: &StyledTree, i: usize, p: [f32; 2], out: &mut Vec<usize>) {
+            let b = &l.boxes[i];
+            let [x, y, w, h] = b.rect;
+            let inside = p[0] >= x && p[0] <= x + w && p[1] >= y && p[1] <= y + h;
+            if st.nodes[b.styled].style.overflow_x != sheet_css::style::Overflow::Visible && !inside {
+                return;
+            }
+            if inside && !b.anonymous && i != 0 {
+                out.push(i);
+            }
+            for &c in &b.children {
+                walk(l, st, c, p, out);
+            }
+        }
+        let mut boxes = Vec::new();
+        walk(&self.layout, &self.styled, 0, p, &mut boxes);
+        let mut out: Vec<NodeId> = Vec::new();
+        for &i in boxes.iter().rev() {
+            let Some(id) = self.styled.nodes[self.layout.boxes[i].styled].node_id() else { continue };
+            if self.page.as_deref() == Some(id) {
+                continue;
+            }
+            let target = self.selection_target(id).to_owned();
+            if !out.contains(&target) {
+                out.push(target);
+            }
+        }
+        out
+    }
+
     /// The outermost instance at this node, including an instance placed inside another.
     fn selection_target<'a>(&'a self, id: &'a str) -> &'a str {
         let mut root = id;
@@ -1485,8 +1518,15 @@ impl Editor {
         if !absolute {
             return None;
         }
-        let left = px(e.styles.get("left")).or_else(|| computed.inset.left.fixed()).unwrap_or(0.0);
-        let top = px(e.styles.get("top")).or_else(|| computed.inset.top.fixed()).unwrap_or(0.0);
+        // A layer pinned right, bottom, centre or by scale has no px offset to read; take it
+        // from where it is laid out in its frame.
+        let laid = || {
+            let frame = self.containing_box(id)?;
+            let r = self.layout.boxes[*self.layout.by_node.get(id)?].rect;
+            Some(((r[0] - frame[0]).round(), (r[1] - frame[1]).round()))
+        };
+        let left = px(e.styles.get("left")).or_else(|| computed.inset.left.fixed()).or_else(|| laid().map(|l| l.0)).unwrap_or(0.0);
+        let top = px(e.styles.get("top")).or_else(|| computed.inset.top.fixed()).or_else(|| laid().map(|l| l.1)).unwrap_or(0.0);
         Some((left, top))
     }
 
@@ -2210,6 +2250,7 @@ impl Editor {
         let mut styles = BTreeMap::new();
         styles.insert("left".to_owned(), Some(fmt_px(left)));
         styles.insert("top".to_owned(), Some(fmt_px(top)));
+        self.keep_constraints(id, &mut styles);
         self.patch_styles(db, id, styles, "Move");
     }
 
@@ -2285,6 +2326,8 @@ impl Editor {
             self.relayout();
             return;
         }
+        let mut styles = styles;
+        self.keep_constraints(&id, &mut styles);
         self.patch_styles(db, &id, styles, "Resize");
     }
 
@@ -3475,6 +3518,54 @@ mod tests {
         let code = ed.selection_code(sheet_model::code::Styling::Inline).unwrap_or_default();
         assert!(code.contains("<button") && code.contains("Buy"), "{code}");
         assert!(ed.selection_html().is_some_and(|h| h.contains("Buy")));
+    }
+
+    #[test]
+    fn a_layer_pinned_right_follows_the_frame_edge_and_moves_keep_the_pin() {
+        use crate::constraints::{Axis, Pin};
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 400.0, 300.0, "Card");
+        let frame = ed.selected.clone().unwrap_or_default();
+        let free = [("position", "absolute"), ("left", "40px"), ("top", "40px"), ("width", "100px"), ("height", "50px")];
+        let node = Node::Element(sheet_model::ElementNode {
+            id: "badge".into(),
+            parent_id: Some(frame.clone()),
+            order: 1.0,
+            namespace: Default::default(),
+            tag: "div".into(),
+            attributes: BTreeMap::new(),
+            styles: free.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
+        });
+        ed.transact(&db, Transaction::new("Badge", vec![Operation::NodeInsert { node }]));
+        ed.select(Some("badge".into()));
+        assert_eq!(ed.constraint(Axis::X), Some(Pin::Start));
+        ed.select(Some(frame.clone()));
+        assert_eq!(ed.constraint(Axis::X), None, "a top-level frame has nothing to pin to");
+
+        ed.select(Some("badge".into()));
+        ed.set_constraint(&db, Axis::X, Pin::End);
+        assert_eq!((ed.style("right"), ed.style("left")), (Some("260px"), None));
+        let x = |ed: &Editor, id: &str| ed.layout.boxes[ed.layout.by_node[id]].rect[0];
+        assert_eq!(x(&ed, "badge") - x(&ed, &frame), 40.0, "it stays where it was");
+
+        ed.patch_styles(&db, &frame, BTreeMap::from([("width".to_owned(), Some("600px".to_owned()))]), "Wider");
+        assert_eq!(x(&ed, "badge") - x(&ed, &frame), 240.0, "it follows the right edge");
+
+        ed.select(Some("badge".into()));
+        assert_eq!(ed.movable("badge"), Some((240.0, 40.0)), "drags start from where it is drawn");
+        ed.commit_move(&db, "badge", 250.0, 60.0);
+        assert_eq!((ed.style("right"), ed.style("left"), ed.style("top")), (Some("250px"), None, Some("60px")));
+    }
+
+    #[test]
+    fn the_layer_picker_lists_every_layer_under_the_pointer_deepest_first() {
+        let (db, mut ed) = editor();
+        let frame = flow_frame(&db, &mut ed);
+        let [x, y, w, h] = ed.layout.boxes[ed.layout.by_node["b"]].rect;
+        assert_eq!(ed.hits_at([x + w / 2.0, y + h / 2.0]), vec!["b".to_owned(), frame.clone()]);
+        let [fx, fy, fw, fh] = ed.layout.boxes[ed.layout.by_node[&frame]].rect;
+        assert_eq!(ed.hits_at([fx + fw - 1.0, fy + fh - 1.0]), vec![frame]);
+        assert!(ed.hits_at([fx - 500.0, fy - 500.0]).is_empty());
     }
 
     #[test]

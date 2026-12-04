@@ -895,6 +895,11 @@ fn layout(t: &Theme, ed: &Editor, target: &str, text: bool, svg: bool) -> El {
     fields = fields.child(row().w_full().gap(6.0)
         .child(quick(t, ed, "width", Prefix::Letter("W"), fit))
         .child(quick(t, ed, "height", Prefix::Letter("H"), fit)));
+    if let (Some(h), Some(v)) = (ed.constraint(crate::constraints::Axis::X), ed.constraint(crate::constraints::Axis::Y)) {
+        fields = fields.child(row().w_full().gap(6.0)
+            .child(constraint_picker(t, crate::constraints::Axis::X, h))
+            .child(constraint_picker(t, crate::constraints::Axis::Y, v)));
+    }
     if !text && !svg {
         let clipped = ed.style("overflow") == Some("hidden");
         fields = fields.child(checkbox(t, "layout/clip", "Clip content", clipped, move |s: &mut App| {
@@ -902,6 +907,32 @@ fn layout(t: &Theme, ed: &Editor, target: &str, text: bool, svg: bool) -> El {
         }));
     }
     section(t, "Layout", true, trailing, Some(fields))
+}
+
+/// How a free layer keeps its place when its frame resizes, on one axis: a field that opens
+/// the five pins.
+fn constraint_picker(t: &Theme, axis: crate::constraints::Axis, pin: crate::constraints::Pin) -> El {
+    use crate::constraints::{Axis, Pin};
+    let (key, mark, help) = match axis {
+        Axis::X => ("layout/constraint/x", "arrow-right", "Horizontal constraint"),
+        Axis::Y => ("layout/constraint/y", "arrow-down", "Vertical constraint"),
+    };
+    row().key(key).grow(1.0).min_w(0.0).h(28.0).px(8.0).gap(6.0).radius(7.0).items_center().fill(t.well).border(1.0, t.line)
+        .hover(t.hover).focusable(true).label(help.to_owned()).help(help.to_owned())
+        .child(icon(mark, 12.0, t.muted_fg))
+        .child(label(pin.label(axis), ty::SM, t.ink).truncate().grow(1.0).min_w(0.0))
+        .child(icon("chevron-down", 10.0, t.muted_fg))
+        .on_press(move |s: &mut App| {
+            let mut m = Menu::new(key, move |s: &mut App, picked, _| {
+                if let Some(p) = Pin::from_id(picked) {
+                    s.with_editor(|e, db| e.set_constraint(db, axis, p));
+                }
+            });
+            for p in Pin::ALL {
+                m = m.item(Item::new(p.id(), p.label(axis)).checked(p == pin));
+            }
+            s.open_menu(m);
+        })
 }
 
 fn checkbox(t: &Theme, key: &str, text: &str, on: bool, toggle: impl Fn(&mut App) + 'static) -> El {
