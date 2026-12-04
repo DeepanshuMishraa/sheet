@@ -220,6 +220,8 @@ pub struct Editor {
     /// component colour in the layers panel and on the canvas. Rebuilt with `rows`.
     pub in_instance: Rc<HashSet<NodeId>>,
     pub instance_roots: Rc<HashSet<NodeId>>,
+    /// Instance slot elements: bound, but their children are the instance's own layers.
+    pub slots: Rc<HashSet<NodeId>>,
     /// The design's custom properties for the Variables panel. Rebuilt with `rows`.
     pub variables: Rc<Vec<crate::variables::Variable>>,
     pub variables_open: bool,
@@ -237,6 +239,8 @@ pub struct Editor {
     pub svg_draft: Option<SvgDraft>,
     /// A component being renamed in the Components panel: its id and the field.
     pub component_edit: Option<(String, TextEdit)>,
+    /// A prop value or a new variant being typed in the instance inspector.
+    pub prop_edit: Option<crate::component_props::PropEdit>,
     pub tool: Tool,
     /// When the current status message appeared, so a notice can leave on its own.
     pub status_seen: Option<(String, f64)>,
@@ -589,6 +593,7 @@ impl Editor {
             rows: Rc::new(Vec::new()),
             in_instance: Rc::new(Default::default()),
             instance_roots: Rc::new(Default::default()),
+            slots: Rc::new(Default::default()),
             variables: Rc::new(Vec::new()),
             variables_open: true,
             selection_vars: None,
@@ -598,6 +603,7 @@ impl Editor {
             icons_used: Rc::new(Vec::new()),
             svg_draft: None,
             component_edit: None,
+            prop_edit: None,
             tool: Tool::Select,
             status_seen: None,
             pen: Vec::new(),
@@ -935,6 +941,7 @@ impl Editor {
         self.rows = Rc::new(self.layer_rows());
         self.rows_gen += 1;
         self.in_instance = Rc::new(self.doc.instances.values().flat_map(|i| std::iter::once(i.root_id.clone()).chain(i.bindings.keys().cloned())).collect());
+        self.slots = Rc::new(self.doc.live_slots());
         self.variables = Rc::new(crate::variables::Variable::collect(&self.doc));
         self.icons_used = Rc::new(self.icons_in_use());
         self.sync_selection_vars();
@@ -1087,6 +1094,23 @@ impl Editor {
         let mut root = id;
         let mut at = Some(id);
         while let Some(node) = at.filter(|node| self.in_instance.contains(*node)) {
+            if self.instance_roots.contains(node) {
+                root = node;
+            }
+            at = self.doc.nodes.get(node).and_then(Node::parent_id);
+        }
+        root
+    }
+
+    /// Where a drop at a node lands: the nearest instance slot holding it, else (as for
+    /// selection) the outermost instance around it, else the node itself.
+    fn drop_target<'a>(&'a self, id: &'a str) -> &'a str {
+        let mut root = id;
+        let mut at = Some(id);
+        while let Some(node) = at.filter(|node| self.in_instance.contains(*node)) {
+            if self.slots.contains(node) {
+                return node;
+            }
             if self.instance_roots.contains(node) {
                 root = node;
             }
@@ -1729,7 +1753,7 @@ impl Editor {
     /// page), with the new component's id.
     fn define_op(name: &str, root: NodeId, template: Vec<Node>) -> (String, Operation) {
         let sheet = sheet_model::StyleSheet { id: sheet_model::new_id("stylesheet"), name: format!("component:{name}"), order: 1024.0, rules: Default::default(), rule_order: Vec::new() };
-        let component = sheet_model::Component { id: sheet_model::new_id("component"), name: name.to_owned(), template_root_ids: vec![root], stylesheet_id: Some(sheet.id.clone()), description: None };
+        let component = sheet_model::Component { id: sheet_model::new_id("component"), name: name.to_owned(), template_root_ids: vec![root], stylesheet_id: Some(sheet.id.clone()), description: None, props: Vec::new() };
         (component.id.clone(), Operation::ComponentDefine { component, template, stylesheet: Some(sheet) })
     }
 
@@ -1937,7 +1961,7 @@ impl Editor {
     fn create_placed_instance(&mut self, db: &Db, label: String, component_id: String, parent_id: PageId, order: f64, properties: BTreeMap<String, Option<String>>, mut ops: Vec<Operation>) {
         let instance_id = sheet_model::new_id("instance");
         let root = sheet_model::new_id("element");
-        ops.push(Operation::InstanceCreate { id: Some(instance_id.clone()), root_id: Some(root.clone()), component_id, parent_id, order });
+        ops.push(Operation::InstanceCreate { id: Some(instance_id.clone()), root_id: Some(root.clone()), component_id, parent_id, order, props: BTreeMap::new(), slots: BTreeMap::new() });
         if !properties.is_empty() {
             ops.push(Operation::InstanceSetOverride {
                 instance_id,
@@ -1985,9 +2009,9 @@ impl Editor {
         let index = self.index.clone();
         let mut skip: std::collections::HashSet<NodeId> = self.doc.descendants(&index, id).into_iter().collect();
         skip.insert(id.to_owned());
-        let target = self.hit_outside(p, &skip).map(|id| self.selection_target(&id).to_owned());
+        let target = self.hit_outside(p, &skip).map(|id| self.drop_target(&id).to_owned());
         let holds = |n: &str| {
-            !self.in_instance.contains(n) && self.doc.element(n).is_some_and(|e| {
+            self.slots.contains(n) || !self.in_instance.contains(n) && self.doc.element(n).is_some_and(|e| {
                 e.namespace == sheet_model::Namespace::Html
                     && !matches!(e.tag.as_str(), "img" | "input" | "textarea" | "video" | "canvas" | "br" | "hr")
                     && index.children(n).iter().any(|c| !skip.contains(c) && matches!(self.doc.nodes.get(c), Some(Node::Element(_))))
@@ -1998,7 +2022,7 @@ impl Editor {
             Some(target) => self.doc.nodes.get(target)?.parent_id().map(str::to_owned),
             None => self.page.clone(),
         };
-        if parent.as_ref().is_some_and(|id| self.in_instance.contains(id) || self.doc.element(id).is_none()) {
+        if parent.as_ref().is_some_and(|id| (self.in_instance.contains(id) && !self.slots.contains(id)) || self.doc.element(id).is_none()) {
             return None;
         }
         let parent_box = parent.as_ref().and_then(|id| self.layout.by_node.get(id)).copied().unwrap_or(0);
@@ -2481,8 +2505,8 @@ impl Editor {
             Some(n) => n.parent_id().map(str::to_owned),
             None => self.page.clone(),
         };
-        if parent.as_deref().is_some_and(|p| self.doc.bound_index().contains_key(p)) {
-            self.status = Some("Layers can't be pasted into a component instance; paste beside it instead.".into());
+        if parent.as_deref().is_some_and(|p| !self.doc.accepts_children(p)) {
+            self.status = Some("Layers can't be pasted into a component instance outside its slots; paste beside it, or into a slot.".into());
             return;
         }
         self.insert_copy(db, nodes, parent, "Paste");
@@ -2812,9 +2836,10 @@ impl Editor {
         if !self.can_move(id) {
             return;
         }
-        if let Some((t, _)) = target
+        if let Some((t, zone)) = target
             && self.in_instance.contains(t)
-            && (self.selection_target(t) != t || matches!(target, Some((_, sheet_model::pages::DropZone::Inside))))
+            && !(self.slots.contains(t) && matches!(zone, sheet_model::pages::DropZone::Inside))
+            && (self.selection_target(t) != t || matches!(zone, sheet_model::pages::DropZone::Inside))
         {
             self.status = Some("Layers inside a component instance cannot be moved by hand.".into());
             return;
@@ -3219,6 +3244,45 @@ mod tests {
         assert!(ed.component_code(&id).is_some_and(|html| html.contains("Button") && !html.contains("data-sheet-node")));
         ed.delete_component(&db, &id);
         assert_eq!(ed.doc.components.len(), 1, "refused while an instance uses it");
+    }
+
+    #[test]
+    fn instance_props_are_exposed_set_and_saved_as_variant_looks() {
+        use sheet_model::{PropKind, PropValue};
+        let (db, mut ed) = editor();
+        ed.new_component(&db);
+        let root = ed.selected.clone().expect("the new instance is selected");
+        let inst = ed.doc.instance_rooted_at(&root).expect("instance").id.clone();
+        assert!(ed.can_expose_text());
+        ed.expose_text(&db);
+        let c = ed.doc.components.values().next().cloned().expect("component");
+        assert!(matches!(c.props.as_slice(), [p] if matches!(p.kind, PropKind::Text { .. })), "{:?}", ed.status);
+        let label = c.props[0].name.clone();
+        ed.start_prop_value(&inst, &label);
+        if let Some(edit) = ed.prop_edit.as_mut() {
+            *edit.field_mut() = TextEdit::new("Buy now");
+        }
+        ed.commit_prop_edit(&db);
+        assert!(ed.doc.nodes.values().any(|n| matches!(n, Node::Text(t) if t.text == "Buy now")));
+
+        ed.start_new_variant(&c.id);
+        if let Some(edit) = ed.prop_edit.as_mut() {
+            *edit.field_mut() = TextEdit::new("size: sm, lg");
+        }
+        ed.commit_prop_edit(&db);
+        ed.set_prop(&db, &inst, "size", Some(PropValue::Text("lg".into())));
+        assert_eq!(ed.doc.element(&root).and_then(|e| e.attributes.get("data-size")).map(String::as_str), Some("lg"), "{:?}", ed.status);
+
+        // A restyle of the lg instance becomes the component's lg look.
+        ed.patch_styles(&db, &root, BTreeMap::from([("background".to_owned(), Some("red".to_owned()))]), "Fill");
+        ed.save_variant_style(&db, "size");
+        let sheet = ed.doc.components[&c.id].stylesheet_id.clone().and_then(|s| ed.doc.stylesheets.get(&s).cloned()).expect("stylesheet");
+        let lg = sheet.rules.values().find(|r| r.selector.ends_with("[data-size=\"lg\"]")).expect("variant rule");
+        assert_eq!(lg.declarations.get("background").map(String::as_str), Some("red"));
+        assert!(sheet.rules.values().any(|r| r.declarations.get("background").map(String::as_str) == Some("#171717")), "the template's own fill moved to a base rule");
+        let overrides = &ed.doc.instances[&inst].overrides;
+        assert!(overrides.get(&root).is_none_or(|o| !matches!(o, sheet_model::Override::CustomProperties { properties } if properties.contains_key("background"))));
+        assert!(ed.styled.by_id.get(&root).is_some(), "the instance still draws");
     }
 
     #[test]

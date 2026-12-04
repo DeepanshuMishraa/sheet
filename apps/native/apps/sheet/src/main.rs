@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod component_props;
 mod editor;
 mod editor_view;
 mod home;
@@ -646,7 +647,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     return true;
                 }
                 e.name_edit = None;
-                if e.component_edit.take().is_some() || e.page_edit.take().is_some() || e.var_edit.take().is_some() || e.svg_draft.take().is_some() {
+                if e.component_edit.take().is_some() || e.prop_edit.take().is_some() || e.page_edit.take().is_some() || e.var_edit.take().is_some() || e.svg_draft.take().is_some() {
                     return true;
                 }
                 if e.var_search.take().is_some() {

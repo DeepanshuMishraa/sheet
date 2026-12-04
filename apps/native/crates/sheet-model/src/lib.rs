@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-pub use components::{Binding, Component, Instance, Override};
+pub use components::{Binding, Component, Instance, Override, PropDef, PropKind, PropValue};
 pub use ops::{ApplyError, Operation, Transaction, TransactionResult};
 pub use pages::{Page, PageId};
 

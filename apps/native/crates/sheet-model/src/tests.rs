@@ -125,7 +125,7 @@ mod components {
         let doc = Document::empty("d", "D", 0.0);
         let doc = run(&doc, vec![Operation::NodeInsert { node: el("f", None, "div") }]).document;
         run(&doc, vec![Operation::ComponentDefine {
-            component: Component { id: "c".into(), name: "Button".into(), template_root_ids: vec!["t".into()], stylesheet_id: None, description: None },
+            component: Component { id: "c".into(), name: "Button".into(), template_root_ids: vec!["t".into()], stylesheet_id: None, description: None, props: Vec::new() },
             template: vec![el("t", None, "button"), text("tt", "t", "Go")],
             stylesheet: None,
         }])
@@ -157,14 +157,14 @@ mod components {
         assert_eq!(made.document.element("button").expect("root").styles["left"], "20px");
         assert_eq!(run(&made.document, made.inverse.operations).document.nodes, doc.nodes);
 
-        let duplicate = Operation::InstanceCreate { id: Some("other".into()), root_id: Some("button".into()), component_id: "c".into(), parent_id: None, order: 2.0 };
+        let duplicate = Operation::InstanceCreate { id: Some("other".into()), root_id: Some("button".into()), component_id: "c".into(), parent_id: None, order: 2.0, props: Default::default(), slots: Default::default() };
         assert!(made.document.apply(&Transaction::new("Duplicate root", vec![duplicate])).is_err());
     }
 
     #[test]
     fn a_whole_instance_can_move_and_undo_without_changing_its_bindings() {
         let result = run(&with_button(), vec![
-            Operation::InstanceCreate { id: Some("i".into()), root_id: None, component_id: "c".into(), parent_id: Some("f".into()), order: 1.0 },
+            Operation::InstanceCreate { id: Some("i".into()), root_id: None, component_id: "c".into(), parent_id: Some("f".into()), order: 1.0, props: Default::default(), slots: Default::default() },
         ]);
         let doc = result.document;
         let instance = &doc.instances["i"];
@@ -190,8 +190,8 @@ mod components {
     fn instances_follow_their_template_and_keep_overrides() {
         let doc = with_button();
         let r = run(&doc, vec![
-            Operation::InstanceCreate { id: Some("i1".into()), root_id: None, component_id: "c".into(), parent_id: Some("f".into()), order: 1.0 },
-            Operation::InstanceCreate { id: Some("i2".into()), root_id: None, component_id: "c".into(), parent_id: Some("f".into()), order: 2.0 },
+            Operation::InstanceCreate { id: Some("i1".into()), root_id: None, component_id: "c".into(), parent_id: Some("f".into()), order: 1.0, props: Default::default(), slots: Default::default() },
+            Operation::InstanceCreate { id: Some("i2".into()), root_id: None, component_id: "c".into(), parent_id: Some("f".into()), order: 2.0, props: Default::default(), slots: Default::default() },
         ]);
         let doc = r.document;
         assert_eq!(texts(&doc), vec!["Go", "Go", "Go"]);
@@ -216,7 +216,7 @@ mod components {
     #[test]
     fn deleting_an_instance_undoes_exactly() {
         let doc = with_button();
-        let doc = run(&doc, vec![Operation::InstanceCreate { id: Some("i".into()), root_id: None, component_id: "c".into(), parent_id: Some("f".into()), order: 1.0 }]).document;
+        let doc = run(&doc, vec![Operation::InstanceCreate { id: Some("i".into()), root_id: None, component_id: "c".into(), parent_id: Some("f".into()), order: 1.0, props: Default::default(), slots: Default::default() }]).document;
         let gone = run(&doc, vec![Operation::InstanceDelete { id: "i".into() }]);
         assert!(gone.document.instances.is_empty());
         assert_eq!(texts(&gone.document), vec!["Go"]);
@@ -228,7 +228,7 @@ mod components {
     #[test]
     fn a_component_with_instances_cannot_be_deleted_and_undo_redefines_it() {
         let doc = with_button();
-        let used = run(&doc, vec![Operation::InstanceCreate { id: None, root_id: None, component_id: "c".into(), parent_id: None, order: 9.0 }]).document;
+        let used = run(&doc, vec![Operation::InstanceCreate { id: None, root_id: None, component_id: "c".into(), parent_id: None, order: 9.0, props: Default::default(), slots: Default::default() }]).document;
         assert!(used.apply(&Transaction::new("x", vec![Operation::ComponentDelete { id: "c".into() }])).is_err());
         let gone = run(&doc, vec![Operation::ComponentDelete { id: "c".into() }]);
         assert!(gone.document.components.is_empty() && !gone.document.nodes.contains_key("t"));
@@ -252,13 +252,13 @@ mod components {
     #[test]
     fn nesting_a_component_in_itself_is_refused() {
         let doc = with_button();
-        assert!(doc.apply(&Transaction::new("x", vec![Operation::InstanceCreate { id: None, root_id: None, component_id: "c".into(), parent_id: Some("t".into()), order: 2.0 }])).is_err());
+        assert!(doc.apply(&Transaction::new("x", vec![Operation::InstanceCreate { id: None, root_id: None, component_id: "c".into(), parent_id: Some("t".into()), order: 2.0, props: Default::default(), slots: Default::default() }])).is_err());
     }
 
     #[test]
     fn components_round_trip_the_ts_json() {
         let doc = with_button();
-        let doc = run(&doc, vec![Operation::InstanceCreate { id: Some("i".into()), root_id: None, component_id: "c".into(), parent_id: Some("f".into()), order: 1.0 }]).document;
+        let doc = run(&doc, vec![Operation::InstanceCreate { id: Some("i".into()), root_id: None, component_id: "c".into(), parent_id: Some("f".into()), order: 1.0, props: Default::default(), slots: Default::default() }]).document;
         let json = doc.to_json();
         assert!(json.contains("\"templateRootIds\":[\"t\"]") && json.contains("\"componentId\":\"c\""));
         let Ok(again) = Document::parse(&json) else { panic!("parses") };
@@ -274,6 +274,198 @@ mod components {
         let placed = serde_json::json!({"kind":"attributes","attributes":{"aria-label":"Open"},"properties":{"font-size":"34px"}});
         let attributes: Override = serde_json::from_value(placed.clone()).expect("attribute override with styles");
         assert_eq!(serde_json::to_value(attributes).expect("serialize attribute override with styles"), placed);
+    }
+
+    mod props {
+        use super::*;
+        use crate::components::{PropDef, PropKind, PropValue};
+
+        fn def(name: &str, kind: PropKind) -> PropDef {
+            PropDef { name: name.into(), kind }
+        }
+        fn create(id: &str, props: &[(&str, PropValue)]) -> Operation {
+            Operation::InstanceCreate {
+                id: Some(id.into()),
+                root_id: Some(format!("{id}-root")),
+                component_id: "c".into(),
+                parent_id: Some("f".into()),
+                order: 1.0,
+                props: props.iter().map(|(k, v)| ((*k).to_owned(), v.clone())).collect(),
+                slots: Default::default(),
+            }
+        }
+        fn live_of(doc: &Document, inst: &str, template: &str) -> NodeId {
+            doc.instances[inst].bindings.iter().find(|(_, t)| t.as_str() == template).map(|(l, _)| l.clone()).unwrap_or_default()
+        }
+        fn text_of(doc: &Document, id: &str) -> String {
+            match doc.nodes.get(id) {
+                Some(Node::Text(t)) => t.text.clone(),
+                other => panic!("{id} is not text: {other:?}"),
+            }
+        }
+
+        /// Button (button > "Go") with label, size and loud props.
+        fn button_with_props() -> Document {
+            let doc = with_button();
+            run(&doc, vec![Operation::ComponentSetProps {
+                id: "c".into(),
+                props: vec![
+                    def("label", PropKind::Text { target: "tt".into() }),
+                    def("size", PropKind::Variant { options: vec!["sm".into(), "lg".into()], default: "sm".into() }),
+                    def("loud", PropKind::Boolean { default: false, target: None }),
+                ],
+            }])
+            .document
+        }
+
+        #[test]
+        fn props_drive_text_and_variant_attributes_and_undo() {
+            let doc = button_with_props();
+            let made = run(&doc, vec![create("i", &[("label", PropValue::Text("Buy".into())), ("size", PropValue::Text("lg".into()))])]);
+            let doc = made.document;
+            let root = doc.element("i-root").expect("root");
+            assert_eq!(root.attributes.get("data-size").map(String::as_str), Some("lg"));
+            assert_eq!(root.attributes.get("data-loud").map(String::as_str), Some("false"));
+            assert_eq!(text_of(&doc, &live_of(&doc, "i", "tt")), "Buy");
+
+            let set = run(&doc, vec![Operation::InstanceSetProps { instance_id: "i".into(), props: [("label".to_owned(), None), ("loud".to_owned(), Some(PropValue::Bool(true)))].into() }]);
+            assert_eq!(text_of(&set.document, &live_of(&set.document, "i", "tt")), "Go", "an unset text prop follows the template");
+            assert_eq!(set.document.element("i-root").and_then(|e| e.attributes.get("data-loud")).map(String::as_str), Some("true"));
+            let back = run(&set.document, set.inverse.operations.clone()).document;
+            assert_eq!(back.nodes, doc.nodes);
+            assert_eq!(back.instances, doc.instances);
+        }
+
+        #[test]
+        fn bad_prop_values_and_definitions_are_refused() {
+            let doc = run(&button_with_props(), vec![create("i", &[])]).document;
+            let bad = |p: &str, v: PropValue| doc.apply(&Transaction::new("x", vec![Operation::InstanceSetProps { instance_id: "i".into(), props: [(p.to_owned(), Some(v))].into() }])).is_err();
+            assert!(bad("size", PropValue::Text("xl".into())));
+            assert!(bad("loud", PropValue::Text("yes".into())));
+            assert!(bad("label", PropValue::Bool(true)));
+            assert!(bad("nope", PropValue::Text("x".into())));
+            let define = |props: Vec<PropDef>| doc.apply(&Transaction::new("x", vec![Operation::ComponentSetProps { id: "c".into(), props }])).is_err();
+            assert!(define(vec![def("children", PropKind::Text { target: "tt".into() })]), "reserved name");
+            assert!(define(vec![def("label", PropKind::Text { target: "t".into() })]), "a text prop needs a text node");
+            assert!(define(vec![def("label", PropKind::Text { target: "f".into() })]), "targets stay in the template");
+            assert!(define(vec![def("size", PropKind::Variant { options: vec!["a".into()], default: "b".into() })]), "default among options");
+        }
+
+        #[test]
+        fn template_edits_reach_instances_without_losing_props() {
+            let doc = run(&button_with_props(), vec![create("i", &[("label", PropValue::Text("Buy".into()))]), create("j", &[])]).document;
+            let edited = run(&doc, vec![
+                Operation::NodePatch { id: "tt".into(), patch: NodePatch::Text { text: "Start".into() } },
+                Operation::NodePatch { id: "t".into(), patch: NodePatch::Element { tag: None, attributes: Default::default(), styles: [("color".to_owned(), Some("red".to_owned()))].into() } },
+            ])
+            .document;
+            assert_eq!(text_of(&edited, &live_of(&edited, "i", "tt")), "Buy");
+            assert_eq!(text_of(&edited, &live_of(&edited, "j", "tt")), "Start");
+            let root = edited.element("i-root").expect("root");
+            assert_eq!(root.styles.get("color").map(String::as_str), Some("red"));
+            assert_eq!(root.attributes.get("data-size").map(String::as_str), Some("sm"), "a template patch keeps variant attributes");
+        }
+
+        #[test]
+        fn a_boolean_prop_hides_its_target() {
+            let doc = with_button();
+            let doc = run(&doc, vec![
+                Operation::NodeInsert { node: el("icon", Some("t"), "span") },
+                Operation::ComponentSetProps { id: "c".into(), props: vec![def("icon", PropKind::Boolean { default: true, target: Some("icon".into()) })] },
+            ])
+            .document;
+            let doc = run(&doc, vec![create("i", &[("icon", PropValue::Bool(false))])]).document;
+            let icon = live_of(&doc, "i", "icon");
+            assert_eq!(doc.element(&icon).and_then(|e| e.styles.get("display")).map(String::as_str), Some("none"));
+        }
+
+        /// Card (section > body > "Body") with a `content` slot on body.
+        fn card() -> Document {
+            let doc = Document::empty("d", "D", 0.0);
+            let doc = run(&doc, vec![Operation::NodeInsert { node: el("f", None, "div") }]).document;
+            run(&doc, vec![Operation::ComponentDefine {
+                component: Component {
+                    id: "c".into(),
+                    name: "Card".into(),
+                    template_root_ids: vec!["t".into()],
+                    stylesheet_id: None,
+                    description: None,
+                    props: vec![def("content", PropKind::Slot { target: "body".into() })],
+                },
+                template: vec![el("t", None, "section"), el("body", Some("t"), "div"), text("dflt", "body", "Body")],
+                stylesheet: None,
+            }])
+            .document
+        }
+
+        #[test]
+        fn slot_content_belongs_to_the_instance() {
+            let doc = run(&card(), vec![create("i", &[])]).document;
+            let body = live_of(&doc, "i", "body");
+            let kids: Vec<NodeId> = doc.index().children(&body).to_vec();
+            assert_eq!(kids.len(), 1);
+            assert!(!doc.bound_index().contains_key(&kids[0]), "default content is copied, not bound");
+            assert!(doc.accepts_children(&body) && !doc.accepts_children("i-root"));
+
+            // Free layers: insert, patch and delete inside the slot; undo is exact.
+            let added = run(&doc, vec![
+                Operation::NodeInsert { node: text("mine", &body, "Mine") },
+                Operation::NodePatch { id: kids[0].clone(), patch: NodePatch::Text { text: "Edited".into() } },
+            ]);
+            assert_eq!(text_of(&added.document, "mine"), "Mine");
+            assert_eq!(run(&added.document, added.inverse.operations.clone()).document.nodes, doc.nodes);
+
+            // Editing the template's default content does not reach existing instances.
+            let template_edit = run(&doc, vec![Operation::NodeInsert { node: text("d2", "body", "More") }]).document;
+            assert_eq!(template_edit.index().children(&body).len(), 1);
+
+            // Deleting the instance and undoing brings the slot content back.
+            let gone = run(&added.document, vec![Operation::InstanceDelete { id: "i".into() }]);
+            let back = run(&gone.document, gone.inverse.operations.clone()).document;
+            assert_eq!(back.nodes, added.document.nodes);
+        }
+
+        #[test]
+        fn an_instance_can_be_created_with_slot_content() {
+            let doc = card();
+            let op = Operation::InstanceCreate {
+                id: Some("i".into()),
+                root_id: Some("i-root".into()),
+                component_id: "c".into(),
+                parent_id: Some("f".into()),
+                order: 1.0,
+                props: Default::default(),
+                slots: [("content".to_owned(), vec![el("p", None, "p"), text("pt", "p", "Hello")])].into(),
+            };
+            let made = run(&doc, vec![op]);
+            let body = live_of(&made.document, "i", "body");
+            assert_eq!(made.document.index().children(&body), ["p".to_owned()]);
+            assert_eq!(text_of(&made.document, "pt"), "Hello");
+            assert!(!made.document.nodes.values().any(|n| matches!(n, Node::Text(t) if t.text == "Body" && t.id != "dflt")));
+            assert_eq!(run(&made.document, made.inverse.operations.clone()).document.nodes, doc.nodes);
+        }
+
+        #[test]
+        fn adding_a_slot_frees_existing_content_and_undo_binds_it_again() {
+            let mut doc = card();
+            doc = run(&doc, vec![Operation::ComponentSetProps { id: "c".into(), props: Vec::new() }]).document;
+            doc = run(&doc, vec![create("i", &[])]).document;
+            let body = live_of(&doc, "i", "body");
+            assert!(!doc.accepts_children(&body));
+            let slotted = run(&doc, vec![Operation::ComponentSetProps { id: "c".into(), props: vec![def("content", PropKind::Slot { target: "body".into() })] }]);
+            assert!(slotted.document.accepts_children(&body));
+            assert_eq!(slotted.document.instances["i"].bindings.len(), 2, "root and body stay bound");
+            let undone = run(&slotted.document, slotted.inverse.operations.clone()).document;
+            assert_eq!(undone.instances, doc.instances);
+        }
+
+        #[test]
+        fn props_round_trip_json() {
+            let doc = run(&button_with_props(), vec![create("i", &[("loud", PropValue::Bool(true)), ("label", PropValue::Text("Hi".into()))])]).document;
+            let json = doc.to_json();
+            assert!(json.contains(r#""kind":"variant""#) && json.contains(r#""loud":true"#));
+            assert_eq!(Document::parse(&json).expect("parses"), doc);
+        }
     }
 }
 

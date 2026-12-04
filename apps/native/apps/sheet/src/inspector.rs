@@ -639,10 +639,143 @@ fn component(t: &Theme, ed: &Editor, id: &str) -> Option<El> {
     } else {
         "Follows the component. Edits override it here; detach to rearrange it."
     };
-    Some(section(t, "Component", true, None, Some(col().w_full().gap(6.0)
+    let mut body = col().w_full().gap(6.0)
         .child(row().gap(6.0).items_center().child(icon("component", 14.0, t.ink)).child(label(format!("Instance of {name}"), ty::SM, t.ink)))
         .child(label(note, ty::XS, t.muted_fg).wrap().w_full())
-        .child(actions))))
+        .child(actions);
+    if let Some(props) = instance_props(t, ed) {
+        body = body.child(props);
+    }
+    Some(section(t, "Component", true, None, Some(body)))
+}
+
+fn prop_field(e: &mut Editor) -> Option<&mut rune::TextEdit> {
+    e.prop_edit.as_mut().map(crate::component_props::PropEdit::field_mut)
+}
+
+/// One option of a variant prop: lit when chosen.
+fn chip(t: &Theme, key: String, text: &str, on: bool) -> El {
+    row().key(key).h(24.0).px(8.0).radius(6.0).items_center().focusable(true).press_scale(mo::PRESS)
+        .fill(if on { t.hover } else { Color::TRANSPARENT })
+        .border(1.0, if on { t.input } else { t.line })
+        .hover(t.hover)
+        .child(label(text.to_owned(), ty::SM, if on { t.ink } else { t.muted_fg }))
+}
+
+/// The selected instance's props, each with its control, and the ways to add props.
+fn instance_props(t: &Theme, ed: &Editor) -> Option<El> {
+    use crate::component_props::PropEdit;
+    use sheet_model::{PropKind, PropValue};
+    let b = ed.bound_selection()?;
+    let (inst, c) = (&b.instance, &b.component);
+    let at_root = ed.selected.as_deref() == Some(inst.root_id.as_str());
+    let mut list = col().w_full().gap(8.0).pt(4.0);
+    for p in &c.props {
+        let (iid, name) = (inst.id.clone(), p.name.clone());
+        let title = row().w_full().items_center().gap(6.0)
+            .child(label(p.name.clone(), ty::MONO_XS, t.muted_fg).grow(1.0))
+            .child({
+                let (cid, name) = (c.id.clone(), p.name.clone());
+                el().key(format!("prop/{}/remove", p.name)).size(20.0, 20.0).radius(5.0).center().hover(t.hover).focusable(true)
+                    .help("Remove this prop from the component")
+                    .child(icon("close", 12.0, t.muted_fg))
+                    .on_press(move |s: &mut App| s.with_editor(|e, db| e.remove_prop(db, &cid, &name)))
+            });
+        let control = match &p.kind {
+            PropKind::Variant { options, .. } => {
+                let chosen = ed.prop_value(inst, c, &p.name);
+                let mut r = row().w_full().gap(4.0).wrap();
+                for o in options {
+                    let on = chosen == PropValue::Text(o.clone());
+                    let (iid, name, value) = (iid.clone(), name.clone(), o.clone());
+                    r = r.child(chip(t, format!("prop/{name}/{o}"), o, on).on_press(move |s: &mut App| {
+                        s.with_editor(|e, db| e.set_prop(db, &iid, &name, Some(PropValue::Text(value.clone()))))
+                    }));
+                }
+                if at_root {
+                    let name = name.clone();
+                    r = r.child(ghost(t, &format!("prop/{name}/save"), "Save look").help("Move this instance's style changes into the component, for the chosen option").on_press(move |s: &mut App| {
+                        s.with_editor(|e, db| e.save_variant_style(db, &name))
+                    }));
+                }
+                r
+            }
+            PropKind::Boolean { .. } => {
+                let on = ed.prop_value(inst, c, &p.name) == PropValue::Bool(true);
+                checkbox(t, &format!("prop/{name}/toggle"), if on { "On" } else { "Off" }, on, move |s: &mut App| {
+                    s.with_editor(|e, db| e.set_prop(db, &iid, &name, Some(PropValue::Bool(!on))))
+                })
+            }
+            PropKind::Text { .. } | PropKind::Attribute { .. } => match &ed.prop_edit {
+                Some(PropEdit::Value { instance, prop, field }) if *instance == inst.id && *prop == p.name => {
+                    let key = format!("prop/{name}/value");
+                    let save = |s: &mut App, _tx: &mut Tx| s.with_editor(|e, db| e.commit_prop_edit(db));
+                    row().w_full().child(field_input(t, inline_input(t, field, &key, false, "", prop_field).on_submit(save).on_focus_lost(save), &key))
+                }
+                _ => {
+                    let shown = match ed.prop_value(inst, c, &p.name) {
+                        PropValue::Text(s) if s.is_empty() => "Empty".to_owned(),
+                        PropValue::Text(s) => s,
+                        PropValue::Bool(b) => b.to_string(),
+                    };
+                    let set = inst.props.contains_key(&p.name);
+                    let reset = set.then(|| {
+                        let (iid, name) = (iid.clone(), name.clone());
+                        el().key(format!("prop/{name}/reset")).size(24.0, 24.0).radius(6.0).center().hover(t.hover).focusable(true)
+                            .help("Back to the component's value")
+                            .child(icon("rotate", 12.0, t.muted_fg))
+                            .on_press(move |s: &mut App| s.with_editor(|e, db| e.set_prop(db, &iid, &name, None)))
+                    });
+                    let mut r = row().w_full().gap(4.0).items_center().child(
+                        row().key(format!("prop/{name}/show")).grow(1.0).min_w(0.0).h(28.0).px(8.0).radius(8.0).items_center().fill(t.surface).border(1.0, t.line).hover(t.hover).focusable(true)
+                            .child(label(shown, ty::SM, if set { t.ink } else { t.muted_fg }).truncate())
+                            .on_press(move |s: &mut App| {
+                                if let Some(e) = s.editor_mut() {
+                                    e.start_prop_value(&iid, &name);
+                                }
+                            }),
+                    );
+                    if let Some(reset) = reset {
+                        r = r.child(reset);
+                    }
+                    r
+                }
+            },
+            PropKind::Slot { target } => {
+                let n = ed.doc.instances.get(&inst.id).and_then(|i| i.bindings.iter().find(|(_, t)| *t == target)).map(|(l, _)| ed.index.children(l).len()).unwrap_or(0);
+                row().child(label(format!("Slot · {n} layer{}", if n == 1 { "" } else { "s" }), ty::SM, t.muted_fg))
+            }
+        };
+        list = list.child(col().w_full().gap(4.0).child(title).child(control));
+    }
+    // New props from the selection.
+    let mut add = row().w_full().gap(4.0).wrap();
+    if ed.can_expose_text() {
+        add = add.child(ghost(t, "prop/add/text", "Text prop").help("Let each instance set this text").on_press(|s: &mut App| s.with_editor(|e, db| e.expose_text(db))));
+    }
+    if matches!(ed.doc.nodes.get(&b.template), Some(Node::Element(_))) && !c.slot_targets().any(|s| s == b.template) {
+        add = add.child(ghost(t, "prop/add/slot", "Slot").help("Each instance puts its own layers in here").on_press(|s: &mut App| s.with_editor(|e, db| e.make_slot(db))));
+    }
+    if !at_root && matches!(ed.doc.nodes.get(&b.template), Some(Node::Element(_))) {
+        add = add.child(ghost(t, "prop/add/visible", "Show/hide").help("A boolean prop that shows or hides this part").on_press(|s: &mut App| s.with_editor(|e, db| e.add_visibility(db))));
+    }
+    match &ed.prop_edit {
+        Some(PropEdit::NewVariant { component, field }) if *component == c.id => {
+            let key = "prop/add/variant-field".to_owned();
+            let save = |s: &mut App, _tx: &mut Tx| s.with_editor(|e, db| e.commit_prop_edit(db));
+            list = list.child(field_input(t, inline_input(t, field, &key, true, "size: sm, md, lg", prop_field).on_submit(save), &key));
+        }
+        _ if at_root => {
+            let cid = c.id.clone();
+            add = add.child(ghost(t, "prop/add/variant", "Variant").help("Options such as size: sm, md, lg; each can have its own look").on_press(move |s: &mut App| {
+                if let Some(e) = s.editor_mut() {
+                    e.start_new_variant(&cid);
+                }
+            }));
+        }
+        _ => {}
+    }
+    Some(list.child(add))
 }
 
 fn layout(t: &Theme, ed: &Editor, target: &str, text: bool, svg: bool) -> El {

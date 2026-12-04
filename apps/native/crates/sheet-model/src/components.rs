@@ -18,6 +18,8 @@ pub const MAX_COMPONENTS: usize = 256;
 pub const MAX_INSTANCES: usize = 2_000;
 pub const MAX_NESTING: usize = 32;
 
+pub const MAX_PROPS: usize = 64;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Component {
@@ -29,6 +31,184 @@ pub struct Component {
     pub stylesheet_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// The component's interface, as a code component's props: what an instance sets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub props: Vec<PropDef>,
+}
+
+/// One prop of a component. Names are camelCase identifiers, as JSX props are.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PropDef {
+    pub name: String,
+    #[serde(flatten)]
+    pub kind: PropKind,
+}
+
+/// What a prop drives. Targets are template node ids.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum PropKind {
+    /// The text of a template text node; the template's text is the default.
+    Text { target: NodeId },
+    /// One of `options`, set on the template root as `data-<name>`, so variant looks are
+    /// ordinary rules such as `[data-size="lg"] { … }` in the component stylesheet.
+    Variant { options: Vec<String>, default: String },
+    /// `data-<name>="true|false"` on the root; with a target, `false` hides that node.
+    Boolean {
+        default: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<NodeId>,
+    },
+    /// An attribute of a template element (an image's `src`, a link's `href`); the
+    /// template's value is the default.
+    Attribute { target: NodeId, attribute: String },
+    /// The target element's children belong to each instance: free layers, not bound.
+    Slot { target: NodeId },
+}
+
+/// A prop value an instance sets: a boolean for boolean props, a string for the rest.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PropValue {
+    Bool(bool),
+    Text(String),
+}
+
+impl PropValue {
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            PropValue::Text(s) => Some(s),
+            PropValue::Bool(_) => None,
+        }
+    }
+}
+
+/// What a prop does to one template node's live copies.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Effect {
+    Text(String),
+    Attr(String, String),
+    Hide,
+}
+
+/// `data-` plus the kebab-case prop name: `iconOnly` → `data-icon-only`.
+pub fn data_attribute(name: &str) -> String {
+    let mut out = String::from("data-");
+    for c in name.chars() {
+        if c.is_ascii_uppercase() {
+            out.push('-');
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Whether `name` is a prop name: a JS identifier of ASCII letters and digits, not a
+/// name React reserves.
+pub fn valid_prop_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_alphanumeric())
+        && name.len() <= 48
+        && !matches!(name, "children" | "key" | "ref" | "style" | "class" | "classname")
+}
+
+/// A fresh prop name from a layer label: camelCase letters and digits, numbered past
+/// `taken` (`label`, `label2`, …).
+pub fn prop_name_from(label: &str, taken: &[&str]) -> String {
+    let mut base = String::new();
+    let mut upper = false;
+    for c in label.chars() {
+        if c.is_ascii_alphanumeric() {
+            if base.is_empty() {
+                if c.is_ascii_alphabetic() {
+                    base.push(c.to_ascii_lowercase());
+                }
+            } else if upper {
+                base.push(c.to_ascii_uppercase());
+            } else {
+                base.push(c);
+            }
+            upper = false;
+        } else {
+            upper = !base.is_empty();
+        }
+    }
+    base.truncate(40);
+    if !valid_prop_name(&base) {
+        base = "prop".into();
+    }
+    if !taken.contains(&base.as_str()) {
+        return base;
+    }
+    (2..).map(|n| format!("{base}{n}")).find(|n| !taken.contains(&n.as_str())).unwrap_or(base)
+}
+
+impl Component {
+    pub fn prop(&self, name: &str) -> Option<&PropDef> {
+        self.props.iter().find(|p| p.name == name)
+    }
+
+    /// Template element ids whose children each instance owns.
+    pub fn slot_targets(&self) -> impl Iterator<Item = &str> {
+        self.props.iter().filter_map(|p| if let PropKind::Slot { target } = &p.kind { Some(target.as_str()) } else { None })
+    }
+
+    /// Template node → what `values` (falling back to defaults) do to its copies.
+    pub(crate) fn effects(&self, values: &BTreeMap<String, PropValue>) -> HashMap<NodeId, Vec<Effect>> {
+        let mut out: HashMap<NodeId, Vec<Effect>> = HashMap::new();
+        let root = self.template_root_ids.first().cloned().unwrap_or_default();
+        for p in &self.props {
+            let v = values.get(&p.name);
+            match &p.kind {
+                PropKind::Text { target } => {
+                    if let Some(text) = v.and_then(PropValue::as_text) {
+                        out.entry(target.clone()).or_default().push(Effect::Text(text.to_owned()));
+                    }
+                }
+                PropKind::Variant { options, default } => {
+                    let chosen = v.and_then(PropValue::as_text).filter(|s| options.iter().any(|o| o == s)).unwrap_or(default);
+                    out.entry(root.clone()).or_default().push(Effect::Attr(data_attribute(&p.name), chosen.to_owned()));
+                }
+                PropKind::Boolean { default, target } => {
+                    let on = match v {
+                        Some(PropValue::Bool(b)) => *b,
+                        _ => *default,
+                    };
+                    out.entry(root.clone()).or_default().push(Effect::Attr(data_attribute(&p.name), on.to_string()));
+                    if let (false, Some(t)) = (on, target) {
+                        out.entry(t.clone()).or_default().push(Effect::Hide);
+                    }
+                }
+                PropKind::Attribute { target, attribute } => {
+                    if let Some(value) = v.and_then(PropValue::as_text) {
+                        out.entry(target.clone()).or_default().push(Effect::Attr(attribute.clone(), value.to_owned()));
+                    }
+                }
+                PropKind::Slot { .. } => {}
+            }
+        }
+        out
+    }
+
+    /// Whether `value` is a value prop `name` accepts; the reason when it is not.
+    pub fn check_value(&self, name: &str, value: &PropValue) -> Result<(), String> {
+        let def = self.prop(name).ok_or_else(|| {
+            let names: Vec<&str> = self.props.iter().map(|p| p.name.as_str()).collect();
+            format!("component \"{}\" has no prop `{name}` (its props: {})", self.name, if names.is_empty() { "none".into() } else { names.join(", ") })
+        })?;
+        match (&def.kind, value) {
+            (PropKind::Slot { .. }, _) => Err(format!("`{name}` is a slot: put layers inside the instance's slot element instead of setting a value")),
+            (PropKind::Boolean { .. }, PropValue::Bool(_)) => Ok(()),
+            (PropKind::Boolean { .. }, PropValue::Text(_)) => Err(format!("`{name}` is a boolean prop: pass true or false")),
+            (_, PropValue::Bool(_)) => Err(format!("`{name}` takes a string, not a boolean")),
+            (PropKind::Variant { options, .. }, PropValue::Text(s)) if !options.contains(s) => Err(format!("`{name}` is one of {}, not \"{s}\"", options.join(", "))),
+            (_, PropValue::Text(s)) if s.chars().count() > 10_000 => Err(format!("the value for `{name}` is over 10000 characters")),
+            _ => Ok(()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -64,6 +244,9 @@ pub struct Instance {
     /// Live node → its divergence from the template.
     #[serde(default)]
     pub overrides: BTreeMap<NodeId, Override>,
+    /// Prop name → value; props it leaves out take the component's defaults.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub props: BTreeMap<String, PropValue>,
 }
 
 /// A bound live node: which instance holds it and which template node it mirrors.
@@ -135,6 +318,168 @@ impl Document {
         self.instances.values().find(|i| i.root_id == id)
     }
 
+    /// Live slot elements: bound nodes whose template node is a slot target, so their
+    /// children belong to the instance.
+    pub fn live_slots(&self) -> HashSet<NodeId> {
+        let mut out = HashSet::new();
+        for inst in self.instances.values() {
+            let Some(c) = self.components.get(&inst.component_id) else { continue };
+            let targets: HashSet<&str> = c.slot_targets().collect();
+            if targets.is_empty() {
+                continue;
+            }
+            out.extend(inst.bindings.iter().filter(|(_, t)| targets.contains(t.as_str())).map(|(l, _)| l.clone()));
+        }
+        out
+    }
+
+    /// Whether layers may be inserted into or moved under `id`: anything but a bound
+    /// instance node, except an instance's slot element.
+    pub fn accepts_children(&self, id: &str) -> bool {
+        !self.bound_index().contains_key(id) || self.live_slots().contains(id)
+    }
+
+    /// The slot prop of `component` that `id` (a template node) sits under, as default
+    /// content: such nodes are copied into instances once and never bound.
+    pub fn in_slot_defaults(&self, id: &str) -> bool {
+        let Some(owner) = self.template_owner(id).and_then(|c| self.components.get(&c)) else { return false };
+        let targets: HashSet<&str> = owner.slot_targets().collect();
+        if targets.is_empty() {
+            return false;
+        }
+        let mut at = self.nodes.get(id).and_then(Node::parent_id);
+        while let Some(p) = at {
+            if targets.contains(p) {
+                return true;
+            }
+            at = self.nodes.get(p).and_then(Node::parent_id);
+        }
+        false
+    }
+
+    /// The reason `props` cannot be `component`'s props, if any.
+    pub fn check_props(&self, component: &Component, props: &[PropDef]) -> Result<(), String> {
+        if props.len() > MAX_PROPS {
+            return Err(format!("a component has at most {MAX_PROPS} props"));
+        }
+        let mut names = HashSet::new();
+        let mut slots: Vec<&str> = Vec::new();
+        for p in props {
+            // `children` is React's own slot; only a slot may take that name.
+            let children_slot = p.name == "children" && matches!(p.kind, PropKind::Slot { .. });
+            if !valid_prop_name(&p.name) && !children_slot {
+                return Err(format!("\"{}\" is not a prop name: use a camelCase identifier of letters and digits, such as label or iconOnly, and not key, ref or style (children only for a slot)", p.name));
+            }
+            if !names.insert(p.name.as_str()) {
+                return Err(format!("the prop `{}` is declared twice", p.name));
+            }
+            let in_template = |t: &str| self.template_owner(t).as_deref() == Some(component.id.as_str());
+            let target = match &p.kind {
+                PropKind::Text { target, .. } => {
+                    if !matches!(self.nodes.get(target), Some(Node::Text(_))) {
+                        return Err(format!("the text prop `{}` must target a text node, and `{target}` is not one", p.name));
+                    }
+                    Some(target)
+                }
+                PropKind::Variant { options, default } => {
+                    if options.is_empty() || options.len() > 32 {
+                        return Err(format!("the variant prop `{}` needs 1 to 32 options", p.name));
+                    }
+                    if options.iter().any(|o| o.is_empty() || o.len() > 64 || o.contains('"')) {
+                        return Err(format!("each option of `{}` needs 1 to 64 characters without quotes", p.name));
+                    }
+                    if !options.contains(default) {
+                        return Err(format!("the default of `{}` (\"{default}\") must be one of its options", p.name));
+                    }
+                    None
+                }
+                PropKind::Boolean { target, .. } => target.as_ref(),
+                PropKind::Attribute { target, attribute, .. } => {
+                    let ok = !attribute.is_empty() && attribute.len() <= 64 && attribute.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == ':' || c == '_');
+                    if !ok || attribute.starts_with("data-sheet") || attribute == "style" {
+                        return Err(format!("`{attribute}` cannot be the attribute of prop `{}`", p.name));
+                    }
+                    Some(target)
+                }
+                PropKind::Slot { target } => {
+                    slots.push(target);
+                    Some(target)
+                }
+            };
+            if let Some(t) = target {
+                if !in_template(t) {
+                    return Err(format!("prop `{}` targets `{t}`, which is not in the template of \"{}\"", p.name, component.name));
+                }
+                if !matches!(p.kind, PropKind::Text { .. }) && !matches!(self.nodes.get(t), Some(Node::Element(_))) {
+                    return Err(format!("prop `{}` must target an element, and `{t}` is not one", p.name));
+                }
+            }
+        }
+        // Targets inside a slot's default content are never bound, so props cannot reach them.
+        let under_slot = |id: &str| {
+            let mut at = self.nodes.get(id).and_then(Node::parent_id);
+            while let Some(p) = at {
+                if slots.contains(&p) {
+                    return true;
+                }
+                at = self.nodes.get(p).and_then(Node::parent_id);
+            }
+            false
+        };
+        for p in props {
+            let t = match &p.kind {
+                PropKind::Text { target, .. } | PropKind::Attribute { target, .. } | PropKind::Slot { target } => Some(target),
+                PropKind::Boolean { target, .. } => target.as_ref(),
+                PropKind::Variant { .. } => None,
+            };
+            if let Some(t) = t
+                && under_slot(t)
+            {
+                return Err(format!("prop `{}` targets `{t}`, inside a slot's default content; slot content belongs to each instance", p.name));
+            }
+        }
+        Ok(())
+    }
+
+    /// Live node `live` of instance `inst`, recomputed: template, then props, then override.
+    pub(crate) fn render_live(&self, inst: &Instance, live: &str) -> Result<Option<Node>, String> {
+        let Some(template_id) = inst.bindings.get(live) else { return Ok(None) };
+        let (Some(t), Some(l)) = (self.nodes.get(template_id), self.nodes.get(live)) else { return Ok(None) };
+        let effects = self.components.get(&inst.component_id).map(|c| c.effects(&inst.props)).unwrap_or_default();
+        let fx = effects.get(template_id).map(Vec::as_slice).unwrap_or(&[]);
+        live_from_template(t, l, fx, inst.overrides.get(live)).map(Some)
+    }
+
+    /// Recomputes every bound node of instance `id`.
+    pub(crate) fn rerender_instance(&mut self, id: &str, changed: &mut HashSet<NodeId>) -> Result<(), String> {
+        let Some(inst) = self.instances.get(id).cloned() else { return Ok(()) };
+        // A nested instance's root is bound in both records; its own record renders it.
+        let lives: Vec<NodeId> = {
+            let nested_roots: HashSet<&str> = self.instances.values().filter(|i| i.id != id).map(|i| i.root_id.as_str()).collect();
+            inst.bindings.keys().filter(|l| !nested_roots.contains(l.as_str())).cloned().collect()
+        };
+        for live in &lives {
+            if let Some(node) = self.render_live(&inst, live)? {
+                if self.nodes.get(live) != Some(&node) {
+                    changed.insert(live.clone());
+                }
+                self.nodes.insert(live.clone(), node);
+            }
+        }
+        Ok(())
+    }
+
+    /// The expanded copies of nested record `nested` (rooted in a template) in every
+    /// instance of the template's component.
+    pub(crate) fn expanded_copies(&self, nested: &Instance) -> Vec<String> {
+        let Some(owner) = self.template_owner(&nested.root_id) else { return Vec::new() };
+        self.instances_of(&owner)
+            .into_iter()
+            .filter_map(|outer| self.bound_clone(&outer, &nested.root_id))
+            .filter_map(|copy_root| self.instance_rooted_at(&copy_root).map(|i| i.id.clone()))
+            .collect()
+    }
+
     pub(crate) fn instances_of(&self, component: &str) -> Vec<String> {
         self.instances.values().filter(|i| i.component_id == component).map(|i| i.id.clone()).collect()
     }
@@ -177,18 +522,34 @@ impl Document {
     }
 }
 
-/// A live node recomputed from its template and its override (refresh, then apply).
-pub fn live_from_template(template: &Node, live: &Node, ov: Option<&Override>) -> Result<Node, String> {
+/// A live node recomputed from its template, the prop effects on it, and its override.
+pub(crate) fn live_from_template(template: &Node, live: &Node, effects: &[Effect], ov: Option<&Override>) -> Result<Node, String> {
     match (template, live) {
         (Node::Text(t), Node::Text(l)) => {
-            let text = match ov {
-                Some(Override::Text { text }) => text.clone(),
-                _ => t.text.clone(),
-            };
+            let mut text = t.text.clone();
+            for fx in effects {
+                if let Effect::Text(s) = fx {
+                    text.clone_from(s);
+                }
+            }
+            if let Some(Override::Text { text: o }) = ov {
+                text.clone_from(o);
+            }
             Ok(Node::Text(crate::TextNode { text, ..l.clone() }))
         }
         (Node::Element(t), Node::Element(l)) => {
             let mut e = ElementNode { tag: t.tag.clone(), attributes: t.attributes.clone(), styles: t.styles.clone(), ..l.clone() };
+            for fx in effects {
+                match fx {
+                    Effect::Attr(k, v) => {
+                        e.attributes.insert(k.clone(), v.clone());
+                    }
+                    Effect::Hide => {
+                        e.styles.insert("display".into(), "none".into());
+                    }
+                    Effect::Text(_) => {}
+                }
+            }
             match ov {
                 None => {}
                 Some(Override::Text { .. }) => return Err(format!("a text override cannot apply to element {}", l.id)),
@@ -217,22 +578,27 @@ pub(crate) fn fill_instance(doc: &mut Document, component: &Component, live_root
     doc.nodes.insert(live_root.to_owned(), Node::Element(ElementNode { tag: t.tag.clone(), attributes: t.attributes.clone(), styles: t.styles.clone(), ..l }));
     bindings.insert(live_root.to_owned(), t.id.clone());
     changed.insert(live_root.to_owned());
+    let slots: HashSet<String> = component.slot_targets().map(str::to_owned).collect();
     let mut clone_map: HashMap<NodeId, NodeId> = HashMap::from([(t.id.clone(), live_root.to_owned())]);
-    let mut stack = vec![(t.id.clone(), live_root.to_owned())];
-    while let Some((tp, lp)) = stack.pop() {
+    // (template parent, live parent, whether the copies are a slot's default content).
+    let mut stack = vec![(t.id.clone(), live_root.to_owned(), false)];
+    while let Some((tp, lp, in_slot)) = stack.pop() {
         let mut kids: Vec<Node> = doc.nodes.values().filter(|n| n.parent_id() == Some(tp.as_str())).cloned().collect();
         kids.sort_by(|a, b| a.order().total_cmp(&b.order()).then_with(|| a.id().cmp(b.id())));
+        let unbound = in_slot || slots.contains(&tp);
         for child in kids {
             let mut clone = child.clone();
             let new_id = crate::new_id(if matches!(child, Node::Text(_)) { "text" } else { "element" });
             clone.set_id(new_id.clone());
             clone.set_place(Some(lp.clone()), child.order());
             doc.nodes.insert(new_id.clone(), clone);
-            bindings.insert(new_id.clone(), child.id().to_owned());
+            if !unbound {
+                bindings.insert(new_id.clone(), child.id().to_owned());
+            }
             clone_map.insert(child.id().to_owned(), new_id.clone());
             changed.insert(new_id.clone());
             if matches!(child, Node::Element(_)) {
-                stack.push((child.id().to_owned(), new_id));
+                stack.push((child.id().to_owned(), new_id, unbound));
             }
         }
     }
@@ -253,8 +619,17 @@ pub(crate) fn expand_nested(doc: &mut Document, nested: &Instance, live_placehol
     let mut bindings = BTreeMap::new();
     fill_instance(doc, &component, live_placeholder, &mut bindings, changed, depth)?;
     let id = crate::new_id("instance");
-    doc.instances.insert(id.clone(), Instance { id, component_id: component.id.clone(), root_id: live_placeholder.to_owned(), bindings, overrides: BTreeMap::new() });
-    Ok(())
+    doc.instances.insert(id.clone(), Instance { id: id.clone(), component_id: component.id.clone(), root_id: live_placeholder.to_owned(), bindings, overrides: BTreeMap::new(), props: nested.props.clone() });
+    doc.rerender_instance(&id, changed)
+}
+
+/// Removes `nodes` (live copies) from instance `id`'s bindings and overrides, for nodes that
+/// became a slot's content.
+pub(crate) fn unbind(doc: &mut Document, id: &str, nodes: &HashSet<NodeId>) {
+    if let Some(rec) = doc.instances.get_mut(id) {
+        rec.bindings.retain(|l, _| !nodes.contains(l));
+        rec.overrides.retain(|l, _| !nodes.contains(l));
+    }
 }
 
 /// Drops instance records (or their bindings) that name removed nodes; returns snapshots of
@@ -284,15 +659,20 @@ pub(crate) fn prune_records(doc: &mut Document, removed: &HashSet<NodeId>) -> Ve
 
 /// Recomputes every live node bound to template node `template` (after a template patch).
 pub(crate) fn propagate_patch(doc: &mut Document, template: &str, changed: &mut HashSet<NodeId>) -> Result<(), String> {
-    let Some(t) = doc.nodes.get(template).cloned() else { return Ok(()) };
-    let targets: Vec<(NodeId, Option<Override>)> = doc
+    let targets: Vec<(String, NodeId)> = doc
         .instances
         .values()
-        .flat_map(|i| i.bindings.iter().filter(|(_, tid)| tid.as_str() == template).map(|(l, _)| (l.clone(), i.overrides.get(l).cloned())))
+        .flat_map(|i| i.bindings.iter().filter(|(_, tid)| tid.as_str() == template).map(|(l, _)| (i.id.clone(), l.clone())))
         .collect();
-    for (live_id, ov) in targets {
-        if let Some(live) = doc.nodes.get(&live_id).cloned() {
-            doc.nodes.insert(live_id.clone(), live_from_template(&t, &live, ov.as_ref())?);
+    let nested_roots: HashSet<NodeId> = doc.instances.values().map(|i| i.root_id.clone()).collect();
+    for (inst_id, live_id) in targets {
+        let Some(inst) = doc.instances.get(&inst_id) else { continue };
+        // A nested instance's root follows its own component, not the outer placeholder.
+        if nested_roots.contains(&live_id) && inst.root_id != live_id {
+            continue;
+        }
+        if let Some(node) = doc.render_live(inst, &live_id)? {
+            doc.nodes.insert(live_id.clone(), node);
             changed.insert(live_id);
         }
     }
