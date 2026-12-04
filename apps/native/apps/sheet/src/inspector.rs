@@ -6,7 +6,8 @@
 use std::collections::BTreeMap;
 
 use rune::{Align, Color, Cursor, El, Side, TextStyle, Tx, col, el, row, text_input};
-use rune_kit::{ColorPicker, Hsv, Kit};
+use rune_kit::syntax::{Syntax, SyntaxTheme};
+use rune_kit::{CodeEditor, ColorPicker, Hsv, Kit};
 use sheet_model::Node;
 use sheet_render::SvgPaintKind;
 
@@ -18,7 +19,7 @@ use crate::menu::{Item, Menu};
 use crate::props::{Paint, ShadowLayer, dimension, replace_drop_shadow, shadow_parts};
 use crate::theme::{Theme, mo, ty};
 use crate::variables::Edit as VarEdit;
-use crate::widgets::{Seg, Slide, empty, field, field_input, floating, ghost, icon_button, label, primary, segmented, slider};
+use crate::widgets::{Seg, Slide, empty, field, field_input, floating, ghost, icon_button, kbd, label, primary, segmented, slider};
 
 /// What sits before a field's value: a letter (X, W), an icon, or nothing.
 #[derive(Clone, Copy)]
@@ -524,78 +525,159 @@ fn svg_icon_name(e: &mut Editor) -> Option<&mut rune::TextEdit> {
     e.svg_draft.as_mut().map(|d| &mut d.name)
 }
 
-/// The "Create from SVG code" form: a name and a code box; Create parses the markup and
-/// places the icon, or says what in it was refused.
-fn svg_draft(t: &Theme, d: &crate::editor::SvgDraft) -> El {
-    // A code area: Return breaks the line as an editor does, ⌘Return creates the icon.
-    let code = rune::auto_grow(
-        text_input(&d.code, ty::MONO_XS)
-            .key("svg/code")
-            .autofocus()
-            .w_full()
-            .color(t.ink)
-            .placeholder("<svg viewBox=\"0 0 24 24\">\n  <path d=\"…\" />\n</svg>", t.muted_fg)
-            .on_edit(|s: &mut App| s.editor_edit(svg_code))
-            .on_submit(|s: &mut App, tx: &mut Tx| {
-                if tx.mods().cmd {
-                    s.with_editor(|e, db| e.create_svg_icon(db));
-                } else {
-                    s.editor_edit(svg_code).insert("\n");
-                }
-            }),
-        12,
-        24,
-    );
-    // The header reads the markup as it is typed: a live preview, or what is wrong with it.
+/// The "New icon from SVG" dialog: the markup in a code editor (line numbers, highlighting,
+/// indenting) beside a live preview, and the icon's name in the editor's tab. Create parses
+/// the markup and places the icon, or says what in it was refused.
+pub(crate) fn svg_dialog(t: &Theme, d: &crate::editor::SvgDraft) -> El {
     let text = d.code.text.trim();
-    let (status, preview) = if text.is_empty() {
-        ("Paste or type an <svg> element".to_owned(), None)
-    } else {
-        match sheet_icons::svg::parse(text) {
-            Ok(root) => {
-                let (shapes, vb) = sheet_icons::svg::markup_preview(&root);
-                (format!("{} shape{} · ready", shapes.len(), if shapes.len() == 1 { "" } else { "s" }), Some(sheet_render::icon_el_in(&shapes, vb, 16.0, 1.5, t.ink)))
-            }
-            Err(e) => (e.to_string().split(". ").next().unwrap_or("").to_owned(), None),
-        }
+    let parsed = (!text.is_empty()).then(|| sheet_icons::svg::parse(text).map(|root| sheet_icons::svg::markup_preview(&root)));
+    let ok = matches!(parsed, Some(Ok(_)));
+
+    let head = row().w_full().pl(20.0).pr(14.0).pt(18.0).pb(16.0).gap(12.0).items_center()
+        .child(crate::widgets::accent_shell(t, el().size(36.0, 36.0).radius(10.0).continuous_corners().center()).child(icon("pen-tool", 18.0, t.accent_fg)))
+        .child(col().grow(1.0).min_w(0.0).gap(2.0)
+            .child(label("New icon from SVG", ty::TITLE, t.ink))
+            .child(label("Paste or write markup. Shapes, groups and gradients become an editable icon.", ty::SM, t.muted_fg).truncate()))
+        .child(icon_button(t, "svg/close", "close", "Close").on_press(close_svg_dialog));
+
+    // The editor's tab: the icon's name as a file name, and what the markup reads as.
+    let name = text_input(&d.name, ty::MONO_SM)
+        .single_line()
+        .key("svg/name")
+        .color(t.ink)
+        .placeholder("untitled", t.muted_fg)
+        .on_edit(|s: &mut App| s.editor_edit(svg_icon_name))
+        .on_submit(|_: &mut App, tx: &mut Tx| tx.focus("svg/code", false));
+    let (dot, status) = match &parsed {
+        None => (t.muted_fg.alpha(0.5), "Empty".to_owned()),
+        Some(Ok((shapes, _))) => (t.success, format!("{} shape{}", shapes.len(), if shapes.len() == 1 { "" } else { "s" })),
+        Some(Err(e)) => (t.destructive, e.to_string().split(". ").next().unwrap_or("Not valid SVG").to_owned()),
     };
-    let ok = preview.is_some();
-    let head = row().w_full().h(30.0).px(10.0).gap(8.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line)
-        .child(label("SVG", ty::MONO_XS, t.muted_fg))
-        .child(label(status, ty::XS, if ok || text.is_empty() { t.muted_fg } else { t.destructive }).truncate().grow(1.0).min_w(0.0))
-        .child(el().size(22.0, 22.0).radius(5.0).center().fill(t.surface).border(1.0, t.line).child(preview.unwrap_or_else(el)));
-    let area = col().key("svg/code/well").w_full().radius(8.0).fill(t.well).border(1.0, t.line).clip_rounded(8.0)
-        .child(head)
-        .child(el().w_full().px(10.0).py(8.0).cursor(Cursor::Text).child(code));
-    col().w_full().gap(8.0).py(6.0)
-        .child(inline_field(t, "svg/name", &d.name, false, "Icon name (optional)", svg_icon_name, |_s: &mut App, tx: &mut Tx| tx.focus("svg/code", false)))
-        .child(area)
-        .child(label("Shapes, groups and gradients become an editable icon; scripts and links are left out. ⌘Return creates it.", ty::XS, t.muted_fg).wrap().w_full())
-        .child(row().gap(6.0)
-            .child(crate::widgets::primary(t, "svg/create", "Create icon").on_press(|s: &mut App| s.with_editor(|e, db| e.create_svg_icon(db))))
-            .child(ghost(t, "svg/cancel", "Cancel").on_press(|s: &mut App| {
-                if let Some(e) = s.editor_mut() {
-                    e.svg_draft = None;
-                }
-            })))
+    let lines = d.code.text.lines().count().max(1);
+    // The name hugs its text (12pt mono is 7.2pt a glyph), so ".svg" reads as its extension.
+    let name_w = (if d.name.text.is_empty() { 8 } else { d.name.text.chars().count() } as f32 * 7.2).min(180.0);
+    let tab = row().w_full().h(36.0).px(12.0).gap(8.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line)
+        .child(row().h(24.0).pl(8.0).pr(10.0).gap(6.0).radius(7.0).continuous_corners().items_center().fill(t.surface).border(1.0, t.line)
+            .child(icon("file", 12.0, t.muted_fg))
+            .child(row().items_center().child(el().w(name_w).cursor(Cursor::Text).child(name)).child(label(".svg", ty::MONO_SM, t.muted_fg))))
+        .child(el().grow(1.0))
+        .child(row().gap(6.0).items_center().min_w(0.0).shrink()
+            .child(el().size(6.0, 6.0).radius(3.0).fill(dot))
+            .child(label(status, ty::XS, if matches!(parsed, Some(Err(_))) { t.destructive } else { t.muted_fg }).truncate()))
+        .child(el().w(1.0).h(14.0).fill(t.line))
+        .child(label(format!("{lines} line{}", if lines == 1 { "" } else { "s" }), ty::XS, t.muted_fg));
+
+    // The gutter wears the code area's own well, split from it by a hairline.
+    let mut kit = Kit::neutral(t.dark);
+    kit.c.layer_01 = t.field;
+    kit.c.border_muted = t.line;
+    let syntax = svg_syntax(t, &kit);
+    let code = el().key("svg/code").w_full().child(
+        CodeEditor::new(&d.code)
+            .language("xml")
+            .syntax_theme(syntax)
+            .style(ty::MONO_SM)
+            .plain()
+            .tab_width(2)
+            .auto_close_pairs(true)
+            .height(318.0)
+            .placeholder("<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\">\n  <path d=\"M4 12h16\" />\n</svg>")
+            .on_edit(|s: &mut App| s.editor_edit(svg_code))
+            .on_submit(|s: &mut App, tx: &mut Tx| create_svg(s, tx))
+            .build(&kit),
+    );
+    let editor = col().key("svg/editor").grow(1.0).min_w(0.0).radius(12.0).continuous_corners().clip_rounded(12.0)
+        .fill(t.field).border(1.0, t.line)
+        .child(tab)
+        .child(code);
+
+    // The preview: the icon on a dot grid, large and at the size it lands at.
+    let (big, small, size) = match &parsed {
+        Some(Ok((shapes, vb))) => (
+            sheet_render::icon_el_in(shapes, *vb, 88.0, 1.5, t.ink),
+            sheet_render::icon_el_in(shapes, *vb, 24.0, 1.5, t.ink),
+            format!("{} × {}", fmt_dim(vb.0), fmt_dim(vb.1)),
+        ),
+        _ => (icon("image", 28.0, t.muted_fg.alpha(0.5)), el().size(24.0, 24.0), "—".to_owned()),
+    };
+    let stage = el().w_full().grow(1.0).center().fill(t.canvas).border_sides([0.0, 0.0, 1.0, 0.0], t.line)
+        .child(el().size(120.0, 120.0).radius(16.0).continuous_corners().center().fill(t.surface).border(1.0, t.line)
+            .box_shadow(rune::Shadow { x: 0.0, y: 6.0, blur: 18.0, spread: -6.0, color: Color::BLACK.alpha(if t.dark { 0.5 } else { 0.12 }), inset: false })
+            .child(big));
+    let facts = col().w_full().px(14.0).py(12.0).gap(8.0)
+        .child(row().w_full().items_center().child(label("Actual size", ty::XS, t.muted_fg).grow(1.0)).child(small))
+        .child(row().w_full().items_center().child(label("View box", ty::XS, t.muted_fg).grow(1.0)).child(label(size, ty::MONO_XS, t.ink)));
+    let preview = col().key("svg/preview").w(208.0).radius(12.0).continuous_corners().clip_rounded(12.0).fill(t.field).border(1.0, t.line)
+        .child(row().w_full().h(36.0).px(14.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line).child(label("Preview", ty::LABEL, t.muted_fg)))
+        .child(stage)
+        .child(facts);
+
+    let body = row().w_full().h(356.0).px(20.0).gap(12.0).child(editor).child(preview);
+
+    let create = crate::widgets::primary_icon(t, "svg/create", "plus", "Create icon").on_press_tx(create_svg);
+    let foot = row().w_full().px(20.0).pt(16.0).pb(18.0).gap(8.0).items_center()
+        .child(row().gap(6.0).items_center()
+            .child(kbd(t, "⌘ Return"))
+            .child(label("create", ty::XS, t.muted_fg))
+            .child(el().w(6.0))
+            .child(kbd(t, "Esc"))
+            .child(label("close", ty::XS, t.muted_fg)))
+        .child(el().grow(1.0))
+        .child(ghost(t, "svg/cancel", "Cancel").on_press(close_svg_dialog))
+        .child(if ok { create } else { create.opacity(0.5) });
+
+    col().w(720.0).child(head).child(body).child(foot)
 }
 
-/// The Icons tab's SVG filter: a button that opens the "Create from SVG code" form, then the
+fn close_svg_dialog(s: &mut App) {
+    if let Some(e) = s.editor_mut() {
+        e.svg_draft = None;
+    }
+}
+
+fn create_svg(s: &mut App, tx: &mut Tx) {
+    crate::widgets::bump(tx);
+    s.with_editor(|e, db| e.create_svg_icon(db));
+}
+
+/// A view box side without trailing zeros: `24`, `12.5`.
+fn fmt_dim(v: f32) -> String {
+    let s = format!("{v:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// Markup colours in the spirit of Xcode's: tags, attributes and values kept apart, brackets
+/// quiet.
+fn svg_syntax(t: &Theme, kit: &Kit) -> SyntaxTheme {
+    let c = |s: &str| rune::color::hex(s).unwrap_or(t.ink);
+    let (tag, attr, string, number, comment) = if t.dark {
+        (c("#FF7AB2"), c("#9EF1DD"), c("#FC6A5D"), c("#D0BF69"), c("#6C7986"))
+    } else {
+        (c("#AD3DA4"), c("#3E8087"), c("#C41A16"), c("#1C00CF"), c("#8A99A6"))
+    };
+    SyntaxTheme::from_kit(kit)
+        .with(Syntax::Keyword, tag)
+        .with(Syntax::Type, tag)
+        .with(Syntax::Attribute, attr)
+        .with(Syntax::Property, attr)
+        .with(Syntax::String, string)
+        .with(Syntax::Number, number)
+        .with(Syntax::Comment, comment)
+        .with(Syntax::Punctuation, t.muted_fg)
+        .with(Syntax::Operator, t.muted_fg)
+}
+
+/// The Icons tab's SVG filter: a button that opens the "New icon from SVG" dialog, then the
 /// icons this design has made from SVG (filtered by the tab's search). Press one to place
 /// another copy, as library icons place; right-click to find where it is used.
 pub(crate) fn svg_icons(t: &Theme, ed: &Editor) -> El {
     let mut c = col().w_full().gap(8.0).px(12.0).pb(12.0);
-    match &ed.svg_draft {
-        Some(d) => c = c.child(svg_draft(t, d)),
-        None => {
-            c = c.child(crate::widgets::secondary(t, "svg/new", "Create from SVG code").w_full().on_press_tx(|s: &mut App, tx: &mut Tx| {
-                if let Some(e) = s.editor_mut() {
-                    e.svg_draft = Some(crate::editor::SvgDraft { name: rune::TextEdit::new(""), code: rune::TextEdit::new("") });
-                }
-                tx.focus("svg/code", false);
-            }));
+    c = c.child(crate::widgets::secondary(t, "svg/new", "Create from SVG code").w_full().on_press_tx(|s: &mut App, tx: &mut Tx| {
+        if let Some(e) = s.editor_mut() {
+            e.svg_draft = Some(crate::editor::SvgDraft { name: rune::TextEdit::new(""), code: rune::TextEdit::new("") });
         }
-    }
+        tx.focus("svg/code", false);
+    }));
     let query = ed.icon_query.text.trim().to_ascii_lowercase();
     let mine: Vec<&crate::editor::UsedIcon> = ed.icons_used.iter().filter(|u| u.source == crate::editor::IconSource::Custom).collect();
     let shown: Vec<&&crate::editor::UsedIcon> = mine.iter().filter(|u| query.is_empty() || u.name.to_ascii_lowercase().contains(&query)).collect();

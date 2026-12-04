@@ -799,6 +799,10 @@ pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
             }
         }));
     }
+    if let Some(d) = &ed.svg_draft {
+        // No dismiss on the backdrop: a stray click must not throw away pasted markup.
+        root = root.child(modal(t, "svg", crate::inspector::svg_dialog(t, d), |_: &mut App| {}));
+    }
     if let Some(r) = crate::panels::review(t, ed) {
         root = root.child(modal(t, "review", r, |s: &mut App| {
             if let Some(e) = s.editor_mut() {

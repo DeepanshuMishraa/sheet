@@ -522,6 +522,16 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         // Keep canvas shortcuts out of the picker. Focused controls handle their own keys.
         return false;
     }
+    if let Some(e) = s.editor_mut()
+        && e.svg_draft.is_some()
+    {
+        // The SVG dialog is modal: Escape closes it, and canvas shortcuts stay out of its fields.
+        if ev.key == Key::Escape {
+            e.svg_draft = None;
+            return true;
+        }
+        return false;
+    }
     let in_field = tx.focused().is_some_and(|k| k.starts_with("prop/") || k.starts_with("page/") || (k.starts_with("component/") && k.ends_with("/name")) || k.starts_with("var/") || k.starts_with("svg/") || matches!(k, "search" | "design-name" | "canvas-text" | "icon-search" | "comment-draft" | "version-name"));
     if s.menu.is_some() {
         if ev.key == Key::Escape {
@@ -742,7 +752,7 @@ fn scene_component(s: &mut App) {
     s.with_editor(|e, db| e.define_component(db));
 }
 
-/// The left Icons tab on its SVG filter (one SVG icon made, the form open), and nothing
+/// The left Icons tab on its SVG filter (one SVG icon made), and nothing
 /// selected so the Design tab shows Variables (folded) and the Page colour row. Writes to
 /// the database, so run it on a copy (`SHEET_DATA_DIR`).
 fn scene_panels(s: &mut App) {
@@ -757,8 +767,21 @@ fn scene_panels(s: &mut App) {
         e.right = editor::RightTab::Design;
         e.right_open = true;
         e.variables_open = false;
-        e.svg_draft = Some(editor::SvgDraft { name: rune::TextEdit::new("Logo"), code: rune::TextEdit::new("<svg viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"9\"/></svg>") });
     }
+}
+
+/// The "New icon from SVG" dialog over the editor, with markup in it.
+fn scene_svg(s: &mut App) {
+    scene_editor(s);
+    let code = "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\">\n  <!-- A sun -->\n  <circle cx=\"12\" cy=\"12\" r=\"4\" />\n  <path d=\"M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4\" />\n  <path d=\"M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4\" />\n</svg>";
+    if let Some(e) = s.editor_mut() {
+        e.svg_draft = Some(editor::SvgDraft { name: rune::TextEdit::new("sun"), code: rune::TextEdit::new(code) });
+    }
+}
+
+fn scene_svg_dark(s: &mut App) {
+    scene_svg(s);
+    s.theme_choice = ThemeChoice::Dark;
 }
 
 /// The editor with a text layer selected: the inspector's type controls.
@@ -824,7 +847,7 @@ fn scene_toast_dark(s: &mut App) {
 
 fn main() {
     let spec = AppSpec::<App> {
-        scenes: &[("editor", scene_editor), ("inspector", scene_inspector), ("inspector-text", scene_inspector_text), ("component", scene_component), ("panels", scene_panels), ("toast", scene_toast), ("toast-dark", scene_toast_dark), ("dark", scene_dark), ("settings", scene_settings), ("palette", scene_palette), ("palette-dark", scene_palette_dark), ("home-collapsed", scene_home_collapsed), ("settings-dark", scene_settings_dark)],
+        scenes: &[("editor", scene_editor), ("inspector", scene_inspector), ("inspector-text", scene_inspector_text), ("component", scene_component), ("panels", scene_panels), ("toast", scene_toast), ("toast-dark", scene_toast_dark), ("dark", scene_dark), ("settings", scene_settings), ("palette", scene_palette), ("palette-dark", scene_palette_dark), ("home-collapsed", scene_home_collapsed), ("settings-dark", scene_settings_dark), ("svg", scene_svg), ("svg-dark", scene_svg_dark)],
         min_size: Some((960.0, 620.0)),
         on_key: Some(on_key),
         poll: Some(poll),
