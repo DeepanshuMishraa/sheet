@@ -17,6 +17,8 @@ hmac = "0.12"
 sha2 = "0.10"
 getrandom = "0.2"
 tempfile = "3"
+sheet-css.workspace = true
+sheet-layout.workspace = true
 
 [[bin]]
 name = "sheet-mcp"

@@ -106,6 +106,15 @@ pub enum Applied {
     Duplicate { revision: i64 },
 }
 
+/// The design, branch, page and selection open in the editor, for agents' `getSelection`.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct EditorFocus {
+    pub design_id: String,
+    pub draft_id: Option<String>,
+    pub page_id: Option<String>,
+    pub selection: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Listing {
     Active,
@@ -130,6 +139,7 @@ CREATE TABLE IF NOT EXISTS `asset` (`id` text PRIMARY KEY NOT NULL, `user_id` te
 CREATE TABLE IF NOT EXISTS `user_preferences` (`user_id` text PRIMARY KEY NOT NULL, `shortcuts` text NOT NULL, `updated_at` integer NOT NULL, FOREIGN KEY (`user_id`) REFERENCES `user`(`id`) ON UPDATE no action ON DELETE cascade);
 CREATE TABLE IF NOT EXISTS `design_comment` (`id` text NOT NULL, `design_id` text NOT NULL, `user_id` text NOT NULL, `node_id` text NOT NULL, `node_label` text NOT NULL, `body` text NOT NULL, `author` text DEFAULT 'user' NOT NULL, `resolved_at` integer, `created_at` integer NOT NULL, `updated_at` integer NOT NULL, PRIMARY KEY(`id`, `user_id`), FOREIGN KEY (`design_id`,`user_id`) REFERENCES `design`(`id`,`user_id`) ON UPDATE no action ON DELETE cascade);
 CREATE TABLE IF NOT EXISTS `design_layer_state` (`design_id` text NOT NULL, `user_id` text NOT NULL, `collapsed` text NOT NULL, `updated_at` integer NOT NULL, PRIMARY KEY(`design_id`, `user_id`), FOREIGN KEY (`design_id`,`user_id`) REFERENCES `design`(`id`,`user_id`) ON UPDATE no action ON DELETE cascade);
+CREATE TABLE IF NOT EXISTS `editor_focus` (`user_id` text PRIMARY KEY NOT NULL, `design_id` text NOT NULL, `draft_id` text, `page_id` text, `selection` text NOT NULL, `updated_at` integer NOT NULL);
 "#;
 
 /// Where the desktop app keeps its file: `SHEET_DATA_DIR`, else the OS app-data folder.
@@ -441,6 +451,29 @@ impl Db {
             )
             .map_err(sql("save collapsed layers"))?;
         Ok(())
+    }
+
+    /// Tells agents what the person has selected: the open design, its branch and page, and
+    /// the selected node ids. One row; the latest editor to write wins.
+    pub fn set_editor_focus(&self, focus: &EditorFocus) -> Result<(), DbError> {
+        let json = serde_json::to_string(&focus.selection).map_err(|e| DbError::Invalid(format!("The selection could not be encoded ({e}); agents keep the previous one.")))?;
+        self.conn
+            .execute(
+                "INSERT INTO editor_focus (user_id, design_id, draft_id, page_id, selection, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(user_id) DO UPDATE SET design_id = excluded.design_id, draft_id = excluded.draft_id, page_id = excluded.page_id, selection = excluded.selection, updated_at = excluded.updated_at",
+                params![LOCAL_USER, focus.design_id, focus.draft_id, focus.page_id, json, now_ms()],
+            )
+            .map_err(sql("save the editor selection"))?;
+        Ok(())
+    }
+
+    /// What the person last had open and selected, if an editor has said.
+    pub fn editor_focus(&self) -> Result<Option<(EditorFocus, i64)>, DbError> {
+        let row: Option<(String, Option<String>, Option<String>, String, i64)> = self
+            .conn
+            .query_row("SELECT design_id, draft_id, page_id, selection, updated_at FROM editor_focus WHERE user_id = ?1", params![LOCAL_USER], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .optional()
+            .map_err(sql("read the editor selection"))?;
+        Ok(row.map(|(design_id, draft_id, page_id, sel, at)| (EditorFocus { design_id, draft_id, page_id, selection: serde_json::from_str(&sel).unwrap_or_default() }, at)))
     }
 
     pub fn version_document(&self, version: &str) -> Result<Document, DbError> {

@@ -309,6 +309,15 @@ impl StyledTree {
         overrides
     }
 
+    /// The declarations that win for each of `ids` on `page`: rules and inline styles in
+    /// cascade order, shorthands expanded and `var()` resolved (what devtools calls computed,
+    /// before units are resolved).
+    pub fn matched_declarations(doc: &Document, page: &sheet_model::PageId, env: Env, ids: &HashSet<NodeId>) -> HashMap<NodeId, BTreeMap<String, String>> {
+        let mut declarations = HashMap::new();
+        Self::build_inner(doc, &doc.visible_roots(page), env, Some(("", ids, &mut declarations)));
+        declarations
+    }
+
     fn subtree_declarations(doc: &Document, page: &sheet_model::PageId, env: Env, root: &str, ids: &HashSet<NodeId>) -> HashMap<NodeId, BTreeMap<String, String>> {
         let mut declarations = HashMap::new();
         Self::build_inner(doc, &doc.visible_roots(page), env, Some((root, ids, &mut declarations)));

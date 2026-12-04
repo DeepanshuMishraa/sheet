@@ -6,9 +6,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod code;
 pub mod components;
 pub mod diff;
 mod export;
+pub mod html;
 pub mod merge;
 pub mod frames;
 pub mod ops;

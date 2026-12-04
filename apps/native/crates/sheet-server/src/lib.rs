@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod canvas_tools;
 pub mod handoff;
 pub mod presence;
 pub mod tools;
@@ -24,7 +25,7 @@ pub const DEFAULT_ADDR: &str = "127.0.0.1:4100";
 const TOOLS_JSON: &str = include_str!("tools.json");
 const MAX_BODY: usize = 8 * 1024 * 1024;
 
-pub const INSTRUCTIONS: &str = "Several agents can work in Sheet at once; Sheet knows which one you are from your MCP session.\n\nWhen another agent is in your design, each tool result for it ends with a note naming the agent and the node ids it is touching. Never edit, move, delete, restyle or undo those nodes. If your task needs them or could conflict, stop and ask the user how to split the work. Expect stale revisions near other agents: re-read, rebase your edit, retry once.\n\nEvery design has theme tokens. When you create or restyle a design, first define its variables with setVariables (colors, spacing, radii, font families and weights), then style with var(--name) instead of raw values; the person edits them in the Variables panel. Read existing ones with listVariables and reuse them.\n\nFor icons use insertIcon (library) or insertSvg (your own SVG markup).\n\nKeep reads small: getWebDocument with rootId for one frame, getWebHTML for markup, exportDesign with path to save files.\n\nWhen the task in a design is done, call finishWork { designId } once.";
+pub const INSTRUCTIONS: &str = "Several agents can work in Sheet at once; Sheet knows which one you are from your MCP session.\n\nWhen another agent is in your design, each tool result for it ends with a note naming the agent and the node ids it is touching. Never edit, move, delete, restyle or undo those nodes. If your task needs them or could conflict, stop and ask the user how to split the work. Expect stale revisions near other agents: re-read, rebase your edit, retry once.\n\nEvery design has theme tokens. When you create or restyle a design, first define its variables with setVariables (colors, spacing, radii, font families and weights), then style with var(--name) instead of raw values; the person edits them in the Variables panel. Read existing ones with listVariables and reuse them.\n\nWhen the request says this, here or the selected, call getSelection first to see what the person has open.\n\nBuild with writeHtml: HTML plus <style> becomes editable layers and rules in one step; write a screen one section per call. Reuse components (listComponents): write them as tags like <PricingCard plan=\"pro\">children</PricingCard>. Fix copy with setText; check structure with getTreeSummary and styles with getComputedStyles. exportCode turns a frame into React.\n\nFor icons use insertIcon (library) or insertSvg (your own SVG markup).\n\nKeep reads small: getTreeSummary for structure, getWebDocument with rootId for one frame, getWebHTML for markup, exportDesign with path to save files.\n\nWhen the task in a design is done, call finishWork { designId } once.";
 
 #[derive(Debug)]
 pub enum ServeError {

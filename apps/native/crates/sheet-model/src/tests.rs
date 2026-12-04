@@ -555,3 +555,159 @@ mod variables {
         assert_eq!(rename_references("calc(var(--ink) + var(--inkwell))", "ink", "fg").as_deref(), Some("calc(var(--fg) + var(--inkwell))"));
     }
 }
+
+mod html_import {
+    use super::*;
+    use crate::components::{PropDef, PropKind};
+    use crate::html::{Target, decode, parse_declarations};
+
+    fn import(doc: &Document, html: &str, target: Target<'_>) -> (Document, crate::html::Import) {
+        let plan = match doc.import_html(html, target) {
+            Ok(p) => p,
+            Err(e) => panic!("{e}"),
+        };
+        match doc.apply(&Transaction::new("Import", plan.operations.clone())) {
+            Ok(r) => (r.document, plan),
+            Err(e) => panic!("{e}"),
+        }
+    }
+    fn texts(doc: &Document) -> Vec<String> {
+        let mut v: Vec<String> = doc.nodes.values().filter_map(|n| if let Node::Text(t) = n { Some(t.text.clone()) } else { None }).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn markup_and_style_blocks_become_nodes_and_rules() {
+        let html = r#"<!doctype html><html><head><title>x</title><style>
+            /* cards */ .card { padding: 4px; color: var(--ink) }
+            @media (max-width: 600px) { .card { padding: 2px } }
+            @font-face { font-family: X; src: url(x.woff) }
+          </style></head><body>
+          <div class="card" style="display:flex; gap: 8px; background: url('a;b.png')" onclick="x()">
+            <h1>Hi &amp; bye</h1>
+            <p>
+              One <b>two</b>
+            </p>
+            <img src="a.png" alt="A">
+          </div></body></html>"#;
+        let (doc, plan) = import(&Document::empty("d", "D", 0.0), html, Target::Append { parent: None });
+        assert_eq!(plan.roots.len(), 1);
+        let root = doc.element(&plan.roots[0]).expect("root element");
+        assert_eq!(root.tag, "div");
+        assert_eq!(root.attributes.get("class").map(String::as_str), Some("card"));
+        assert!(!root.attributes.contains_key("onclick"));
+        assert_eq!(root.styles.get("background").map(String::as_str), Some("url('a;b.png')"));
+        assert_eq!(root.styles.get("position").map(String::as_str), Some("absolute"), "a top-level element becomes a placed frame");
+        assert_eq!(texts(&doc), vec!["Hi & bye", "One ", "two"]);
+        let sheet = doc.stylesheets.values().next().expect("import stylesheet");
+        assert_eq!(sheet.rules.len(), 2);
+        assert!(sheet.rules.values().any(|r| r.conditions == vec![Condition::Media { query: "(max-width: 600px)".into() }]));
+        assert!(plan.warnings.iter().any(|w| w.contains("font-face")) && plan.warnings.iter().any(|w| w.contains("onclick")));
+        assert_eq!(doc.ordered_roots(), plan.roots);
+    }
+
+    #[test]
+    fn svg_keeps_its_case_and_namespace() {
+        let (doc, plan) = import(&Document::empty("d", "D", 0.0), r#"<svg viewBox="0 0 24 24" width="24"><linearGradient id="g"/><path d="M0 0L1 1"/></svg>"#, Target::Append { parent: None });
+        let svg = doc.element(&plan.roots[0]).expect("svg");
+        assert_eq!((svg.namespace, svg.attributes.get("viewBox").map(String::as_str)), (Namespace::Svg, Some("0 0 24 24")));
+        assert!(doc.nodes.values().any(|n| matches!(n, Node::Element(e) if e.tag == "linearGradient" && e.namespace == Namespace::Svg)));
+    }
+
+    #[test]
+    fn replace_keeps_the_place_and_undo_restores() {
+        let before = sample();
+        let plan = before.import_html("<section><span>new</span></section>", Target::Replace { id: "b" }).expect("plan");
+        let done = before.apply(&Transaction::new("Replace", plan.operations.clone())).expect("applies");
+        assert!(!done.document.nodes.contains_key("b"));
+        assert_eq!(done.document.nodes.get(&plan.roots[0]).and_then(Node::parent_id), Some("a"));
+        let undone = done.document.apply(&done.inverse).expect("undo").document;
+        assert_eq!(undone.nodes, before.nodes);
+        assert!(before.import_html("<i>x</i>", Target::Append { parent: Some("t") }).is_err(), "text nodes hold no children");
+    }
+
+    #[test]
+    fn component_tags_become_instances_with_props_and_slot_content() {
+        let mut doc = Document::empty("d", "D", 0.0);
+        let el = |id: &str, parent: Option<&str>, tag: &str| Node::Element(ElementNode { id: id.into(), parent_id: parent.map(Into::into), order: 1.0, namespace: Namespace::Html, tag: tag.into(), attributes: Default::default(), styles: Default::default() });
+        let text = |id: &str, parent: &str, t: &str| Node::Text(TextNode { id: id.into(), parent_id: Some(parent.into()), order: 1.0, text: t.into() });
+        let define = |id: &str, name: &str, props: Vec<PropDef>, template: Vec<Node>| Operation::ComponentDefine {
+            component: Component { id: id.into(), name: name.into(), template_root_ids: vec![template[0].id().to_owned()], stylesheet_id: None, description: None, props },
+            template,
+            stylesheet: None,
+        };
+        doc = doc
+            .apply(&Transaction::new("defs", vec![
+                define("btn", "Button", vec![PropDef { name: "label".into(), kind: PropKind::Text { target: "bt".into() } }, PropDef { name: "size".into(), kind: PropKind::Variant { options: vec!["sm".into(), "lg".into()], default: "sm".into() } }], vec![el("b", None, "button"), text("bt", "b", "Go")]),
+                define("card", "Pricing card", vec![PropDef { name: "children".into(), kind: PropKind::Slot { target: "body".into() } }], vec![el("c", None, "section"), el("body", Some("c"), "div")]),
+            ]))
+            .expect("components")
+            .document;
+        let html = r#"<PricingCard style="left: 10px; top: 20px; position: absolute"><Button label="Buy" size="lg"></Button><p>Per month</p></PricingCard>"#;
+        let (doc, plan) = import(&doc, html, Target::Append { parent: None });
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        assert_eq!(doc.instances.len(), 2);
+        let card = doc.instance_rooted_at(&plan.roots[0]).expect("card instance");
+        let root = doc.element(&card.root_id).expect("card root");
+        assert_eq!(root.styles.get("left").map(String::as_str), Some("10px"));
+        let slot = format!("{}-body", card.root_id);
+        let kids = doc.index().children(&slot).to_vec();
+        assert_eq!(kids.len(), 2, "button and paragraph sit in the slot");
+        let button = doc.instance_rooted_at(&kids.iter().find(|k| doc.instance_rooted_at(k).is_some()).cloned().unwrap_or_default()).expect("button").clone();
+        assert_eq!(button.props.get("size"), Some(&crate::PropValue::Text("lg".into())));
+        assert!(texts(&doc).contains(&"Buy".to_owned()) && texts(&doc).contains(&"Per month".to_owned()));
+    }
+
+    #[test]
+    fn helpers_decode_and_split_declarations() {
+        assert_eq!(decode("a &lt;b&gt; &#169; &#x2192; &bogus; & c"), "a <b> © → &bogus; & c");
+        let d = parse_declarations("color: red; background: url(\"a;b\"); --Brand: #fff; : x; y:");
+        assert_eq!(d.len(), 3);
+        assert_eq!(d.get("--Brand").map(String::as_str), Some("#fff"));
+    }
+
+    #[test]
+    fn react_export_writes_components_with_props_and_instances_as_tags() {
+        use crate::code::{Styling, tailwind};
+        let mut doc = Document::empty("d", "Pricing page", 0.0);
+        let el = |id: &str, parent: Option<&str>, tag: &str| Node::Element(ElementNode { id: id.into(), parent_id: parent.map(Into::into), order: 1.0, namespace: Namespace::Html, tag: tag.into(), attributes: Default::default(), styles: [("display".to_owned(), "flex".to_owned())].into() });
+        doc = doc
+            .apply(&Transaction::new("defs", vec![Operation::ComponentDefine {
+                component: Component {
+                    id: "btn".into(),
+                    name: "Primary button".into(),
+                    template_root_ids: vec!["b".into()],
+                    stylesheet_id: None,
+                    description: None,
+                    props: vec![
+                        PropDef { name: "label".into(), kind: PropKind::Text { target: "bt".into() } },
+                        PropDef { name: "size".into(), kind: PropKind::Variant { options: vec!["sm".into(), "lg".into()], default: "sm".into() } },
+                        PropDef { name: "children".into(), kind: PropKind::Slot { target: "icon".into() } },
+                    ],
+                },
+                template: vec![el("b", None, "button"), Node::Text(TextNode { id: "bt".into(), parent_id: Some("b".into()), order: 1.0, text: "Go".into() }), el("icon", Some("b"), "span")],
+                stylesheet: None,
+            }]))
+            .expect("component")
+            .document;
+        let (doc, plan) = import(&doc, r#"<main style="width: 800px"><PrimaryButton label="Buy {now}" size="lg"><i>*</i></PrimaryButton></main>"#, Target::Append { parent: None });
+        let tsx = doc.to_react(Some(&plan.roots[0]), Styling::Inline).expect("export");
+        assert!(tsx.contains("export function PrimaryButton({ label, size = \"sm\", children, style }: PrimaryButtonProps)"), "{tsx}");
+        assert!(tsx.contains("size?: \"sm\" | \"lg\";") && tsx.contains("children?: ReactNode;"), "{tsx}");
+        assert!(tsx.contains("data-size={size}") && tsx.contains("{label}") && tsx.contains("label ??= \"Go\";"), "{tsx}");
+        assert!(tsx.contains("<PrimaryButton label=\"Buy {now}\" size=\"lg\">"), "{tsx}");
+        assert!(tsx.contains("<i style={{ display: \"flex\" }} />") || tsx.contains("<i>"), "slot content is the instance's children: {tsx}");
+        assert!(tsx.contains("export default function Main()"), "{tsx}");
+        let tw = doc.to_react(Some(&plan.roots[0]), Styling::Tailwind).expect("tailwind export");
+        assert!(tw.contains("<main className=\"w-[800px]\">"), "the frame's canvas spot is left out: {tw}");
+        let classes = tailwind(&[("gap".to_owned(), "8px".to_owned()), ("color".to_owned(), "var(--ink)".to_owned()), ("padding".to_owned(), "4px 8px".to_owned())].into());
+        assert_eq!(classes, "[color:var(--ink)] gap-[8px] [padding:4px_8px]");
+    }
+
+    #[test]
+    fn text_whitespace_collapses_like_css() {
+        let (doc, _) = import(&Document::empty("d", "D", 0.0), "<p>\n    Hello\n    world\n</p>", Target::Append { parent: None });
+        assert_eq!(texts(&doc), vec!["Hello world"]);
+    }
+}

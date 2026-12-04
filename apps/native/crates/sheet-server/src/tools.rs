@@ -20,16 +20,16 @@ impl<E: std::fmt::Display> From<E> for ToolError {
     }
 }
 
-type Out = Result<Value, ToolError>;
+pub(crate) type Out = Result<Value, ToolError>;
 
-fn str_arg<'a>(args: &'a Value, k: &str) -> Result<&'a str, ToolError> {
+pub(crate) fn str_arg<'a>(args: &'a Value, k: &str) -> Result<&'a str, ToolError> {
     args.get(k)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ToolError(format!("`{k}` is required (a non-empty string). Nothing was changed.")))
 }
 
-fn opt_str<'a>(args: &'a Value, k: &str) -> Option<&'a str> {
+pub(crate) fn opt_str<'a>(args: &'a Value, k: &str) -> Option<&'a str> {
     args.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
@@ -56,7 +56,7 @@ pub fn iso(ms: i64) -> String {
 }
 
 /// The document and revision a call targets: Main, or the branch `draftId` names.
-fn load(db: &Db, design: &str, draft: Option<&str>) -> Result<(Document, i64), ToolError> {
+pub(crate) fn load(db: &Db, design: &str, draft: Option<&str>) -> Result<(Document, i64), ToolError> {
     match draft {
         None => {
             let rec = db.get(design)?;
@@ -174,7 +174,7 @@ fn draft_json(d: &Draft) -> Value {
 
 /// Applies `ops` to the target as one transaction at `expected`, the revision the caller
 /// read the document at (so a write never parses the document a second time up front).
-fn apply_ops(db: &Db, design: &str, draft: Option<&str>, expected: i64, label: &str, ops: Vec<Operation>, author: &str) -> Result<(i64, Vec<String>), ToolError> {
+pub(crate) fn apply_ops(db: &Db, design: &str, draft: Option<&str>, expected: i64, label: &str, ops: Vec<Operation>, author: &str) -> Result<(i64, Vec<String>), ToolError> {
     match apply_target(db, design, draft, expected, &Transaction::new(label, ops), author)? {
         Applied::Applied { revision, changed, .. } => Ok((revision, changed)),
         Applied::Stale { revision } => Err(ToolError(format!("The design changed (now at revision {revision}) so nothing was applied. Read it again and retry."))),
@@ -689,6 +689,13 @@ impl Ctx<'_> {
                 let (revision, changed) = apply_ops(db, design, draft, read_at, "Style shader", vec![op], &self.agent.name)?;
                 Ok(json!({ "applied": true, "revision": revision, "changedNodeIds": changed }))
             }
+            "writeHtml" => self.write_html(args),
+            "getSelection" => self.get_selection(args),
+            "getTreeSummary" => self.get_tree_summary(args),
+            "getComputedStyles" => self.get_computed_styles(args),
+            "setText" => self.set_text(args),
+            "listComponents" => self.list_components(args),
+            "exportCode" => self.export_code(args),
             _ => Err(ToolError(format!("There is no tool called `{name}`; tools/list names every tool."))),
         }
     }
@@ -739,6 +746,8 @@ pub fn touched_nodes(name: &str, args: &Value) -> Vec<String> {
                 out.push(id.to_owned());
             }
         }
+    } else if name == "writeHtml" {
+        out.extend(["replaceId", "parentId"].iter().filter_map(|k| args.get(*k).and_then(Value::as_str).map(str::to_owned)));
     } else if let Some(id) = args.get("nodeId").and_then(Value::as_str) {
         out.push(id.to_owned());
     }

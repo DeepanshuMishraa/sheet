@@ -423,6 +423,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 changed |= e.reload(db);
             }
             changed |= e.images_arrived();
+            e.publish_focus(db);
             // Agents resolve comments over MCP; pick that up every couple of seconds.
             if due_home {
                 *last_home_poll = clock;

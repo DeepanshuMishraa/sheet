@@ -630,8 +630,8 @@ impl Document {
                         if !matches!(doc.nodes.get(p), Some(Node::Element(_))) {
                             return Err(ApplyError::BadParent { id: record_id.clone(), parent: p.clone(), reason: "the parent must be an element" });
                         }
-                        if doc.bound_index().contains_key(p) {
-                            return Err(comp("an instance cannot go inside another instance's content; edit that component's template instead"));
+                        if !doc.accepts_children(p) {
+                            return Err(comp("an instance cannot go inside another instance's content outside its slots; edit that component's template instead"));
                         }
                     }
                     let template_root = component.template_root_ids.first().and_then(|r| doc.nodes.get(r)).and_then(Node::as_element).cloned().ok_or_else(|| comp(format!("component {} has no element template root", component.id)))?;

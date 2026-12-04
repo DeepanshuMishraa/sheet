@@ -443,3 +443,46 @@ fn handoff_http_serves_only_assets_referenced_by_its_branch() {
     let (main, _) = crate::handoff::create(&key, &design, None).expect("main token");
     assert!(get(&format!("/api/handoff/{main}/asset/{asset}")).starts_with("HTTP/1.1 404"));
 }
+
+#[test]
+fn agent_builds_with_html_reads_the_tree_edits_text_and_exports_react() {
+    let dir = tempfile::tempdir().expect("data dir");
+    let path = dir.path().join("sheet.db");
+    let db = sheet_db::Db::open(&path).expect("database");
+    let addr = crate::spawn("127.0.0.1:0", path, crate::Presence::default()).expect("server");
+    let (sid, _) = post(addr, None, &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "clientInfo": { "name": "claude-code" } } }));
+    let (d, _) = call(addr, &sid, "createDesign", json!({ "name": "Written" }));
+    let design = d["id"].as_str().unwrap_or("").to_owned();
+
+    let (none, err) = call(addr, &sid, "getSelection", json!({}));
+    assert!(!err && none["open"] == json!(false), "{none}");
+
+    let html = r#"<style>.card { padding: 24px; border-radius: 12px }</style>
+        <section class="card" style="width: 320px; display: flex; flex-direction: column"><h2>Hello</h2><p>Body copy</p></section>"#;
+    let (written, err) = call(addr, &sid, "writeHtml", json!({ "designId": design, "html": html }));
+    assert!(!err && written["applied"] == json!(true), "{written}");
+    assert_eq!(written["rules"], json!(1));
+    let root = written["rootIds"][0].as_str().unwrap_or("").to_owned();
+
+    let (tree, err) = call(addr, &sid, "getTreeSummary", json!({ "designId": design }));
+    let outline = tree["outline"].as_str().unwrap_or("");
+    assert!(!err && outline.contains("<section.card>") && outline.contains("\"Hello\""), "{tree}");
+
+    let (styles, err) = call(addr, &sid, "getComputedStyles", json!({ "designId": design, "nodeIds": [root] }));
+    assert!(!err, "{styles}");
+    assert_eq!(styles.pointer(&format!("/nodes/{root}/styles/border-top-left-radius")).or_else(|| styles.pointer(&format!("/nodes/{root}/styles/border-radius"))), Some(&json!("12px")), "{styles}");
+
+    let (doc, _) = call(addr, &sid, "getWebDocument", json!({ "designId": design }));
+    let heading = doc["document"]["nodes"].as_object().and_then(|nodes| nodes.iter().find(|(_, n)| n["tag"] == json!("h2")).map(|(id, _)| id.clone())).unwrap_or_default();
+    let (set, err) = call(addr, &sid, "setText", json!({ "designId": design, "nodeId": heading, "text": "Welcome" }));
+    assert!(!err && set["applied"] == json!(true), "{set}");
+
+    let (code, err) = call(addr, &sid, "exportCode", json!({ "designId": design, "rootId": root, "format": "tailwind" }));
+    let code = code["code"].as_str().unwrap_or("");
+    assert!(!err && code.contains("Welcome") && code.contains("className="), "{code}");
+
+    db.set_editor_focus(&sheet_db::EditorFocus { design_id: design.clone(), draft_id: None, page_id: None, selection: vec![root.clone()] }).expect("focus");
+    let (sel, err) = call(addr, &sid, "getSelection", json!({}));
+    assert!(!err && sel["designId"] == json!(design) && sel["selection"][0]["id"] == json!(root), "{sel}");
+    assert!(sel["selection"][0]["html"].as_str().is_some_and(|h| h.contains("Welcome")), "{sel}");
+}

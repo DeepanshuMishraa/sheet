@@ -241,6 +241,8 @@ pub struct Editor {
     pub component_edit: Option<(String, TextEdit)>,
     /// A prop value or a new variant being typed in the instance inspector.
     pub prop_edit: Option<crate::component_props::PropEdit>,
+    /// The selection last written for agents.
+    published_focus: Option<sheet_db::EditorFocus>,
     pub tool: Tool,
     /// When the current status message appeared, so a notice can leave on its own.
     pub status_seen: Option<(String, f64)>,
@@ -604,6 +606,7 @@ impl Editor {
             svg_draft: None,
             component_edit: None,
             prop_edit: None,
+            published_focus: None,
             tool: Tool::Select,
             status_seen: None,
             pen: Vec::new(),
@@ -1223,6 +1226,23 @@ impl Editor {
                 UsedIcon { source, name, ids }
             })
             .collect()
+    }
+
+    /// Writes the open design, branch, page and selection for agents' `getSelection`, when
+    /// they changed since the last write. A failed write keeps the old one and tries again.
+    pub fn publish_focus(&mut self, db: &Db) {
+        let focus = sheet_db::EditorFocus {
+            design_id: self.design.id.clone(),
+            draft_id: self.branch.as_ref().map(|b| b.id.clone()),
+            page_id: self.page.clone(),
+            selection: self.selected.iter().cloned().collect(),
+        };
+        if self.published_focus.as_ref() == Some(&focus) {
+            return;
+        }
+        if db.set_editor_focus(&focus).is_ok() {
+            self.published_focus = Some(focus);
+        }
     }
 
     pub fn select(&mut self, id: Option<NodeId>) {

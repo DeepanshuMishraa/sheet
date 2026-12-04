@@ -588,7 +588,10 @@ pub(crate) fn fill_instance(doc: &mut Document, component: &Component, live_root
         let unbound = in_slot || slots.contains(&tp);
         for child in kids {
             let mut clone = child.clone();
-            let new_id = crate::new_id(if matches!(child, Node::Text(_)) { "text" } else { "element" });
+            // Copies are named after the instance root and the template node, so a caller
+            // that chose the root id can address a copy (a slot) in the same transaction.
+            let stable = format!("{live_root}-{}", child.id());
+            let new_id = if doc.nodes.contains_key(&stable) { crate::new_id(if matches!(child, Node::Text(_)) { "text" } else { "element" }) } else { stable };
             clone.set_id(new_id.clone());
             clone.set_place(Some(lp.clone()), child.order());
             doc.nodes.insert(new_id.clone(), clone);
