@@ -185,6 +185,8 @@ pub struct Editor {
     pub export_scale: f32,
     /// Export the selection alone (else the page).
     pub export_selection: bool,
+    /// HTML, TSX and JSX exports use Tailwind classes instead of inline styles.
+    pub export_tailwind: bool,
     /// Text being edited in place on the canvas.
     pub canvas_text: Option<CanvasText>,
     /// What the shader player was last told (layout version, gallery open, each box's scale and
@@ -473,17 +475,21 @@ pub enum ExportFormat {
     Png,
     Jpg,
     Html,
+    Tsx,
+    Jsx,
     Json,
 }
 
 impl ExportFormat {
-    pub const ALL: [ExportFormat; 4] = [ExportFormat::Png, ExportFormat::Jpg, ExportFormat::Html, ExportFormat::Json];
+    pub const ALL: [ExportFormat; 6] = [ExportFormat::Png, ExportFormat::Jpg, ExportFormat::Html, ExportFormat::Tsx, ExportFormat::Jsx, ExportFormat::Json];
 
     pub fn ext(self) -> &'static str {
         match self {
             ExportFormat::Png => "png",
             ExportFormat::Jpg => "jpg",
             ExportFormat::Html => "html",
+            ExportFormat::Tsx => "tsx",
+            ExportFormat::Jsx => "jsx",
             ExportFormat::Json => "json",
         }
     }
@@ -583,6 +589,7 @@ impl Editor {
             export_format: ExportFormat::Png,
             export_scale: 2.0,
             export_selection: false,
+            export_tailwind: false,
             canvas_text: None,
             shader_plan: None,
             canvas_gen: 0,
@@ -838,7 +845,15 @@ impl Editor {
         let root = if self.export_selection { self.selected.clone().or_else(|| self.page.clone()) } else { self.page.clone() };
         let name = |ext: &str| format!("{base}.{ext}");
         match self.export_format {
+            ExportFormat::Html if self.export_tailwind => Ok((self.doc.to_tailwind_page().into_bytes(), name("html"))),
             ExportFormat::Html => Ok((self.doc.to_page().into_bytes(), name("html"))),
+            f @ (ExportFormat::Tsx | ExportFormat::Jsx) => {
+                use sheet_model::code::{Lang, Styling};
+                let styling = if self.export_tailwind { Styling::Tailwind } else { Styling::Inline };
+                let lang = if f == ExportFormat::Tsx { Lang::Tsx } else { Lang::Jsx };
+                let code = self.doc.to_react(root.as_deref(), styling, lang)?;
+                Ok((code.into_bytes(), format!("{}.{}", sheet_model::code::pascal(&self.design.name), f.ext())))
+            }
             ExportFormat::Json => serde_json::to_vec_pretty(&*self.doc).map(|b| (b, name("json"))).map_err(|e| e.to_string()),
             f @ (ExportFormat::Png | ExportFormat::Jpg) => {
                 let format = if f == ExportFormat::Png { sheet_render::ImageFormat::Png } else { sheet_render::ImageFormat::Jpeg };
@@ -3521,6 +3536,30 @@ mod tests {
         let code = ed.selection_code(sheet_model::code::Styling::Inline).unwrap_or_default();
         assert!(code.contains("<button") && code.contains("Buy"), "{code}");
         assert!(ed.selection_html().is_some_and(|h| h.contains("Buy")));
+    }
+
+    #[test]
+    fn react_files_open_as_components_and_export_back_as_tsx_or_jsx() {
+        use crate::code_clipboard::looks_like_html;
+        let module = "export function Tag({ label = \"New\" }) {\n  return <span className=\"px-2 rounded-full bg-zinc-100\">{label}</span>;\n}\nexport default function Board() {\n  return <div className=\"flex gap-2 w-[400px]\"><Tag label=\"Done\" /></div>;\n}\n";
+        assert!(looks_like_html(module), "a pasted module reads as code");
+        let (db, mut ed) = editor();
+        let dir = std::env::temp_dir().join(format!("sheet-open-code-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join("Board.tsx");
+        std::fs::write(&file, module).expect("write");
+        ed.open_code(&db, &[file, dir.join("missing.html")]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ed.doc.components.values().any(|c| c.name == "Tag"));
+        assert!(ed.status.as_deref().is_some_and(|s| s.contains("missing.html") && s.contains("1 other")), "{:?}", ed.status);
+
+        ed.export_tailwind = true;
+        ed.export_format = ExportFormat::Jsx;
+        let (bytes, name) = ed.export_file().expect("jsx");
+        let jsx = String::from_utf8_lossy(&bytes).into_owned();
+        assert!(name.ends_with(".jsx") && jsx.contains("export function Tag({ label, style })") && jsx.contains("rounded-full"), "{jsx}");
+        ed.export_format = ExportFormat::Tsx;
+        assert!(ed.export_file().is_ok_and(|(b, n)| n.ends_with(".tsx") && String::from_utf8_lossy(&b).contains("TagProps")));
     }
 
     #[test]

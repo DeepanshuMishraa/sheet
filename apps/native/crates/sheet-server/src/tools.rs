@@ -438,9 +438,14 @@ impl Ctx<'_> {
             "exportDesign" => {
                 let design = str_arg(args, "designId")?;
                 let format = str_arg(args, "format")?;
-                if !matches!(format, "html" | "png" | "jpg" | "json") {
-                    return Err(ToolError(format!("`format` must be html, png, jpg or json, not \"{format}\". Nothing was exported.")));
+                if !matches!(format, "html" | "png" | "jpg" | "json" | "tsx" | "jsx") {
+                    return Err(ToolError(format!("`format` must be html, tsx, jsx, png, jpg or json, not \"{format}\". Nothing was exported.")));
                 }
+                let tailwind = match opt_str(args, "styling").unwrap_or("css") {
+                    "css" => false,
+                    "tailwind" => true,
+                    other => return Err(ToolError(format!("`styling` must be css or tailwind, not \"{other}\". Nothing was exported."))),
+                };
                 // Checked before rendering so a bad path never costs a capture.
                 let target = match opt_str(args, "path") {
                     Some(p) => Some(export_path(p)?),
@@ -449,7 +454,13 @@ impl Ctx<'_> {
                 let (document, revision) = load(db, design, opt_str(args, "draftId"))?;
                 let filename = format!("{}.{format}", slug(&document.name));
                 let (mime, bytes, size) = match format {
+                    "html" if tailwind => ("text/html", document.to_tailwind_page().into_bytes(), None),
                     "html" => ("text/html", document.to_page().into_bytes(), None),
+                    "tsx" | "jsx" => {
+                        let styling = if tailwind { sheet_model::code::Styling::Tailwind } else { sheet_model::code::Styling::Inline };
+                        let lang = if format == "tsx" { sheet_model::code::Lang::Tsx } else { sheet_model::code::Lang::Jsx };
+                        ("text/plain", document.to_react(opt_str(args, "rootId"), styling, lang).map_err(ToolError)?.into_bytes(), None)
+                    }
                     "json" => ("application/json", serde_json::to_string_pretty(&document)?.into_bytes(), None),
                     _ => {
                         let image = if format == "png" { ImageFormat::Png } else { ImageFormat::Jpeg };
@@ -723,6 +734,7 @@ impl Ctx<'_> {
                 Ok(json!({ "applied": true, "revision": revision, "changedNodeIds": changed }))
             }
             "writeHtml" => self.write_html(args),
+            "writeCode" => self.write_code(args),
             "getSelection" => self.get_selection(args),
             "getTreeSummary" => self.get_tree_summary(args),
             "getComputedStyles" => self.get_computed_styles(args),
@@ -779,7 +791,7 @@ pub fn touched_nodes(name: &str, args: &Value) -> Vec<String> {
                 out.push(id.to_owned());
             }
         }
-    } else if name == "writeHtml" {
+    } else if name == "writeHtml" || name == "writeCode" {
         out.extend(["replaceId", "parentId"].iter().filter_map(|k| args.get(*k).and_then(Value::as_str).map(str::to_owned)));
     } else if let Some(id) = args.get("nodeId").and_then(Value::as_str) {
         out.push(id.to_owned());

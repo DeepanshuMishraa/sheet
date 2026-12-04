@@ -17,7 +17,8 @@ a system, build coherent sections, inspect the render, and refine.
 Inspect the callable Sheet tools before creating or mutating anything. Require:
 
 - `getWebDocument` and `applyWebTransaction` for every read and edit
-- `writeHtml` to build from HTML and CSS, `setText` for copy edits
+- `writeHtml` to build from HTML and CSS, `writeCode` for HTML, JSX or TSX
+  (Tailwind classes included), `setText` for copy edits
 - `getSelection` for what the person has open and selected, `getTreeSummary`
   and `getComputedStyles` for cheap structure and style reads
 - `listComponents` to reuse components, `exportCode` to hand a frame to code
@@ -283,8 +284,19 @@ When you are not alone:
 - Start with `getTreeSummary` (or `getWebDocument` with a `rootId`), not a
   chain of reads. Use `getComputedStyles` to learn why an element looks the
   way it does, `getWebHTML` or `getWebCSS` when you only need markup or styles.
-- When the user wants code, `exportCode { rootId, format: "react" | "tailwind" }`
-  returns a TSX module with typed component props; pass `path` to write a file.
+- When the user wants code, `exportCode { rootId, format: "react" | "tailwind", language: "tsx" | "jsx" }`
+  returns a React module (typed component props in TSX); pass `path` to write a
+  file. `exportDesign { format: "html" | "tsx" | "jsx", styling: "css" | "tailwind" }`
+  does the same for whole files. Code is always generated from the canvas, so
+  canvas edits show up in the next export.
+- When the user already has React, `writeCode { code }` reads it: function
+  components used as tags (or taking destructured props) become components
+  (`{label}` text prop, `data-tone={tone}` variant from a string-union type,
+  `{flag && (…)}` boolean, `href={href}` attribute, `{children}` or
+  `{icon ?? (…)}` slot); the default export and prop-less functions become
+  frames. Tailwind `hover:`, `md:` and `dark:` utilities keep working (dark
+  follows the `data-theme="dark"` mode). Hooks, `.map` and logic are dropped
+  with warnings: write what renders.
 - Create a whole coherent section in one transaction (up to 2000 operations),
   but split very large pages by section so errors stay local.
 - Batch independent patches into one transaction; it applies fully or not at all.

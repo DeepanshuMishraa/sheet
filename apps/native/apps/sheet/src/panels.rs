@@ -133,7 +133,7 @@ fn chip(t: &Theme, key: &str, text: &str, on: bool) -> El {
 }
 
 pub fn export(t: &Theme, ed: &Editor) -> El {
-    let mut formats = row().gap(4.0);
+    let mut formats = row().gap(4.0).flex_wrap();
     for f in ExportFormat::ALL {
         formats = formats.child(chip(t, &format!("export/format/{}", f.ext()), &f.ext().to_uppercase(), ed.export_format == f).on_press(move |s: &mut App| {
             if let Some(e) = s.editor_mut() {
@@ -142,8 +142,24 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
         }));
     }
     let image = matches!(ed.export_format, ExportFormat::Png | ExportFormat::Jpg);
+    let code = matches!(ed.export_format, ExportFormat::Tsx | ExportFormat::Jsx);
     let mut body = col().w_full().gap(10.0).px(12.0).py(10.0).child(label("Format", ty::LABEL, t.muted_fg)).child(formats);
-    if image {
+    if matches!(ed.export_format, ExportFormat::Html | ExportFormat::Tsx | ExportFormat::Jsx) {
+        let styling = row()
+            .gap(4.0)
+            .child(chip(t, "export/css", "CSS", !ed.export_tailwind).on_press(|s: &mut App| {
+                if let Some(e) = s.editor_mut() {
+                    e.export_tailwind = false;
+                }
+            }))
+            .child(chip(t, "export/tailwind", "Tailwind", ed.export_tailwind).on_press(|s: &mut App| {
+                if let Some(e) = s.editor_mut() {
+                    e.export_tailwind = true;
+                }
+            }));
+        body = body.child(label("Styling", ty::LABEL, t.muted_fg)).child(styling);
+    }
+    if image || code {
         let mut scales = row().gap(4.0);
         for k in [1.0f32, 2.0] {
             scales = scales.child(chip(t, &format!("export/scale/{k}"), &format!("{k}×"), ed.export_scale == k).on_press(move |s: &mut App| {
@@ -163,7 +179,13 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
                     e.export_selection = true;
                 }
             }));
-        body = body.child(label("Scale", ty::LABEL, t.muted_fg)).child(scales).child(label("What", ty::LABEL, t.muted_fg)).child(what);
+        if image {
+            body = body.child(label("Scale", ty::LABEL, t.muted_fg)).child(scales);
+        }
+        body = body.child(label("What", ty::LABEL, t.muted_fg)).child(what);
+        if code {
+            body = body.child(label("A React module: components become function components with their props (typed in TSX). Open it again with ⌘V or an agent's writeCode.", ty::XS, t.muted_fg).wrap().w_full());
+        }
     } else {
         body = body.child(label(if ed.export_format == ExportFormat::Html { "One self-contained page: every node and all CSS in one file. Shaders keep their box but are not drawn." } else { "The authored web document, as agents and the TS app read it." }, ty::XS, t.muted_fg).wrap().w_full());
     }
@@ -188,7 +210,19 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
             }
         });
     });
-    let mut actions = row().gap(6.0).child(save);
+    let open = ghost(t, "export/open", "Open code…").on_press_tx(|_: &mut App, tx: &mut rune::Tx| {
+        let options = rune::FileDialogOptions { title: "Open HTML, JSX or TSX".into(), ..Default::default() }.filter("Code", &["html", "htm", "jsx", "tsx"]);
+        tx.open_files(options, |s: &mut App, result, _| match result {
+            Ok(Some(paths)) => s.with_editor(|e, db| e.open_code(db, &paths)),
+            Ok(None) => {}
+            Err(err) => {
+                if let Some(e) = s.editor_mut() {
+                    e.status = Some(format!("The file dialog could not open ({err}). Nothing was opened."));
+                }
+            }
+        });
+    });
+    let mut actions = row().gap(6.0).flex_wrap().child(save).child(open);
     if ed.export_format == ExportFormat::Png {
         actions = actions.child(ghost(t, "export/copy", "Copy PNG").on_press_tx(|s: &mut App, tx: &mut rune::Tx| {
             let Some(e) = s.editor_mut() else { return };

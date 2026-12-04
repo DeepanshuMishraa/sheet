@@ -493,3 +493,44 @@ fn agent_builds_with_html_reads_the_tree_edits_text_and_exports_react() {
     assert!(!err && sel["designId"] == json!(design) && sel["selection"][0]["id"] == json!(root), "{sel}");
     assert!(sel["selection"][0]["html"].as_str().is_some_and(|h| h.contains("Welcome")), "{sel}");
 }
+
+#[test]
+fn agent_writes_tsx_edits_it_on_the_canvas_and_exports_the_change() {
+    let dir = tempfile::tempdir().expect("data dir");
+    let path = dir.path().join("sheet.db");
+    let addr = crate::spawn("127.0.0.1:0", path, crate::Presence::default()).expect("server");
+    let (sid, _) = post(addr, None, &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "clientInfo": { "name": "claude-code" } } }));
+    let (d, _) = call(addr, &sid, "createDesign", json!({ "name": "Code" }));
+    let design = d["id"].as_str().unwrap_or("").to_owned();
+
+    let tsx = r#"type ButtonProps = { label?: string; tone?: "solid" | "ghost" };
+export function Button({ label = "Join", tone = "solid" }: ButtonProps) {
+  return <button data-tone={tone} className="px-4 py-2 rounded-lg bg-blue-600 text-white hover:bg-blue-700">{label}</button>;
+}
+export default function Hero() {
+  return (
+    <section className="flex flex-col items-center gap-6 p-12 w-[960px]">
+      <h1 className="text-4xl font-bold">Ship faster</h1>
+      <Button label="Start" />
+    </section>
+  );
+}"#;
+    let (written, err) = call(addr, &sid, "writeCode", json!({ "designId": design, "code": tsx }));
+    assert!(!err && written["applied"] == json!(true), "{written}");
+    let root = written["rootIds"][0].as_str().unwrap_or("").to_owned();
+    let (comps, _) = call(addr, &sid, "listComponents", json!({ "designId": design }));
+    assert_eq!(comps["components"][0]["name"], json!("Button"), "{comps}");
+
+    // A canvas edit (here through setText) shows up in the exported code.
+    let (doc, _) = call(addr, &sid, "getWebDocument", json!({ "designId": design }));
+    let heading = doc["document"]["nodes"].as_object().and_then(|nodes| nodes.iter().find(|(_, n)| n["tag"] == json!("h1")).and_then(|(_, n)| n["id"].as_str().map(str::to_owned))).unwrap_or_default();
+    let heading_text = doc["document"]["nodes"].as_object().and_then(|nodes| nodes.iter().find(|(_, n)| n["parentId"] == json!(heading)).map(|(id, _)| id.clone())).unwrap_or_default();
+    let (set, err) = call(addr, &sid, "setText", json!({ "designId": design, "nodeId": heading_text, "text": "Ship today" }));
+    assert!(!err, "{set}");
+    let (code, err) = call(addr, &sid, "exportDesign", json!({ "designId": design, "format": "jsx", "styling": "tailwind", "rootId": root }));
+    let code = code["data"].as_str().unwrap_or("");
+    assert!(!err && code.contains("Ship today") && code.contains("export function Button({ label, tone = \"solid\", style })"), "{code}");
+    assert!(code.contains("text-4xl font-bold") && code.contains("hover:bg-blue-700") && !code.contains(": ButtonProps"), "{code}");
+    let (page, err) = call(addr, &sid, "exportDesign", json!({ "designId": design, "format": "html", "styling": "tailwind" }));
+    assert!(!err && page["data"].as_str().is_some_and(|p| p.contains("cdn.tailwindcss.com")), "{page}");
+}
