@@ -7,8 +7,7 @@ use crate::tokens::{function, split_top, split_ws};
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stop {
     pub color: ColorValue,
-    /// Position along the gradient line when given: a fraction plus px, resolved against the
-    /// line's length when painted (`1px` grid lines, `50%` halves).
+    /// Position along the gradient line or around one turn. A line can also have a pixel offset.
     pub at: Option<StopAt>,
 }
 
@@ -40,6 +39,7 @@ pub enum Image {
     /// Angle in radians, CSS convention (0 up, π/2 right).
     Linear { angle: f32, stops: Vec<Stop>, repeating: bool },
     Radial { center: [f32; 2], circle: bool, stops: Vec<Stop> },
+    /// Angular origin in radians, clockwise from the top.
     Conic { from: f32, center: [f32; 2], stops: Vec<Stop> },
     Url(String),
 }
@@ -93,19 +93,27 @@ fn side_angle(s: &str) -> Option<f32> {
     })
 }
 
-fn stops(parts: &[&str]) -> Vec<Stop> {
+fn stops(parts: &[&str], position: impl Fn(&str) -> Option<StopAt>) -> Vec<Stop> {
     let mut out = Vec::new();
     for p in parts {
         let w = split_ws(p);
         let Some(color) = w.first().and_then(|c| parse_color(c)) else { continue };
-        let at = w.get(1).and_then(|x| stop_at(x));
+        let at = w.get(1).and_then(|x| position(x));
         out.push(Stop { color, at });
         // `red 10% 20%` is two stops.
-        if let Some(second) = w.get(2).and_then(|x| stop_at(x)) {
+        if let Some(second) = w.get(2).and_then(|x| position(x)) {
             out.push(Stop { color, at: Some(second) });
         }
     }
     out
+}
+
+fn conic_stop_at(s: &str) -> Option<StopAt> {
+    let fraction = match s.strip_suffix('%') {
+        Some(percent) => percent.parse::<f32>().ok()? / 100.0,
+        None => angle(s)? / std::f32::consts::TAU,
+    };
+    fraction.is_finite().then_some(StopAt { fraction, px: 0.0 })
 }
 
 fn position(s: &str) -> [f32; 2] {
@@ -143,7 +151,7 @@ pub fn parse_image(s: &str) -> Option<Image> {
             } else {
                 (std::f32::consts::PI, &parts[..])
             };
-            Some(Image::Linear { angle: a, stops: stops(rest), repeating: name.starts_with("repeating") })
+            Some(Image::Linear { angle: a, stops: stops(rest, stop_at), repeating: name.starts_with("repeating") })
         }
         "radial-gradient" | "repeating-radial-gradient" => {
             let first = parts.first()?;
@@ -154,14 +162,15 @@ pub fn parse_image(s: &str) -> Option<Image> {
             } else {
                 (false, [0.5, 0.5], &parts[..])
             };
-            Some(Image::Radial { center, circle, stops: stops(rest) })
+            Some(Image::Radial { center, circle, stops: stops(rest, stop_at) })
         }
         "conic-gradient" => {
             let first = parts.first()?;
             let given = first.starts_with("from") || first.starts_with("at");
             let from = first.strip_prefix("from ").and_then(|x| angle(split_ws(x).first().copied().unwrap_or(""))).unwrap_or(0.0);
             let center = first.find("at ").map(|i| position(&first[i + 3..])).unwrap_or([0.5, 0.5]);
-            Some(Image::Conic { from, center, stops: stops(if given { &parts[1..] } else { &parts[..] }) })
+            let rest = if given { &parts[1..] } else { &parts[..] };
+            Some(Image::Conic { from, center, stops: stops(rest, conic_stop_at) })
         }
         "url" => Some(Image::Url(body.trim().trim_matches(['"', '\'']).to_owned())),
         _ => None,

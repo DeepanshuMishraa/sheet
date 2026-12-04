@@ -1129,7 +1129,9 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
         let holds_selection = if id.is_some() && id == selected_root { selected.clone() } else { None };
         let key = format!("root/{}", id.as_deref().map_or_else(|| n.to_string(), str::to_owned));
         let (paint, live) = (&paint, &live);
-        world = world.child(memo(key, (ed.canvas_gen, live_gen, holds_selection, t.dark), move || paint.boxed(r, [0.0, 0.0], live).unwrap_or_else(el)));
+        world = world.child(memo(key.clone(), (ed.canvas_gen, live_gen, holds_selection, t.dark), move || {
+            paint.boxed(r, [0.0, 0.0], live).unwrap_or_else(el).key(key)
+        }));
     }
     let world = el().key("camera").absolute(0.0, 0.0).live_offset(&ed.live_pan).live_scale(&ed.live_zoom).origin(0.0, 0.0).child(world);
 

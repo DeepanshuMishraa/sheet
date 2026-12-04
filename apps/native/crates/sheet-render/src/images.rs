@@ -203,9 +203,8 @@ fn load(src: &str, assets: &AssetSource) -> Slot {
     };
     let (w, h) = (img.width(), img.height());
     let img = if w.max(h) > MAX_SIDE { img.thumbnail(MAX_SIDE, MAX_SIDE) } else { img };
-    let rgba = img.to_rgba8();
-    let pixels = Pixels::new();
-    pixels.set(rgba.width(), rgba.height(), rgba.into_raw());
+    let rgba = img.into_rgba8();
+    let pixels = Pixels::from_rgba(rgba.width(), rgba.height(), rgba.into_raw());
     Slot::Ready { pixels, size: (w as f32, h as f32) }
 }
 

@@ -78,6 +78,21 @@ fn a_bounded_page_captures_its_own_box() {
 }
 
 #[test]
+fn conic_gradient_draws_angled_stops_in_the_export() {
+    let mut d = doc();
+    let Some(sheet_model::Node::Element(node)) = d.nodes.get_mut("b") else { panic!("missing test node") };
+    node.styles.insert(
+        "background".into(),
+        "conic-gradient(from 180deg at 25% 50%, red 0deg 90deg, blue 25% 1turn)".into(),
+    );
+    let Some(captured) = capture_or_skip(d, &opts(Some("b"), 1.0)) else { return };
+    let img = decode(&captured);
+    assert!(near(img.get_pixel(5, 30), [255, 0, 0]));
+    assert!(near(img.get_pixel(5, 10), [0, 0, 255]));
+    assert!(near(img.get_pixel(15, 30), [0, 0, 255]));
+}
+
+#[test]
 fn svg_drop_shadow_draws_the_shape_and_keeps_the_clear_corners() {
     let mut d = doc();
     let svg = sheet_model::ElementNode {

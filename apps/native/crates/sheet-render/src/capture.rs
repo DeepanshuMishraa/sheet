@@ -127,9 +127,7 @@ pub fn thumbnail(doc: Rc<Document>, styled: StyledTree, layout: Layout, size: (f
     let target = Offscreen::new(&gpu.device, pw.max(1), ph.max(1));
     rt.frame(0.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
-    let px = rune::Pixels::new();
-    px.set(pw.max(1), ph.max(1), target.read(&gpu.device));
-    Ok(Some(px))
+    Ok(Some(rune::Pixels::from_rgba(pw.max(1), ph.max(1), target.read(&gpu.device))))
 }
 
 fn shader_stills_at(gpu: &Gpu, doc: &Document, styled: &StyledTree, layout: &Layout, scale: f32) -> Frames {
@@ -141,9 +139,7 @@ fn shader_stills_at(gpu: &Gpu, doc: &Document, styled: &StyledTree, layout: &Lay
         let r = renderer.get_or_insert_with(|| sheet_shaders::Renderer::new(gpu));
         // A shader that cannot draw leaves its box as plain CSS, as the TS editor does.
         if let Ok(f) = r.render(shader, &params, (b.rect[2], b.rect[3]), scale, sheet_shaders::STILL_SECONDS) {
-            let px = rune::Pixels::new();
-            px.set(f.width, f.height, f.rgba);
-            out.0.insert(id.to_owned(), px);
+            out.0.insert(id.to_owned(), rune::Pixels::from_rgba(f.width, f.height, f.rgba));
         }
     }
     out

@@ -138,9 +138,9 @@ fn background_layer(img: &Image, s: &ComputedStyle, w: f32, h: f32, size: Option
             }
             Some(base.radial_gradient(*center, r, st))
         }
-        Image::Conic { stops: st, .. } => {
-            let st = stops(st, s.color, w.max(h));
-            st.first().map(|(_, c)| base.fill(*c))
+        Image::Conic { from, center, stops: st } => {
+            let st = stops(st, s.color, 0.0);
+            if st.is_empty() { None } else { Some(base.conic_gradient(*center, *from, st)) }
         }
         Image::Url(src) => {
             let (px, natural) = images.get(src)?;
