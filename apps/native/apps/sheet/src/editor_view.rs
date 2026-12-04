@@ -1221,6 +1221,20 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
         .min_w(0.0)
         .fill(stage.unwrap_or(t.canvas))
         .clip_soft(0.0)
+        // Files from Finder: HTML, JSX and TSX open as layers, images upload as assets.
+        .on_drop_files(|s: &mut App, files, _tx| {
+            let ext = |p: &std::path::PathBuf| p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            let (code, images): (Vec<_>, Vec<_>) = files.iter().cloned().partition(|p| matches!(ext(p).as_str(), "html" | "htm" | "jsx" | "tsx"));
+            s.with_editor(|e, db| {
+                if !images.is_empty() {
+                    e.upload_assets(db, &images);
+                }
+                if !code.is_empty() {
+                    e.open_code(db, &code);
+                }
+            });
+        })
+        .accepts_extensions(&["html", "htm", "jsx", "tsx", "png", "jpg", "jpeg", "gif", "webp"])
         .on_layout(|s: &mut App, r| {
             if let Some(e) = s.editor_mut() {
                 e.viewport = r;
