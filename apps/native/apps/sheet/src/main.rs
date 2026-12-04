@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod component_props;
+mod variable_modes;
 mod editor;
 mod editor_view;
 mod home;

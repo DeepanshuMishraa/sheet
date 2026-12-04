@@ -242,6 +242,13 @@ fn agents_set_theme_tokens_and_insert_svg_icons() {
     let (bad, err) = call(addr, &sid, "setVariables", json!({ "designId": design, "variables": { "x": "red; color: blue" } }));
     assert!(err, "{bad}");
 
+    let (dark, err) = call(addr, &sid, "setVariables", json!({ "designId": design, "variables": { "bg": "#fff" }, "modes": { "dark": { "bg": "#000" } } }));
+    assert!(!err && dark["modes"]["dark"]["bg"] == json!("#000") && dark["variables"]["bg"] == json!("#fff"), "{dark}");
+    let (listed, _) = call(addr, &sid, "listVariables", json!({ "designId": design }));
+    assert_eq!(listed["modes"], dark["modes"]);
+    let (dropped, err) = call(addr, &sid, "setVariables", json!({ "designId": design, "deleteModes": ["dark"] }));
+    assert!(!err && dropped["modes"] == json!({}), "{dropped}");
+
     let (frame, _) = call(addr, &sid, "createFrame", json!({ "designId": design }));
     let frame = frame["frameId"].as_str().unwrap_or("").to_owned();
     let svg = r#"<svg viewBox="0 0 16 16" fill="currentColor"><path d="M0 0h16v16H0z"/></svg>"#;

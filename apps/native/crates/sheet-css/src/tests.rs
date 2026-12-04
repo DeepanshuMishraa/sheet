@@ -75,3 +75,28 @@ fn real_designs_style_without_panicking() {
     let t = StyledTree::build(&d, &d.roots, Env { viewport: (1440.0, 900.0) });
     assert!(t.nodes.len() > 1);
 }
+
+#[test]
+fn a_data_theme_subtree_reads_its_mode_values() {
+    let json = r##"{
+      "model":"web","schemaVersion":3,"id":"d","name":"Doc",
+      "nodes":{
+        "light":{"kind":"element","id":"light","parentId":null,"order":1,"namespace":"html","tag":"div","attributes":{},"styles":{"background-color":"var(--bg)"}},
+        "dark":{"kind":"element","id":"dark","parentId":null,"order":2,"namespace":"html","tag":"div","attributes":{"data-theme":"dark"},"styles":{}},
+        "card":{"kind":"element","id":"card","parentId":"dark","order":1,"namespace":"html","tag":"div","attributes":{},"styles":{"background-color":"var(--bg)"}}
+      },
+      "roots":["light","dark"],
+      "stylesheets":{"s":{"id":"s","name":"theme","order":1,"ruleOrder":["r1","r2"],"rules":{
+        "r1":{"id":"r1","selector":":root","declarations":{"--bg":"#ffffff"},"conditions":[],"order":1},
+        "r2":{"id":"r2","selector":"[data-theme=\"dark\"]","declarations":{"--bg":"#000000"},"conditions":[],"order":2}
+      }}},
+      "stylesheetOrder":["s"],"components":{},"instances":{},"metadata":{"createdAt":0,"updatedAt":0}
+    }"##;
+    let d = match Document::parse(json) {
+        Ok(d) => d,
+        Err(e) => panic!("{e}"),
+    };
+    let t = StyledTree::build(&d, &d.roots, Env { viewport: (1440.0, 900.0) });
+    assert_eq!(t.nodes[t.by_id["light"]].style.background_color.to_hex(), "#ffffff");
+    assert_eq!(t.nodes[t.by_id["card"]].style.background_color.to_hex(), "#000000");
+}

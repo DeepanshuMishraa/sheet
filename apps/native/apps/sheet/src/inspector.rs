@@ -234,9 +234,10 @@ fn weight_variable_menu(name: &str, value: &str) -> Menu {
 }
 
 /// A variable's right-click menu: edit, rename, copy its `var()`, delete.
-fn variable_menu(name: &str, value: &str, at: rune::PointerPress) -> Menu {
+fn variable_menu(name: &str, value: &str, resettable: bool, at: rune::PointerPress) -> Menu {
     let (name, value) = (name.to_owned(), value.to_owned());
-    Menu::new(at, move |s: &mut App, picked, tx: &mut Tx| match picked {
+    let m = Menu::new(at, move |s: &mut App, picked, tx: &mut Tx| match picked {
+        "reset" => s.with_editor(|e, db| e.reset_variable(db, &name)),
         "edit" => {
             if let Some(e) = s.editor_mut() {
                 e.var_edit = Some(VarEdit::Value { name: name.clone(), field: rune::TextEdit::new(value.clone()) });
@@ -252,12 +253,76 @@ fn variable_menu(name: &str, value: &str, at: rune::PointerPress) -> Menu {
         "copy" => tx.copy_rich(rune::ClipboardContent::new(format!("var(--{name})"))),
         "delete" => s.with_editor(|e, db| e.delete_variable(db, &name)),
         _ => {}
-    })
-    .item(Item::new("edit", "Edit value").icon("pencil"))
+    });
+    let m = if resettable { m.item(Item::new("reset", "Reset to default")) } else { m };
+    m.item(Item::new("edit", "Edit value").icon("pencil"))
     .item(Item::new("rename", "Rename"))
     .item(Item::new("copy", "Copy var()").icon("copy"))
     .separator()
     .item(Item::new("delete", "Delete variable").icon("trash").destructive())
+}
+
+fn mode_name(e: &mut Editor) -> Option<&mut rune::TextEdit> {
+    e.mode_edit.as_mut()
+}
+
+/// The modes row of the Variables panel: Default and each mode as chips (the panel shows and
+/// edits the lit one), + to name a new mode, and with a layer selected, a button that shows
+/// it in the lit mode.
+fn variable_modes(t: &Theme, ed: &Editor) -> El {
+    let mut modes = ed.doc.modes();
+    if let Some(m) = &ed.var_mode
+        && !modes.contains(m)
+    {
+        modes.push(m.clone());
+    }
+    let pick = |mode: Option<String>| {
+        move |s: &mut App| {
+            if let Some(e) = s.editor_mut() {
+                e.var_mode = mode.clone();
+                e.var_edit = None;
+            }
+        }
+    };
+    let mut chips = row().w_full().gap(4.0).items_center().flex_wrap()
+        .child(chip(t, "var/mode/default".into(), "Default", ed.var_mode.is_none()).on_press(pick(None)));
+    for m in &modes {
+        chips = chips.child(chip(t, format!("var/mode/{m}"), m, ed.var_mode.as_ref() == Some(m)).on_press(pick(Some(m.clone()))));
+    }
+    if ed.mode_edit.is_none() {
+        chips = chips.child(icon_button(t, "var/mode/add", "plus", "Add a mode, such as dark").on_press_tx(|s: &mut App, tx: &mut Tx| {
+            if let Some(e) = s.editor_mut() {
+                e.mode_edit = Some(rune::TextEdit::new(""));
+            }
+            tx.focus("var/mode/name", false);
+        }));
+    }
+    let mut c = col().w_full().gap(4.0).pb(4.0).child(chips);
+    if let Some(field) = &ed.mode_edit {
+        c = c.child(inline_field(t, "var/mode/name", field, false, "Mode name, e.g. dark", mode_name, |s: &mut App, _tx: &mut Tx| {
+            if let Some(e) = s.editor_mut() {
+                e.commit_mode();
+            }
+        }));
+    }
+    let mut actions = row().w_full().gap(6.0).items_center();
+    if let Some(m) = &ed.var_mode {
+        let note = if ed.doc.mode_variables(m).is_empty() { format!("Change a value to start {m}") } else { format!("Editing {m}") };
+        actions = actions.child(label(note, ty::XS, t.muted_fg).truncate().grow(1.0).min_w(0.0))
+            .child(icon_button(t, "var/mode/delete", "trash", "Delete this mode and its values").on_press(|s: &mut App| s.with_editor(|e, db| e.delete_mode(db))));
+    } else {
+        actions = actions.child(el().grow(1.0));
+    }
+    if let Some(sel) = &ed.selected
+        && ed.selection_mode() != ed.var_mode
+    {
+        let text = match &ed.var_mode {
+            Some(m) => format!("Show {} in {m}", ed.doc.layer_name(sel)),
+            None => format!("Show {} in default", ed.doc.layer_name(sel)),
+        };
+        actions = actions.child(ghost(t, "var/mode/apply", &text).on_press(|s: &mut App| s.with_editor(|e, db| e.apply_mode_to_selection(db))));
+    }
+    c.child(actions)
 }
 
 /// The design's variables (CSS custom properties), grouped as Colors, Dimensions, Font family,
@@ -282,6 +347,17 @@ fn variables(t: &Theme, ed: &Editor) -> El {
     // With a layer selected, the panel lists what that layer (and what is inside it) uses.
     let scoped = ed.selection_vars.as_ref().filter(|_| !ed.vars_all);
     let pool: &[crate::variables::Variable] = scoped.map_or(ed.variables.as_slice(), |v| v.as_slice());
+    // In a mode, rows show that mode's values; `overridden` marks the ones it changes.
+    let mode = ed.var_mode.as_deref();
+    let overridden = mode.map(|m| ed.doc.mode_variables(m)).unwrap_or_default();
+    let in_mode: Vec<crate::variables::Variable> = match mode {
+        Some(m) => {
+            let names: std::collections::HashSet<&str> = pool.iter().map(|v| v.name.as_str()).collect();
+            crate::variables::Variable::collect_in(&ed.doc, Some(m)).into_iter().filter(|v| names.contains(v.name.as_str())).collect()
+        }
+        None => Vec::new(),
+    };
+    let pool: &[crate::variables::Variable] = if mode.is_some() { &in_mode } else { pool };
     let head = fold_head(t, "variables", "Variables", Some(pool.len()), open, |s: &mut App| {
         if let Some(e) = s.editor_mut() {
             e.variables_open = !e.variables_open;
@@ -308,6 +384,9 @@ fn variables(t: &Theme, ed: &Editor) -> El {
                         }
                     })),
         );
+    }
+    if !ed.variables.is_empty() {
+        c = c.child(variable_modes(t, ed));
     }
     if let Some(q) = &ed.var_search {
         c = c.child(el().w_full().pb(4.0).child(inline_field(t, "var/search", q, false, "Search by name or value", var_search, |_s: &mut App, _tx: &mut Tx| {})));
@@ -394,8 +473,9 @@ fn variables(t: &Theme, ed: &Editor) -> El {
             Some(VarEdit::Value { name, field }) if *name == v.name => el().w(150.0).child(variable_field(t, &format!("var/value/{}", v.name), field, true, var_value)),
             _ => {
                 let (n, raw, kind) = (v.name.clone(), v.value.clone(), v.kind);
+                let ink = if overridden.contains_key(&v.name) { t.ink } else { t.muted_fg };
                 let cell = row().key(format!("var/show/{}", v.name)).h(24.0).px(4.0).gap(4.0).radius(4.0).items_center().hover(t.hover).focusable(true)
-                    .child(label(display, ty::MONO_SM, t.muted_fg).truncate().max_w(140.0));
+                    .child(label(display, ty::MONO_SM, ink).truncate().max_w(140.0));
                 match kind {
                     // Fonts pick from the installed families; weights from the named stops.
                     crate::variables::Kind::FontFamily => cell.child(icon("chevron-down", 10.0, t.muted_fg)).on_press(move |s: &mut App| s.open_menu(font_variable_menu(&n, &raw))),
@@ -410,13 +490,19 @@ fn variables(t: &Theme, ed: &Editor) -> El {
             }
         };
         let (menu_name, menu_value) = (v.name.clone(), v.value.clone());
+        let resettable = overridden.contains_key(&v.name);
+        let help = match mode {
+            Some(m) if resettable => format!("var(--{}): {} in {m}", v.name, v.value),
+            Some(m) => format!("var(--{}): {} (default; {m} does not change it)", v.name, v.value),
+            None => format!("var(--{}): {}", v.name, v.value),
+        };
         c = c.child(
             row().key(format!("variables/{}", v.name)).w_full().h(30.0).gap(8.0).items_center()
-                .help(format!("var(--{}): {}", v.name, v.value))
+                .help(help)
                 .child(mark)
                 .child(name_cell)
                 .child(value_cell)
-                .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut Tx| s.open_menu(variable_menu(&menu_name, &menu_value, p))),
+                .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut Tx| s.open_menu(variable_menu(&menu_name, &menu_value, resettable, p))),
         );
     }
     c
@@ -684,7 +770,7 @@ fn instance_props(t: &Theme, ed: &Editor) -> Option<El> {
         let control = match &p.kind {
             PropKind::Variant { options, .. } => {
                 let chosen = ed.prop_value(inst, c, &p.name);
-                let mut r = row().w_full().gap(4.0).wrap();
+                let mut r = row().w_full().gap(4.0).flex_wrap();
                 for o in options {
                     let on = chosen == PropValue::Text(o.clone());
                     let (iid, name, value) = (iid.clone(), name.clone(), o.clone());
@@ -749,7 +835,7 @@ fn instance_props(t: &Theme, ed: &Editor) -> Option<El> {
         list = list.child(col().w_full().gap(4.0).child(title).child(control));
     }
     // New props from the selection.
-    let mut add = row().w_full().gap(4.0).wrap();
+    let mut add = row().w_full().gap(4.0).flex_wrap();
     if ed.can_expose_text() {
         add = add.child(ghost(t, "prop/add/text", "Text prop").help("Let each instance set this text").on_press(|s: &mut App| s.with_editor(|e, db| e.expose_text(db))));
     }

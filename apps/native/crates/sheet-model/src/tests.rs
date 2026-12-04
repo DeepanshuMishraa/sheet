@@ -523,6 +523,32 @@ mod variables {
     }
 
     #[test]
+    fn modes_override_existing_variables_after_root_and_stay_out_of_the_base() {
+        let (doc, _) = apply(&sample(), sample().variable_ops(&set(&[("bg", Some("#fff")), ("text", Some("#111"))])).unwrap_or_default());
+        assert_eq!(doc.mode_variable_ops("dark", &set(&[("nope", Some("#000"))])), Err(VariableError::Missing { name: "nope".into() }));
+        let (dark, inverse) = apply(&doc, doc.mode_variable_ops("dark", &set(&[("bg", Some("#000"))])).unwrap_or_default());
+        assert_eq!(dark.modes(), vec!["dark".to_owned()]);
+        assert_eq!(dark.mode_variables("dark").get("bg").map(String::as_str), Some("#000"));
+        assert_eq!(dark.variables().get("bg").map(String::as_str), Some("#fff"), "the mode does not leak into the base");
+        let sheet = dark.ordered_stylesheets()[0];
+        let selectors: Vec<&str> = sheet.ordered_rules().iter().map(|r| r.selector.as_str()).collect();
+        assert_eq!(selectors, vec![":root", "[data-theme=\"dark\"]"]);
+
+        // Base edits stay on :root; a second mode value patches the same rule.
+        let (dark, _) = apply(&dark, dark.variable_ops(&set(&[("bg", Some("#fafafa"))])).unwrap_or_default());
+        let (dark, _) = apply(&dark, dark.mode_variable_ops("dark", &set(&[("text", Some("#eee"))])).unwrap_or_default());
+        assert_eq!((dark.variables()["bg"].as_str(), dark.mode_variables("dark").len()), ("#fafafa", 2));
+        let (dark, _) = apply(&dark, dark.mode_variable_ops("dark", &set(&[("text", None)])).unwrap_or_default());
+        assert_eq!(dark.mode_variables("dark").len(), 1);
+
+        let (gone, _) = apply(&dark, dark.delete_mode_ops("dark").unwrap_or_default());
+        assert!(gone.modes().is_empty() && gone.variables().len() == 2);
+        assert_eq!(gone.delete_mode_ops("dark"), Err(VariableError::MissingMode { mode: "dark".into() }));
+        let (back, _) = apply(&dark, inverse.operations);
+        assert!(back.modes().is_empty());
+    }
+
+    #[test]
     fn edits_and_deletes_land_where_the_variable_is_declared() {
         let (doc, _) = apply(&sample(), sample().variable_ops(&set(&[("ink", Some("#111"))])).unwrap_or_default());
         let (doc, _) = apply(&doc, doc.variable_ops(&set(&[("ink", Some("#222"))])).unwrap_or_default());

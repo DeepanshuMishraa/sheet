@@ -58,7 +58,15 @@ impl Variable {
     /// Every variable the document declares (`Document::variables`), sorted by group then
     /// name; `var(--other)` values resolve through their target for classification.
     pub fn collect(doc: &Document) -> Vec<Variable> {
-        let plain = doc.variables();
+        Self::collect_in(doc, None)
+    }
+
+    /// As `collect`, with `mode`'s overrides in place of the default values.
+    pub fn collect_in(doc: &Document, mode: Option<&str>) -> Vec<Variable> {
+        let mut plain = doc.variables();
+        if let Some(m) = mode {
+            plain.extend(doc.mode_variables(m));
+        }
         let mut out: Vec<Variable> = plain
             .iter()
             .map(|(name, value)| {

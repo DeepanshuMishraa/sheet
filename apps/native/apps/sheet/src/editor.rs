@@ -233,6 +233,10 @@ pub struct Editor {
     /// The Variables panel's open edit, if any, and its search field (open when `Some`).
     pub var_edit: Option<crate::variables::Edit>,
     pub var_search: Option<TextEdit>,
+    /// The mode the Variables panel shows and edits (`dark`); `None` is the default values.
+    pub var_mode: Option<String>,
+    /// The name field for a new mode, open when `Some`.
+    pub mode_edit: Option<TextEdit>,
     /// `icons_in_use`, rebuilt with `rows`.
     pub icons_used: Rc<Vec<UsedIcon>>,
     /// The "Create icon from SVG" dialog, while open.
@@ -602,6 +606,8 @@ impl Editor {
             vars_all: false,
             var_edit: None,
             var_search: None,
+            var_mode: None,
+            mode_edit: None,
             icons_used: Rc::new(Vec::new()),
             svg_draft: None,
             component_edit: None,
@@ -1892,10 +1898,10 @@ impl Editor {
         match edit {
             Edit::Value { name, field } => {
                 let value = field.text.trim().to_owned();
-                if self.doc.variables().get(&name) == Some(&value) {
+                if self.variable_value(&name).as_ref() == Some(&value) {
                     return;
                 }
-                let planned = self.doc.variable_ops(&[(name.clone(), Some(value))].into_iter().collect());
+                let planned = self.plan_variable(&self.doc, &name, Some(value));
                 self.change_variables(db, format!("Set --{name}"), planned);
             }
             Edit::Name { name, field } => {
@@ -1917,10 +1923,10 @@ impl Editor {
 
     /// Sets variable `name` to `value` (a picked font or weight) as one undo step.
     pub fn set_variable(&mut self, db: &Db, name: &str, value: &str) {
-        if self.doc.variables().get(name).map(String::as_str) == Some(value) {
+        if self.variable_value(name).as_deref() == Some(value) {
             return;
         }
-        let planned = self.doc.variable_ops(&[(name.to_owned(), Some(value.to_owned()))].into_iter().collect());
+        let planned = self.plan_variable(&self.doc, name, Some(value.to_owned()));
         self.change_variables(db, format!("Set --{name}"), planned);
     }
 
@@ -1930,7 +1936,7 @@ impl Editor {
             Gesture::Idle => self.doc.clone(),
             _ => return,
         };
-        let Ok(ops) = base.variable_ops(&BTreeMap::from([(name.to_owned(), Some(value.clone()))])) else { return };
+        let Ok(ops) = self.plan_variable(&base, name, Some(value.clone())) else { return };
         let Ok(result) = base.apply(&Transaction::new("Preview variable", ops)) else { return };
         self.gesture = Gesture::Variable { name: name.to_owned(), base, value };
         self.doc = Rc::new(result.document);
@@ -1945,7 +1951,7 @@ impl Editor {
         if !matches!(self.gesture, Gesture::Variable { .. }) { return; }
         let Gesture::Variable { name, base, value } = std::mem::replace(&mut self.gesture, Gesture::Idle) else { return };
         self.doc = base;
-        if cancelled || self.doc.variables().get(&name) == Some(&value) {
+        if cancelled || self.variable_value(&name).as_ref() == Some(&value) {
             self.relayout();
         } else {
             self.set_variable(db, &name, &value);
@@ -3446,6 +3452,35 @@ mod tests {
         assert_eq!(style(&ed, "b", "left"), Some(fmt_px((b[0] + 30.0 - f[0]).round())));
         assert_eq!(style(&ed, "b", "top"), Some(fmt_px((b[1] + 40.0 - f[1]).round())));
         assert!(ed.movable("b").is_some(), "now it drags freely");
+    }
+
+    #[test]
+    fn a_mode_overrides_values_and_a_frame_shows_it() {
+        let (db, mut ed) = editor();
+        let frame = flow_frame(&db, &mut ed);
+        ed.set_variable(&db, "bg", "#ffffff");
+        let mut styles = BTreeMap::new();
+        styles.insert("background-color".to_owned(), Some("var(--bg)".to_owned()));
+        ed.patch_styles(&db, "b", styles, "Tint");
+
+        ed.mode_edit = Some(TextEdit::new("Dark"));
+        ed.commit_mode();
+        assert_eq!(ed.var_mode.as_deref(), Some("dark"));
+        ed.set_variable(&db, "bg", "#000000");
+        assert_eq!(ed.doc.variables()["bg"], "#ffffff", "the default stays");
+        assert_eq!(ed.variable_value("bg").as_deref(), Some("#000000"));
+
+        let bg = |ed: &Editor| ed.styled.nodes[ed.styled.by_id["b"]].style.background_color.to_hex();
+        assert_eq!(bg(&ed), "#ffffff");
+        ed.select(Some(frame.clone()));
+        ed.apply_mode_to_selection(&db);
+        assert_eq!(ed.selection_mode().as_deref(), Some("dark"));
+        assert_eq!(bg(&ed), "#000000", "inside the frame the mode wins");
+
+        ed.reset_variable(&db, "bg");
+        assert_eq!(bg(&ed), "#ffffff");
+        ed.delete_mode(&db);
+        assert!(ed.doc.modes().is_empty() && ed.var_mode.is_none());
     }
 
     #[test]

@@ -133,6 +133,12 @@ fn icon_place(doc: &Document, args: &Value) -> Result<(Option<String>, Option<(f
     Ok((parent, at))
 }
 
+/// Each mode with the variables it overrides: `{ dark: { bg: "#000" } }`.
+fn modes_json(doc: &Document) -> Value {
+    let modes: serde_json::Map<String, Value> = doc.modes().into_iter().map(|m| (m.clone(), json!(doc.mode_variables(&m)))).collect();
+    Value::Object(modes)
+}
+
 fn version_json(v: &VersionSummary) -> Value {
     json!({ "id": v.id, "message": v.message, "createdAt": iso(v.created_at), "added": v.added, "removed": v.removed, "changed": v.changed })
 }
@@ -324,9 +330,9 @@ impl Ctx<'_> {
         let design = str_arg(args, "designId")?;
         let draft = opt_str(args, "draftId");
         let bare = |k: &str| k.trim().trim_start_matches("--").to_owned();
-        let mut changes: BTreeMap<String, Option<String>> = BTreeMap::new();
-        if let Some(map) = args.get("variables").and_then(Value::as_object) {
-            for (k, v) in map {
+        let values = |v: Option<&Value>| -> Result<BTreeMap<String, Option<String>>, ToolError> {
+            let mut changes = BTreeMap::new();
+            for (k, v) in v.and_then(Value::as_object).into_iter().flatten() {
                 let value = match v {
                     Value::Null => None,
                     Value::String(s) => Some(s.clone()),
@@ -335,14 +341,24 @@ impl Ctx<'_> {
                 };
                 changes.insert(bare(k), value);
             }
+            Ok(changes)
+        };
+        let changes = values(args.get("variables"))?;
+        let mut modes: Vec<(String, BTreeMap<String, Option<String>>)> = Vec::new();
+        for (mode, map) in args.get("modes").and_then(Value::as_object).into_iter().flatten() {
+            if !map.is_object() {
+                return Err(ToolError(format!("modes.{mode} must be an object of {{ name: value | null }}. Nothing was changed.")));
+            }
+            modes.push((mode.trim().to_owned(), values(Some(map))?));
         }
+        let drop_modes: Vec<String> = args.get("deleteModes").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
         let renames: Vec<(String, String)> = args
             .get("rename")
             .and_then(Value::as_object)
             .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|to| (bare(k), bare(to)))).collect())
             .unwrap_or_default();
-        if changes.is_empty() && renames.is_empty() {
-            return Err(ToolError("Pass `variables` ({ name: value | null }) and/or `rename` ({ old: new }). Nothing was changed.".into()));
+        if changes.is_empty() && renames.is_empty() && modes.is_empty() && drop_modes.is_empty() {
+            return Err(ToolError("Pass `variables` ({ name: value | null }), `modes` ({ dark: { name: value | null } }), `deleteModes` ([\"dark\"]) and/or `rename` ({ old: new }). Nothing was changed.".into()));
         }
         let (doc, read_at) = load(db, design, draft)?;
         // Plan step by step on a scratch copy so later steps see earlier ones.
@@ -353,15 +369,32 @@ impl Ctx<'_> {
             plan = plan.apply(&Transaction::new("plan", step.clone()))?.document;
             ops.extend(step);
         }
+        // Base values first, so modes can override variables made in the same call.
+        let mut step = |plan: &mut Document, next: Vec<Operation>| -> Result<(), ToolError> {
+            if !next.is_empty() {
+                *plan = plan.apply(&Transaction::new("plan", next.clone()))?.document;
+                ops.extend(next);
+            }
+            Ok(())
+        };
         if !changes.is_empty() {
-            ops.extend(plan.variable_ops(&changes)?);
+            let next = plan.variable_ops(&changes)?;
+            step(&mut plan, next)?;
+        }
+        for (mode, values) in &modes {
+            let next = plan.mode_variable_ops(mode, values)?;
+            step(&mut plan, next)?;
+        }
+        for mode in &drop_modes {
+            let next = plan.delete_mode_ops(mode)?;
+            step(&mut plan, next)?;
         }
         if ops.is_empty() {
-            return Ok(json!({ "applied": false, "revision": read_at, "variables": doc.variables(), "reason": "Nothing changed." }));
+            return Ok(json!({ "applied": false, "revision": read_at, "variables": doc.variables(), "modes": modes_json(&doc), "reason": "Nothing changed." }));
         }
         let (revision, _) = apply_ops(db, design, draft, read_at, "Set variables", ops, &self.agent.name)?;
         let (after, _) = load(db, design, draft)?;
-        Ok(json!({ "applied": true, "revision": revision, "variables": after.variables() }))
+        Ok(json!({ "applied": true, "revision": revision, "variables": after.variables(), "modes": modes_json(&after) }))
     }
 
     pub fn call(&self, name: &str, args: &Value) -> Out {
@@ -651,7 +684,7 @@ impl Ctx<'_> {
             "insertSvg" => self.insert_svg(args),
             "listVariables" => {
                 let (doc, revision) = load(db, str_arg(args, "designId")?, opt_str(args, "draftId"))?;
-                Ok(json!({ "revision": revision, "variables": doc.variables() }))
+                Ok(json!({ "revision": revision, "variables": doc.variables(), "modes": modes_json(&doc) }))
             }
             "setVariables" => self.set_variables(args),
             "styleIcon" => {

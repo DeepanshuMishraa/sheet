@@ -20,6 +20,7 @@ pub enum VariableError {
     BadValue { name: String },
     Missing { name: String },
     Exists { name: String },
+    MissingMode { mode: String },
 }
 
 impl std::fmt::Display for VariableError {
@@ -29,6 +30,7 @@ impl std::fmt::Display for VariableError {
             VariableError::BadValue { name } => write!(f, "The value for --{name} must be 1 to 500 characters of CSS without ; {{ or }}. Nothing was changed."),
             VariableError::Missing { name } => write!(f, "This design has no variable --{name}. Nothing was changed."),
             VariableError::Exists { name } => write!(f, "This design already has a variable --{name}; pick another name. Nothing was changed."),
+            VariableError::MissingMode { mode } => write!(f, "This design has no mode \"{mode}\"; listVariables shows its modes. Nothing was changed."),
         }
     }
 }
@@ -79,6 +81,9 @@ impl Document {
         let mut plain = BTreeMap::new();
         let mut conditioned = BTreeMap::new();
         for (_, rule) in self.rules_in_order() {
+            if mode_of(&rule.selector).is_some() {
+                continue;
+            }
             let target = if rule.conditions.is_empty() { &mut plain } else { &mut conditioned };
             for (k, v) in &rule.declarations {
                 if let Some(name) = k.strip_prefix("--") {
@@ -202,7 +207,7 @@ impl Document {
     fn declaring(&self, key: &str, conditioned: bool) -> Vec<RuleAt> {
         self.rules_in_order()
             .into_iter()
-            .filter(|(_, r)| (conditioned || r.conditions.is_empty()) && r.declarations.contains_key(key))
+            .filter(|(_, r)| (conditioned || (r.conditions.is_empty() && mode_of(&r.selector).is_none())) && r.declarations.contains_key(key))
             .map(|(s, r)| (s.id.clone(), r.id.clone()))
             .collect()
     }
@@ -218,5 +223,105 @@ impl Document {
         let order = if order.is_finite() { order - 1.0 } else { 0.0 };
         let rule = StyleRule { id: new_id("rule"), selector: ROOT_SELECTOR.into(), declarations, conditions: Vec::new(), order: 0.0 };
         StyleSheet { id: new_id("stylesheet"), name: THEME_STYLESHEET.into(), order, rule_order: vec![rule.id.clone()], rules: [(rule.id.clone(), rule)].into_iter().collect() }
+    }
+}
+
+/// The attribute that switches a subtree to a mode: `<main data-theme="dark">`.
+pub const MODE_ATTRIBUTE: &str = "data-theme";
+
+/// The selector of a mode's rule: `[data-theme="dark"]`.
+pub fn mode_selector(mode: &str) -> String {
+    format!("[{MODE_ATTRIBUTE}=\"{mode}\"]")
+}
+
+/// The mode a rule's selector declares variables for, if it is a mode rule.
+pub fn mode_of(selector: &str) -> Option<&str> {
+    selector.trim().strip_prefix("[data-theme=\"")?.strip_suffix("\"]").filter(|m| valid_name(m))
+}
+
+impl Document {
+    /// The design's modes (such as `dark`), in cascade order.
+    pub fn modes(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for (_, rule) in self.rules_in_order() {
+            if let Some(m) = rule.conditions.is_empty().then(|| mode_of(&rule.selector)).flatten()
+                && !out.iter().any(|o| o == m)
+            {
+                out.push(m.to_owned());
+            }
+        }
+        out
+    }
+
+    /// The variables `mode` overrides (name without `--` → value).
+    pub fn mode_variables(&self, mode: &str) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for (_, rule) in self.rules_in_order() {
+            if rule.conditions.is_empty() && mode_of(&rule.selector) == Some(mode) {
+                for (k, v) in &rule.declarations {
+                    if let Some(name) = k.strip_prefix("--") {
+                        out.insert(name.to_owned(), v.trim().to_owned());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The operations that set (or, with `None`, remove) `mode`'s values. A mode only
+    /// overrides variables the design already has; its rule is made after the `:root` rule
+    /// the first time, so it wins wherever `data-theme` names it.
+    pub fn mode_variable_ops(&self, mode: &str, changes: &BTreeMap<String, Option<String>>) -> Result<Vec<Operation>, VariableError> {
+        if !valid_name(mode) {
+            return Err(VariableError::BadName { name: mode.to_owned() });
+        }
+        let base = self.variables();
+        let existing = self.mode_rule(mode);
+        let mut declarations: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for (name, value) in changes {
+            if !valid_name(name) {
+                return Err(VariableError::BadName { name: name.clone() });
+            }
+            match value {
+                Some(v) if !valid_value(v) => return Err(VariableError::BadValue { name: name.clone() }),
+                Some(_) if !base.contains_key(name) => return Err(VariableError::Missing { name: name.clone() }),
+                None if !self.mode_variables(mode).contains_key(name) => return Err(VariableError::Missing { name: name.clone() }),
+                v => {
+                    declarations.insert(format!("--{name}"), v.as_ref().map(|v| v.trim().to_owned()));
+                }
+            }
+        }
+        if declarations.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some((sheet, id)) = existing {
+            return Ok(vec![Operation::RulePatch { stylesheet_id: sheet, id, patch: RulePatch { selector: None, declarations: Some(declarations), conditions: None } }]);
+        }
+        // `base` is non-empty here, so the design has a rule declaring variables.
+        let Some((sheet_id, _)) = self.root_rule().or_else(|| declarations.keys().find_map(|k| self.declaring(k, false).last().cloned())) else {
+            return Ok(Vec::new());
+        };
+        let order = self.stylesheets.get(&sheet_id).map(|s| s.rules.values().map(|r| r.order).fold(0.0, f64::max) + 1.0).unwrap_or(0.0);
+        let declarations = declarations.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect();
+        let rule = StyleRule { id: new_id("rule"), selector: mode_selector(mode), declarations, conditions: Vec::new(), order };
+        Ok(vec![Operation::RuleInsert { stylesheet_id: sheet_id, rule }])
+    }
+
+    /// The operations that remove `mode` and all its values.
+    pub fn delete_mode_ops(&self, mode: &str) -> Result<Vec<Operation>, VariableError> {
+        let ops: Vec<Operation> = self
+            .rules_in_order()
+            .into_iter()
+            .filter(|(_, r)| mode_of(&r.selector) == Some(mode))
+            .map(|(s, r)| Operation::RuleDelete { stylesheet_id: s.id.clone(), id: r.id.clone() })
+            .collect();
+        if ops.is_empty() {
+            return Err(VariableError::MissingMode { mode: mode.to_owned() });
+        }
+        Ok(ops)
+    }
+
+    fn mode_rule(&self, mode: &str) -> Option<RuleAt> {
+        self.rules_in_order().into_iter().filter(|(_, r)| r.conditions.is_empty() && mode_of(&r.selector) == Some(mode)).map(|(s, r)| (s.id.clone(), r.id.clone())).last()
     }
 }
