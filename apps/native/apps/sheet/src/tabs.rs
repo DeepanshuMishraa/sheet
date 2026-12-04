@@ -4,6 +4,7 @@
 
 use rune::{El, el, row, text_input};
 
+use crate::widgets::Felt;
 use crate::App;
 use crate::icons::icon;
 use crate::theme::{Theme, elevation, mo, ty};
@@ -19,7 +20,7 @@ fn raised(t: &Theme, e: El) -> El {
 }
 
 fn tab_shell(t: &Theme, key: String, on: bool) -> El {
-    let e = row().key(key).h(30.0).gap(6.0).radius(8.0).items_center().focusable(true).press_scale(mo::PRESS).motion(mo::HOVER);
+    let e = row().key(key).h(30.0).gap(6.0).radius(8.0).items_center().focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER);
     if on { raised(t, e) } else { e.hover(t.hover) }
 }
 
@@ -72,6 +73,10 @@ pub fn strip(t: &Theme, app: &App) -> El {
                 s.go_home();
             }
         });
+    // On the file browser with nothing open, there is nowhere to switch to: no strip.
+    if home_on && app.tab_order.is_empty() {
+        return el();
+    }
     let mut strip = row().key("tabs").gap(4.0).items_center().shrink().min_w(0.0).child(home);
     for id in &app.tab_order {
         let active = app.editor().filter(|e| &e.design.id == id);

@@ -6,11 +6,12 @@ use std::rc::Rc;
 use rune::{Cx, El, ScrollSpec, col, el, row};
 use sheet_db::{DesignSummary, Listing};
 
+use crate::widgets::Felt;
 use crate::App;
 use crate::menu::{Anchor, Item, Menu};
 use crate::theme::{Theme, ty};
 use crate::theme::mo;
-use crate::widgets::{Seg, card, empty, icon_button, label, primary, segmented, theme_toggle, vibrant};
+use crate::widgets::{card, chip_shell, chrome_glass, empty, icon_button, label, primary, primary_icon, theme_toggle, vibrant};
 
 /// A file's thumbnail, drawn once into an image: one element per tile instead of the
 /// design's thousands, so the file list commits, lays out and scrolls cheaply.
@@ -30,8 +31,14 @@ pub struct Thumb {
 }
 
 /// The thumbnail box in a tile, in points, and its margin around the page.
-const THUMB: (f32, f32) = (248.0, 160.0);
+const THUMB: (f32, f32) = (384.0, 248.0);
 const THUMB_PAD: f32 = 12.0;
+/// The file list's widest measure and its side margin inside the card.
+const MAX_W: f32 = 1240.0;
+const PAD_X: f32 = 40.0;
+/// The sidebar's width, and the space between and around the islands.
+const SIDEBAR_W: f32 = 220.0;
+const GUTTER: f32 = 10.0;
 
 pub struct Home {
     pub listing: Listing,
@@ -125,10 +132,9 @@ fn ago(ms: i64) -> String {
 }
 
 fn preview(t: &Theme, p: &Preview) -> El {
-    let (w, h) = THUMB;
     match p {
-        Preview::Empty => el().size(w, h).center().child(label("Empty", ty::XS, t.muted_fg)),
-        Preview::Image(px) => el().size(w, h).radius(8.0).pixels(px),
+        Preview::Empty => el().w_full().h_full().center().child(label("Empty", ty::XS, t.muted_fg)),
+        Preview::Image(px) => el().w_full().h_full().pixels(px),
     }
 }
 
@@ -169,32 +175,40 @@ impl App {
     }
 }
 
-fn tile(t: &Theme, d: &DesignSummary, p: Option<&Rc<Preview>>, archived: bool, menu_key: Option<&str>) -> El {
-    let (w, h) = THUMB;
+/// One file: its thumbnail in a rounded frame that fills its grid column, then its name and
+/// when it changed. The menu button shows on hover (or focus) and stays while its menu is
+/// open; a tile's frame darkens its edge under the pointer instead of filling behind it.
+fn tile(t: &Theme, d: &DesignSummary, p: Option<&Rc<Preview>>, archived: bool, menu_key: Option<&str>, order: usize) -> El {
     let id_open = d.id.clone();
     let id_menu = d.id.clone();
     let id_more = d.id.clone();
     let more_key = format!("more/{}", d.id);
     let thumb = match p {
         Some(p) => preview(t, p),
-        None => el().size(w, h),
+        None => el().w_full().h_full(),
     };
-    // The button stays lit while its menu is open.
     let menu_open = menu_key == Some(more_key.as_str());
-    let more = el().key(more_key.clone()).size(26.0, 26.0).radius(6.0).center().hover(t.hover).focusable(true).press_scale(mo::PRESS).motion(mo::HOVER)
+    let more = el().key(more_key.clone()).size(24.0, 24.0).radius(7.0).center().hover(t.hover).focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER)
         .fill(if menu_open { t.hover } else { rune::Color::TRANSPARENT })
+        .group_opacity(if menu_open { 1.0 } else { 0.0 }, 1.0)
         .label("More")
-        .child(crate::icons::icon("more", 16.0, t.muted_fg))
+        .help("More")
+        .child(crate::icons::icon("more", 15.0, t.muted_fg))
         .on_press(move |s: &mut App| s.open_file_menu(id_more.clone(), archived, Anchor::Key(more_key.clone())));
+    let (edge, edge_hover) = if t.dark { (rune::Color::WHITE.alpha(0.07), rune::Color::WHITE.alpha(0.18)) } else { (rune::Color::BLACK.alpha(0.07), rune::Color::BLACK.alpha(0.16)) };
     col()
         .key(format!("tile/{}", d.id))
-        .w(w + 12.0)
-        .padding(6.0)
-        .radius(12.0)
-        .hover(t.hover)
-        .motion(mo::HOVER)
-        .press_scale(0.985)
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .hover_group_pointer()
         .focusable(true)
+        .label(d.name.clone())
+        .felt().press_scale(0.985)
+        .motion(mo::HOVER)
+        .transition(rune::Transition::offset(0.0, 6.0).combined(rune::Transition::opacity()))
+        .transition_motion(mo::ENTER, mo::EXIT)
+        .enter_delay(order.min(12) as f32 * 0.025)
         .on_press(move |s: &mut App| {
             if !archived {
                 s.open(&id_open);
@@ -202,13 +216,13 @@ fn tile(t: &Theme, d: &DesignSummary, p: Option<&Rc<Preview>>, archived: bool, m
         })
         .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut rune::Tx| s.open_file_menu(id_menu.clone(), archived, p.into()))
         .child(
-            el().size(w, h).radius(8.0).fill(t.canvas)
-                .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: t.edge, inset: false })
+            el().w_full().aspect_ratio(THUMB.0 / THUMB.1).radius(12.0).continuous_corners().clip_rounded(12.0).fill(t.canvas)
+                .border(1.0, edge).hover_border(edge_hover).motion(mo::HOVER)
                 .child(thumb),
         )
         .child(
-            row().w_full().pt(10.0).pl(4.0).pb(2.0).gap(6.0).items_center()
-                .child(col().grow(1.0).min_w(0.0).gap(2.0)
+            row().w_full().pl(2.0).gap(6.0).items_center()
+                .child(col().grow(1.0).min_w(0.0).gap(1.0)
                     .child(label(d.name.clone(), ty::MEDIUM, t.ink).truncate())
                     .child(label(format!("{} · {} layers", ago(d.updated_at), d.node_count), ty::XS, t.muted_fg).truncate()))
                 .child(more),
@@ -222,39 +236,48 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
     let shown: Vec<&DesignSummary> = home.designs.iter().collect();
     let archived = home.listing == Listing::Archived;
 
-    // Search opens the ⌘K palette.
-    let search = row().key("search").w(320.0).shrink().min_w(160.0).h(30.0).pl(10.0).pr(5.0).radius(8.0).items_center().gap(8.0).fill(t.well).border(1.0, t.line)
+    // Search opens the ⌘K palette: a glass capsule in the titlebar.
+    let search = chrome_glass(t, row().key("search").w(SEARCH_W).h(30.0).pl(10.0).pr(6.0).radius(10.0).continuous_corners().items_center().gap(8.0))
         .hover(t.hover).focusable(true).motion(mo::HOVER).label("Search files")
-        .child(crate::icons::icon("search", 15.0, t.muted_fg))
+        .child(crate::icons::icon("search", 14.0, t.muted_fg))
         .child(label("Search files", ty::SM, t.muted_fg).grow(1.0))
         .child(crate::widgets::kbd(t, "⌘K"))
         .on_press_tx(|s: &mut App, tx: &mut rune::Tx| s.open_palette(tx));
-    let tabs = el().w(200.0).child(segmented(
-        t,
-        "home-tabs",
-        vec![
-            Seg { id: "files", icon: Some("folder"), label: "Files".into(), help: None },
-            Seg { id: "archived", icon: Some("archive"), label: "Archived".into(), help: None },
-        ],
-        if archived { "archived" } else { "files" },
-        |s: &mut App, id, _| s.show_listing(if id == "archived" { Listing::Archived } else { Listing::Active }),
-    ));
-    let bar = row().w_full().h(48.0).pl(leading.max(12.0) + 8.0).pr(12.0).items_center().gap(10.0).window_drag()
-        .child(crate::tabs::strip(t, s))
-        .child(el().grow(1.0))
-        .child(search)
-        .child(el().grow(1.0))
-        .child(if archived { el() } else { primary(t, "new", "New design").on_press(|s: &mut App| s.create()) })
+    let sidebar = sidebar(t, archived, shown.len());
+    // Left, centre and right groups share the bar's width in thirds, so search sits at the
+    // window's true centre whatever the sides hold.
+    let tools = chrome_glass(t, row().h(32.0).px(2.0).gap(0.0).radius(10.0).continuous_corners().items_center())
         .child(theme_toggle(t, "theme"))
         .child(icon_button(t, "settings", "settings", "Settings  ⌘,").on_press(|s: &mut App| s.open_settings()));
+    // Search sits on the window's centre line (not the centre of what the traffic lights
+    // leave), with the tabs and the actions either side of it.
+    const SEARCH_W: f32 = 340.0;
+    // Beside the traffic lights, as Finder and Mail place theirs: hides or shows the sidebar.
+    let open = s.home_sidebar_open;
+    let sidebar_toggle = icon_button(t, "home/sidebar", "sidebar", if open { "Hide sidebar" } else { "Show sidebar" })
+        .continuous_corners()
+        .on_press(|s: &mut App| s.home_sidebar_open = !s.home_sidebar_open);
+    let sidebar_toggle = if open { chrome_glass(t, sidebar_toggle) } else { sidebar_toggle };
+    let (window_w, _) = cx.window_size();
+    let bar = row().w_full().h(52.0).pl(leading.max(12.0) + 8.0).pr(12.0).items_center().gap(10.0).window_drag()
+        .child(search.absolute(((window_w - SEARCH_W) / 2.0).round(), 11.0))
+        .child(row().grow(1.0).min_w(0.0).items_center().gap(8.0).child(sidebar_toggle).children((!open).then(|| icon_button(t, "home/new", "plus", "New design").continuous_corners().on_press(|s: &mut App| s.create()))).child(crate::tabs::strip(t, s)))
+        .child(el().w(SEARCH_W + 20.0))
+        .child(row().grow(1.0).min_w(0.0).gap(8.0).items_center().justify_end().child(tools));
 
     let menu_key = match s.menu.as_ref().map(|m| &m.anchor) {
         Some(Anchor::Key(k)) => Some(k.as_str()),
         _ => None,
     };
-    let mut grid = row().w_full().flex_wrap().gap(12.0);
-    for d in &shown {
-        grid = grid.child(tile(t, d, home.previews.get(&d.id).and_then(|t| t.preview.as_ref()), archived, menu_key));
+    // As many columns as fit at 220 points or more; they share the width, so the grid's
+    // right edge lines up with the header's.
+    const GAP: f32 = 24.0;
+    let side_w = if s.home_sidebar_open { SIDEBAR_W + GUTTER } else { 0.0 };
+    let content_w = (window_w - side_w - 2.0 * GUTTER).min(MAX_W) - 2.0 * PAD_X;
+    let columns = (((content_w + GAP) / (220.0 + GAP)).floor() as usize).clamp(1, 6);
+    let mut grid = col().w_full().grid_columns(&vec![rune::GridTrack::new(0.0, 1.0); columns]).gap(GAP).animated_changes();
+    for (order, d) in shown.iter().enumerate() {
+        grid = grid.child(tile(t, d, home.previews.get(&d.id).and_then(|t| t.preview.as_ref()), archived, menu_key, order));
     }
     let body = if shown.is_empty() {
         if archived {
@@ -266,25 +289,51 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
         grid
     };
 
-    let mut main = col().w_full().max_w(1180.0).px(28.0).pt(24.0).pb(48.0).self_center();
+    let mut main = col().w_full().max_w(MAX_W).px(PAD_X).pt(36.0).pb(56.0).self_center();
     if let Some(err) = &home.error {
         main = main.child(row().w_full().mb(16.0).px(12.0).py(8.0).radius(8.0).fill(t.destructive.alpha(0.1))
             .child(label(format!("Your files could not be listed: {err} Nothing was changed."), ty::SM, t.destructive)));
     }
+    let count = match shown.len() {
+        1 => "1 design".to_owned(),
+        n => format!("{n} designs"),
+    };
     main = main
-        .child(row().w_full().items_center().gap(8.0).px(6.0).pb(14.0)
-            .child(label(if archived { "Archived" } else { "Recent" }, ty::TITLE, t.ink))
-            .child(label(format!("{}", shown.len()), ty::MONO_SM, t.muted_fg))
-            .child(el().grow(1.0))
-            .child(tabs))
+        .child(col().w_full().gap(4.0).pb(24.0)
+            .child(label(if archived { "Archived" } else { "Recent" }, ty::HEADING, t.ink))
+            .child(label(count, ty::SM, t.muted_fg)))
         .child(body);
 
-    let content = card(t, col().grow(1.0).min_h(0.0).w_full()).child(col().key("home/scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(main));
-    let mut root = col().w_full().h_full().child(bar).child(row().w_full().grow(1.0).min_h(0.0).px(8.0).pb(8.0).child(content));
+    // The sidebar sits straight on the window's vibrancy, beside the solid card of files.
+    let content = card(t, col().grow(1.0).min_w(0.0).h_full().min_h(0.0)).child(col().key("home/scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(main));
+    let mut root = col().w_full().h_full().child(bar).child(row().w_full().grow(1.0).min_h(0.0).px(GUTTER).pb(GUTTER).gap(GUTTER).children(s.home_sidebar_open.then_some(sidebar)).child(content));
     if let Some((id, name)) = &s.confirm_delete {
         root = root.child(confirm_delete(t, id, name));
     }
     vibrant(t, root)
+}
+
+/// The file browser's sidebar, flat on the vibrancy: the one action that starts work, then the
+/// two listings as rows. The row on screen sits on a glass chip.
+fn sidebar(t: &Theme, archived: bool, count: usize) -> El {
+    let row_for = |key: &str, glyph: &'static str, name: &str, on: bool, listing: Listing| {
+        let item = row().key(key.to_owned()).w_full().h(30.0).px(10.0).gap(10.0).radius(9.0).continuous_corners().items_center().focusable(true).label(name.to_owned());
+        let item = if on { chip_shell(t, item) } else { item.hover(t.hover).felt().press_scale(mo::PRESS).motion(mo::HOVER) };
+        item.child(crate::icons::icon(glyph, 15.0, if on { t.ink } else { t.muted_fg }))
+            .child(label(name.to_owned(), if on { ty::MEDIUM } else { ty::SM }, if on { t.ink } else { t.muted_fg }).grow(1.0))
+            .child(if on { label(format!("{count}"), ty::MONO_XS, t.muted_fg) } else { el() })
+            .on_press(move |s: &mut App| {
+                if !on {
+                    s.show_listing(listing);
+                }
+            })
+    };
+    let new = primary_icon(t, "new", "plus", "New design").w_full().on_press(|s: &mut App| s.create());
+    col().w(SIDEBAR_W).h_full().px(6.0).pt(4.0).gap(2.0)
+        .child(new)
+        .child(label("Library", ty::LABEL, t.muted_fg).px(10.0).pt(18.0).pb(6.0))
+        .child(row_for("home/recent", "history", "Recent", !archived, Listing::Active))
+        .child(row_for("home/archived", "archive", "Archived", archived, Listing::Archived))
 }
 
 /// Delete's confirmation: it cannot be undone, so it says so and asks once.
@@ -298,7 +347,7 @@ fn confirm_delete(t: &Theme, id: &str, name: &str) -> El {
         .child(row().w_full().gap(6.0).pt(6.0)
             .child(el().grow(1.0))
             .child(crate::widgets::ghost(t, "delete/cancel", "Cancel").on_press(|s: &mut App| s.confirm_delete = None))
-            .child(row().key("delete/confirm").h(28.0).px(12.0).radius(8.0).items_center().fill(t.destructive).hover(rune::Color::WHITE.alpha(0.1)).focusable(true).press_scale(mo::PRESS).motion(mo::HOVER)
+            .child(row().key("delete/confirm").h(28.0).px(12.0).radius(8.0).items_center().fill(t.destructive).hover(rune::Color::WHITE.alpha(0.1)).focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER)
                 .child(label("Delete", ty::MEDIUM, rune::Color::WHITE))
                 .on_press(move |s: &mut App| s.delete_design(&id))));
     crate::widgets::modal(t, "delete", panel, |s: &mut App| s.confirm_delete = None)

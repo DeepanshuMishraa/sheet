@@ -4,10 +4,11 @@
 use rune::{Color, El, Key, KeyEvent, ScrollSpec, TextEdit, Transition, Tx, col, el, row, text_input};
 use sheet_db::{DesignSummary, Listing};
 
+use crate::widgets::Felt;
 use crate::App;
 use crate::icons::icon;
 use crate::theme::{Theme, mo, ty};
-use crate::widgets::{floating, kbd, label};
+use crate::widgets::{kbd, label, solid_sheet};
 
 pub struct Palette {
     pub query: TextEdit,
@@ -81,6 +82,7 @@ impl App {
         match ev.key {
             Key::Down | Key::Up if n > 0 => {
                 p.at = if ev.key == Key::Down { (p.at + 1) % n } else { (p.at + n - 1) % n };
+                crate::widgets::tick(tx);
                 // The list follows the highlight.
                 tx.scroll_into_view_in("palette/list", format!("palette/hit/{}", p.at));
                 true
@@ -108,27 +110,37 @@ fn hit_row(t: &Theme, hit: &Hit, n: usize, on: bool) -> El {
         Hit::Settings => ("settings", "Settings".into(), "⌘,".into()),
     };
     let pick = hit.clone();
-    let mut r = row().key(format!("palette/hit/{n}")).w_full().h(40.0).px(10.0).gap(10.0).radius(8.0).items_center()
-        .fill(if on { t.hover } else { Color::TRANSPARENT })
-        .hover(t.hover).focusable(true).motion(mo::HOVER)
-        .child(el().size(26.0, 26.0).radius(7.0).center().fill(if on { t.surface } else { t.well }).border(1.0, t.line).child(icon(glyph, 14.0, if on { t.ink } else { t.muted_fg })))
-        .child(label(title, ty::MEDIUM, t.ink).truncate().grow(1.0).min_w(0.0))
+    // The highlight is a glossy accent slab, ink turned to the accent's foreground.
+    let (ink, soft) = if on { (t.accent_fg, t.accent_fg.alpha(0.75)) } else { (t.ink, t.muted_fg) };
+    let tile = el().size(28.0, 28.0).radius(8.0).continuous_corners().center()
+        .fill(if on { Color::WHITE.alpha(0.2) } else { t.field })
+        .child(icon(glyph, 15.0, if on { t.accent_fg } else { t.muted_fg }));
+    let base = row().key(format!("palette/hit/{n}")).w_full().h(44.0).px(8.0).gap(12.0).radius(12.0).continuous_corners().items_center().focusable(true).felt();
+    // One highlight slab for the whole list: it springs from row to row (matched by key), so
+    // arrowing through results glides instead of blinking.
+    let base = if on {
+        let slab = el().key("palette/highlight").matched("palette/highlight").matched_in_place().matched_motion(rune::Spring::new(0.26, 0.06))
+            .absolute(0.0, 0.0).w_full().h_full().radius(12.0).continuous_corners();
+        base.child(crate::theme::gloss(t, t.accent, slab))
+    } else {
+        base.hover(t.hover).motion(mo::HOVER)
+    };
+    let mut r = base
+        .child(tile)
+        .child(label(title, ty::MEDIUM, ink).truncate().grow(1.0).min_w(0.0))
         .on_press_tx(move |s: &mut App, tx: &mut Tx| s.palette_pick(pick.clone(), tx));
     if !meta.is_empty() {
-        r = r.child(label(meta, ty::XS, t.muted_fg));
-    }
-    if on {
-        r = r.child(icon("arrow-right", 13.0, t.muted_fg));
+        r = r.child(label(meta, ty::XS, soft).pr(4.0));
     }
     r
 }
 
 pub fn view(t: &Theme, p: &Palette) -> El {
-    let input = text_input(&p.query, rune::TextStyle { size: 15.0, ..ty::MEDIUM })
+    let input = text_input(&p.query, rune::TextStyle { size: 18.0, weight: 450.0, ..ty::MEDIUM })
         .key("palette/input")
         .w_full()
         .color(t.ink)
-        .placeholder("Search designs…", t.muted_fg)
+        .placeholder("Search designs and actions", t.muted_fg)
         .label("Search designs")
         .on_edit(|s: &mut App| match s.palette.as_mut() {
             Some(p) => &mut p.query,
@@ -143,41 +155,47 @@ pub fn view(t: &Theme, p: &Palette) -> El {
         .on_input_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.palette_key(ev, tx));
     let hits = p.hits();
     let at = p.at.min(hits.len().saturating_sub(1));
-    let mut list = col().w_full().gap(1.0).padding(6.0);
+    let mut list = col().w_full().gap(2.0).px(8.0).pb(8.0);
     let designs = hits.iter().filter(|h| matches!(h, Hit::Design { .. })).count();
+    let caption = |s: &'static str| label(s, ty::LABEL, t.muted_fg).px(10.0).pt(8.0).pb(4.0);
     if designs > 0 {
-        list = list.child(label(if p.query.text.trim().is_empty() { "Recent" } else { "Designs" }, ty::XS, t.muted_fg).px(10.0).pt(4.0).pb(4.0));
+        list = list.child(caption(if p.query.text.trim().is_empty() { "Recent" } else { "Designs" }));
     }
     for (n, h) in hits.iter().enumerate() {
-        if n == designs && designs > 0 {
-            list = list.child(el().w_full().py(4.0).px(4.0).child(el().w_full().h(1.0).fill(t.line)));
+        if n == designs {
+            list = list.child(caption("Actions"));
         }
         list = list.child(hit_row(t, h, n, n == at));
     }
     if hits.is_empty() {
-        list = list.child(label(format!("Nothing is named like \u{201c}{}\u{201d}.", p.query.text.trim()), ty::SM, t.muted_fg).px(10.0).py(14.0));
+        list = list.child(label(format!("Nothing is named like \u{201c}{}\u{201d}.", p.query.text.trim()), ty::SM, t.muted_fg).px(10.0).py(16.0));
     }
-    let panel = floating(t, col().key("palette").w(560.0).radius(14.0).clip_rounded(14.0))
-        .child(row().w_full().h(52.0).px(16.0).gap(10.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line)
-            .child(icon("search", 16.0, t.muted_fg))
+    let hint = |k: &'static str, s: &'static str| row().gap(6.0).items_center().child(kbd(t, k)).child(label(s, ty::XS, t.muted_fg));
+    let panel = solid_sheet(t, col().key("palette").w(620.0).clip_rounded(22.0), 22.0)
+        .child(row().w_full().h(60.0).px(20.0).gap(12.0).items_center()
+            .child(icon("search", 18.0, t.muted_fg))
             .child(el().grow(1.0).min_w(0.0).child(input))
             .child(kbd(t, "esc")))
-        .child(col().key("palette/list").w_full().max_h(380.0).scroll(ScrollSpec::default()).child(list))
-        .child(row().w_full().h(34.0).px(14.0).gap(14.0).items_center().fill(t.well.alpha(0.5)).border_sides([1.0, 0.0, 0.0, 0.0], t.line)
-            .child(row().gap(6.0).items_center().child(kbd(t, "↑↓")).child(label("Move", ty::XS, t.muted_fg)))
-            .child(row().gap(6.0).items_center().child(kbd(t, "↩")).child(label("Open", ty::XS, t.muted_fg))))
+        .child(el().w_full().h(1.0).px(20.0).child(el().w_full().h(1.0).fill(t.line.alpha(0.6))))
+        .child(col().key("palette/list").w_full().max_h(400.0).scroll(ScrollSpec::default()).child(list))
+        .child(row().w_full().h(36.0).px(20.0).gap(16.0).items_center()
+            .child(hint("↑↓", "Move"))
+            .child(hint("↩", "Open"))
+            .child(el().grow(1.0))
+            .child(label(format!("{} designs", p.designs.len()), ty::XS, t.muted_fg)))
         .animated_changes()
-        .transition(Transition::scale(0.98).combined(Transition::opacity()))
+        .transition(Transition::scale(0.97).combined(Transition::opacity()))
         .transition_motion(mo::MENU_IN, mo::MENU_OUT)
         .enter_in_instant()
         .on_press(|_: &mut App| {});
-    el().key("palette/backdrop").absolute(0.0, 0.0).w_full().h_full().center()
-        .fill(Color::BLACK.alpha(if t.dark { 0.35 } else { 0.14 }))
+    // Spotlight sits in the upper third, not the middle: the list grows down from the field.
+    el().key("palette/backdrop").absolute(0.0, 0.0).w_full().h_full()
+        .child(col().w_full().h_full().items_center().pt(120.0).child(panel))
+        .fill(Color::BLACK.alpha(if t.dark { 0.3 } else { 0.1 }))
         .animated_changes()
         .transition(Transition::opacity())
         .transition_motion(mo::FADE_IN, mo::FADE_OUT)
         .on_press(|s: &mut App| s.palette = None)
-        .child(panel)
 }
 
 #[cfg(test)]

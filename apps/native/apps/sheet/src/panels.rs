@@ -6,7 +6,7 @@ use crate::App;
 use crate::editor::{Editor, ExportFormat};
 use crate::theme::{Theme, ty};
 use crate::icons::icon;
-use crate::widgets::{field_input, ghost, label, primary};
+use crate::widgets::{Seg, field_input, ghost, label, primary, segmented};
 
 pub fn ago(ms: i64) -> String {
     let secs = ((sheet_db::now_ms() - ms) / 1000).max(0);
@@ -128,57 +128,41 @@ pub fn history(t: &Theme, ed: &Editor) -> El {
     col().key("history").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body)
 }
 
-fn chip(t: &Theme, key: &str, text: &str, on: bool) -> El {
-    ghost(t, key, text).fill(if on { t.surface_2 } else { Color::TRANSPARENT }).border(1.0, if on { t.line } else { Color::TRANSPARENT })
+/// Text-only options for a segmented control.
+fn segs(options: &[(&str, &str)]) -> Vec<Seg> {
+    options.iter().map(|(id, text)| Seg { id: (*id).to_owned(), icon: None, label: (*text).to_owned(), help: None }).collect()
 }
 
 pub fn export(t: &Theme, ed: &Editor) -> El {
-    let mut formats = row().gap(4.0).flex_wrap();
-    for f in ExportFormat::ALL {
-        formats = formats.child(chip(t, &format!("export/format/{}", f.ext()), &f.ext().to_uppercase(), ed.export_format == f).on_press(move |s: &mut App| {
-            if let Some(e) = s.editor_mut() {
-                e.export_format = f;
-            }
-        }));
-    }
+    // Every choice here is one segmented control: press an option, or hold and drag across.
+    let format_segs: Vec<Seg> = ExportFormat::ALL.iter().map(|f| Seg { id: f.ext().to_owned(), icon: None, label: f.ext().to_uppercase(), help: None }).collect();
+    let formats = segmented(t, "export/format", format_segs, ed.export_format.ext(), |s: &mut App, id, _| {
+        if let (Some(e), Some(f)) = (s.editor_mut(), ExportFormat::ALL.into_iter().find(|f| f.ext() == id)) {
+            e.export_format = f;
+        }
+    });
     let image = matches!(ed.export_format, ExportFormat::Png | ExportFormat::Jpg);
     let code = matches!(ed.export_format, ExportFormat::Tsx | ExportFormat::Jsx);
     let mut body = col().w_full().gap(10.0).px(12.0).py(10.0).child(label("Format", ty::LABEL, t.muted_fg)).child(formats);
     if matches!(ed.export_format, ExportFormat::Html | ExportFormat::Tsx | ExportFormat::Jsx) {
-        let styling = row()
-            .gap(4.0)
-            .child(chip(t, "export/css", "CSS", !ed.export_tailwind).on_press(|s: &mut App| {
-                if let Some(e) = s.editor_mut() {
-                    e.export_tailwind = false;
-                }
-            }))
-            .child(chip(t, "export/tailwind", "Tailwind", ed.export_tailwind).on_press(|s: &mut App| {
-                if let Some(e) = s.editor_mut() {
-                    e.export_tailwind = true;
-                }
-            }));
+        let styling = segmented(t, "export/styling", segs(&[("css", "CSS"), ("tailwind", "Tailwind")]), if ed.export_tailwind { "tailwind" } else { "css" }, |s: &mut App, id, _| {
+            if let Some(e) = s.editor_mut() {
+                e.export_tailwind = id == "tailwind";
+            }
+        });
         body = body.child(label("Styling", ty::LABEL, t.muted_fg)).child(styling);
     }
     if image || code {
-        let mut scales = row().gap(4.0);
-        for k in [1.0f32, 2.0] {
-            scales = scales.child(chip(t, &format!("export/scale/{k}"), &format!("{k}×"), ed.export_scale == k).on_press(move |s: &mut App| {
-                if let Some(e) = s.editor_mut() {
-                    e.export_scale = k;
-                }
-            }));
-        }
-        let what = row().gap(4.0)
-            .child(chip(t, "export/page", "Page", !ed.export_selection).on_press(|s: &mut App| {
-                if let Some(e) = s.editor_mut() {
-                    e.export_selection = false;
-                }
-            }))
-            .child(chip(t, "export/selection", "Selection", ed.export_selection).on_press(|s: &mut App| {
-                if let Some(e) = s.editor_mut() {
-                    e.export_selection = true;
-                }
-            }));
+        let scales = segmented(t, "export/scale", segs(&[("1", "1×"), ("2", "2×")]), if ed.export_scale == 2.0 { "2" } else { "1" }, |s: &mut App, id, _| {
+            if let Some(e) = s.editor_mut() {
+                e.export_scale = if id == "2" { 2.0 } else { 1.0 };
+            }
+        });
+        let what = segmented(t, "export/what", segs(&[("page", "Page"), ("selection", "Selection")]), if ed.export_selection { "selection" } else { "page" }, |s: &mut App, id, _| {
+            if let Some(e) = s.editor_mut() {
+                e.export_selection = id == "selection";
+            }
+        });
         if image {
             body = body.child(label("Scale", ty::LABEL, t.muted_fg)).child(scales);
         }

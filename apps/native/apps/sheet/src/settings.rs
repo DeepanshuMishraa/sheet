@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use rune::{Color, El, ScrollSpec, col, el, row};
 use serde_json::{Value, json};
 
+use crate::widgets::Felt;
 use crate::icons::{agent_logo, icon};
 use crate::theme::{Accent, Theme, mo, ty};
 use crate::widgets::{Seg, icon_button, kbd, label, modal, primary, secondary, segmented};
@@ -206,26 +207,25 @@ impl App {
 
 /// A page's title and what it is for.
 fn heading(t: &Theme, title: &str, hint: &str) -> El {
-    col().w_full().gap(4.0).pb(16.0)
-        .child(label(title, rune::TextStyle { size: 18.0, ..ty::TITLE }, t.ink))
+    col().w_full().gap(4.0).pb(18.0).pr(32.0)
+        .child(label(title, rune::TextStyle { size: 20.0, ..ty::TITLE }, t.ink))
         .child(label(hint, ty::SM, t.muted_fg).wrap().w_full())
 }
 
-/// Rows on one raised card, split by inset hairlines, as macOS groups its settings.
+/// Rows on one card, split by inset hairlines, as macOS groups its settings.
 fn group(t: &Theme, rows: Vec<El>) -> El {
-    let [highlight, contact, _] = crate::theme::elevation(t);
-    let mut card = col().w_full().radius(10.0).fill(t.surface)
-        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: t.edge, inset: false })
-        .box_shadow(highlight)
-        .box_shadow(contact);
+    let mut card = col().w_full().radius(12.0).continuous_corners()
+        .fill(if t.dark { Color::WHITE.alpha(0.05) } else { Color::WHITE })
+        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: if t.dark { Color::WHITE.alpha(0.08) } else { Color::BLACK.alpha(0.08) }, inset: false })
+        .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: Color::BLACK.alpha(if t.dark { 0.2 } else { 0.04 }), inset: false });
     let last = rows.len().saturating_sub(1);
     for (k, r) in rows.into_iter().enumerate() {
         card = card.child(r);
         if k != last {
-            card = card.child(el().w_full().pl(14.0).child(el().w_full().h(1.0).fill(t.line)));
+            card = card.child(el().w_full().px(14.0).child(el().w_full().h(1.0).fill(t.line.alpha(0.7))));
         }
     }
-    col().w_full().pb(18.0).child(card)
+    col().w_full().pb(16.0).child(card)
 }
 
 /// A settings row: what it is on the left, its control on the right.
@@ -245,9 +245,9 @@ fn general(t: &Theme, app: &App) -> El {
         t,
         "settings/theme",
         vec![
-            Seg { id: "system", icon: None, label: "System".into(), help: None },
-            Seg { id: "light", icon: Some("sun"), label: "Light".into(), help: None },
-            Seg { id: "dark", icon: Some("moon"), label: "Dark".into(), help: None },
+            Seg { id: "system".into(), icon: None, label: "System".into(), help: None },
+            Seg { id: "light".into(), icon: Some("sun"), label: "Light".into(), help: None },
+            Seg { id: "dark".into(), icon: Some("moon"), label: "Dark".into(), help: None },
         ],
         chosen,
         |s: &mut App, id, tx: &mut rune::Tx| {
@@ -264,7 +264,7 @@ fn general(t: &Theme, app: &App) -> El {
     for a in Accent::ALL {
         let on = app.prefs.accent == a;
         accents = accents.child(
-            el().key(format!("settings/accent/{}", a.id())).size(22.0, 22.0).radius(12.0).center().focusable(true).press_scale(0.9).motion(mo::HOVER)
+            el().key(format!("settings/accent/{}", a.id())).size(22.0, 22.0).radius(12.0).center().focusable(true).felt().press_scale(0.9).motion(mo::HOVER)
                 .fill(a.swatch(t.dark))
                 .border(1.0, t.edge)
                 .help(a.id())
@@ -279,7 +279,7 @@ fn general(t: &Theme, app: &App) -> El {
     // Only macOS draws the material behind the panels; elsewhere they are solid.
     if cfg!(target_os = "macos") {
         let v = app.prefs.vibrancy;
-        let slider = crate::widgets::slider(t, "settings/vibrancy", v, |s: &mut App, value, phase, _| {
+        let slider = crate::widgets::slider(t, "settings/vibrancy", "Amount", format!("{}%", (v * 100.0).round()), v, |s: &mut App, value, phase, _| {
             // Follow the knob live in 5% steps; write settings.json once, on release.
             let value = (value * 20.0).round() / 20.0;
             match phase {
@@ -287,7 +287,7 @@ fn general(t: &Theme, app: &App) -> El {
                 crate::widgets::Slide::Moving => s.prefs.vibrancy = value,
             }
         });
-        let control = row().gap(10.0).items_center().child(el().w(180.0).child(slider)).child(label(format!("{}%", (v * 100.0).round()), ty::MONO_SM, t.muted_fg).w(36.0));
+        let control = el().w(220.0).child(slider);
         rows.push(setting(t, "Vibrancy", "How much of the desktop shows through the side panels.", control));
     }
     col().w_full().child(heading(t, "General", "How Sheet looks.")).child(group(t, rows))
@@ -378,24 +378,25 @@ fn about(t: &Theme, app: &App) -> El {
 }
 
 pub fn view(t: &Theme, app: &App, s: &Settings) -> El {
-    let mut nav = col().w(188.0).h_full().gap(2.0).px(10.0).pt(14.0).fill(if t.dark { Color::BLACK.alpha(0.18) } else { t.well.alpha(0.55) }).border_sides([0.0, 1.0, 0.0, 0.0], t.line)
+    // An inset sidebar, as System Settings has: each page wears a coloured glossy tile, and the
+    // page on screen sits on an accent slab.
+    let tint = |hex: &str| rune::color::hex(hex).unwrap_or(t.accent);
+    let mut nav = col().w(196.0).h_full().gap(2.0).padding(8.0).pt(16.0).radius(12.0).continuous_corners()
+        .fill(if t.dark { Color::WHITE.alpha(0.035) } else { Color::BLACK.alpha(0.035) })
         .child(label("Settings", ty::LABEL, t.muted_fg).px(8.0).pb(8.0));
-    for (sec, name, glyph) in [(Section::Appearance, "General", "appearance"), (Section::Agents, "Agents", "bot"), (Section::Shortcuts, "Shortcuts", "keyboard"), (Section::Updates, "About", "info")] {
+    for (sec, name, glyph, hue) in [
+        (Section::Appearance, "General", "appearance", "#8e8e93"),
+        (Section::Agents, "Agents", "bot", "#7c5cff"),
+        (Section::Shortcuts, "Shortcuts", "keyboard", "#30a46c"),
+        (Section::Updates, "About", "info", "#0a84ff"),
+    ] {
         let on = s.section == sec;
-        let mut item = row().key(format!("settings/nav/{name}")).w_full().h(32.0).px(8.0).gap(10.0).radius(8.0).items_center().focusable(true).press_scale(mo::PRESS).motion(mo::HOVER);
-        if on {
-            // The page on screen sits on a raised pill, as the segmented controls do.
-            let [highlight, contact, _] = crate::theme::elevation(t);
-            item = item.fill(t.float)
-                .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: t.edge, inset: false })
-                .box_shadow(highlight)
-                .box_shadow(contact);
-        } else {
-            item = item.hover(t.hover);
-        }
+        let base = row().key(format!("settings/nav/{name}")).w_full().h(32.0).px(6.0).gap(9.0).radius(8.0).continuous_corners().items_center().focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER);
+        let item = if on { crate::theme::gloss(t, t.accent, base) } else { base.hover(t.hover) };
+        let tile = crate::theme::gloss(t, tint(hue), el().size(22.0, 22.0).radius(6.0).continuous_corners().center()).child(icon(glyph, 13.0, Color::WHITE));
         nav = nav.child(
-            item.child(icon(glyph, 16.0, if on { t.ink } else { t.muted_fg }))
-                .child(label(name, if on { ty::MEDIUM } else { ty::SM }, if on { t.ink } else { t.muted_fg }))
+            item.child(tile)
+                .child(label(name, ty::MEDIUM, if on { t.accent_fg } else { t.ink }))
                 .on_press(move |a: &mut App| {
                     if let Some(st) = a.settings.as_mut() {
                         st.section = sec;
@@ -410,21 +411,22 @@ pub fn view(t: &Theme, app: &App, s: &Settings) -> El {
         Section::Shortcuts => shortcuts(t),
         Section::Updates => about(t, app),
     };
-    let mut content = col().w_full().px(28.0).pt(26.0).pb(24.0).child(body);
+    let mut content = col().w_full().px(24.0).pt(22.0).pb(24.0).child(body);
     if !s.messages.is_empty() {
-        let mut notes = col().w_full().gap(4.0).px(12.0).py(10.0).radius(10.0).fill(t.well).border(1.0, t.line);
+        let mut notes = col().w_full().gap(4.0).px(12.0).py(10.0).radius(10.0).continuous_corners().fill(t.field).border(1.0, t.field_edge);
         for m in &s.messages {
             notes = notes.child(label(m.clone(), ty::XS, t.muted_fg).wrap().w_full());
         }
         content = content.child(notes);
     }
-    // Switching sections swaps the page at once; only the sheet itself fades in and out.
-    let panel = row().w(720.0).h(520.0).fill(t.background).instant_changes()
+    // Switching sections swaps the page at once; only the sheet itself fades in and out. The
+    // dialog sheet (`modal`) is the solid surface behind it.
+    let panel = row().w(760.0).h(540.0).padding(8.0).instant_changes()
         .child(nav)
         .child(
             el().grow(1.0).h_full().min_w(0.0)
                 .child(col().key("settings-body").w_full().h_full().scroll(ScrollSpec::default()).child(content))
-                .child(icon_button(t, "settings/close", "close", "Close  Esc").pin(None, Some(12.0), Some(12.0), None).on_press(|a: &mut App| a.settings = None)),
+                .child(icon_button(t, "settings/close", "close", "Close  Esc").pin(None, Some(6.0), Some(6.0), None).on_press(|a: &mut App| a.settings = None)),
         );
     modal(t, "settings", panel, |a: &mut App| a.settings = None)
 }

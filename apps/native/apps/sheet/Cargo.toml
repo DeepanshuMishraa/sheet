@@ -22,7 +22,11 @@ rune = { workspace = true }
 rune-kit = { workspace = true }
 sheet-server = { workspace = true }
 serde_json = { workspace = true }
+rune-fx = { workspace = true }
 
 [features]
 # Rune's headless tooling (--snap, --script, --trace) in release builds, for profiling.
 tooling = ["rune/tooling"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSHapticFeedback", "NSEvent"] }

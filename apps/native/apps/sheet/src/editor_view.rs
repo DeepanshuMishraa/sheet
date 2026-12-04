@@ -8,18 +8,23 @@ use sheet_model::{Node, NodeId};
 use sheet_server::AgentKind;
 use sheet_setup::Agent;
 
+use crate::widgets::Felt;
 use crate::App;
 use crate::editor::{Editor, Gesture, IconFilter, LeftTab, RightTab, Tool};
 use crate::icons::{agent_logo, icon};
 use crate::menu::{Item, Menu};
 use crate::theme::{Theme, mo, ty};
-use crate::widgets::{Notice, Seg, card, chevron, divider, empty, field_input, floating, ghost, icon_button, label, modal, primary, section, segmented, toast, tool, vdivider, vibrant};
+use crate::widgets::{Notice, Seg, card, chevron, inset_rule, empty, field_input, ghost, icon_button, label, modal, primary, section, segmented, toast, tool, vdivider, vibrant};
 use sheet_render::Paint;
 
 const LEFT: f32 = 260.0;
 const RIGHT: f32 = 288.0;
 const BAR: f32 = 48.0;
-const LAYER_ROW: f32 = 28.0;
+const LAYER_ROW: f32 = 24.0;
+/// The space between the editor's islands and around them.
+const GUTTER: f32 = 10.0;
+/// How far each level of the layers tree steps in.
+const INDENT: f32 = 12.0;
 
 // ---------------------------------------------------------------------------------------------
 // Titlebar
@@ -29,9 +34,10 @@ fn titlebar(t: &Theme, s: &App, ed: &Editor, leading: f32) -> El {
         Some(b) => b.name.clone(),
         None => "Main".to_owned(),
     };
-    let branch_chip = row().key("branch-menu").h(26.0).pl(8.0).pr(6.0).gap(6.0).radius(8.0).items_center()
-        .fill(if ed.branch.is_some() { t.accent.alpha(0.12) } else { Color::TRANSPARENT })
-        .hover(t.hover).focusable(true).press_scale(mo::PRESS).motion(mo::HOVER)
+    let chip = row().key("branch-menu").h(28.0).pl(9.0).pr(7.0).gap(6.0).radius(8.0).continuous_corners().items_center();
+    // A branch tints the chip in the accent, so working off Main never goes unnoticed.
+    let branch_chip = if ed.branch.is_some() { chip.fill(t.accent.alpha(0.12)) } else { crate::widgets::chrome_glass(t, chip) }
+        .hover(t.hover).focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER)
         .label("Branches")
         .child(icon("branch", 14.0, t.muted_fg))
         .child(label(branch, ty::SM, t.ink))
@@ -77,8 +83,7 @@ fn titlebar(t: &Theme, s: &App, ed: &Editor, leading: f32) -> El {
                 e.left_open = !e.left_open;
             }
         }))
-        .child(crate::widgets::vdivider(t))
-        .child(crate::tabs::strip(t, s))
+        .child(crate::tabs::strip(t, s).ml(4.0))
         .child(el().grow(1.0).min_w(8.0))
         .child(branch_chip)
         .child(agents)
@@ -89,19 +94,13 @@ fn titlebar(t: &Theme, s: &App, ed: &Editor, leading: f32) -> El {
 fn commit_button(t: &Theme, ed: &Editor) -> El {
     if !ed.dirty {
         // Nothing to commit: a quiet, inert button.
-        return row().key("commit/open").h(28.0).pl(8.0).pr(10.0).gap(6.0).radius(8.0).items_center().fill(t.well)
+        return row().key("commit/open").h(30.0).pl(10.0).pr(14.0).gap(6.0).radius(10.0).continuous_corners().items_center().fill(t.well)
             .help(format!("No changes on {} since its last commit", ed.target_name()))
             .child(icon("check", 14.0, t.muted_fg.alpha(0.6)))
             .child(label("Commit", ty::MEDIUM, t.muted_fg.alpha(0.6)));
     }
-    let [highlight, contact, _] = crate::theme::elevation(t);
-    row().key("commit/open").h(28.0).pl(8.0).pr(10.0).gap(6.0).radius(8.0).items_center()
-        .fill(t.accent)
-        .box_shadow(highlight)
-        .box_shadow(contact)
-        .hover(t.accent_fg.alpha(0.1))
-        .press(t.accent_fg.alpha(0.16))
-        .focusable(true).press_scale(mo::PRESS).motion(mo::HOVER)
+    // The same glossy accent slab as every other primary action.
+    crate::widgets::accent_shell(t, row().key("commit/open").h(30.0).pl(10.0).pr(14.0).gap(6.0).radius(10.0).continuous_corners().items_center())
         .help(format!("Commit {}  ⌘S", ed.target_name()))
         .child(icon("check", 14.0, t.accent_fg))
         .child(label("Commit", ty::MEDIUM, t.accent_fg))
@@ -138,7 +137,7 @@ fn commit_dialog(t: &Theme, ed: &Editor) -> El {
     col().w(420.0).padding(18.0).gap(12.0)
         .child(row().w_full().gap(8.0).items_center()
             .child(label("Commit", ty::TITLE, t.ink).grow(1.0))
-            .child(row().h(24.0).pl(6.0).pr(8.0).gap(6.0).radius(7.0).items_center().fill(t.well).border(1.0, t.line)
+            .child(row().h(24.0).pl(6.0).pr(8.0).gap(6.0).radius(7.0).items_center().fill(t.field).border(1.0, t.field_edge)
                 .child(icon("branch", 13.0, t.muted_fg))
                 .child(label(ed.target_name(), ty::SM, t.ink))))
         .child(label("Saves the design as it is now in this branch's history. Check out any commit later from History.", ty::SM, t.muted_fg).wrap().w_full())
@@ -151,12 +150,16 @@ fn commit_dialog(t: &Theme, ed: &Editor) -> El {
                     e.committing = false;
                 }
             }))
-            .child(primary(t, "commit/save", "Commit").on_press(|s: &mut App| s.with_editor(|e, db| e.save_version(db)))))
+            .child(primary(t, "commit/save", "Commit").on_press_tx(|s: &mut App, tx: &mut Tx| {
+                crate::widgets::bump(tx);
+                s.with_editor(|e, db| e.save_version(db));
+            })))
 }
 
 /// A titlebar button that opens or closes a side panel; lit while the panel is open.
 fn panel_toggle(t: &Theme, key: &str, glyph: &'static str, open: bool, help: &str) -> El {
-    icon_button(t, key, glyph, help).fill(if open { t.hover } else { Color::TRANSPARENT })
+    let b = icon_button(t, key, glyph, help).continuous_corners();
+    if open { crate::widgets::chrome_glass(t, b) } else { b }
 }
 
 fn branch_menu(ed: &Editor) -> Menu {
@@ -204,6 +207,17 @@ pub(crate) fn layer_glyph(node: &Node, depth: usize) -> &'static str {
     }
 }
 
+/// A layer's mark, drawn light: a bare "T" for text, a hollow rounded square for a plain
+/// container, the glyph itself for frames, components, shapes, images and buttons.
+fn layer_mark(glyph: &'static str, c: Color) -> El {
+    let mark = match glyph {
+        "type" => label("T", rune::TextStyle { size: 11.0, weight: 600.0, ..ty::SM }, c),
+        "app-window" => el().size(10.0, 10.0).radius(3.0).border(1.25, c),
+        g => icon(g, 12.0, c),
+    };
+    el().size(14.0, 14.0).center().child(mark)
+}
+
 /// One row of the layers tree. Built only while it is in view (the list is virtual).
 fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
     let Some((id, depth)) = ed.rows.get(row_at).cloned() else { return el() };
@@ -216,11 +230,11 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
     let hovered = ed.hovered.as_ref() == Some(&id);
     let caret = if has_kids {
         let caret_id = id.clone();
-        el().size(16.0, 20.0).center().child(chevron(open, t.muted_fg)).on_press(move |s: &mut App| {
+        el().size(14.0, LAYER_ROW).center().child(chevron(open, t.muted_fg.alpha(0.8))).on_press(move |s: &mut App| {
             s.with_editor(|e, db| e.toggle_collapsed(db, &caret_id));
         })
     } else {
-        el().w(16.0)
+        el().w(14.0)
     };
     let drop = match ed.layer_drop {
         Some(Some((i, z))) if i == row_at => Some(z),
@@ -233,6 +247,9 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
     let instance_root = ed.instance_roots.contains(&id);
     let tint = ed.in_instance.contains(&id).then_some(t.component);
     let glyph = if instance_root { "component" } else { layer_glyph(node, depth) };
+    // A layer still called by its tag (div, span, a) reads muted, so named layers lead.
+    let name = ed.doc.layer_name(&id);
+    let generic = matches!(node, Node::Element(e) if e.tag == name);
     let fill = if drop == Some(DropZone::Inside) {
         t.selection.alpha(0.18)
     } else if selected {
@@ -243,12 +260,13 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
         Color::TRANSPARENT
     };
     row()
+        .felt()
         .key(format!("layer/{id}"))
         .w_full()
         .h(LAYER_ROW)
-        .pl(6.0 + depth as f32 * 14.0)
+        .pl(4.0 + depth as f32 * INDENT)
         .pr(8.0)
-        .gap(4.0)
+        .gap(5.0)
         .items_center()
         .radius(6.0)
         .fill(fill)
@@ -260,7 +278,7 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
             }
             s.open_layer_menu(p);
         })
-        .on_drag(move |s: &mut App, d: &mut Drag, _tx: &mut Tx| {
+        .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| {
             let id = drag_id.clone();
             match d.phase {
                 Phase::Down => {
@@ -295,13 +313,14 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
                     }
                     let rows = e.rows.clone();
                     let target = drop.and_then(|(i, z)| rows.get(i).map(|(t, _)| (t.clone(), z)));
+                    crate::widgets::thud(tx);
                     s.with_editor(|e, db| e.move_layer(db, &id, target.as_ref().map(|(t, z)| (t.as_str(), *z))));
                 }
             }
         })
         .child(caret)
-        .child(el().size(16.0, 16.0).center().child(icon(glyph, 14.0, tint.unwrap_or(if selected { t.ink } else { t.muted_fg }))))
-        .child(label(ed.doc.layer_name(&id), ty::SM, tint.unwrap_or(t.ink)).truncate().grow(1.0).min_w(0.0))
+        .child(layer_mark(glyph, tint.unwrap_or(if selected { t.ink } else { t.muted_fg.alpha(0.7) })))
+        .child(label(name.clone(), ty::SM, tint.unwrap_or(if generic && !selected { t.muted_fg } else { t.ink })).truncate().grow(1.0).min_w(0.0))
 }
 
 fn pages(t: &Theme, ed: &Editor) -> El {
@@ -328,8 +347,8 @@ fn pages(t: &Theme, ed: &Editor) -> El {
         let rename_id = page.id.clone();
         let name = page.name.clone();
         list = list.child(
-            row().key(key).w_full().h(LAYER_ROW).px(8.0).gap(8.0).items_center().radius(6.0)
-                .fill(if on { t.hover } else { Color::TRANSPARENT })
+            row().felt().key(key).w_full().h(LAYER_ROW).px(6.0).gap(7.0).items_center().radius(6.0)
+                .fill(if on { t.field } else { Color::TRANSPARENT })
                 .hover(t.hover)
                 .help("Double-click to rename")
                 .on_press(move |s: &mut App| {
@@ -342,13 +361,13 @@ fn pages(t: &Theme, ed: &Editor) -> El {
                         e.page_edit = Some((rename_id.clone(), rune::TextEdit::new(name.clone())));
                     }
                 })
-                .child(icon("file", 14.0, if on { t.ink } else { t.muted_fg }))
+                .child(el().size(14.0, 14.0).center().child(icon("file", 12.0, if on { t.ink } else { t.muted_fg.alpha(0.7) })))
                 .child(label(page.name.clone(), ty::SM, if on { t.ink } else { t.muted_fg }).truncate().grow(1.0).min_w(0.0)),
         );
     }
     col().w_full().px(8.0).pb(6.0)
         .child(section(t, "Pages", Some(icon_button(t, "page/new", "plus", "Add a page").on_press(|s: &mut App| s.with_editor(|e, db| e.add_page(db))))).px(4.0))
-        .child(col().key("pages").w_full().max_h(156.0).scroll(ScrollSpec::default()).child(list))
+        .child(col().key("pages").w_full().max_h(LAYER_ROW * 4.0 + 3.0).scroll(ScrollSpec::default()).child(list))
 }
 
 fn layers(t: &Theme, ed: &Editor) -> El {
@@ -374,7 +393,7 @@ fn layers(t: &Theme, ed: &Editor) -> El {
     };
     col().w_full().grow(1.0).min_h(0.0)
         .child(pages(t, ed))
-        .child(divider(t))
+        .child(inset_rule(t))
         .child(section(t, "Layers", None).px(12.0).pt(4.0))
         .child(col().key("layers").w_full().grow(1.0).min_h(0.0).px(8.0).scroll(ScrollSpec::default()).child(tree))
         .child(components(t, ed))
@@ -384,7 +403,7 @@ fn layers(t: &Theme, ed: &Editor) -> El {
 fn components(t: &Theme, ed: &Editor) -> El {
     let mut list = col().w_full().gap(1.0).px(8.0).pb(8.0);
     if ed.doc.components.is_empty() {
-        let cap = |k: &str| el().px(5.0).h(18.0).radius(4.0).center().fill(t.well).border(1.0, t.line).child(label(k.to_owned(), ty::MONO_XS, t.muted_fg));
+        let cap = |k: &str| el().px(5.0).h(18.0).radius(4.0).center().fill(t.field).border(1.0, t.field_edge).child(label(k.to_owned(), ty::MONO_XS, t.muted_fg));
         let mac = cfg!(target_os = "macos");
         let keys = if mac { ["⌘", "⌥", "K"] } else { ["Ctrl", "Alt", "K"] };
         list = list.child(
@@ -417,11 +436,11 @@ fn components(t: &Theme, ed: &Editor) -> El {
         let (id, menu_id) = (c.id.clone(), c.id.clone());
         let uses = ed.doc.instances.values().filter(|i| i.component_id == c.id).count();
         list = list.child(
-            row().key(format!("component/{}", c.id)).w_full().h(LAYER_ROW).px(8.0).gap(8.0).items_center().radius(6.0).hover(t.component.alpha(0.08)).focusable(true).press_scale(mo::PRESS)
+            row().key(format!("component/{}", c.id)).w_full().h(LAYER_ROW).px(6.0).gap(7.0).items_center().radius(6.0).hover(t.component.alpha(0.08)).focusable(true).felt().press_scale(mo::PRESS)
                 .help("Click to insert an instance · right-click to rename, copy or delete")
-                .child(icon("component", 14.0, t.component))
-                .child(label(c.name.clone(), ty::SM, t.component).truncate().grow(1.0).min_w(0.0))
-                .child(label(format!("{uses}"), ty::MONO_XS, t.muted_fg))
+                .child(el().size(14.0, 14.0).center().child(icon("component", 12.0, t.component)))
+                .child(label(c.name.clone(), ty::SM, t.ink).truncate().grow(1.0).min_w(0.0))
+                .child(label(format!("{uses}"), ty::MONO_XS, t.muted_fg).px(5.0).h(16.0).radius(5.0).fill(t.field))
                 .on_press(move |s: &mut App| s.with_editor(|e, db| e.insert_instance(db, &id)))
                 .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut Tx| s.open_menu(component_menu(&menu_id, p.into()))),
         );
@@ -438,7 +457,7 @@ fn components(t: &Theme, ed: &Editor) -> El {
         s.open_menu(m);
     });
     // A floor so a long layers list never squeezes the components down to their header.
-    col().w_full().min_h(140.0).max_h(220.0).border_sides([1.0, 0.0, 0.0, 0.0], t.line)
+    col().w_full().min_h(120.0).max_h(200.0).child(inset_rule(t))
         .child(section(t, "Components", Some(add)).px(12.0).pt(4.0))
         .child(col().key("components").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list))
 }
@@ -477,10 +496,10 @@ fn component_menu(id: &str, at: crate::menu::Anchor) -> Menu {
 
 fn left_panel(t: &Theme, ed: &Editor) -> El {
     let segs = vec![
-        Seg { id: "layers", icon: Some("layers"), label: String::new(), help: Some("Layers".into()) },
-        Seg { id: "assets", icon: Some("images"), label: String::new(), help: Some("Assets".into()) },
-        Seg { id: "icons", icon: Some("shapes"), label: String::new(), help: Some("Icons".into()) },
-        Seg { id: "shaders", icon: Some("sparkles"), label: String::new(), help: Some("Shaders".into()) },
+        Seg { id: "layers".into(), icon: Some("layers"), label: String::new(), help: Some("Layers".into()) },
+        Seg { id: "assets".into(), icon: Some("images"), label: String::new(), help: Some("Assets".into()) },
+        Seg { id: "icons".into(), icon: Some("shapes"), label: String::new(), help: Some("Icons".into()) },
+        Seg { id: "shaders".into(), icon: Some("sparkles"), label: String::new(), help: Some("Shaders".into()) },
     ];
     let chosen = match ed.left {
         LeftTab::Layers => "layers",
@@ -508,7 +527,7 @@ fn left_panel(t: &Theme, ed: &Editor) -> El {
         LeftTab::Icons => icons(t, ed),
         LeftTab::Shaders => shaders(t, ed),
     };
-    col().w(LEFT).h_full().min_h(0.0).child(col().w_full().px(10.0).pb(8.0).child(tabs)).child(body)
+    col().w(LEFT).h_full().min_h(0.0).child(col().w_full().px(8.0).pt(8.0).pb(6.0).child(tabs)).child(body)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -517,10 +536,10 @@ fn left_panel(t: &Theme, ed: &Editor) -> El {
 fn right_panel(t: &Theme, ed: &Editor) -> El {
     let open = ed.comments.iter().filter(|c| c.resolved_at.is_none()).count();
     let segs = vec![
-        Seg { id: "design", icon: None, label: "Design".into(), help: None },
-        Seg { id: "comments", icon: None, label: if open > 0 { format!("Comments {open}") } else { "Comments".into() }, help: None },
-        Seg { id: "history", icon: None, label: "History".into(), help: None },
-        Seg { id: "export", icon: None, label: "Export".into(), help: None },
+        Seg { id: "design".into(), icon: None, label: "Design".into(), help: None },
+        Seg { id: "comments".into(), icon: None, label: if open > 0 { format!("Comments {open}") } else { "Comments".into() }, help: None },
+        Seg { id: "history".into(), icon: None, label: "History".into(), help: None },
+        Seg { id: "export".into(), icon: None, label: "Export".into(), help: None },
     ];
     let chosen = match ed.right {
         RightTab::Design => "design",
@@ -543,7 +562,7 @@ fn right_panel(t: &Theme, ed: &Editor) -> El {
         RightTab::History => crate::panels::history(t, ed),
         RightTab::Export => crate::panels::export(t, ed),
     };
-    col().w(RIGHT).h_full().min_h(0.0).child(row().w_full().h(BAR).px(8.0).items_center().window_drag().child(tabs)).child(content)
+    col().w(RIGHT).h_full().min_h(0.0).child(row().w_full().px(8.0).pt(8.0).pb(6.0).items_center().child(tabs)).child(content)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -571,17 +590,21 @@ fn frame_menu() -> Menu {
 }
 
 fn toolbar(t: &Theme, ed: &Editor) -> El {
-    let pick = |kind: Tool| move |s: &mut App| s.with_editor(|e, db| e.set_tool(db, kind));
-    let bar = row().key("toolbar").h(44.0).px(6.0).gap(2.0).radius(12.0).items_center()
-        .child(tool(t, "tool/select", "pointer", ed.tool == Tool::Select).help("Select  V").on_press(pick(Tool::Select)))
-        .child(tool(t, "tool/hand", "hand", ed.tool == Tool::Hand).help("Hand  H").on_press(pick(Tool::Hand)))
+    let pick = |kind: Tool| {
+        move |s: &mut App, _tx: &mut Tx| {
+            s.with_editor(|e, db| e.set_tool(db, kind));
+        }
+    };
+    crate::theme::glass(t, row().key("toolbar").h(48.0).px(6.0).gap(2.0).radius(24.0).continuous_corners().items_center(), 24.0, crate::lens::Glass::chrome(t.dark))
+        .child(tool(t, "tool/select", "pointer", ed.tool == Tool::Select).help("Select  V").on_press_tx(pick(Tool::Select)))
+        .child(tool(t, "tool/hand", "hand", ed.tool == Tool::Hand).help("Hand  H").on_press_tx(pick(Tool::Hand)))
         .child(el().w(4.0))
         .child(vdivider(t))
         .child(el().w(4.0))
         .child(tool(t, "tool/frame", "hash", false).help("Frame  F").on_press(|s: &mut App| s.open_frame_menu()))
-        .child(tool(t, "tool/rect", "square", ed.tool == Tool::Rect).help("Rectangle  R").on_press(pick(Tool::Rect)))
-        .child(tool(t, "tool/pen", "pen-tool", ed.tool == Tool::Pen).help("Pen  P").on_press(pick(Tool::Pen)))
-        .child(tool(t, "tool/text", "type", ed.tool == Tool::Text).help("Text  T").on_press(pick(Tool::Text)))
+        .child(tool(t, "tool/rect", "square", ed.tool == Tool::Rect).help("Rectangle  R").on_press_tx(pick(Tool::Rect)))
+        .child(tool(t, "tool/pen", "pen-tool", ed.tool == Tool::Pen).help("Pen  P").on_press_tx(pick(Tool::Pen)))
+        .child(tool(t, "tool/text", "type", ed.tool == Tool::Text).help("Text  T").on_press_tx(pick(Tool::Text)))
         .child(el().w(4.0))
         .child(vdivider(t))
         .child(el().w(4.0))
@@ -602,13 +625,12 @@ fn toolbar(t: &Theme, ed: &Editor) -> El {
         .child(el().w(4.0))
         .child(vdivider(t))
         .child(el().w(4.0))
-        .child(tool(t, "tool/comment", "comment", ed.right == RightTab::Comments).help("Comments").on_press(|s: &mut App| s.with_editor(|e, db| e.set_right(db, RightTab::Comments))));
-    floating(t, bar)
+        .child(tool(t, "tool/comment", "comment", ed.right == RightTab::Comments).help("Comments").on_press(|s: &mut App| s.with_editor(|e, db| e.set_right(db, RightTab::Comments))))
 }
 
 fn zoom_pill(t: &Theme, ed: &Editor) -> El {
     let pct = format!("{}%", (ed.zoom * 100.0).round() as i32);
-    floating(t, row().key("zoom").h(32.0).px(2.0).gap(0.0).radius(8.0).items_center())
+    crate::theme::glass(t, row().key("zoom").h(40.0).px(6.0).gap(0.0).radius(20.0).continuous_corners().items_center(), 20.0, crate::lens::Glass::chrome(t.dark))
         .child(icon_button(t, "zoom/out", "minus", "Zoom out  ⌘-").on_press(|s: &mut App| {
             if let Some(e) = s.editor_mut() {
                 let c = [e.viewport[2] / 2.0, e.viewport[3] / 2.0];
@@ -755,21 +777,20 @@ pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
                 None => el(),
             })
             .child(toolbar(t, ed)))
-        .child(zoom_pill(t, ed).pin(None, None, Some(16.0), Some(16.0)));
+        .child(zoom_pill(t, ed).pin(None, None, Some(16.0), Some(20.0)));
     center = card(t, center);
-    // The right panel runs the window's full height, its tabs in the titlebar band; the
-    // titlebar and the canvas share the rest. A closed panel gives its room to the canvas; the
-    // card keeps an 8-point margin.
-    let mut panels = row().w_full().grow(1.0).min_h(0.0).pb(8.0);
-    panels = if ed.left_open { panels.child(left_panel(t, ed)) } else { panels.pl(8.0) };
-    panels = panels.child(center);
-    if !ed.right_open {
-        panels = panels.pr(8.0);
+    // Three islands float on the window's vibrancy with one 10-point gutter between and
+    // around them: the layers (glass), the canvas (a solid card) and the inspector (glass),
+    // which runs the window's full height. A closed panel gives its room to the canvas.
+    let mut panels = row().w_full().grow(1.0).min_h(0.0).px(GUTTER).pb(GUTTER).gap(GUTTER);
+    if ed.left_open {
+        panels = panels.child(crate::theme::island(t, left_panel(t, ed)));
     }
+    panels = panels.child(center);
     let main = col().grow(1.0).min_w(0.0).h_full().child(titlebar(t, s, ed, leading)).child(panels);
     let mut root = row().w_full().h_full().child(main);
     if ed.right_open {
-        root = root.child(right_panel(t, ed));
+        root = root.child(col().h_full().py(GUTTER).pr(GUTTER).child(crate::theme::island(t, right_panel(t, ed)).grow(1.0).min_h(0.0)));
     }
     if ed.committing {
         root = root.child(modal(t, "commit", commit_dialog(t, ed), |s: &mut App| {
@@ -1373,8 +1394,8 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx) {
         Phase::Move if matches!(ed.gesture, Gesture::Reordering { .. }) => {
             let moved = [d.dx / ed.zoom, d.dy / ed.zoom];
             let free = tx.mods().alt;
-            let id = match &ed.gesture {
-                Gesture::Reordering { id, .. } => id.clone(),
+            let (id, before) = match &ed.gesture {
+                Gesture::Reordering { id, drop, .. } => (id.clone(), drop.as_ref().map(|d| (d.parent.clone(), d.order))),
                 _ => return,
             };
             let plan = if free {
@@ -1382,6 +1403,10 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx) {
             } else {
                 ed.plan_flow_drop(&id, at).filter(|drop| drop.parent != ed.page || !ed.instance_leaves_frame(&id, at))
             };
+            // Each new slot the layer would land in ticks, like a detent.
+            if plan.as_ref().map(|d| (d.parent.clone(), d.order)) != before && plan.is_some() {
+                crate::widgets::tick(tx);
+            }
             ed.gesture = Gesture::Reordering { id, moved, drop: plan };
             ed.drag_live.set(moved);
             ed.drag_screen.set([d.dx, d.dy]);
@@ -1408,6 +1433,7 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx) {
             ed.drag_screen.set([0.0, 0.0]);
             match gesture {
                 Gesture::Moving { id, left, top, moved } if !d.cancelled() && (moved[0].abs() > 0.01 || moved[1].abs() > 0.01) => {
+                    crate::widgets::thud(tx);
                     if ed.instance_leaves_frame(&id, at) {
                         ed.commit_instance_canvas_drop(db, &id, moved);
                     } else {
@@ -1416,6 +1442,7 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx) {
                 }
                 Gesture::Reordering { id, moved, drop } if !d.cancelled() && (moved[0].abs() > 2.0 || moved[1].abs() > 2.0) => {
                     let free = tx.mods().alt;
+                    crate::widgets::thud(tx);
                     if (free || drop.as_ref().is_none_or(|drop| drop.parent == ed.page)) && ed.instance_leaves_frame(&id, at) {
                         ed.commit_instance_canvas_drop(db, &id, moved);
                     } else if free {
@@ -1424,7 +1451,10 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx) {
                         ed.commit_flow_drop(db, &id, drop);
                     }
                 }
-                Gesture::Drawing { start, now } if !d.cancelled() => ed.add_rect(db, drag_rect(start, now)),
+                Gesture::Drawing { start, now } if !d.cancelled() => {
+                    crate::widgets::thud(tx);
+                    ed.add_rect(db, drag_rect(start, now));
+                }
                 _ => {}
             }
         }

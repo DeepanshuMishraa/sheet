@@ -22,6 +22,7 @@ mod tabs;
 mod panels;
 mod props;
 mod settings;
+mod lens;
 mod theme;
 mod variables;
 mod widgets;
@@ -96,6 +97,8 @@ pub struct App {
     pub palette: Option<palette::Palette>,
     /// A design waiting on Delete's confirmation: its id and name.
     pub confirm_delete: Option<(String, String)>,
+    /// Whether the file browser shows its sidebar (New design, Recent, Archived).
+    pub home_sidebar_open: bool,
 }
 
 /// Asset bytes read from the database at `path`; each read opens its own connection, since
@@ -155,6 +158,7 @@ impl App {
             tab_order: Vec::new(),
             palette: None,
             confirm_delete: None,
+            home_sidebar_open: true,
         }
     }
 
@@ -405,6 +409,7 @@ impl App {
 /// Watches the store: an agent's write reloads the open design, and the file list follows
 /// new, renamed and removed designs.
 fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
+    widgets::play_due_haptics(tx);
     // The editor follows agents' writes closely; the file list only looks every two seconds,
     // so it wakes the app half as often.
     let every = if matches!(s.screen, Screen::Editor(_)) { 400 } else { 1000 };
@@ -769,7 +774,30 @@ fn scene_settings(s: &mut App) {
     s.open_settings();
 }
 
+fn scene_palette(s: &mut App) {
+    scene_editor(s);
+    let designs = match &s.db {
+        Ok(db) => db.list(sheet_db::Listing::Active).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    s.palette = Some(palette::Palette { query: rune::TextEdit::new(""), at: 0, designs });
+}
+
 fn scene_dark(s: &mut App) {
+    s.theme_choice = ThemeChoice::Dark;
+}
+
+fn scene_settings_dark(s: &mut App) {
+    s.theme_choice = ThemeChoice::Dark;
+    s.open_settings();
+}
+
+fn scene_home_collapsed(s: &mut App) {
+    s.home_sidebar_open = false;
+}
+
+fn scene_palette_dark(s: &mut App) {
+    scene_palette(s);
     s.theme_choice = ThemeChoice::Dark;
 }
 
@@ -796,7 +824,7 @@ fn scene_toast_dark(s: &mut App) {
 
 fn main() {
     let spec = AppSpec::<App> {
-        scenes: &[("editor", scene_editor), ("inspector", scene_inspector), ("inspector-text", scene_inspector_text), ("component", scene_component), ("panels", scene_panels), ("toast", scene_toast), ("toast-dark", scene_toast_dark), ("dark", scene_dark), ("settings", scene_settings)],
+        scenes: &[("editor", scene_editor), ("inspector", scene_inspector), ("inspector-text", scene_inspector_text), ("component", scene_component), ("panels", scene_panels), ("toast", scene_toast), ("toast-dark", scene_toast_dark), ("dark", scene_dark), ("settings", scene_settings), ("palette", scene_palette), ("palette-dark", scene_palette_dark), ("home-collapsed", scene_home_collapsed), ("settings-dark", scene_settings_dark)],
         min_size: Some((960.0, 620.0)),
         on_key: Some(on_key),
         poll: Some(poll),
@@ -813,10 +841,14 @@ fn main() {
         rune::WindowBackdrop::None
     };
     let options = rune::WindowOptions { transparent: cfg!(target_os = "macos"), ..Default::default() };
-    rune::App::new(spec)
+    let app = rune::App::new(spec)
         .window_options(options)
         .color_scheme(settings::Prefs::load().theme.scheme())
         .titlebar(rune::Titlebar::new(48.0).traffic_lights(18.0, 17.0))
         .window_backdrop(backdrop)
-        .run();
+        // The window's vibrancy, the Liquid Glass islands and the titlebar capsules.
+        .max_native_materials(12);
+    // On macOS, chrome over Sheet's own content is liquid glass drawn in the window.
+    let app = if lens::ON { app.compositor(lens::GlassCompositor::default()) } else { app };
+    app.run();
 }

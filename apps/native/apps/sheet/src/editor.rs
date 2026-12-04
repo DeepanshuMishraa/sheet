@@ -610,7 +610,7 @@ impl Editor {
             instance_roots: Rc::new(Default::default()),
             slots: Rc::new(Default::default()),
             variables: Rc::new(Vec::new()),
-            variables_open: true,
+            variables_open: false,
             selection_vars: None,
             vars_all: false,
             var_edit: None,

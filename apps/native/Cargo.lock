@@ -2960,6 +2960,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-fx"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=9c9dfaf88d2357f3486777fd1a0b7511bad79c9a#9c9dfaf88d2357f3486777fd1a0b7511bad79c9a"
+dependencies = [
+ "bytemuck",
+ "rune-motion",
+ "rune-staging",
+ "wgpu",
+]
+
+[[package]]
 name = "rune-gpu"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=9c9dfaf88d2357f3486777fd1a0b7511bad79c9a#9c9dfaf88d2357f3486777fd1a0b7511bad79c9a"
@@ -3366,7 +3377,9 @@ dependencies = [
 name = "sheet"
 version = "1.2.0"
 dependencies = [
+ "objc2-app-kit 0.3.2",
  "rune",
+ "rune-fx",
  "rune-kit",
  "serde_json",
  "sheet-css",

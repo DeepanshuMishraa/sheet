@@ -4,8 +4,9 @@
 
 use std::rc::Rc;
 
-use rune::{Align, El, Side, Transition, Tx, col, el, row};
+use rune::{Align, Color, El, Side, Transition, Tx, col, el, row};
 
+use crate::widgets::Felt;
 use crate::App;
 use crate::icons::icon;
 use crate::theme::{Theme, mo, ty};
@@ -141,7 +142,10 @@ pub fn view(t: &Theme, menu: &Menu) -> El {
             Entry::Item(item) => item_row(t, item, n, with_icons, menu.pick.clone()),
         });
     }
-    let panel = floating(t, col().key("menu/panel").min_w(196.0).max_w(300.0).radius(10.0).clip_rounded(10.0))
+    let panel = floating(t, col().key("menu/panel").min_w(200.0).max_w(300.0).clip_rounded(12.0), 12.0);
+    // Off macOS the panel frosts what it covers instead of wearing lens glass.
+    let panel = if crate::lens::ON { panel } else { panel.fill(if t.dark { t.float.alpha(0.86) } else { Color::WHITE.alpha(0.86) }).backdrop_blur(24.0) };
+    let panel = panel
         .child(col().key("menu/scroll").w_full().shrink().min_h(0.0).max_h(440.0).scroll(rune::ScrollSpec::default()).child(list))
         .anchored_fit(anchor_key, Side::Bottom, Align::Start, 6.0)
         .animated_changes()
@@ -163,7 +167,7 @@ fn item_row(t: &Theme, item: &Item, n: usize, with_icons: bool, pick: Pick) -> E
         (true, Tone::Destructive) => t.destructive,
         (true, _) => t.ink,
     };
-    let mut r = row().key(format!("menu/item/{n}/{}", item.id)).w_full().h(30.0).px(8.0).gap(8.0).radius(6.0).items_center();
+    let mut r = row().key(format!("menu/item/{n}/{}", item.id)).w_full().h(28.0).px(8.0).gap(8.0).radius(8.0).items_center();
     if with_icons {
         let mark = match (item.tone, item.icon) {
             (Tone::Checked, _) => icon("check", 14.0, ink),
@@ -181,7 +185,7 @@ fn item_row(t: &Theme, item: &Item, n: usize, with_icons: bool, pick: Pick) -> E
     }
     let hover = if item.tone == Tone::Destructive { t.destructive.alpha(0.12) } else { t.hover };
     let id = item.id.clone();
-    r.hover(hover).press(hover).focusable(true).motion(mo::HOVER).on_press_tx(move |s: &mut App, tx: &mut Tx| {
+    r.felt().hover(hover).press(hover).focusable(true).motion(mo::HOVER).on_press_tx(move |s: &mut App, tx: &mut Tx| {
         s.menu = None;
         pick(s, &id, tx);
     })
