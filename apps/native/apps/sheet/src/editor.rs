@@ -3455,6 +3455,29 @@ mod tests {
     }
 
     #[test]
+    fn pasted_html_lands_inside_the_selected_frame_and_copies_out_as_react() {
+        use crate::code_clipboard::looks_like_html;
+        assert!(looks_like_html("  <button class=\"x\">Go</button>\n"));
+        assert!(!looks_like_html("a < b and c > d") && !looks_like_html("<?xml version=\"1.0\"?>"));
+
+        let (db, mut ed) = editor();
+        let frame = flow_frame(&db, &mut ed);
+        ed.select(Some(frame.clone()));
+        assert!(ed.paste_html(&db, "<style>.cta { color: red }</style><button class=\"cta\">Buy</button>"));
+        let pasted = ed.selected.clone().unwrap_or_default();
+        assert_eq!(ed.doc.nodes.get(&pasted).and_then(|n| n.parent_id()), Some(frame.as_str()), "inside the selected frame");
+        assert!(ed.doc.stylesheets.values().any(|s| s.rules.values().any(|r| r.selector == ".cta")));
+        ed.undo(&db);
+        assert!(!ed.doc.nodes.contains_key(&pasted), "one undo removes the paste");
+        ed.redo(&db);
+
+        ed.select(Some(pasted));
+        let code = ed.selection_code(sheet_model::code::Styling::Inline).unwrap_or_default();
+        assert!(code.contains("<button") && code.contains("Buy"), "{code}");
+        assert!(ed.selection_html().is_some_and(|h| h.contains("Buy")));
+    }
+
+    #[test]
     fn a_mode_overrides_values_and_a_frame_shows_it() {
         let (db, mut ed) = editor();
         let frame = flow_frame(&db, &mut ed);

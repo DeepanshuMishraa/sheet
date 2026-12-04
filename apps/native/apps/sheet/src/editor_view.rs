@@ -647,11 +647,13 @@ fn zoom_pill(t: &Theme, ed: &Editor) -> El {
 
 /// The layer menu (right-click on the canvas or a layer), as the screenshot's menus: icons,
 /// shortcuts, groups split by rules, the destructive action last.
-pub fn layer_menu(ed: &Editor, has_clipboard: bool, at: rune::PointerPress) -> Menu {
+pub fn layer_menu(ed: &Editor, at: rune::PointerPress) -> Menu {
     let any = ed.selected.is_some();
-    Menu::new(at, |s: &mut App, id, _| s.layer_action(id))
+    Menu::new(at, |s: &mut App, id, tx| s.layer_action(id, tx))
         .item(Item::new("copy", "Copy").icon("copy").keys("mod+c").enabled(any))
-        .item(Item::new("paste", "Paste").icon("file").keys("mod+v").enabled(has_clipboard))
+        .item(Item::new("paste", "Paste").icon("file").keys("mod+v"))
+        .item(Item::new("react", "Copy as React").icon("copy"))
+        .item(Item::new("tailwind", "Copy as Tailwind").icon("copy"))
         .item(Item::new("duplicate", "Duplicate").icon("plus").keys("mod+d").enabled(any))
         .separator()
         .item(Item::new("group", "Group").icon("layers").keys("mod+g").enabled(any))
@@ -668,9 +670,8 @@ pub fn layer_menu(ed: &Editor, has_clipboard: bool, at: rune::PointerPress) -> M
 
 impl App {
     pub fn open_layer_menu(&mut self, at: rune::PointerPress) {
-        let has_clipboard = !self.clipboard.is_empty();
         let Some(e) = self.editor() else { return };
-        let m = layer_menu(e, has_clipboard, at);
+        let m = layer_menu(e, at);
         self.open_menu(m);
     }
 
@@ -678,20 +679,12 @@ impl App {
         self.open_menu(frame_menu());
     }
 
-    pub fn layer_action(&mut self, id: &str) {
+    pub fn layer_action(&mut self, id: &str, tx: &mut Tx) {
         match id {
-            "copy" => {
-                if let Some(e) = self.editor() {
-                    let copied = e.copy_selection();
-                    if !copied.is_empty() {
-                        self.clipboard = copied;
-                    }
-                }
-            }
-            "paste" => {
-                let clip = self.clipboard.clone();
-                self.with_editor(|e, db| e.paste(db, &clip));
-            }
+            "copy" => self.copy_layers(tx),
+            "paste" => self.paste_layers(tx),
+            "react" => self.copy_code(sheet_model::code::Styling::Inline, tx),
+            "tailwind" => self.copy_code(sheet_model::code::Styling::Tailwind, tx),
             "duplicate" => self.with_editor(|e, db| e.duplicate(db)),
             "group" => self.with_editor(|e, db| e.group(db)),
             "ungroup" => self.with_editor(|e, db| e.ungroup(db)),

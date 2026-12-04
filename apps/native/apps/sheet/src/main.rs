@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod code_clipboard;
 mod component_props;
 mod variable_modes;
 mod editor;
@@ -79,6 +80,9 @@ pub struct App {
     pub settings: Option<settings::Settings>,
     /// Layers copied with ⌘C, as their subtrees (parents first).
     pub clipboard: Vec<sheet_model::Node>,
+    /// The HTML that copy also put on the system clipboard, so paste can tell its own copy
+    /// (pasted as layers, losslessly) from markup copied elsewhere (imported).
+    pub clipboard_html: String,
     /// The theme the last view was built with, for rows a virtual list builds later.
     pub view_theme: std::cell::Cell<Theme>,
     /// Designs open in tabs but not on screen. `tab_order` holds the strip's order.
@@ -142,6 +146,7 @@ impl App {
             prefs,
             settings: None,
             clipboard: Vec::new(),
+            clipboard_html: String::new(),
             view_theme: std::cell::Cell::new(Theme::dark()),
             background: Vec::new(),
             tab_order: Vec::new(),
@@ -583,18 +588,14 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         (Key::Command(c), _) if c.eq_ignore_ascii_case(&'c') && !in_field => {
-            let copied = match s.editor_mut() {
-                Some(e) => e.copy_selection(),
-                None => return false,
-            };
-            if !copied.is_empty() {
-                s.clipboard = copied;
+            if s.editor().is_none() {
+                return false;
             }
+            s.copy_layers(tx);
             true
         }
         (Key::Command(c), _) if c.eq_ignore_ascii_case(&'v') && !in_field => {
-            let clip = s.clipboard.clone();
-            s.with_editor(|e, db| e.paste(db, &clip));
+            s.paste_layers(tx);
             true
         }
         (Key::Command(c), _) if c.eq_ignore_ascii_case(&'d') && !in_field => {
