@@ -267,6 +267,32 @@ pub fn replace_drop_shadow(value: &str, shadow: Option<&str>) -> Option<String> 
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
+/// The argument of the first `name(…)` in a `filter` / `backdrop-filter` list.
+pub fn filter_arg<'a>(value: &'a str, name: &str) -> Option<&'a str> {
+    shadow_parts("filter", value).into_iter().filter_map(sheet_css::tokens::function).find(|(n, _)| n == name).map(|(_, body)| body.trim())
+}
+
+/// `value` with `name(arg)` in place of its old `name(…)` (or appended), or removed with
+/// `None`; other functions keep their order. `None` when nothing is left.
+pub fn with_filter(value: &str, name: &str, arg: Option<&str>) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut placed = false;
+    for part in shadow_parts("filter", value) {
+        if sheet_css::tokens::function(part).is_some_and(|(n, _)| n == name) {
+            if let (Some(a), false) = (arg, placed) {
+                parts.push(format!("{name}({a})"));
+                placed = true;
+            }
+        } else {
+            parts.push(part.to_owned());
+        }
+    }
+    if let (Some(a), false) = (arg, placed) {
+        parts.push(format!("{name}({a})"));
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
 /// A single dimension with its authored unit. Expressions and mixed values stay editable as text.
 pub fn dimension(value: &str) -> Option<(f32, &str)> {
     let unit = ["vmin", "vmax", "rem", "px", "em", "ch", "ex", "vw", "vh", "pt", "pc", "cm", "mm", "in", "%"]
@@ -328,5 +354,16 @@ mod tests {
         assert_eq!(pen_d(&[a, b, c], [0.0, 0.0], true), "M10 10L30 10C30 10 20 30 30 30C40 30 10 10 10 10Z");
         // The mirrored incoming handle of `c` reaches to x = 20.
         assert_eq!(pen_bounds(&[a, b, c]), [10.0, 10.0, 30.0, 20.0]);
+    }
+
+    #[test]
+    fn filter_functions_edit_in_place_and_keep_the_rest() {
+        let v = "blur(4px) drop-shadow(0 2px 4px #000)";
+        assert_eq!(filter_arg(v, "blur"), Some("4px"));
+        assert_eq!(filter_arg(v, "brightness"), None);
+        assert_eq!(with_filter(v, "blur", Some("8px")).as_deref(), Some("blur(8px) drop-shadow(0 2px 4px #000)"));
+        assert_eq!(with_filter(v, "brightness", Some("120%")).as_deref(), Some("blur(4px) drop-shadow(0 2px 4px #000) brightness(120%)"));
+        assert_eq!(with_filter("blur(4px)", "blur", None), None);
+        assert_eq!(with_filter("none", "blur", Some("2px")).as_deref(), Some("blur(2px)"));
     }
 }

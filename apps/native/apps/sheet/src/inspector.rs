@@ -666,7 +666,7 @@ fn selection(t: &Theme, ed: &Editor, id: String) -> El {
     if !text && !svg {
         body = body.child(border(t, ed));
     }
-    body = body.child(shadow(t, ed, text, svg)).child(css(t, ed));
+    body = body.child(shadow(t, ed, text, svg)).child(effects(t, ed)).child(css(t, ed));
     body
 }
 
@@ -990,6 +990,64 @@ fn blending(t: &Theme, ed: &Editor) -> El {
     section(t, "Blending", true, None, Some(row().w_full().gap(8.0).items_center()
         .child(el().grow(1.0).min_w(0.0).child(s))
         .child(el().w(72.0).child(quick(t, ed, "opacity", Prefix::Icon("droplet"), "100")))))
+}
+
+/// One effect: a function inside `filter` or `backdrop-filter`, driven by a slider.
+struct Effect {
+    key: &'static str,
+    title: &'static str,
+    property: &'static str,
+    function: &'static str,
+    /// The slider's full scale, in the effect's unit.
+    max: f32,
+    unit: &'static str,
+    /// The value that means "no effect"; the slider there removes the function.
+    neutral: f32,
+}
+
+const EFFECTS: [Effect; 3] = [
+    Effect { key: "blur", title: "Layer blur", property: "filter", function: "blur", max: 40.0, unit: "px", neutral: 0.0 },
+    Effect { key: "backdrop", title: "Background blur", property: "backdrop-filter", function: "blur", max: 40.0, unit: "px", neutral: 0.0 },
+    Effect { key: "brightness", title: "Brightness", property: "filter", function: "brightness", max: 200.0, unit: "%", neutral: 100.0 },
+];
+
+/// The effect's current amount in its unit (`brightness(1.2)` reads as 120%).
+fn effect_amount(value: &str, fx: &Effect) -> f32 {
+    let Some(arg) = crate::props::filter_arg(value, fx.function) else { return fx.neutral };
+    let arg = arg.trim();
+    let n = arg.trim_end_matches(fx.unit).trim().parse::<f32>().ok();
+    match n {
+        Some(n) if fx.unit == "%" && !arg.ends_with('%') => n * 100.0,
+        Some(n) => n,
+        None => fx.neutral,
+    }
+}
+
+/// Layer blur, background blur and brightness: each edits its own function in `filter` or
+/// `backdrop-filter` and keeps the rest (a drop shadow stays). Sliders preview live.
+fn effects(t: &Theme, ed: &Editor) -> El {
+    let mut rows = col().w_full().gap(6.0);
+    let mut active = false;
+    for fx in &EFFECTS {
+        let value = ed.style(fx.property).unwrap_or("").to_owned();
+        let amount = effect_amount(&value, fx);
+        active |= (amount - fx.neutral).abs() > 0.01;
+        let (property, function, unit, max, neutral) = (fx.property, fx.function, fx.unit, fx.max, fx.neutral);
+        let s = slider(t, &format!("effects/{}", fx.key), amount / max, move |s: &mut App, v, phase, _| {
+            let n = (v * max).round();
+            let arg = ((n - neutral).abs() > 0.01).then(|| format!("{n}{unit}"));
+            let next = crate::props::with_filter(&value, function, arg.as_deref());
+            s.with_editor(|e, db| match phase {
+                Slide::Moving => e.preview_styles(BTreeMap::from([(property.to_owned(), next)])),
+                Slide::Done { cancelled } => e.end_style_preview(db, cancelled, "Effect"),
+            });
+        });
+        rows = rows.child(row().key(format!("effects/{}/row", fx.key)).w_full().h(26.0).gap(8.0).items_center()
+            .child(label(fx.title, ty::SM, t.muted_fg).w(104.0))
+            .child(el().grow(1.0).min_w(0.0).child(s))
+            .child(label(format!("{}{}", amount.round(), fx.unit), ty::MONO_XS, t.muted_fg).w(40.0)));
+    }
+    section(t, "Effects", active, None, Some(rows))
 }
 
 #[derive(Clone)]

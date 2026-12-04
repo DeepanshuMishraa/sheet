@@ -251,6 +251,8 @@ pub struct ComputedStyle {
     pub transforms: Vec<Transform>,
     pub transform_origin: [f32; 2],
     pub filter_blur: f32,
+    /// `filter: brightness(…)` as a factor; 1 leaves colours unchanged.
+    pub brightness: f32,
     pub backdrop_blur: f32,
     pub object_fit: ObjectFit,
 
@@ -325,6 +327,7 @@ impl ComputedStyle {
             transforms: Vec::new(),
             transform_origin: [0.5, 0.5],
             filter_blur: 0.0,
+            brightness: 1.0,
             backdrop_blur: 0.0,
             object_fit: ObjectFit::Fill,
             color: Rgba::BLACK,
@@ -714,6 +717,19 @@ pub fn compute(declared: &BTreeMap<String, String>, parent: &ComputedStyle, rem:
                 });
                 if name == "filter" {
                     s.filter_blur = blur.unwrap_or(0.0);
+                    s.brightness = split_ws(v)
+                        .into_iter()
+                        .filter_map(crate::tokens::function)
+                        .find(|(n, _)| n == "brightness")
+                        .and_then(|(_, body)| {
+                            let b = body.trim();
+                            match b.strip_suffix('%') {
+                                Some(p) => p.trim().parse::<f32>().ok().map(|p| p / 100.0),
+                                None => b.parse::<f32>().ok(),
+                            }
+                        })
+                        .filter(|b| b.is_finite())
+                        .map_or(1.0, |b| b.max(0.0));
                     s.drop_shadows = split_ws(v)
                         .into_iter()
                         .filter_map(crate::tokens::function)

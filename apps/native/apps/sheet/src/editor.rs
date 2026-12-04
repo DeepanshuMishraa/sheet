@@ -3478,6 +3478,30 @@ mod tests {
     }
 
     #[test]
+    fn text_shortcuts_toggle_from_the_cascade_and_skip_non_text() {
+        use crate::text_keys::{TextCommand, command_for};
+        assert_eq!(command_for(&rune::Key::Command('b'), false, false), Some(TextCommand::Bold));
+        assert_eq!(command_for(&rune::Key::Command('>'), true, true), Some(TextCommand::Size(10.0)));
+        assert_eq!(command_for(&rune::Key::Command('t'), false, false), None);
+
+        let (db, mut ed) = editor();
+        let frame = flow_frame(&db, &mut ed);
+        ed.select(Some(frame));
+        assert!(!ed.text_command(&db, TextCommand::Bold), "a frame is not text");
+
+        assert!(ed.add_text(&db, [40.0, 60.0]));
+        assert!(ed.text_command(&db, TextCommand::Bold), "works while typing: {:?}", ed.status);
+        ed.commit_canvas_text(&db);
+        assert_eq!(ed.style("font-weight"), Some("700"));
+        assert!(ed.text_command(&db, TextCommand::Bold));
+        assert_eq!(ed.style("font-weight"), Some("400"), "a second press turns it off");
+        assert!(ed.text_command(&db, TextCommand::Size(1.0)));
+        assert_eq!(ed.style("font-size"), Some("17px"));
+        assert!(ed.text_command(&db, TextCommand::Align("center")) && ed.text_command(&db, TextCommand::Italic));
+        assert_eq!((ed.style("text-align"), ed.style("font-style")), (Some("center"), Some("italic")));
+    }
+
+    #[test]
     fn a_mode_overrides_values_and_a_frame_shows_it() {
         let (db, mut ed) = editor();
         let frame = flow_frame(&db, &mut ed);

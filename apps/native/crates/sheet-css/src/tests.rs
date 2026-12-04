@@ -100,3 +100,23 @@ fn a_data_theme_subtree_reads_its_mode_values() {
     assert_eq!(t.nodes[t.by_id["light"]].style.background_color.to_hex(), "#ffffff");
     assert_eq!(t.nodes[t.by_id["card"]].style.background_color.to_hex(), "#000000");
 }
+
+#[test]
+fn filter_reads_blur_brightness_and_drop_shadows_together() {
+    let json = r##"{
+      "model":"web","schemaVersion":3,"id":"d","name":"Doc",
+      "nodes":{
+        "a":{"kind":"element","id":"a","parentId":null,"order":1,"namespace":"html","tag":"div","attributes":{},"styles":{"filter":"blur(4px) brightness(120%) drop-shadow(0 2px 4px #000)"}},
+        "b":{"kind":"element","id":"b","parentId":null,"order":2,"namespace":"html","tag":"div","attributes":{},"styles":{"filter":"brightness(0.5)"}}
+      },
+      "roots":["a","b"],"stylesheets":{},"stylesheetOrder":[],"components":{},"instances":{},"metadata":{"createdAt":0,"updatedAt":0}
+    }"##;
+    let d = match Document::parse(json) {
+        Ok(d) => d,
+        Err(e) => panic!("{e}"),
+    };
+    let t = StyledTree::build(&d, &d.roots, Env { viewport: (1440.0, 900.0) });
+    let a = &t.nodes[t.by_id["a"]].style;
+    assert_eq!((a.filter_blur, a.brightness, a.drop_shadows.len()), (4.0, 1.2, 1));
+    assert_eq!(t.nodes[t.by_id["b"]].style.brightness, 0.5);
+}

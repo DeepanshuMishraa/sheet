@@ -491,6 +491,9 @@ impl Paint<'_> {
                 if s.filter_blur > 0.0 {
                     e = e.blur(s.filter_blur);
                 }
+                if (s.brightness - 1.0).abs() > 0.001 {
+                    e = e.brightness(s.brightness);
+                }
                 if s.backdrop_blur > 0.0 {
                     e = e.backdrop_blur(s.backdrop_blur);
                 }

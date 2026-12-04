@@ -7,6 +7,7 @@
 
 mod code_clipboard;
 mod component_props;
+mod text_keys;
 mod variable_modes;
 mod editor;
 mod editor_view;
@@ -523,7 +524,9 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         // Any other shortcut acts on the window as usual, and the menu closes.
         s.menu = None;
     }
-    if let Key::Command(',') = ev.key {
+    if let Key::Command(',') = ev.key
+        && !ev.mods.shift
+    {
         s.palette = None;
         s.open_settings();
         return true;
@@ -539,6 +542,16 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.confirm_delete = None;
         }
         return ev.key == Key::Escape;
+    }
+    // Text commands work on a selected text layer, and while typing into one on the canvas.
+    if let Some(command) = text_keys::command_for(&ev.key, ev.mods.shift, ev.mods.alt)
+        && (!in_field || tx.focused().is_some_and(|k| k == "canvas-text"))
+    {
+        let mut done = false;
+        s.with_editor(|e, db| done = e.text_command(db, command));
+        if done {
+            return true;
+        }
     }
     match &ev.key {
         // ⌘⌥K makes a component from the selection; ⌘K alone opens the palette.
