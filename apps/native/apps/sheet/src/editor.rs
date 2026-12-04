@@ -235,6 +235,8 @@ pub struct Editor {
     pub var_search: Option<TextEdit>,
     /// The mode the Variables panel shows and edits (`dark`); `None` is the default values.
     pub var_mode: Option<String>,
+    /// Padding and gap when a spacing handle drag began (`spacing::Values`).
+    pub spacing_start: Option<crate::spacing::Values>,
     /// The name field for a new mode, open when `Some`.
     pub mode_edit: Option<TextEdit>,
     /// `icons_in_use`, rebuilt with `rows`.
@@ -607,6 +609,7 @@ impl Editor {
             var_edit: None,
             var_search: None,
             var_mode: None,
+            spacing_start: None,
             mode_edit: None,
             icons_used: Rc::new(Vec::new()),
             svg_draft: None,
@@ -3518,6 +3521,37 @@ mod tests {
         let code = ed.selection_code(sheet_model::code::Styling::Inline).unwrap_or_default();
         assert!(code.contains("<button") && code.contains("Buy"), "{code}");
         assert!(ed.selection_html().is_some_and(|h| h.contains("Buy")));
+    }
+
+    #[test]
+    fn spacing_handles_drag_gap_and_padding_as_one_undo_step_each() {
+        use crate::spacing::Spacing;
+        let (db, mut ed) = editor();
+        let frame = flow_frame(&db, &mut ed);
+        ed.select(Some("a".into()));
+        assert!(ed.spacing_handles().is_empty(), "only auto-layout frames get handles");
+        ed.select(Some(frame.clone()));
+        let handles = ed.spacing_handles();
+        let gaps = handles.iter().filter(|h| h.kind == Spacing::Gap).count();
+        assert_eq!((handles.len(), gaps), (6, 2), "four padding bands and a gap between each pair");
+
+        ed.begin_spacing();
+        ed.drag_spacing(Spacing::Gap, 12.4, false);
+        ed.end_spacing(&db, Spacing::Gap, false);
+        assert_eq!(ed.style("gap"), Some("12px"));
+        let y = |ed: &Editor, id: &str| ed.layout.boxes[ed.layout.by_node[id]].rect[1];
+        let (ay, ah) = (y(&ed, "a"), ed.layout.boxes[ed.layout.by_node["a"]].rect[3]);
+        assert_eq!(y(&ed, "b") - (ay + ah), 12.0, "the layout follows");
+
+        // Dragging the bottom band up grows it; ⌥ sets the top too.
+        ed.begin_spacing();
+        ed.drag_spacing(Spacing::Pad(2), -20.0, true);
+        ed.drag_spacing(Spacing::Pad(2), -16.0, true);
+        ed.end_spacing(&db, Spacing::Pad(2), false);
+        assert_eq!(ed.style("padding"), Some("16px 0px 16px 0px"));
+        ed.undo(&db);
+        assert_eq!(ed.style("padding"), None, "one undo for the whole drag");
+        assert_eq!(ed.style("gap"), Some("12px"));
     }
 
     #[test]

@@ -1051,6 +1051,10 @@ fn overlay(t: &Theme, ed: &Editor) -> El {
                     .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| s.resize_drag(handle, d, tx)),
             );
         }
+        // Padding and gap pills on an auto-layout frame, under the corner squares.
+        if (matches!(ed.gesture, Gesture::Idle) || ed.spacing_start.is_some()) && w >= 48.0 && h >= 48.0 {
+            layer = spacing_handles(t, ed, layer, [x, y, w, h]);
+        }
         for (hx, hy) in [(-1i8, -1i8), (1, -1), (-1, 1), (1, 1)] {
             let cursor = if hx == hy { Cursor::ResizeNwse } else { Cursor::ResizeNesw };
             let cx = if hx < 0 { x } else { x + w };
@@ -1079,6 +1083,47 @@ fn overlay(t: &Theme, ed: &Editor) -> El {
     }
     if !ed.pen.is_empty() {
         layer = layer.child(pen_preview(t, ed));
+    }
+    layer
+}
+
+/// The selected auto-layout frame's padding and gap handles: a pill in each band (kept a
+/// little inside the edge so it never sits on the resize strip). Drag it to change the value,
+/// ⌥ to change the opposite side too.
+fn spacing_handles(t: &Theme, ed: &Editor, mut layer: El, [x, y, w, h]: [f32; 4]) -> El {
+    use crate::spacing::Spacing;
+    let z = ed.zoom;
+    for (k, handle) in ed.spacing_handles().into_iter().enumerate() {
+        let [bx, by, bw, bh] = handle.band;
+        let (mut cx, mut cy) = ((bx + bw / 2.0) * z, (by + bh / 2.0) * z);
+        match handle.kind {
+            Spacing::Pad(0) => cy = cy.max(y + 10.0),
+            Spacing::Pad(1) => cx = cx.min(x + w - 10.0),
+            Spacing::Pad(2) => cy = cy.min(y + h - 10.0),
+            Spacing::Pad(_) => cx = cx.max(x + 10.0),
+            Spacing::Gap => {}
+        }
+        let (hit, pill, cursor) = if handle.along_x { ([12.0, 28.0], [4.0, 16.0], Cursor::ResizeEw) } else { ([28.0, 12.0], [16.0, 4.0], Cursor::ResizeNs) };
+        let (kind, along_x) = (handle.kind, handle.along_x);
+        let help = match kind {
+            Spacing::Gap => "Drag to change the gap",
+            _ => "Drag to change padding, ⌥ for both sides",
+        };
+        layer = layer.child(
+            el().key(format!("spacing:{k}")).absolute(cx - hit[0] / 2.0, cy - hit[1] / 2.0).size(hit[0], hit[1]).center().cursor(cursor).help(help)
+                .child(el().size(pill[0], pill[1]).radius(2.0).fill(t.selection).border(1.0, Color::WHITE))
+                .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| {
+                    let alt = tx.mods().alt;
+                    s.with_editor(|e, db| {
+                        let delta = if along_x { d.dx } else { d.dy } / e.zoom;
+                        match d.phase {
+                            Phase::Down => e.begin_spacing(),
+                            Phase::Move => e.drag_spacing(kind, delta, alt),
+                            Phase::Up => e.end_spacing(db, kind, d.cancelled()),
+                        }
+                    });
+                }),
+        );
     }
     layer
 }
