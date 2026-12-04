@@ -832,3 +832,105 @@ mod tailwind_classes {
         assert_eq!(styles("text-[length:var(--size-lg)]"), pairs(&[("font-size", "var(--size-lg)")]));
     }
 }
+
+mod jsx_import {
+    use super::*;
+    use crate::code::{Lang, Styling};
+    use crate::components::PropKind;
+    use crate::html::Target;
+
+    fn import(doc: &Document, src: &str) -> (Document, crate::html::Import) {
+        let plan = match doc.import_jsx(src, Target::Append { parent: None }) {
+            Ok(p) => p,
+            Err(e) => panic!("{e}"),
+        };
+        match doc.apply(&Transaction::new("Import", plan.operations.clone())) {
+            Ok(r) => (r.document, plan),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    const PRICING: &str = r#"
+import type { ReactNode } from "react";
+
+type PlanProps = {
+  name?: string;
+  tier?: "free" | "pro";
+  featured?: boolean;
+  href?: string;
+  children?: ReactNode;
+};
+
+export function Plan({ name, tier = "free", featured = false, href, children }: PlanProps) {
+  name ??= "Starter";
+  return (
+    <article data-tier={tier} className="flex flex-col gap-2 rounded-xl p-6 hover:shadow-lg">
+      <h3 className="text-lg font-semibold">{name}</h3>
+      {featured && (<span className="badge">Popular</span>)}
+      <div className="body">{children}</div>
+      <a href={href}>Choose {name}</a>
+    </article>
+  );
+}
+
+export function Plans() {
+  return (
+    <section className="plans" style={{ display: "grid", gap: 24, width: 960 }}>
+      <Plan name="Studio" tier="pro" featured>
+        <p>Everything, for teams. Don't wait.</p>
+      </Plan>
+      <Plan />
+    </section>
+  );
+}
+"#;
+
+    #[test]
+    fn a_tsx_module_becomes_components_with_props_and_a_frame() {
+        let (doc, plan) = import(&Document::empty("d", "D", 0.0), PRICING);
+        let c = doc.components.values().find(|c| c.name == "Plan").expect("Plan component");
+        let kinds: Vec<(&str, &PropKind)> = c.props.iter().map(|p| (p.name.as_str(), &p.kind)).collect();
+        assert!(matches!(kinds.iter().find(|(n, _)| *n == "tier"), Some((_, PropKind::Variant { options, default })) if options == &vec!["free".to_owned(), "pro".to_owned()] && default == "free"), "{kinds:?}");
+        assert!(matches!(kinds.iter().find(|(n, _)| *n == "name"), Some((_, PropKind::Text { .. }))), "{kinds:?}");
+        assert!(matches!(kinds.iter().find(|(n, _)| *n == "featured"), Some((_, PropKind::Boolean { target: Some(_), default: false }))), "{kinds:?}");
+        assert!(matches!(kinds.iter().find(|(n, _)| *n == "href"), Some((_, PropKind::Attribute { attribute, .. })) if attribute == "href"), "{kinds:?}");
+        assert!(matches!(kinds.iter().find(|(n, _)| *n == "children"), Some((_, PropKind::Slot { .. }))), "{kinds:?}");
+        assert_eq!(doc.instances.len(), 2);
+        let frame = doc.element(&plan.roots[0]).expect("frame");
+        assert_eq!(frame.attributes.get(crate::NAME_ATTRIBUTE).map(String::as_str), Some("Plans"));
+        assert_eq!(frame.styles.get("gap").map(String::as_str), Some("24px"));
+        assert_eq!(frame.attributes.get("class").map(String::as_str), Some("plans"));
+        let texts: Vec<&str> = doc.nodes.values().filter_map(|n| if let Node::Text(t) = n { Some(t.text.as_str()) } else { None }).collect();
+        assert!(texts.contains(&"Everything, for teams. Don't wait."), "{texts:?}");
+        assert!(texts.contains(&"Starter"), "the template shows the default: {texts:?}");
+        let template = doc.element(&c.template_root_ids[0]).expect("template root");
+        assert_eq!(template.styles.get("padding").map(String::as_str), Some("24px"), "Tailwind in a template");
+    }
+
+    #[test]
+    fn exported_react_reads_back_as_the_same_design() {
+        let (doc, plan) = import(&Document::empty("d", "D", 0.0), PRICING);
+        for (styling, lang) in [(Styling::Inline, Lang::Tsx), (Styling::Tailwind, Lang::Jsx), (Styling::Tailwind, Lang::Tsx)] {
+            let first = doc.to_react(Some(&plan.roots[0]), styling, lang).expect("export");
+            let (again, plan2) = import(&Document::empty("d", "D", 0.0), &first);
+            let second = again.to_react(Some(&plan2.roots[0]), styling, lang).expect("export again");
+            assert_eq!(first, second, "{styling:?} {lang:?}");
+        }
+        // The whole page, with several frames, unwraps the canvas wrapper.
+        let (two, _) = import(&doc, "export default function More() { return <div style={{ width: 200 }}>More</div>; }");
+        let all = two.to_react(None, Styling::Inline, Lang::Tsx).expect("page");
+        assert!(all.contains(crate::code::CANVAS_ATTRIBUTE), "{all}");
+        let (back, plan3) = import(&Document::empty("d", "D", 0.0), &all);
+        assert_eq!(plan3.roots.len(), 2);
+        assert_eq!(back.to_react(None, Styling::Inline, Lang::Tsx).expect("page again"), all);
+    }
+
+    #[test]
+    fn bare_jsx_and_logic_import_with_warnings() {
+        let (doc, plan) = import(&Document::empty("d", "D", 0.0), "<div className=\"p-4\">{items.map(i => <p>{i}</p>)}<b>Hi</b></div>");
+        assert_eq!(plan.roots.len(), 1);
+        assert!(plan.warnings.iter().any(|w| w.contains("logic")), "{:?}", plan.warnings);
+        assert!(doc.nodes.values().any(|n| matches!(n, Node::Text(t) if t.text == "Hi")));
+        assert!(crate::jsx::looks_like_jsx("export default function A() {}") && !crate::jsx::looks_like_jsx("<div class=\"a\">x</div>"));
+    }
+}

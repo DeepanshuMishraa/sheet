@@ -46,6 +46,9 @@ pub struct Import {
 pub(crate) enum Raw {
     El { tag: String, attrs: Vec<(String, String)>, children: Vec<Raw> },
     Text(String),
+    /// `inner`, whose new node id is recorded under `key` (how JSX import finds a prop's
+    /// target).
+    Bound { key: String, inner: Box<Raw> },
 }
 
 const VOID: [&str; 14] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
@@ -438,6 +441,8 @@ struct Builder<'d> {
     later: Vec<Operation>,
     /// Each instance's root, record id and inline `style` (its placement override).
     placed: Vec<(NodeId, String, BTreeMap<String, String>)>,
+    /// Node ids of `Raw::Bound` content, by key.
+    bound: HashMap<String, NodeId>,
     count: usize,
     warnings: Vec<String>,
     /// Class names the design's or the import's CSS defines; they stay plain classes.
@@ -460,7 +465,7 @@ impl Builder<'_> {
         for (selector, ..) in css_rules {
             tailwind::selector_classes(selector, &mut defined);
         }
-        Builder { doc, components, nodes: Vec::new(), later: Vec::new(), placed: Vec::new(), count: 0, warnings: Vec::new(), defined, tailwind_rules: Vec::new(), tailwind: false }
+        Builder { doc, components, nodes: Vec::new(), later: Vec::new(), placed: Vec::new(), bound: HashMap::new(), count: 0, warnings: Vec::new(), defined, tailwind_rules: Vec::new(), tailwind: false }
     }
 
     /// Tailwind utilities in `class` read into `styles` (inline `style` still wins); what
@@ -514,6 +519,11 @@ impl Builder<'_> {
     /// Adds `raw` under `parent` at `order`; returns the new node's id.
     fn node(&mut self, raw: &Raw, parent: Option<NodeId>, order: f64, svg: bool) -> Option<NodeId> {
         match raw {
+            Raw::Bound { key, inner } => {
+                let id = self.node(inner, parent, order, svg)?;
+                self.bound.insert(key.clone(), id.clone());
+                Some(id)
+            }
             Raw::Text(t) => {
                 let text = clean_text(t)?;
                 if self.too_many() {
@@ -586,7 +596,7 @@ impl Builder<'_> {
         for child in children {
             let named = match child {
                 Raw::El { attrs, .. } => attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("slot")).map(|(_, v)| v.clone()),
-                Raw::Text(_) => None,
+                Raw::Text(_) | Raw::Bound { .. } => None,
             };
             let slot = named.clone().or_else(|| default_slot.clone());
             match slot {
@@ -640,6 +650,15 @@ impl Builder<'_> {
     }
 }
 
+/// A planned component template (see `Document::plan_template`).
+pub(crate) struct Template {
+    pub root: NodeId,
+    pub nodes: Vec<Node>,
+    pub after: Vec<Operation>,
+    pub bound: HashMap<String, NodeId>,
+    pub warnings: Vec<String>,
+}
+
 /// Where a new stylesheet goes among the others.
 #[derive(Clone, Copy)]
 enum Placement {
@@ -683,6 +702,44 @@ impl Document {
         added
     }
 
+    /// Tailwind's base styles, once per design.
+    fn add_tailwind_base(&self, operations: &mut Vec<Operation>) -> usize {
+        let rules = tailwind::preflight().into_iter().map(|(s, d)| (s, d, Vec::new())).collect();
+        self.add_rules(operations, tailwind::BASE_STYLESHEET, Placement::First, rules, true)
+    }
+
+    /// Plans a component template from `raw` (one element): its nodes, the operations that
+    /// follow the component's definition (nested instances and their placement, Tailwind
+    /// rules), and the node ids `Raw::Bound` keys landed on. `css` is the import's CSS, whose
+    /// classes stay classes.
+    pub(crate) fn plan_template(&self, raw: &Raw, css: &str) -> Result<Template, String> {
+        let mut warnings = Vec::new();
+        let rules = parse_css(css, &mut warnings);
+        let mut b = Builder::new(self, &rules);
+        let root = b.node(raw, None, 1.0, false).ok_or_else(|| "The component renders nothing Sheet can hold (no element). Nothing was imported.".to_owned())?;
+        if b.count > MAX_IMPORT_NODES {
+            return Err(format!("The component has more than {MAX_IMPORT_NODES} nodes; split it up. Nothing was imported."));
+        }
+        let mut nodes = b.nodes;
+        if b.tailwind
+            && let Some(Node::Element(e)) = nodes.iter_mut().find(|n| n.id() == root)
+        {
+            e.attributes.insert(tailwind::MARK.into(), String::new());
+        }
+        let mut after = b.later;
+        for (root, instance_id, placement) in b.placed {
+            if !placement.is_empty() {
+                after.push(Operation::InstanceSetOverride { instance_id, id: root, value: crate::Override::CustomProperties { properties: placement.into_iter().map(|(k, v)| (k, Some(v))).collect() } });
+            }
+        }
+        if b.tailwind {
+            self.add_tailwind_base(&mut after);
+        }
+        self.add_rules(&mut after, tailwind::STYLESHEET, Placement::Last, b.tailwind_rules, true);
+        warnings.extend(b.warnings);
+        Ok(Template { root, nodes, after, bound: b.bound, warnings })
+    }
+
     /// Plans `html` (markup with optional `<style>` blocks) as one transaction at `target`.
     pub fn import_html(&self, html: &str, target: Target<'_>) -> Result<Import, String> {
         let mut warnings = Vec::new();
@@ -714,8 +771,20 @@ impl Document {
                 (node.parent_id().map(str::to_owned), node.order(), Some(node.clone()))
             }
         };
-        let rules = parse_css(css, &mut warnings);
+        let parsed = parse_css(css, &mut warnings);
+        // Tailwind's base and variant rules (as Sheet exports them) go back to their own
+        // stylesheets instead of repeating in the import's.
+        let base_mark = format!("[{}]", tailwind::MARK);
+        let (tailwind_css, rules): (Vec<_>, Vec<_>) = parsed.into_iter().partition(|(s, ..)| s.starts_with(&base_mark) || s.starts_with("[class~=\"") || s.starts_with("[data-theme=\"dark\"][class~="));
         let mut b = Builder::new(self, &rules);
+        let mut wants_base = false;
+        for rule in tailwind_css {
+            if rule.0.starts_with(&base_mark) {
+                wants_base = true;
+            } else if !b.tailwind_rules.iter().any(|r| r.0 == rule.0 && r.2 == rule.2) {
+                b.tailwind_rules.push(rule);
+            }
+        }
         let mut roots = Vec::new();
         let step = if replaced.is_some() { 1.0 / (raws.len() as f64 + 1.0) } else { 1024.0 };
         let mut order = base_order;
@@ -773,8 +842,8 @@ impl Document {
         // Rules go to the import stylesheet, after its rules; Tailwind's base goes first and
         // its variant rules last.
         let mut rule_count = rules.len();
-        if b.tailwind {
-            rule_count += self.add_rules(&mut operations, tailwind::BASE_STYLESHEET, Placement::First, tailwind::preflight().into_iter().map(|(s, d)| (s, d, Vec::new())).collect(), true);
+        if b.tailwind || wants_base {
+            rule_count += self.add_tailwind_base(&mut operations);
         }
         self.add_rules(&mut operations, IMPORT_STYLESHEET, Placement::Last, rules, false);
         rule_count += self.add_rules(&mut operations, tailwind::STYLESHEET, Placement::Last, std::mem::take(&mut b.tailwind_rules), true);
