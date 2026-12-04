@@ -35,7 +35,7 @@ should show live shaders: their frames come from a thread on the wall clock.
 | `crates/sheet-render` | Laid-out boxes painted as Rune elements (canvas, thumbnails, icon previews), and offscreen PNG/JPG captures of a page or node on the GPU |
 | `crates/sheet-icons` | Hugeicons (6,990) and Lucide (2,100) as compressed data: search, the svg nodes an icon becomes, restyling |
 | `crates/sheet-shaders` | The 19 Paper shaders: params and uniforms, GLSL rewritten and translated to WGSL by naga, a GPU renderer and a live player thread |
-| `crates/sheet-server` | MCP over Streamable HTTP on `127.0.0.1:4100` and over stdio, with all 34 tools of the TS manifest, agent sessions and presence, `/ready`, `/api/asset/:id` |
+| `crates/sheet-server` | MCP over Streamable HTTP on `127.0.0.1:4100` and over stdio, with 44 tools (HTML in, React out, selection and tree reads), agent sessions and presence, `/ready`, `/api/asset/:id` |
 | `apps/sheet` | The Rune app: design browser with live thumbnails, editor with layers, canvas, inspector, undo/redo; starts the server and reloads when agents write |
 
 The canvas is drawn by `crates/sheet-render/src/paint.rs`: every laid-out box becomes a Rune element
@@ -54,7 +54,7 @@ review; undo and redo through inverses; comments, history and export panels; han
 settings (appearance, accents, agents, shortcuts, updates); agents editing live over MCP with
 avatars.
 
-MCP: 34 tools over HTTP and stdio.
+MCP: 44 tools over HTTP and stdio.
 
 Not yet: HTML paste import, motion (transitions and animations) editing in the inspector,
 container queries, `display: inline` boxes with padding inside text.
