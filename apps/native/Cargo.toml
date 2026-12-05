@@ -1,0 +1,80 @@
+# Sheet, native: the whole app in Rust on Rune.
+#
+# crates/sheet-model   the web document (nodes, stylesheets, transactions), same JSON as the TS app
+# crates/sheet-css     CSS values, selectors and the cascade: computed style per node
+# crates/sheet-layout  our own CSS layout (block, flex, grid, inline text) on Taffy
+# crates/sheet-setup   connect agents: their MCP configs and the design skill
+# crates/sheet-db      the SQLite file the desktop app already keeps
+# crates/sheet-icons   Hugeicons and Lucide: search, svg nodes, restyling
+# crates/sheet-shaders Paper shaders: registry, params, GLSL compiled by naga, GPU frames
+# crates/sheet-render  laid-out boxes drawn as Rune elements; offscreen PNG/JPG captures
+# apps/sheet           the Rune desktop app
+
+[workspace]
+resolver = "3"
+members = [
+  "crates/sheet-model",
+  "crates/sheet-css",
+  "crates/sheet-layout",
+  "crates/sheet-db",
+  "crates/sheet-icons",
+  "crates/sheet-render",
+  "crates/sheet-shaders",
+  "crates/sheet-server",
+  "crates/sheet-setup",
+  "apps/sheet",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "1.2.0"
+
+[workspace.dependencies]
+sheet-model = { path = "crates/sheet-model" }
+sheet-css = { path = "crates/sheet-css" }
+sheet-layout = { path = "crates/sheet-layout" }
+sheet-db = { path = "crates/sheet-db" }
+sheet-icons = { path = "crates/sheet-icons" }
+sheet-render = { path = "crates/sheet-render" }
+sheet-shaders = { path = "crates/sheet-shaders" }
+sheet-server = { path = "crates/sheet-server" }
+sheet-setup = { path = "crates/sheet-setup" }
+
+rune = { git = "https://github.com/anomalyco/rune", rev = "8a1860201ae319808a17609c5bdb42605c2470a3", features = ["native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "8a1860201ae319808a17609c5bdb42605c2470a3" }
+rune-fx = { git = "https://github.com/anomalyco/rune", rev = "8a1860201ae319808a17609c5bdb42605c2470a3" }
+taffy = { version = "0.15", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+
+# Rune patches crates it builds on. Cargo does not inherit these from a dependency, so they
+# sit here at the same rev as `rune`.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "8a1860201ae319808a17609c5bdb42605c2470a3" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "8a1860201ae319808a17609c5bdb42605c2470a3" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "8a1860201ae319808a17609c5bdb42605c2470a3" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "8a1860201ae319808a17609c5bdb42605c2470a3" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "8a1860201ae319808a17609c5bdb42605c2470a3" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "8a1860201ae319808a17609c5bdb42605c2470a3" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "8a1860201ae319808a17609c5bdb42605c2470a3" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "8a1860201ae319808a17609c5bdb42605c2470a3" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "8a1860201ae319808a17609c5bdb42605c2470a3" }
+
+[profile.dev]
+debug = "line-tables-only"
+# Layout, CSS and painting run per frame; unoptimized they make `cargo run` janky.
+opt-level = 1
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 2
+
+[profile.release]
+# Thin LTO across crates (layout, CSS and painting call through several per frame), no
+# incremental artefacts, and no symbol tables in the shipped binary so it loads faster.
+codegen-units = 16
+incremental = false
+lto = "thin"
+strip = "symbols"

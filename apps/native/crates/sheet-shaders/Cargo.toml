@@ -1,0 +1,16 @@
+[package]
+name = "sheet-shaders"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+sheet-model = { workspace = true }
+sheet-css = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rune = { workspace = true }
+# The wgpu Rune renders with; naga turns Paper's GLSL into the WGSL Rune's backends take.
+wgpu = { version = "30.0.2", default-features = false }
+naga = { version = "30.0.1", features = ["glsl-in", "wgsl-out"] }
+image = { version = "0.25", default-features = false, features = ["png"] }

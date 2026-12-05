@@ -1,0 +1,10 @@
+[package]
+name = "sheet-db"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+sheet-model = { workspace = true }
+rusqlite = { workspace = true }
+serde_json = { workspace = true }

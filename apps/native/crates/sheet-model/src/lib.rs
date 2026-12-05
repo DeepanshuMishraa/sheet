@@ -1,0 +1,392 @@
+//! The web document: what a Sheet design is.
+//!
+//! The JSON shape matches `@sheet/canvas/web-model` exactly, so a document saved by the
+//! TypeScript app opens here and a document saved here opens there. Components and
+//! instances live in `components`.
+
+#![forbid(unsafe_code)]
+
+pub mod code;
+pub mod components;
+pub mod diff;
+mod export;
+pub mod html;
+pub mod jsx;
+pub mod merge;
+pub mod frames;
+pub mod ops;
+pub mod pages;
+pub mod tailwind;
+pub mod variables;
+
+use std::collections::{BTreeMap, HashMap};
+
+use serde::{Deserialize, Serialize};
+
+pub use components::{Binding, Component, Instance, Override, PropDef, PropKind, PropValue};
+pub use ops::{ApplyError, Operation, Transaction, TransactionResult};
+pub use pages::{Page, PageId};
+
+pub const SCHEMA_VERSION: u32 = 3;
+pub const MAX_NODES: usize = 25_000;
+pub const PAGE_ATTRIBUTE: &str = "data-sheet-page";
+pub const NAME_ATTRIBUTE: &str = "data-name";
+pub const STAGE_MAIN_KEY: &str = "main";
+
+pub type NodeId = String;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Namespace {
+    #[default]
+    Html,
+    Svg,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ElementNode {
+    pub id: NodeId,
+    pub parent_id: Option<NodeId>,
+    pub order: f64,
+    pub namespace: Namespace,
+    pub tag: String,
+    #[serde(default)]
+    pub attributes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub styles: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextNode {
+    pub id: NodeId,
+    pub parent_id: Option<NodeId>,
+    pub order: f64,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Node {
+    Element(ElementNode),
+    Text(TextNode),
+}
+
+impl Node {
+    pub fn id(&self) -> &str {
+        match self {
+            Node::Element(e) => &e.id,
+            Node::Text(t) => &t.id,
+        }
+    }
+    pub fn parent_id(&self) -> Option<&str> {
+        match self {
+            Node::Element(e) => e.parent_id.as_deref(),
+            Node::Text(t) => t.parent_id.as_deref(),
+        }
+    }
+    pub fn order(&self) -> f64 {
+        match self {
+            Node::Element(e) => e.order,
+            Node::Text(t) => t.order,
+        }
+    }
+    fn set_id(&mut self, id: NodeId) {
+        match self {
+            Node::Element(e) => e.id = id,
+            Node::Text(t) => t.id = id,
+        }
+    }
+    fn set_place(&mut self, parent: Option<NodeId>, order: f64) {
+        match self {
+            Node::Element(e) => {
+                e.parent_id = parent;
+                e.order = order;
+            }
+            Node::Text(t) => {
+                t.parent_id = parent;
+                t.order = order;
+            }
+        }
+    }
+    pub fn as_element(&self) -> Option<&ElementNode> {
+        match self {
+            Node::Element(e) => Some(e),
+            Node::Text(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Condition {
+    Media { query: String },
+    Container { query: String },
+    Supports { query: String },
+    /// A block of `@keyframes name`: the rule's selector is its offsets (`from`, `50%`, `to`).
+    Keyframes {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        definition: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StyleRule {
+    pub id: String,
+    pub selector: String,
+    #[serde(default)]
+    pub declarations: BTreeMap<String, String>,
+    #[serde(default)]
+    pub conditions: Vec<Condition>,
+    pub order: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StyleSheet {
+    pub id: String,
+    pub name: String,
+    pub order: f64,
+    #[serde(default)]
+    pub rules: HashMap<String, StyleRule>,
+    #[serde(default)]
+    pub rule_order: Vec<String>,
+}
+
+impl StyleSheet {
+    /// Rules in cascade order: `ruleOrder` first, then any rule it misses by `order`.
+    pub fn ordered_rules(&self) -> Vec<&StyleRule> {
+        let mut out: Vec<&StyleRule> = self.rule_order.iter().filter_map(|id| self.rules.get(id)).collect();
+        let mut rest: Vec<&StyleRule> =
+            self.rules.values().filter(|r| !self.rule_order.contains(&r.id)).collect();
+        rest.sort_by(|a, b| a.order.total_cmp(&b.order));
+        out.extend(rest);
+        if self.name == tailwind::STYLESHEET {
+            tailwind::order_transform_rules(&mut out);
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PageSize {
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Metadata {
+    #[serde(default)]
+    pub created_at: f64,
+    #[serde(default)]
+    pub updated_at: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migrated_from: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_warnings: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<PageSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_one_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_colors: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Document {
+    pub model: String,
+    pub schema_version: u32,
+    pub id: String,
+    pub name: String,
+    pub nodes: HashMap<NodeId, Node>,
+    pub roots: Vec<NodeId>,
+    #[serde(default)]
+    pub stylesheets: HashMap<String, StyleSheet>,
+    #[serde(default)]
+    pub stylesheet_order: Vec<String>,
+    #[serde(default)]
+    pub components: std::collections::BTreeMap<String, Component>,
+    #[serde(default)]
+    pub instances: std::collections::BTreeMap<String, Instance>,
+    #[serde(default)]
+    pub metadata: Metadata,
+}
+
+#[derive(Debug)]
+pub enum ParseError {
+    Json(serde_json::Error),
+    NotWebModel { model: String },
+    UnsupportedSchema { version: u32 },
+    TooManyNodes { count: usize },
+    BrokenTree { node: NodeId, detail: &'static str },
+}
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ParseError::Json(e) => write!(f, "the design's document is not valid JSON ({e}); the stored row is unchanged"),
+            ParseError::NotWebModel { model } => write!(f, "the design uses the `{model}` model, which this app cannot open; only `web` documents are supported"),
+            ParseError::UnsupportedSchema { version } => write!(f, "the document is schema version {version}; this build reads version {SCHEMA_VERSION}. Update the app to open it"),
+            ParseError::TooManyNodes { count } => write!(f, "the document has {count} nodes, over the {MAX_NODES} limit"),
+            ParseError::BrokenTree { node, detail } => write!(f, "node `{node}` {detail}; the document was not opened so nothing was changed"),
+        }
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+/// Children of every parent, ordered, built once per document revision.
+#[derive(Clone, Debug, Default)]
+pub struct Index {
+    children: HashMap<NodeId, Vec<NodeId>>,
+}
+
+impl Index {
+    pub fn children(&self, id: &str) -> &[NodeId] {
+        self.children.get(id).map(Vec::as_slice).unwrap_or(&[])
+    }
+}
+
+impl Document {
+    pub fn parse(json: &str) -> Result<Document, ParseError> {
+        let doc: Document = serde_json::from_str(json).map_err(ParseError::Json)?;
+        doc.validate_tree()?;
+        Ok(doc)
+    }
+
+    pub fn to_json(&self) -> String {
+        // A document is plain data; serialising it cannot fail.
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    pub fn empty(id: impl Into<String>, name: impl Into<String>, now_ms: f64) -> Document {
+        Document {
+            model: "web".into(),
+            schema_version: SCHEMA_VERSION,
+            id: id.into(),
+            name: name.into(),
+            nodes: HashMap::new(),
+            roots: Vec::new(),
+            stylesheets: HashMap::new(),
+            stylesheet_order: Vec::new(),
+            components: Default::default(),
+            instances: Default::default(),
+            metadata: Metadata { created_at: now_ms, updated_at: now_ms, ..Default::default() },
+        }
+    }
+
+    /// Checks the shape a parsed or merged document must have.
+    pub fn validate_tree(&self) -> Result<(), ParseError> {
+        if self.model != "web" {
+            return Err(ParseError::NotWebModel { model: self.model.clone() });
+        }
+        if self.schema_version != SCHEMA_VERSION {
+            return Err(ParseError::UnsupportedSchema { version: self.schema_version });
+        }
+        if self.nodes.len() > MAX_NODES {
+            return Err(ParseError::TooManyNodes { count: self.nodes.len() });
+        }
+        for node in self.nodes.values() {
+            if let Some(parent) = node.parent_id() {
+                match self.nodes.get(parent) {
+                    Some(Node::Element(_)) => {}
+                    Some(Node::Text(_)) => {
+                        return Err(ParseError::BrokenTree { node: node.id().into(), detail: "has a text node as its parent" });
+                    }
+                    None => {
+                        return Err(ParseError::BrokenTree { node: node.id().into(), detail: "names a parent that does not exist" });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn index(&self) -> Index {
+        let mut children: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+        for node in self.nodes.values() {
+            if let Some(parent) = node.parent_id() {
+                children.entry(parent.to_owned()).or_default().push(node.id().to_owned());
+            }
+        }
+        for list in children.values_mut() {
+            list.sort_by(|a, b| {
+                let (oa, ob) = (self.nodes[a].order(), self.nodes[b].order());
+                oa.total_cmp(&ob).then_with(|| a.cmp(b))
+            });
+        }
+        Index { children }
+    }
+
+    /// Roots in document order (the `roots` list, which the TS engine keeps sorted).
+    pub fn ordered_roots(&self) -> Vec<NodeId> {
+        let mut roots: Vec<NodeId> = self.roots.iter().filter(|id| self.nodes.contains_key(*id)).cloned().collect();
+        roots.sort_by(|a, b| self.nodes[a].order().total_cmp(&self.nodes[b].order()));
+        roots
+    }
+
+    pub fn ordered_stylesheets(&self) -> Vec<&StyleSheet> {
+        let mut out: Vec<&StyleSheet> =
+            self.stylesheet_order.iter().filter_map(|id| self.stylesheets.get(id)).collect();
+        let mut rest: Vec<&StyleSheet> =
+            self.stylesheets.values().filter(|s| !self.stylesheet_order.contains(&s.id)).collect();
+        rest.sort_by(|a, b| a.order.total_cmp(&b.order));
+        out.extend(rest);
+        out
+    }
+
+    pub fn element(&self, id: &str) -> Option<&ElementNode> {
+        self.nodes.get(id).and_then(Node::as_element)
+    }
+
+    /// Every descendant of `id`, depth first, `id` excluded.
+    pub fn descendants(&self, index: &Index, id: &str) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut stack: Vec<&str> = index.children(id).iter().rev().map(String::as_str).collect();
+        while let Some(next) = stack.pop() {
+            out.push(next.to_owned());
+            stack.extend(index.children(next).iter().rev().map(String::as_str));
+        }
+        out
+    }
+
+    /// The layer name the editor shows: `data-name`, else the tag.
+    pub fn layer_name(&self, id: &str) -> String {
+        match self.nodes.get(id) {
+            Some(Node::Element(e)) => e
+                .attributes
+                .get(NAME_ATTRIBUTE)
+                .or_else(|| e.attributes.get(PAGE_ATTRIBUTE))
+                .cloned()
+                .unwrap_or_else(|| e.tag.clone()),
+            Some(Node::Text(t)) => {
+                let s: String = t.text.trim().chars().take(40).collect();
+                if s.is_empty() { "Text".into() } else { s }
+            }
+            None => String::new(),
+        }
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+}
+
+/// A fresh id with `prefix`, unique within this process and across restarts.
+pub fn new_id(prefix: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mixed = (nanos as u64) ^ (u64::from(std::process::id()) << 32) ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    format!("{prefix}_{:016x}{:016x}", mixed, n.wrapping_add(nanos as u64).rotate_left(17))
+}
+
+#[cfg(test)]
+mod tests;

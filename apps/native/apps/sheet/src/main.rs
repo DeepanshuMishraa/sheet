@@ -1,0 +1,1043 @@
+//! Sheet, native: the design browser and editor on Rune, over the same SQLite file the
+//! desktop app keeps.
+//!
+//! `cargo run -p sheet` opens the window. `-- --snap out.png` renders headless (Rune tooling).
+
+#![forbid(unsafe_code)]
+
+mod code_clipboard;
+mod component_props;
+mod spacing;
+mod constraints;
+mod text_keys;
+mod variable_modes;
+mod editor;
+mod editor_view;
+mod home;
+mod icons;
+mod menu;
+mod motion;
+mod playback;
+mod inspector;
+mod palette;
+mod tabs;
+mod panels;
+mod props;
+mod settings;
+mod lens;
+mod theme;
+mod variables;
+mod widgets;
+
+use rune::{AppSpec, Cx, Drag, El, Key, KeyEvent, TextEdit, Tx, el};
+use sheet_db::{Db, Listing};
+
+use crate::editor::Editor;
+use crate::home::Home;
+use crate::theme::Theme;
+
+pub enum Screen {
+    Home(Home),
+    Editor(Box<Editor>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeChoice {
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeChoice {
+    /// The window appearance that matches: the macOS materials behind the panels follow it.
+    pub fn scheme(self) -> rune::ColorScheme {
+        match self {
+            ThemeChoice::System => rune::ColorScheme::System,
+            ThemeChoice::Light => rune::ColorScheme::Light,
+            ThemeChoice::Dark => rune::ColorScheme::Dark,
+        }
+    }
+}
+
+pub struct App {
+    pub db: Result<Db, String>,
+    /// Agents' presence, shared with the MCP server threads.
+    pub presence: sheet_server::Presence,
+    /// Where agents reach Sheet, or why the server isn't running here.
+    pub server: Result<std::net::SocketAddr, String>,
+    last_home_poll: f64,
+    last_press_haptic: Option<f64>,
+    pub screen: Screen,
+    /// The file browser while a design is open, kept with its laid-out thumbnails so going
+    /// back is instant and only changed files lay out again.
+    parked_home: Option<Home>,
+    /// The open menu, if any (`menu.rs`).
+    pub menu: Option<menu::Menu>,
+    pub paint_picker: Option<inspector::PaintPicker>,
+    pub theme_choice: ThemeChoice,
+    /// Where text inputs bind when the screen they were built for has gone (a stale handler).
+    pub scratch: TextEdit,
+    pub scratch_text: TextEdit,
+    /// Draws live shaders for whichever design is open.
+    pub player: sheet_shaders::Player,
+    /// Decoded images (assets, data URLs, remote), shared by the browser and the editor.
+    pub images: sheet_render::Images,
+    pub prefs: settings::Prefs,
+    /// Where `prefs` saves: beside the database, or nowhere for an in-memory one (tests).
+    pub prefs_file: Option<std::path::PathBuf>,
+    /// The Settings sheet, while it is open.
+    pub settings: Option<settings::Settings>,
+    /// Layers copied with ⌘C, as their subtrees (parents first).
+    pub clipboard: Vec<sheet_model::Node>,
+    /// The HTML that copy also put on the system clipboard, so paste can tell its own copy
+    /// (pasted as layers, losslessly) from markup copied elsewhere (imported).
+    pub clipboard_html: String,
+    /// The theme the last view was built with, for rows a virtual list builds later.
+    pub view_theme: std::cell::Cell<Theme>,
+    /// Designs open in tabs but not on screen. `tab_order` holds the strip's order.
+    pub background: Vec<Box<Editor>>,
+    /// The open tabs' design ids, in the order the strip shows them.
+    pub tab_order: Vec<String>,
+    /// The ⌘K palette, while it is open.
+    pub palette: Option<palette::Palette>,
+    /// A design waiting on Delete's confirmation: its id and name.
+    pub confirm_delete: Option<(String, String)>,
+    /// Whether the file browser shows its sidebar (New design, Recent, Archived).
+    pub home_sidebar_open: bool,
+}
+
+/// Asset bytes read from the database at `path`; each read opens its own connection, since
+/// remote and asset images also load on worker threads.
+fn asset_source(path: std::path::PathBuf) -> sheet_render::AssetSource {
+    std::sync::Arc::new(move |id: &str| Db::open(&path).ok()?.asset_bytes(id).ok().flatten().map(|(_, b)| b))
+}
+
+impl App {
+    fn init() -> App {
+        // Headless runs (snapshots, scripts) leave the port to the real app.
+        let headless = std::env::args().any(|a| matches!(a.as_str(), "--snap" | "--script" | "--tree" | "--list-scenes"));
+        Self::init_at(sheet_db::default_path(), headless)
+    }
+
+    fn init_at(path: std::path::PathBuf, headless: bool) -> App {
+        let db = Db::open(&path).map_err(|e| e.to_string());
+        let prefs_file = (path.as_os_str() != ":memory:").then(|| path.with_file_name("settings.json"));
+        let prefs = prefs_file.as_deref().map(settings::Prefs::load_at).unwrap_or_default();
+        let images = sheet_render::Images::new(asset_source(path.clone()), true);
+        let player = sheet_shaders::Player::spawn();
+        let mut home = Home::new(images.clone(), player.clone());
+        match &db {
+            Ok(db) => {
+                home.refresh(db);
+                // The window shows first; `poll` lays the thumbnails out a few per frame.
+                // A snapshot has no frames after the first, so it lays them all out now.
+                if headless {
+                    home.build_previews(db, std::time::Duration::MAX);
+                }
+            }
+            Err(e) => home.error = Some(e.clone()),
+        }
+        let presence = sheet_server::Presence::default();
+        let server = if headless || db.is_err() {
+            Err("not started".into())
+        } else {
+            let addr = std::env::var("SHEET_MCP_ADDR").unwrap_or_else(|_| sheet_server::DEFAULT_ADDR.into());
+            sheet_server::spawn(&addr, path, presence.clone()).map_err(|e| e.to_string())
+        };
+        App {
+            db,
+            presence,
+            server,
+            last_home_poll: 0.0,
+            last_press_haptic: None,
+            screen: Screen::Home(home),
+            parked_home: None,
+            menu: None,
+            paint_picker: None,
+            theme_choice: prefs.theme,
+            scratch: TextEdit::new(""),
+            scratch_text: TextEdit::new(""),
+            player,
+            images,
+            prefs,
+            prefs_file,
+            settings: None,
+            clipboard: Vec::new(),
+            clipboard_html: String::new(),
+            view_theme: std::cell::Cell::new(Theme::dark()),
+            background: Vec::new(),
+            tab_order: Vec::new(),
+            palette: None,
+            confirm_delete: None,
+            home_sidebar_open: true,
+        }
+    }
+
+    pub fn theme(&self, cx: &Cx<App>) -> Theme {
+        let base = match self.theme_choice {
+            ThemeChoice::System => Theme::of(cx.system_dark()),
+            ThemeChoice::Light => Theme::light(),
+            ThemeChoice::Dark => Theme::dark(),
+        };
+        base.with_accent(self.prefs.accent).with_glass(self.prefs.vibrancy)
+    }
+
+    pub fn open_settings(&mut self) {
+        if self.settings.is_none() {
+            self.settings = Some(settings::Settings::open());
+        }
+    }
+
+    /// Flips to the other of light and dark from what is on screen now (`dark_now`), so a
+    /// System choice flips the way it looks, and makes the window follow.
+    pub fn toggle_theme(&mut self, dark_now: bool, tx: &mut rune::Tx) {
+        let next = if dark_now { ThemeChoice::Light } else { ThemeChoice::Dark };
+        self.set_prefs(|p| p.theme = next);
+        tx.set_color_scheme(next.scheme());
+    }
+
+    pub fn editor(&self) -> Option<&Editor> {
+        match &self.screen {
+            Screen::Editor(e) => Some(e),
+            Screen::Home(_) => None,
+        }
+    }
+
+    pub fn editor_mut(&mut self) -> Option<&mut Editor> {
+        match &mut self.screen {
+            Screen::Editor(e) => Some(e),
+            Screen::Home(_) => None,
+        }
+    }
+
+    /// The editor's text field `f` names, or a scratch field when the editor has gone.
+    pub fn editor_edit(&mut self, f: impl for<'a> FnOnce(&'a mut Editor) -> Option<&'a mut TextEdit>) -> &mut TextEdit {
+        let App { screen, scratch, .. } = self;
+        match screen {
+            Screen::Editor(e) => f(e).unwrap_or(scratch),
+            Screen::Home(_) => scratch,
+        }
+    }
+
+    /// Runs `f` with the open editor and the database, when both are there.
+    pub fn with_editor(&mut self, f: impl FnOnce(&mut Editor, &Db)) {
+        let App { db, screen, .. } = self;
+        if let (Ok(db), Screen::Editor(e)) = (db, screen) {
+            f(e, db);
+        }
+    }
+
+    fn with_home(&mut self, f: impl FnOnce(&mut Home, &Db)) {
+        let App { db, screen, .. } = self;
+        if let (Ok(db), Screen::Home(h)) = (db, screen) {
+            f(h, db);
+        }
+    }
+
+    pub fn show_listing(&mut self, listing: Listing) {
+        self.with_home(|h, db| {
+            h.listing = listing;
+            h.refresh(db);
+        });
+    }
+
+    /// Shows design `id` in its tab: the one on screen, a tab behind it brought forward, or a
+    /// new tab. The screen it replaces stays open behind it.
+    pub fn open(&mut self, id: &str) {
+        self.menu = None;
+        self.palette = None;
+        if self.editor().is_some_and(|e| e.design.id == id) {
+            return;
+        }
+        let App { db, background, images, player, .. } = self;
+        let Ok(db) = db else { return };
+        let opened = match background.iter().position(|e| e.design.id == id) {
+            Some(k) => {
+                let mut ed = background.remove(k);
+                // It missed agents' writes and its shaders while it was behind.
+                ed.reload(db);
+                // The player drew another screen meanwhile: hand it this one's plan again.
+                ed.shader_plan = None;
+                ed.sync_shaders();
+                ed.refresh_comments(db);
+                Ok(ed)
+            }
+            None => db.get(id).map(|rec| {
+                // Images only the closed screen used are dropped once the design is laid out.
+                let (player, imgs) = (player.clone(), images.clone());
+                let mut ed = images.sweep(|| Editor::open(rec.summary, rec.document, player, imgs));
+                ed.refresh_branches(db);
+                ed.refresh_comments(db);
+                ed.refresh_versions(db);
+                ed.load_collapsed(db);
+                Box::new(ed)
+            }),
+        };
+        match opened {
+            Ok(ed) => {
+                if !self.tab_order.iter().any(|t| t == id) {
+                    self.tab_order.push(id.to_owned());
+                }
+                match std::mem::replace(&mut self.screen, Screen::Editor(ed)) {
+                    Screen::Home(h) => self.parked_home = Some(h),
+                    Screen::Editor(prev) => self.background.push(prev),
+                }
+            }
+            Err(e) => match &mut self.screen {
+                Screen::Home(h) => h.error = Some(e.to_string()),
+                Screen::Editor(ed) => ed.status = Some(format!("That design could not be opened ({e}). This one is unchanged.")),
+            },
+        }
+    }
+
+    /// Goes to the file browser; the open design stays in its tab.
+    pub fn close_editor(&mut self) {
+        self.menu = None;
+        let mut home = self.parked_home.take().unwrap_or_else(|| Home::new(self.images.clone(), self.player.clone()));
+        if let Ok(db) = &self.db {
+            home.refresh(db);
+            home.build_previews(db, std::time::Duration::from_millis(12));
+        }
+        // The editor's shader jobs replaced the thumbnails' stills; ask for them again.
+        home.sync_shaders();
+        if let Screen::Editor(ed) = std::mem::replace(&mut self.screen, Screen::Home(home)) {
+            self.background.push(ed);
+        }
+    }
+
+    /// The Home tab: the file browser. A new design left empty is discarded on the way.
+    pub fn go_home(&mut self) {
+        let empty_new = self.editor().filter(|e| e.created_here && e.doc.nodes.is_empty()).map(|e| e.design.id.clone());
+        self.close_editor();
+        if let Some(id) = empty_new {
+            self.close_tab(&id);
+        }
+    }
+
+    /// Closes design `id`'s tab, freeing its document, layout and history. A design made here
+    /// and left empty is discarded. Closing the tab on screen shows the next one, or the files.
+    pub fn close_tab(&mut self, id: &str) {
+        self.menu = None;
+        let Some(at) = self.tab_order.iter().position(|t| t == id) else { return };
+        self.tab_order.remove(at);
+        let closed = if self.editor().is_some_and(|e| e.design.id == id) {
+            let next = self.tab_order.get(at).or_else(|| self.tab_order.last()).cloned();
+            let current = match next {
+                Some(n) => {
+                    self.open(&n);
+                    self.background.iter().position(|e| e.design.id == id).map(|k| self.background.remove(k))
+                }
+                None => {
+                    self.close_editor();
+                    self.background.pop()
+                }
+            };
+            current
+        } else {
+            self.background.iter().position(|e| e.design.id == id).map(|k| self.background.remove(k))
+        };
+        if let (Some(ed), Ok(db)) = (closed, &self.db)
+            && ed.created_here
+            && ed.doc.nodes.is_empty()
+        {
+            // Never designed in: as if New design had not been pressed.
+            let _ = db.set_archived(id, true).and_then(|_| db.delete(id));
+            self.with_home(|h, db| h.refresh(db));
+        }
+    }
+
+    /// A new, empty design in a new tab. It is kept only once something is added to it.
+    pub fn create(&mut self) {
+        let created = match &self.db {
+            Ok(db) => db.create("Untitled").map_err(|e| e.to_string()),
+            Err(e) => Err(e.clone()),
+        };
+        match created {
+            Ok(d) => {
+                self.open(&d.id);
+                if let Some(e) = self.editor_mut() {
+                    e.created_here = true;
+                }
+            }
+            Err(e) => {
+                if let Screen::Home(h) = &mut self.screen {
+                    h.error = Some(e);
+                }
+            }
+        }
+    }
+
+    /// Deletes design `id` for good, after the confirmation dialog: its tab closes first.
+    pub fn delete_design(&mut self, id: &str) {
+        self.confirm_delete = None;
+        if self.tab_order.iter().any(|t| t == id) {
+            self.close_tab(id);
+        }
+        self.home_action(|db| db.set_archived(id, true).and_then(|_| db.delete(id)));
+    }
+
+    fn home_action(&mut self, f: impl FnOnce(&Db) -> Result<(), sheet_db::DbError>) {
+        self.with_home(|h, db| {
+            if let Err(e) = f(db) {
+                h.error = Some(e.to_string());
+            }
+            h.refresh(db);
+        });
+    }
+
+    pub fn duplicate(&mut self, id: &str) {
+        self.home_action(|db| db.duplicate(id).map(|_| ()));
+    }
+
+    pub fn archive(&mut self, id: &str) {
+        self.home_action(|db| db.set_archived(id, true));
+    }
+
+    pub fn restore(&mut self, id: &str) {
+        self.home_action(|db| db.set_archived(id, false));
+    }
+
+    /// The only hard delete, reachable from the Archived tab alone.
+    pub fn delete_forever(&mut self, id: &str) {
+        self.home_action(|db| db.delete(id));
+    }
+
+    pub fn canvas_drag(&mut self, d: &mut Drag, tx: &mut Tx) {
+        self.with_editor(|e, db| editor_view::canvas_drag(e, db, d, tx));
+    }
+
+    /// A selection handle: the box follows live; release saves one transaction.
+    pub fn resize_drag(&mut self, handle: [i8; 2], d: &mut Drag, tx: &mut Tx) {
+        let shift = tx.mods().shift;
+        self.with_editor(|e, db| match d.phase {
+            rune::Phase::Down => e.begin_resize(handle),
+            rune::Phase::Move => e.preview_resize([d.dx / e.zoom, d.dy / e.zoom], shift),
+            rune::Phase::Up => e.end_resize(db, d.cancelled()),
+        });
+    }
+}
+
+/// Watches the store: an agent's write reloads the open design, and the file list follows
+/// new, renamed and removed designs.
+fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
+    // The editor follows agents' writes closely; the file list only looks every two seconds,
+    // so it wakes the app half as often.
+    let every = if matches!(s.screen, Screen::Editor(_)) { 400 } else { 1000 };
+    tx.wake_after(std::time::Duration::from_millis(every));
+    let now = sheet_db::now_ms();
+    let presence = s.presence.clone();
+    let mut changed = false;
+    let due_home = clock - s.last_home_poll > 2.0;
+    // An update check and the agent status answer from threads: look often while one is
+    // pending, and redraw only when an answer lands.
+    if let Some(st) = s.settings.as_mut() {
+        if st.busy() {
+            tx.wake_after(std::time::Duration::from_millis(100));
+        }
+        changed |= st.arrived();
+    }
+    let App { db, screen, last_home_poll, .. } = s;
+    let Ok(db) = db else { return false };
+    match screen {
+        Screen::Editor(e) => {
+            if e.gesture.is_idle()
+                && let Ok(Some(rev)) = match &e.branch { Some(b) => db.draft_revision(&e.design.id, &b.id), None => db.revision(&e.design.id) }
+                && rev != e.revision()
+            {
+                changed |= e.reload(db);
+            }
+            changed |= e.images_arrived();
+            changed |= e.step_motion(clock);
+            if let Some(play) = &e.playing {
+                tx.wake_after(play.next_wake(clock));
+            }
+            e.publish_focus(db);
+            // Agents resolve comments over MCP; pick that up every couple of seconds.
+            if due_home {
+                *last_home_poll = clock;
+                let before = e.comments.clone();
+                e.refresh_comments(db);
+                changed |= before != e.comments;
+            }
+            // A notice leaves on its own after six seconds.
+            match (&e.status, &e.status_seen) {
+                (None, _) => e.status_seen = None,
+                (Some(m), Some((seen, at))) if m == seen => {
+                    if clock - at > 6.0 {
+                        e.status = None;
+                        e.status_seen = None;
+                        changed = true;
+                    }
+                }
+                (Some(m), _) => e.status_seen = Some((m.clone(), clock)),
+            }
+            let agents = presence.in_design(&e.design.id, now);
+            if agents != e.agents {
+                e.agents = agents;
+                changed = true;
+            }
+        }
+        Screen::Home(h) => {
+            if due_home {
+                *last_home_poll = clock;
+                if let Ok(list) = db.list(h.listing) {
+                    let same = list.len() == h.designs.len()
+                        && list.iter().zip(&h.designs).all(|(a, b)| a.id == b.id && a.revision == b.revision && a.name == b.name);
+                    if !same {
+                        h.refresh(db);
+                        changed = true;
+                    }
+                }
+            }
+            // Thumbnails lay out a few per frame (about 8 ms of each), newest first.
+            if h.previews_pending() {
+                changed |= h.build_previews(db, std::time::Duration::from_millis(8));
+                if h.previews_pending() {
+                    tx.wake_after(std::time::Duration::from_millis(1));
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn view(s: &App, cx: &mut Cx<App>) -> El {
+    cx.help_look(theme::help_look(&s.theme(cx)));
+    let screen = match &s.screen {
+        Screen::Home(h) => home::view(s, h, cx),
+        Screen::Editor(e) => editor_view::view(s, e, cx),
+    };
+    // The same root either way: wrapping the screen only while Settings is open moved every
+    // element under a new parent, so the whole screen faded out and back in behind the dialog.
+    // `instant_changes`: layout, text, mounts and screen switches land at once instead of on
+    // Rune's default springs and fades. Menus, dialogs and toasts opt back in.
+    let mut root = el().key("root").w_full().h_full().instant_changes().child(screen);
+    if let Some(p) = &s.palette {
+        root = root.child(palette::view(&s.theme(cx), p));
+    }
+    if let Some(st) = &s.settings {
+        root = root.child(settings::view(&s.theme(cx), s, st));
+    }
+    if let Some(picker) = &s.paint_picker {
+        root = root.child(inspector::paint_picker(&s.theme(cx), picker));
+    }
+    if let Some(m) = &s.menu {
+        root = root.child(menu::view(&s.theme(cx), m));
+    }
+    root
+}
+
+#[cfg(test)]
+#[test]
+fn navigation_haptics_fire_on_pointer_down() {
+    let mut app = App::init_at(":memory:".into(), true);
+    let design = app.db.as_ref().expect("test database").create("Haptics test").expect("test design").id;
+    app.open(&design);
+    app.go_home();
+    let mut rt = rune::Runtime::new(app, view, (1100.0, 760.0), rune::Env::default());
+    rt.frame(0.0);
+
+    let controls = [
+        "home/archived",
+        "home/recent",
+        "settings",
+        "settings/nav/Agents",
+        "settings/close",
+        &format!("tab/{design}"),
+        "branch-menu",
+        "menu/item/1/branch:main",
+        "titlebar/home",
+        &format!("tab/close/{design}"),
+    ];
+    for (index, key) in controls.into_iter().enumerate() {
+        let clock = 0.5 + index as f64 * 0.5;
+        rt.frame(clock);
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing control {key}"));
+        rt.pointer_down(x, y);
+        rt.frame(clock + 0.016);
+        assert_eq!(rt.take_haptics(), [rune::Haptic::Selection], "{key} on down");
+        rt.pointer_up(x, y);
+        rt.frame(clock + 0.032);
+        assert!(rt.take_haptics().is_empty(), "{key} on up");
+    }
+
+    rt.frame(6.0);
+    rt.update(|_, tx| tx.focus("settings", true));
+    rt.frame(6.016);
+    rt.key(KeyEvent { key: Key::Text(" ".into()), mods: rune::Mods::default() });
+    rt.frame(6.1);
+    assert!(rt.take_haptics().is_empty(), "keyboard navigation");
+    assert!(rt.state.settings.is_some(), "keyboard activation opened Settings");
+}
+
+#[cfg(test)]
+#[test]
+fn control_tab_steps_through_design_tabs_and_wraps() {
+    let mut app = App::init_at(":memory:".into(), true);
+    let db = app.db.as_ref().expect("test database");
+    let ids: Vec<String> = ["One", "Two", "Three"].iter().map(|n| db.create(n).expect("test design").id).collect();
+    for id in &ids {
+        app.open(id);
+    }
+    let mut rt = rune::Runtime::new(app, view, (1100.0, 760.0), rune::Env::default());
+    rt.frame(0.0);
+    let on_screen = |rt: &rune::Runtime<App>| rt.state.editor().map(|e| e.design.id.clone());
+    let ctrl = |shift| rune::Mods { ctrl: true, shift, ..rune::Mods::default() };
+    // A test runtime has no window keymap, so keys go to `on_key` as the app would route them.
+    let press = |rt: &mut rune::Runtime<App>, ev: KeyEvent| rt.update(|s, tx| assert!(on_key_capture(s, &ev, tx), "{:?} was taken", ev.key));
+
+    press(&mut rt, KeyEvent { key: Key::Tab, mods: ctrl(false) });
+    rt.frame(0.1);
+    assert_eq!(on_screen(&rt).as_ref(), Some(&ids[0]), "⌃⇥ from the last tab wraps to the first");
+    press(&mut rt, KeyEvent { key: Key::Tab, mods: ctrl(true) });
+    rt.frame(0.2);
+    assert_eq!(on_screen(&rt).as_ref(), Some(&ids[2]), "⌃⇧⇥ steps back");
+    press(&mut rt, KeyEvent { key: Key::Command('2'), mods: rune::Mods { cmd: true, ..rune::Mods::default() } });
+    rt.frame(0.3);
+    assert_eq!(on_screen(&rt).as_ref(), Some(&ids[1]), "⌘2 shows the second tab");
+    assert!(rt.find("folder").is_none() && rt.find("tab/home").is_none(), "no Files tab in the strip");
+    assert!(rt.find("titlebar/home").is_some() && rt.find("titlebar/new").is_some(), "Home and New sit in the titlebar");
+}
+
+#[cfg(test)]
+#[test]
+fn dragging_the_components_rule_resizes_the_panel_and_remembers_it() {
+    let dir = std::env::temp_dir().join(format!("sheet-components-h-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("settings.json");
+    let mut app = App::init_at(":memory:".into(), true);
+    app.prefs_file = Some(file.clone());
+    let design = app.db.as_ref().expect("test database").create("Resize test").expect("test design").id;
+    app.open(&design);
+    let mut rt = rune::Runtime::new(app, view, (1100.0, 760.0), rune::Env::default());
+    rt.frame(0.0);
+    let before = rt.state.prefs.components_h;
+    let (x, y) = rt.find("components/resize").expect("the components grip");
+    rt.pointer_down(x, y);
+    rt.frame(0.016);
+    rt.pointer_move(x, y - 80.0);
+    rt.frame(0.032);
+    rt.pointer_up(x, y - 80.0);
+    rt.frame(0.048);
+    let after = rt.state.prefs.components_h;
+    assert!((after - (before + 80.0)).abs() < 0.5, "dragging up 80 grows the panel by 80, got {after} from {before}");
+    assert!(rt.state.editor().is_some_and(|e| e.components_resize.is_none()), "release lets go of the grip");
+    let saved = settings::Prefs::load_at(&file).components_h;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!((saved - after.round()).abs() < 0.5, "the next launch opens at {saved}, not the dragged {after}");
+}
+
+/// The window's keymap, ahead of whatever has focus: tab switching works from a focused tab,
+/// a field or the canvas alike, as in a browser. ⌃⇥ and ⌃⇧⇥, or ⌘⇧] and ⌘⇧[, step through
+/// the tabs; ⌘1 to ⌘9 jump to one. Dialogs and menus keep their keys.
+fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.settings.is_some() || s.palette.is_some() || s.menu.is_some() || s.confirm_delete.is_some() || s.paint_picker.is_some() {
+        return false;
+    }
+    let taken = match ev.key {
+        Key::Tab if ev.mods.ctrl => s.step_tab(if ev.mods.shift { -1 } else { 1 }),
+        Key::Command(c @ (']' | '}' | '[' | '{')) if ev.mods.shift => s.step_tab(if matches!(c, ']' | '}') { 1 } else { -1 }),
+        Key::Command(c @ '1'..='9') if !ev.mods.shift && !ev.mods.alt => c.to_digit(10).is_some_and(|n| s.show_tab(n as usize)),
+        _ => return false,
+    };
+    crate::tabs::reveal_active(s, tx);
+    taken
+}
+
+fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.paint_picker.is_some() {
+        if ev.key == Key::Escape {
+            inspector::close_paint_picker(s, false);
+            return true;
+        }
+        // Keep canvas shortcuts out of the picker. Focused controls handle their own keys.
+        return false;
+    }
+    if let Some(e) = s.editor_mut()
+        && e.svg_draft.is_some()
+    {
+        // The SVG dialog is modal: Escape closes it, and canvas shortcuts stay out of its fields.
+        if ev.key == Key::Escape {
+            e.svg_draft = None;
+            return true;
+        }
+        return false;
+    }
+    let in_field = tx.focused().is_some_and(|k| k.starts_with("prop/") || k.starts_with("page/") || (k.starts_with("component/") && k.ends_with("/name")) || k.starts_with("var/") || k.starts_with("svg/") || matches!(k, "search" | "design-name" | "canvas-text" | "icon-search" | "comment-draft" | "version-name"));
+    if s.menu.is_some() {
+        if ev.key == Key::Escape {
+            s.menu = None;
+            return true;
+        }
+        // Any other shortcut acts on the window as usual, and the menu closes.
+        s.menu = None;
+    }
+    if let Key::Command(',') = ev.key
+        && !ev.mods.shift
+    {
+        s.palette = None;
+        s.open_settings();
+        return true;
+    }
+    if s.palette.is_some() {
+        if ev.key == Key::Escape {
+            s.palette = None;
+        }
+        return ev.key == Key::Escape;
+    }
+    if s.confirm_delete.is_some() {
+        if ev.key == Key::Escape {
+            s.confirm_delete = None;
+        }
+        return ev.key == Key::Escape;
+    }
+    // Text commands work on a selected text layer, and while typing into one on the canvas.
+    if let Some(command) = text_keys::command_for(&ev.key, ev.mods.shift, ev.mods.alt)
+        && (!in_field || tx.focused().is_some_and(|k| k == "canvas-text"))
+    {
+        let mut done = false;
+        s.with_editor(|e, db| done = e.text_command(db, command));
+        if done {
+            return true;
+        }
+    }
+    match &ev.key {
+        // ⌘⌥K makes a component from the selection; ⌘K alone opens the palette.
+        Key::Command(c) if c.eq_ignore_ascii_case(&'k') && ev.mods.alt && s.settings.is_none() => {
+            if !in_field && s.editor().is_some() {
+                s.with_editor(|e, db| e.define_component(db));
+                return true;
+            }
+            return false;
+        }
+        Key::Command(c) if c.eq_ignore_ascii_case(&'k') && s.settings.is_none() => {
+            s.open_palette(tx);
+            return true;
+        }
+        // ⌘W closes the design tab on screen.
+        Key::Command(c) if c.eq_ignore_ascii_case(&'w') && s.settings.is_none() => {
+            if let Some(id) = s.editor().map(|e| e.design.id.clone()) {
+                s.close_tab(&id);
+                return true;
+            }
+            return false;
+        }
+        _ => {}
+    }
+    if s.settings.is_some() {
+        if ev.key == Key::Escape {
+            s.settings = None;
+            return true;
+        }
+        return false;
+    }
+    if ev.key == Key::Escape
+        && let Some(e) = s.editor_mut()
+        && e.committing
+    {
+        e.committing = false;
+        return true;
+    }
+    match (&ev.key, ev.mods) {
+        (Key::Command(c), _) if c.eq_ignore_ascii_case(&'s') && s.editor().is_some() => {
+            s.with_editor(|e, db| {
+                if !e.committing {
+                    e.toggle_commit(db);
+                }
+            });
+            tx.focus("version-name", false);
+            true
+        }
+        (Key::Command(c), _) if c.eq_ignore_ascii_case(&'c') && !in_field => {
+            if s.editor().is_none() {
+                return false;
+            }
+            s.copy_layers(tx);
+            true
+        }
+        (Key::Command(c), _) if c.eq_ignore_ascii_case(&'v') && !in_field => {
+            s.paste_layers(tx);
+            true
+        }
+        (Key::Command(c), _) if c.eq_ignore_ascii_case(&'d') && !in_field => {
+            s.with_editor(|e, db| e.duplicate(db));
+            true
+        }
+        (Key::Command(c), m) if c.eq_ignore_ascii_case(&'g') && !in_field => {
+            if m.shift { s.with_editor(|e, db| e.ungroup(db)) } else { s.with_editor(|e, db| e.group(db)) }
+            true
+        }
+        (Key::Text(t), _) if (t == "]" || t == "[") && !in_field => {
+            let up = t == "]";
+            s.with_editor(|e, db| e.restack(db, up));
+            true
+        }
+        (Key::Command(c), m) if c.eq_ignore_ascii_case(&'z') => {
+            if m.shift { s.with_editor(|e, db| e.redo(db)) } else { s.with_editor(|e, db| e.undo(db)) }
+            true
+        }
+        (Key::Command('0'), _) => {
+            if let Some(e) = s.editor_mut() {
+                e.fit();
+            }
+            true
+        }
+        (Key::Command('=') | Key::Command('+'), _) => {
+            if let Some(e) = s.editor_mut() {
+                let c = [e.viewport[2] / 2.0, e.viewport[3] / 2.0];
+                e.zoom_about(c, 1.25);
+            }
+            true
+        }
+        (Key::Command('-'), _) => {
+            if let Some(e) = s.editor_mut() {
+                let c = [e.viewport[2] / 2.0, e.viewport[3] / 2.0];
+                e.zoom_about(c, 0.8);
+            }
+            true
+        }
+        (Key::Backspace | Key::Delete, _) if !in_field => {
+            s.with_editor(|e, db| e.delete_selected(db));
+            true
+        }
+        // Return or Escape ends a pen path, left open.
+        (Key::Enter | Key::Escape, _) if !in_field && s.editor().is_some_and(|e| !e.pen.is_empty()) => {
+            s.with_editor(|e, db| e.finish_pen(db, false));
+            true
+        }
+        (Key::Escape, _) => {
+            if let Some(e) = s.editor_mut() {
+                if e.canvas_text.take().is_some() {
+                    return true;
+                }
+                e.name_edit = None;
+                if e.component_edit.take().is_some() || e.prop_edit.take().is_some() || e.page_edit.take().is_some() || e.var_edit.take().is_some() || e.svg_draft.take().is_some() {
+                    return true;
+                }
+                if e.var_search.take().is_some() {
+                    return true;
+                }
+                if e.tool != editor::Tool::Select && e.tool != editor::Tool::Hand {
+                    e.tool = editor::Tool::Select;
+                    return true;
+                }
+                e.select(None);
+            }
+            true
+        }
+        (Key::Text(t), m) if !in_field && !m.cmd && matches!(t.as_str(), "v" | "h" | "r" | "p" | "t") && s.editor().is_some() => {
+            let tool = match t.as_str() {
+                "h" => editor::Tool::Hand,
+                "r" => editor::Tool::Rect,
+                "p" => editor::Tool::Pen,
+                "t" => editor::Tool::Text,
+                _ => editor::Tool::Select,
+            };
+            s.with_editor(|e, db| e.set_tool(db, tool));
+            true
+        }
+        (Key::Text(t), m) if t == "f" && !in_field && !m.cmd && s.editor().is_some() => {
+            s.open_frame_menu();
+            true
+        }
+        (Key::Text(t), _) if t == " " && !in_field => {
+            if let Some(e) = s.editor_mut() {
+                e.space_held = true;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Headless scenes (`--snap out.png --scene editor`): the editor on a design picked by
+/// `SHEET_SCENE_DESIGN` (a name or id), else the most recently edited one.
+fn scene_editor(s: &mut App) {
+    let Screen::Home(h) = &s.screen else { return };
+    let want = std::env::var("SHEET_SCENE_DESIGN").ok();
+    let pick = h
+        .designs
+        .iter()
+        .find(|d| want.as_deref().is_some_and(|w| d.id == w || d.name == w))
+        .or_else(|| h.designs.iter().find(|d| d.node_count > 0))
+        .map(|d| d.id.clone());
+    if let Some(id) = pick {
+        s.open(&id);
+    }
+}
+
+/// The editor with its first top-level frame selected, so the inspector shows.
+fn scene_inspector(s: &mut App) {
+    scene_editor(s);
+    if let Some(e) = s.editor_mut() {
+        let first = e.doc.visible_roots(&e.page.clone()).into_iter().find(|id| e.doc.element(id).is_some());
+        e.select(first);
+    }
+}
+
+/// The first top-level frame made into a component and selected: the component colour in
+/// the layers, on the canvas and in the Components panel. Writes to the database, so run it
+/// on a copy (`SHEET_DATA_DIR`).
+fn scene_component(s: &mut App) {
+    scene_inspector(s);
+    s.with_editor(|e, db| e.define_component(db));
+}
+
+/// The left Icons tab on its SVG filter (one SVG icon made), and nothing
+/// selected so the Design tab shows Variables (folded) and the Page colour row. Writes to
+/// the database, so run it on a copy (`SHEET_DATA_DIR`).
+fn scene_panels(s: &mut App) {
+    scene_editor(s);
+    s.with_editor(|e, db| {
+        e.insert_svg(db, "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><path d=\"M12 3l9 18H3z\"/></svg>", "Delta");
+    });
+    if let Some(e) = s.editor_mut() {
+        e.select(None);
+        e.left = editor::LeftTab::Icons;
+        e.icon_filter = editor::IconFilter::Svg;
+        e.right = editor::RightTab::Design;
+        e.right_open = true;
+        e.variables_open = false;
+    }
+}
+
+/// The "New icon from SVG" dialog over the editor, with markup in it.
+fn scene_svg(s: &mut App) {
+    scene_editor(s);
+    let code = "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\">\n  <!-- A sun -->\n  <circle cx=\"12\" cy=\"12\" r=\"4\" />\n  <path d=\"M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4\" />\n  <path d=\"M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4\" />\n</svg>";
+    if let Some(e) = s.editor_mut() {
+        e.svg_draft = Some(editor::SvgDraft { name: rune::TextEdit::new("sun"), code: rune::TextEdit::new(code) });
+    }
+}
+
+fn scene_svg_dark(s: &mut App) {
+    scene_svg(s);
+    s.theme_choice = ThemeChoice::Dark;
+}
+
+/// Every layer unfolded with a nested parent selected: the tree's guides and selection band.
+fn scene_layers(s: &mut App) {
+    scene_editor(s);
+    if let Some(e) = s.editor_mut() {
+        e.collapsed.clear();
+        e.refresh_rows();
+        let pick = e.rows.iter().find(|(id, depth)| *depth == 2 && e.index.children(id).len() > 1).map(|(id, _)| id.clone());
+        e.select(pick);
+    }
+}
+
+fn scene_layers_light(s: &mut App) {
+    scene_layers(s);
+    s.theme_choice = ThemeChoice::Light;
+}
+
+/// The inspector's Motion and CSS sections for what an agent writes: a button styled with
+/// Tailwind motion utilities, pasted and selected. Writes to the database, so run it on a copy
+/// (`SHEET_DATA_DIR`), with a tall `--size`.
+fn scene_motion(s: &mut App) {
+    scene_inspector(s);
+    let html = r#"<button class="transition duration-300 ease-out hover:scale-105 animate-pulse px-4 py-2 rounded-lg bg-blue-500 text-white">Try it</button>"#;
+    s.with_editor(|e, db| {
+        e.select(None);
+        e.paste_code(db, html, false);
+        e.css_open = true;
+    });
+}
+
+fn scene_layers_dark(s: &mut App) {
+    scene_layers(s);
+    s.theme_choice = ThemeChoice::Dark;
+}
+
+/// The editor with a text layer selected: the inspector's type controls.
+fn scene_inspector_text(s: &mut App) {
+    scene_editor(s);
+    if let Some(e) = s.editor_mut() {
+        let text = e.doc.nodes.keys().find(|id| e.doc.element(id).is_some() && e.text_target(id).is_some()).cloned();
+        e.select(text);
+    }
+}
+
+fn scene_settings(s: &mut App) {
+    s.open_settings();
+}
+
+fn scene_palette(s: &mut App) {
+    scene_editor(s);
+    let designs = match &s.db {
+        Ok(db) => db.list(sheet_db::Listing::Active).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    s.palette = Some(palette::Palette { query: rune::TextEdit::new(""), at: 0, designs });
+}
+
+fn scene_dark(s: &mut App) {
+    s.theme_choice = ThemeChoice::Dark;
+}
+
+fn scene_settings_dark(s: &mut App) {
+    s.theme_choice = ThemeChoice::Dark;
+    s.open_settings();
+}
+
+fn scene_home_collapsed(s: &mut App) {
+    s.home_sidebar_open = false;
+}
+
+fn scene_palette_dark(s: &mut App) {
+    scene_palette(s);
+    s.theme_choice = ThemeChoice::Dark;
+}
+
+/// A long error toast over the inspector in light, with a deep layer selected so the
+/// Variables panel lists what it uses; `toast-dark` is the same in dark.
+fn scene_toast(s: &mut App) {
+    s.theme_choice = ThemeChoice::Light;
+    scene_inspector(s);
+    if let Some(e) = s.editor_mut() {
+        // The deepest layer that uses a variable, so the panel shows its scoped list.
+        let pick = e.styled.nodes.iter().rev().find(|n| !n.uses.is_empty()).and_then(|n| n.node_id().map(str::to_owned));
+        if let Some(id) = pick {
+            e.select(Some(id.clone()));
+            e.expand_to(&id);
+        }
+        e.status = Some("An instance cannot go inside another instance's content. Edit that component's template instead. Nothing was changed.".into());
+    }
+}
+
+fn scene_toast_dark(s: &mut App) {
+    scene_toast(s);
+    s.theme_choice = ThemeChoice::Dark;
+}
+
+fn main() {
+    let spec = AppSpec::<App> {
+        scenes: &[("editor", scene_editor), ("inspector", scene_inspector), ("inspector-text", scene_inspector_text), ("layers", scene_layers), ("layers-light", scene_layers_light),("layers-dark", scene_layers_dark), ("motion", scene_motion),("component", scene_component), ("panels", scene_panels), ("toast", scene_toast), ("toast-dark", scene_toast_dark), ("dark", scene_dark), ("settings", scene_settings), ("palette", scene_palette), ("palette-dark", scene_palette_dark), ("home-collapsed", scene_home_collapsed), ("settings-dark", scene_settings_dark), ("svg", scene_svg), ("svg-dark", scene_svg_dark)],
+        min_size: Some((960.0, 620.0)),
+        on_key: Some(on_key),
+        poll: Some(poll),
+        ..AppSpec::new("Sheet", (1440.0, 900.0), App::init, view)
+    };
+    // The view draws the titlebar (traffic lights over it on macOS); panels sit on the
+    // window's vibrancy there, Mica on Windows 11, compositor blur on Wayland. macOS draws its
+    // materials only in a transparent window.
+    let backdrop = if cfg!(target_os = "windows") {
+        rune::WindowBackdrop::Mica
+    } else if cfg!(target_os = "linux") {
+        rune::WindowBackdrop::Blur
+    } else {
+        rune::WindowBackdrop::None
+    };
+    let options = rune::WindowOptions { transparent: cfg!(target_os = "macos"), ..Default::default() };
+    let app = rune::App::new(spec)
+        .window_options(options)
+        .color_scheme(settings::Prefs::load().theme.scheme())
+        .titlebar(rune::Titlebar::new(48.0).traffic_lights(18.0, 17.0))
+        .window_backdrop(backdrop)
+        .on_key_capture(on_key_capture)
+        // The window's vibrancy, the Liquid Glass islands and the titlebar capsules.
+        .max_native_materials(12);
+    // On macOS, chrome over Sheet's own content is liquid glass drawn in the window.
+    let app = if lens::ON { app.compositor(lens::GlassCompositor::default()) } else { app };
+    app.run();
+}

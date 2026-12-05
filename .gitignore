@@ -1,6 +1,8 @@
 node_modules
 .DS_Store
 data/
+!/apps/native/crates/sheet-icons/data/
+!/apps/native/crates/sheet-shaders/data/
 dist
 dist-ssr
 *.local
@@ -19,8 +21,6 @@ outputs
 .claude
 .codex
 promo
-apps/desktop/src-tauri/target
 /target
 plans
-apps/desktop/src-tauri/binaries/*
-!apps/desktop/src-tauri/binaries/.gitkeep
+apps/native/target

@@ -1,0 +1,312 @@
+//! Sheet's local server in Rust: MCP over Streamable HTTP (stateless JSON responses) on the
+//! loopback interface, plus health, asset, and hand-off routes. Every tool runs against the same
+//! SQLite file the editor uses; the editor sees agent writes by watching revisions.
+
+#![forbid(unsafe_code)]
+
+pub mod canvas_tools;
+pub mod handoff;
+pub mod presence;
+pub mod tools;
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+use sheet_db::Db;
+use tiny_http::{Header, Method, Request, Response, Server};
+
+pub use presence::{Activity, Agent, AgentKind, Presence};
+
+pub const DEFAULT_ADDR: &str = "127.0.0.1:4100";
+const TOOLS_JSON: &str = include_str!("tools.json");
+const MAX_BODY: usize = 8 * 1024 * 1024;
+
+pub const INSTRUCTIONS: &str = "Several agents can work in Sheet at once; Sheet knows which one you are from your MCP session.\n\nWhen another agent is in your design, each tool result for it ends with a note naming the agent and the node ids it is touching. Never edit, move, delete, restyle or undo those nodes. If your task needs them or could conflict, stop and ask the user how to split the work. Expect stale revisions near other agents: re-read, rebase your edit, retry once.\n\nEvery design has theme tokens. When you create or restyle a design, first define its variables with setVariables (colors, spacing, radii, font families and weights), then style with var(--name) instead of raw values; the person edits them in the Variables panel. Read existing ones with listVariables and reuse them.\n\nWhen the request says this, here or the selected, call getSelection first to see what the person has open.\n\nBuild with writeHtml: HTML plus <style> becomes editable layers and rules in one step; write a screen one section per call. Reuse components (listComponents): write them as tags like <PricingCard plan=\"pro\">children</PricingCard>. Fix copy with setText; check structure with getTreeSummary and styles with getComputedStyles. Already have React? writeCode takes JSX or TSX (Tailwind classes too) and makes its function components into Sheet components. exportCode turns a frame back into React (tsx or jsx, inline styles or Tailwind).\n\nFor icons use insertIcon (library) or insertSvg (your own SVG markup).\n\nKeep reads small: getTreeSummary for structure, getWebDocument with rootId for one frame, getWebHTML for markup, exportDesign with path to save files.\n\nWhen the task in a design is done, call finishWork { designId } once.";
+
+#[derive(Debug)]
+pub enum ServeError {
+    Bind { addr: String, detail: String },
+    Db(sheet_db::DbError),
+}
+
+impl std::fmt::Display for ServeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServeError::Bind { addr, detail } => write!(f, "the Sheet server could not listen on {addr} ({detail}); another Sheet may be running there. Agents can keep using that one"),
+            ServeError::Db(e) => write!(f, "the Sheet server could not open its database: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ServeError {}
+
+struct Shared {
+    db_path: PathBuf,
+    presence: Presence,
+    sessions: Mutex<HashMap<String, Agent>>,
+    tools: Value,
+}
+
+impl Shared {
+    fn new(db_path: PathBuf, presence: Presence) -> Shared {
+        Shared { db_path, presence, sessions: Mutex::new(HashMap::new()), tools: serde_json::from_str(TOOLS_JSON).unwrap_or(Value::Array(Vec::new())) }
+    }
+}
+
+/// MCP over stdio: one JSON-RPC message per line in, one reply per line out. One process
+/// serves one client, so the session `initialize` opens is the process's for good.
+pub fn serve_stdio(db_path: PathBuf, presence: Presence, input: impl std::io::BufRead, mut output: impl std::io::Write) -> Result<(), ServeError> {
+    let db = Db::open(&db_path).map_err(ServeError::Db)?;
+    let shared = Shared::new(db_path, presence);
+    let mut session: Option<String> = None;
+    for line in input.lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (_, reply, opened) = mcp(&shared, &db, &line, session.clone());
+        if opened.is_some() {
+            session = opened;
+        }
+        if let Some(reply) = reply
+            && writeln!(output, "{reply}").and_then(|_| output.flush()).is_err()
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Starts the server on its own threads; returns the bound address.
+pub fn spawn(addr: &str, db_path: PathBuf, presence: Presence) -> Result<SocketAddr, ServeError> {
+    // Open once up front so a bad path fails here, not on the first request.
+    Db::open(&db_path).map_err(ServeError::Db)?;
+    let server = Server::http(addr).map_err(|e| ServeError::Bind { addr: addr.into(), detail: e.to_string() })?;
+    let bound = server.server_addr().to_ip().ok_or_else(|| ServeError::Bind { addr: addr.into(), detail: "not an IP socket".into() })?;
+    let shared = Arc::new(Shared::new(db_path, presence));
+    let server = Arc::new(server);
+    for _ in 0..4 {
+        let server = server.clone();
+        let shared = shared.clone();
+        std::thread::spawn(move || {
+            // One connection per worker: rusqlite connections are not shared across threads.
+            let db = match Db::open(&shared.db_path) {
+                Ok(db) => db,
+                Err(e) => {
+                    eprintln!("[sheet-mcp] worker could not open the database: {e}");
+                    return;
+                }
+            };
+            for request in server.incoming_requests() {
+                handle(&shared, &db, bound, request);
+            }
+        });
+    }
+    Ok(bound)
+}
+
+fn header(name: &str, value: &str) -> Option<Header> {
+    Header::from_bytes(name.as_bytes(), value.as_bytes()).ok()
+}
+
+fn respond(request: Request, status: u16, body: String, extra: Vec<Header>) {
+    // Whole bodies with a length, never chunked: screenshots run to megabytes, and every
+    // client (and the tests' plain socket reader) handles a sized body.
+    let mut response = Response::from_string(body).with_status_code(status).with_chunked_threshold(usize::MAX);
+    if let Some(h) = header("Content-Type", "application/json") {
+        response.add_header(h);
+    }
+    for h in extra {
+        response.add_header(h);
+    }
+    let _ = request.respond(response);
+}
+
+/// Only the window or a local process may call: reject browser pages on other origins.
+fn foreign_origin(request: &Request) -> bool {
+    request.headers().iter().any(|h| {
+        h.field.equiv("Origin") && {
+            let o = h.value.as_str();
+            !(o.starts_with("http://127.0.0.1") || o.starts_with("http://localhost") || o == "null" || o.starts_with("sheet://"))
+        }
+    })
+}
+
+fn handle(shared: &Shared, db: &Db, bound: SocketAddr, mut request: Request) {
+    let url = request.url().to_owned();
+    let path = url.split('?').next().unwrap_or("");
+    if foreign_origin(&request) {
+        respond(request, 403, json!({ "error": "Requests from web pages on other origins are refused." }).to_string(), Vec::new());
+        return;
+    }
+    match (request.method(), path) {
+        (Method::Get, "/ready") => respond(request, 200, json!({ "ready": true }).to_string(), Vec::new()),
+        (Method::Post, "/mcp") => {
+            let mut body = String::new();
+            if request.as_reader().take(MAX_BODY as u64 + 1).read_to_string(&mut body).is_err() || body.len() > MAX_BODY {
+                respond(request, 413, rpc_error(Value::Null, -32600, "The request body is not UTF-8 JSON under 8 MiB.").to_string(), Vec::new());
+                return;
+            }
+            let session = request.headers().iter().find(|h| h.field.equiv("Mcp-Session-Id")).map(|h| h.value.as_str().to_owned());
+            let (status, out, new_session) = mcp(shared, db, &body, session);
+            let extra = new_session.and_then(|s| header("Mcp-Session-Id", &s)).into_iter().collect();
+            match out {
+                Some(v) => respond(request, status, v.to_string(), extra),
+                None => {
+                    let mut response = Response::empty(202);
+                    for h in extra {
+                        response.add_header(h);
+                    }
+                    let _ = request.respond(response);
+                }
+            }
+        }
+        (Method::Get, "/mcp") => respond(request, 405, json!({ "error": "This server answers POST /mcp with JSON; it opens no event stream." }).to_string(), Vec::new()),
+        (Method::Delete, "/mcp") => respond(request, 200, "{}".into(), Vec::new()),
+        (Method::Get, p) if p.starts_with("/api/asset/") => {
+            serve_asset(request, db, &p["/api/asset/".len()..], false);
+        }
+        (Method::Get, p) if p.starts_with("/api/handoff/") => {
+            serve_handoff(request, shared, db, bound, &p["/api/handoff/".len()..]);
+        }
+        _ => respond(request, 404, json!({ "error": "Not found. The server answers /ready, /mcp, /api/asset/:id and /api/handoff/:token." }).to_string(), Vec::new()),
+    }
+}
+
+fn serve_handoff(request: Request, shared: &Shared, db: &Db, bound: SocketAddr, path: &str) {
+    let (token, asset) = path.split_once("/asset/").map_or((path, None), |(t, id)| (t, Some(id)));
+    let dir = shared.db_path.parent().unwrap_or(std::path::Path::new("."));
+    // Link readers use the existing key. Only creating a share should write one.
+    let claims = handoff::existing_secret(dir).and_then(|key| handoff::read(&key, token));
+    let no_store = || header("Cache-Control", "no-store").into_iter().collect();
+    let Some(claims) = claims else {
+        let body = json!({ "error": "This hand-off link is not valid or has expired. Ask for a new one." });
+        return respond(request, 404, body.to_string(), no_store());
+    };
+    if let Some(id) = asset {
+        if handoff::references_asset(db, &claims, id) {
+            return serve_asset(request, db, id, true);
+        }
+        return respond(request, 404, json!({ "error": "No such asset in this hand-off." }).to_string(), no_store());
+    }
+    match handoff::payload(db, token, &claims, &format!("http://{bound}")) {
+        Some(body) => respond(request, 200, body.to_string(), no_store()),
+        None => respond(request, 404, json!({ "error": "The handed-off design no longer exists." }).to_string(), no_store()),
+    }
+}
+
+fn serve_asset(request: Request, db: &Db, id: &str, scoped: bool) {
+    match db.asset_bytes(id) {
+        Ok(Some((media, bytes))) => {
+            let mut response = Response::from_data(bytes).with_chunked_threshold(usize::MAX);
+            for h in [
+                header("Content-Type", &media),
+                header("X-Content-Type-Options", "nosniff"),
+                header("Content-Security-Policy", "sandbox"),
+                scoped.then(|| header("Cache-Control", "no-store")).flatten(),
+            ].into_iter().flatten() {
+                response.add_header(h);
+            }
+            let _ = request.respond(response);
+        }
+        Ok(None) => respond(request, 404, json!({ "error": "No such asset." }).to_string(), Vec::new()),
+        Err(e) => respond(request, 500, json!({ "error": e.to_string() }).to_string(), Vec::new()),
+    }
+}
+
+pub use sheet_db::b64::{decode as base64_decode, encode as base64_encode};
+
+fn rpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+fn agent_for(shared: &Shared, session: Option<&str>) -> Agent {
+    let sessions = match shared.sessions.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    session.and_then(|s| sessions.get(s).cloned()).unwrap_or(Agent { session: session.unwrap_or("anonymous").to_owned(), kind: AgentKind::Other, name: "Agent".into() })
+}
+
+/// One JSON-RPC message (or batch). Returns the HTTP status, the response (none for
+/// notifications), and a new session id after `initialize`.
+fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<String>) -> (u16, Option<Value>, Option<String>) {
+    let parsed: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => return (400, Some(rpc_error(Value::Null, -32700, &format!("The body is not JSON: {e}"))), None),
+    };
+    let mut new_session = None;
+    let mut one = |msg: &Value| -> Option<Value> {
+        let id = msg.get("id").cloned();
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        let id = id?;
+        Some(match method {
+            "initialize" => {
+                let client = params.pointer("/clientInfo/name").and_then(Value::as_str).unwrap_or("agent").to_owned();
+                let sid = sheet_model::new_id("mcp");
+                let kind = AgentKind::from_client(&client);
+                let mut sessions = match shared.sessions.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                let same_kind = sessions.values().filter(|a| a.kind == kind).count();
+                let name = if same_kind == 0 { kind.label().to_owned() } else { format!("{} {}", kind.label(), same_kind + 1) };
+                sessions.insert(sid.clone(), Agent { session: sid.clone(), kind, name });
+                new_session = Some(sid);
+                let version = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("2025-06-18");
+                json!({ "jsonrpc": "2.0", "id": id, "result": {
+                    "protocolVersion": version,
+                    "capabilities": { "tools": { "listChanged": false } },
+                    "serverInfo": { "name": "sheet", "version": env!("CARGO_PKG_VERSION") },
+                    "instructions": INSTRUCTIONS,
+                } })
+            }
+            "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+            "tools/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": shared.tools } }),
+            "tools/call" => {
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                let agent = agent_for(shared, session.as_deref().or(new_session.as_deref()));
+                let ctx = tools::Ctx { db, agent: &agent, presence: &shared.presence };
+                let started = std::time::Instant::now();
+                let result = ctx.call(name, &args);
+                let mut content = match &result {
+                    Ok(v) => match v.get(tools::CONTENT_KEY).and_then(Value::as_array) {
+                        Some(blocks) => blocks.clone(),
+                        None => vec![json!({ "type": "text", "text": v.to_string() })],
+                    },
+                    Err(e) => vec![json!({ "type": "text", "text": e.0 })],
+                };
+                if let Some(design) = args.get("designId").and_then(Value::as_str)
+                    && name != "finishWork"
+                    && let Some(note) = ctx.company(design, name, &tools::touched_nodes(name, &args))
+                {
+                    content.push(json!({ "type": "text", "text": note }));
+                }
+                if started.elapsed().as_millis() > 2_000 {
+                    eprintln!("[sheet-mcp] slow tool {name} took {}ms", started.elapsed().as_millis());
+                }
+                json!({ "jsonrpc": "2.0", "id": id, "result": { "content": content, "isError": result.is_err() } })
+            }
+            "resources/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "resources": [] } }),
+            "prompts/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "prompts": [] } }),
+            _ => rpc_error(id, -32601, &format!("Method `{method}` is not supported by Sheet's MCP server.")),
+        })
+    };
+    let out = match &parsed {
+        Value::Array(batch) => {
+            let replies: Vec<Value> = batch.iter().filter_map(&mut one).collect();
+            if replies.is_empty() { None } else { Some(Value::Array(replies)) }
+        }
+        msg => one(msg),
+    };
+    (200, out, new_session)
+}
+
+#[cfg(test)]
+mod tests;

@@ -17,6 +17,11 @@ a system, build coherent sections, inspect the render, and refine.
 Inspect the callable Sheet tools before creating or mutating anything. Require:
 
 - `getWebDocument` and `applyWebTransaction` for every read and edit
+- `writeHtml` to build from HTML and CSS, `writeCode` for HTML, JSX or TSX
+  (Tailwind classes included), `setText` for copy edits
+- `getSelection` for what the person has open and selected, `getTreeSummary`
+  and `getComputedStyles` for cheap structure and style reads
+- `listComponents` to reuse components, `exportCode` to hand a frame to code
 - `getWebScreenshot` for visual verification
 - `createDesign` for a new design, `listFramePresets` / `createFrame` for
   frames, `createPage` / `listPages` for pages
@@ -165,8 +170,12 @@ When you are not alone:
 ## Follow the core loop
 
 1. **Check capability and orient.** Confirm the required tools are callable.
-   Call `listDesigns`, select the target explicitly, then `getWebDocument`.
-   Keep the returned `revision`.
+   When the request says "this", "here", "the selected" or "the current
+   design", call `getSelection` first: it names the open design, branch and
+   page and returns each selected node with its box and HTML. Otherwise call
+   `listDesigns` and select the target explicitly. Read structure with
+   `getTreeSummary` (one line per layer, with ids), and `getWebDocument` with a
+   `rootId` only when you need full node JSON. Keep the returned `revision`.
 2. **Protect the target.** Confirm Main or a branch. Carry the same `designId`
    and optional `draftId` through every call. For a broad or speculative
    redesign, prefer a new branch. Never silently switch targets.
@@ -176,17 +185,30 @@ When you are not alone:
    constraints, and required states. If the prompt is underspecified, choose a
    coherent direction and state it briefly; do not default to a generic
    dashboard.
-5. **Establish the system.** Reuse existing stylesheets, custom properties
-   (`--color-*`, `--space-*`), classes, and components. For a new design, create
-   a `theme` stylesheet with custom properties on `:root` and reusable class
-   rules before repeating values.
+5. **Establish the system: theme tokens on every design.** `listVariables`
+   and reuse what exists. For a new design (or one without tokens), call
+   `setVariables` before any screen: colours, spacing, radii, font families
+   and weights. They appear in the editor's Variables panel, where the person
+   edits them, so every colour, size and font a token covers must be written as
+   `var(--name)`, never as a raw value. For light and dark (or any other
+   theme), add a mode: `setVariables { modes: { dark: { bg: "#0b0b0c" } } }`
+   overrides existing tokens, and a frame with the attribute
+   `data-theme="dark"` shows its subtree in that mode. Build the dark screen as
+   a sibling frame with that attribute, not as copied raw values. Then add
+   reusable class rules.
 6. **Build in meaningful batches.** Start with `createFrame` on Page 1 (see
    "Page 1 starts empty"); each variant or extra screen is another `createFrame`.
-   Then one `applyWebTransaction` per coherent section inside that
-   frame: insert nodes, then stylesheet rules. Use `createPage` only when the
-   user asks for separate pages. Prefer flex/grid inside a frame; the frame
-   itself is the one absolutely positioned thing. Name layers with
-   `data-name` so the layers panel reads "Hero", not "Frame".
+   Then write one coherent section per call inside that frame with
+   `writeHtml { designId, parentId: frameId, html }`: ordinary HTML plus a
+   `<style>` block becomes editable layers and stylesheet rules in one undoable
+   step (scripts, event handlers and external stylesheets are dropped and
+   reported in `warnings`). Top-level elements written without `parentId`
+   become frames placed side by side. `replaceId` swaps one node in place.
+   Reach for `applyWebTransaction` for precise patches, moves, rule edits and
+   component operations. Use `createPage` only when the user asks for separate
+   pages. Prefer flex/grid inside a frame; the frame itself is the one
+   absolutely positioned thing. Name layers with `data-name` so the layers
+   panel reads "Hero", not "Frame".
 
 7. **Inspect after meaningful edits.** Call `getWebScreenshot`. With image
    vision, compare pixels against the brief and `design-craft.md`. Without it,
@@ -208,11 +230,12 @@ When you are not alone:
 
 ## Preserve document semantics
 
-- Send structured operations, never raw HTML strings. There is no "insert HTML"
-  operation; build `WebNode` objects. `script`, `style`, `iframe`, `link`,
-  `meta`, `object`, `embed`, `base`, and `template` tags are rejected, as are
-  `on*` attributes, `srcdoc`, and an inline `style` attribute (use the node's
-  `styles` map).
+- HTML goes in through `writeHtml`, which parses it into nodes and rules; the
+  stored model is always nodes, never an HTML string. Inside
+  `applyWebTransaction`, build `WebNode` objects: `script`, `style`, `iframe`,
+  `link`, `meta`, `object`, `embed`, `base`, and `template` tags are rejected
+  there, as are `on*` attributes, `srcdoc`, and an inline `style` attribute
+  (use the node's `styles` map).
 - A design is a set of **pages**. A page is a top-level element tagged
   `data-sheet-page="<name>"` with its own `width`, `height`, and `background`;
   everything inside it belongs to that page only. Never mix content between
@@ -230,10 +253,20 @@ When you are not alone:
 - Put per-element values in `styles`. Put shared, responsive, stateful, and
   themable rules in a stylesheet: media/container conditions and pseudo-classes
   (`:hover`, `:focus-visible`) belong in rules, not inline styles.
+- Components work like code components. Call `listComponents` before drawing
+  a button or card that may exist. Declare props with `component.setProps`:
+  `text` (a template text node), `variant` (options on a `data-<name>`
+  attribute of the root, styled by rules like `[data-size="lg"]` in the
+  component stylesheet), `boolean` (hides a target when false), `attribute`,
+  and `slot` (an element whose children each instance owns; name the main one
+  `children`). Place instances with `writeHtml` as tags:
+  `<PricingCard plan="pro" style="left:40px;top:40px">…children…</PricingCard>`,
+  or `instance.create` with `props` and `slots`. Change them with
+  `instance.setProps`, or `setText` on a text bound to a text prop.
 - Edit a component template to change every instance. Use
-  `instance.setOverride` (text, attributes, or `--custom-properties`) for a
-  deliberate per-instance difference. Patching a bound instance node directly is
-  rejected.
+  `instance.setOverride` (text, attributes, or `--custom-properties`) only for
+  a one-off difference no prop covers. Patching a bound instance node directly
+  is rejected; slot content is not bound and edits freely.
 - Use `insertIcon` and `insertShader` instead of hand-writing icon svg paths or
   shader markup; they produce validated, restylable nodes.
 - Pass a fresh transaction `id` per logical edit and reuse it only when retrying
@@ -241,15 +274,30 @@ When you are not alone:
   `expectedRevision`.
 - Treat `deleteDesign` and `closeBranch` as destructive. Obtain explicit
   confirmation, then pass `confirmed: true`. `deleteDesign` archives.
-- Keep motion restrained. The model has no `@keyframes` or `@font-face`, so
-  motion means CSS `transition` between states (`:hover`, `:focus-visible`,
-  `:active`) with a `prefers-reduced-motion` guard. Shaders are the only
-  continuously animated element. Judge the static composition first.
+- Keep motion restrained: a `transition` to a `:hover` or `:focus-visible` look,
+  or an `animation` naming `@keyframes` (raw CSS or Tailwind `animate-*`), with
+  a `prefers-reduced-motion` guard. The person presses Play in the inspector to
+  watch it on the canvas. There is no `@font-face`. Judge the static
+  composition first.
 
 ## Work efficiently
 
-- Start with `getWebDocument` once, not a chain of reads. Use `getWebHTML` or
-  `getWebCSS` when you only need markup or styles.
+- Start with `getTreeSummary` (or `getWebDocument` with a `rootId`), not a
+  chain of reads. Use `getComputedStyles` to learn why an element looks the
+  way it does, `getWebHTML` or `getWebCSS` when you only need markup or styles.
+- When the user wants code, `exportCode { rootId, format: "react" | "tailwind", language: "tsx" | "jsx" }`
+  returns a React module (typed component props in TSX); pass `path` to write a
+  file. `exportDesign { format: "html" | "tsx" | "jsx", styling: "css" | "tailwind" }`
+  does the same for whole files. Code is always generated from the canvas, so
+  canvas edits show up in the next export.
+- When the user already has React, `writeCode { code }` reads it: function
+  components used as tags (or taking destructured props) become components
+  (`{label}` text prop, `data-tone={tone}` variant from a string-union type,
+  `{flag && (…)}` boolean, `href={href}` attribute, `{children}` or
+  `{icon ?? (…)}` slot); the default export and prop-less functions become
+  frames. Tailwind `hover:`, `md:` and `dark:` utilities keep working (dark
+  follows the `data-theme="dark"` mode). Hooks, `.map` and logic are dropped
+  with warnings: write what renders.
 - Create a whole coherent section in one transaction (up to 2000 operations),
   but split very large pages by section so errors stay local.
 - Batch independent patches into one transaction; it applies fully or not at all.

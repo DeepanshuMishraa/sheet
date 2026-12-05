@@ -1,0 +1,485 @@
+//! Selectors: parsing, specificity and matching against the styled tree.
+//!
+//! The document is static in the canvas, so dynamic pseudo-classes (`:focus`, …) never match
+//! here. `:hover` matches only when the cascade is asked for one node's hover look (the
+//! inspector's transition preview). `:root`, `html` and `body` mean
+//! the document scope, as the TS renderer rewrites them to `:scope`.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct Specificity(pub u32, pub u32, pub u32);
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AttrOp {
+    Exists,
+    Equals(String),
+    Includes(String),
+    DashMatch(String),
+    Prefix(String),
+    Suffix(String),
+    Substring(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pseudo {
+    Scope,
+    FirstChild,
+    LastChild,
+    OnlyChild,
+    FirstOfType,
+    LastOfType,
+    Empty,
+    NthChild { a: i32, b: i32, from_end: bool },
+    Not(Vec<Selector>),
+    Is(Vec<Selector>),
+    Where(Vec<Selector>),
+    /// `:hover`: the hovered element and its ancestors, when the cascade names one.
+    Hover,
+    Never,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Compound {
+    pub tag: Option<String>,
+    pub id: Option<String>,
+    pub classes: Vec<String>,
+    pub attrs: Vec<(String, AttrOp)>,
+    pub pseudos: Vec<Pseudo>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Combinator {
+    Descendant,
+    Child,
+    Adjacent,
+    Sibling,
+}
+
+/// A complex selector, stored right to left: `parts[0]` is the subject.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Selector {
+    pub parts: Vec<(Compound, Option<Combinator>)>,
+    pub specificity: Specificity,
+}
+
+impl Selector {
+    /// Whether matching can change when a sibling outside the subtree is omitted.
+    pub(crate) fn uses_siblings(&self) -> bool {
+        self.parts.iter().any(|(compound, link)| {
+            matches!(link, Some(Combinator::Adjacent | Combinator::Sibling))
+                || compound.pseudos.iter().any(|pseudo| match pseudo {
+                    Pseudo::FirstChild | Pseudo::LastChild | Pseudo::OnlyChild
+                    | Pseudo::FirstOfType | Pseudo::LastOfType | Pseudo::NthChild { .. } => true,
+                    Pseudo::Not(list) | Pseudo::Is(list) | Pseudo::Where(list) => list.iter().any(Self::uses_siblings),
+                    _ => false,
+                })
+        })
+    }
+}
+
+/// What matching needs from the styled tree.
+pub trait Element: Copy {
+    fn tag(&self) -> &str;
+    fn id(&self) -> Option<&str>;
+    fn has_class(&self, class: &str) -> bool;
+    fn attr(&self, name: &str) -> Option<&str>;
+    fn parent(&self) -> Option<Self>;
+    fn prev_sibling(&self) -> Option<Self>;
+    fn next_sibling(&self) -> Option<Self>;
+    fn is_scope(&self) -> bool;
+    fn has_children(&self) -> bool;
+    /// Whether the pointer is over this element (or a descendant). A still canvas has none.
+    fn hovered(&self) -> bool {
+        false
+    }
+}
+
+pub fn parse_list(s: &str) -> Option<Vec<Selector>> {
+    let mut out = Vec::new();
+    for part in crate::tokens::split_top(s, ',') {
+        out.push(parse_complex(part)?);
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+struct Cursor<'a> {
+    s: &'a [u8],
+    src: &'a str,
+    i: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.s.get(self.i).copied()
+    }
+    fn ident(&mut self) -> Option<String> {
+        let start = self.i;
+        while let Some(c) = self.peek() {
+            if c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c >= 0x80 {
+                self.i += 1;
+            } else if c == b'\\' {
+                self.i += 2;
+            } else {
+                break;
+            }
+        }
+        if self.i == start { None } else { Some(self.src[start..self.i.min(self.src.len())].replace('\\', "")) }
+    }
+    fn skip_ws(&mut self) -> bool {
+        let start = self.i;
+        while self.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+            self.i += 1;
+        }
+        self.i > start
+    }
+    /// Text up to the matching `)`, consuming it.
+    fn parens(&mut self) -> Option<&'a str> {
+        let start = self.i;
+        let mut depth = 1;
+        while let Some(c) = self.peek() {
+            self.i += 1;
+            match c {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&self.src[start..self.i - 1]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+fn parse_complex(s: &str) -> Option<Selector> {
+    let mut c = Cursor { s: s.as_bytes(), src: s, i: 0 };
+    let mut parts: Vec<(Compound, Option<Combinator>)> = Vec::new();
+    let mut pending: Option<Combinator> = None;
+    c.skip_ws();
+    loop {
+        let compound = parse_compound(&mut c)?;
+        parts.push((compound, pending.take()));
+        let ws = c.skip_ws();
+        match c.peek() {
+            None => break,
+            Some(b'>') => {
+                c.i += 1;
+                pending = Some(Combinator::Child);
+            }
+            Some(b'+') => {
+                c.i += 1;
+                pending = Some(Combinator::Adjacent);
+            }
+            Some(b'~') => {
+                c.i += 1;
+                pending = Some(Combinator::Sibling);
+            }
+            Some(_) if ws => pending = Some(Combinator::Descendant),
+            Some(_) => return None,
+        }
+        c.skip_ws();
+    }
+    // Store right to left: each compound carries the combinator linking it to the one on its left.
+    let mut rtl = Vec::with_capacity(parts.len());
+    let n = parts.len();
+    for i in (0..n).rev() {
+        let comb = if i > 0 { parts[i].1 } else { None };
+        rtl.push((parts[i].0.clone(), comb));
+    }
+    let specificity = rtl.iter().fold(Specificity::default(), |acc, (comp, _)| add(acc, compound_specificity(comp)));
+    Some(Selector { parts: rtl, specificity })
+}
+
+fn add(a: Specificity, b: Specificity) -> Specificity {
+    Specificity(a.0 + b.0, a.1 + b.1, a.2 + b.2)
+}
+
+fn compound_specificity(c: &Compound) -> Specificity {
+    let mut s = Specificity(
+        u32::from(c.id.is_some()),
+        (c.classes.len() + c.attrs.len()) as u32,
+        u32::from(c.tag.as_deref().is_some_and(|t| t != "*")),
+    );
+    for p in &c.pseudos {
+        s = add(s, match p {
+            Pseudo::Where(_) => Specificity::default(),
+            Pseudo::Not(list) | Pseudo::Is(list) => list.iter().map(|x| x.specificity).max().unwrap_or_default(),
+            _ => Specificity(0, 1, 0),
+        });
+    }
+    s
+}
+
+fn parse_compound(c: &mut Cursor<'_>) -> Option<Compound> {
+    let mut out = Compound::default();
+    let start = c.i;
+    if c.peek() == Some(b'*') {
+        c.i += 1;
+        out.tag = Some("*".into());
+    } else if let Some(tag) = c.ident() {
+        let tag = tag.to_ascii_lowercase();
+        if tag == "html" || tag == "body" {
+            out.pseudos.push(Pseudo::Scope);
+        } else {
+            out.tag = Some(tag);
+        }
+    }
+    loop {
+        match c.peek() {
+            Some(b'#') => {
+                c.i += 1;
+                out.id = Some(c.ident()?);
+            }
+            Some(b'.') => {
+                c.i += 1;
+                out.classes.push(c.ident()?);
+            }
+            Some(b'[') => {
+                c.i += 1;
+                out.attrs.push(parse_attr(c)?);
+            }
+            Some(b':') => {
+                c.i += 1;
+                if c.peek() == Some(b':') {
+                    // Pseudo-elements draw boxes the document has no node for.
+                    return None;
+                }
+                let name = c.ident()?.to_ascii_lowercase();
+                let arg = if c.peek() == Some(b'(') {
+                    c.i += 1;
+                    Some(c.parens()?)
+                } else {
+                    None
+                };
+                out.pseudos.push(parse_pseudo(&name, arg)?);
+            }
+            _ => break,
+        }
+    }
+    if c.i == start { None } else { Some(out) }
+}
+
+fn parse_attr(c: &mut Cursor<'_>) -> Option<(String, AttrOp)> {
+    c.skip_ws();
+    let name = c.ident()?.to_ascii_lowercase();
+    c.skip_ws();
+    let op = match c.peek()? {
+        b']' => {
+            c.i += 1;
+            return Some((name, AttrOp::Exists));
+        }
+        b'=' => {
+            c.i += 1;
+            '='
+        }
+        x @ (b'~' | b'|' | b'^' | b'$' | b'*') => {
+            c.i += 2;
+            x as char
+        }
+        _ => return None,
+    };
+    c.skip_ws();
+    let value = match c.peek()? {
+        q @ (b'"' | b'\'') => {
+            c.i += 1;
+            let start = c.i;
+            while c.peek().is_some_and(|x| x != q) {
+                c.i += 1;
+            }
+            let v = c.src.get(start..c.i)?.to_owned();
+            c.i += 1;
+            v
+        }
+        _ => c.ident()?,
+    };
+    c.skip_ws();
+    // Case flags (`i`, `s`) are accepted and ignored.
+    if c.peek().is_some_and(|x| x == b'i' || x == b's') {
+        c.i += 1;
+        c.skip_ws();
+    }
+    if c.peek()? != b']' {
+        return None;
+    }
+    c.i += 1;
+    Some((name, match op {
+        '=' => AttrOp::Equals(value),
+        '~' => AttrOp::Includes(value),
+        '|' => AttrOp::DashMatch(value),
+        '^' => AttrOp::Prefix(value),
+        '$' => AttrOp::Suffix(value),
+        _ => AttrOp::Substring(value),
+    }))
+}
+
+fn parse_nth(arg: &str) -> Option<(i32, i32)> {
+    let s: String = arg.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+    let s = s.split("of").next().unwrap_or("");
+    match s {
+        "odd" => return Some((2, 1)),
+        "even" => return Some((2, 0)),
+        _ => {}
+    }
+    if let Some(n) = s.find('n') {
+        let a = match &s[..n] {
+            "" | "+" => 1,
+            "-" => -1,
+            x => x.parse().ok()?,
+        };
+        let b = if s[n + 1..].is_empty() { 0 } else { s[n + 1..].parse().ok()? };
+        Some((a, b))
+    } else {
+        Some((0, s.parse().ok()?))
+    }
+}
+
+fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<Pseudo> {
+    Some(match (name, arg) {
+        ("root" | "scope", None) => Pseudo::Scope,
+        ("first-child", None) => Pseudo::FirstChild,
+        ("last-child", None) => Pseudo::LastChild,
+        ("only-child", None) => Pseudo::OnlyChild,
+        ("first-of-type", None) => Pseudo::FirstOfType,
+        ("last-of-type", None) => Pseudo::LastOfType,
+        ("empty", None) => Pseudo::Empty,
+        ("nth-child", Some(a)) => {
+            let (a, b) = parse_nth(a)?;
+            Pseudo::NthChild { a, b, from_end: false }
+        }
+        ("nth-last-child", Some(a)) => {
+            let (a, b) = parse_nth(a)?;
+            Pseudo::NthChild { a, b, from_end: true }
+        }
+        ("not", Some(a)) => Pseudo::Not(parse_list(a)?),
+        ("is" | "matches", Some(a)) => Pseudo::Is(parse_list(a)?),
+        ("where", Some(a)) => Pseudo::Where(parse_list(a)?),
+        // Dynamic and form states: false in a still document.
+        (
+            "active" | "focus" | "focus-visible" | "focus-within" | "visited" | "target" | "checked"
+            | "disabled" | "invalid" | "placeholder-shown" | "has",
+            _,
+        ) => Pseudo::Never,
+        ("hover", None) => Pseudo::Hover,
+        ("link" | "any-link", None) => Pseudo::Is(parse_list("a[href]")?),
+        // An empty list matches everything (see `pseudo_matches`).
+        ("enabled" | "valid", None) => Pseudo::Where(Vec::new()),
+        _ => return None,
+    })
+}
+
+fn nth_matches(a: i32, b: i32, pos: i32) -> bool {
+    let (a, b, pos) = (i64::from(a), i64::from(b), i64::from(pos));
+    if a == 0 {
+        return pos == b;
+    }
+    let n = pos - b;
+    n % a == 0 && n / a >= 0
+}
+
+fn compound_matches<E: Element>(c: &Compound, e: E) -> bool {
+    if e.is_scope() {
+        // Only `:root`-style compounds (and `*`) reach the scope.
+        let scope_ok = c.pseudos.iter().any(|p| matches!(p, Pseudo::Scope)) || c.tag.as_deref() == Some("*");
+        if !scope_ok || c.id.is_some() || !c.classes.is_empty() || !c.attrs.is_empty() {
+            return false;
+        }
+        return c.pseudos.iter().all(|p| pseudo_matches(p, e));
+    }
+    if let Some(tag) = &c.tag
+        && tag != "*"
+        && !tag.eq_ignore_ascii_case(e.tag())
+    {
+        return false;
+    }
+    if let Some(id) = &c.id
+        && e.id() != Some(id.as_str())
+    {
+        return false;
+    }
+    if !c.classes.iter().all(|cl| e.has_class(cl)) {
+        return false;
+    }
+    for (name, op) in &c.attrs {
+        let Some(v) = e.attr(name) else { return false };
+        let ok = match op {
+            AttrOp::Exists => true,
+            AttrOp::Equals(x) => v == x,
+            AttrOp::Includes(x) => v.split_ascii_whitespace().any(|w| w == x),
+            AttrOp::DashMatch(x) => v == x || v.starts_with(&format!("{x}-")),
+            AttrOp::Prefix(x) => !x.is_empty() && v.starts_with(x.as_str()),
+            AttrOp::Suffix(x) => !x.is_empty() && v.ends_with(x.as_str()),
+            AttrOp::Substring(x) => !x.is_empty() && v.contains(x.as_str()),
+        };
+        if !ok {
+            return false;
+        }
+    }
+    c.pseudos.iter().all(|p| pseudo_matches(p, e))
+}
+
+fn position<E: Element>(e: E, from_end: bool, same_type: bool) -> i32 {
+    let mut n = 1;
+    let mut cur = if from_end { e.next_sibling() } else { e.prev_sibling() };
+    while let Some(s) = cur {
+        if !same_type || s.tag().eq_ignore_ascii_case(e.tag()) {
+            n += 1;
+        }
+        cur = if from_end { s.next_sibling() } else { s.prev_sibling() };
+    }
+    n
+}
+
+fn pseudo_matches<E: Element>(p: &Pseudo, e: E) -> bool {
+    match p {
+        Pseudo::Scope => e.is_scope(),
+        Pseudo::FirstChild => e.prev_sibling().is_none(),
+        Pseudo::LastChild => e.next_sibling().is_none(),
+        Pseudo::OnlyChild => e.prev_sibling().is_none() && e.next_sibling().is_none(),
+        Pseudo::FirstOfType => position(e, false, true) == 1,
+        Pseudo::LastOfType => position(e, true, true) == 1,
+        Pseudo::Empty => !e.has_children(),
+        Pseudo::NthChild { a, b, from_end } => nth_matches(*a, *b, position(e, *from_end, false)),
+        Pseudo::Not(list) => !list.iter().any(|s| matches(s, e)),
+        Pseudo::Is(list) | Pseudo::Where(list) => list.is_empty() || list.iter().any(|s| matches(s, e)),
+        Pseudo::Hover => e.hovered(),
+        Pseudo::Never => false,
+    }
+}
+
+pub fn matches<E: Element>(sel: &Selector, e: E) -> bool {
+    match_from(&sel.parts, 0, e)
+}
+
+fn match_from<E: Element>(parts: &[(Compound, Option<Combinator>)], i: usize, e: E) -> bool {
+    let (compound, comb) = &parts[i];
+    if !compound_matches(compound, e) {
+        return false;
+    }
+    let Some(comb) = comb else { return i + 1 == parts.len() };
+    let next = i + 1;
+    match comb {
+        Combinator::Child => e.parent().is_some_and(|p| match_from(parts, next, p)),
+        Combinator::Descendant => {
+            let mut cur = e.parent();
+            while let Some(p) = cur {
+                if match_from(parts, next, p) {
+                    return true;
+                }
+                cur = p.parent();
+            }
+            false
+        }
+        Combinator::Adjacent => e.prev_sibling().is_some_and(|s| match_from(parts, next, s)),
+        Combinator::Sibling => {
+            let mut cur = e.prev_sibling();
+            while let Some(s) = cur {
+                if match_from(parts, next, s) {
+                    return true;
+                }
+                cur = s.prev_sibling();
+            }
+            false
+        }
+    }
+}

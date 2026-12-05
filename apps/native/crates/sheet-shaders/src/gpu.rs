@@ -1,0 +1,231 @@
+//! One frame of a shader drawn on the GPU and read back as straight-alpha RGBA, the way Paper's
+//! `ShaderMount` draws it into a canvas: `u_time` is seconds × speed, `u_resolution` the
+//! canvas in device pixels, `u_pixelRatio` the scale it renders at.
+
+use std::collections::HashMap;
+
+use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen};
+
+use crate::glsl::{self, Block};
+use crate::{Params, Shader, Uniform};
+
+/// Paper's default cap on a shader canvas: 1920×1080 at 2×.
+pub const MAX_PIXELS: f32 = 1920.0 * 1080.0 * 4.0;
+
+#[derive(Debug)]
+pub enum RenderError {
+    /// The GLSL could not be rewritten or compiled; the box stays empty.
+    Compile { shader: String, detail: String },
+}
+
+impl std::fmt::Display for RenderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RenderError::Compile { shader, detail } => write!(f, "the {shader} shader could not be compiled ({detail}); its box draws empty, and the design is unchanged"),
+        }
+    }
+}
+
+impl std::error::Error for RenderError {}
+
+struct Program {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    block: Block,
+    noise: bool,
+}
+
+pub struct Renderer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    programs: HashMap<String, Result<Program, String>>,
+    noise: Option<(wgpu::TextureView, wgpu::Sampler, f32)>,
+}
+
+/// A frame's pixels: straight-alpha sRGB RGBA, row by row.
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl Renderer {
+    pub fn new(gpu: &Gpu) -> Renderer {
+        Renderer { device: gpu.device.clone(), queue: gpu.queue.clone(), programs: HashMap::new(), noise: None }
+    }
+
+    fn noise(&mut self) -> &(wgpu::TextureView, wgpu::Sampler, f32) {
+        let (device, queue) = (&self.device, &self.queue);
+        self.noise.get_or_insert_with(|| {
+            let img = image::load_from_memory(include_bytes!("../data/noise.png")).map(|i| i.to_rgba8()).unwrap_or_else(|_| image::RgbaImage::new(1, 1));
+            let (w, h) = img.dimensions();
+            let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("paper noise"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                img.as_raw(),
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: Some(h) },
+                size,
+            );
+            // As Paper sets it: clamped at the edges, linear both ways.
+            let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("paper noise"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            });
+            (tex.create_view(&Default::default()), sampler, w as f32 / h.max(1) as f32)
+        })
+    }
+
+    fn compile(device: &wgpu::Device, shader: &Shader) -> Result<Program, String> {
+        let r = glsl::rewrite(crate::vertex_source(), &shader.fragment).map_err(|e| e.to_string())?;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let vs_src = to_wgsl(&r.vertex, naga::ShaderStage::Vertex).map_err(|e| format!("vertex: {e}"))?;
+        let fs_src = to_wgsl(&r.fragment, naga::ShaderStage::Fragment)?;
+        let stage = |src: String, label: &str| device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.into()) });
+        let vs = stage(vs_src, "paper vertex");
+        let fs = stage(fs_src, &shader.name);
+        let mut entries = vec![wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        }];
+        if r.samples_noise {
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                count: None,
+            });
+            entries.push(wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None });
+        }
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("paper uniforms"), entries: &entries });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("paper"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(&shader.name),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState { module: &vs, entry_point: Some("main"), compilation_options: Default::default(), buffers: &[] },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &fs,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: OFFSCREEN_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        if let Some(e) = pollster_block(scope.pop()) {
+            return Err(e.to_string());
+        }
+        Ok(Program { pipeline, layout, block: r.block, noise: r.samples_noise })
+    }
+
+    /// Draws `shader` with `params` into a box of `size` CSS px at `scale` device pixels per px
+    /// (lowered to stay within [`MAX_PIXELS`]), `seconds` into its animation.
+    pub fn render(&mut self, shader: &Shader, params: &Params, size: (f32, f32), scale: f32, seconds: f32) -> Result<Frame, RenderError> {
+        let mut scale = scale.max(0.25);
+        let (w, h) = (size.0.max(1.0), size.1.max(1.0));
+        if w * h * scale * scale > MAX_PIXELS {
+            scale = (MAX_PIXELS / (w * h)).sqrt();
+        }
+        let (pw, ph) = (((w * scale).round() as u32).clamp(1, 8192), ((h * scale).round() as u32).clamp(1, 8192));
+        let noise_aspect = if shader.noise { self.noise().2 } else { 1.0 };
+        let device = self.device.clone();
+        let program = self.programs.entry(shader.name.clone()).or_insert_with(|| Self::compile(&device, shader));
+        let program = program.as_ref().map_err(|e| RenderError::Compile { shader: shader.name.clone(), detail: e.clone() })?;
+
+        let mut values = shader.uniforms(params);
+        values.insert("u_time".into(), Uniform::Float(seconds * params.number("speed") as f32));
+        values.insert("u_resolution".into(), Uniform::Vec2([pw as f32, ph as f32]));
+        values.insert("u_pixelRatio".into(), Uniform::Float(scale));
+        values.insert("u_noiseTextureAspectRatio".into(), Uniform::Float(noise_aspect));
+        let bytes = glsl::pack(&program.block, &values);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("paper uniforms"), size: bytes.len() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        self.queue.write_buffer(&buffer, 0, &bytes);
+        let (layout, pipeline, uses_noise) = (program.layout.clone(), program.pipeline.clone(), program.noise);
+        let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }];
+        if uses_noise {
+            self.noise();
+        }
+        if let Some((view, sampler, _)) = self.noise.as_ref().filter(|_| uses_noise) {
+            entries.push(wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(view) });
+            entries.push(wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) });
+        }
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("paper"), layout: &layout, entries: &entries });
+        let target = Offscreen::new(&self.device, pw, ph);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("paper shader"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.draw(0..6, 0..1);
+        }
+        target.copy(&mut encoder);
+        self.queue.submit([encoder.finish()]);
+        let mut rgba = target.read(&self.device);
+        unpremultiply(&mut rgba);
+        Ok(Frame { width: pw, height: ph, rgba })
+    }
+}
+
+/// GLSL 4.50 → WGSL through naga, since Rune's Metal backend takes WGSL alone.
+pub fn to_wgsl(glsl: &str, stage: naga::ShaderStage) -> Result<String, String> {
+    let module = naga::front::glsl::Frontend::default()
+        .parse(&naga::front::glsl::Options::from(stage), glsl)
+        .map_err(|e| e.emit_to_string(glsl))?;
+    let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+        .validate(&module)
+        .map_err(|e| e.emit_to_string(glsl))?;
+    naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty()).map_err(|e| e.to_string())
+}
+
+/// Paper draws into a premultiplied canvas; Rune's pixels are straight alpha.
+fn unpremultiply(rgba: &mut [u8]) {
+    for p in rgba.as_chunks_mut::<4>().0 {
+        let a = p[3] as u32;
+        if a > 0 && a < 255 {
+            for c in &mut p[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+}
+
+/// Waits on a future that wgpu resolves synchronously on native backends.
+fn pollster_block<F: std::future::Future>(f: F) -> F::Output {
+    use std::task::{Context, Poll, Waker};
+    let mut f = std::pin::pin!(f);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return v;
+        }
+        std::thread::yield_now();
+    }
+}

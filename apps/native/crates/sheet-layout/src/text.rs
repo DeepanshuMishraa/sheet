@@ -1,0 +1,345 @@
+//! Inline content as one paragraph: text with styled byte ranges, ready for a shaper.
+
+use sheet_css::color::Rgba;
+use sheet_css::style::{ComputedStyle, TextAlign, TextTransform, WhiteSpace};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextBase {
+    pub size: f32,
+    pub weight: f32,
+    pub family: String,
+    pub line_height: f32,
+    pub letter_spacing: f32,
+    pub italic: bool,
+    pub color: Rgba,
+}
+
+impl TextBase {
+    pub fn from_style(s: &ComputedStyle) -> TextBase {
+        TextBase {
+            size: s.font_size,
+            weight: s.font_weight,
+            family: s.font_family.clone(),
+            line_height: s.line_height_px(),
+            letter_spacing: s.letter_spacing,
+            italic: s.italic,
+            color: s.color,
+        }
+    }
+}
+
+/// A byte range styled unlike the paragraph's base.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct TextSpan {
+    pub start: usize,
+    pub end: usize,
+    pub size: Option<f32>,
+    pub weight: Option<f32>,
+    pub color: Option<Rgba>,
+    pub italic: bool,
+    pub underline: Option<Rgba>,
+    pub background: Option<Rgba>,
+    pub mono: bool,
+    /// The node the range came from, for hit testing text back to its layer.
+    pub node: Option<String>,
+}
+
+/// An inline element drawn as a box around its text: a badge, a chip, `<code>` with padding.
+/// Horizontal padding takes room in the line, as CSS gives it; vertical padding and margins
+/// take none and are not drawn, so the box is as tall as the text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InlineBox {
+    pub start: usize,
+    pub end: usize,
+    pub pad_left: f32,
+    pub pad_right: f32,
+    pub background: Option<Rgba>,
+    /// The left border's colour and width, drawn on every side.
+    pub border: Option<(Rgba, f32)>,
+    /// Corner radii: top-left, top-right, bottom-right, bottom-left.
+    pub radius: [f32; 4],
+    pub node: Option<String>,
+}
+
+impl InlineBox {
+    /// The box an inline element's style draws, or `None` when it draws none (no padding,
+    /// border or rounded background), so plain `<b>` and `<em>` stay plain spans.
+    pub fn from_style(s: &ComputedStyle) -> Option<InlineBox> {
+        let px = |l: &sheet_css::Length| l.fixed().unwrap_or(0.0).max(0.0);
+        let (pad_left, pad_right) = (px(&s.padding.left), px(&s.padding.right));
+        let border = (s.border.left.width > 0.0 && s.border.left.style != sheet_css::style::BorderStyle::None && s.border.left.color.is_visible()).then_some((s.border.left.color, s.border.left.width));
+        let radius = s.radius.map(|r| px(&r));
+        let background = s.background_color.is_visible().then_some(s.background_color);
+        let rounded = background.is_some() && radius.iter().any(|r| *r > 0.0);
+        (pad_left > 0.0 || pad_right > 0.0 || border.is_some() || rounded).then_some(InlineBox { start: 0, end: 0, pad_left, pad_right, background, border, radius, node: None })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextRun {
+    pub text: String,
+    pub base: TextBase,
+    pub spans: Vec<TextSpan>,
+    /// Boxed inline elements, by byte range. Nested elements may overlap until shaping.
+    pub boxes: Vec<InlineBox>,
+    pub align: TextAlign,
+    pub wrap: bool,
+    pub ellipsis: bool,
+    pub line_clamp: Option<u32>,
+    pub underline: bool,
+    pub line_through: bool,
+}
+
+impl TextRun {
+    pub fn is_blank(&self) -> bool {
+        self.text.trim().is_empty()
+    }
+}
+
+pub fn transform(text: &str, t: TextTransform) -> String {
+    match t {
+        TextTransform::None => text.to_owned(),
+        TextTransform::Upper => text.to_uppercase(),
+        TextTransform::Lower => text.to_lowercase(),
+        TextTransform::Capitalize => {
+            let mut out = String::with_capacity(text.len());
+            let mut start = true;
+            for c in text.chars() {
+                if start && c.is_alphabetic() {
+                    out.extend(c.to_uppercase());
+                    start = false;
+                } else {
+                    out.push(c);
+                    if c.is_whitespace() {
+                        start = true;
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Builds a paragraph piece by piece, collapsing white space across pieces as CSS does.
+pub struct RunBuilder {
+    run: TextRun,
+    pending_space: bool,
+    base_style: ComputedStyle,
+}
+
+fn is_mono(family: &str) -> bool {
+    let f = family.to_ascii_lowercase();
+    f.starts_with("monospace") || f.starts_with("ui-monospace") || f.contains("mono\"") || f.contains("mono'") || f.contains("courier") || f.contains("menlo")
+}
+
+impl RunBuilder {
+    pub fn new(container: &ComputedStyle) -> RunBuilder {
+        RunBuilder {
+            run: TextRun {
+                text: String::new(),
+                base: TextBase::from_style(container),
+                spans: Vec::new(),
+                boxes: Vec::new(),
+                align: container.text_align,
+                wrap: !matches!(container.white_space, WhiteSpace::NoWrap | WhiteSpace::Pre),
+                ellipsis: container.text_overflow_ellipsis,
+                line_clamp: container.line_clamp,
+                underline: container.underline,
+                line_through: container.line_through,
+            },
+            pending_space: false,
+            base_style: container.clone(),
+        }
+    }
+
+    /// Appends `text` as styled by `style` (the text's parent element), from `node`.
+    pub fn push(&mut self, text: &str, style: &ComputedStyle, node: Option<&str>) {
+        let text = transform(text, style.text_transform);
+        let start = self.run.text.len();
+        match style.white_space {
+            WhiteSpace::Pre | WhiteSpace::PreWrap => {
+                if self.pending_space {
+                    self.run.text.push(' ');
+                    self.pending_space = false;
+                }
+                self.run.text.push_str(&text);
+            }
+            ws => {
+                let keep_newlines = ws == WhiteSpace::PreLine;
+                for c in text.chars() {
+                    if keep_newlines && c == '\n' {
+                        self.pending_space = false;
+                        self.run.text.push('\n');
+                    } else if c.is_whitespace() {
+                        if !self.run.text.is_empty() && !self.run.text.ends_with('\n') {
+                            self.pending_space = true;
+                        }
+                    } else {
+                        if self.pending_space {
+                            self.run.text.push(' ');
+                            self.pending_space = false;
+                        }
+                        self.run.text.push(c);
+                    }
+                }
+            }
+        }
+        let end = self.run.text.len();
+        if end > start {
+            self.span(start, end, style, node);
+        }
+    }
+
+    /// Where an inline element's text starts; pass it to [`RunBuilder::close_box`].
+    pub fn open_box(&self) -> usize {
+        self.run.text.len()
+    }
+
+    /// Ends the inline element opened at `start`, boxed as `boxed` says. A space collapsed in
+    /// from before the element is outside its box, as a browser draws it. Nested boxes keep
+    /// their own padding, and outer backgrounds paint before inner ones.
+    pub fn close_box(&mut self, start: usize, mut boxed: InlineBox, node: Option<&str>) {
+        let mut start = start;
+        if self.run.text[start..].starts_with(' ') {
+            start += 1;
+        }
+        let end = self.run.text.len();
+        if end <= start {
+            return;
+        }
+        // The box paints the element's background; its text needs no highlight as well.
+        for s in &mut self.run.spans {
+            // A span can begin one byte early, at the collapsed space the box leaves out.
+            if s.start < end && s.end > start && s.node.as_deref() == node {
+                s.background = None;
+            }
+        }
+        boxed.start = start;
+        boxed.end = end;
+        boxed.node = node.map(str::to_owned);
+        let at = self.run.boxes.partition_point(|b| b.start < start);
+        self.run.boxes.insert(at, boxed);
+    }
+
+    /// A forced break (`<br>`).
+    pub fn line_break(&mut self) {
+        self.pending_space = false;
+        self.run.text.push('\n');
+    }
+
+    fn span(&mut self, start: usize, end: usize, s: &ComputedStyle, node: Option<&str>) {
+        let b = &self.base_style;
+        let mut span = TextSpan { start, end, node: node.map(str::to_owned), ..Default::default() };
+        let mut differs = node.is_some();
+        if (s.font_size - b.font_size).abs() > 0.01 {
+            span.size = Some(s.font_size);
+            differs = true;
+        }
+        if (s.font_weight - b.font_weight).abs() > 0.5 {
+            span.weight = Some(s.font_weight);
+            differs = true;
+        }
+        if s.color != b.color {
+            span.color = Some(s.color);
+            differs = true;
+        }
+        if s.italic != b.italic {
+            span.italic = s.italic;
+            differs = true;
+        }
+        if s.underline && !b.underline {
+            span.underline = Some(s.color);
+            differs = true;
+        }
+        if s.background_color.is_visible() {
+            span.background = Some(s.background_color);
+            differs = true;
+        }
+        if s.font_family != b.font_family && is_mono(&s.font_family) && !is_mono(&b.font_family) {
+            span.mono = true;
+            differs = true;
+        }
+        if differs {
+            self.run.spans.push(span);
+        }
+    }
+
+    pub fn finish(mut self) -> TextRun {
+        // Trailing collapsible space hangs and takes no room.
+        self.pending_space = false;
+        if !matches!(self.base_style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap) {
+            while self.run.text.ends_with(' ') {
+                self.run.text.pop();
+            }
+            let len = self.run.text.len();
+            for s in &mut self.run.spans {
+                s.end = s.end.min(len);
+                s.start = s.start.min(s.end);
+            }
+            self.run.spans.retain(|s| s.end > s.start);
+            for b in &mut self.run.boxes {
+                b.end = b.end.min(len);
+                b.start = b.start.min(b.end);
+            }
+            self.run.boxes.retain(|b| b.end > b.start);
+        }
+        self.run
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collapses_white_space_across_pieces() {
+        let base = ComputedStyle::root();
+        let mut bold = base.inherit();
+        bold.font_weight = 700.0;
+        let mut b = RunBuilder::new(&base);
+        b.push("  Hello  \n ", &base, None);
+        b.push(" world", &bold, Some("b"));
+        b.push("!  ", &base, None);
+        let run = b.finish();
+        assert_eq!(run.text, "Hello world!");
+        assert_eq!(run.spans.len(), 1);
+        assert_eq!(&run.text[run.spans[0].start..run.spans[0].end], " world");
+        assert_eq!(run.spans[0].weight, Some(700.0));
+    }
+
+    #[test]
+    fn a_padded_inline_element_boxes_its_own_text_and_not_the_space_before_it() {
+        let base = ComputedStyle::root();
+        let plain_bold = {
+            let mut s = base.inherit();
+            s.font_weight = 700.0;
+            s
+        };
+        assert_eq!(InlineBox::from_style(&plain_bold), None, "a plain <b> stays a span");
+        let mut chip = base.inherit();
+        chip.padding.left = sheet_css::Length::px(6.0);
+        chip.padding.right = sheet_css::Length::px(6.0);
+        chip.background_color = Rgba::rgb8(230, 230, 230);
+        chip.radius = [sheet_css::Length::px(9.0); 4];
+        let Some(boxed) = InlineBox::from_style(&chip) else { panic!("padding makes a box") };
+
+        let mut b = RunBuilder::new(&base);
+        b.push("Status ", &base, None);
+        let start = b.open_box();
+        b.push("Live", &chip, Some("chip"));
+        b.close_box(start, boxed, Some("chip"));
+        b.push(" now", &base, None);
+        let run = b.finish();
+        assert_eq!(run.boxes.len(), 1);
+        let bx = &run.boxes[0];
+        assert_eq!(&run.text[bx.start..bx.end], "Live", "the collapsed space stays outside the box");
+        assert_eq!((bx.pad_left, bx.pad_right, bx.radius[0]), (6.0, 6.0, 9.0));
+        assert!(run.spans.iter().all(|s| s.background.is_none()), "the box paints the background, not a highlight");
+    }
+
+    #[test]
+    fn transforms_case() {
+        assert_eq!(transform("hello there", TextTransform::Capitalize), "Hello There");
+        assert_eq!(transform("ab", TextTransform::Upper), "AB");
+    }
+}

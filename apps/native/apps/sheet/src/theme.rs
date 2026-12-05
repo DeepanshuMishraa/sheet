@@ -1,0 +1,320 @@
+//! Sheet's palette, light and dark, as Rune colours. Dark: #1C1C1C ground, #E5E5E5 text,
+//! #A1A1A1 subtle text.
+
+use rune::Color;
+use rune::TextStyle;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Theme {
+    pub dark: bool,
+    pub canvas: Color,
+    pub dot: Color,
+    pub ink: Color,
+    pub accent: Color,
+    pub accent_fg: Color,
+    pub background: Color,
+    pub surface: Color,
+    pub surface_2: Color,
+    pub well: Color,
+    pub secondary: Color,
+    pub muted_fg: Color,
+    pub hover: Color,
+    pub border: Color,
+    pub line: Color,
+    pub edge: Color,
+    pub input: Color,
+    pub destructive: Color,
+    pub selection: Color,
+    /// Components and their instances: layer rows, canvas outlines, the component panel.
+    pub component: Color,
+    /// The tint laid over the window's vibrancy (macOS sidebar material), or the solid colour
+    /// where there is none.
+    pub vibrancy: Color,
+    /// The raised content card the canvas and lists sit in.
+    pub card: Color,
+    /// Floating chrome over the canvas: toolbars, popovers, toasts.
+    pub float: Color,
+    pub shadow: Color,
+    pub success: Color,
+    /// Input wells: a soft tint with no outline, so forms read as one calm surface.
+    pub field: Color,
+    /// The well's edge: transparent at rest (kept so wells keep their shape on focus).
+    pub field_edge: Color,
+    /// How much of the macOS material shows through `vibrant` panels (Settings › Vibrancy).
+    pub glass: f32,
+}
+
+fn hex(s: &str) -> Color {
+    rune::color::hex(s).unwrap_or(Color::BLACK)
+}
+
+impl Theme {
+    pub fn light() -> Theme {
+        Theme {
+            dark: false,
+            canvas: hex("#efefed"),
+            dot: hex("#d9d9d5"),
+            ink: hex("#171717"),
+            accent: hex("#171717"),
+            accent_fg: hex("#ffffff"),
+            background: hex("#f3f3f2"),
+            surface: hex("#ffffff"),
+            surface_2: hex("#f7f7f6"),
+            well: hex("#efefee"),
+            secondary: hex("#ececea"),
+            muted_fg: hex("#6f6f6c"),
+            hover: hex("#171717").alpha(0.045),
+            border: hex("#e5e5e3"),
+            line: hex("#e8e8e6"),
+            edge: hex("#171717").alpha(0.08),
+            input: hex("#dcdcd9"),
+            destructive: hex("#dc2626"),
+            selection: hex("#2563eb"),
+            component: hex("#a33ee0"),
+            vibrancy: hex("#f3f3f2").alpha(0.55),
+            card: hex("#ffffff"),
+            float: hex("#ffffff"),
+            shadow: Color::BLACK.alpha(0.08),
+            success: hex("#16a34a"),
+            field: hex("#171717").alpha(0.045),
+            field_edge: Color::TRANSPARENT,
+            glass: 1.0,
+        }
+    }
+
+    pub fn dark() -> Theme {
+        Theme {
+            dark: true,
+            canvas: hex("#141414"),
+            dot: hex("#262626"),
+            ink: hex("#e5e5e5"),
+            accent: hex("#e5e5e5"),
+            accent_fg: hex("#1c1c1c"),
+            background: hex("#1c1c1c"),
+            surface: hex("#212121"),
+            surface_2: hex("#272727"),
+            well: hex("#181818"),
+            secondary: hex("#262626"),
+            muted_fg: hex("#a1a1a1"),
+            hover: Color::WHITE.alpha(0.06),
+            border: hex("#2e2e2e"),
+            line: hex("#2a2a2a"),
+            edge: Color::WHITE.alpha(0.08),
+            input: hex("#363636"),
+            destructive: hex("#f87171"),
+            selection: hex("#4d8dff"),
+            component: hex("#c77dff"),
+            vibrancy: hex("#1c1c1c").alpha(0.7),
+            card: hex("#212121"),
+            float: hex("#262626"),
+            shadow: Color::BLACK.alpha(0.4),
+            success: hex("#4ade80"),
+            field: Color::WHITE.alpha(0.06),
+            field_edge: Color::TRANSPARENT,
+            glass: 1.0,
+        }
+    }
+
+    pub fn of(dark: bool) -> Theme {
+        if dark { Theme::dark() } else { Theme::light() }
+    }
+
+    /// The palette with `accent` spent on selection, focus and whatever is live.
+    pub fn with_accent(mut self, accent: Accent) -> Theme {
+        let (light, dark, dark_ink) = accent.colors();
+        self.accent = hex(if self.dark { dark } else { light });
+        self.accent_fg = if self.dark { hex(dark_ink) } else { Color::WHITE };
+        if accent != Accent::Mono {
+            self.selection = self.accent;
+        }
+        self
+    }
+
+    /// The palette with `glass` (0 solid, 1 the material alone) for `vibrant` panels.
+    pub fn with_glass(mut self, glass: f32) -> Theme {
+        self.glass = glass.clamp(0.0, 1.0);
+        self
+    }
+}
+
+/// Tooltips: a small raised chip in the float colour with an edge, a top highlight and a
+/// soft two-layer shadow. They show almost at once, and at once along a toolbar.
+pub fn help_look(t: &Theme) -> rune::HelpLook {
+    rune::HelpLook::system(t.dark)
+        .fill(t.float)
+        .ink(t.ink)
+        .ring(1.0, t.edge)
+        .radius(8.0)
+        .padding(8.0, 5.0)
+        .font(ty::SM)
+        .gap(8.0)
+        .delay(0.15)
+        .skip_delay(0.8)
+        .fade(0.08, 0.05, 0.97)
+        .keycaps(t.well, t.muted_fg, ty::MONO_XS, false)
+        .shadows(elevation(t))
+}
+
+/// The lift every floating surface shares: a light catching the top edge, a tight contact
+/// shadow and a wide ambient one.
+pub fn elevation(t: &Theme) -> [rune::Shadow; 3] {
+    let highlight = if t.dark { Color::WHITE.alpha(0.06) } else { Color::WHITE.alpha(0.7) };
+    [
+        rune::Shadow { x: 0.0, y: 1.0, blur: 0.0, spread: 0.0, color: highlight, inset: true },
+        rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: t.shadow, inset: false },
+        rune::Shadow { x: 0.0, y: 10.0, blur: 28.0, spread: -8.0, color: t.shadow.alpha(if t.dark { 0.55 } else { 0.16 }), inset: false },
+    ]
+}
+
+/// Floating chrome over Sheet's own content. On macOS it is liquid glass (a refracting rune-fx
+/// lens, see `lens.rs`) added as `e`'s first child, so call this before adding `e`'s content;
+/// `radius` is `e`'s corner radius. Elsewhere it is the frosted slab below.
+pub fn glass(t: &Theme, e: rune::El, radius: f32, g: crate::lens::Glass) -> rune::El {
+    if crate::lens::ON {
+        // Only the far, soft lift: a near shadow would refract into the rim as a grey ring.
+        return e.box_shadow(elevation(t)[2]).child(crate::lens::glass_layer(g, radius));
+    }
+    frosted(t, e)
+}
+
+/// The frosted slab other platforms use for floating chrome: the backdrop blurred through a
+/// translucent float tint, edged by a hairline and lit along the top.
+pub fn frosted(t: &Theme, e: rune::El) -> rune::El {
+    let [_, contact, ambient] = elevation(t);
+    // Liquid glass: brighter where light enters at the top, clearer below; a bright specular
+    // rim along the top edge, a faint one along the bottom (light leaving the slab), a
+    // hairline edge, and the lift.
+    let (top, bottom) = if t.dark { (t.float.mix(Color::WHITE, 0.10).alpha(0.70), t.float.alpha(0.58)) } else { (Color::WHITE.alpha(0.82), Color::WHITE.alpha(0.58)) };
+    e.fill(bottom)
+        .gradient(top, bottom)
+        .backdrop_blur(22.0)
+        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: if t.dark { Color::WHITE.alpha(0.09) } else { Color::BLACK.alpha(0.07) }, inset: false })
+        .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 0.0, spread: 0.0, color: Color::WHITE.alpha(if t.dark { 0.22 } else { 0.95 }), inset: true })
+        .box_shadow(rune::Shadow { x: 0.0, y: -1.0, blur: 0.0, spread: 0.0, color: Color::WHITE.alpha(if t.dark { 0.06 } else { 0.5 }), inset: true })
+        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 6.0, spread: 0.0, color: Color::WHITE.alpha(if t.dark { 0.05 } else { 0.35 }), inset: true })
+        .box_shadow(contact)
+        .box_shadow(ambient)
+}
+
+/// A glossy, shiny slab in `base`: a lit gradient, a bright specular line along the top, a
+/// darker lip along the bottom, a crisp darker edge and a soft drop in its own hue. Primary
+/// actions and active tools wear it.
+pub fn gloss(t: &Theme, base: Color, e: rune::El) -> rune::El {
+    e.fill(base)
+        .gradient(base.mix(Color::WHITE, 0.24), base.mix(Color::BLACK, 0.06))
+        .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 0.0, spread: 0.0, color: Color::WHITE.alpha(0.42), inset: true })
+        .box_shadow(rune::Shadow { x: 0.0, y: -1.0, blur: 0.0, spread: 0.0, color: Color::BLACK.alpha(0.14), inset: true })
+        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: base.mix(Color::BLACK, 0.35).alpha(if t.dark { 0.9 } else { 0.7 }), inset: false })
+        .box_shadow(rune::Shadow { x: 0.0, y: 2.0, blur: 6.0, spread: -1.0, color: base.mix(Color::BLACK, 0.3).alpha(0.45), inset: false })
+}
+
+/// A panel floating over the window as a glass island: native Liquid Glass on macOS
+/// (`NSGlassEffectView`, the desktop shows through, as Finder's sidebar), a translucent card
+/// with a lit rim elsewhere and in headless snapshots.
+pub fn island(t: &Theme, e: rune::El) -> rune::El {
+    let [_, contact, _] = elevation(t);
+    let e = e.radius(18.0).continuous_corners().clip_rounded(18.0)
+        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: if t.dark { Color::WHITE.alpha(0.07) } else { Color::BLACK.alpha(0.06) }, inset: false })
+        .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 0.0, spread: 0.0, color: Color::WHITE.alpha(if t.dark { 0.10 } else { 0.9 }), inset: true })
+        .box_shadow(contact)
+        .box_shadow(rune::Shadow { x: 0.0, y: 8.0, blur: 24.0, spread: -10.0, color: Color::BLACK.alpha(if t.dark { 0.5 } else { 0.14 }), inset: false });
+    let tint = if t.dark { Color::WHITE.alpha(0.045) } else { Color::WHITE.alpha(0.72) };
+    if cfg!(target_os = "macos") { e.fill(tint).system_material(rune::SystemMaterial::Glass) } else { e.fill(tint) }
+}
+
+/// The accent hues on offer, as `@sheet/shell/lib/accent` has them. Mono is the default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Accent {
+    #[default]
+    Mono,
+    Orange,
+    Blue,
+    Violet,
+    Green,
+    Pink,
+    Teal,
+}
+
+impl Accent {
+    pub const ALL: [Accent; 7] = [Accent::Mono, Accent::Orange, Accent::Blue, Accent::Violet, Accent::Green, Accent::Pink, Accent::Teal];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Accent::Mono => "mono",
+            Accent::Orange => "orange",
+            Accent::Blue => "blue",
+            Accent::Violet => "violet",
+            Accent::Green => "green",
+            Accent::Pink => "pink",
+            Accent::Teal => "teal",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<Accent> {
+        Accent::ALL.into_iter().find(|a| a.id() == id)
+    }
+
+    /// Light fill, dark fill, and the ink that reads on the dark fill.
+    fn colors(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Accent::Mono => ("#171717", "#e5e5e5", "#1c1c1c"),
+            Accent::Orange => ("#f0541a", "#ff6a2b", "#ffffff"),
+            Accent::Blue => ("#2563eb", "#4d8dff", "#ffffff"),
+            Accent::Violet => ("#7c3aed", "#9a77ff", "#ffffff"),
+            Accent::Green => ("#0f9d58", "#1fb86b", "#ffffff"),
+            Accent::Pink => ("#db2777", "#f0549b", "#ffffff"),
+            Accent::Teal => ("#0d8f86", "#14a89d", "#ffffff"),
+        }
+    }
+
+    /// The swatch shown in Settings.
+    pub fn swatch(self, dark: bool) -> Color {
+        let (l, d, _) = self.colors();
+        hex(if dark { d } else { l })
+    }
+}
+
+/// The interface type scale: Geist at -0.15 pt tracking, and Geist Mono where text is code
+/// or a key (CSS values, shortcuts, sizes).
+pub mod ty {
+    use super::TextStyle;
+    use rune::Family;
+    const UI: Family = Family::Named("Geist, SF Pro Text, Helvetica Neue");
+    const CODE: Family = Family::Named("Geist Mono, SF Mono, Menlo");
+    const TRACK: f32 = -0.15;
+    pub const XS: TextStyle = TextStyle::new(11.0, 400.0).family(UI).tracking(TRACK);
+    pub const SM: TextStyle = TextStyle::new(12.0, 400.0).family(UI).tracking(TRACK);
+    pub const MEDIUM: TextStyle = TextStyle::new(13.0, 500.0).family(UI).tracking(TRACK);
+    /// Section captions ("Layers", "Pages"): small and quiet, so content leads.
+    pub const LABEL: TextStyle = TextStyle::new(11.0, 550.0).family(UI).tracking(0.0);
+    pub const TITLE: TextStyle = TextStyle::new(17.0, 600.0).family(UI).tracking(-0.3);
+    /// A screen's one headline (the file browser's "Recent").
+    pub const HEADING: TextStyle = TextStyle::new(24.0, 600.0).family(UI).tracking(-0.6);
+    pub const MONO_XS: TextStyle = TextStyle::new(11.0, 400.0).family(CODE).tracking(TRACK);
+    pub const MONO_SM: TextStyle = TextStyle::new(12.0, 400.0).family(CODE).tracking(TRACK);
+}
+
+/// Motion, after Emil Kowalski's rules: ease-out for what enters, under 300 ms, a 0.97 press,
+/// nothing on keyboard actions or on what people do hundreds of times an hour (selection,
+/// hover outlines, typing). Rune turns these off under Reduce Motion.
+pub mod mo {
+    use rune::{Curve, Easing, Spring};
+    // Everything else lands at once: the window root sets `instant_changes`, so layout,
+    // text and mounts never spring or fade on their own. Only menus, dialogs and toasts opt
+    // back in (`animated_changes`) for their short entrance and exit.
+    /// Strong ease-out (`cubic-bezier(0.23, 1, 0.32, 1)`): fast start, gentle landing.
+    pub const OUT: Easing = Easing::cubic(0.23, 1.0, 0.32, 1.0);
+    /// Hover and pressed fills: quick enough to feel immediate.
+    pub const HOVER: Spring = Spring::new(0.14, 0.0);
+    /// Popovers, menus and dialogs coming in, and going out faster than they came.
+    pub const ENTER: Curve = Curve::tween(0.2, OUT);
+    pub const EXIT: Curve = Curve::tween(0.13, Easing::EASE_IN);
+    /// Dialogs: a short fade and nothing else, so opening one never feels like a wait.
+    pub const FADE_IN: Curve = Curve::tween(0.12, OUT);
+    pub const FADE_OUT: Curve = Curve::tween(0.08, Easing::EASE_IN);
+    /// Menus: quicker than a popover, so a pick never waits on the panel.
+    pub const MENU_IN: Curve = Curve::tween(0.12, OUT);
+    pub const MENU_OUT: Curve = Curve::tween(0.07, Easing::EASE_IN);
+    /// A pressed button's scale.
+    pub const PRESS: f32 = 0.97;
+}

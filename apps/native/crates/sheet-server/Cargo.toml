@@ -1,0 +1,28 @@
+[package]
+name = "sheet-server"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+sheet-model = { workspace = true }
+sheet-db = { workspace = true }
+sheet-icons = { workspace = true }
+sheet-shaders = { workspace = true }
+sheet-render = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tiny_http = "0.12"
+hmac = "0.12"
+sha2 = "0.10"
+getrandom = "0.2"
+tempfile = "3"
+sheet-css.workspace = true
+sheet-layout.workspace = true
+
+[[bin]]
+name = "sheet-mcp"
+path = "src/main.rs"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }

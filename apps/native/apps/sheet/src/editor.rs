@@ -1,0 +1,4912 @@
+//! An open design: its document, layout, selection, camera and history.
+
+use std::collections::{BTreeMap, HashSet};
+use std::rc::Rc;
+
+use rune::{Live, TextEdit};
+use crate::motion::Motion;
+use sheet_css::StyledTree;
+use sheet_db::branches::{Draft, Status};
+use sheet_db::{Db, DesignSummary};
+use sheet_layout::Layout;
+use sheet_model::ops::NodePatch;
+use sheet_model::{Document, Node, NodeId, Operation, PageId, Transaction};
+
+use sheet_render::lay_out;
+
+fn style_operation(doc: &Document, id: &str, styles: BTreeMap<String, Option<String>>) -> Option<Operation> {
+    if let Some(binding) = doc.bound_index().remove(id) {
+        let instance = doc.instances.get(&binding.instance)?;
+        use sheet_model::Override;
+        let value = match instance.overrides.get(id) {
+            None => Override::CustomProperties { properties: styles },
+            Some(Override::CustomProperties { properties }) => {
+                let mut properties = properties.clone();
+                properties.extend(styles);
+                Override::CustomProperties { properties }
+            }
+            Some(Override::Attributes { attributes, properties }) => {
+                let mut properties = properties.clone();
+                properties.extend(styles);
+                Override::Attributes { attributes: attributes.clone(), properties }
+            }
+            Some(_) => return None,
+        };
+        Some(Operation::InstanceSetOverride {
+            instance_id: binding.instance,
+            id: id.to_owned(),
+            value,
+        })
+    } else {
+        Some(Operation::NodePatch { id: id.to_owned(), patch: NodePatch::Element { tag: None, attributes: BTreeMap::new(), styles } })
+    }
+}
+
+/// What a pointer drag on the canvas is doing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Gesture {
+    Idle,
+    Panning { pan_at_press: [f32; 2] },
+    /// Moving a free-positioned box; `left`/`top` are its authored values at the press.
+    Moving { id: NodeId, left: f32, top: f32, moved: [f32; 2] },
+    /// Moving a layer laid out in the flow: it reorders (or changes container) where it is
+    /// dropped, or with ⌥ held is placed freely. `drop` is the slot under the pointer now.
+    Reordering { id: NodeId, moved: [f32; 2], drop: Option<FlowDrop> },
+    /// A drag that started on nothing movable: a no-op until release.
+    Inert,
+    /// Resizing from a handle. `handle` is -1, 0 or 1 per axis (left/none/right, top/none/bottom);
+    /// `start` is the box in page points at the press, `origin` its authored left/top when it
+    /// is free-positioned, and `base` the document the preview is drawn from.
+    Resizing { id: NodeId, handle: [i8; 2], start: [f32; 4], origin: Option<(f32, f32)>, base: Rc<Document>, styles: BTreeMap<String, Option<String>> },
+    /// Drawing a rectangle from `start` to `now`, both in page points.
+    Drawing { start: [f32; 2], now: [f32; 2] },
+    /// A pen press that placed a point; dragging pulls out its handle.
+    Pen,
+    /// A control (a slider) restyling `id` live from `base`; release saves `styles` once.
+    Styling { id: NodeId, base: Rc<Document>, operations: Vec<Operation> },
+    Variable { name: String, base: Rc<Document>, value: String },
+}
+
+/// A flow layer's landing place: its new parent and order, and the drop line (page points).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlowDrop {
+    pub parent: Option<NodeId>,
+    pub order: f64,
+    pub line: [f32; 4],
+}
+
+/// The direction a container lays its children out in, for finding a drop slot.
+#[derive(Clone, Copy)]
+enum Flow {
+    Row,
+    Column,
+    Grid,
+}
+
+impl Gesture {
+    pub fn is_idle(&self) -> bool {
+        matches!(self, Gesture::Idle)
+    }
+}
+
+pub const MIN_SIZE: f32 = 1.0;
+
+/// The styles a resize from `handle` by `delta` page points writes.
+pub fn resize_styles(handle: [i8; 2], start: [f32; 4], origin: Option<(f32, f32)>, delta: [f32; 2], keep_ratio: bool) -> BTreeMap<String, Option<String>> {
+    let [_, _, w0, h0] = start;
+    let mut dw = f32::from(handle[0]) * delta[0];
+    let mut dh = f32::from(handle[1]) * delta[1];
+    if keep_ratio && handle[0] != 0 && handle[1] != 0 && w0 > 0.0 && h0 > 0.0 {
+        // Shift keeps the aspect: follow whichever axis moved further.
+        if dw.abs() / w0 > dh.abs() / h0 { dh = dw * h0 / w0 } else { dw = dh * w0 / h0 }
+    }
+    let w = (w0 + dw).max(MIN_SIZE).round();
+    let h = (h0 + dh).max(MIN_SIZE).round();
+    let mut out = BTreeMap::new();
+    if handle[0] != 0 {
+        out.insert("width".to_owned(), Some(fmt_px(w)));
+    }
+    if handle[1] != 0 {
+        out.insert("height".to_owned(), Some(fmt_px(h)));
+    }
+    if let Some((left, top)) = origin {
+        if handle[0] == -1 {
+            out.insert("left".to_owned(), Some(fmt_px((left + w0 - w).round())));
+        }
+        if handle[1] == -1 {
+            out.insert("top".to_owned(), Some(fmt_px((top + h0 - h).round())));
+        }
+    }
+    out
+}
+
+/// One property row in the inspector being edited.
+pub struct PropField {
+    pub name: String,
+    pub edit: TextEdit,
+    original: String,
+}
+
+pub struct Editor {
+    pub design: DesignSummary,
+    pub doc: Rc<Document>,
+    pub page: PageId,
+    pub styled: Rc<StyledTree>,
+    pub layout: Rc<Layout>,
+    /// Bumped on every document or page change; the canvas memo keys on it.
+    pub version: u64,
+    pub selected: Option<NodeId>,
+    pub hovered: Option<NodeId>,
+    pub undo: Vec<Transaction>,
+    pub redo: Vec<Transaction>,
+    pub pan: [f32; 2],
+    pub zoom: f32,
+    pub live_pan: Live<[f32; 2]>,
+    pub live_zoom: Live<f32>,
+    pub gesture: Gesture,
+    /// The dragged box's offset in page points, and the same in screen points for its outline.
+    pub drag_live: Live<[f32; 2]>,
+    pub drag_screen: Live<[f32; 2]>,
+    pub space_held: bool,
+    pub viewport: [f32; 4],
+    pub fitted: bool,
+    pub collapsed: HashSet<NodeId>,
+    pub fields: Vec<PropField>,
+    pub new_prop: TextEdit,
+    pub text_edit: Option<TextEdit>,
+    pub name_edit: Option<TextEdit>,
+    pub status: Option<String>,
+    /// Agents working in this design now, from the server's presence.
+    pub agents: Vec<sheet_server::Activity>,
+    /// The branch being edited, or `None` for Main.
+    pub branch: Option<Draft>,
+    /// Open branches of this design (active or proposed).
+    pub branches: Vec<Draft>,
+    /// What the left panel shows.
+    pub left: LeftTab,
+    pub icon_query: TextEdit,
+    /// What the Icons tab shows: every library, one, or the design's own SVG icons.
+    pub icon_filter: IconFilter,
+    /// Draws the shaders on screen; its frames are what the canvas shows for them.
+    pub player: sheet_shaders::Player,
+    pub shader_frames: sheet_render::Frames,
+    /// Decoded images, shared with the app; `images_seen` is the generation laid out last.
+    pub images: sheet_render::Images,
+    pub images_seen: u64,
+    pub assets: Vec<AssetItem>,
+    pub right: RightTab,
+    pub versions: Vec<sheet_db::VersionSummary>,
+    pub version_name: TextEdit,
+    /// A version whose Restore was pressed once; the second press restores.
+    pub confirm_restore: Option<String>,
+    pub comments: Vec<sheet_db::Comment>,
+    pub comment_draft: TextEdit,
+    pub show_resolved: bool,
+    pub export_format: ExportFormat,
+    pub export_scale: f32,
+    /// Export the selection alone (else the page).
+    pub export_selection: bool,
+    /// HTML, TSX and JSX exports use Tailwind classes instead of inline styles.
+    pub export_tailwind: bool,
+    /// Text being edited in place on the canvas.
+    pub canvas_text: Option<CanvasText>,
+    /// What the shader player was last told (layout version, gallery open, each box's scale and
+    /// stillness); `sync_shaders` skips repeats. `None` makes the next call send it again.
+    pub shader_plan: Option<(u64, bool, Vec<(f32, bool)>)>,
+    /// Bumped on every full layout; the canvas memoizes each top-level frame on it.
+    pub canvas_gen: u64,
+    /// During a live resize or restyle: the press-time layout that previews splice one
+    /// frame into, the frame being laid out again, and a counter for its redraws.
+    pub live_base: Option<(Rc<StyledTree>, Rc<Layout>)>,
+    pub live_root: Option<NodeId>,
+    pub live_gen: u64,
+    /// The page's shader boxes (id, page rect, shader, params) for a layout version.
+    pub shader_boxes: (u64, Vec<(NodeId, [f32; 4], &'static sheet_shaders::Shader, sheet_shaders::Params)>),
+    pub review: Option<Review>,
+    /// Where a dragged layer would land: the row under the pointer and the zone, or `None` with
+    /// the pointer past the last row (the page's top level).
+    pub layer_drop: Option<Option<(usize, sheet_model::pages::DropZone)>>,
+    /// A page tab being renamed: its page and the field.
+    pub page_edit: Option<(PageId, TextEdit)>,
+    pub stage_edit: TextEdit,
+    /// The page colour's opacity in percent.
+    pub stage_alpha_edit: TextEdit,
+    /// The inspector's structured fields (position, appearance, type) for the selection.
+    pub quick: Vec<PropField>,
+    /// Bumped whenever `rows` is rebuilt, so the virtual layer list rekeys.
+    pub rows_gen: u64,
+    /// The document's parent→children index and the layers panel's rows, rebuilt when the
+    /// document, page or folding changes rather than on every frame.
+    pub index: Rc<sheet_model::Index>,
+    pub rows: Rc<Vec<(NodeId, usize)>>,
+    /// Nodes that belong to a component instance (roots and bound clones), drawn in the
+    /// component colour in the layers panel and on the canvas. Rebuilt with `rows`.
+    pub in_instance: Rc<HashSet<NodeId>>,
+    pub instance_roots: Rc<HashSet<NodeId>>,
+    /// Instance slot elements: bound, but their children are the instance's own layers.
+    pub slots: Rc<HashSet<NodeId>>,
+    /// The design's custom properties for the Variables panel. Rebuilt with `rows`.
+    pub variables: Rc<Vec<crate::variables::Variable>>,
+    pub variables_open: bool,
+    /// The variables the selected layer (and its contents) use; `None` with nothing selected.
+    /// Kept in step with the selection and every relayout.
+    pub selection_vars: Option<Rc<Vec<crate::variables::Variable>>>,
+    /// Show every variable even while something is selected.
+    pub vars_all: bool,
+    /// The Variables panel's open edit, if any, and its search field (open when `Some`).
+    pub var_edit: Option<crate::variables::Edit>,
+    pub var_search: Option<TextEdit>,
+    /// The mode the Variables panel shows and edits (`dark`); `None` is the default values.
+    pub var_mode: Option<String>,
+    /// Padding and gap when a spacing handle drag began (`spacing::Values`).
+    pub spacing_start: Option<crate::spacing::Values>,
+    /// The name field for a new mode, open when `Some`.
+    pub mode_edit: Option<TextEdit>,
+    /// `icons_in_use`, rebuilt with `rows`.
+    pub icons_used: Rc<Vec<UsedIcon>>,
+    /// The "Create icon from SVG" dialog, while open.
+    pub svg_draft: Option<SvgDraft>,
+    /// A component being renamed in the Components panel: its id and the field.
+    pub component_edit: Option<(String, TextEdit)>,
+    /// A prop value or a new variant being typed in the instance inspector.
+    pub prop_edit: Option<crate::component_props::PropEdit>,
+    /// The selection last written for agents.
+    published_focus: Option<sheet_db::EditorFocus>,
+    pub tool: Tool,
+    /// When the current status message appeared, so a notice can leave on its own.
+    pub status_seen: Option<(String, f64)>,
+    /// The pen path being drawn, and where the pointer is (page points) for the segment it
+    /// would add next.
+    pub pen: Vec<crate::props::PenPoint>,
+    pub pen_hover: Option<[f32; 2]>,
+    /// Whether the layers panel and the inspector are open. The inspector opens with a
+    /// selection and closes without one; its button opens or closes it by hand.
+    pub left_open: bool,
+    pub right_open: bool,
+    /// The Components panel's height at the press while the rule above it is dragged; the
+    /// height itself is a preference (`Prefs::components_h`), kept across launches.
+    pub components_resize: Option<f32>,
+    /// The inspector's raw CSS list, folded by default.
+    pub css_open: bool,
+    /// A numeric field being scrubbed (its label dragged): the field and its value at the press.
+    pub scrub: Option<(String, f32)>,
+    /// The selection's motion playing on the canvas, previewed each frame and never saved.
+    pub playing: Option<crate::playback::Playback>,
+    pub(crate) motion_frame: Option<(Rc<Document>, Rc<StyledTree>, Rc<Layout>)>,
+    motion_sample: Option<BTreeMap<String, Option<String>>>,
+    pub(crate) motion_root: Option<NodeId>,
+    pub(crate) motion_gen: u64,
+    /// The declarations that win on the inspector's target at rest (rules, then inline, then
+    /// `!important` rules), for what its Motion section shows.
+    pub declared: BTreeMap<String, String>,
+    /// The stylesheet rules that style the inspector's target, and the `@keyframes` its
+    /// animation plays, for the CSS list.
+    pub rules: Vec<sheet_css::rules::Matched>,
+    /// Whether the commit dialog is open.
+    pub committing: bool,
+    /// Whether New design made this design in this session: left empty, it is discarded
+    /// when its tab closes.
+    pub created_here: bool,
+    /// The document the next commit counts from (the last commit, or where it began).
+    pub head: Option<Rc<Document>>,
+    /// Whether anything changed since `head`: Commit is enabled only then.
+    pub dirty: bool,
+}
+
+/// A layer a drawing tool makes: where it goes (page points), whether it takes that size or
+/// sizes to its content (text), what it is, the styles beyond its place, and its children.
+struct Drawn<'a> {
+    rect: [f32; 4],
+    size: bool,
+    name: &'a str,
+    namespace: sheet_model::Namespace,
+    tag: &'a str,
+    extra: &'a [(&'a str, String)],
+    attributes: BTreeMap<String, String>,
+    children: Vec<Node>,
+    label: &'a str,
+}
+
+impl<'a> Drawn<'a> {
+    /// A sized HTML `div` with no children.
+    fn html(rect: [f32; 4], name: &'a str, extra: &'a [(&'a str, String)], label: &'a str) -> Drawn<'a> {
+        Drawn { rect, size: true, name, namespace: sheet_model::Namespace::Html, tag: "div", extra, attributes: BTreeMap::new(), children: Vec::new(), label }
+    }
+}
+
+/// A branch under review before it applies: the comparison and the side picked per conflict.
+#[derive(Clone, Debug)]
+pub struct Review {
+    pub comparison: sheet_db::branches::Comparison,
+    pub picks: BTreeMap<String, sheet_model::merge::Side>,
+}
+
+/// A database error as the person reads it in a toast: what happened and what to do, in
+/// sentences, without ids or operation names (those stay in the agent-facing message).
+pub fn say(e: &sheet_db::DbError) -> String {
+    use sheet_model::ApplyError as A;
+    let nothing = "Nothing was changed.";
+    match e {
+        sheet_db::DbError::Apply { source, .. } => match source {
+            A::Component { reason } => {
+                let mut s = sentences(reason);
+                s.push(' ');
+                s.push_str(nothing);
+                s
+            }
+            A::BoundToComponent { .. } => format!("That layer belongs to a component instance. Edit the component, or override it on this instance. {nothing}"),
+            A::BadParent { reason, .. } => format!("That layer can't go there: {reason}. {nothing}"),
+            A::TooManyNodes => format!("This design is at its {} layer limit. Delete some layers first. {nothing}", sheet_model::MAX_NODES),
+            _ => format!("The design changed under this edit, so it wasn't applied. Try it again. {nothing}"),
+        },
+        sheet_db::DbError::Branch { detail, .. } => format!("{} {nothing}", sentences(detail)),
+        other => other.to_string(),
+    }
+}
+
+/// `a; b` as `A. B.`: clauses joined by semicolons read as sentences.
+fn sentences(s: &str) -> String {
+    s.split(';')
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && *p != "the document was left as it was")
+        .map(|p| {
+            let mut c = p.chars();
+            let first = c.next().map(|f| f.to_uppercase().collect::<String>()).unwrap_or_default();
+            let body = format!("{first}{}", c.as_str());
+            if body.ends_with(['.', '!', '?']) { body } else { format!("{body}.") }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The Icons tab's filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconFilter {
+    All,
+    Library(sheet_icons::Library),
+    /// Icons made from SVG code in this design, and the form that makes one.
+    Svg,
+}
+
+/// Where an icon in the design comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconSource {
+    Library(sheet_icons::Library),
+    /// Made from SVG markup (`data-icon-library="svg"`).
+    Custom,
+}
+
+/// One icon the design uses, with every node that draws it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsedIcon {
+    pub source: IconSource,
+    pub name: String,
+    pub ids: Vec<NodeId>,
+}
+
+/// The "Create icon from SVG" dialog's fields.
+pub struct SvgDraft {
+    pub name: TextEdit,
+    pub code: TextEdit,
+}
+
+/// A name for an icon made from markup: its root `id` or `aria-label`, else "SVG icon".
+fn svg_name(root: &sheet_icons::svg::SvgElement) -> String {
+    root.attributes.get("aria-label").or_else(|| root.attributes.get("id")).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "SVG icon".into())
+}
+
+/// An in-place text edit: the text node, the element whose box it draws in, and the field.
+#[derive(Clone, Debug)]
+pub struct CanvasText {
+    pub text: NodeId,
+    pub owner: NodeId,
+    pub edit: TextEdit,
+}
+
+/// How an inspector field reads and writes its style.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldKind {
+    /// A length: a bare number gets `px`.
+    Length,
+    /// Written as typed.
+    Raw,
+    /// Degrees, kept in `transform` beside its other functions.
+    Rotation,
+    /// `opacity` as a percentage.
+    Percent,
+    /// The fill's six hex digits: `background`, or `color` on text.
+    FillHex,
+    /// The fill's opacity as a percentage.
+    FillAlpha,
+    /// One part (by index) of the first layer of `transition` or `animation`.
+    Motion(crate::motion::Motion, usize),
+}
+
+/// The inspector's structured fields. Real CSS names, except the synthetic `rotation`,
+/// `fill` and `fill-alpha`.
+pub const QUICK: &[(&str, FieldKind)] = &[
+    ("left", FieldKind::Length),
+    ("top", FieldKind::Length),
+    ("width", FieldKind::Length),
+    ("height", FieldKind::Length),
+    ("rotation", FieldKind::Rotation),
+    ("border-radius", FieldKind::Length),
+    ("opacity", FieldKind::Percent),
+    ("fill", FieldKind::FillHex),
+    ("fill-alpha", FieldKind::FillAlpha),
+    ("border-width", FieldKind::Length),
+    ("border-color", FieldKind::Raw),
+    ("box-shadow", FieldKind::Raw),
+    ("text-shadow", FieldKind::Raw),
+    ("filter", FieldKind::Raw),
+    ("font-size", FieldKind::Length),
+    ("font-family", FieldKind::Raw),
+    ("line-height", FieldKind::Raw),
+    ("letter-spacing", FieldKind::Length),
+    ("padding", FieldKind::Length),
+    ("gap", FieldKind::Length),
+    // Motion's times; its other parts are picked from menus.
+    ("transition/duration", FieldKind::Motion(Motion::Transition, 1)),
+    ("transition/delay", FieldKind::Motion(Motion::Transition, 3)),
+    ("animation/duration", FieldKind::Motion(Motion::Animation, 1)),
+    ("animation/delay", FieldKind::Motion(Motion::Animation, 4)),
+];
+
+/// The styles the structured fields stand for, which the CSS list leaves out.
+pub fn covered(css: &str) -> bool {
+    css != "filter" && QUICK.iter().any(|(k, kind)| *k == css && !matches!(kind, FieldKind::Rotation | FieldKind::FillHex | FieldKind::FillAlpha | FieldKind::Motion(..)))
+        || matches!(css, "transform" | "background" | "color" | "position")
+}
+
+/// What a drag on empty canvas does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    Select,
+    Hand,
+    /// Drag out a rectangle (a click makes a 100 × 100 one).
+    Rect,
+    /// Click to place points, drag to bend; Return, Escape or another tool finishes, a click
+    /// on the first point closes the shape.
+    Pen,
+    /// Click to place a text layer and type into it.
+    Text,
+}
+
+/// A gallery tile's size in px.
+pub const GALLERY_TILE: (f32, f32) = (104.0, 78.0);
+
+/// The left panel's tabs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeftTab {
+    Layers,
+    Assets,
+    Icons,
+    Shaders,
+}
+
+/// The right panel's tabs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RightTab {
+    Design,
+    Comments,
+    History,
+    Export,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportFormat {
+    Png,
+    Jpg,
+    Html,
+    Tsx,
+    Jsx,
+    Json,
+}
+
+impl ExportFormat {
+    pub const ALL: [ExportFormat; 6] = [ExportFormat::Png, ExportFormat::Jpg, ExportFormat::Html, ExportFormat::Tsx, ExportFormat::Jsx, ExportFormat::Json];
+
+    pub fn ext(self) -> &'static str {
+        match self {
+            ExportFormat::Png => "png",
+            ExportFormat::Jpg => "jpg",
+            ExportFormat::Html => "html",
+            ExportFormat::Tsx => "tsx",
+            ExportFormat::Jsx => "jsx",
+            ExportFormat::Json => "json",
+        }
+    }
+}
+
+/// A file name from a design name, as the TS export names its downloads.
+pub fn slug(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let s: String = out.trim_matches('-').chars().take(60).collect();
+    let s = s.trim_end_matches('-').to_owned();
+    if s.is_empty() { "design".into() } else { s }
+}
+
+/// An uploaded image in the Assets tab.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssetItem {
+    pub id: String,
+    pub name: String,
+    pub size: i64,
+}
+
+impl AssetItem {
+    pub fn src(&self) -> String {
+        format!("/api/asset/{}", self.id)
+    }
+}
+
+pub const MIN_ZOOM: f32 = 0.05;
+pub const MAX_ZOOM: f32 = 16.0;
+
+fn px(v: Option<&String>) -> Option<f32> {
+    v.and_then(|v| v.trim().strip_suffix("px").unwrap_or(v.trim()).parse::<f32>().ok())
+}
+
+pub(crate) fn fmt_px(v: f32) -> String {
+    let r = (v * 100.0).round() / 100.0;
+    if r.fract() == 0.0 { format!("{}px", r as i64) } else { format!("{r}px") }
+}
+
+impl Editor {
+    pub fn open(design: DesignSummary, doc: Document, player: sheet_shaders::Player, images: sheet_render::Images) -> Editor {
+        let page = None;
+        let (styled, layout) = lay_out(&doc, &page, &images);
+        let stage_edit = TextEdit::new(doc.stage_color(&page).unwrap_or(""));
+        let mut ed = Editor {
+            design,
+            doc: Rc::new(doc),
+            page,
+            styled: Rc::new(styled),
+            layout: Rc::new(layout),
+            version: 1,
+            selected: None,
+            hovered: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            pan: [0.0, 0.0],
+            zoom: 1.0,
+            live_pan: Live::new([0.0, 0.0]),
+            live_zoom: Live::new(1.0),
+            gesture: Gesture::Idle,
+            drag_live: Live::new([0.0, 0.0]),
+            drag_screen: Live::new([0.0, 0.0]),
+            space_held: false,
+            viewport: [0.0, 0.0, 0.0, 0.0],
+            fitted: false,
+            collapsed: HashSet::new(),
+            fields: Vec::new(),
+            new_prop: TextEdit::new(""),
+            text_edit: None,
+            name_edit: None,
+            status: None,
+            agents: Vec::new(),
+            branch: None,
+            branches: Vec::new(),
+            left: LeftTab::Layers,
+            icon_query: TextEdit::new(""),
+            icon_filter: IconFilter::All,
+            player,
+            shader_frames: sheet_render::Frames::default(),
+            images_seen: images.generation(),
+            images,
+            assets: Vec::new(),
+            right: RightTab::Design,
+            versions: Vec::new(),
+            version_name: TextEdit::new(""),
+            confirm_restore: None,
+            comments: Vec::new(),
+            comment_draft: TextEdit::new(""),
+            show_resolved: false,
+            export_format: ExportFormat::Png,
+            export_scale: 2.0,
+            export_selection: false,
+            export_tailwind: false,
+            canvas_text: None,
+            shader_plan: None,
+            canvas_gen: 0,
+            live_base: None,
+            live_root: None,
+            live_gen: 0,
+            shader_boxes: (0, Vec::new()),
+            review: None,
+            layer_drop: None,
+            page_edit: None,
+            stage_edit,
+            stage_alpha_edit: TextEdit::new("100"),
+            quick: Vec::new(),
+            rows_gen: 0,
+            index: Rc::new(sheet_model::Index::default()),
+            rows: Rc::new(Vec::new()),
+            in_instance: Rc::new(Default::default()),
+            instance_roots: Rc::new(Default::default()),
+            slots: Rc::new(Default::default()),
+            variables: Rc::new(Vec::new()),
+            variables_open: false,
+            selection_vars: None,
+            vars_all: false,
+            var_edit: None,
+            var_search: None,
+            var_mode: None,
+            spacing_start: None,
+            mode_edit: None,
+            icons_used: Rc::new(Vec::new()),
+            svg_draft: None,
+            component_edit: None,
+            prop_edit: None,
+            published_focus: None,
+            tool: Tool::Select,
+            status_seen: None,
+            pen: Vec::new(),
+            pen_hover: None,
+            left_open: true,
+            right_open: false,
+            components_resize: None,
+            css_open: false,
+            scrub: None,
+            playing: None,
+            motion_frame: None,
+            motion_sample: None,
+            motion_root: None,
+            motion_gen: 0,
+            declared: BTreeMap::new(),
+            rules: Vec::new(),
+            committing: false,
+            created_here: false,
+            head: None,
+            dirty: true,
+        };
+        ed.sync_shaders();
+        ed.refresh_rows();
+        ed.sync_stage_fields();
+        ed
+    }
+
+    /// Tells the player which shaders are on screen: every shader box on the page, and the
+    /// gallery's tiles while the Shaders tab is open.
+    ///
+    /// Each box draws at the resolution the camera shows it (a power-of-two step of the zoom,
+    /// at most 2 device pixels per px). Boxes off screen hold a still frame. The moving ones
+    /// share a pixel budget per frame, so a page of large shaders can't saturate the GPU and
+    /// starve the canvas. Cheap to call on every camera move: the player is only told when
+    /// the plan changes.
+    pub fn sync_shaders(&mut self) {
+        /// Device pixels the moving shaders may draw per frame, together.
+        const MOVING_BUDGET: f32 = 2.5e6;
+        let zoom_scale = (2.0 * self.zoom).log2().ceil().exp2().clamp(0.25, 2.0);
+        let [_, _, vw, vh] = self.viewport;
+        let view = (vw > 0.0 && vh > 0.0).then(|| {
+            let [x0, y0] = self.to_page([0.0, 0.0]);
+            let [x1, y1] = self.to_page([vw, vh]);
+            // A quarter screen of margin, so a box starts moving before it scrolls in.
+            let (mx, my) = ((x1 - x0) * 0.25, (y1 - y0) * 0.25);
+            [x0 - mx, y0 - my, x1 + mx, y1 + my]
+        });
+        // The shader boxes change only with the layout; the camera moves far more often.
+        if self.shader_boxes.0 != self.version {
+            let mut boxes = Vec::new();
+            for b in self.layout.boxes.iter().filter(|b| !b.anonymous) {
+                let Some(id) = self.styled.nodes[b.styled].node_id() else { continue };
+                if let Some((shader, params)) = sheet_shaders::info(self.doc.nodes.get(id)) {
+                    boxes.push((id.to_owned(), b.rect, shader, params));
+                }
+            }
+            self.shader_boxes = (self.version, boxes);
+        }
+        let mut jobs = Vec::new();
+        for (id, [x, y, w, h], shader, params) in &self.shader_boxes.1 {
+            let on_screen = view.is_none_or(|[x0, y0, x1, y1]| x + w >= x0 && *x <= x1 && y + h >= y0 && *y <= y1);
+            jobs.push(sheet_shaders::Job { key: id.clone(), shader, params: params.clone(), size: (*w, *h), scale: zoom_scale, still: !on_screen });
+        }
+        let moving: f32 = jobs.iter().filter(|j| !j.still).map(|j| j.size.0 * j.size.1 * j.scale * j.scale).sum();
+        if moving > MOVING_BUDGET {
+            // Snap the shared factor to eighths so small layout changes don't redraw everything.
+            let factor = ((MOVING_BUDGET / moving).sqrt() * 8.0).floor().max(1.0) / 8.0;
+            for j in jobs.iter_mut().filter(|j| !j.still) {
+                j.scale = (j.scale * factor).max(0.25);
+            }
+        }
+        if self.left == LeftTab::Shaders {
+            for shader in sheet_shaders::all() {
+                jobs.push(sheet_shaders::Job { key: format!("gallery/{}", shader.name), shader, params: shader.defaults(), size: GALLERY_TILE, scale: 2.0, still: false });
+            }
+        }
+        // Keys, sizes and params follow the layout version; the camera only moves scale and still.
+        let plan = (self.version, self.left == LeftTab::Shaders, jobs.iter().map(|j| (j.scale, j.still)).collect());
+        if self.shader_plan.as_ref() == Some(&plan) {
+            return;
+        }
+        self.shader_plan = Some(plan);
+        self.shader_frames = sheet_render::Frames(self.player.set_jobs(jobs));
+    }
+
+    pub fn set_left(&mut self, tab: LeftTab) {
+        self.left = tab;
+        self.sync_shaders();
+    }
+
+    pub fn set_right(&mut self, db: &Db, tab: RightTab) {
+        self.right = tab;
+        self.right_open = true;
+        self.confirm_restore = None;
+        match tab {
+            RightTab::Comments => self.refresh_comments(db),
+            RightTab::History => self.refresh_versions(db),
+            _ => {}
+        }
+    }
+
+    /// The commits of what is open (Main's, or the open branch's) and what the next commit
+    /// counts from, so Commit knows whether anything changed.
+    pub fn refresh_versions(&mut self, db: &Db) {
+        let target = self.branch.as_ref().map(|b| b.id.clone());
+        match db.commits(&self.design.id, target.as_deref()) {
+            Ok(v) => self.versions = v,
+            Err(e) => self.status = Some(e.to_string()),
+        }
+        self.head = db.head(&self.design.id, target.as_deref(), &self.doc).ok().map(Rc::new);
+        self.sync_dirty();
+    }
+
+    /// Whether the document differs from the last commit. Unknown (no head read) counts as
+    /// changed, so Commit is never wrongly disabled.
+    fn sync_dirty(&mut self) {
+        self.dirty = self.head.as_ref().is_none_or(|h| !h.diff(&self.doc).is_empty());
+    }
+
+    /// Commits the current document to what is open (Main or the branch) under the typed
+    /// message, or "Commit N" when it is empty. Closes the commit dialog when it saves.
+    pub fn save_version(&mut self, db: &Db) {
+        self.refresh_versions(db);
+        let name = self.version_name.text.trim().to_owned();
+        let name = if name.is_empty() { format!("Commit {}", self.versions.len() + 1) } else { name };
+        let target = self.branch.as_ref().map(|b| b.id.clone());
+        let notice = match db.commit(&self.design.id, target.as_deref(), &name, &self.doc, true) {
+            Ok(Some(v)) => {
+                self.status_seen = None;
+                self.version_name = TextEdit::new("");
+                self.committing = false;
+                format!("Committed \u{201c}{}\u{201d} to {} (+{} \u{2212}{} ~{}).", v.message, self.target_name(), v.added, v.removed, v.changed)
+            }
+            Ok(None) => format!("Nothing changed on {} since its last commit, so nothing was committed.", self.target_name()),
+            Err(e) => e.to_string(),
+        };
+        self.refresh_versions(db);
+        self.status = Some(notice);
+    }
+
+    /// What is open, as people read it: "Main" or the branch's name.
+    pub fn target_name(&self) -> String {
+        self.branch.as_ref().map_or_else(|| "Main".to_owned(), |b| b.name.clone())
+    }
+
+    /// Opens or closes the commit dialog.
+    pub fn toggle_commit(&mut self, db: &Db) {
+        if self.committing {
+            self.committing = false;
+            return;
+        }
+        self.refresh_versions(db);
+        if self.dirty {
+            self.committing = true;
+        } else {
+            self.status = Some(format!("Nothing changed on {} since its last commit.", self.target_name()));
+        }
+    }
+
+    /// Checks out a commit of what is open, Main or the branch (the second press; the first
+    /// asks to confirm). The document before it stays reachable: commit it first to keep it.
+    pub fn restore_version(&mut self, db: &Db, id: &str) {
+        if self.confirm_restore.as_deref() != Some(id) {
+            self.confirm_restore = Some(id.to_owned());
+            return;
+        }
+        self.confirm_restore = None;
+        let restored = match &self.branch {
+            Some(b) => db.restore_draft_version(&self.design.id, &b.id, id, b.revision),
+            None => db.restore_version(&self.design.id, id, self.design.revision),
+        };
+        match restored {
+            Ok((revision, doc)) => {
+                match &mut self.branch {
+                    Some(b) => b.revision = revision,
+                    None => self.design.revision = revision,
+                }
+                self.doc = Rc::new(doc);
+                // The restore replaced the document wholesale; old inverses no longer apply.
+                self.undo.clear();
+                self.redo.clear();
+                self.selected = None;
+                self.relayout();
+                self.status = None;
+            }
+            Err(e) => self.status = Some(format!("{e}. The commit was not checked out; {} is as it was.", self.target_name())),
+        }
+    }
+
+    pub fn refresh_comments(&mut self, db: &Db) {
+        match db.comments(&self.design.id) {
+            Ok(c) => self.comments = c,
+            Err(e) => self.status = Some(e.to_string()),
+        }
+    }
+
+    /// Pins the draft comment to the selected layer.
+    pub fn add_comment(&mut self, db: &Db) {
+        let Some(id) = self.selected.clone() else {
+            self.status = Some("Select a layer to comment on it.".into());
+            return;
+        };
+        let label = self.doc.layer_name(&id);
+        match db.create_comment(&self.design.id, &id, &label, &self.comment_draft.text) {
+            Ok(_) => self.comment_draft = TextEdit::new(""),
+            Err(e) => self.status = Some(e.to_string()),
+        }
+        self.refresh_comments(db);
+    }
+
+    pub fn resolve_comment(&mut self, db: &Db, id: &str, resolved: bool) {
+        if let Err(e) = db.set_comment_resolved(&self.design.id, id, resolved) {
+            self.status = Some(say(&e));
+        }
+        self.refresh_comments(db);
+    }
+
+    pub fn delete_comment(&mut self, db: &Db, id: &str) {
+        if let Err(e) = db.delete_comment(&self.design.id, id) {
+            self.status = Some(say(&e));
+        }
+        self.refresh_comments(db);
+    }
+
+    /// The file the Export tab makes: its bytes and a file name.
+    pub fn export_file(&self) -> Result<(Vec<u8>, String), String> {
+        let base = slug(&self.design.name);
+        let root = if self.export_selection { self.selected.clone().or_else(|| self.page.clone()) } else { self.page.clone() };
+        let name = |ext: &str| format!("{base}.{ext}");
+        match self.export_format {
+            ExportFormat::Html if self.export_tailwind => Ok((self.doc.to_tailwind_page().into_bytes(), name("html"))),
+            ExportFormat::Html => Ok((self.doc.to_page().into_bytes(), name("html"))),
+            f @ (ExportFormat::Tsx | ExportFormat::Jsx) => {
+                use sheet_model::code::{Lang, Styling};
+                let styling = if self.export_tailwind { Styling::Tailwind } else { Styling::Inline };
+                let lang = if f == ExportFormat::Tsx { Lang::Tsx } else { Lang::Jsx };
+                let code = self.doc.to_react(root.as_deref(), styling, lang)?;
+                Ok((code.into_bytes(), format!("{}.{}", sheet_model::code::pascal(&self.design.name), f.ext())))
+            }
+            ExportFormat::Json => serde_json::to_vec_pretty(&*self.doc).map(|b| (b, name("json"))).map_err(|e| e.to_string()),
+            f @ (ExportFormat::Png | ExportFormat::Jpg) => {
+                let format = if f == ExportFormat::Png { sheet_render::ImageFormat::Png } else { sheet_render::ImageFormat::Jpeg };
+                let opts = sheet_render::CaptureOptions { root: root.as_deref(), width: 1440.0, pixel_ratio: self.export_scale, format, images: &self.images };
+                sheet_render::capture(self.doc.clone(), &opts).map(|c| (c.bytes, name(f.ext()))).map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    pub fn refresh_assets(&mut self, db: &Db) {
+        match db.assets() {
+            Ok(list) => self.assets = list.into_iter().map(|(id, name, _, size)| AssetItem { id, name, size }).collect(),
+            Err(e) => self.status = Some(e.to_string()),
+        }
+    }
+
+    /// Uploads image files as assets. A file that is not an image or is too large is skipped
+    /// and named in the status line; the others still upload.
+    pub fn upload_assets(&mut self, db: &Db, paths: &[std::path::PathBuf]) {
+        let mut problems = Vec::new();
+        for path in paths {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
+            let media = match path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).as_deref() {
+                Some("png") => "image/png",
+                Some("jpg" | "jpeg") => "image/jpeg",
+                Some("gif") => "image/gif",
+                Some("webp") => "image/webp",
+                _ => {
+                    problems.push(format!("{name} is not a PNG, JPG, GIF or WebP image"));
+                    continue;
+                }
+            };
+            match std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| db.create_asset(&name, media, &bytes).map_err(|e| e.to_string())) {
+                Ok(_) => {}
+                Err(e) => problems.push(e),
+            }
+        }
+        self.status = if problems.is_empty() { None } else { Some(format!("Some files were not uploaded: {}.", problems.join("; "))) };
+        self.refresh_assets(db);
+    }
+
+    pub fn delete_asset(&mut self, db: &Db, id: &str) {
+        if let Err(e) = db.delete_asset(id) {
+            self.status = Some(say(&e));
+        }
+        self.images.forget(&format!("/api/asset/{id}"));
+        self.refresh_assets(db);
+    }
+
+    /// An `<img>` of the asset, placed like any insert, 240×160 and cropped to fill.
+    pub fn insert_asset(&mut self, db: &Db, asset: &AssetItem) {
+        let (parent, x, y) = self.place_insert(240.0, 160.0);
+        let mut attributes = BTreeMap::new();
+        attributes.insert("src".to_owned(), asset.src());
+        attributes.insert("alt".to_owned(), asset.name.clone());
+        let mut styles = BTreeMap::new();
+        for (k, v) in [("position", "absolute".to_owned()), ("left", fmt_px(x as f32)), ("top", fmt_px(y as f32)), ("width", "240px".to_owned()), ("height", "160px".to_owned()), ("object-fit", "cover".to_owned())] {
+            styles.insert(k.to_owned(), v);
+        }
+        let id = sheet_model::new_id("element");
+        let node = Node::Element(sheet_model::ElementNode { id: id.clone(), parent_id: parent.clone(), order: self.doc.next_order(parent.as_deref()), namespace: sheet_model::Namespace::Html, tag: "img".into(), attributes, styles });
+        self.transact(db, Transaction::new("Insert image", vec![Operation::NodeInsert { node }]));
+        self.select(Some(id));
+        self.set_left(LeftTab::Layers);
+    }
+
+    /// A shader from the gallery: top level and free-positioned, placed like a frame.
+    pub fn insert_shader(&mut self, db: &Db, name: &str) {
+        let Some(shader) = sheet_shaders::get(name) else { return };
+        let (x, y) = self.doc.free_frame_spot(self.page.as_deref());
+        let node = sheet_shaders::node(shader, &sheet_shaders::Options { parent: self.page.clone(), order: self.doc.next_order(self.page.as_deref()), at: Some((x, y)), ..Default::default() });
+        let id = node.id().to_owned();
+        self.transact(db, Transaction::new(format!("Insert {name} shader"), vec![Operation::NodeInsert { node }]));
+        self.select(Some(id));
+        self.set_left(LeftTab::Layers);
+    }
+
+    /// Lays out again when an image arrived since the last layout; true when it did.
+    pub fn images_arrived(&mut self) -> bool {
+        let g = self.images.generation();
+        if g == self.images_seen {
+            return false;
+        }
+        self.images_seen = g;
+        self.clear_motion_frame();
+        self.layout_document();
+        true
+    }
+
+    fn relayout(&mut self) {
+        self.stop_motion();
+        self.layout_document();
+    }
+
+    fn layout_document(&mut self) {
+        let (styled, layout) = lay_out(&self.doc, &self.page, &self.images);
+        self.styled = Rc::new(styled);
+        self.layout = Rc::new(layout);
+        self.version += 1;
+        self.canvas_gen += 1;
+        self.live_base = None;
+        self.live_root = None;
+        self.sync_dirty();
+        self.sync_shaders();
+        if let Some(id) = &self.selected
+            && !self.doc.nodes.contains_key(id)
+        {
+            self.select(None);
+        }
+        self.sync_fields();
+        self.refresh_rows();
+    }
+
+    /// Rebuilds the cached index and layer rows.
+    pub fn refresh_rows(&mut self) {
+        self.index = Rc::new(self.doc.index());
+        self.instance_roots = Rc::new(self.doc.instances.values().map(|i| i.root_id.clone()).collect());
+        self.rows = Rc::new(self.layer_rows());
+        self.rows_gen += 1;
+        self.in_instance = Rc::new(self.doc.instances.values().flat_map(|i| std::iter::once(i.root_id.clone()).chain(i.bindings.keys().cloned())).collect());
+        self.slots = Rc::new(self.doc.live_slots());
+        self.variables = Rc::new(crate::variables::Variable::collect(&self.doc));
+        self.icons_used = Rc::new(self.icons_in_use());
+        self.sync_selection_vars();
+    }
+
+    /// Recomputes `selection_vars` from the styled tree the canvas already built.
+    pub fn sync_selection_vars(&mut self) {
+        self.selection_vars = self.selected.as_ref().map(|id| Rc::new(crate::variables::used_by(&self.variables, &self.doc, &self.index, &self.styled, id)));
+    }
+
+    /// Folds or unfolds a layer in the layers panel, and remembers it for the next open.
+    pub fn toggle_collapsed(&mut self, db: &Db, id: &str) {
+        if !self.collapsed.remove(id) {
+            self.collapsed.insert(id.to_owned());
+        }
+        self.rows = Rc::new(self.layer_rows());
+        self.rows_gen += 1;
+        let mut ids: Vec<String> = self.collapsed.iter().filter(|n| self.doc.nodes.contains_key(*n)).cloned().collect();
+        ids.sort();
+        if let Err(e) = db.set_collapsed_layers(&self.design.id, &ids) {
+            self.status = Some(format!("The folded layers could not be remembered ({e}); they stay folded until the design closes."));
+        }
+    }
+
+    /// Restores the layers folded shut when this design was last open.
+    pub fn load_collapsed(&mut self, db: &Db) {
+        match db.collapsed_layers(&self.design.id) {
+            Ok(ids) => {
+                self.collapsed = ids.into_iter().collect();
+                self.rows = Rc::new(self.layer_rows());
+                self.rows_gen += 1;
+            }
+            Err(e) => self.status = Some(format!("The folded layers could not be read ({e}); every layer starts open.")),
+        }
+    }
+
+    /// Refills the page colour and opacity fields from the document.
+    pub fn sync_stage_fields(&mut self) {
+        self.stage_edit = TextEdit::new(self.stage_rgba().map(|c| c.with_alpha(1.0).to_hex().trim_start_matches('#').to_uppercase()).unwrap_or_else(|| self.doc.stage_color(&self.page).unwrap_or("").to_owned()));
+        self.stage_alpha_edit = TextEdit::new(self.stage_rgba().map(|c| format!("{}", (c.a * 100.0).round() as i32)).unwrap_or_else(|| "100".into()));
+    }
+
+    /// This page's stage colour, resolved.
+    pub fn stage_rgba(&self) -> Option<sheet_css::Rgba> {
+        self.doc.stage_color(&self.page).and_then(sheet_css::color::parse_color).map(|c| c.resolve(sheet_css::Rgba::BLACK))
+    }
+
+    fn set_stage_rgba(&mut self, db: &Db, c: sheet_css::Rgba, label: &str) {
+        let hex = c.to_hex();
+        if self.doc.stage_color(&self.page) != Some(hex.as_str()) {
+            self.transact(db, Transaction::new(label, vec![Operation::PageSetStage { page_id: self.page.clone(), color: Some(hex) }]));
+        }
+        self.sync_stage_fields();
+    }
+
+    /// Sets the page colour's opacity from its field (0–100 %).
+    pub fn commit_stage_alpha(&mut self, db: &Db) {
+        let raw = self.stage_alpha_edit.text.trim().trim_end_matches('%').trim().to_owned();
+        let Some(pct) = raw.parse::<f32>().ok().filter(|p| (0.0..=100.0).contains(p)) else {
+            self.status = Some(format!("“{raw}” is not an opacity. Use a number from 0 to 100."));
+            self.sync_stage_fields();
+            return;
+        };
+        let Some(c) = self.stage_rgba() else {
+            self.status = Some("Set a page colour first, then its opacity.".into());
+            return;
+        };
+        self.set_stage_rgba(db, c.with_alpha(pct / 100.0), "Page colour opacity");
+    }
+
+    /// Hides the page colour (opacity 0, keeping the colour) or shows it again at full opacity.
+    pub fn toggle_stage_visible(&mut self, db: &Db) {
+        let Some(c) = self.stage_rgba() else {
+            self.status = Some("This page has no colour to hide. Type one in the Page field first.".into());
+            return;
+        };
+        let shown = c.a > 0.001;
+        self.set_stage_rgba(db, c.with_alpha(if shown { 0.0 } else { 1.0 }), if shown { "Hide page colour" } else { "Show page colour" });
+    }
+
+    pub fn set_page(&mut self, page: PageId) {
+        self.page = page;
+        self.selected = None;
+        self.sync_stage_fields();
+        self.relayout();
+        self.fitted = false;
+    }
+
+    pub fn set_camera(&mut self, pan: [f32; 2], zoom: f32) {
+        self.pan = pan;
+        self.zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        self.live_pan.set(self.pan);
+        self.live_zoom.set(self.zoom);
+        // Shaders follow the camera: sharper when zoomed in, still once off screen.
+        self.sync_shaders();
+    }
+
+    /// Canvas-local point → page point.
+    pub fn to_page(&self, p: [f32; 2]) -> [f32; 2] {
+        [(p[0] - self.pan[0]) / self.zoom, (p[1] - self.pan[1]) / self.zoom]
+    }
+
+    /// Zooms by `factor` keeping canvas point `about` still.
+    pub fn zoom_about(&mut self, about: [f32; 2], factor: f32) {
+        let before = self.to_page(about);
+        let zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.set_camera([about[0] - before[0] * zoom, about[1] - before[1] * zoom], zoom);
+    }
+
+    /// Fits the page's content (or the page box) into the canvas.
+    pub fn fit(&mut self) {
+        let [_, _, vw, vh] = self.viewport;
+        if vw <= 0.0 || vh <= 0.0 {
+            return;
+        }
+        let bounds = sheet_render::content_bounds(&self.layout).unwrap_or([0.0, 0.0, self.layout.size.0, self.layout.size.1]);
+        let margin = 64.0;
+        let zoom = ((vw - margin * 2.0) / bounds[2].max(1.0)).min((vh - margin * 2.0) / bounds[3].max(1.0)).clamp(MIN_ZOOM, 1.0);
+        let pan = [(vw - bounds[2] * zoom) / 2.0 - bounds[0] * zoom, (vh - bounds[3] * zoom) / 2.0 - bounds[1] * zoom];
+        self.set_camera(pan, zoom);
+        self.fitted = true;
+    }
+
+    pub fn displayed_rect(&self, id: &str) -> Option<[f32; 4]> {
+        let Some((_, styled, layout)) = &self.motion_frame else {
+            return self.layout.by_node.get(id).map(|&i| self.layout.boxes[i].rect);
+        };
+        let [x, y, w, h] = layout.boxes[*layout.by_node.get(id)?].rect;
+        let mut points = [[x, y], [x + w, y], [x, y + h], [x + w, y + h]];
+        let mut at = styled.by_id.get(id).copied();
+        while let Some(i) = at {
+            let node = &styled.nodes[i];
+            if !node.style.transforms.is_empty()
+                && let Some(b) = node.node_id().and_then(|id| layout.by_node.get(id)).map(|&i| &layout.boxes[i])
+                && !b.anonymous
+            {
+                let transform = sheet_render::paint::BoxTransform::new(b.rect, &node.style);
+                points = points.map(|point| transform.project(point));
+            }
+            at = node.parent;
+        }
+        let x0 = points.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+        let y0 = points.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+        let x1 = points.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+        let y1 = points.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+        Some([x0, y0, x1 - x0, y1 - y0])
+    }
+
+    /// The topmost document node drawn at page point `p`.
+    pub fn hit(&self, p: [f32; 2]) -> Option<NodeId> {
+        fn walk(l: &Layout, st: &StyledTree, i: usize, p: [f32; 2], preview: bool) -> Option<usize> {
+            let b = &l.boxes[i];
+            let [x, y, w, h] = b.rect;
+            let s = &st.nodes[b.styled].style;
+            let p = if preview && i != 0 && !b.anonymous {
+                if !s.visible || s.opacity <= 0.001 { return None; }
+                if s.transforms.is_empty() { p } else {
+                    sheet_render::paint::BoxTransform::new(b.rect, s).unproject(p)?
+                }
+            } else {
+                p
+            };
+            let inside = p[0] >= x && p[0] <= x + w && p[1] >= y && p[1] <= y + h;
+            let clips = s.overflow_x != sheet_css::style::Overflow::Visible
+                || s.overflow_y != sheet_css::style::Overflow::Visible;
+            if clips && !inside {
+                return None;
+            }
+            sheet_render::paint::in_paint_order(l, st, &b.children).into_iter().rev()
+                .find_map(|child| walk(l, st, child, p, preview))
+                .or_else(|| (inside && !b.anonymous && i != 0).then_some(i))
+        }
+        let preview = self.motion_frame.as_ref();
+        let (styled, layout) = preview.map_or((&self.styled, &self.layout), |(_, styled, layout)| (styled, layout));
+        let b = &layout.boxes[walk(layout, styled, 0, p, preview.is_some())?];
+        styled.nodes[b.styled].node_id().map(str::to_owned)
+    }
+
+    /// Every layer drawn at page point `p`, deepest first, as the selection would take it: a
+    /// node inside a component instance counts as its instance, listed once.
+    pub fn hits_at(&self, p: [f32; 2]) -> Vec<NodeId> {
+        fn walk(l: &Layout, st: &StyledTree, i: usize, p: [f32; 2], out: &mut Vec<usize>) {
+            let b = &l.boxes[i];
+            let [x, y, w, h] = b.rect;
+            let inside = p[0] >= x && p[0] <= x + w && p[1] >= y && p[1] <= y + h;
+            if st.nodes[b.styled].style.overflow_x != sheet_css::style::Overflow::Visible && !inside {
+                return;
+            }
+            if inside && !b.anonymous && i != 0 {
+                out.push(i);
+            }
+            for &c in &b.children {
+                walk(l, st, c, p, out);
+            }
+        }
+        let mut boxes = Vec::new();
+        walk(&self.layout, &self.styled, 0, p, &mut boxes);
+        let mut out: Vec<NodeId> = Vec::new();
+        for &i in boxes.iter().rev() {
+            let Some(id) = self.styled.nodes[self.layout.boxes[i].styled].node_id() else { continue };
+            if self.page.as_deref() == Some(id) {
+                continue;
+            }
+            let target = self.selection_target(id).to_owned();
+            if !out.contains(&target) {
+                out.push(target);
+            }
+        }
+        out
+    }
+
+    /// The outermost instance at this node, including an instance placed inside another.
+    fn selection_target<'a>(&'a self, id: &'a str) -> &'a str {
+        let mut root = id;
+        let mut at = Some(id);
+        while let Some(node) = at.filter(|node| self.in_instance.contains(*node)) {
+            if self.instance_roots.contains(node) {
+                root = node;
+            }
+            at = self.doc.nodes.get(node).and_then(Node::parent_id);
+        }
+        root
+    }
+
+    /// Where a drop at a node lands: the nearest instance slot holding it, else (as for
+    /// selection) the outermost instance around it, else the node itself.
+    fn drop_target<'a>(&'a self, id: &'a str) -> &'a str {
+        let mut root = id;
+        let mut at = Some(id);
+        while let Some(node) = at.filter(|node| self.in_instance.contains(*node)) {
+            if self.slots.contains(node) {
+                return node;
+            }
+            if self.instance_roots.contains(node) {
+                root = node;
+            }
+            at = self.doc.nodes.get(node).and_then(Node::parent_id);
+        }
+        root
+    }
+
+    pub fn can_move(&self, id: &str) -> bool {
+        self.page.as_deref() != Some(id) && self.selection_target(id) == id
+    }
+
+    /// Selection goes to the top-level frame first, then deeper on repeated clicks inside it,
+    /// as design tools do: a click selects the outermost unselected ancestor below the selection.
+    pub fn pick(&self, deepest: &str) -> NodeId {
+        if self.in_instance.contains(deepest) {
+            return self.selection_target(deepest).to_owned();
+        }
+        let mut chain = vec![deepest.to_owned()];
+        let mut cur = self.doc.nodes.get(deepest).and_then(Node::parent_id).map(str::to_owned);
+        while let Some(c) = cur {
+            if self.page.as_deref() == Some(c.as_str()) {
+                break;
+            }
+            chain.push(c.clone());
+            cur = self.doc.nodes.get(&c).and_then(Node::parent_id).map(str::to_owned);
+        }
+        chain.reverse();
+        match &self.selected {
+            Some(sel) => match chain.iter().position(|c| c == sel) {
+                Some(k) if k + 1 < chain.len() => chain[k + 1].clone(),
+                Some(_) => sel.clone(),
+                None => {
+                    // Selecting a sibling at the selection's depth keeps that depth.
+                    let depth = self.depth(sel);
+                    chain.get(depth.min(chain.len() - 1)).cloned().unwrap_or_else(|| chain[0].clone())
+                }
+            },
+            None => chain[0].clone(),
+        }
+    }
+
+    fn depth(&self, id: &str) -> usize {
+        let mut d = 0;
+        let mut cur = self.doc.nodes.get(id).and_then(Node::parent_id);
+        while let Some(c) = cur {
+            if self.page.as_deref() == Some(c) {
+                break;
+            }
+            d += 1;
+            cur = self.doc.nodes.get(c).and_then(Node::parent_id);
+        }
+        d
+    }
+
+    /// Unfolds every layer above `id` in the layers panel (for this session; the remembered
+    /// folding is untouched) and returns its row there.
+    pub fn expand_to(&mut self, id: &str) -> Option<usize> {
+        let mut opened = false;
+        let mut cur = self.doc.nodes.get(id).and_then(Node::parent_id).map(str::to_owned);
+        while let Some(c) = cur {
+            opened |= self.collapsed.remove(&c);
+            cur = self.doc.nodes.get(&c).and_then(Node::parent_id).map(str::to_owned);
+        }
+        if opened {
+            self.rows = Rc::new(self.layer_rows());
+            self.rows_gen += 1;
+        }
+        self.rows.iter().position(|(r, _)| r == id)
+    }
+
+    /// Selects `id`, switching to the page it is on first.
+    pub fn reveal(&mut self, id: &str) {
+        let mut top = id.to_owned();
+        while let Some(p) = self.doc.nodes.get(&top).and_then(|n| n.parent_id()) {
+            top = p.to_owned();
+        }
+        let page = self.doc.is_page_node(&top).then_some(top);
+        if page != self.page {
+            self.set_page(page);
+        }
+        self.select(Some(id.to_owned()));
+    }
+
+    /// The icons placed in this design (library ones and ones made from SVG), once each by
+    /// source and name, with the nodes that draw them, in name order.
+    pub fn icons_in_use(&self) -> Vec<UsedIcon> {
+        let mut found: BTreeMap<(String, &'static str), (IconSource, Vec<NodeId>)> = BTreeMap::new();
+        for node in self.doc.nodes.values() {
+            let Node::Element(e) = node else { continue };
+            if e.tag != "svg" {
+                continue;
+            }
+            let (Some(lib), Some(name)) = (e.attributes.get("data-icon-library"), e.attributes.get("data-icon-name")) else { continue };
+            let source = match sheet_icons::Library::parse(lib) {
+                Some(l) => IconSource::Library(l),
+                None if lib == sheet_icons::svg::CUSTOM_LIBRARY => IconSource::Custom,
+                None => continue,
+            };
+            let key = match source {
+                IconSource::Library(l) => l.id(),
+                IconSource::Custom => sheet_icons::svg::CUSTOM_LIBRARY,
+            };
+            found.entry((name.clone(), key)).or_insert((source, Vec::new())).1.push(e.id.clone());
+        }
+        found
+            .into_iter()
+            .map(|((name, _), (source, mut ids))| {
+                ids.sort();
+                UsedIcon { source, name, ids }
+            })
+            .collect()
+    }
+
+    /// Writes the open design, branch, page and selection for agents' `getSelection`, when
+    /// they changed since the last write. A failed write keeps the old one and tries again.
+    pub fn publish_focus(&mut self, db: &Db) {
+        let focus = sheet_db::EditorFocus {
+            design_id: self.design.id.clone(),
+            draft_id: self.branch.as_ref().map(|b| b.id.clone()),
+            page_id: self.page.clone(),
+            selection: self.selected.iter().cloned().collect(),
+        };
+        if self.published_focus.as_ref() == Some(&focus) {
+            return;
+        }
+        if db.set_editor_focus(&focus).is_ok() {
+            self.published_focus = Some(focus);
+        }
+    }
+
+    pub fn select(&mut self, id: Option<NodeId>) {
+        let id = id.map(|id| self.selection_target(&id).to_owned());
+        if self.selected != id {
+            // The inspector follows the selection; Comments, History and Export stay put.
+            if self.right == RightTab::Design {
+                self.right_open = id.is_some();
+            }
+            self.selected = id;
+            self.sync_fields();
+            self.sync_selection_vars();
+            // A new selection shows its own variables again.
+            self.vars_all = false;
+        }
+    }
+
+    /// The element the inspector styles: the selection, or a selected text run's element.
+    pub fn style_target(&self) -> Option<NodeId> {
+        let id = self.selected.as_ref()?;
+        match self.doc.nodes.get(id)? {
+            Node::Element(_) => Some(id.clone()),
+            Node::Text(t) => t.parent_id.clone().filter(|p| self.doc.element(p).is_some()),
+        }
+    }
+
+    /// Whether the inspector shows type controls: the selection is a run of text or an
+    /// element holding only one.
+    pub fn is_text(&self) -> bool {
+        self.text_edit.is_some()
+    }
+
+    /// The style the Fill row edits: the text colour on text, the background otherwise.
+    pub fn fill_property(&self) -> &'static str {
+        if self.is_text() { "color" } else { "background" }
+    }
+
+    pub fn fill_paint(&self) -> Option<crate::props::Paint> {
+        let value = self.style(self.fill_property())?;
+        if let Some(paint) = crate::props::Paint::parse(value) {
+            return Some(paint);
+        }
+        if !value.contains("var(") { return None; }
+        let id = self.style_target()?;
+        let computed = &self.styled.nodes[*self.styled.by_id.get(&id)?].style;
+        if self.is_text() {
+            Some(crate::props::Paint::from_rgba(computed.color))
+        } else {
+            computed.background_images.is_empty().then(|| crate::props::Paint::from_rgba(computed.background_color))
+        }
+    }
+
+    pub fn is_svg(&self) -> bool {
+        self.style_target().and_then(|id| self.doc.element(&id)).is_some_and(|e| e.namespace == sheet_model::Namespace::Svg)
+    }
+
+    pub fn svg_paints(&self) -> Vec<(NodeId, sheet_render::SvgPaintKind, Option<sheet_css::Rgba>)> {
+        self.style_target().map_or_else(Vec::new, |id| sheet_render::svg_paints(&self.styled, &id))
+    }
+
+    pub fn svg_fill_kind(&self, paints: &[(NodeId, sheet_render::SvgPaintKind, Option<sheet_css::Rgba>)]) -> sheet_render::SvgPaintKind {
+        use sheet_render::SvgPaintKind::{Fill, Stroke};
+        let has = |kind| paints.iter().any(|(_, k, color)| *k == kind && color.is_some());
+        if !has(Fill) && (has(Stroke) || !paints.iter().any(|(_, kind, _)| *kind == Fill)) { Stroke } else { Fill }
+    }
+
+    fn svg_paint_operations(
+        base: &Document, paints: &[(NodeId, sheet_render::SvgPaintKind, Option<sheet_css::Rgba>)],
+        kind: sheet_render::SvgPaintKind, replace: Option<sheet_css::Rgba>, value: &str,
+    ) -> Option<Vec<Operation>> {
+        let color = sheet_css::color::parse_color(value).map(|c| c.resolve(sheet_css::Rgba::BLACK));
+        let painted = paints.iter().any(|(_, property, color)| *property == kind && color.is_some());
+        let mut operations = Vec::new();
+        for (id, property, current) in paints {
+            if *property != kind || replace.is_some_and(|c| *current != Some(c)) || (painted && current.is_none()) || *current == color {
+                continue;
+            }
+            let mut value = value.to_owned();
+            if base.element(id).and_then(|node| node.styles.get(kind.property())).is_some_and(|v| v.trim_end().ends_with("!important")) {
+                value.push_str(" !important");
+            }
+            let styles = BTreeMap::from([(kind.property().into(), Some(value))]);
+            operations.push(style_operation(base, id, styles)?);
+        }
+        Some(operations)
+    }
+
+    pub fn set_svg_paint(&mut self, db: &Db, kind: sheet_render::SvgPaintKind, replace: Option<sheet_css::Rgba>, value: &str) {
+        match Self::svg_paint_operations(&self.doc, &self.svg_paints(), kind, replace, value) {
+            Some(operations) if !operations.is_empty() => self.transact(db, Transaction::new("Edit SVG colour", operations)),
+            None => self.status = Some("Clear the existing component override before editing this SVG colour.".into()),
+            _ => {}
+        }
+    }
+
+    pub fn preview_svg_paint(&mut self, kind: sheet_render::SvgPaintKind, replace: Option<sheet_css::Rgba>, value: &str) {
+        let Some(id) = self.style_target() else { return };
+        let base = match &self.gesture {
+            Gesture::Styling { base, .. } => base.clone(),
+            Gesture::Idle => self.doc.clone(),
+            _ => return,
+        };
+        let styled = self.live_base.as_ref().map_or(&self.styled, |(styled, _)| styled);
+        let paints = sheet_render::svg_paints(styled, &id);
+        let Some(operations) = Self::svg_paint_operations(&base, &paints, kind, replace, value) else { return };
+        self.preview_operations(id, base, operations);
+    }
+
+    /// The inspector's editable rows for the selection.
+    pub fn sync_fields(&mut self) {
+        self.fields.clear();
+        self.quick.clear();
+        self.text_edit = None;
+        let Some(id) = self.selected.clone() else { return };
+        match self.doc.nodes.get(&id) {
+            Some(Node::Element(_)) => {
+                // A text-only element edits its text in place, as the text layer does.
+                let index = self.doc.index();
+                if let [only] = index.children(&id)
+                    && let Some(Node::Text(t)) = self.doc.nodes.get(only)
+                {
+                    self.text_edit = Some(TextEdit::new(t.text.clone()));
+                }
+            }
+            Some(Node::Text(t)) => self.text_edit = Some(TextEdit::new(t.text.clone())),
+            None => {}
+        }
+        let Some(target) = self.style_target() else { return };
+        self.sync_declared(&target);
+        let Some(e) = self.doc.element(&target) else { return };
+        let fill = if self.is_svg() {
+            let paints = self.svg_paints();
+            let kind = self.svg_fill_kind(&paints);
+            let mut colors = paints.iter().filter_map(|(_, k, color)| (*k == kind).then_some(*color).flatten());
+            colors.next().filter(|first| colors.all(|color| color == *first)).map(crate::props::Paint::from_rgba)
+        } else {
+            self.fill_paint()
+        };
+        let value = |name: &str, kind: FieldKind| -> String {
+            let style = e.styles.get(name).map(String::as_str);
+            match kind {
+                FieldKind::Length if name == "border-radius" && style.is_some_and(|value| value.contains("var(")) => {
+                    self.computed(name).unwrap_or_default()
+                }
+                FieldKind::Length => style.map(crate::props::bare_px).unwrap_or_default(),
+                FieldKind::Raw => style.map(str::to_owned).unwrap_or_default(),
+                FieldKind::Rotation => {
+                    let r = crate::props::rotation(e.styles.get("transform").map(String::as_str));
+                    if r == 0.0 { String::new() } else { format!("{r}") }
+                }
+                FieldKind::Percent => style.and_then(|o| o.trim().parse::<f32>().ok()).map(|o| format!("{}", (o * 100.0).round())).unwrap_or_default(),
+                FieldKind::FillHex => fill.as_ref().map(|p| p.hex.clone()).unwrap_or_default(),
+                FieldKind::FillAlpha => fill.as_ref().map(|p| p.alpha.to_string()).unwrap_or_default(),
+                FieldKind::Motion(m, i) => {
+                    let part = m.effective(&self.declared).and_then(|l| l.parts.get(i).cloned()).unwrap_or_default();
+                    if m.is_time(i) { crate::motion::as_ms(&part) } else { part }
+                }
+            }
+        };
+        self.quick = QUICK.iter().map(|&(k, kind)| {
+            let original = value(k, kind);
+            PropField { name: k.to_owned(), edit: TextEdit::new(original.clone()), original }
+        }).collect();
+        self.fields = e.styles.iter().map(|(k, v)| PropField { name: k.clone(), edit: TextEdit::new(v.clone()), original: v.clone() }).collect();
+    }
+
+    /// Writes `styles` on the inspector's target as one undo step.
+    pub fn set_styles(&mut self, db: &Db, styles: BTreeMap<String, Option<String>>, label: &str) {
+        let Some(id) = self.style_target() else { return };
+        let unchanged = self.doc.element(&id).is_some_and(|e| styles.iter().all(|(k, v)| e.styles.get(k) == v.as_ref()));
+        if unchanged {
+            return;
+        }
+        self.patch_styles(db, &id, styles, label);
+    }
+
+    /// One style on the inspector's target (`None` removes it).
+    pub fn set_style(&mut self, db: &Db, name: &str, value: Option<String>) {
+        self.set_styles(db, BTreeMap::from([(name.to_owned(), value)]), "Edit style");
+    }
+
+    /// The current value of style `name` on the inspector's target.
+    pub fn style(&self, name: &str) -> Option<&str> {
+        let id = self.style_target()?;
+        self.doc.element(&id)?.styles.get(name).map(String::as_str)
+    }
+
+    /// Restyles the inspector's target live from the document as it was when the control was
+    /// pressed, without saving; [`Editor::end_style_preview`] saves it.
+    pub fn preview_styles(&mut self, styles: BTreeMap<String, Option<String>>) {
+        self.stop_motion();
+        let (id, base) = match &self.gesture {
+            Gesture::Styling { id, base, .. } => (id.clone(), base.clone()),
+            Gesture::Idle => {
+                let Some(id) = self.style_target() else { return };
+                (id, self.doc.clone())
+            }
+            _ => return,
+        };
+        let Some(element) = base.element(&id) else { return };
+        let styles: BTreeMap<_, _> = styles.into_iter().filter(|(k, v)| element.styles.get(k) != v.as_ref()).collect();
+        let operations = if styles.is_empty() {
+            Vec::new()
+        } else {
+            let Some(op) = style_operation(&base, &id, styles) else { return };
+            vec![op]
+        };
+        self.preview_operations(id, base, operations);
+    }
+
+    fn preview_operations(&mut self, id: NodeId, base: Rc<Document>, operations: Vec<Operation>) {
+        if operations.is_empty() && self.gesture.is_idle() { return; }
+        let tx = Transaction::new("Preview style", operations.clone());
+        if let Ok(result) = base.apply(&tx) {
+            self.gesture = Gesture::Styling { id: id.clone(), base, operations };
+            self.doc = Rc::new(result.document);
+            self.lay_out_live(&id);
+        }
+    }
+
+    /// Saves a live restyle as one transaction, or puts the document back when cancelled.
+    pub fn end_style_preview(&mut self, db: &Db, cancelled: bool, label: &str) {
+        if !matches!(self.gesture, Gesture::Styling { .. }) { return; }
+        let Gesture::Styling { base, operations, .. } = std::mem::replace(&mut self.gesture, Gesture::Idle) else { return };
+        self.doc = base;
+        if cancelled || operations.is_empty() {
+            self.relayout();
+        } else {
+            self.transact(db, Transaction::new(label, operations));
+        }
+    }
+
+    /// Reads what styles `target`: its matching rules, and the declarations that win at rest.
+    fn sync_declared(&mut self, target: &str) {
+        let viewport = sheet_render::page_box(&self.doc, &self.page);
+        let mut rules = sheet_css::rules::rules_for(&self.doc, viewport, target);
+        // Tailwind's preflight resets every element it covers; listing it would bury the rest.
+        rules.retain(|r| r.sheet != sheet_model::tailwind::BASE_STYLESHEET);
+        let sizes = sheet_render::container_sizes(&self.styled, &self.layout);
+        let mut matched = StyledTree::matched_declarations(
+            &self.doc, &self.page, sheet_css::Env { viewport }, &HashSet::from([target.to_owned()]), &sizes,
+        );
+        let normal = matched.remove(target).unwrap_or_default();
+        // The keyframes the animation plays sit with the rules, so the CSS list shows them.
+        if let Some(name) = Motion::Animation.effective(&normal).map(|l| l.parts[0].clone()) {
+            for sheet in self.doc.ordered_stylesheets() {
+                for rule in sheet.ordered_rules() {
+                    if rule.conditions.iter().any(|c| matches!(c, sheet_model::Condition::Keyframes { name: n, .. } if *n == name)) {
+                        rules.push(sheet_css::rules::Matched { sheet: sheet.name.clone(), selector: rule.selector.clone(), conditions: vec![format!("@keyframes {name}")], declarations: rule.declarations.clone(), state: sheet_css::rules::State::Rest });
+                    }
+                }
+            }
+        }
+        self.declared = normal;
+        self.rules = rules;
+    }
+
+    /// The motion `m` the inspector's target shows, from inline styles, class CSS or Tailwind.
+    pub fn motion_layer(&self, m: Motion) -> Option<crate::motion::Layer> {
+        m.effective(&self.declared)
+    }
+
+    /// Inline longhands of `m` on the target, each mapped to removal: a shorthand written
+    /// beside them would be ambiguous.
+    fn inline_longhands_cleared(&self, m: Motion) -> BTreeMap<String, Option<String>> {
+        let doc = match &self.gesture {
+            Gesture::Styling { base, .. } => base,
+            _ => &self.doc,
+        };
+        let inline = self.style_target().and_then(|id| doc.element(&id)).map(|e| &e.styles);
+        m.longhands().iter().copied().chain(m.extra_longhands().iter().map(|(key, _)| *key)).filter(|k| inline.is_some_and(|styles| styles.contains_key(*k))).map(|k| (k.to_owned(), None)).collect()
+    }
+
+    /// The styles that set part `index` of motion `m` to `value`: the shorthand, built on what
+    /// the target shows now (a class or Tailwind's longhands included), written inline.
+    pub fn motion_styles(&self, m: Motion, index: usize, value: &str) -> BTreeMap<String, Option<String>> {
+        let mut layer = self.motion_layer(m).unwrap_or_else(|| m.parse(""));
+        if let Some(p) = layer.parts.get_mut(index) {
+            *p = value.trim().to_owned();
+        }
+        if m == Motion::Animation && index == 0 && layer.parts[1].is_empty() {
+            layer.parts[1] = "400ms".into();
+        }
+        let mut styles = self.inline_longhands_cleared(m);
+        styles.insert(m.property().to_owned(), None);
+        styles.extend(m.declarations(&layer));
+        styles
+    }
+
+    /// Sets part `index` of motion `m` to `value` as one undo step.
+    pub fn set_motion(&mut self, db: &Db, m: Motion, index: usize, value: &str) {
+        let styles = self.motion_styles(m, index, value);
+        self.set_styles(db, styles, "Edit motion");
+    }
+
+    /// Removes motion `m`: its inline styles go, and when a rule still sets it, an inline
+    /// `none` turns it off.
+    pub fn clear_motion(&mut self, db: &Db, m: Motion) {
+        let from_rules = self.rules.iter().any(|r| r.state == sheet_css::rules::State::Rest && r.declarations.keys().any(|k| k == m.property() || m.longhands().contains(&k.as_str()) || m.extra_longhands().iter().any(|(key, _)| *key == k)));
+        let mut styles = self.inline_longhands_cleared(m);
+        let important = self.motion_layer(m).is_some_and(|layer| layer.important);
+        styles.insert(m.property().to_owned(), from_rules.then(|| if important { "none !important".into() } else { "none".into() }));
+        self.set_styles(db, styles, "Remove motion");
+    }
+
+    /// Plays the selection's motion on the canvas from `clock`, or says why there is none.
+    pub fn play_motion(&mut self, clock: f64) {
+        self.stop_motion();
+        if !self.gesture.is_idle() || self.scrub.is_some() { return; }
+        let Some(id) = self.style_target() else { return };
+        if self.doc.element(&id).is_none() {
+            return;
+        }
+        let env = sheet_css::Env { viewport: sheet_render::page_box(&self.doc, &self.page) };
+        let sizes = sheet_render::container_sizes(&self.styled, &self.layout);
+        let (rest, hover) = StyledTree::hover_declarations(&self.doc, &self.page, env, &id, &sizes);
+        match crate::playback::Playback::new_in(&self.doc, &id, rest, hover, clock, env.viewport) {
+            Ok(play) => self.playing = Some(play),
+            Err(silent) => self.status = Some(silent.message()),
+        }
+    }
+
+    /// Discards the canvas-only frame without touching an active edit gesture.
+    pub fn stop_motion(&mut self) {
+        self.playing = None;
+        self.clear_motion_frame();
+    }
+
+    fn clear_motion_frame(&mut self) {
+        self.motion_sample = None;
+        if self.motion_frame.take().is_some() && self.motion_root.is_none() {
+            self.canvas_gen += 1;
+        }
+        self.motion_root = None;
+    }
+
+    /// Samples into a temporary render document; saves and gestures read the authored document.
+    pub fn step_motion(&mut self, clock: f64) -> bool {
+        let Some(play) = &self.playing else { return false };
+        if !self.gesture.is_idle() || self.style_target().as_deref() != Some(play.id.as_str()) {
+            self.stop_motion();
+            return true;
+        }
+        let Some(styles) = play.styles_at(clock) else {
+            self.stop_motion();
+            return true;
+        };
+        if self.motion_sample.as_ref() == Some(&styles) {
+            return false;
+        }
+        if styles.is_empty() {
+            let changed = self.motion_frame.is_some();
+            self.clear_motion_frame();
+            self.motion_sample = Some(styles);
+            return changed;
+        }
+        let id = play.id.clone();
+        let Some(op) = style_operation(&self.doc, &id, styles.clone()) else {
+            self.stop_motion();
+            return true;
+        };
+        let Ok(result) = self.doc.apply(&Transaction::new("Motion preview", vec![op])) else {
+            self.stop_motion();
+            return true;
+        };
+        let doc = Rc::new(result.document);
+        let root = self.top_root(&self.layout, &id);
+        let partial = root.as_deref()
+            .filter(|root| *root != id || !styles.contains_key("position"))
+            .and_then(|root| sheet_render::relayout_root(&doc, &self.page, &self.images, &self.styled, &self.layout, root));
+        let (styled, layout) = match partial {
+            Some(frame) => {
+                if self.motion_frame.is_some() && self.motion_root.is_none() {
+                    self.canvas_gen += 1;
+                }
+                self.motion_root = root;
+                self.motion_gen += 1;
+                frame
+            }
+            None => {
+                self.motion_root = None;
+                self.canvas_gen += 1;
+                lay_out(&doc, &self.page, &self.images)
+            }
+        };
+        self.motion_sample = Some(styles);
+        self.motion_frame = Some((doc, Rc::new(styled), Rc::new(layout)));
+        true
+    }
+
+    /// Gives the selection a preset animation: writes its `@keyframes` when the design has none
+    /// by that name, and sets `animation`, keeping any duration or easing already chosen.
+    pub fn apply_animation_preset(&mut self, db: &Db, preset: &crate::motion::Preset) {
+        let Some(id) = self.style_target() else { return };
+        let mut ops = Vec::new();
+        let viewport = sheet_render::page_box(&self.doc, &self.page);
+        let name = crate::playback::preset_keyframe_name(&self.doc, preset, viewport);
+        if !crate::playback::has_keyframes(&self.doc, &name) {
+            let sheet_id = match self.doc.ordered_stylesheets().first() {
+                Some(sheet) => sheet.id.clone(),
+                None => {
+                    let sheet = sheet_model::StyleSheet { id: sheet_model::new_id("sheet"), name: "Motion".into(), order: 0.0, rules: Default::default(), rule_order: Vec::new() };
+                    let id = sheet.id.clone();
+                    ops.push(Operation::StylesheetInsert { stylesheet: sheet });
+                    id
+                }
+            };
+            let mut order = self.doc.stylesheets.get(&sheet_id).map_or(0.0, |s| s.rules.values().map(|r| r.order).fold(0.0_f64, f64::max)) + 1.0;
+            for (selector, decls) in preset.frames {
+                let declarations = decls.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+                let rule = sheet_model::StyleRule { id: sheet_model::new_id("rule"), selector: (*selector).to_owned(), declarations, conditions: vec![sheet_model::Condition::Keyframes { name: name.clone(), definition: None }], order };
+                order += 1.0;
+                ops.push(Operation::RuleInsert { stylesheet_id: sheet_id.clone(), rule });
+            }
+        }
+        let defaults = Motion::Animation.parse(&format!("{name} {}", preset.timing));
+        let mut layer = Motion::Animation.effective(&self.declared).unwrap_or_else(|| defaults.clone());
+        for (i, part) in layer.parts.iter_mut().enumerate() {
+            if i == 0 || part.is_empty() {
+                part.clone_from(&defaults.parts[i]);
+            }
+        }
+        let mut styles = self.inline_longhands_cleared(Motion::Animation);
+        styles.insert("animation".to_owned(), None);
+        styles.extend(Motion::Animation.declarations(&layer));
+        let Some(op) = style_operation(&self.doc, &id, styles) else { return };
+        ops.push(op);
+        self.transact(db, Transaction::new(format!("Animate: {}", preset.title), ops));
+    }
+
+    /// Whether dragging `id` moves it: a box positioned by `left`/`top`.
+    pub fn movable(&self, id: &str) -> Option<(f32, f32)> {
+        let e = self.doc.element(id)?;
+        let pos = e.styles.get("position").map(String::as_str);
+        let i = *self.styled.by_id.get(id)?;
+        let computed = &self.styled.nodes[i].style;
+        let absolute = matches!(pos, Some("absolute") | Some("fixed")) || matches!(computed.position, sheet_css::style::Position::Absolute | sheet_css::style::Position::Fixed);
+        if !absolute {
+            return None;
+        }
+        // A layer pinned right, bottom, centre or by scale has no px offset to read; take it
+        // from where it is laid out in its frame.
+        let laid = || {
+            let frame = self.containing_box(id)?;
+            let r = self.layout.boxes[*self.layout.by_node.get(id)?].rect;
+            Some(((r[0] - frame[0]).round(), (r[1] - frame[1]).round()))
+        };
+        let left = px(e.styles.get("left")).or_else(|| computed.inset.left.fixed()).or_else(|| laid().map(|l| l.0)).unwrap_or(0.0);
+        let top = px(e.styles.get("top")).or_else(|| computed.inset.top.fixed()).or_else(|| laid().map(|l| l.1)).unwrap_or(0.0);
+        Some((left, top))
+    }
+
+    /// Applies `tx`, records its inverse for undo, saves, and lays out again.
+    /// Writes `tx` through the store (compare-and-swap, logged). When an agent moved the
+    /// design meanwhile, the editor takes the newer document and applies `tx` on top once.
+    /// Returns the inverse on success.
+    fn commit(&mut self, db: &Db, tx: &Transaction) -> Option<Transaction> {
+        for _ in 0..2 {
+            let applied = match &self.branch {
+                Some(b) => db.apply_draft_tx(&self.design.id, &b.id, b.revision, tx),
+                None => db.apply(&self.design.id, self.design.revision, tx, "editor"),
+            };
+            match applied {
+                Ok(sheet_db::Applied::Applied { revision, document, inverse, .. }) => {
+                    match &mut self.branch {
+                        Some(b) => b.revision = revision,
+                        None => self.design.revision = revision,
+                    }
+                    self.doc = Rc::new(document);
+                    self.status = None;
+                    self.relayout();
+                    return Some(inverse);
+                }
+                Ok(sheet_db::Applied::Duplicate { .. }) => {
+                    self.reload(db);
+                    return None;
+                }
+                Ok(sheet_db::Applied::Stale { .. }) => {
+                    self.reload(db);
+                }
+                Err(e) => {
+                    self.status = Some(say(&e));
+                    return None;
+                }
+            }
+        }
+        self.status = Some("The design kept changing while this edit was saved, so it was not applied. Try it again.".into());
+        None
+    }
+
+    pub fn transact(&mut self, db: &Db, tx: Transaction) {
+        if let Some(inverse) = self.commit(db, &tx) {
+            self.undo.push(inverse);
+            if self.undo.len() > 200 {
+                self.undo.remove(0);
+            }
+            self.redo.clear();
+        }
+    }
+
+    fn replay(&mut self, db: &Db, undo: bool) {
+        let stack = if undo { &mut self.undo } else { &mut self.redo };
+        let Some(mut tx) = stack.pop() else { return };
+        // A replayed inverse is a new write: it needs its own idempotency id.
+        tx.id = sheet_model::new_id("tx");
+        match self.commit(db, &tx) {
+            Some(inverse) => {
+                if undo { self.redo.push(inverse) } else { self.undo.push(inverse) }
+            }
+            None => {
+                if undo { self.undo.push(tx) } else { self.redo.push(tx) }
+            }
+        }
+    }
+
+    /// Takes the stored document when it moved (an agent wrote), keeping selection and camera.
+    pub fn reload(&mut self, db: &Db) -> bool {
+        let fresh = match &self.branch {
+            Some(b) => db.draft(&self.design.id, &b.id).map(|(d, _, doc)| (d.revision != b.revision).then_some((Some(d), None, doc))),
+            None => db.get(&self.design.id).map(|rec| (rec.summary.revision != self.design.revision).then_some((None, Some(rec.summary), rec.document))),
+        };
+        match fresh {
+            Ok(Some((branch, summary, doc))) => {
+                if let Some(b) = branch {
+                    self.branch = Some(b);
+                }
+                if let Some(s) = summary {
+                    self.design = s;
+                }
+                self.doc = Rc::new(doc);
+                if let Some(p) = &self.page
+                    && !self.doc.nodes.contains_key(p)
+                {
+                    self.page = None;
+                }
+                self.relayout();
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                self.status = Some(say(&e));
+                false
+            }
+        }
+    }
+
+    /// The revision of what the editor shows: Main's, or the open branch's.
+    pub fn revision(&self) -> i64 {
+        self.branch.as_ref().map_or(self.design.revision, |b| b.revision)
+    }
+
+    /// Opens Main (`None`) or a branch for editing. History restarts: undo is per target.
+    pub fn switch_branch(&mut self, db: &Db, id: Option<&str>) {
+        let loaded = match id {
+            Some(id) => db.draft(&self.design.id, id).map(|(d, _, doc)| (Some(d), doc)),
+            None => db.get(&self.design.id).map(|rec| {
+                self.design = rec.summary;
+                (None, rec.document)
+            }),
+        };
+        match loaded {
+            Ok((branch, doc)) => {
+                self.branch = branch;
+                self.doc = Rc::new(doc);
+                self.undo.clear();
+                self.redo.clear();
+                self.page = None;
+                self.selected = None;
+                self.relayout();
+                self.refresh_branches(db);
+                self.refresh_versions(db);
+            }
+            Err(e) => self.status = Some(e.to_string()),
+        }
+    }
+
+    pub fn refresh_branches(&mut self, db: &Db) {
+        match db.drafts(&self.design.id) {
+            Ok(list) => self.branches = list.into_iter().filter(|d| matches!(d.status, Status::Active | Status::Proposed)).collect(),
+            Err(e) => self.status = Some(e.to_string()),
+        }
+    }
+
+    /// A new branch of what is open: of Main, or of the open branch (with its work so far).
+    pub fn create_branch(&mut self, db: &Db) {
+        let name = format!("Branch {}", self.branches.len() + 1);
+        let from = self.branch.as_ref().map(|b| b.id.clone());
+        match db.create_draft_from(&self.design.id, &name, from.as_deref()) {
+            Ok(d) => self.switch_branch(db, Some(&d.id)),
+            Err(e) => self.status = Some(e.to_string()),
+        }
+    }
+
+    /// Applies the branch to Main. With no conflicts it applies at once; otherwise it opens the
+    /// review, and applies once every conflict has a side picked.
+    pub fn apply_branch(&mut self, db: &Db) {
+        let Some(b) = self.branch.clone() else { return };
+        let comparison = match db.compare_draft(&self.design.id, &b.id) {
+            Ok(c) => c,
+            Err(e) => {
+                self.status = Some(say(&e));
+                return;
+            }
+        };
+        let picks = match &self.review {
+            Some(r) if r.comparison.main_revision == comparison.main_revision && r.comparison.draft.revision == comparison.draft.revision => r.picks.clone(),
+            _ => BTreeMap::new(),
+        };
+        let open: Vec<&String> = comparison.unresolved.iter().filter(|id| !picks.contains_key(*id)).collect();
+        if !open.is_empty() {
+            self.review = Some(Review { comparison, picks });
+            return;
+        }
+        match db.apply_draft(&self.design.id, &b.id, comparison.main_revision, comparison.draft.revision, &picks) {
+            Ok(sheet_db::branches::BranchApply::Applied { .. }) => {
+                self.review = None;
+                self.switch_branch(db, None);
+            }
+            Ok(sheet_db::branches::BranchApply::Unresolved { unresolved, .. }) => {
+                self.status = Some(format!("{} conflicts are still open; nothing was applied.", unresolved.len()));
+            }
+            Err(e) => self.status = Some(e.to_string()),
+        }
+    }
+
+    /// Picks a side for one conflict, or for every conflict at once (`id` = None).
+    pub fn pick_side(&mut self, id: Option<&str>, side: sheet_model::merge::Side) {
+        let Some(r) = self.review.as_mut() else { return };
+        match id {
+            Some(id) => {
+                r.picks.insert(id.to_owned(), side);
+            }
+            None => {
+                for c in &r.comparison.unresolved {
+                    r.picks.insert(c.clone(), side);
+                }
+            }
+        }
+    }
+
+    pub fn close_branch(&mut self, db: &Db) {
+        let Some(b) = self.branch.clone() else { return };
+        match db.transition_draft(&self.design.id, &b.id, &[Status::Active, Status::Proposed], Status::Closed, None) {
+            Ok(_) => self.switch_branch(db, None),
+            Err(e) => self.status = Some(e.to_string()),
+        }
+    }
+
+    pub fn undo(&mut self, db: &Db) {
+        self.replay(db, true);
+    }
+
+    pub fn redo(&mut self, db: &Db) {
+        self.replay(db, false);
+    }
+
+    /// Restyles `id`. On a node bound to a component instance the change becomes that
+    /// instance's override (merged over the one it has), as the TS editor does.
+    pub fn patch_styles(&mut self, db: &Db, id: &str, styles: BTreeMap<String, Option<String>>, label: &str) {
+        let Some(op) = style_operation(&self.doc, id, styles) else {
+            self.status = Some("This part of the instance already has a different override. Clear it before restyling.".into());
+            return;
+        };
+        self.transact(db, Transaction::new(label, vec![op]));
+    }
+
+    /// The instance the selection belongs to, with its component's name.
+    pub fn selected_instance(&self) -> Option<(&sheet_model::Instance, String, bool)> {
+        let id = self.selected.as_deref()?;
+        let b = self.doc.bound_index().get(id).cloned()?;
+        let inst = self.doc.instances.get(&b.instance)?;
+        let name = self.doc.components.get(&inst.component_id).map(|c| c.name.clone()).unwrap_or_default();
+        Some((inst, name, inst.overrides.contains_key(id)))
+    }
+
+    pub fn clear_override(&mut self, db: &Db) {
+        let Some(id) = self.selected.clone() else { return };
+        let Some(b) = self.doc.bound_index().get(&id).cloned() else { return };
+        self.transact(db, Transaction::new("Clear override", vec![Operation::InstanceClearOverride { instance_id: b.instance, id }]));
+    }
+
+    /// Makes a component from the selected element: its subtree, copied as the template, and
+    /// the element itself replaced in place by the component's first instance.
+    pub fn define_component(&mut self, db: &Db) {
+        let Some(id) = self.selected.clone() else {
+            self.status = Some("Select an element to make a component from it.".into());
+            return;
+        };
+        let Some(Node::Element(original)) = self.doc.nodes.get(&id) else {
+            self.status = Some("Select an element, not text, to make a component from it.".into());
+            return;
+        };
+        if self.page.as_deref() == Some(id.as_str()) {
+            self.status = Some("A page can't become a component; select a frame or layer on it instead.".into());
+            return;
+        }
+        let (parent, order) = (original.parent_id.clone(), original.order);
+        let place: BTreeMap<String, Option<String>> = ["position", "left", "top"].into_iter().filter_map(|k| original.styles.get(k).map(|v| (k.to_owned(), Some(v.clone())))).collect();
+        let index = self.doc.index();
+        let mut ids = vec![id.clone()];
+        ids.extend(self.doc.descendants(&index, &id));
+        let bound = self.doc.bound_index();
+        if ids.iter().any(|n| bound.contains_key(n)) {
+            self.status = Some("Components are made from ordinary layers, not from an instance's content.".into());
+            return;
+        }
+        let fresh: std::collections::HashMap<String, String> = ids.iter().map(|n| (n.clone(), sheet_model::new_id(if matches!(self.doc.nodes.get(n), Some(Node::Text(_))) { "text" } else { "element" }))).collect();
+        let template: Vec<Node> = ids
+            .iter()
+            .filter_map(|n| self.doc.nodes.get(n).cloned())
+            .map(|mut node| {
+                let new_id = fresh[node.id()].clone();
+                let parent = if node.id() == id { None } else { node.parent_id().map(|p| fresh[p].clone()) };
+                match &mut node {
+                    Node::Element(e) => {
+                        e.id = new_id;
+                        e.parent_id = parent;
+                        if e.id == fresh[&id] {
+                            // The template root sits off the page; a position belongs to instances.
+                            for k in ["position", "left", "top"] {
+                                e.styles.remove(k);
+                            }
+                        }
+                    }
+                    Node::Text(t) => {
+                        t.id = new_id;
+                        t.parent_id = parent;
+                    }
+                }
+                node
+            })
+            .collect();
+        let name = self.doc.layer_name(&id);
+        let (component, define) = Self::define_op(&name, fresh[&id].clone(), template);
+        self.create_placed_instance(db, format!("Make {name} a component"), component, parent, order, place, vec![define, Operation::NodeDelete { id }]);
+    }
+
+    /// The operation defining component `name` from `template` (rooted at `root`, off every
+    /// page), with the new component's id.
+    fn define_op(name: &str, root: NodeId, template: Vec<Node>) -> (String, Operation) {
+        let sheet = sheet_model::StyleSheet { id: sheet_model::new_id("stylesheet"), name: format!("component:{name}"), order: 1024.0, rules: Default::default(), rule_order: Vec::new() };
+        let component = sheet_model::Component { id: sheet_model::new_id("component"), name: name.to_owned(), template_root_ids: vec![root], stylesheet_id: Some(sheet.id.clone()), description: None, props: Vec::new() };
+        (component.id.clone(), Operation::ComponentDefine { component, template, stylesheet: Some(sheet) })
+    }
+
+    /// Defines component `name` from `template`, a subtree rooted at `root` off every page.
+    fn define(&mut self, db: &Db, name: String, root: NodeId, template: Vec<Node>) -> Option<String> {
+        let (id, op) = Self::define_op(&name, root, template);
+        let before = self.doc.components.len();
+        self.transact(db, Transaction::new(format!("Define {name}"), vec![op]));
+        (self.doc.components.len() > before).then_some(id)
+    }
+
+    /// A new component from nothing: a labelled button to restyle, placed as an instance.
+    pub fn new_component(&mut self, db: &Db) {
+        let n = self.doc.components.len() + 1;
+        let name = format!("Component {n}");
+        let (root, text) = (sheet_model::new_id("element"), sheet_model::new_id("text"));
+        let styles: BTreeMap<String, String> = [
+            ("display", "inline-flex"),
+            ("align-items", "center"),
+            ("justify-content", "center"),
+            ("gap", "8px"),
+            ("padding", "10px 18px"),
+            ("border-radius", "10px"),
+            ("background", "#171717"),
+            ("color", "#ffffff"),
+            ("font-size", "14px"),
+            ("font-weight", "500"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let template = vec![
+            Node::Element(sheet_model::ElementNode { id: root.clone(), parent_id: None, order: 1.0, namespace: sheet_model::Namespace::Html, tag: "div".into(), attributes: BTreeMap::new(), styles }),
+            Node::Text(sheet_model::TextNode { id: text, parent_id: Some(root.clone()), order: 1.0, text: "Button".into() }),
+        ];
+        if let Some(c) = self.define(db, name, root, template) {
+            self.insert_instance(db, &c);
+        }
+    }
+
+    /// A component's template as HTML to paste into a codebase.
+    pub fn component_code(&self, component: &str) -> Option<String> {
+        let c = self.doc.components.get(component)?;
+        let root = c.template_root_ids.first()?;
+        Some(self.doc.portable_node_html(root))
+    }
+
+    /// Turns the instance the selection belongs to into ordinary layers that look exactly as
+    /// it does now (overrides included), in its place, as one undo step. The component itself
+    /// stays; this copy just stops following it, so its layers can be moved and restyled.
+    pub fn detach_instance(&mut self, db: &Db) {
+        let Some(sel) = self.selected.clone() else { return };
+        let inst = match self.doc.bound_index().get(&sel) {
+            Some(b) => self.doc.instances.get(&b.instance).cloned(),
+            None => self.doc.instance_rooted_at(&sel).cloned(),
+        };
+        let Some(inst) = inst else {
+            self.status = Some("Select a component instance to detach it.".into());
+            return;
+        };
+        let index = self.doc.index();
+        let mut ids = vec![inst.root_id.clone()];
+        ids.extend(self.doc.descendants(&index, &inst.root_id));
+        let fresh: std::collections::HashMap<String, String> =
+            ids.iter().map(|n| (n.clone(), sheet_model::new_id(if matches!(self.doc.nodes.get(n), Some(Node::Text(_))) { "text" } else { "element" }))).collect();
+        let mut ops = vec![Operation::InstanceDelete { id: inst.id.clone() }];
+        for n in &ids {
+            let Some(mut node) = self.doc.nodes.get(n).cloned() else { continue };
+            let is_root = *n == inst.root_id;
+            match &mut node {
+                Node::Element(e) => {
+                    e.id = fresh[n].clone();
+                    if !is_root {
+                        e.parent_id = e.parent_id.as_ref().map(|p| fresh.get(p).cloned().unwrap_or_else(|| p.clone()));
+                    }
+                }
+                Node::Text(t) => {
+                    t.id = fresh[n].clone();
+                    t.parent_id = t.parent_id.as_ref().map(|p| fresh.get(p).cloned().unwrap_or_else(|| p.clone()));
+                }
+            }
+            ops.push(Operation::NodeInsert { node });
+        }
+        let name = self.doc.components.get(&inst.component_id).map(|c| c.name.clone()).unwrap_or_else(|| "instance".into());
+        let root = fresh[&inst.root_id].clone();
+        self.transact(db, Transaction::new(format!("Detach {name}"), ops));
+        if self.doc.nodes.contains_key(&root) {
+            self.select(Some(root));
+        }
+    }
+
+    /// Renames the component `component_edit` holds; a blank name leaves it as it was.
+    pub fn rename_component(&mut self, db: &Db) {
+        let Some((id, edit)) = self.component_edit.take() else { return };
+        let name = edit.text.trim().to_owned();
+        if name.is_empty() || self.doc.components.get(&id).is_some_and(|c| c.name == name) {
+            return;
+        }
+        self.transact(db, Transaction::new(format!("Rename component to {name}"), vec![Operation::ComponentRename { id, name }]));
+    }
+
+    /// Applies one change to the design's variables as one undo step; a refusal (bad name or
+    /// value) goes to the status line and changes nothing.
+    fn change_variables(&mut self, db: &Db, label: String, planned: Result<Vec<Operation>, sheet_model::variables::VariableError>) {
+        match planned {
+            Ok(ops) if ops.is_empty() => {}
+            Ok(ops) => self.transact(db, Transaction::new(label, ops)),
+            Err(e) => self.status = Some(e.to_string()),
+        }
+    }
+
+    /// Saves the variable edit the panel holds (a value, a rename, or a new variable).
+    pub fn commit_variable(&mut self, db: &Db) {
+        use crate::variables::Edit;
+        let Some(edit) = self.var_edit.take() else { return };
+        match edit {
+            Edit::Value { name, field } => {
+                let value = field.text.trim().to_owned();
+                if self.variable_value(&name).as_ref() == Some(&value) {
+                    return;
+                }
+                let planned = self.plan_variable(&self.doc, &name, Some(value));
+                self.change_variables(db, format!("Set --{name}"), planned);
+            }
+            Edit::Name { name, field } => {
+                let to = field.text.trim().trim_start_matches("--").to_owned();
+                let planned = self.doc.rename_variable_ops(&name, &to);
+                self.change_variables(db, format!("Rename --{name} to --{to}"), planned);
+            }
+            Edit::New { name, value } => {
+                let name = name.text.trim().trim_start_matches("--").to_owned();
+                if self.doc.variables().contains_key(&name) {
+                    self.status = Some(sheet_model::variables::VariableError::Exists { name }.to_string());
+                    return;
+                }
+                let planned = self.doc.variable_ops(&[(name.clone(), Some(value.text.clone()))].into_iter().collect());
+                self.change_variables(db, format!("Add --{name}"), planned);
+            }
+        }
+    }
+
+    /// Sets variable `name` to `value` (a picked font or weight) as one undo step.
+    pub fn set_variable(&mut self, db: &Db, name: &str, value: &str) {
+        if self.variable_value(name).as_deref() == Some(value) {
+            return;
+        }
+        let planned = self.plan_variable(&self.doc, name, Some(value.to_owned()));
+        self.change_variables(db, format!("Set --{name}"), planned);
+    }
+
+    pub fn preview_variable(&mut self, name: &str, value: String) {
+        let base = match &self.gesture {
+            Gesture::Variable { base, .. } => base.clone(),
+            Gesture::Idle => self.doc.clone(),
+            _ => return,
+        };
+        let Ok(ops) = self.plan_variable(&base, name, Some(value.clone())) else { return };
+        let Ok(result) = base.apply(&Transaction::new("Preview variable", ops)) else { return };
+        self.gesture = Gesture::Variable { name: name.to_owned(), base, value };
+        self.doc = Rc::new(result.document);
+        let (styled, layout) = lay_out(&self.doc, &self.page, &self.images);
+        self.styled = Rc::new(styled);
+        self.layout = Rc::new(layout);
+        self.canvas_gen += 1;
+        self.version += 1;
+    }
+
+    pub fn finish_variable_preview(&mut self, db: &Db, cancelled: bool) {
+        if !matches!(self.gesture, Gesture::Variable { .. }) { return; }
+        let Gesture::Variable { name, base, value } = std::mem::replace(&mut self.gesture, Gesture::Idle) else { return };
+        self.doc = base;
+        if cancelled || self.variable_value(&name).as_ref() == Some(&value) {
+            self.relayout();
+        } else {
+            self.set_variable(db, &name, &value);
+        }
+    }
+
+    /// Removes variable `name` from every rule that declares it. Styles that still use it fall
+    /// back as CSS does; undo brings it back.
+    pub fn delete_variable(&mut self, db: &Db, name: &str) {
+        let planned = self.doc.variable_ops(&[(name.to_owned(), None)].into_iter().collect());
+        self.change_variables(db, format!("Delete --{name}"), planned);
+    }
+
+    /// Deletes a component; refused (with the reason in the status line) while instances use it.
+    pub fn delete_component(&mut self, db: &Db, component: &str) {
+        let name = self.doc.components.get(component).map(|c| c.name.clone()).unwrap_or_default();
+        self.transact(db, Transaction::new(format!("Delete {name}"), vec![Operation::ComponentDelete { id: component.to_owned() }]));
+    }
+
+    /// An instance of `component`: inside the selected element, or placed like an insert.
+    pub fn insert_instance(&mut self, db: &Db, component: &str) {
+        let (parent, x, y) = self.place_insert(0.0, 0.0);
+        let order = self.doc.next_order(parent.as_deref());
+        let name = self.doc.components.get(component).map(|c| c.name.clone()).unwrap_or_default();
+        let place = BTreeMap::from([
+            ("position".to_owned(), Some("absolute".to_owned())),
+            ("left".to_owned(), Some(fmt_px(x as f32))),
+            ("top".to_owned(), Some(fmt_px(y as f32))),
+        ]);
+        self.create_placed_instance(db, format!("Insert {name}"), component.to_owned(), parent, order, place, Vec::new());
+    }
+
+    fn create_placed_instance(&mut self, db: &Db, label: String, component_id: String, parent_id: PageId, order: f64, properties: BTreeMap<String, Option<String>>, mut ops: Vec<Operation>) {
+        let instance_id = sheet_model::new_id("instance");
+        let root = sheet_model::new_id("element");
+        ops.push(Operation::InstanceCreate { id: Some(instance_id.clone()), root_id: Some(root.clone()), component_id, parent_id, order, props: BTreeMap::new(), slots: BTreeMap::new() });
+        if !properties.is_empty() {
+            ops.push(Operation::InstanceSetOverride {
+                instance_id,
+                id: root.clone(),
+                value: sheet_model::Override::CustomProperties { properties },
+            });
+        }
+        self.transact(db, Transaction::new(label, ops));
+        if self.doc.nodes.contains_key(&root) {
+            self.select(Some(root));
+        }
+    }
+
+    /// The deepest box at page point `p` outside `skip` (the dragged layer and its subtree).
+    fn hit_outside(&self, p: [f32; 2], skip: &std::collections::HashSet<NodeId>) -> Option<NodeId> {
+        fn walk(ed: &Editor, i: usize, p: [f32; 2], skip: &std::collections::HashSet<NodeId>, best: &mut Option<usize>) {
+            let b = &ed.layout.boxes[i];
+            let id = ed.styled.nodes[b.styled].node_id();
+            if id.is_some_and(|n| skip.contains(n)) {
+                return;
+            }
+            let [x, y, w, h] = b.rect;
+            let inside = p[0] >= x && p[0] <= x + w && p[1] >= y && p[1] <= y + h;
+            if ed.styled.nodes[b.styled].style.overflow_x != sheet_css::style::Overflow::Visible && !inside {
+                return;
+            }
+            if inside && !b.anonymous && i != 0 && id.is_some() {
+                *best = Some(i);
+            }
+            for &c in &b.children {
+                walk(ed, c, p, skip, best);
+            }
+        }
+        let mut best = None;
+        walk(self, 0, p, skip, &mut best);
+        self.styled.nodes[self.layout.boxes[best?].styled].node_id().map(str::to_owned)
+    }
+
+    /// Where dropping layer `id` (laid out in the flow, not free-positioned) at page point `p`
+    /// puts it: into the container under the pointer, at the slot the pointer is in along that
+    /// container's flow (flex direction, grid reading order, or top to bottom). `None` over
+    /// nothing it can go in, or where it already is.
+    pub fn plan_flow_drop(&self, id: &str, p: [f32; 2]) -> Option<FlowDrop> {
+        if !self.can_move(id) { return None; }
+        let index = self.index.clone();
+        let mut skip: std::collections::HashSet<NodeId> = self.doc.descendants(&index, id).into_iter().collect();
+        skip.insert(id.to_owned());
+        let target = self.hit_outside(p, &skip).map(|id| self.drop_target(&id).to_owned());
+        let holds = |n: &str| {
+            self.slots.contains(n) || !self.in_instance.contains(n) && self.doc.element(n).is_some_and(|e| {
+                e.namespace == sheet_model::Namespace::Html
+                    && !matches!(e.tag.as_str(), "img" | "input" | "textarea" | "video" | "canvas" | "br" | "hr")
+                    && index.children(n).iter().any(|c| !skip.contains(c) && matches!(self.doc.nodes.get(c), Some(Node::Element(_))))
+            })
+        };
+        let parent = match target.as_deref() {
+            Some(target) if holds(target) => Some(target.to_owned()),
+            Some(target) => self.doc.nodes.get(target)?.parent_id().map(str::to_owned),
+            None => self.page.clone(),
+        };
+        if parent.as_ref().is_some_and(|id| (self.in_instance.contains(id) && !self.slots.contains(id)) || self.doc.element(id).is_none()) {
+            return None;
+        }
+        let parent_box = parent.as_ref().and_then(|id| self.layout.by_node.get(id)).copied().unwrap_or(0);
+        let style = &self.styled.nodes[self.layout.boxes.get(parent_box)?.styled].style;
+        let flow = if style.display.is_grid() {
+            Flow::Grid
+        } else if style.display.is_flex() && matches!(style.flex_direction, sheet_css::style::FlexDirection::Row | sheet_css::style::FlexDirection::RowReverse) {
+            Flow::Row
+        } else {
+            Flow::Column
+        };
+        let rect = |n: &str| self.layout.by_node.get(n).map(|&i| self.layout.boxes[i].rect);
+        let siblings = parent.as_ref().map_or_else(|| self.doc.visible_roots(&None), |id| index.children(id).to_vec());
+        let kids: Vec<(NodeId, f64, [f32; 4])> = siblings
+            .iter()
+            .filter(|c| !skip.contains(*c))
+            .filter_map(|c| Some((c.clone(), self.doc.nodes.get(c)?.order(), rect(c)?)))
+            .collect();
+        let before = |r: &[f32; 4]| match flow {
+            Flow::Row => r[0] + r[2] / 2.0 < p[0],
+            Flow::Column => r[1] + r[3] / 2.0 < p[1],
+            Flow::Grid => r[1] + r[3] < p[1] || (r[1] <= p[1] && r[0] + r[2] / 2.0 < p[0]),
+        };
+        let k = kids.iter().take_while(|(_, _, r)| before(r)).count();
+        let order = match (k.checked_sub(1).and_then(|i| kids.get(i)), kids.get(k)) {
+            (Some(a), Some(b)) => (a.1 + b.1) / 2.0,
+            (Some(a), None) => a.1 + 1024.0,
+            (None, Some(b)) => b.1 - 1024.0,
+            (None, None) => 1024.0,
+        };
+        // Already there: same parent, between the same neighbours.
+        let node = self.doc.nodes.get(id)?;
+        if node.parent_id() == parent.as_deref() {
+            let now = siblings.iter().filter(|c| *c != id).take_while(|c| self.doc.nodes.get(*c).is_some_and(|n| n.order() < node.order())).count();
+            if now == k {
+                return None;
+            }
+        }
+        // The drop line: the leading edge of the slot's next sibling, else after the last one,
+        // else along the top of the empty container.
+        let horizontal_line = !matches!(flow, Flow::Row);
+        let line = match (kids.get(k), k.checked_sub(1).and_then(|i| kids.get(i))) {
+            (Some((_, _, r)), _) if horizontal_line => [r[0], r[1] - 1.0, r[2], 2.0],
+            (Some((_, _, r)), _) => [r[0] - 1.0, r[1], 2.0, r[3]],
+            (None, Some((_, _, r))) if horizontal_line => [r[0], r[1] + r[3] - 1.0, r[2], 2.0],
+            (None, Some((_, _, r))) => [r[0] + r[2] - 1.0, r[1], 2.0, r[3]],
+            (None, None) => {
+                let r = self.layout.boxes[parent_box].rect;
+                [r[0], r[1], r[2], 2.0]
+            }
+        };
+        Some(FlowDrop { parent, order, line })
+    }
+
+    /// Moves flow layer `id` to `drop` as one undo step.
+    pub fn commit_flow_drop(&mut self, db: &Db, id: &str, drop: FlowDrop) {
+        if self.can_move(id) {
+            self.transact(db, Transaction::new("Move layer", vec![Operation::NodeMove { id: id.to_owned(), parent_id: drop.parent, order: drop.order }]));
+        }
+    }
+
+    pub fn nested_instance(&self, id: &str) -> bool {
+        self.instance_roots.contains(id) && self.doc.nodes.get(id).and_then(Node::parent_id) != self.page.as_deref()
+    }
+
+    /// A nested instance can leave its frame when dropped beyond the frame or a clipping ancestor.
+    pub fn instance_leaves_frame(&self, id: &str, pointer: [f32; 2]) -> bool {
+        if !self.nested_instance(id) {
+            return false;
+        }
+        let mut parent = self.doc.nodes.get(id).and_then(Node::parent_id);
+        while let Some(id) = parent.filter(|id| Some(*id) != self.page.as_deref()) {
+            parent = self.doc.nodes.get(id).and_then(Node::parent_id);
+            if let Some(&i) = self.layout.by_node.get(id) {
+                let b = &self.layout.boxes[i];
+                let style = &self.styled.nodes[b.styled].style;
+                let [x, y, w, h] = b.rect;
+                let outside = pointer[0] < x || pointer[0] > x + w || pointer[1] < y || pointer[1] > y + h;
+                if outside
+                    && (parent == self.page.as_deref()
+                        || style.overflow_x != sheet_css::style::Overflow::Visible
+                        || style.overflow_y != sheet_css::style::Overflow::Visible)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Drops the same instance directly on the page at its previewed position.
+    pub fn commit_instance_canvas_drop(&mut self, db: &Db, id: &str, moved: [f32; 2]) {
+        let Some(&i) = self.layout.by_node.get(id) else { return };
+        let [x, y, w, h] = self.layout.boxes[i].rect;
+        // A box stretched by its former parent can otherwise collapse on the open canvas.
+        let styles = BTreeMap::from([
+            ("position".to_owned(), Some("absolute".to_owned())),
+            ("left".to_owned(), Some(format!("{} !important", fmt_px((x + moved[0]).round())))),
+            ("top".to_owned(), Some(format!("{} !important", fmt_px((y + moved[1]).round())))),
+            ("right".to_owned(), Some("auto".to_owned())),
+            ("bottom".to_owned(), Some("auto".to_owned())),
+            ("box-sizing".to_owned(), Some("border-box".to_owned())),
+            ("width".to_owned(), Some(fmt_px(w))),
+            ("height".to_owned(), Some(fmt_px(h))),
+        ]);
+        let parent_id = self.page.clone();
+        let order = self.doc.next_order(parent_id.as_deref());
+        let Some(geometry) = style_operation(&self.doc, id, styles.clone()) else {
+            self.status = Some("This instance has an override that prevents moving it onto the canvas. Clear the override first.".into());
+            return;
+        };
+        let mut tx = Transaction::new("Move instance onto canvas", vec![Operation::NodeMove { id: id.to_owned(), parent_id, order }, geometry]);
+        let moved = match self.doc.apply(&tx) {
+            Ok(moved) => moved.document,
+            Err(error) => {
+                self.status = Some(error.to_string());
+                return;
+            }
+        };
+        let env = sheet_css::Env { viewport: sheet_render::page_box(&self.doc, &self.page) };
+        let before = sheet_render::container_sizes(&self.styled, &self.layout);
+        let after = if self.styled.container_queries {
+            let (styled, layout) = sheet_render::lay_out_in(&moved, &self.page, env.viewport, &self.images);
+            sheet_render::container_sizes(&styled, &layout)
+        } else {
+            Default::default()
+        };
+        let mut patches = StyledTree::reparented_styles(&self.doc, &moved, &self.page, env, id, (&before, &after));
+        if let Some(patch) = patches.get_mut(id) {
+            patch.retain(|key, _| !styles.contains_key(key));
+        }
+        for (node, styles) in patches {
+            if styles.is_empty() { continue; }
+            let Some(op) = style_operation(&moved, &node, styles) else {
+                self.status = Some("This instance has an override that prevents preserving its appearance. Clear the override before moving it out of the frame.".into());
+                return;
+            };
+            tx.operations.push(op);
+        }
+        self.transact(db, tx);
+    }
+
+    /// Takes flow layer `id` out of the flow (⌥-drag): `position: absolute` where it was
+    /// dropped, `moved` page points from where it was laid out, measured from its containing
+    /// block (the nearest positioned ancestor).
+    pub fn commit_free_drop(&mut self, db: &Db, id: &str, moved: [f32; 2]) {
+        if !self.can_move(id) {
+            return;
+        }
+        let Some(&b) = self.layout.by_node.get(id) else { return };
+        let [x, y, ..] = self.layout.boxes[b].rect;
+        let mut origin = [0.0, 0.0];
+        let mut cur = self.doc.nodes.get(id).and_then(Node::parent_id).map(str::to_owned);
+        while let Some(c) = cur {
+            let positioned = self.styled.by_id.get(&c).is_some_and(|&i| self.styled.nodes[i].style.position != sheet_css::style::Position::Static);
+            if positioned && self.page.as_deref() != Some(c.as_str()) {
+                if let Some(&cb) = self.layout.by_node.get(&c) {
+                    let r = self.layout.boxes[cb].rect;
+                    origin = [r[0], r[1]];
+                }
+                break;
+            }
+            cur = self.doc.nodes.get(&c).and_then(Node::parent_id).map(str::to_owned);
+        }
+        let mut styles = BTreeMap::new();
+        styles.insert("position".to_owned(), Some("absolute".to_owned()));
+        styles.insert("left".to_owned(), Some(fmt_px((x + moved[0] - origin[0]).round())));
+        styles.insert("top".to_owned(), Some(fmt_px((y + moved[1] - origin[1]).round())));
+        self.patch_styles(db, id, styles, "Place freely");
+    }
+
+    pub fn commit_move(&mut self, db: &Db, id: &str, left: f32, top: f32) {
+        let mut styles = BTreeMap::new();
+        styles.insert("left".to_owned(), Some(fmt_px(left)));
+        styles.insert("top".to_owned(), Some(fmt_px(top)));
+        self.keep_constraints(id, &mut styles);
+        self.patch_styles(db, id, styles, "Move");
+    }
+
+    pub fn begin_resize(&mut self, handle: [i8; 2]) {
+        let Some(id) = self.selected.clone() else { return };
+        let Some(&i) = self.layout.by_node.get(&id) else { return };
+        if !matches!(self.doc.nodes.get(&id), Some(Node::Element(_))) {
+            return;
+        }
+        let start = self.layout.boxes[i].rect;
+        let origin = self.movable(&id);
+        self.gesture = Gesture::Resizing { id, handle, start, origin, base: self.doc.clone(), styles: BTreeMap::new() };
+    }
+
+    /// Redraws the resized box from the press-time document, without saving.
+    pub fn preview_resize(&mut self, delta: [f32; 2], keep_ratio: bool) {
+        let Gesture::Resizing { id, handle, start, origin, base, styles } = &mut self.gesture else { return };
+        *styles = resize_styles(*handle, *start, *origin, delta, keep_ratio);
+        let id = id.clone();
+        let tx = Transaction::new("Resize", vec![Operation::NodePatch {
+            id: id.clone(),
+            patch: NodePatch::Element { tag: None, attributes: BTreeMap::new(), styles: styles.clone() },
+        }]);
+        if let Ok(result) = base.apply(&tx) {
+            self.doc = Rc::new(result.document);
+            self.lay_out_live(&id);
+        }
+    }
+
+    /// Lays out a live preview that changed `id`: only its top-level frame when that frame is
+    /// free-placed (spliced into the press-time layout), else the whole page. The release
+    /// commits and lays the page out in full, so what is saved is exact.
+    fn lay_out_live(&mut self, id: &str) {
+        let base = self.live_base.get_or_insert_with(|| (self.styled.clone(), self.layout.clone())).clone();
+        let root = self.top_root(&base.1, id);
+        let partial = root.as_deref().and_then(|r| sheet_render::relayout_root(&self.doc, &self.page, &self.images, &base.0, &base.1, r));
+        match (root, partial) {
+            (Some(root), Some((styled, layout))) => {
+                self.styled = Rc::new(styled);
+                self.layout = Rc::new(layout);
+                self.live_root = Some(root);
+                self.live_gen += 1;
+            }
+            _ => {
+                let (styled, layout) = lay_out(&self.doc, &self.page, &self.images);
+                self.styled = Rc::new(styled);
+                self.layout = Rc::new(layout);
+                self.canvas_gen += 1;
+                self.live_root = None;
+            }
+        }
+        self.version += 1;
+    }
+
+    /// The top-level frame of `layout` that `id` is drawn in (itself, or its nearest ancestor
+    /// that is a child of the page box).
+    pub fn top_root(&self, layout: &Layout, id: &str) -> Option<NodeId> {
+        let tops = &layout.boxes.first()?.children;
+        let mut at = id;
+        loop {
+            if layout.by_node.get(at).is_some_and(|b| tops.contains(b)) {
+                return Some(at.to_owned());
+            }
+            at = self.doc.nodes.get(at)?.parent_id()?;
+        }
+    }
+
+    /// Saves the resize as one transaction (one undo step) from the press-time document.
+    pub fn end_resize(&mut self, db: &Db, cancelled: bool) {
+        let Gesture::Resizing { id, base, styles, .. } = std::mem::replace(&mut self.gesture, Gesture::Idle) else { return };
+        self.doc = base;
+        if cancelled || styles.is_empty() {
+            self.relayout();
+            return;
+        }
+        let mut styles = styles;
+        self.keep_constraints(&id, &mut styles);
+        self.patch_styles(db, &id, styles, "Resize");
+    }
+
+    pub fn delete_selected(&mut self, db: &Db) {
+        let Some(id) = self.selected.clone() else { return };
+        if self.page.as_deref() == Some(id.as_str()) {
+            self.status = Some("A page's root can't be deleted from the canvas; delete the page instead.".into());
+            return;
+        }
+        if let Some(inst) = self.doc.instance_rooted_at(&id).map(|i| i.id.clone()) {
+            self.select(None);
+            self.transact(db, Transaction::new("Delete instance", vec![Operation::InstanceDelete { id: inst }]));
+            return;
+        }
+        if self.doc.bound_index().contains_key(&id) {
+            self.status = Some("This layer is part of a component instance. Delete the whole instance, or edit the component.".into());
+            return;
+        }
+        self.transact(db, Transaction::new("Delete", vec![Operation::NodeDelete { id }]));
+    }
+
+    /// Commits the inspector row `name` from its edit field (an empty value removes it).
+    pub fn commit_field(&mut self, db: &Db, name: &str) {
+        let Some(id) = self.style_target() else { return };
+        let Some(field) = self.fields.iter().find(|f| f.name == name) else { return };
+        let value = field.edit.text.trim().to_owned();
+        let current = self.doc.element(&id).and_then(|e| e.styles.get(name)).cloned();
+        if current.as_deref() == Some(value.as_str()) {
+            return;
+        }
+        let mut styles = BTreeMap::new();
+        styles.insert(name.to_owned(), if value.is_empty() { None } else { Some(value) });
+        self.patch_styles(db, &id, styles, "Edit style");
+    }
+
+    /// A structured inspector field: a bare number for a length gets `px`; empty removes it.
+    pub fn commit_quick(&mut self, db: &Db, name: &str) {
+        let Some(&(_, kind)) = QUICK.iter().find(|(k, _)| *k == name) else { return };
+        let text = |n: &str| self.quick.iter().find(|f| f.name == n).map(|f| f.edit.text.trim().to_owned()).unwrap_or_default();
+        let value = text(name);
+        if self.quick.iter().any(|f| f.name == name && f.original.trim() == value) {
+            return;
+        }
+        let some = |v: String| (!v.is_empty()).then_some(v);
+        let (prop, css): (String, Option<String>) = match kind {
+            FieldKind::Length => (name.to_owned(), some(crate::props::length(&value))),
+            FieldKind::Raw => (name.to_owned(), some(value)),
+            FieldKind::Motion(m, i) => {
+                self.set_motion(db, m, i, &value);
+                return;
+            }
+            FieldKind::Rotation => {
+                let Ok(deg) = value.trim_end_matches('°').trim().parse::<f32>().or_else(|e| if value.is_empty() { Ok(0.0) } else { Err(e) }) else {
+                    self.status = Some(format!("Rotation takes a number of degrees, not \u{201c}{value}\u{201d}. The layer was not rotated."));
+                    return;
+                };
+                ("transform".to_owned(), crate::props::with_rotation(self.style("transform"), deg))
+            }
+            // Fully opaque writes nothing: opacity 1 is the default.
+            FieldKind::Percent if value.is_empty() => (name.to_owned(), None),
+            FieldKind::Percent => match crate::props::percent(&value) {
+                Some(100) => (name.to_owned(), None),
+                Some(p) => (name.to_owned(), Some(format!("{}", f32::from(p) / 100.0))),
+                None => {
+                    self.status = Some(format!("Opacity takes a percentage, not \u{201c}{value}\u{201d}. It was left as it was."));
+                    return;
+                }
+            },
+            FieldKind::FillHex | FieldKind::FillAlpha => {
+                let hex = text("fill");
+                let alpha = crate::props::percent(&text("fill-alpha")).unwrap_or(100);
+                if hex.is_empty() {
+                    (self.fill_property().to_owned(), None)
+                } else {
+                    match (crate::props::Paint { hex: hex.clone(), alpha }).css() {
+                        Some(css) => (self.fill_property().to_owned(), Some(css)),
+                        None => {
+                            self.status = Some(format!("\u{201c}{hex}\u{201d} is not a hex colour; use three or six digits, as in D9D9D9. The fill was left as it was."));
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+        if self.is_svg() && matches!(kind, FieldKind::FillHex | FieldKind::FillAlpha) {
+            let kind = self.svg_fill_kind(&self.svg_paints());
+            self.set_svg_paint(db, kind, None, css.as_deref().unwrap_or("none"));
+        } else {
+            self.set_styles(db, BTreeMap::from([(prop, css)]), "Edit style");
+        }
+    }
+
+    /// Whether field `name` holds a number a drag on its label can scrub.
+    pub fn scrubs(name: &str) -> bool {
+        QUICK.iter().any(|(k, kind)| *k == name && match kind {
+            FieldKind::Length | FieldKind::Rotation | FieldKind::Percent | FieldKind::FillAlpha => true,
+            FieldKind::Motion(m, i) => m.is_time(*i),
+            _ => false,
+        })
+    }
+
+    /// Starts a scrub on field `name`: its value now is what it holds, else what the layout
+    /// computes, else the property's default.
+    pub fn begin_scrub(&mut self, name: &str) {
+        let Some(&(_, kind)) = QUICK.iter().find(|(k, _)| *k == name) else { return };
+        if !Editor::scrubs(name) {
+            return;
+        }
+        self.stop_motion();
+        let typed = self.quick.iter().find(|f| f.name == name).and_then(|f| crate::props::number(&f.edit.text));
+        let fallback = if matches!(kind, FieldKind::Percent | FieldKind::FillAlpha) { 100.0 } else { 0.0 };
+        let start = typed.or_else(|| self.computed(name).and_then(|c| c.parse().ok())).unwrap_or(fallback);
+        self.scrub = Some((name.to_owned(), start));
+    }
+
+    /// Moves a scrub to `delta` units from where it started, restyling live; sizes stay at
+    /// zero or more and opacity within 0–100.
+    pub fn scrub_to(&mut self, delta: f32) {
+        let Some((name, start)) = self.scrub.clone() else { return };
+        let Some(&(_, kind)) = QUICK.iter().find(|(k, _)| *k == name) else { return };
+        // Times move 10ms per point (100ms with Shift), so a short drag spans a useful range.
+        let step = if matches!(kind, FieldKind::Motion(..)) { 10.0 } else { 1.0 };
+        let mut v = (start + delta * step).round();
+        if matches!(kind, FieldKind::Percent | FieldKind::FillAlpha) {
+            v = v.clamp(0.0, 100.0);
+        } else if !matches!(name.as_str(), "left" | "top" | "rotation" | "letter-spacing" | "transition/delay" | "animation/delay") {
+            v = v.max(0.0);
+        }
+        let text = format!("{v}");
+        if let Some(f) = self.quick.iter_mut().find(|f| f.name == name) {
+            f.edit = TextEdit::new(text.clone());
+        }
+        if kind == FieldKind::FillAlpha && self.is_svg() {
+            let Some(hex) = self.quick.iter().find(|f| f.name == "fill").map(|f| f.original.clone()) else { return };
+            if let Some(css) = (crate::props::Paint { hex, alpha: v as u8 }).css() {
+                let styled = self.live_base.as_ref().map_or(&self.styled, |(styled, _)| styled);
+                let paints = self.style_target().map_or_else(Vec::new, |id| sheet_render::svg_paints(styled, &id));
+                self.preview_svg_paint(self.svg_fill_kind(&paints), None, &css);
+            }
+            return;
+        }
+        let (prop, css) = match kind {
+            FieldKind::FillAlpha => {
+                let Some(hex) = self.quick.iter().find(|f| f.name == "fill").map(|f| f.original.clone()) else { return };
+                let paint = crate::props::Paint { hex, alpha: v as u8 };
+                (self.fill_property().to_owned(), paint.css())
+            }
+            FieldKind::Rotation => ("transform".to_owned(), crate::props::with_rotation(self.style("transform"), v)),
+            FieldKind::Percent => (name.clone(), (v < 100.0).then(|| format!("{}", v / 100.0))),
+            FieldKind::Motion(m, i) => {
+                let styles = self.motion_styles(m, i, &text);
+                self.preview_styles(styles);
+                return;
+            }
+            _ => (name.clone(), Some(crate::props::length(&text))),
+        };
+        self.preview_styles(BTreeMap::from([(prop, css)]));
+    }
+
+    /// Ends a scrub: saves it as one undo step, or puts the layer back when `cancelled`.
+    pub fn end_scrub(&mut self, db: &Db, cancelled: bool) {
+        if self.scrub.take().is_none() { return; }
+        self.end_style_preview(db, cancelled, "Edit style");
+        self.sync_fields();
+    }
+
+    /// The computed value of `name` on the selection, for a field's placeholder.
+    pub fn computed(&self, name: &str) -> Option<String> {
+        let id = self.selected.as_ref()?;
+        let &i = self.layout.by_node.get(id)?;
+        let [x, y, w, h] = self.layout.boxes[i].rect;
+        let r = |v: f32| format!("{}", (v * 10.0).round() / 10.0);
+        Some(match name {
+            "left" => r(x),
+            "top" => r(y),
+            "width" => r(w),
+            "height" => r(h),
+            "border-width" => r(self.styled.nodes[self.layout.boxes[i].styled].style.border.top.used_width()),
+            "border-radius" => r(self.styled.nodes[self.layout.boxes[i].styled].style.radius[0].resolve(w.min(h)).unwrap_or(0.0)),
+            _ => return None,
+        })
+    }
+
+    /// `name: value` typed into the inspector's new-property row.
+    pub fn commit_new_prop(&mut self, db: &Db) {
+        let Some(id) = self.selected.clone() else { return };
+        let raw = self.new_prop.text.clone();
+        let Some((k, v)) = raw.split_once(':') else {
+            self.status = Some("Type a property as `name: value`, for example `gap: 12px`.".into());
+            return;
+        };
+        let (k, v) = (k.trim().to_ascii_lowercase(), v.trim().trim_end_matches(';').trim().to_owned());
+        if k.is_empty() || v.is_empty() {
+            self.status = Some("Both a property name and a value are needed, as in `gap: 12px`.".into());
+            return;
+        }
+        self.new_prop = TextEdit::new("");
+        let mut styles = BTreeMap::new();
+        styles.insert(k, Some(v));
+        self.patch_styles(db, &id, styles, "Add style");
+    }
+
+    /// The selection's subtree, parents first, for ⌘C. Empty with nothing (or a page) selected.
+    pub fn copy_selection(&self) -> Vec<Node> {
+        let Some(id) = self.selected.as_deref() else { return Vec::new() };
+        if self.page.as_deref() == Some(id) || !self.doc.nodes.contains_key(id) {
+            return Vec::new();
+        }
+        let index = self.doc.index();
+        std::iter::once(id.to_owned()).chain(self.doc.descendants(&index, id)).filter_map(|n| self.doc.nodes.get(&n).cloned()).collect()
+    }
+
+    /// Inserts copied layers with fresh ids under `parent`, nudged 16px when free-positioned.
+    fn insert_copy(&mut self, db: &Db, nodes: &[Node], parent: Option<NodeId>, label: &str) {
+        let Some(first) = nodes.first() else { return };
+        let fresh: std::collections::HashMap<&str, String> = nodes.iter().map(|n| (n.id(), sheet_model::new_id(if matches!(n, Node::Text(_)) { "text" } else { "element" }))).collect();
+        let order = self.doc.next_order(parent.as_deref());
+        let mut ops = Vec::new();
+        for n in nodes {
+            let mut n = n.clone();
+            let is_root = n.id() == first.id();
+            let new_parent = if is_root { parent.clone() } else { n.parent_id().and_then(|p| fresh.get(p).cloned()) };
+            match &mut n {
+                Node::Element(e) => {
+                    e.id = fresh[e.id.as_str()].clone();
+                    e.parent_id = new_parent;
+                    if is_root {
+                        e.order = order;
+                        for k in ["left", "top"] {
+                            if let Some(v) = px(e.styles.get(k)) {
+                                e.styles.insert(k.to_owned(), fmt_px(v + 16.0));
+                            }
+                        }
+                    }
+                }
+                Node::Text(t) => {
+                    t.id = fresh[t.id.as_str()].clone();
+                    t.parent_id = new_parent;
+                    if is_root {
+                        t.order = order;
+                    }
+                }
+            }
+            ops.push(Operation::NodeInsert { node: n });
+        }
+        let root = fresh[first.id()].clone();
+        self.transact(db, Transaction::new(label, ops));
+        if self.doc.nodes.contains_key(&root) {
+            self.select(Some(root));
+        }
+    }
+
+    /// Pastes beside the selection (in its parent), or into the page with nothing selected.
+    pub fn paste(&mut self, db: &Db, nodes: &[Node]) {
+        if nodes.is_empty() {
+            return;
+        }
+        let parent = match self.selected.as_deref().and_then(|s| self.doc.nodes.get(s)) {
+            Some(n) if self.page.as_deref() == Some(n.id()) => Some(n.id().to_owned()),
+            Some(n) => n.parent_id().map(str::to_owned),
+            None => self.page.clone(),
+        };
+        if parent.as_deref().is_some_and(|p| !self.doc.accepts_children(p)) {
+            self.status = Some("Layers can't be pasted into a component instance outside its slots; paste beside it, or into a slot.".into());
+            return;
+        }
+        self.insert_copy(db, nodes, parent, "Paste");
+    }
+
+    pub fn duplicate(&mut self, db: &Db) {
+        let nodes = self.copy_selection();
+        let Some(first) = nodes.first() else { return };
+        if self.doc.bound_index().contains_key(first.id()) && self.doc.instance_rooted_at(first.id()).is_none() {
+            self.status = Some("Part of a component instance can't be duplicated on its own; duplicate the whole instance.".into());
+            return;
+        }
+        let parent = first.parent_id().map(str::to_owned);
+        self.insert_copy(db, &nodes, parent, "Duplicate");
+    }
+
+    fn editable(&mut self, id: &str) -> bool {
+        if self.doc.bound_index().contains_key(id) {
+            self.status = Some("This layer belongs to a component instance; edit the component instead.".into());
+            return false;
+        }
+        if self.page.as_deref() == Some(id) {
+            return false;
+        }
+        true
+    }
+
+    /// Wraps the selection in a group: a plain box in its place, keeping where it sits.
+    pub fn group(&mut self, db: &Db) {
+        let Some(id) = self.selected.clone() else { return };
+        if !self.editable(&id) {
+            return;
+        }
+        let Some(node) = self.doc.nodes.get(&id).cloned() else { return };
+        let gid = sheet_model::new_id("element");
+        let mut gstyles = BTreeMap::new();
+        let mut ops = Vec::new();
+        if let Node::Element(e) = &node
+            && matches!(e.styles.get("position").map(String::as_str), Some("absolute"))
+        {
+            // The group takes the box's place on the page; the box sits at its origin.
+            for k in ["position", "left", "top", "width", "height"] {
+                if let Some(v) = e.styles.get(k) {
+                    gstyles.insert(k.to_owned(), v.clone());
+                }
+            }
+            let mut zero = BTreeMap::new();
+            zero.insert("left".to_owned(), Some("0px".to_owned()));
+            zero.insert("top".to_owned(), Some("0px".to_owned()));
+            ops.push(Operation::NodePatch { id: id.clone(), patch: NodePatch::Element { tag: None, attributes: BTreeMap::new(), styles: zero } });
+        }
+        let mut attrs = BTreeMap::new();
+        attrs.insert(sheet_model::NAME_ATTRIBUTE.to_owned(), "Group".to_owned());
+        let group = Node::Element(sheet_model::ElementNode { id: gid.clone(), parent_id: node.parent_id().map(str::to_owned), order: node.order(), namespace: sheet_model::Namespace::Html, tag: "div".into(), attributes: attrs, styles: gstyles });
+        ops.insert(0, Operation::NodeInsert { node: group });
+        ops.push(Operation::NodeMove { id: id.clone(), parent_id: Some(gid.clone()), order: 1024.0 });
+        self.transact(db, Transaction::new("Group", ops));
+        self.select(Some(gid));
+    }
+
+    /// Moves a group's children into its place and removes the group.
+    pub fn ungroup(&mut self, db: &Db) {
+        let Some(id) = self.selected.clone() else { return };
+        if !self.editable(&id) {
+            return;
+        }
+        let Some(Node::Element(g)) = self.doc.nodes.get(&id).cloned() else { return };
+        let kids: Vec<Node> = self.doc.ordered_children(Some(&id)).into_iter().cloned().collect();
+        if kids.is_empty() {
+            return;
+        }
+        let absolute = g.styles.get("position").map(String::as_str) == Some("absolute");
+        let (gl, gt) = (px(g.styles.get("left")).unwrap_or(0.0), px(g.styles.get("top")).unwrap_or(0.0));
+        let step = 1.0 / (kids.len() as f64 + 1.0);
+        let mut ops = Vec::new();
+        for (k, kid) in kids.iter().enumerate() {
+            ops.push(Operation::NodeMove { id: kid.id().to_owned(), parent_id: g.parent_id.clone(), order: g.order + step * k as f64 });
+            if absolute
+                && let Node::Element(e) = kid
+                && e.styles.get("position").map(String::as_str) == Some("absolute")
+            {
+                let mut at = BTreeMap::new();
+                at.insert("left".to_owned(), Some(fmt_px(px(e.styles.get("left")).unwrap_or(0.0) + gl)));
+                at.insert("top".to_owned(), Some(fmt_px(px(e.styles.get("top")).unwrap_or(0.0) + gt)));
+                ops.push(Operation::NodePatch { id: e.id.clone(), patch: NodePatch::Element { tag: None, attributes: BTreeMap::new(), styles: at } });
+            }
+        }
+        ops.push(Operation::NodeDelete { id: id.clone() });
+        let first = kids[0].id().to_owned();
+        self.transact(db, Transaction::new("Ungroup", ops));
+        self.select(Some(first));
+    }
+
+    /// Swaps the selection with its next (`up`) or previous sibling in paint order.
+    pub fn restack(&mut self, db: &Db, up: bool) {
+        let Some(id) = self.selected.clone() else { return };
+        if !self.editable(&id) {
+            return;
+        }
+        let Some(node) = self.doc.nodes.get(&id) else { return };
+        let parent = node.parent_id().map(str::to_owned);
+        let sibs: Vec<(NodeId, f64)> = self.doc.ordered_children(parent.as_deref()).into_iter().map(|n| (n.id().to_owned(), n.order())).collect();
+        let Some(i) = sibs.iter().position(|(s, _)| *s == id) else { return };
+        let j = if up { i + 1 } else { i.wrapping_sub(1) };
+        let Some((other, other_order)) = sibs.get(j).cloned() else { return };
+        if self.doc.bound_index().contains_key(&other) {
+            return;
+        }
+        let mine = sibs[i].1;
+        self.transact(db, Transaction::new(if up { "Bring forward" } else { "Send backward" }, vec![
+            Operation::NodeMove { id: id.clone(), parent_id: parent.clone(), order: other_order },
+            Operation::NodeMove { id: other, parent_id: parent, order: mine },
+        ]));
+    }
+
+    /// The text node a press on `id` edits: itself, or an element's only text child.
+    pub fn text_target(&self, id: &str) -> Option<(NodeId, NodeId)> {
+        match self.doc.nodes.get(id)? {
+            Node::Text(t) => Some((t.id.clone(), t.parent_id.clone()?)),
+            Node::Element(_) => match self.doc.index().children(id) {
+                [only] if matches!(self.doc.nodes.get(only), Some(Node::Text(_))) => Some((only.clone(), id.to_owned())),
+                _ => None,
+            },
+        }
+    }
+
+    /// Starts editing `id`'s text in place; false when it holds no single run of text.
+    pub fn begin_canvas_text(&mut self, id: &str) -> bool {
+        let Some((text, owner)) = self.text_target(id) else { return false };
+        let Some(Node::Text(t)) = self.doc.nodes.get(&text) else { return false };
+        self.canvas_text = Some(CanvasText { edit: TextEdit::new(t.text.clone()), text, owner });
+        true
+    }
+
+    /// Saves the in-place edit (an override on instance content), and ends it. Text that is
+    /// SVG markup (`<svg …>…</svg>`) becomes an icon in the text layer's place instead.
+    pub fn commit_canvas_text(&mut self, db: &Db) {
+        let Some(ct) = self.canvas_text.take() else { return };
+        let mut refused = None;
+        if sheet_icons::svg::looks_like_svg(&ct.edit.text) && !self.doc.bound_index().contains_key(&ct.owner) {
+            match self.text_to_svg(&ct.owner, &ct.edit.text) {
+                Ok((id, ops)) => {
+                    self.transact(db, Transaction::new("Turn SVG text into an icon", ops));
+                    if self.doc.nodes.contains_key(&id) {
+                        self.select(Some(id));
+                    }
+                    return;
+                }
+                Err(e) => refused = Some(e),
+            }
+        }
+        self.set_text(db, &ct.text, ct.edit.text.clone());
+        // Kept as typed so it can be fixed; said after the save, which clears the status line.
+        if let Some(e) = refused {
+            self.status = Some(format!("{e} The text was kept as typed."));
+        }
+    }
+
+    /// The operations replacing text layer `owner` with an icon drawn from `markup`, in the
+    /// same parent, order and position; with the new icon's id.
+    fn text_to_svg(&self, owner: &str, markup: &str) -> Result<(NodeId, Vec<Operation>), sheet_icons::svg::SvgError> {
+        let root = sheet_icons::svg::parse(markup)?;
+        let Some(Node::Element(o)) = self.doc.nodes.get(owner) else { return Err(sheet_icons::svg::SvgError::Empty) };
+        let px = |k: &str| o.styles.get(k).and_then(|v| v.trim().trim_end_matches("px").parse::<f64>().ok());
+        let at = (o.styles.get("position").map(String::as_str) == Some("absolute")).then(|| (px("left").unwrap_or(0.0), px("top").unwrap_or(0.0)));
+        let opts = sheet_icons::Options { parent: o.parent_id.clone(), order: o.order, at, ..Default::default() };
+        let nodes = sheet_icons::svg::custom_nodes(&root, &svg_name(&root), &opts);
+        let id = nodes.first().map(|n| n.id().to_owned()).unwrap_or_default();
+        let mut ops = vec![Operation::NodeDelete { id: owner.to_owned() }];
+        ops.extend(nodes.into_iter().map(|node| Operation::NodeInsert { node }));
+        Ok((id, ops))
+    }
+
+    /// Inserts an icon drawn from SVG `markup`, named `name` (else its `<title>`-less id or
+    /// "Icon"), where a library icon would go. False, with the reason in the status line, when
+    /// the markup is refused.
+    pub fn insert_svg(&mut self, db: &Db, markup: &str, name: &str) -> bool {
+        let root = match sheet_icons::svg::parse(markup) {
+            Ok(r) => r,
+            Err(e) => {
+                self.status = Some(e.to_string());
+                return false;
+            }
+        };
+        let (parent, x, y) = self.place_insert(24.0, 24.0);
+        let opts = sheet_icons::Options { order: self.doc.next_order(parent.as_deref()), parent, at: Some((x, y)), ..Default::default() };
+        let name = if name.trim().is_empty() { svg_name(&root) } else { name.trim().to_owned() };
+        let nodes = sheet_icons::svg::custom_nodes(&root, &name, &opts);
+        let id = nodes.first().map(|n| n.id().to_owned()).unwrap_or_default();
+        self.transact(db, Transaction::new(format!("Insert {name} icon"), nodes.into_iter().map(|node| Operation::NodeInsert { node }).collect()));
+        if !self.doc.nodes.contains_key(&id) {
+            return false;
+        }
+        self.select(Some(id));
+        true
+    }
+
+    /// Places another copy of icon `source` (its svg and every shape under it, with new ids)
+    /// where a library icon would go, and selects it.
+    pub fn insert_icon_copy(&mut self, db: &Db, source: &str) {
+        let Some(Node::Element(root)) = self.doc.nodes.get(source).cloned() else {
+            self.status = Some("That icon is no longer in the design. Nothing was inserted.".into());
+            return;
+        };
+        let (parent, x, y) = self.place_insert(24.0, 24.0);
+        let index = self.doc.index();
+        let mut ids = vec![source.to_owned()];
+        ids.extend(self.doc.descendants(&index, source));
+        let fresh: std::collections::HashMap<String, String> = ids.iter().map(|n| (n.clone(), sheet_model::new_id("element"))).collect();
+        let mut ops = Vec::new();
+        for n in &ids {
+            let Some(mut node) = self.doc.nodes.get(n).cloned() else { continue };
+            match &mut node {
+                Node::Element(e) if e.id == source => {
+                    e.id = fresh[source].clone();
+                    e.parent_id = parent.clone();
+                    e.order = self.doc.next_order(parent.as_deref());
+                    e.styles.insert("position".into(), "absolute".into());
+                    e.styles.insert("left".into(), format!("{}px", x.round()));
+                    e.styles.insert("top".into(), format!("{}px", y.round()));
+                }
+                Node::Element(e) => {
+                    e.parent_id = e.parent_id.as_ref().map(|p| fresh[p].clone());
+                    e.id = fresh[&e.id].clone();
+                }
+                Node::Text(t) => {
+                    t.parent_id = t.parent_id.as_ref().map(|p| fresh[p].clone());
+                    t.id = fresh[&t.id].clone();
+                }
+            }
+            ops.push(Operation::NodeInsert { node });
+        }
+        let name = root.attributes.get("data-icon-name").cloned().unwrap_or_else(|| "icon".into());
+        let id = fresh[source].clone();
+        self.transact(db, Transaction::new(format!("Insert {name} icon"), ops));
+        if self.doc.nodes.contains_key(&id) {
+            self.select(Some(id));
+        }
+    }
+
+    /// Creates the icon the SVG dialog holds, and closes it when that worked.
+    pub fn create_svg_icon(&mut self, db: &Db) {
+        let Some(d) = &self.svg_draft else { return };
+        let (code, name) = (d.code.text.clone(), d.name.text.clone());
+        if self.insert_svg(db, &code, &name) {
+            self.svg_draft = None;
+        }
+    }
+
+    fn set_text(&mut self, db: &Db, target: &str, text: String) {
+        if matches!(self.doc.nodes.get(target), Some(Node::Text(t)) if t.text == text) {
+            return;
+        }
+        if let Some(b) = self.doc.bound_index().get(target).cloned() {
+            let op = Operation::InstanceSetOverride { instance_id: b.instance, id: target.to_owned(), value: sheet_model::Override::Text { text } };
+            self.transact(db, Transaction::new("Override text", vec![op]));
+            return;
+        }
+        self.transact(db, Transaction::new("Edit text", vec![Operation::NodePatch { id: target.to_owned(), patch: NodePatch::Text { text } }]));
+    }
+
+    pub fn commit_text(&mut self, db: &Db) {
+        let Some(id) = self.selected.clone() else { return };
+        let Some(edit) = &self.text_edit else { return };
+        let text = edit.text.clone();
+        let target = match self.doc.nodes.get(&id) {
+            Some(Node::Text(_)) => Some(id.clone()),
+            Some(Node::Element(_)) => self.doc.index().children(&id).first().cloned(),
+            None => None,
+        };
+        let Some(target) = target else { return };
+        self.set_text(db, &target, text);
+    }
+
+    pub fn rename(&mut self, db: &Db) {
+        let Some(edit) = self.name_edit.take() else { return };
+        let name = edit.text.trim().to_owned();
+        if name.is_empty() || name == self.design.name {
+            return;
+        }
+        match db.rename(&self.design.id, &name) {
+            Ok(()) => self.design.name = name,
+            Err(e) => self.status = Some(e.to_string()),
+        }
+    }
+
+    /// The layers panel's rows top to bottom, with their depth, as `layer_row` draws them.
+    pub fn layer_rows(&self) -> Vec<(NodeId, usize)> {
+        fn walk(ed: &Editor, index: &sheet_model::Index, id: &NodeId, depth: usize, collapse: bool, out: &mut Vec<(NodeId, usize)>) {
+            if out.len() >= 3000 {
+                return;
+            }
+            out.push((id.clone(), depth));
+            if ed.instance_roots.contains(id) {
+                return;
+            }
+            let kids = index.children(id);
+            let element_kids = kids.iter().filter(|k| matches!(ed.doc.nodes.get(*k), Some(Node::Element(_)))).count();
+            // A text node that is an element's only child is that element's label, not a layer.
+            if element_kids == 0 && kids.len() == 1 {
+                return;
+            }
+            if collapse && ed.collapsed.contains(id) {
+                return;
+            }
+            for k in kids {
+                walk(ed, index, k, depth + 1, collapse, out);
+            }
+        }
+        let index = self.index.clone();
+        let mut out = Vec::new();
+        for root in self.doc.visible_roots(&self.page) {
+            if self.page.as_deref() == Some(root.as_str()) {
+                for k in index.children(&root) {
+                    walk(self, &index, k, 0, true, &mut out);
+                }
+            } else {
+                walk(self, &index, &root, 0, true, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Moves layer `id` where a drop on the layers panel puts it, keeping a free-positioned
+    /// layer where it is on the page.
+    pub fn move_layer(&mut self, db: &Db, id: &str, target: Option<(&str, sheet_model::pages::DropZone)>) {
+        if !self.can_move(id) {
+            return;
+        }
+        if let Some((t, zone)) = target
+            && self.in_instance.contains(t)
+            && !(self.slots.contains(t) && matches!(zone, sheet_model::pages::DropZone::Inside))
+            && (self.selection_target(t) != t || matches!(zone, sheet_model::pages::DropZone::Inside))
+        {
+            self.status = Some("Layers inside a component instance cannot be moved by hand.".into());
+            return;
+        }
+        let Some((parent, order)) = self.doc.plan_layer_move(id, target, &self.page) else { return };
+        let mut ops = vec![Operation::NodeMove { id: id.to_owned(), parent_id: parent.clone(), order }];
+        let old_parent = self.doc.nodes.get(id).and_then(Node::parent_id).map(str::to_owned);
+        if old_parent != parent
+            && let Some(e) = self.doc.element(id)
+            && e.styles.get("position").map(String::as_str) == Some("absolute")
+            && let Some(&b) = self.layout.by_node.get(id)
+        {
+            let [x, y, ..] = self.layout.boxes[b].rect;
+            let origin = parent.as_ref().filter(|p| self.page.as_ref() != Some(*p)).and_then(|p| self.layout.by_node.get(p)).map(|&i| {
+                let r = self.layout.boxes[i].rect;
+                [r[0], r[1]]
+            });
+            let [ox, oy] = origin.unwrap_or([0.0, 0.0]);
+            let mut at = BTreeMap::new();
+            at.insert("left".to_owned(), Some(fmt_px((x - ox).round())));
+            at.insert("top".to_owned(), Some(fmt_px((y - oy).round())));
+            let Some(op) = style_operation(&self.doc, id, at) else { return };
+            ops.push(op);
+        }
+        self.transact(db, Transaction::new("Move layer", ops));
+    }
+
+    /// Adds an open page after the last one and shows it.
+    pub fn add_page(&mut self, db: &Db) {
+        let n = self.doc.pages().len() + 1;
+        let (w, h) = self.doc.page_box();
+        let order = self.doc.ordered_roots().iter().filter_map(|r| self.doc.nodes.get(r)).map(Node::order).fold(0.0, f64::max) + 1024.0;
+        let node = sheet_model::frames::page_node(sheet_model::frames::PageSpec { name: &format!("Page {n}"), order, width: w, height: h, background: None, open: true });
+        let id = node.id().to_owned();
+        self.transact(db, Transaction::new("Add page", vec![Operation::NodeInsert { node }]));
+        if self.doc.nodes.contains_key(&id) {
+            self.set_page(Some(id));
+        }
+    }
+
+    pub fn rename_page(&mut self, db: &Db) {
+        let Some((page, edit)) = self.page_edit.take() else { return };
+        let name = edit.text.trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        let op = match &page {
+            None => Operation::PageSetName { name: Some(name) },
+            Some(id) => {
+                let mut attributes = BTreeMap::new();
+                attributes.insert(sheet_model::PAGE_ATTRIBUTE.to_owned(), Some(name));
+                Operation::NodePatch { id: id.clone(), patch: NodePatch::Element { tag: None, attributes, styles: BTreeMap::new() } }
+            }
+        };
+        self.transact(db, Transaction::new("Rename page", vec![op]));
+    }
+
+    /// Sets the colour behind this page's frames; an empty field clears it.
+    pub fn commit_stage(&mut self, db: &Db) {
+        let raw = self.stage_edit.text.trim().to_owned();
+        // The field shows hex without its `#`, as the reference does; accept it either way.
+        let bare_hex = matches!(raw.len(), 3 | 4 | 6 | 8) && raw.chars().all(|c| c.is_ascii_hexdigit());
+        let typed = if bare_hex { format!("#{raw}") } else { raw.clone() };
+        let color = if raw.is_empty() {
+            None
+        } else if let Some(c) = sheet_css::color::parse_color(&typed) {
+            // A colour typed without its own alpha keeps the opacity the page had.
+            let c = c.resolve(sheet_css::Rgba::BLACK);
+            let keep = if c.a >= 0.999 { self.stage_rgba().map_or(1.0, |old| old.a) } else { c.a };
+            Some(c.with_alpha(keep).to_hex())
+        } else {
+            self.status = Some(format!("“{raw}” is not a colour. Use a CSS colour such as F4F1EA or #f4f1ea, or leave it empty for none."));
+            return;
+        };
+        if color.as_deref() != self.doc.stage_color(&self.page) {
+            self.transact(db, Transaction::new("Page colour", vec![Operation::PageSetStage { page_id: self.page.clone(), color }]));
+        }
+        self.sync_stage_fields();
+    }
+
+    /// Adds a frame from the frame tool, beside what is on the page.
+    pub fn add_frame(&mut self, db: &Db, w: f32, h: f32, name: &str) {
+        let bounds = sheet_render::content_bounds(&self.layout);
+        let (left, top) = match bounds {
+            Some(b) => (b[0] + b[2] + 80.0, b[1]),
+            None => (80.0, 80.0),
+        };
+        let id = sheet_model::new_id("element");
+        let order = self.doc.ordered_roots().iter().filter_map(|r| self.doc.nodes.get(r)).map(Node::order).fold(0.0, f64::max) + 1024.0;
+        let mut styles = BTreeMap::new();
+        for (k, v) in [
+            ("position", "absolute".to_owned()),
+            ("left", fmt_px(left)),
+            ("top", fmt_px(top)),
+            ("width", fmt_px(w)),
+            ("height", fmt_px(h)),
+            ("background", "#ffffff".to_owned()),
+            ("overflow", "hidden".to_owned()),
+        ] {
+            styles.insert(k.to_owned(), v);
+        }
+        let mut attributes = BTreeMap::new();
+        attributes.insert(sheet_model::NAME_ATTRIBUTE.to_owned(), name.to_owned());
+        let node = Node::Element(sheet_model::ElementNode {
+            id: id.clone(),
+            parent_id: self.page.clone(),
+            order,
+            namespace: sheet_model::Namespace::Html,
+            tag: "div".into(),
+            attributes,
+            styles,
+        });
+        self.transact(db, Transaction::new("Add frame", vec![Operation::NodeInsert { node }]));
+        self.select(Some(id));
+    }
+
+    /// Where a layer drawn at page point `p` goes: the topmost free-positioned frame on the
+    /// page under it, with its box's origin (its children are placed from there), else the
+    /// page itself.
+    fn draw_parent(&self, p: [f32; 2]) -> (Option<NodeId>, [f32; 2]) {
+        let roots: Vec<NodeId> = match &self.page {
+            Some(pg) => self.index.children(pg).to_vec(),
+            None => self.doc.visible_roots(&None),
+        };
+        for id in roots.iter().rev() {
+            let Some(Node::Element(e)) = self.doc.nodes.get(id) else { continue };
+            if e.namespace != sheet_model::Namespace::Html || matches!(e.tag.as_str(), "img" | "input" | "textarea" | "video" | "canvas") || self.movable(id).is_none() {
+                continue;
+            }
+            let Some(&i) = self.layout.by_node.get(id) else { continue };
+            let [x, y, w, h] = self.layout.boxes[i].rect;
+            if p[0] >= x && p[0] <= x + w && p[1] >= y && p[1] <= y + h {
+                return (Some(id.clone()), [x, y]);
+            }
+        }
+        let origin = self.page.as_ref().and_then(|pg| self.layout.by_node.get(pg)).map(|&i| [self.layout.boxes[i].rect[0], self.layout.boxes[i].rect[1]]).unwrap_or([0.0, 0.0]);
+        (self.page.clone(), origin)
+    }
+
+    /// Inserts `d` free-positioned under whatever frame holds its top-left corner, selects it
+    /// and returns its id.
+    fn insert_drawn(&mut self, db: &Db, d: Drawn<'_>) -> Option<NodeId> {
+        let Drawn { rect, size, name, namespace, tag, extra, attributes, children, label } = d;
+        let (parent, origin) = self.draw_parent([rect[0], rect[1]]);
+        let id = sheet_model::new_id("element");
+        let mut styles = BTreeMap::from([
+            ("position".to_owned(), "absolute".to_owned()),
+            ("left".to_owned(), fmt_px((rect[0] - origin[0]).round())),
+            ("top".to_owned(), fmt_px((rect[1] - origin[1]).round())),
+        ]);
+        if size {
+            styles.insert("width".into(), fmt_px(rect[2].round().max(MIN_SIZE)));
+            styles.insert("height".into(), fmt_px(rect[3].round().max(MIN_SIZE)));
+        }
+        styles.extend(extra.iter().map(|(k, v)| ((*k).to_owned(), v.clone())));
+        let mut attributes = attributes;
+        attributes.insert(sheet_model::NAME_ATTRIBUTE.to_owned(), name.to_owned());
+        let node = Node::Element(sheet_model::ElementNode { id: id.clone(), parent_id: parent.clone(), order: self.doc.next_order(parent.as_deref()), namespace, tag: tag.into(), attributes, styles });
+        let mut ops = vec![Operation::NodeInsert { node }];
+        ops.extend(children.into_iter().map(|mut c| {
+            if let Node::Element(e) = &mut c {
+                e.parent_id = Some(id.clone());
+            }
+            if let Node::Text(t) = &mut c {
+                t.parent_id = Some(id.clone());
+            }
+            Operation::NodeInsert { node: c }
+        }));
+        let before = self.doc.nodes.len();
+        self.transact(db, Transaction::new(label, ops));
+        if self.doc.nodes.len() == before {
+            return None;
+        }
+        self.select(Some(id.clone()));
+        Some(id)
+    }
+
+    /// The rectangle tool: a grey box over `rect` in page points; a click (a box under 2
+    /// points) makes a 100 × 100 one there. The tool goes back to Select.
+    pub fn add_rect(&mut self, db: &Db, rect: [f32; 4]) {
+        let rect = if rect[2] < 2.0 && rect[3] < 2.0 { [rect[0], rect[1], 100.0, 100.0] } else { rect };
+        self.insert_drawn(db, Drawn::html(rect, "Rectangle", &[("background", "#d9d9d9".to_owned())], "Add rectangle"));
+        self.tool = Tool::Select;
+    }
+
+    /// The text tool: a text layer at `at` (page points), open for typing with its
+    /// placeholder selected so the first key replaces it.
+    pub fn add_text(&mut self, db: &Db, at: [f32; 2]) -> bool {
+        self.tool = Tool::Select;
+        let Some(id) = self.insert_text_layer(db, at, None) else { return false };
+        if !self.begin_canvas_text(&id) {
+            return false;
+        }
+        if let Some(ct) = &mut self.canvas_text {
+            let n = ct.edit.text.len();
+            ct.edit.set_selection(0, n);
+        }
+        true
+    }
+
+    /// Drops plain text at `at` (page points), or imports markup using the paste target.
+    pub fn drop_text(&mut self, db: &Db, at: [f32; 2], text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        self.commit_canvas_text(db);
+        if crate::code_clipboard::looks_like_html(text) {
+            self.paste_html(db, text.trim());
+        } else {
+            self.insert_text_layer(db, at, Some(text));
+        }
+    }
+
+    fn insert_text_layer(&mut self, db: &Db, at: [f32; 2], content: Option<&str>) -> Option<NodeId> {
+        let text = Node::Text(sheet_model::TextNode {
+            id: sheet_model::new_id("text"),
+            parent_id: None,
+            order: 0.0,
+            text: content.unwrap_or("Text").to_owned(),
+        });
+        let mut styles = vec![("font-size", "16px".to_owned()), ("color", "#1c1c1c".to_owned()), ("line-height", "1.4".to_owned())];
+        if content.is_some() {
+            styles.push(("white-space", "pre-wrap".to_owned()));
+        }
+        let drawn = Drawn {
+            size: false,
+            children: vec![text],
+            ..Drawn::html([at[0], at[1], 0.0, 0.0], "Text", &styles, "Add text")
+        };
+        self.insert_drawn(db, drawn)
+    }
+
+    /// The pen tool's press at `p` (page points): closes the path on its first point, else adds
+    /// a point. `screen_tolerance` is how near (in page points) counts as on the first point.
+    pub fn pen_press(&mut self, db: &Db, p: [f32; 2], tolerance: f32) {
+        if self.pen.len() > 2
+            && let Some(first) = self.pen.first()
+            && (first.at[0] - p[0]).hypot(first.at[1] - p[1]) <= tolerance
+        {
+            self.finish_pen(db, true);
+            return;
+        }
+        self.pen.push(crate::props::PenPoint { at: p, out: None });
+    }
+
+    /// The pen tool's drag from the last point: pulls out its handle, bending the curve.
+    pub fn pen_bend(&mut self, to: [f32; 2]) {
+        if let Some(last) = self.pen.last_mut() {
+            let far = (last.at[0] - to[0]).hypot(last.at[1] - to[1]) > 1.0;
+            last.out = far.then_some(to);
+        }
+    }
+
+    /// Turns the pen path into an SVG layer (a stroke, filled when `closed`), or drops it when
+    /// it has fewer than two points. The tool stays on the pen for the next path.
+    pub fn finish_pen(&mut self, db: &Db, closed: bool) {
+        let points = std::mem::take(&mut self.pen);
+        self.pen_hover = None;
+        if points.len() < 2 {
+            return;
+        }
+        // The stroke is centred on the path: room for half of it on every side.
+        const STROKE: f32 = 2.0;
+        let [x, y, w, h] = crate::props::pen_bounds(&points);
+        let (x, y, w, h) = (x - STROKE, y - STROKE, w + 2.0 * STROKE, h + 2.0 * STROKE);
+        let d = crate::props::pen_d(&points, [x, y], closed);
+        let attributes = BTreeMap::from([("viewBox".to_owned(), format!("0 0 {} {}", w.round(), h.round())), ("fill".to_owned(), "none".to_owned())]);
+        let path = Node::Element(sheet_model::ElementNode {
+            id: sheet_model::new_id("element"),
+            parent_id: None,
+            order: 0.0,
+            namespace: sheet_model::Namespace::Svg,
+            tag: "path".into(),
+            attributes: BTreeMap::from([
+                ("d".to_owned(), d),
+                ("fill".to_owned(), if closed { "#d9d9d9".to_owned() } else { "none".to_owned() }),
+                ("stroke".to_owned(), "#1c1c1c".to_owned()),
+                ("stroke-width".to_owned(), format!("{STROKE}")),
+                ("stroke-linecap".to_owned(), "round".to_owned()),
+                ("stroke-linejoin".to_owned(), "round".to_owned()),
+            ]),
+            styles: BTreeMap::new(),
+        });
+        let extra = [("overflow", "visible".to_owned())];
+        let drawn = Drawn {
+            namespace: sheet_model::Namespace::Svg,
+            tag: "svg",
+            attributes,
+            children: vec![path],
+            ..Drawn::html([x, y, w, h], if closed { "Shape" } else { "Path" }, &extra, "Draw path")
+        };
+        self.insert_drawn(db, drawn);
+    }
+
+    /// The inspector target's box and its parent's, when it is free-positioned inside a parent
+    /// that has a box (so the align buttons have somewhere to align it).
+    pub fn align_boxes(&self) -> Option<([f32; 4], [f32; 4])> {
+        let id = self.style_target()?;
+        self.movable(&id)?;
+        let parent = self.doc.nodes.get(&id)?.parent_id()?;
+        let own = self.layout.boxes[*self.layout.by_node.get(&id)?].rect;
+        let outer = self.layout.boxes[*self.layout.by_node.get(parent)?].rect;
+        Some((own, outer))
+    }
+
+    /// Puts the free-positioned target at the start, middle or end (`at` 0, 0.5 or 1) of its
+    /// parent's box along one axis.
+    pub fn align_in_parent(&mut self, db: &Db, horizontal: bool, at: f32) {
+        let Some((own, outer)) = self.align_boxes() else { return };
+        let (k, size) = if horizontal { (2, "left") } else { (3, "top") };
+        let value = ((outer[k] - own[k]) * at).round();
+        self.set_style(db, size, Some(fmt_px(value)));
+    }
+
+    /// Switches tool, finishing a pen path left open.
+    pub fn set_tool(&mut self, db: &Db, tool: Tool) {
+        if self.tool == Tool::Pen && tool != Tool::Pen {
+            self.finish_pen(db, false);
+        }
+        self.tool = tool;
+    }
+
+    /// Where something new that is not a frame goes: inside the selected box, centred, when it
+    /// can hold children; otherwise top level beside what is there. Free-positioned either way.
+    pub fn place_insert(&self, w: f64, h: f64) -> (Option<NodeId>, f64, f64) {
+        if let Some(id) = &self.selected
+            && let Some(Node::Element(e)) = self.doc.nodes.get(id)
+            && e.namespace == sheet_model::Namespace::Html
+            && !self.in_instance.contains(id)
+            && !matches!(e.tag.as_str(), "img" | "input" | "textarea" | "video" | "canvas")
+        {
+            let size = |k: &str| e.styles.get(k).and_then(|v| v.trim().strip_suffix("px")).and_then(|v| v.parse::<f64>().ok());
+            let x = size("width").map(|fw| ((fw - w) / 2.0).round().max(0.0)).unwrap_or(24.0);
+            let y = size("height").map(|fh| ((fh - h) / 2.0).round().max(0.0)).unwrap_or(24.0);
+            return (Some(id.clone()), x, y);
+        }
+        let (x, y) = self.doc.free_frame_spot(self.page.as_deref());
+        (self.page.clone(), x, y)
+    }
+
+    pub fn insert_icon(&mut self, db: &Db, library: sheet_icons::Library, name: &str) {
+        let (parent, x, y) = self.place_insert(24.0, 24.0);
+        let opts = sheet_icons::Options { order: self.doc.next_order(parent.as_deref()), parent, at: Some((x, y)), ..Default::default() };
+        let Some(nodes) = sheet_icons::nodes(library, name, &opts) else {
+            self.status = Some(format!("The {} icon \"{name}\" could not be found. Nothing was inserted.", library.id()));
+            return;
+        };
+        let id = nodes[0].id().to_owned();
+        self.transact(db, Transaction::new(format!("Insert {name} icon"), nodes.into_iter().map(|node| Operation::NodeInsert { node }).collect()));
+        self.select(Some(id));
+        self.set_left(LeftTab::Layers);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn get(m: &BTreeMap<String, Option<String>>, k: &str) -> Option<String> {
+        m.get(k).cloned().flatten()
+    }
+
+    fn editor() -> (Db, Editor) {
+        let Ok(db) = Db::in_memory() else { panic!("db") };
+        let Ok(d) = db.create("Test") else { panic!("create") };
+        let Ok(rec) = db.get(&d.id) else { panic!("get") };
+        let ed = Editor::open(rec.summary, rec.document, sheet_shaders::Player::spawn(), sheet_render::Images::default());
+        (db, ed)
+    }
+
+    #[test]
+    fn scrubbing_a_field_previews_then_saves_one_step() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 200.0, 100.0, "Card");
+        let steps = ed.undo.len();
+        ed.begin_scrub("width");
+        ed.scrub_to(15.0);
+        assert_eq!(ed.style("width"), Some("215px"), "previews live");
+        ed.scrub_to(-500.0);
+        assert_eq!(ed.style("width"), Some("0px"), "sizes stop at zero");
+        ed.scrub_to(40.0);
+        ed.end_scrub(&db, false);
+        assert_eq!(ed.style("width"), Some("240px"));
+        assert_eq!(ed.undo.len(), steps + 1, "one undo step");
+        ed.begin_scrub("width");
+        ed.scrub_to(10.0);
+        ed.end_scrub(&db, true);
+        assert_eq!(ed.style("width"), Some("240px"), "a cancelled scrub puts it back");
+        ed.begin_scrub("fill");
+        assert!(ed.scrub.is_none(), "colours do not scrub");
+    }
+
+    #[test]
+    fn commits_follow_the_open_branch_and_branches_nest() {
+        let (db, mut ed) = editor();
+        ed.create_branch(&db);
+        let a = ed.branch.clone().map(|b| b.id).unwrap_or_default();
+        ed.refresh_versions(&db);
+        assert!(!ed.dirty, "a fresh branch has nothing to commit");
+        ed.add_frame(&db, 100.0, 100.0, "On A");
+        assert!(ed.dirty, "an edit enables Commit");
+        ed.save_version(&db);
+        assert_eq!(ed.versions.len(), 1, "{:?}", ed.status);
+        assert!(!ed.dirty, "committing clears it");
+        ed.toggle_commit(&db);
+        assert!(!ed.committing, "nothing to commit keeps the dialog shut");
+        assert_eq!(db.versions(&ed.design.id).map(|v| v.len()).ok(), Some(0), "Main's history is untouched");
+        // A branch made on A starts with A's work.
+        ed.create_branch(&db);
+        assert_ne!(ed.branch.as_ref().map(|b| b.id.clone()), Some(a.clone()));
+        assert_eq!(ed.doc.node_count(), 1);
+        assert!(ed.versions.is_empty(), "a new branch has its own history");
+        // Back on A, checking out its commit restores it after a delete.
+        ed.switch_branch(&db, Some(&a));
+        ed.select(ed.doc.nodes.keys().next().cloned());
+        ed.delete_selected(&db);
+        assert_eq!(ed.doc.node_count(), 0);
+        let c = ed.versions[0].id.clone();
+        ed.restore_version(&db, &c);
+        ed.restore_version(&db, &c);
+        assert_eq!(ed.doc.node_count(), 1, "{:?}", ed.status);
+    }
+
+    #[test]
+    fn a_blank_component_is_defined_and_placed() {
+        let (db, mut ed) = editor();
+        ed.new_component(&db);
+        assert_eq!(ed.doc.components.len(), 1, "{:?}", ed.status);
+        assert_eq!(ed.doc.instances.len(), 1);
+        let id = ed.doc.components.keys().next().cloned().unwrap_or_default();
+        assert!(ed.component_code(&id).is_some_and(|html| html.contains("Button") && !html.contains("data-sheet-node")));
+        ed.delete_component(&db, &id);
+        assert_eq!(ed.doc.components.len(), 1, "refused while an instance uses it");
+    }
+
+    #[test]
+    fn instance_props_are_exposed_set_and_saved_as_variant_looks() {
+        use sheet_model::{PropKind, PropValue};
+        let (db, mut ed) = editor();
+        ed.new_component(&db);
+        let root = ed.selected.clone().expect("the new instance is selected");
+        let inst = ed.doc.instance_rooted_at(&root).expect("instance").id.clone();
+        assert!(ed.can_expose_text());
+        ed.expose_text(&db);
+        let c = ed.doc.components.values().next().cloned().expect("component");
+        assert!(matches!(c.props.as_slice(), [p] if matches!(p.kind, PropKind::Text { .. })), "{:?}", ed.status);
+        let label = c.props[0].name.clone();
+        ed.start_prop_value(&inst, &label);
+        if let Some(edit) = ed.prop_edit.as_mut() {
+            *edit.field_mut() = TextEdit::new("Buy now");
+        }
+        ed.commit_prop_edit(&db);
+        assert!(ed.doc.nodes.values().any(|n| matches!(n, Node::Text(t) if t.text == "Buy now")));
+
+        ed.start_new_variant(&c.id);
+        if let Some(edit) = ed.prop_edit.as_mut() {
+            *edit.field_mut() = TextEdit::new("size: sm, lg");
+        }
+        ed.commit_prop_edit(&db);
+        ed.set_prop(&db, &inst, "size", Some(PropValue::Text("lg".into())));
+        assert_eq!(ed.doc.element(&root).and_then(|e| e.attributes.get("data-size")).map(String::as_str), Some("lg"), "{:?}", ed.status);
+
+        // A restyle of the lg instance becomes the component's lg look.
+        ed.patch_styles(&db, &root, BTreeMap::from([("background".to_owned(), Some("red".to_owned()))]), "Fill");
+        ed.save_variant_style(&db, "size");
+        let sheet = ed.doc.components[&c.id].stylesheet_id.clone().and_then(|s| ed.doc.stylesheets.get(&s).cloned()).expect("stylesheet");
+        let lg = sheet.rules.values().find(|r| r.selector.ends_with("[data-size=\"lg\"]")).expect("variant rule");
+        assert_eq!(lg.declarations.get("background").map(String::as_str), Some("red"));
+        assert!(sheet.rules.values().any(|r| r.declarations.get("background").map(String::as_str) == Some("#171717")), "the template's own fill moved to a base rule");
+        let overrides = &ed.doc.instances[&inst].overrides;
+        assert!(overrides.get(&root).is_none_or(|o| !matches!(o, sheet_model::Override::CustomProperties { properties } if properties.contains_key("background"))));
+        assert!(ed.styled.by_id.get(&root).is_some(), "the instance still draws");
+    }
+
+    #[test]
+    fn the_variables_panel_adds_edits_renames_and_deletes() {
+        use crate::variables::Edit;
+        let (db, mut ed) = editor();
+        ed.var_edit = Some(Edit::New { name: TextEdit::new("--brand"), value: TextEdit::new(" #2563eb ") });
+        ed.commit_variable(&db);
+        assert_eq!(ed.variables.iter().map(|v| (v.name.as_str(), v.display())).collect::<Vec<_>>(), vec![("brand", "#2563EB".to_owned())]);
+        ed.var_edit = Some(Edit::New { name: TextEdit::new("brand"), value: TextEdit::new("red") });
+        ed.commit_variable(&db);
+        assert!(ed.status.as_deref().is_some_and(|s| s.contains("already has")), "{:?}", ed.status);
+        ed.var_edit = Some(Edit::Value { name: "brand".into(), field: TextEdit::new("#000") });
+        ed.commit_variable(&db);
+        assert_eq!(ed.doc.variables().get("brand").map(String::as_str), Some("#000"));
+        ed.var_edit = Some(Edit::Name { name: "brand".into(), field: TextEdit::new("accent") });
+        ed.commit_variable(&db);
+        assert_eq!(ed.doc.variables().keys().cloned().collect::<Vec<_>>(), vec!["accent".to_owned()]);
+        ed.delete_variable(&db, "accent");
+        assert!(ed.variables.is_empty());
+        ed.undo(&db);
+        assert_eq!(ed.variables.len(), 1, "undo brings it back");
+        ed.var_edit = Some(Edit::Value { name: "accent".into(), field: TextEdit::new("") });
+        ed.commit_variable(&db);
+        assert!(ed.status.as_deref().is_some_and(|s| s.contains("must be")), "an empty value is refused");
+    }
+
+    #[test]
+    fn svg_code_becomes_an_icon_from_the_dialog_and_from_canvas_text() {
+        let (db, mut ed) = editor();
+        let svg = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="9"/></svg>"#;
+        ed.svg_draft = Some(SvgDraft { name: TextEdit::new("Ring"), code: TextEdit::new(svg) });
+        ed.create_svg_icon(&db);
+        assert!(ed.svg_draft.is_none(), "{:?}", ed.status);
+        assert_eq!(ed.icons_used.iter().map(|u| (u.source, u.name.as_str())).collect::<Vec<_>>(), vec![(IconSource::Custom, "Ring")]);
+        // Pressing it in the Icons tab places another copy with its own ids.
+        let first = ed.icons_used[0].ids[0].clone();
+        ed.insert_icon_copy(&db, &first);
+        assert_eq!(ed.icons_used[0].ids.len(), 2, "{:?}", ed.status);
+        let copy = ed.selected.clone().unwrap_or_default();
+        assert!(copy != first && ed.index.children(&copy).len() == 1, "the circle came along");
+        ed.svg_draft = Some(SvgDraft { name: TextEdit::new(""), code: TextEdit::new("<svg><script/></svg>") });
+        ed.create_svg_icon(&db);
+        assert!(ed.svg_draft.is_some() && ed.status.as_deref().is_some_and(|s| s.contains("script")), "a refused one stays open with the reason");
+
+        // A text layer whose text is SVG turns into an icon in its place on Enter.
+        ed.select(None);
+        assert!(ed.add_text(&db, [300.0, 40.0]));
+        let owner = ed.canvas_text.as_ref().map(|c| c.owner.clone()).unwrap_or_default();
+        if let Some(ct) = ed.canvas_text.as_mut() {
+            ct.edit = TextEdit::new(svg);
+        }
+        ed.commit_canvas_text(&db);
+        assert!(!ed.doc.nodes.contains_key(&owner), "the text layer is replaced");
+        let icon = ed.selected.clone().unwrap_or_default();
+        assert_eq!(ed.doc.element(&icon).map(|e| e.tag.as_str()), Some("svg"));
+        assert_eq!(ed.doc.element(&icon).and_then(|e| e.styles.get("left")).map(String::as_str), Some("300px"));
+        assert_eq!(ed.icons_used.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(), vec!["Ring", "SVG icon"], "it joins the Icons list");
+        ed.undo(&db);
+        assert!(ed.doc.nodes.contains_key(&owner), "one undo brings the text back");
+
+        // Broken markup stays text, with the reason.
+        assert!(ed.add_text(&db, [300.0, 120.0]));
+        if let Some(ct) = ed.canvas_text.as_mut() {
+            ct.edit = TextEdit::new("<svg><path d='M0 0'></svg>");
+        }
+        ed.commit_canvas_text(&db);
+        assert!(ed.status.as_deref().is_some_and(|s| s.contains("kept as typed")), "{:?}", ed.status);
+    }
+
+    #[test]
+    fn toasts_read_errors_as_errors_in_plain_words() {
+        use crate::widgets::Notice;
+        let e = sheet_db::DbError::Apply {
+            design: "design_2483344ac7f4c88a2e2472c0614431d9".into(),
+            source: sheet_model::ApplyError::Component { reason: "an instance cannot go inside another instance's content; edit that component's template instead".into() },
+        };
+        let said = say(&e);
+        assert_eq!(said, "An instance cannot go inside another instance's content. Edit that component's template instead. Nothing was changed.");
+        assert!(!said.contains("design_"), "no ids reach the person");
+        assert_eq!(Notice::of(&said), Notice::Error);
+        assert_eq!(Notice::of(&e.to_string()), Notice::Error, "the raw form is an error too");
+        assert_eq!(Notice::of("Copied the component's HTML."), Notice::Success);
+        assert_eq!(Notice::of("Select an element to make a component from it."), Notice::Info);
+        assert_eq!(Notice::of("This layer belongs to a component instance; edit the component instead."), Notice::Error, "a redirect is a refusal");
+    }
+
+    /// A frame laid out as a flex column holding three 50px boxes, `a`, `b`, `c`.
+    fn flow_frame(db: &Db, ed: &mut Editor) -> NodeId {
+        ed.add_frame(db, 400.0, 400.0, "Flow");
+        let frame = ed.selected.clone().unwrap_or_default();
+        let mut styles = BTreeMap::new();
+        styles.insert("display".to_owned(), Some("flex".to_owned()));
+        styles.insert("flex-direction".to_owned(), Some("column".to_owned()));
+        ed.patch_styles(db, &frame, styles, "Flow");
+        let kid = |id: &str, order: f64| {
+            Operation::NodeInsert {
+                node: Node::Element(sheet_model::ElementNode {
+                    id: id.into(),
+                    parent_id: Some(frame.clone()),
+                    order,
+                    namespace: sheet_model::Namespace::Html,
+                    tag: "div".into(),
+                    attributes: BTreeMap::new(),
+                    styles: [("height".to_owned(), "50px".to_owned()), ("width".to_owned(), "100px".to_owned())].into_iter().collect(),
+                }),
+            }
+        };
+        ed.transact(db, Transaction::new("Kids", vec![kid("a", 1.0), kid("b", 2.0), kid("c", 3.0)]));
+        frame
+    }
+
+    fn kids(ed: &Editor, parent: &str) -> Vec<String> {
+        ed.index.children(parent).to_vec()
+    }
+
+    #[test]
+    fn flow_layers_reorder_where_they_are_dropped() {
+        let (db, mut ed) = editor();
+        let frame = flow_frame(&db, &mut ed);
+        assert_eq!(kids(&ed, &frame), vec!["a", "b", "c"]);
+        assert!(ed.movable("a").is_none(), "a flow box is not free-positioned");
+        let c = ed.layout.boxes[ed.layout.by_node["c"]].rect;
+        // Below the middle of `c`: after it.
+        let drop = ed.plan_flow_drop("a", [c[0] + 10.0, c[1] + c[3] - 5.0]);
+        let Some(drop) = drop else { panic!("a slot below c") };
+        assert_eq!(drop.parent.as_deref(), Some(frame.as_str()));
+        ed.commit_flow_drop(&db, "a", drop);
+        assert_eq!(kids(&ed, &frame), vec!["b", "c", "a"]);
+        // Where it already is: nothing to do.
+        let a = ed.layout.boxes[ed.layout.by_node["a"]].rect;
+        assert!(ed.plan_flow_drop("a", [a[0] + 10.0, a[1] + a[3] - 5.0]).is_none());
+        ed.undo(&db);
+        assert_eq!(kids(&ed, &frame), vec!["a", "b", "c"], "one undo puts it back");
+
+        // ⌥-drag takes it out of the flow, where it was dropped, from the frame's corner.
+        let b = ed.layout.boxes[ed.layout.by_node["b"]].rect;
+        let f = ed.layout.boxes[ed.layout.by_node[&frame]].rect;
+        ed.commit_free_drop(&db, "b", [30.0, 40.0]);
+        assert_eq!(style(&ed, "b", "position").as_deref(), Some("absolute"));
+        assert_eq!(style(&ed, "b", "left"), Some(fmt_px((b[0] + 30.0 - f[0]).round())));
+        assert_eq!(style(&ed, "b", "top"), Some(fmt_px((b[1] + 40.0 - f[1]).round())));
+        assert!(ed.movable("b").is_some(), "now it drags freely");
+    }
+
+    #[test]
+    fn pasted_html_lands_inside_the_selected_frame_and_copies_out_as_react() {
+        use crate::code_clipboard::looks_like_html;
+        assert!(looks_like_html("  <button class=\"x\">Go</button>\n"));
+        assert!(!looks_like_html("a < b and c > d") && !looks_like_html("<?xml version=\"1.0\"?>"));
+
+        let (db, mut ed) = editor();
+        let frame = flow_frame(&db, &mut ed);
+        ed.select(Some(frame.clone()));
+        assert!(ed.paste_html(&db, "<style>.cta { color: red }</style><button class=\"cta\">Buy</button>"));
+        let pasted = ed.selected.clone().unwrap_or_default();
+        assert_eq!(ed.doc.nodes.get(&pasted).and_then(|n| n.parent_id()), Some(frame.as_str()), "inside the selected frame");
+        assert!(ed.doc.stylesheets.values().any(|s| s.rules.values().any(|r| r.selector == ".cta")));
+        ed.undo(&db);
+        assert!(!ed.doc.nodes.contains_key(&pasted), "one undo removes the paste");
+        ed.redo(&db);
+
+        ed.select(Some(pasted));
+        let code = ed.selection_code(sheet_model::code::Styling::Inline).unwrap_or_default();
+        assert!(code.contains("<button") && code.contains("Buy"), "{code}");
+        assert!(ed.selection_html().is_some_and(|h| h.contains("Buy")));
+    }
+
+    #[test]
+    fn react_files_open_as_components_and_export_back_as_tsx_or_jsx() {
+        use crate::code_clipboard::looks_like_html;
+        let module = "export function Tag({ label = \"New\" }) {\n  return <span className=\"px-2 rounded-full bg-zinc-100\">{label}</span>;\n}\nexport default function Board() {\n  return <div className=\"flex gap-2 w-[400px]\"><Tag label=\"Done\" /></div>;\n}\n";
+        assert!(looks_like_html(module), "a pasted module reads as code");
+        let (db, mut ed) = editor();
+        let dir = std::env::temp_dir().join(format!("sheet-open-code-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join("Board.tsx");
+        std::fs::write(&file, module).expect("write");
+        ed.open_code(&db, &[file, dir.join("missing.html")]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ed.doc.components.values().any(|c| c.name == "Tag"));
+        assert!(ed.status.as_deref().is_some_and(|s| s.contains("missing.html") && s.contains("1 other")), "{:?}", ed.status);
+
+        ed.export_tailwind = true;
+        ed.export_format = ExportFormat::Jsx;
+        let (bytes, name) = ed.export_file().expect("jsx");
+        let jsx = String::from_utf8_lossy(&bytes).into_owned();
+        assert!(name.ends_with(".jsx") && jsx.contains("export function Tag({ label, style })") && jsx.contains("rounded-full"), "{jsx}");
+        ed.export_format = ExportFormat::Tsx;
+        assert!(ed.export_file().is_ok_and(|(b, n)| n.ends_with(".tsx") && String::from_utf8_lossy(&b).contains("TagProps")));
+    }
+
+    #[test]
+    fn spacing_handles_drag_gap_and_padding_as_one_undo_step_each() {
+        use crate::spacing::Spacing;
+        let (db, mut ed) = editor();
+        let frame = flow_frame(&db, &mut ed);
+        ed.select(Some("a".into()));
+        assert!(ed.spacing_handles().is_empty(), "only auto-layout frames get handles");
+        ed.select(Some(frame.clone()));
+        let handles = ed.spacing_handles();
+        let gaps = handles.iter().filter(|h| h.kind == Spacing::Gap).count();
+        assert_eq!((handles.len(), gaps), (6, 2), "four padding bands and a gap between each pair");
+
+        ed.begin_spacing();
+        ed.drag_spacing(Spacing::Gap, 12.4, false);
+        ed.end_spacing(&db, Spacing::Gap, false);
+        assert_eq!(ed.style("gap"), Some("12px"));
+        let y = |ed: &Editor, id: &str| ed.layout.boxes[ed.layout.by_node[id]].rect[1];
+        let (ay, ah) = (y(&ed, "a"), ed.layout.boxes[ed.layout.by_node["a"]].rect[3]);
+        assert_eq!(y(&ed, "b") - (ay + ah), 12.0, "the layout follows");
+
+        // Dragging the bottom band up grows it; ⌥ sets the top too.
+        ed.begin_spacing();
+        ed.drag_spacing(Spacing::Pad(2), -20.0, true);
+        ed.drag_spacing(Spacing::Pad(2), -16.0, true);
+        ed.end_spacing(&db, Spacing::Pad(2), false);
+        assert_eq!(ed.style("padding"), Some("16px 0px 16px 0px"));
+        ed.undo(&db);
+        assert_eq!(ed.style("padding"), None, "one undo for the whole drag");
+        assert_eq!(ed.style("gap"), Some("12px"));
+    }
+
+    #[test]
+    fn a_layer_pinned_right_follows_the_frame_edge_and_moves_keep_the_pin() {
+        use crate::constraints::{Axis, Pin};
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 400.0, 300.0, "Card");
+        let frame = ed.selected.clone().unwrap_or_default();
+        let free = [("position", "absolute"), ("left", "40px"), ("top", "40px"), ("width", "100px"), ("height", "50px")];
+        let node = Node::Element(sheet_model::ElementNode {
+            id: "badge".into(),
+            parent_id: Some(frame.clone()),
+            order: 1.0,
+            namespace: Default::default(),
+            tag: "div".into(),
+            attributes: BTreeMap::new(),
+            styles: free.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
+        });
+        ed.transact(&db, Transaction::new("Badge", vec![Operation::NodeInsert { node }]));
+        ed.select(Some("badge".into()));
+        assert_eq!(ed.constraint(Axis::X), Some(Pin::Start));
+        ed.select(Some(frame.clone()));
+        assert_eq!(ed.constraint(Axis::X), None, "a top-level frame has nothing to pin to");
+
+        ed.select(Some("badge".into()));
+        ed.set_constraint(&db, Axis::X, Pin::End);
+        assert_eq!((ed.style("right"), ed.style("left")), (Some("260px"), None));
+        let x = |ed: &Editor, id: &str| ed.layout.boxes[ed.layout.by_node[id]].rect[0];
+        assert_eq!(x(&ed, "badge") - x(&ed, &frame), 40.0, "it stays where it was");
+
+        ed.patch_styles(&db, &frame, BTreeMap::from([("width".to_owned(), Some("600px".to_owned()))]), "Wider");
+        assert_eq!(x(&ed, "badge") - x(&ed, &frame), 240.0, "it follows the right edge");
+
+        ed.select(Some("badge".into()));
+        assert_eq!(ed.movable("badge"), Some((240.0, 40.0)), "drags start from where it is drawn");
+        ed.commit_move(&db, "badge", 250.0, 60.0);
+        assert_eq!((ed.style("right"), ed.style("left"), ed.style("top")), (Some("250px"), None, Some("60px")));
+    }
+
+    #[test]
+    fn the_layer_picker_lists_every_layer_under_the_pointer_deepest_first() {
+        let (db, mut ed) = editor();
+        let frame = flow_frame(&db, &mut ed);
+        let [x, y, w, h] = ed.layout.boxes[ed.layout.by_node["b"]].rect;
+        assert_eq!(ed.hits_at([x + w / 2.0, y + h / 2.0]), vec!["b".to_owned(), frame.clone()]);
+        let [fx, fy, fw, fh] = ed.layout.boxes[ed.layout.by_node[&frame]].rect;
+        assert_eq!(ed.hits_at([fx + fw - 1.0, fy + fh - 1.0]), vec![frame]);
+        assert!(ed.hits_at([fx - 500.0, fy - 500.0]).is_empty());
+    }
+
+    #[test]
+    fn text_shortcuts_toggle_from_the_cascade_and_skip_non_text() {
+        use crate::text_keys::{TextCommand, command_for};
+        assert_eq!(command_for(&rune::Key::Command('b'), false, false), Some(TextCommand::Bold));
+        assert_eq!(command_for(&rune::Key::Command('>'), true, true), Some(TextCommand::Size(10.0)));
+        assert_eq!(command_for(&rune::Key::Command('t'), false, false), None);
+
+        let (db, mut ed) = editor();
+        let frame = flow_frame(&db, &mut ed);
+        ed.select(Some(frame));
+        assert!(!ed.text_command(&db, TextCommand::Bold), "a frame is not text");
+
+        assert!(ed.add_text(&db, [40.0, 60.0]));
+        assert!(ed.text_command(&db, TextCommand::Bold), "works while typing: {:?}", ed.status);
+        ed.commit_canvas_text(&db);
+        assert_eq!(ed.style("font-weight"), Some("700"));
+        assert!(ed.text_command(&db, TextCommand::Bold));
+        assert_eq!(ed.style("font-weight"), Some("400"), "a second press turns it off");
+        assert!(ed.text_command(&db, TextCommand::Size(1.0)));
+        assert_eq!(ed.style("font-size"), Some("17px"));
+        assert!(ed.text_command(&db, TextCommand::Align("center")) && ed.text_command(&db, TextCommand::Italic));
+        assert_eq!((ed.style("text-align"), ed.style("font-style")), (Some("center"), Some("italic")));
+    }
+
+    #[test]
+    fn a_mode_overrides_values_and_a_frame_shows_it() {
+        let (db, mut ed) = editor();
+        let frame = flow_frame(&db, &mut ed);
+        ed.set_variable(&db, "bg", "#ffffff");
+        let mut styles = BTreeMap::new();
+        styles.insert("background-color".to_owned(), Some("var(--bg)".to_owned()));
+        ed.patch_styles(&db, "b", styles, "Tint");
+
+        ed.mode_edit = Some(TextEdit::new("Dark"));
+        ed.commit_mode();
+        assert_eq!(ed.var_mode.as_deref(), Some("dark"));
+        ed.set_variable(&db, "bg", "#000000");
+        assert_eq!(ed.doc.variables()["bg"], "#ffffff", "the default stays");
+        assert_eq!(ed.variable_value("bg").as_deref(), Some("#000000"));
+
+        let bg = |ed: &Editor| ed.styled.nodes[ed.styled.by_id["b"]].style.background_color.to_hex();
+        assert_eq!(bg(&ed), "#ffffff");
+        ed.select(Some(frame.clone()));
+        ed.apply_mode_to_selection(&db);
+        assert_eq!(ed.selection_mode().as_deref(), Some("dark"));
+        assert_eq!(bg(&ed), "#000000", "inside the frame the mode wins");
+
+        ed.reset_variable(&db, "bg");
+        assert_eq!(bg(&ed), "#ffffff");
+        ed.delete_mode(&db);
+        assert!(ed.doc.modes().is_empty() && ed.var_mode.is_none());
+    }
+
+    #[test]
+    fn the_variables_panel_follows_the_selection() {
+        let (db, mut ed) = editor();
+        let frame = flow_frame(&db, &mut ed);
+        let vars = [("ink", Some("#111")), ("text", Some("var(--ink)")), ("gap", Some("8px")), ("font-sans", Some("Inter, sans-serif"))];
+        let ops = ed.doc.variable_ops(&vars.iter().map(|(k, v)| ((*k).to_owned(), v.map(str::to_owned))).collect()).unwrap_or_default();
+        ed.transact(&db, Transaction::new("Vars", ops));
+        let mut styles = BTreeMap::new();
+        styles.insert("color".to_owned(), Some("var(--text)".to_owned()));
+        ed.patch_styles(&db, "b", styles, "Tint");
+        let names = |ed: &Editor| ed.selection_vars.as_ref().map(|v| v.iter().map(|x| x.name.clone()).collect::<Vec<_>>());
+        ed.select(Some("b".into()));
+        assert_eq!(names(&ed), Some(vec!["ink".to_owned(), "text".to_owned()]), "var() chains reach the base token");
+        ed.select(Some("a".into()));
+        assert_eq!(names(&ed), Some(Vec::new()));
+        ed.select(Some(frame.clone()));
+        assert_eq!(names(&ed), Some(vec!["ink".to_owned(), "text".to_owned()]), "a container shows what is inside it");
+        ed.select(None);
+        assert_eq!(names(&ed), None, "nothing selected shows every variable");
+
+        // Picking an installed font replaces the first family and keeps the fallbacks.
+        ed.set_variable(&db, "font-sans", "\"Geist\", sans-serif");
+        assert_eq!(ed.doc.variables().get("font-sans").map(String::as_str), Some("\"Geist\", sans-serif"));
+    }
+
+    #[test]
+    fn canvas_and_layers_treat_an_instance_as_one_movable_object() {
+        let (db, mut ed) = editor();
+        let frame = flow_frame(&db, &mut ed);
+        let text = Node::Text(sheet_model::TextNode { id: "label".into(), parent_id: Some("a".into()), order: 1.0, text: "Label".into() });
+        ed.transact(&db, Transaction::new("Label", vec![Operation::NodeInsert { node: text }]));
+        ed.select(Some("a".into()));
+        ed.define_component(&db);
+        let root = ed.selected.clone().expect("instance selected");
+        let child = ed.index.children(&root)[0].clone();
+        assert_eq!(ed.pick(&child), root);
+        ed.select(Some(child.clone()));
+        assert_eq!(ed.selected.as_deref(), Some(root.as_str()));
+        assert!(!ed.rows.iter().any(|(id, _)| id == &child));
+        assert!(!ed.can_move(&child));
+
+        let c = ed.layout.boxes[ed.layout.by_node["c"]].rect;
+        let drop = ed.plan_flow_drop(&root, [c[0] + 10.0, c[1] + c[3] - 5.0]).expect("drop after c");
+        ed.commit_flow_drop(&db, &root, drop);
+        assert_eq!(kids(&ed, &frame), vec!["b", "c", root.as_str()]);
+        ed.undo(&db);
+        assert_eq!(kids(&ed, &frame), vec![root.as_str(), "b", "c"]);
+
+        ed.commit_free_drop(&db, &root, [40.0, 30.0]);
+        let (left, top) = ed.movable(&root).expect("free-positioned instance");
+        ed.commit_move(&db, &root, left + 16.0, top + 9.0);
+        assert_eq!(ed.movable(&root), Some((left + 16.0, top + 9.0)));
+        assert_eq!(ed.index.children(&root), &[child]);
+    }
+
+    #[test]
+    fn dropping_a_component_on_the_canvas_keeps_its_frame_styles() {
+        let (db, mut ed) = editor();
+        let frame = flow_frame(&db, &mut ed);
+        let mut nodes = Vec::new();
+        for (id, classes) in [(&frame[..], "mobile"), ("a", "card")] {
+            nodes.push(Operation::NodePatch {
+                id: id.into(),
+                patch: NodePatch::Element { tag: None, styles: Default::default(), attributes: [("class".into(), Some(classes.into()))].into() },
+            });
+        }
+        let title = Node::Element(sheet_model::ElementNode {
+            id: "title".into(), parent_id: Some("a".into()), order: 1.0,
+            namespace: sheet_model::Namespace::Html, tag: "h2".into(), attributes: Default::default(), styles: Default::default(),
+        });
+        nodes.push(Operation::NodeInsert { node: title });
+        let sheet = sheet_model::StyleSheet { id: "responsive".into(), name: "Responsive".into(), order: 1.0, rules: Default::default(), rule_order: Vec::new() };
+        nodes.push(Operation::StylesheetInsert { stylesheet: sheet });
+        for (index, (selector, declarations)) in [
+            (".card", &[("display", "flex"), ("flex-direction", "row")][..]),
+            (".card h2", &[("font-size", "54px")]),
+            (".mobile", &[("font-family", "Georgia")]),
+            (".mobile .card", &[("flex-direction", "column"), ("padding", "8px")]),
+            (".mobile .card h2", &[("font-size", "34px")]),
+            (".card:last-child h2", &[("margin-top", "50px !important")]),
+        ].into_iter().enumerate() {
+            nodes.push(Operation::RuleInsert {
+                stylesheet_id: "responsive".into(),
+                rule: sheet_model::StyleRule {
+                    id: format!("responsive-{index}"), order: index as f64, selector: selector.into(), conditions: Vec::new(),
+                    declarations: declarations.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect(),
+                },
+            });
+        }
+        ed.transact(&db, Transaction::new("Responsive card", nodes));
+        ed.select(Some("a".into()));
+        ed.define_component(&db);
+        let root = ed.selected.clone().expect("instance selected");
+        let title = ed.index.children(&root)[0].clone();
+        let instance = ed.doc.instance_rooted_at(&root).expect("instance").id.clone();
+        let attributes = sheet_model::Override::Attributes {
+            attributes: [("aria-label".into(), Some("Card title".into()))].into(),
+            properties: Default::default(),
+        };
+        ed.transact(&db, Transaction::new("Label title", vec![
+            Operation::InstanceSetOverride { instance_id: instance.clone(), id: title.clone(), value: attributes.clone() },
+        ]));
+        let before = ed.styled.nodes[ed.styled.by_id[&title]].style.clone();
+        assert_eq!(before.font_size, 34.0);
+
+        ed.commit_instance_canvas_drop(&db, &root, [500.0, 0.0]);
+        let card_style = &ed.styled.nodes[ed.styled.by_id[&root]].style;
+        let title_style = &ed.styled.nodes[ed.styled.by_id[&title]].style;
+        assert_eq!(title_style.font_size, before.font_size);
+        assert_eq!(title_style.font_family, before.font_family);
+        assert_eq!(title_style.margin.top, before.margin.top);
+        assert_eq!(ed.doc.element(&title).expect("title").attributes["aria-label"], "Card title");
+        assert_eq!(card_style.flex_direction, sheet_css::style::FlexDirection::Column);
+        assert_eq!(card_style.padding.left.fixed(), Some(8.0));
+        ed.undo(&db);
+        assert_eq!(ed.doc.nodes[&root].parent_id(), Some(frame.as_str()));
+        assert_eq!(ed.doc.instances[&instance].overrides, BTreeMap::from([(title, attributes)]));
+    }
+
+    #[test]
+    fn a_component_drag_out_of_a_frame_lands_on_the_page() {
+        for absolute in [false, true] {
+            let (db, mut ed) = editor();
+            let frame = flow_frame(&db, &mut ed);
+            if absolute {
+                ed.commit_free_drop(&db, "a", [12.0, 16.0]);
+                ed.patch_styles(&db, "a", BTreeMap::from([
+                    ("width".into(), None),
+                    ("height".into(), None),
+                    ("right".into(), Some("20px".into())),
+                    ("bottom".into(), Some("20px".into())),
+                ]), "Stretch to frame edges");
+            }
+            if absolute {
+                let sheet = sheet_model::StyleSheet { id: "pin".into(), name: "Pin".into(), order: 1.0, rules: Default::default(), rule_order: Vec::new() };
+                let rule = sheet_model::StyleRule {
+                    id: "pin".into(), selector: ".pin".into(), order: 1.0, conditions: Vec::new(),
+                    declarations: [("left".into(), "12px !important".into()), ("top".into(), "16px !important".into())].into(),
+                };
+                ed.transact(&db, Transaction::new("Pin instance in CSS", vec![
+                    Operation::NodePatch { id: "a".into(), patch: NodePatch::Element {
+                        tag: None, styles: Default::default(), attributes: [("class".into(), Some("pin".into()))].into(),
+                    } },
+                    Operation::StylesheetInsert { stylesheet: sheet },
+                    Operation::RuleInsert { stylesheet_id: "pin".into(), rule },
+                ]));
+            }
+            let original = ed.layout.boxes[ed.layout.by_node["a"]].rect;
+            ed.select(Some("a".into()));
+            ed.define_component(&db);
+            let root = ed.selected.clone().expect("selected instance");
+            assert_eq!(ed.layout.boxes[ed.layout.by_node[&root]].rect, original);
+            let instance = ed.doc.instance_rooted_at(&root).expect("instance").id.clone();
+            let [x, y, w, h] = original;
+            assert!(!ed.instance_leaves_frame(&root, [x + 1.0, y + 1.0]));
+            let moved = [500.0, 50.0];
+            assert!(ed.instance_leaves_frame(&root, [x + moved[0], y + moved[1]]));
+            let revision = ed.design.revision;
+            ed.commit_instance_canvas_drop(&db, &root, moved);
+            assert_eq!(ed.design.revision, revision + 1);
+            assert!(ed.doc.roots.contains(&root));
+            assert_eq!(ed.layout.boxes[ed.layout.by_node[&root]].rect, [x + moved[0], y + moved[1], w, h]);
+            assert_eq!(ed.doc.instances[&instance].root_id, root);
+            ed.undo(&db);
+            assert_eq!(ed.doc.nodes[&root].parent_id(), Some(frame.as_str()));
+            assert_eq!(ed.layout.boxes[ed.layout.by_node[&root]].rect, original);
+        }
+    }
+
+    #[test]
+    fn a_dimension_variable_previews_without_a_write_and_undoes_in_one_step() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 200.0, 120.0, "Card");
+        ed.set_variable(&db, "radius", "18px");
+        ed.set_style(&db, "border-radius", Some("var(--radius)".into()));
+        let rev = ed.revision();
+        ed.preview_variable("radius", "24px".into());
+        assert_eq!(ed.doc.variables().get("radius").map(String::as_str), Some("24px"));
+        assert_eq!(ed.revision(), rev);
+        ed.finish_variable_preview(&db, true);
+        assert_eq!(ed.doc.variables().get("radius").map(String::as_str), Some("18px"));
+        ed.preview_variable("radius", "30px".into());
+        ed.finish_variable_preview(&db, false);
+        assert_eq!(ed.revision(), rev + 1);
+        ed.undo(&db);
+        assert_eq!(ed.doc.variables().get("radius").map(String::as_str), Some("18px"));
+    }
+
+    #[test]
+    fn svg_swatches_use_resolved_paints_and_edit_only_the_chosen_colour() {
+        use sheet_render::SvgPaintKind::Fill;
+        let (db, mut ed) = editor();
+        ed.set_variable(&db, "ink", "#123456");
+        let svg = r##"<svg viewBox="0 0 24 24" style="color:var(--ink)">
+            <circle cx="9" cy="9" r="7" fill="currentColor"/>
+            <rect x="12" y="12" width="10" height="10" fill="red"/>
+        </svg>"##;
+        ed.insert_svg(&db, svg, "Logo");
+        let colors = |ed: &Editor| ed.svg_paints().into_iter().filter_map(|(_, _, color)| color.map(sheet_css::Rgba::to_hex)).collect::<Vec<_>>();
+        assert_eq!(colors(&ed), ["#123456", "#ff0000"]);
+        assert!(ed.selection_vars.as_ref().is_some_and(|vars| vars.iter().any(|v| v.name == "ink")));
+
+        ed.set_svg_paint(&db, Fill, Some(sheet_css::Rgba::rgb8(0x12, 0x34, 0x56)), "#00ff00");
+        assert_eq!(colors(&ed), ["#00ff00", "#ff0000"]);
+        ed.undo(&db);
+        assert_eq!(colors(&ed), ["#123456", "#ff0000"]);
+
+        ed.set_svg_paint(&db, Fill, None, "#ffffff");
+        assert_eq!(colors(&ed), ["#ffffff", "#ffffff"]);
+    }
+
+    #[test]
+    fn a_successful_commit_posts_a_success_toast_even_with_error_in_the_message() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 200.0, 120.0, "Card");
+        ed.toggle_commit(&db);
+        ed.version_name = TextEdit::new("Fix error copy");
+        ed.save_version(&db);
+        assert!(!ed.committing);
+        let notice = ed.status.as_deref().expect("commit notice");
+        assert!(notice.contains("Fix error copy"));
+        assert_eq!(crate::widgets::Notice::of(notice), crate::widgets::Notice::Success);
+    }
+
+    #[test]
+    fn a_detached_instance_is_ordinary_movable_layers() {
+        let (db, mut ed) = editor();
+        let frame = flow_frame(&db, &mut ed);
+        ed.select(Some(frame.clone()));
+        ed.define_component(&db);
+        let inst_root = ed.selected.clone().unwrap_or_default();
+        assert!(ed.in_instance.contains(&inst_root) && ed.doc.instances.len() == 1);
+        let inner = ed.index.children(&inst_root).first().cloned().unwrap_or_default();
+        assert!(ed.plan_flow_drop(&inner, [0.0, 0.0]).is_none() || ed.doc.bound_index().contains_key(&inner), "bound layers stay put");
+        ed.select(Some(inner));
+        ed.detach_instance(&db);
+        assert!(ed.doc.instances.is_empty(), "{:?}", ed.status);
+        assert_eq!(ed.doc.components.len(), 1, "the component stays");
+        let root = ed.selected.clone().unwrap_or_default();
+        assert!(!ed.in_instance.contains(&root));
+        assert_eq!(ed.index.children(&root).len(), 3, "its three boxes came along");
+        let first = ed.index.children(&root)[0].clone();
+        let last = ed.layout.boxes[ed.layout.by_node[&ed.index.children(&root)[2]]].rect;
+        assert!(ed.plan_flow_drop(&first, [last[0] + 5.0, last[1] + last[3] - 2.0]).is_some(), "and they reorder now");
+        ed.undo(&db);
+        assert_eq!(ed.doc.instances.len(), 1, "one undo makes it an instance again");
+    }
+
+    #[test]
+    fn the_page_colour_has_an_opacity_and_an_eye() {
+        let (db, mut ed) = editor();
+        ed.stage_edit = TextEdit::new("F5F5F5");
+        ed.commit_stage(&db);
+        assert_eq!(ed.doc.stage_color(&None), Some("#f5f5f5"), "{:?}", ed.status);
+        ed.stage_alpha_edit = TextEdit::new("50 %");
+        ed.commit_stage_alpha(&db);
+        assert_eq!(ed.doc.stage_color(&None), Some("#f5f5f580"));
+        ed.stage_edit = TextEdit::new("#000000");
+        ed.commit_stage(&db);
+        assert_eq!(ed.doc.stage_color(&None), Some("#00000080"), "a new colour keeps the opacity");
+        ed.toggle_stage_visible(&db);
+        assert_eq!(ed.stage_alpha_edit.text, "0");
+        ed.toggle_stage_visible(&db);
+        assert_eq!(ed.doc.stage_color(&None), Some("#000000"));
+        ed.stage_alpha_edit = TextEdit::new("140");
+        ed.commit_stage_alpha(&db);
+        assert!(ed.status.is_some() && ed.doc.stage_color(&None) == Some("#000000"));
+    }
+
+    #[test]
+    fn a_new_component_is_tinted_and_renamed() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 200.0, 100.0, "Card");
+        ed.define_component(&db);
+        let root = ed.selected.clone().unwrap_or_default();
+        assert!(ed.in_instance.contains(&root), "the instance draws in the component colour");
+        let id = ed.doc.components.keys().next().cloned().unwrap_or_default();
+        assert_eq!(ed.doc.components[&id].name, "Card", "named after the layer it came from");
+        ed.component_edit = Some((id.clone(), TextEdit::new("  Profile card ")));
+        ed.rename_component(&db);
+        assert_eq!(ed.doc.components[&id].name, "Profile card");
+        ed.component_edit = Some((id.clone(), TextEdit::new("")));
+        ed.rename_component(&db);
+        assert_eq!(ed.doc.components[&id].name, "Profile card", "a blank name changes nothing");
+        ed.undo(&db);
+        assert_eq!(ed.doc.components[&id].name, "Card");
+        ed.delete_selected(&db);
+        assert!(ed.in_instance.is_empty());
+    }
+
+    #[test]
+    fn a_component_from_the_selection_and_its_instance() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 200.0, 100.0, "Card");
+        let frame = ed.selected.clone().unwrap_or_default();
+        let at = ed.layout.boxes[ed.layout.by_node[&frame]].rect;
+        let revision = ed.design.revision;
+        ed.define_component(&db);
+        assert_eq!(ed.doc.components.len(), 1, "{:?}", ed.status);
+        // The frame became the first instance, in its place and at its position.
+        let first = ed.selected.clone().unwrap_or_default();
+        assert_eq!(ed.doc.roots, vec![first.clone()], "the template stays off the page; the instance replaces the frame");
+        assert!(ed.doc.instance_rooted_at(&first).is_some());
+        assert_eq!(ed.layout.boxes[ed.layout.by_node[&first]].rect, at);
+        assert_eq!(ed.design.revision, revision + 1, "conversion and placement save together");
+        ed.undo(&db);
+        assert_eq!(ed.doc.roots, vec![frame.clone()], "undo brings the frame back");
+        assert!(ed.doc.components.is_empty() && ed.doc.instances.is_empty());
+        ed.redo(&db);
+        assert_eq!(ed.doc.instances.len(), 1);
+        let first = ed.doc.instances.values().next().map(|i| i.id.clone()).unwrap_or_default();
+        ed.transact(&db, Transaction::new("Remove first", vec![Operation::InstanceDelete { id: first }]));
+        let comp = ed.doc.components.keys().next().cloned().unwrap_or_default();
+        ed.select(None);
+        ed.insert_instance(&db, &comp);
+        assert_eq!(ed.doc.instances.len(), 1, "{:?}", ed.status);
+        let root = ed.selected.clone().unwrap_or_default();
+        // Moving the instance overrides it; its template keeps no position.
+        assert!(matches!(ed.doc.instances.values().next().and_then(|i| i.overrides.get(&root)), Some(sheet_model::Override::CustomProperties { .. })));
+        assert_eq!(ed.doc.element(&root).and_then(|e| e.styles.get("position")).map(String::as_str), Some("absolute"));
+        ed.delete_selected(&db);
+        assert!(ed.doc.instances.is_empty());
+        ed.undo(&db);
+        assert_eq!(ed.doc.instances.len(), 1);
+    }
+
+    #[test]
+    fn shaders_draw_at_the_cameras_resolution_and_hold_still_off_screen() {
+        let (db, mut ed) = editor();
+        ed.viewport = [0.0, 0.0, 800.0, 600.0];
+        let Some(name) = sheet_shaders::all().first().map(|s| s.name.clone()) else { panic!("a shader") };
+        ed.insert_shader(&db, &name);
+        let plan = |ed: &Editor| ed.shader_plan.as_ref().map(|p| p.2.clone()).unwrap_or_default();
+        ed.set_camera([0.0, 0.0], 1.0);
+        assert_eq!(plan(&ed).len(), 1, "{:?}", ed.status);
+        let full = plan(&ed)[0].0;
+        ed.set_camera([0.0, 0.0], 0.25);
+        assert!(plan(&ed)[0].0 < full, "zoomed out draws fewer pixels");
+        ed.set_camera([-1.0e6, -1.0e6], 1.0);
+        assert!(plan(&ed)[0].1, "off screen holds a still frame");
+    }
+
+    #[test]
+    fn folded_layers_stay_folded_when_the_design_opens_again() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 200.0, 100.0, "Card");
+        let frame = ed.selected.clone().unwrap_or_default();
+        ed.toggle_collapsed(&db, &frame);
+        let Ok(rec) = db.get(&ed.design.id) else { panic!("get") };
+        let mut again = Editor::open(rec.summary, rec.document, sheet_shaders::Player::spawn(), sheet_render::Images::default());
+        again.load_collapsed(&db);
+        assert!(again.collapsed.contains(&frame));
+        again.toggle_collapsed(&db, &frame);
+        assert_eq!(db.collapsed_layers(&ed.design.id).ok(), Some(Vec::new()));
+    }
+
+    #[test]
+    fn copy_paste_duplicate_group_and_restack() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 120.0, 80.0, "A");
+        let a = ed.selected.clone().unwrap_or_default();
+        ed.add_frame(&db, 120.0, 80.0, "B");
+        let b = ed.selected.clone().unwrap_or_default();
+        ed.select(Some(a.clone()));
+        let clip = ed.copy_selection();
+        assert_eq!(clip.len(), 1);
+        ed.paste(&db, &clip);
+        assert_eq!(ed.doc.roots.len(), 3);
+        let pasted = ed.selected.clone().unwrap_or_default();
+        let left = |ed: &Editor, id: &str| ed.doc.element(id).and_then(|e| e.styles.get("left")).cloned();
+        assert_ne!(left(&ed, &pasted), left(&ed, &a), "a paste is nudged");
+        ed.duplicate(&db);
+        assert_eq!(ed.doc.roots.len(), 4);
+
+        ed.select(Some(b.clone()));
+        let before = left(&ed, &b);
+        ed.group(&db);
+        let g = ed.selected.clone().unwrap_or_default();
+        assert_eq!(ed.doc.nodes.get(&b).and_then(|n| n.parent_id().map(str::to_owned)), Some(g.clone()));
+        assert_eq!(left(&ed, &g), before, "the group takes the box's place");
+        ed.ungroup(&db);
+        assert!(!ed.doc.nodes.contains_key(&g));
+        assert_eq!(left(&ed, &b), before, "ungrouping puts it back");
+
+        ed.select(Some(a.clone()));
+        let order = |ed: &Editor| ed.doc.roots.iter().position(|r| *r == a);
+        let was = order(&ed);
+        ed.restack(&db, true);
+        assert_eq!(order(&ed), was.map(|w| w + 1));
+    }
+
+    #[test]
+    fn a_conflicting_branch_is_reviewed_side_by_side() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 120.0, 80.0, "Card");
+        let frame = ed.selected.clone().unwrap_or_default();
+        ed.create_branch(&db);
+        assert!(ed.branch.is_some());
+        let mut w = BTreeMap::new();
+        w.insert("width".to_owned(), Some("300px".to_owned()));
+        ed.patch_styles(&db, &frame, w, "Wider on the branch");
+        // Main changes the same field meanwhile.
+        let Ok(main) = db.get(&ed.design.id) else { panic!("main") };
+        let mut m = BTreeMap::new();
+        m.insert("width".to_owned(), Some("200px".to_owned()));
+        let tx = Transaction::new("Wider on Main", vec![Operation::NodePatch { id: frame.clone(), patch: NodePatch::Element { tag: None, attributes: BTreeMap::new(), styles: m } }]);
+        assert!(db.apply(&ed.design.id, main.summary.revision, &tx, "agent").is_ok());
+
+        ed.apply_branch(&db);
+        let Some(r) = ed.review.clone() else { panic!("a conflict opens the review: {:?}", ed.status) };
+        assert_eq!(r.comparison.unresolved.len(), 1);
+        assert!(ed.branch.is_some(), "nothing applied yet");
+        ed.pick_side(None, sheet_model::merge::Side::Main);
+        ed.apply_branch(&db);
+        assert!(ed.review.is_none() && ed.branch.is_none(), "{:?}", ed.status);
+        assert_eq!(ed.doc.element(&frame).and_then(|e| e.styles.get("width")).map(String::as_str), Some("200px"));
+    }
+
+    #[test]
+    fn text_edits_in_place() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 120.0, 80.0, "Card");
+        let frame = ed.selected.clone().unwrap_or_default();
+        let p = Node::Element(sheet_model::ElementNode { id: "p".into(), parent_id: Some(frame.clone()), order: 1.0, namespace: sheet_model::Namespace::Html, tag: "p".into(), attributes: Default::default(), styles: Default::default() });
+        let t = Node::Text(sheet_model::TextNode { id: "t".into(), parent_id: Some("p".into()), order: 1.0, text: "Hello".into() });
+        ed.transact(&db, Transaction::new("x", vec![Operation::NodeInsert { node: p }, Operation::NodeInsert { node: t }]));
+        assert!(!ed.begin_canvas_text(&frame), "a frame holds no single run");
+        assert!(ed.begin_canvas_text("p"));
+        if let Some(ct) = ed.canvas_text.as_mut() {
+            ct.edit = TextEdit::new("Hello there");
+        }
+        ed.commit_canvas_text(&db);
+        assert!(matches!(ed.doc.nodes.get("t"), Some(Node::Text(t)) if t.text == "Hello there"));
+        assert!(ed.canvas_text.is_none());
+        ed.undo(&db);
+        assert!(matches!(ed.doc.nodes.get("t"), Some(Node::Text(t)) if t.text == "Hello"));
+    }
+
+    #[test]
+    fn versions_comments_and_exports() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 120.0, 80.0, "Card");
+        let frame = ed.selected.clone().unwrap_or_default();
+        ed.version_name = TextEdit::new("First");
+        ed.save_version(&db);
+        assert_eq!(ed.versions.len(), 1, "{:?}", ed.status);
+        ed.delete_selected(&db);
+        assert!(ed.doc.nodes.is_empty());
+        let v = ed.versions[0].id.clone();
+        ed.restore_version(&db, &v);
+        assert!(ed.doc.nodes.is_empty(), "the first press only asks");
+        ed.restore_version(&db, &v);
+        assert!(ed.doc.nodes.contains_key(&frame), "{:?}", ed.status);
+        assert!(ed.undo.is_empty());
+
+        ed.select(Some(frame.clone()));
+        ed.comment_draft = TextEdit::new("Rounder corners");
+        ed.add_comment(&db);
+        assert_eq!(ed.comments.len(), 1);
+        assert_eq!(ed.comments[0].node_label, "Card");
+        let c = ed.comments[0].id.clone();
+        ed.resolve_comment(&db, &c, true);
+        assert!(ed.comments[0].resolved_at.is_some());
+
+        ed.export_format = ExportFormat::Html;
+        assert!(ed.export_file().is_ok_and(|(b, n)| n == "test.html" && String::from_utf8_lossy(&b).contains("<html")));
+        ed.export_format = ExportFormat::Json;
+        assert!(ed.export_file().is_ok_and(|(_, n)| n == "test.json"));
+        ed.export_format = ExportFormat::Png;
+        ed.export_selection = true;
+        ed.export_scale = 1.0;
+        match ed.export_file() {
+            Ok((b, n)) => {
+                assert_eq!(n, "test.png");
+                assert_eq!(&b[1..4], b"PNG");
+            }
+            Err(e) if e.contains("GPU") => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    fn style(ed: &Editor, id: &str, k: &str) -> Option<String> {
+        ed.doc.element(id).and_then(|e| e.styles.get(k)).cloned()
+    }
+
+    #[test]
+    fn a_rectangle_drawn_inside_a_frame_is_placed_from_the_frame() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 400.0, 300.0, "F");
+        let frame = ed.selected.clone().unwrap_or_default();
+        let [fx, fy, _, _] = ed.layout.boxes[ed.layout.by_node[&frame]].rect;
+        ed.tool = Tool::Rect;
+        ed.add_rect(&db, [fx + 20.0, fy + 30.0, 50.0, 40.0]);
+        let rect = ed.selected.clone().unwrap_or_default();
+        assert_ne!(rect, frame);
+        assert_eq!(ed.doc.nodes.get(&rect).and_then(Node::parent_id).map(str::to_owned), Some(frame));
+        assert_eq!(style(&ed, &rect, "left").as_deref(), Some("20px"));
+        assert_eq!(style(&ed, &rect, "top").as_deref(), Some("30px"));
+        assert_eq!(style(&ed, &rect, "width").as_deref(), Some("50px"));
+        assert_eq!(style(&ed, &rect, "background").as_deref(), Some("#d9d9d9"));
+        assert_eq!(ed.tool, Tool::Select, "the tool goes back to Select");
+        assert!(ed.right_open, "the inspector opens on the new selection");
+        // A click (no drag) makes a 100 × 100 one.
+        ed.add_rect(&db, [fx + 5.0, fy + 5.0, 0.0, 0.0]);
+        let click = ed.selected.clone().unwrap_or_default();
+        assert_eq!(style(&ed, &click, "width").as_deref(), Some("100px"));
+    }
+
+    #[test]
+    fn the_text_tool_places_text_ready_to_type_over() {
+        let (db, mut ed) = editor();
+        assert!(ed.add_text(&db, [40.0, 60.0]));
+        let id = ed.selected.clone().unwrap_or_default();
+        assert!(ed.is_text());
+        assert_eq!(style(&ed, &id, "left").as_deref(), Some("40px"));
+        let Some(ct) = &mut ed.canvas_text else { panic!("text opens for typing") };
+        assert_eq!(ct.edit.text, "Text");
+        ct.edit = rune::TextEdit::new("Hello");
+        ed.commit_canvas_text(&db);
+        assert_eq!(ed.text_target(&id).and_then(|(t, _)| match ed.doc.nodes.get(&t) {
+            Some(Node::Text(t)) => Some(t.text.clone()),
+            _ => None,
+        }).as_deref(), Some("Hello"));
+    }
+
+    #[test]
+    fn dropped_text_preserves_whitespace_and_undoes_as_one_layer() {
+        let (db, mut ed) = editor();
+        let content = "First line\n  Second line";
+        ed.drop_text(&db, [40.0, 60.0], content);
+        let id = ed.selected.clone().expect("text layer");
+        assert_eq!(ed.style("left"), Some("40px"));
+        assert_eq!(ed.style("top"), Some("60px"));
+        assert_eq!(ed.style("white-space"), Some("pre-wrap"));
+        let (child, _) = ed.text_target(&id).expect("editable text");
+        assert!(matches!(&ed.doc.nodes[&child], Node::Text(node) if node.text == content));
+        assert!(ed.canvas_text.is_none());
+        assert_eq!(ed.undo.len(), 1);
+
+        ed.undo(&db);
+        assert!(!ed.doc.nodes.contains_key(&id));
+        assert!(!ed.doc.nodes.contains_key(&child));
+    }
+
+    #[test]
+    fn dropping_markup_imports_into_the_selected_container() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 200.0, 100.0, "Card");
+        let frame = ed.selected.clone().expect("frame");
+        ed.drop_text(&db, [40.0, 60.0], "<button>Buy</button>");
+        let selected = ed.selected.as_deref().expect("imported layer");
+        let button = ed.doc.element(selected).expect("imported button element");
+        assert_eq!(button.tag, "button");
+        assert_eq!(button.parent_id.as_deref(), Some(frame.as_str()));
+    }
+
+    #[test]
+    fn a_pen_path_becomes_an_svg_layer() {
+        let (db, mut ed) = editor();
+        ed.tool = Tool::Pen;
+        ed.pen_press(&db, [100.0, 100.0], 4.0);
+        ed.pen_press(&db, [200.0, 100.0], 4.0);
+        ed.pen_bend([220.0, 140.0]);
+        ed.pen_press(&db, [200.0, 200.0], 4.0);
+        // A press on the first point closes and saves the shape.
+        ed.pen_press(&db, [101.0, 101.0], 4.0);
+        assert!(ed.pen.is_empty());
+        let id = ed.selected.clone().unwrap_or_default();
+        let Some(svg) = ed.doc.element(&id) else { panic!("an svg layer") };
+        assert_eq!((svg.tag.as_str(), svg.namespace), ("svg", sheet_model::Namespace::Svg));
+        let kids = ed.doc.index().children(&id).to_vec();
+        let Some(path) = kids.first().and_then(|k| ed.doc.element(k)) else { panic!("a path inside") };
+        assert!(path.attributes.get("d").is_some_and(|d| d.ends_with('Z') && d.contains('C')));
+        assert_eq!(ed.tool, Tool::Pen, "the pen stays on for the next path");
+        // One point is not a path: nothing is made.
+        let before = ed.doc.nodes.len();
+        ed.pen_press(&db, [10.0, 10.0], 4.0);
+        ed.finish_pen(&db, false);
+        assert_eq!(ed.doc.nodes.len(), before);
+    }
+
+    #[test]
+    fn inspector_fields_write_fill_rotation_and_opacity() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 100.0, 100.0, "F");
+        let id = ed.selected.clone().unwrap_or_default();
+        let set = |ed: &mut Editor, name: &str, v: &str| {
+            if let Some(f) = ed.quick.iter_mut().find(|f| f.name == name) {
+                f.edit = rune::TextEdit::new(v);
+            }
+        };
+        set(&mut ed, "fill", "ff0000");
+        set(&mut ed, "fill-alpha", "50");
+        ed.commit_quick(&db, "fill");
+        assert_eq!(style(&ed, &id, "background").as_deref(), Some("rgba(255, 0, 0, 0.5)"));
+        set(&mut ed, "rotation", "45");
+        ed.commit_quick(&db, "rotation");
+        assert_eq!(style(&ed, &id, "transform").as_deref(), Some("rotate(45deg)"));
+        set(&mut ed, "opacity", "40");
+        ed.commit_quick(&db, "opacity");
+        assert_eq!(style(&ed, &id, "opacity").as_deref(), Some("0.4"));
+        set(&mut ed, "opacity", "100");
+        ed.commit_quick(&db, "opacity");
+        assert_eq!(style(&ed, &id, "opacity"), None, "fully opaque writes nothing");
+        set(&mut ed, "fill", "nothex");
+        ed.commit_quick(&db, "fill");
+        assert!(ed.status.as_deref().is_some_and(|s| s.contains("not a hex colour")));
+        assert_eq!(style(&ed, &id, "background").as_deref(), Some("rgba(255, 0, 0, 0.5)"), "a bad value changes nothing");
+    }
+
+    #[test]
+    fn motion_times_show_as_milliseconds_scrub_in_tens_and_keep_the_rest_of_the_shorthand() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 100.0, 100.0, "F");
+        let id = ed.selected.clone().unwrap_or_default();
+        ed.set_style(&db, "transition", Some("opacity 0.2s ease-out".into()));
+        let field = |ed: &Editor, name: &str| ed.quick.iter().find(|f| f.name == name).map(|f| f.edit.text.clone());
+        assert_eq!(field(&ed, "transition/duration").as_deref(), Some("200"), "0.2s reads as 200 ms");
+        ed.begin_scrub("transition/duration");
+        ed.scrub_to(15.0);
+        ed.end_scrub(&db, false);
+        assert_eq!(style(&ed, &id, "transition").as_deref(), Some("opacity 350ms ease-out"), "15 points is 150ms");
+        if let Some(f) = ed.quick.iter_mut().find(|f| f.name == "transition/delay") {
+            f.edit = rune::TextEdit::new("40");
+        }
+        ed.commit_quick(&db, "transition/delay");
+        assert_eq!(style(&ed, &id, "transition").as_deref(), Some("opacity 350ms ease-out 40ms"));
+    }
+
+    #[test]
+    fn an_animation_preset_writes_its_keyframes_once_and_plays_on_the_canvas_then_puts_the_layer_back() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 100.0, 100.0, "F");
+        let id = ed.selected.clone().unwrap_or_default();
+        let Some(fade) = crate::motion::PRESETS.iter().find(|p| p.name == "fade-in") else { panic!("a fade preset") };
+        ed.apply_animation_preset(&db, fade);
+        assert_eq!(style(&ed, &id, "animation").as_deref(), Some("fade-in 400ms ease-out"));
+        ed.apply_animation_preset(&db, fade);
+        let blocks = ed.doc.stylesheets.values().flat_map(|s| s.rules.values()).filter(|r| !r.conditions.is_empty()).count();
+        assert_eq!(blocks, 2, "from and to, written once");
+        assert!(ed.doc.to_css().contains("@keyframes fade-in{from{opacity:0"), "the keyframes export: {}", ed.doc.to_css());
+
+        ed.play_motion(0.0);
+        assert!(ed.playing.is_some());
+        assert!(ed.step_motion(0.2));
+        let mid = ed.motion_frame.as_ref().map(|(_, styled, _)| styled.nodes[styled.by_id[&id]].style.opacity).unwrap_or(-1.0);
+        assert_eq!(style(&ed, &id, "opacity"), None, "playback leaves the authored document untouched");
+        assert!(mid > 0.3 && mid < 1.0, "halfway through an ease-out fade: {mid}");
+        assert!(ed.step_motion(0.5));
+        assert!(ed.playing.is_none(), "one run, then it ends");
+        assert_eq!(style(&ed, &id, "opacity"), None, "the layer is as it was; nothing was saved");
+        assert_eq!(style(&ed, &id, "animation").as_deref(), Some("fade-in 400ms ease-out"));
+    }
+
+    #[test]
+    fn motion_only_rebuilds_the_animated_frame_and_hits_its_displayed_position() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 100.0, 100.0, "Other");
+        ed.select(None);
+        assert!(ed.paste_code(&db, r#"<style>@keyframes slide{from{transform:translateX(0px)}to{transform:translateX(200px)}}</style><div style="position:absolute;left:10px;top:10px;width:20px;height:20px;animation:slide 1s linear"></div>"#, false));
+        let id = ed.style_target().unwrap();
+        let authored = ed.layout.boxes[ed.layout.by_node[&id]].rect;
+        let generation = ed.canvas_gen;
+        ed.play_motion(0.0);
+        assert!(ed.step_motion(0.5));
+        assert_eq!(ed.motion_root.as_deref(), Some(id.as_str()));
+        assert_eq!(ed.canvas_gen, generation);
+        assert!(!ed.step_motion(0.5));
+        let [x, y, ..] = ed.displayed_rect(&id).unwrap();
+        assert_eq!([x, y], [authored[0] + 100.0, authored[1]]);
+        assert_eq!(ed.hit([x + 5.0, y + 5.0]).as_deref(), Some(id.as_str()));
+        assert_eq!(ed.layout.boxes[ed.layout.by_node[&id]].rect, authored);
+        ed.clear_motion_frame();
+        ed.layout_document();
+        assert_eq!(ed.playing.as_ref().map(|play| play.start), Some(0.0));
+        assert!(ed.step_motion(0.5));
+    }
+
+    #[test]
+    fn a_preset_skips_unrelated_suffixes_and_reuses_its_own_keyframes() {
+        let (db, mut ed) = editor();
+        assert!(ed.paste_code(&db, r#"<style>@media(min-width:2000px){@keyframes fade-in{from{opacity:.7}to{opacity:.8}}}@keyframes fade-in-2{from{width:20px}to{width:80px}}</style><div></div>"#, false));
+        let id = ed.style_target().unwrap();
+        let preset = &crate::motion::PRESETS[0];
+        ed.apply_animation_preset(&db, preset);
+        ed.apply_animation_preset(&db, preset);
+        assert_eq!(style(&ed, &id, "animation").as_deref(), Some("fade-in-3 400ms ease-out"));
+        ed.play_motion(0.0);
+        assert!(ed.step_motion(0.2));
+        let (doc, _, _) = ed.motion_frame.as_ref().unwrap();
+        assert!(doc.element(&id).unwrap().styles.contains_key("opacity"));
+    }
+
+    #[test]
+    fn a_hover_transition_uses_inherited_color_and_animations_leave_important_styles_alone() {
+        for (important, expected_opacity) in [("", 0.5), (" !important", 0.3)] {
+            let (db, mut ed) = editor();
+            let html = r#"<style>@supports (display:grid){@keyframes fade{from{opacity:0;transform:translateX(0px)}to{opacity:1;transform:translateX(20px)}}}.item:hover{color:#0000ff}</style><div style="color:#ff0000"><span class="item" style="transition:color 1s linear;animation:fade 1s linear;opacity:.3PRIORITY">Text</span></div>"#;
+            assert!(ed.paste_code(&db, &html.replace("PRIORITY", important), false));
+            let root = ed.style_target().unwrap();
+            let id = ed.doc.index().children(&root)[0].clone();
+            ed.select(Some(id.clone()));
+            ed.play_motion(0.0);
+            assert!(ed.step_motion(0.5));
+            let (doc, styled, _) = ed.motion_frame.as_ref().unwrap();
+            let style = &styled.nodes[styled.by_id[&id]].style;
+            assert!((style.color.r - 0.5).abs() < 0.005);
+            assert_eq!(style.color.g, 0.0);
+            assert!((style.color.b - 0.5).abs() < 0.005);
+            assert!((style.opacity - expected_opacity).abs() < 0.001);
+            assert_eq!(doc.element(&id).unwrap().styles["transform"], "translateX(10px)");
+        }
+    }
+
+    #[test]
+    fn overlapping_preview_frames_hit_in_paint_order_and_keep_sibling_styles() {
+        let (db, mut ed) = editor();
+        let html = r#"<style>#first + #second{background-color:red}@keyframes slide{from{transform:translateX(0px)}to{transform:translateX(-100px)}}</style>
+            <div id="first" style="position:absolute;left:0;top:0;width:100px;height:100px;z-index:10"></div>
+            <div id="second" style="position:absolute;left:100px;top:0;width:100px;height:100px;z-index:1;animation:slide 1s linear"></div>"#;
+        assert!(ed.paste_code(&db, html, false));
+        let find = |name: &str| ed.styled.nodes.iter().find(|n| n.attributes.get("id").is_some_and(|id| id == name)).unwrap().node_id().unwrap().to_owned();
+        let (first, second) = (find("first"), find("second"));
+        ed.select(Some(second.clone()));
+        ed.play_motion(0.0);
+        assert!(ed.step_motion(0.5));
+        assert!(ed.motion_root.is_none(), "sibling selectors need the full page");
+        let (_, styled, _) = ed.motion_frame.as_ref().unwrap();
+        assert_eq!(styled.nodes[styled.by_id[&second]].style.background_color.to_hex(), "#ff0000");
+        let [x, y, ..] = ed.displayed_rect(&second).unwrap();
+        assert_eq!(ed.hit([x + 5.0, y + 5.0]).as_deref(), Some(first.as_str()));
+    }
+
+    #[test]
+    fn an_agents_tailwind_motion_shows_in_the_inspector_lists_its_rules_and_plays() {
+        let (db, mut ed) = editor();
+        let html = r#"<button class="transition duration-300 ease-linear hover:scale-105 hover:rotate-3">Go</button>"#;
+        assert!(ed.paste_code(&db, html, false));
+        let field = |ed: &Editor, name: &str| ed.quick.iter().find(|f| f.name == name).map(|f| f.edit.text.clone());
+        assert_eq!(field(&ed, "transition/duration").as_deref(), Some("300"), "Tailwind's longhand shows in Motion");
+        assert!(ed.motion_layer(Motion::Transition).is_some());
+        assert!(
+            ed.rules.iter().any(|r| r.state == sheet_css::rules::State::Hover && r.declarations.get("--sheet-tw-transform-3").is_some_and(|v| v.contains("1.05"))),
+            "the hover rule is listed: {:?}", ed.rules
+        );
+        let id = ed.style_target().unwrap_or_default();
+        ed.play_motion(0.0);
+        assert!(ed.playing.is_some(), "{:?}", ed.status);
+        ed.step_motion(0.15);
+        let mid = ed.motion_frame.as_ref().and_then(|(doc, _, _)| doc.element(&id)?.styles.get("transform")).map(|v| v.trim_end_matches(" !important")).unwrap_or_default();
+        assert!(mid.contains("scale(1.025)") && mid.contains("rotate(1.5deg)"), "halfway to both hover transforms: {mid}");
+        ed.stop_motion();
+        assert_eq!(style(&ed, &id, "transform"), None, "stopping puts the layer back");
+
+        // Editing a part writes one shorthand in place of the longhands.
+        ed.set_motion(&db, Motion::Transition, 2, "ease-out");
+        assert_eq!(style(&ed, &id, "transition-duration"), None);
+        let css = style(&ed, &id, "transition").expect("inline transition");
+        assert!(css.contains("color 300ms ease-out") && css.contains("transform 300ms linear"), "{css}");
+        assert_eq!(ed.motion_layer(Motion::Transition).expect("winning transition").parts[2], "ease-out");
+    }
+
+    #[test]
+    fn class_css_animations_play_and_removing_one_turns_it_off_inline() {
+        let (db, mut ed) = editor();
+        let html = r#"<style>@keyframes glow{from{opacity:0.2}to{opacity:1}}.badge{animation:glow 1s linear infinite}</style><span class="badge">New</span>"#;
+        assert!(ed.paste_code(&db, html, false));
+        let id = ed.style_target().unwrap_or_default();
+        assert_eq!(ed.motion_layer(Motion::Animation).map(|l| l.parts[0].clone()).as_deref(), Some("glow"));
+        assert!(ed.rules.iter().any(|r| r.conditions.iter().any(|c| c == "@keyframes glow")), "its keyframes are listed");
+        ed.play_motion(0.0);
+        ed.step_motion(0.5);
+        assert!(ed.motion_frame.as_ref().is_some_and(|(_, styled, _)| (styled.nodes[styled.by_id[&id]].style.opacity - 0.6).abs() < 0.001));
+        ed.stop_motion();
+        ed.clear_motion(&db, Motion::Animation);
+        assert_eq!(style(&ed, &id, "animation").as_deref(), Some("none"), "the class still sets it, so inline turns it off");
+        assert!(ed.motion_layer(Motion::Animation).is_none());
+    }
+
+    #[test]
+    fn a_motion_scrub_uses_authored_styles_even_during_playback() {
+        let (db, mut ed) = editor();
+        let html = r#"<style>@keyframes glow{from{opacity:0}to{opacity:1}}.badge{animation:glow 1s linear infinite;transition-duration:75ms}</style><span class="badge" style="transition-property: opacity;transition-duration: 200ms">New</span>"#;
+        assert!(ed.paste_code(&db, html, false));
+        let id = ed.style_target().unwrap();
+        ed.play_motion(0.0);
+        assert!(ed.step_motion(0.5));
+        assert!(ed.gesture.is_idle());
+        assert_eq!(style(&ed, &id, "opacity"), None);
+        ed.begin_scrub("transition/duration");
+        ed.end_scrub(&db, false);
+        assert_eq!(style(&ed, &id, "opacity"), None);
+        ed.play_motion(0.0);
+        ed.step_motion(0.5);
+        ed.begin_scrub("transition/duration");
+        ed.scrub_to(10.0);
+        assert!(!ed.step_motion(0.65));
+        ed.scrub_to(15.0);
+        ed.end_scrub(&db, false);
+        assert_eq!(style(&ed, &id, "transition").as_deref(), Some("opacity 350ms"));
+        assert_eq!(style(&ed, &id, "transition-duration"), None);
+        assert_eq!(style(&ed, &id, "transition-property"), None);
+        assert_eq!(ed.motion_layer(Motion::Transition).unwrap().parts[1], "350ms");
+        ed.clear_motion(&db, Motion::Animation);
+        assert!(ed.motion_layer(Motion::Animation).is_none());
+    }
+
+    #[test]
+    fn tailwinds_animate_utilities_bring_their_keyframes() {
+        let (db, mut ed) = editor();
+        assert!(ed.paste_code(&db, r#"<div class="animate-spin w-4 h-4"></div>"#, false));
+        assert_eq!(ed.motion_layer(Motion::Animation).map(|l| l.parts[0].clone()).as_deref(), Some("spin"));
+        assert!(crate::playback::has_keyframes(&ed.doc, "spin"));
+        ed.play_motion(0.0);
+        assert!(ed.playing.as_ref().is_some_and(|p| p.forever()), "{:?}", ed.status);
+    }
+
+    #[test]
+    fn a_slider_previews_live_and_saves_one_step() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 100.0, 100.0, "F");
+        let id = ed.selected.clone().unwrap_or_default();
+        let undo_before = ed.undo.len();
+        for r in [4, 8, 12] {
+            ed.preview_styles(BTreeMap::from([("border-radius".to_owned(), Some(format!("{r}px")))]));
+        }
+        assert_eq!(style(&ed, &id, "border-radius").as_deref(), Some("12px"), "the canvas shows the preview");
+        ed.end_style_preview(&db, false, "Radius");
+        assert_eq!(style(&ed, &id, "border-radius").as_deref(), Some("12px"));
+        assert_eq!(ed.undo.len(), undo_before + 1);
+        ed.preview_styles(BTreeMap::from([("border-radius".to_owned(), Some("30px".to_owned()))]));
+        ed.end_style_preview(&db, true, "Radius");
+        assert_eq!(style(&ed, &id, "border-radius").as_deref(), Some("12px"), "a cancelled drag puts it back");
+    }
+
+    #[test]
+    fn the_inspector_follows_the_selection() {
+        let (db, mut ed) = editor();
+        assert!(!ed.right_open);
+        ed.add_frame(&db, 100.0, 100.0, "F");
+        assert!(ed.right_open);
+        ed.select(None);
+        assert!(!ed.right_open);
+        ed.set_right(&db, RightTab::Comments);
+        assert!(ed.right_open, "Comments opens the panel");
+    }
+
+    #[test]
+    fn a_live_resize_lays_out_one_frame_and_the_release_saves_it() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 200.0, 100.0, "A");
+        ed.add_frame(&db, 120.0, 80.0, "B");
+        let b = ed.selected.clone().unwrap_or_default();
+        let before = ed.canvas_gen;
+        ed.begin_resize([1, 1]);
+        ed.preview_resize([30.0, 20.0], false);
+        assert_eq!(ed.live_root.as_deref(), Some(b.as_str()), "only the resized frame is laid out again");
+        assert_eq!(ed.canvas_gen, before, "the other frames keep their drawing");
+        let live = ed.layout.by_node.get(&b).map(|&i| ed.layout.boxes[i].rect);
+        ed.end_resize(&db, false);
+        assert!(ed.live_root.is_none() && ed.canvas_gen > before, "the release lays the page out in full");
+        assert_eq!(ed.layout.by_node.get(&b).map(|&i| ed.layout.boxes[i].rect), live, "the preview matched the saved layout");
+        assert_eq!(style(&ed, &b, "width").as_deref(), Some("150px"));
+    }
+
+    #[test]
+    fn resizing_from_the_top_left_moves_the_origin() {
+        let s = resize_styles([-1, -1], [100.0, 100.0, 200.0, 100.0], Some((100.0, 100.0)), [20.0, 10.0], false);
+        assert_eq!(get(&s, "width").as_deref(), Some("180px"));
+        assert_eq!(get(&s, "height").as_deref(), Some("90px"));
+        assert_eq!(get(&s, "left").as_deref(), Some("120px"));
+        assert_eq!(get(&s, "top").as_deref(), Some("110px"));
+    }
+
+    #[test]
+    fn an_edge_handle_changes_one_axis_and_shift_keeps_the_ratio() {
+        let s = resize_styles([1, 0], [0.0, 0.0, 200.0, 100.0], None, [50.0, 30.0], false);
+        assert_eq!(s.len(), 1);
+        assert_eq!(get(&s, "width").as_deref(), Some("250px"));
+        let r = resize_styles([1, 1], [0.0, 0.0, 200.0, 100.0], None, [100.0, 0.0], true);
+        assert_eq!(get(&r, "height").as_deref(), Some("150px"));
+        let tiny = resize_styles([1, 1], [0.0, 0.0, 10.0, 10.0], None, [-50.0, -50.0], false);
+        assert_eq!(get(&tiny, "width").as_deref(), Some("1px"));
+    }
+}

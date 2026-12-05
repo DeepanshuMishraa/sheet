@@ -1,7 +1,7 @@
 # Sheet MCP tool workflows
 
 Select tools, preserve the target, and finish safely. Grounded in
-`packages/rpc/src/mcp-server.ts` and `apps/mcp/src/tools.json`.
+`native/crates/sheet-server/src/tools.rs` and `native/crates/sheet-server/src/tools.json`.
 
 ## Contents
 
@@ -35,14 +35,13 @@ your next `applyWebTransaction`.
 
 | Tool | Use |
 |---|---|
-| `getUsage` | Usage status; local-first, never consumes anything |
 | `listDesigns` | Discover designs and editor URLs. Start here |
-| `getWebDocument` | Full document plus `revision`; the authored source of truth |
+| `getWebDocument` | Document plus `revision`; the authored source of truth. Pass `rootId` (a pageId or frame id) to read one subtree and save tokens |
 | `getWebHTML` | Serialized DOM only; cheap for reviewing markup |
 | `getWebCSS` | Serialized stylesheets in cascade order |
 | `listAssets` | Uploaded image assets (use as `/api/asset/<id>`) |
 | `listPages` | Pages: `pageId`, name, size |
-| `listVersions` | History for Main or a branch |
+| `listVersions` | Saved versions (commits) of Main, or of a branch with `draftId` |
 | `listComments` | Comments pinned to elements: open by default, filter by `nodeId`, `status` (`open`, `resolved`, `all`); each carries the element's current tag, id, class, and text |
 | `finishWork` | Call once when the task in a design is done: removes your avatar and cursor from the editor straight away. Does not change the design |
 | `listAgents` | Optional: who you are, and every other agent present in the design (what it is doing, whether it is mid-call, the `nodeIds` it is touching). Every design tool result already ends with a note when another agent is present, and `listDesigns` lists the agents in each design |
@@ -54,7 +53,9 @@ your next `applyWebTransaction`.
 | `listFramePresets` / `createFrame` | The editor's frame sizes (Phone, Tablet, Desktop, Presentation, Smartwatch, Paper, Social media), and a top-level frame of one of them or of any size |
 | `createPage` | New isolated page, only when the user asks for pages |
 | `applyWebTransaction` | All structural edits: nodes, stylesheets, rules, components, instances |
+| `listVariables` / `setVariables` | Read, then create, change, delete (`null`) or `rename` the design's theme tokens; rename rewrites every `var()` |
 | `searchIcons` / `insertIcon` / `styleIcon` | Find, place, and restyle library icons |
+| `insertSvg` | Place an icon or logo from your own `<svg>` markup; listed with the design's icons, restyled with `styleIcon` |
 | `listShaders` / `insertShader` / `styleShader` | Discover, place, and tune Paper shaders |
 
 ### Visual and delivery
@@ -62,7 +63,7 @@ your next `applyWebTransaction`.
 | Tool | Use |
 |---|---|
 | `getWebScreenshot` | Real PNG of the document, or one page via `rootId = pageId`, at a width and pixel ratio |
-| `exportDesign` | `html`, `png`, `jpg`, or `json` file payload |
+| `exportDesign` | `html`, `png`, `jpg`, or `json`; pass an absolute `path` to write the file and get only metadata back |
 
 ### Design and branch lifecycle
 
@@ -76,27 +77,37 @@ your next `applyWebTransaction`.
 | `proposeBranch` / `reopenBranch` | Freeze for review / make editable again |
 | `applyBranch` | Merge with exact revisions and conflict choices |
 | `closeBranch` | Discard without applying (`confirmed: true`) |
+| `commitVersion` | Save Main or a branch (`draftId`) as a named version; skipped when nothing changed |
 
 ## Create a new design
 
 1. Pass the capability gate.
 2. `createDesign` with a concise product-oriented name. Note the `designId`.
-3. `getWebDocument` to get the starting `revision` (an empty document).
+3. **Theme tokens first.** `setVariables` with the design's tokens, names
+   without `--`: colours (`bg`, `surface`, `text`, `text-2`, `text-3`, `line`,
+   `accent`, `accent-text`), spacing and radii (`space-2`, `space-4`,
+   `radius`), font families (`font-sans`, `font-mono`) and weights
+   (`weight-regular`, `weight-strong`). They land in a `:root` rule of a
+   `theme` stylesheet and show in the editor's Variables panel, where the
+   person edits them. From here on, style with `var(--name)`, never raw hex or
+   px a token covers. Then `getWebDocument` for the current `revision`.
 4. `createFrame` with a preset from `listFramePresets` (for example
    `"iPhone 16"`) or a width and height. Page 1 starts empty and has no edge,
    and the frame lands on it white, free-positioned and named, exactly as the
    editor's Frame tool makes one. Keep the returned `nodeId`. Each additional
    screen or variant is another `createFrame`, which sets itself about 48px to
    the right of the last; never a child of the first and never a bigger frame.
-   Then one `applyWebTransaction` with the theme stylesheet (custom properties
-   on `:root`, base typography, reusable classes) and the frame's first
-   content, inserted with `parentId: nodeId`. Use `createPage` only when the
+   Then one `applyWebTransaction` with base typography and reusable classes
+   (built on the variables) and the frame's first content, inserted with
+   `parentId: nodeId`. Use `createPage` only when the
    user asks for separate pages.
 5. Add sections with one transaction each: nodes first, then the rules that
    style them.
 6. Define components (`component.define`) for genuinely repeated structures, then
    place them with `instance.create`.
-7. Add icons with `insertIcon` and any shader backdrops with `insertShader`.
+7. Add icons with `insertIcon` (library) or `insertSvg` (your own SVG markup,
+   such as a logo; shapes, groups and gradients only, with `currentColor` so
+   `styleIcon` can recolour it), and any shader backdrops with `insertShader`.
 8. `getWebScreenshot`; inspect it with the vision or non-vision path below.
 9. Patch the largest verified issues, then render again.
 10. Return the design's editor URL from `listDesigns`.
@@ -201,14 +212,17 @@ Do not pretend to inspect pixels.
 
 ## Export
 
-`exportDesign { designId, format, rootId?, width?, pixelRatio? }`:
+`exportDesign { designId, format, path?, rootId?, width?, pixelRatio? }`:
 
-- `html`: one self-contained page (all DOM and CSS), returned as text
-- `png` / `jpg`: base64 image
+- `html`: one self-contained page (all DOM and CSS)
+- `png` / `jpg`: a rendered image
 - `json`: the authored web document
 
-The result carries `filename`, `mimeType`, `encoding` (`utf8` or `base64`), and
-`data`. Exports are one-way: they never round-trip into the editor. Shader nodes
+To save a file, pass an absolute `path` (its folder must exist): the server
+writes it and returns only `filename`, `mimeType`, `bytes`, and `path`. This is
+the cheapest export. Without `path`, `html` and `json` come back as text in
+`data` (`encoding: "utf8"`), and `png` / `jpg` come back as an image block plus
+the metadata. Exports are one-way: they never round-trip into the editor. Shader nodes
 export as empty boxes in HTML and JSON, and as one still frame in PNG and JPG.
 
 ## Failure guide

@@ -1,7 +1,7 @@
 # Web document and transaction schema
 
 Exact shapes for `getWebDocument` and `applyWebTransaction`. Grounded in
-`packages/canvas/src/web-model.ts`, `web-css.ts`, and `web-components.ts`.
+`native/crates/sheet-model/src/` (`lib.rs`, `ops.rs`, `components.rs`).
 
 ## Contents
 
@@ -126,9 +126,27 @@ has `parentId: null`, every other node's parent is inside the template), and an
 optional scoped `stylesheet`. Template node ids must be new and unique. Exactly
 one template root.
 
-`instance.create` places a live copy: `{ componentId, parentId, order, id? }`.
+`instance.create` places a live copy: `{ componentId, parentId, order, id?, props?, slots? }`.
 The server clones the template into live nodes and records `bindings`
-(live id → template id).
+(live id → template id). Live ids are `<instance root id>-<template id>`, so a
+later operation in the same transaction can address them.
+
+Props make a component behave like a code component. Declare them with
+`component.setProps { id, props }`; each prop is `{ name, kind, … }`:
+
+| `kind` | Fields | Effect |
+|---|---|---|
+| `text` | `target` (template text node) | The instance's text there; the template text is the default |
+| `variant` | `options`, `default` | Sets `data-<name>` on the root; style each option with rules such as `[data-size="lg"]` in the component stylesheet |
+| `boolean` | `default`, `target?` | `false` hides `target` |
+| `attribute` | `target`, `attribute` | Sets that attribute (an `src`, an `href`) |
+| `slot` | `target` (template element) | That element's children belong to each instance and edit freely; name the main slot `children` |
+
+Names are camelCase identifiers; `key`, `ref`, `style` and `class` are
+reserved. Set values with `instance.create` `props: { label: "Buy", size: "lg",
+featured: true }` and `slots: { children: [WebNode…] }` (parentless nodes go
+in the slot), or later with `instance.setProps { instanceId, props: { size:
+"sm", label: null } }` (`null` returns to the default).
 
 Overrides diverge one bound node from its template:
 
@@ -158,8 +176,10 @@ one), or `custom-properties` (`properties`, `null` removes one).
 | `rule.move` | `stylesheetId`, `id`, `order` |
 | `rule.delete` | `stylesheetId`, `id` |
 | `component.define` | `component`, `template`, `stylesheet?` |
+| `component.setProps` | `id`, `props` (the full list; see above) |
 | `component.delete` | `id`. Rejected while any instance exists; `instance.delete` them first |
-| `instance.create` | `componentId`, `parentId`, `order`, `id?` |
+| `instance.create` | `componentId`, `parentId`, `order`, `id?`, `props?`, `slots?` |
+| `instance.setProps` | `instanceId`, `props` (`null` resets one) |
 | `instance.delete` | `id` |
 | `instance.setOverride` / `instance.clearOverride` | `instanceId`, `id` (+ `override`) |
 
@@ -174,7 +194,8 @@ and a stylesheet before its rules.
 - Patching a node that is bound to a component instance is rejected: edit the
   template or use `instance.setOverride`.
 - Inserting under a bound node is rejected; insert into the template instead
-  and the change propagates to every instance.
+  and the change propagates to every instance. Slot elements are the
+  exception: insert into an instance's slot freely.
 - Ids: `[A-Za-z0-9:_-]`, 1–200 chars, unique per kind.
 - Rule selector, condition query, and style value length are capped; long
   values are rejected with the offending key in the message.

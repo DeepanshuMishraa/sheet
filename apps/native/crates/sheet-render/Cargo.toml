@@ -1,0 +1,19 @@
+[package]
+name = "sheet-render"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+sheet-model = { workspace = true }
+sheet-css = { workspace = true }
+sheet-layout = { workspace = true }
+sheet-shaders = { workspace = true }
+rune = { workspace = true }
+sheet-db = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+ureq = "2.12"
+
+[dev-dependencies]
+serde_json = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png"] }

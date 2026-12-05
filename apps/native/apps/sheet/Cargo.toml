@@ -1,0 +1,32 @@
+[package]
+name = "sheet"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "sheet"
+path = "src/main.rs"
+
+[dependencies]
+sheet-model = { workspace = true }
+sheet-css = { workspace = true }
+sheet-layout = { workspace = true }
+sheet-db = { workspace = true }
+sheet-icons = { workspace = true }
+sheet-render = { workspace = true }
+sheet-shaders = { workspace = true }
+sheet-setup = { workspace = true }
+ureq = { version = "2.12", features = ["json"] }
+rune = { workspace = true }
+rune-kit = { workspace = true }
+sheet-server = { workspace = true }
+serde_json = { workspace = true }
+rune-fx = { workspace = true }
+
+[features]
+# Rune's headless tooling (--snap, --script, --trace) in release builds, for profiling.
+tooling = ["rune/tooling"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSHapticFeedback"] }

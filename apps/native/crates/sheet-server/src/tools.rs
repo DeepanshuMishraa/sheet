@@ -1,0 +1,820 @@
+//! The MCP tools: the same names, inputs and results as the TS server, over the same SQLite.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
+use sheet_db::branches::{BranchApply, Draft, Status, resolutions};
+use sheet_db::{Applied, Db, Listing, VersionSummary, now_ms};
+use sheet_model::frames::{FRAME_PRESET_GROUPS, FrameSpec, NEW_FRAME_SIZE, PageSpec, find_preset, frame_node, page_node};
+use sheet_model::{Document, Node, Operation, Transaction};
+
+use sheet_render::{CaptureOptions, ImageFormat};
+
+use crate::presence::{Activity, Agent, CLAIM_MS, Presence};
+
+pub struct ToolError(pub String);
+
+impl<E: std::fmt::Display> From<E> for ToolError {
+    fn from(e: E) -> Self {
+        ToolError(e.to_string())
+    }
+}
+
+pub(crate) type Out = Result<Value, ToolError>;
+
+pub(crate) fn str_arg<'a>(args: &'a Value, k: &str) -> Result<&'a str, ToolError> {
+    args.get(k)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ToolError(format!("`{k}` is required (a non-empty string). Nothing was changed.")))
+}
+
+pub(crate) fn opt_str<'a>(args: &'a Value, k: &str) -> Option<&'a str> {
+    args.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+
+pub fn app_url(design: &str) -> String {
+    format!("sheet://design/{design}")
+}
+
+pub fn iso(ms: i64) -> String {
+    // RFC 3339 in UTC without a date crate: days from the epoch by the civil-from-days algorithm.
+    let secs = ms.div_euclid(1000);
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z", rem / 3600, rem % 3600 / 60, rem % 60, ms.rem_euclid(1000))
+}
+
+/// The document and revision a call targets: Main, or the branch `draftId` names.
+pub(crate) fn load(db: &Db, design: &str, draft: Option<&str>) -> Result<(Document, i64), ToolError> {
+    match draft {
+        None => {
+            let rec = db.get(design)?;
+            Ok((rec.document, rec.summary.revision))
+        }
+        Some(id) => {
+            let (d, _, doc) = db.draft(design, id)?;
+            Ok((doc, d.revision))
+        }
+    }
+}
+
+/// Applies `tx` to the target at `expected`.
+fn apply_target(db: &Db, design: &str, draft: Option<&str>, expected: i64, tx: &Transaction, author: &str) -> Result<Applied, ToolError> {
+    Ok(match draft {
+        None => db.apply(design, expected, tx, author)?,
+        Some(id) => db.apply_draft_tx(design, id, expected, tx)?,
+    })
+}
+
+/// A result carrying this key is sent as these MCP content blocks (an image, then text)
+/// rather than as one JSON text block.
+pub const CONTENT_KEY: &str = "$content";
+
+/// A file name from a design name, as the TS export names its downloads.
+fn slug(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let s: String = out.trim_matches('-').chars().take(60).collect();
+    let s = s.trim_end_matches('-').to_owned();
+    if s.is_empty() { "design".into() } else { s }
+}
+
+pub(crate) fn design_images(db: &Db, doc: &Document) -> sheet_render::Images {
+    // Snapshot the design's asset bytes while this connection is available.
+    let assets: std::collections::HashMap<String, Vec<u8>> =
+        sheet_render::asset_ids_in(doc).into_iter().filter_map(|id| db.asset_bytes(&id).ok().flatten().map(|(_, b)| (id, b))).collect();
+    sheet_render::Images::new(std::sync::Arc::new(move |id: &str| assets.get(id).cloned()), false)
+}
+
+/// Renders the capture `args` asks for (rootId, width, pixelRatio).
+fn shoot(db: &Db, doc: Document, args: &Value, format: ImageFormat) -> Result<sheet_render::Captured, ToolError> {
+    let width = args.get("width").and_then(Value::as_f64).unwrap_or(1440.0).clamp(200.0, 3840.0) as f32;
+    let pixel_ratio = args.get("pixelRatio").and_then(Value::as_f64).unwrap_or(1.0).clamp(1.0, 2.0) as f32;
+    let images = design_images(db, &doc);
+    let opts = CaptureOptions { root: opt_str(args, "rootId"), width, pixel_ratio, format, images: &images };
+    Ok(sheet_render::capture(std::rc::Rc::new(doc), &opts)?)
+}
+
+/// Where an icon goes: `parentId`, else the `pageId` root, else Page 1's only top-level frame
+/// (refused when there are several), else top level beside the page's other objects; with the
+/// free spot it takes when it is top level.
+fn icon_place(doc: &Document, args: &Value) -> Result<(Option<String>, Option<(f64, f64)>), ToolError> {
+    let parent = match (opt_str(args, "parentId"), opt_str(args, "pageId")) {
+        (Some(p), _) => {
+            if doc.element(p).is_none() {
+                return Err(ToolError(format!("Parent \"{p}\" is not an element in this design. Nothing was inserted.")));
+            }
+            Some(p.to_owned())
+        }
+        (None, Some(page)) if doc.is_page_node(page) => Some(page.to_owned()),
+        (None, Some(page)) => return Err(ToolError(format!("`{page}` is not a page of this design; call listPages for page ids. Nothing was inserted."))),
+        (None, None) => {
+            let frames: Vec<_> = doc.visible_roots(&None).into_iter().filter(|id| doc.element(id).is_some()).collect();
+            if frames.len() > 1 {
+                return Err(ToolError(format!("Page 1 has {} top-level frames. Pass parentId to say which frame the icon goes in. Nothing was inserted.", frames.len())));
+            }
+            frames.into_iter().next()
+        }
+    };
+    let at = if parent.is_none() { Some(doc.free_frame_spot(None)) } else { None };
+    Ok((parent, at))
+}
+
+/// Each mode with the variables it overrides: `{ dark: { bg: "#000" } }`.
+fn modes_json(doc: &Document) -> Value {
+    let modes: serde_json::Map<String, Value> = doc.modes().into_iter().map(|m| (m.clone(), json!(doc.mode_variables(&m)))).collect();
+    Value::Object(modes)
+}
+
+fn version_json(v: &VersionSummary) -> Value {
+    json!({ "id": v.id, "message": v.message, "createdAt": iso(v.created_at), "added": v.added, "removed": v.removed, "changed": v.changed })
+}
+
+/// The document cut down to `root` and its descendants, so an agent editing one frame
+/// does not read every other frame. Stylesheets, components and instances stay whole.
+fn subtree(mut doc: Document, root: &str) -> Result<Document, ToolError> {
+    if !doc.nodes.contains_key(root) {
+        return Err(ToolError(format!("Node \"{root}\" is not in this design; omit rootId to read the whole document, or pass a pageId or frame id from it.")));
+    }
+    let index = doc.index();
+    let mut keep: std::collections::HashSet<String> = doc.descendants(&index, root).into_iter().collect();
+    keep.insert(root.to_owned());
+    doc.nodes.retain(|id, _| keep.contains(id));
+    doc.roots = vec![root.to_owned()];
+    Ok(doc)
+}
+
+/// Where `exportDesign` may write: an absolute path in a folder that already exists.
+fn export_path(raw: &str) -> Result<std::path::PathBuf, ToolError> {
+    let path = std::path::PathBuf::from(raw);
+    if !path.is_absolute() {
+        return Err(ToolError(format!("`path` must be absolute, not \"{raw}\". Nothing was exported.")));
+    }
+    match path.parent() {
+        Some(dir) if dir.is_dir() => Ok(path),
+        _ => Err(ToolError(format!("The folder for \"{raw}\" does not exist. Create it first, or pick another path. Nothing was exported."))),
+    }
+}
+
+fn draft_json(d: &Draft) -> Value {
+    json!({
+        "id": d.id, "name": d.name, "description": d.description, "status": d.status.as_str(),
+        "baseRevision": d.base_revision, "revision": d.revision, "available": true,
+        "proposedAt": d.proposed_at, "appliedAt": d.applied_at, "closedAt": d.closed_at,
+        "createdAt": d.created_at, "updatedAt": d.updated_at,
+    })
+}
+
+/// Applies `ops` to the target as one transaction at `expected`, the revision the caller
+/// read the document at (so a write never parses the document a second time up front).
+pub(crate) fn apply_ops(db: &Db, design: &str, draft: Option<&str>, expected: i64, label: &str, ops: Vec<Operation>, author: &str) -> Result<(i64, Vec<String>), ToolError> {
+    match apply_target(db, design, draft, expected, &Transaction::new(label, ops), author)? {
+        Applied::Applied { revision, changed, .. } => Ok((revision, changed)),
+        Applied::Stale { revision } => Err(ToolError(format!("The design changed (now at revision {revision}) so nothing was applied. Read it again and retry."))),
+        Applied::Duplicate { revision } => Ok((revision, Vec::new())),
+    }
+}
+
+fn describe(a: &Activity, now: i64) -> String {
+    let nodes = if a.node_ids.is_empty() { String::new() } else { format!(" on {}", a.node_ids.iter().take(8).cloned().collect::<Vec<_>>().join(", ")) };
+    let state = if a.working { format!("{} now", a.tool) } else { format!("last active {}s ago ({})", (now - a.at_ms) / 1000, a.tool) };
+    format!("{}: {state}{nodes}", a.agent.name)
+}
+
+pub struct Ctx<'a> {
+    pub db: &'a Db,
+    pub agent: &'a Agent,
+    pub presence: &'a Presence,
+}
+
+impl Ctx<'_> {
+    /// The note appended to a design-scoped result while another agent is there.
+    pub fn company(&self, design: &str, tool: &str, nodes: &[String]) -> Option<String> {
+        let now = now_ms();
+        let others = self.presence.touch(design, self.agent, tool, nodes, now, true);
+        if others.is_empty() {
+            return None;
+        }
+        let mut note = format!("Also working in this design: {}. Stay off their nodes.", others.iter().map(|a| describe(a, now)).collect::<Vec<_>>().join("; "));
+        let crossed: Vec<String> = others
+            .iter()
+            .filter(|a| now - a.at_ms < CLAIM_MS)
+            .filter_map(|a| {
+                let hit: Vec<&String> = a.node_ids.iter().filter(|n| nodes.contains(n)).collect();
+                (!hit.is_empty()).then(|| format!("{} touched {}", a.agent.name, hit.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")))
+            })
+            .collect();
+        if !crossed.is_empty() {
+            note.push_str(&format!(
+                " This change crossed another agent's work: {}. It was applied. Re-read those nodes with getWebDocument, check you did not overwrite its work, and ask the user before editing them again.",
+                crossed.join("; ")
+            ));
+        }
+        Some(note)
+    }
+
+    fn insert_shader(&self, args: &Value) -> Out {
+        let db = self.db;
+        let design = str_arg(args, "designId")?;
+        let draft = opt_str(args, "draftId");
+        let name = str_arg(args, "shader")?;
+        let shader = sheet_shaders::get(name).ok_or_else(|| {
+            let names: Vec<&str> = sheet_shaders::all().iter().map(|s| s.name.as_str()).collect();
+            ToolError(format!("There is no shader called \"{name}\"; listShaders names them: {}. Nothing was inserted.", names.join(", ")))
+        })?;
+        let (doc, read_at) = load(db, design, draft)?;
+        let explicit = opt_str(args, "parentId");
+        let parent = match (explicit, opt_str(args, "pageId")) {
+            (Some(p), _) => {
+                if doc.element(p).is_none() {
+                    return Err(ToolError(format!("Parent \"{p}\" is not an element in this design. Nothing was inserted.")));
+                }
+                Some(p.to_owned())
+            }
+            (None, Some(page)) if doc.is_page_node(page) => Some(page.to_owned()),
+            (None, Some(page)) => return Err(ToolError(format!("`{page}` is not a page of this design; call listPages for page ids. Nothing was inserted."))),
+            (None, None) => None,
+        };
+        // With no parent a shader is its own object on the page, placed like a frame.
+        let spot = if explicit.is_none() { Some(doc.free_frame_spot(parent.as_deref())) } else { None };
+        let num = |k: &str| args.get(k).and_then(Value::as_f64);
+        let left = num("left").or(spot.map(|s| s.0));
+        let top = num("top").or(spot.map(|s| s.1));
+        let size = |k: &str| num(k).filter(|v| *v > 0.0 && *v <= 8192.0);
+        let node = sheet_shaders::node(shader, &sheet_shaders::Options {
+            parent: parent.clone(),
+            order: doc.next_order(parent.as_deref()),
+            width: size("width"),
+            height: size("height"),
+            params: args.get("params").cloned().unwrap_or(Value::Null),
+            at: left.zip(top),
+        });
+        let id = node.id().to_owned();
+        let (revision, changed) = apply_ops(db, design, draft, read_at, &format!("Insert {name} shader"), vec![Operation::NodeInsert { node }], &self.agent.name)?;
+        Ok(json!({ "nodeId": id, "result": { "applied": true, "revision": revision, "changedNodeIds": changed } }))
+    }
+
+    fn insert_icon(&self, args: &Value) -> Out {
+        let db = self.db;
+        let design = str_arg(args, "designId")?;
+        let draft = opt_str(args, "draftId");
+        let library = str_arg(args, "library")?;
+        let library = sheet_icons::Library::parse(library).ok_or_else(|| ToolError(format!("`library` must be hugeicons or lucide, not \"{library}\". Nothing was inserted.")))?;
+        let name = str_arg(args, "name")?;
+        let (doc, read_at) = load(db, design, draft)?;
+        let (parent, at) = icon_place(&doc, args)?;
+        let opts = sheet_icons::Options {
+            parent: parent.clone(),
+            order: doc.next_order(parent.as_deref()),
+            size: args.get("size").and_then(Value::as_f64),
+            color: opt_str(args, "color").map(str::to_owned),
+            stroke_width: args.get("strokeWidth").and_then(Value::as_f64),
+            at,
+        };
+        let Some(nodes) = sheet_icons::nodes(library, name, &opts) else {
+            let hints: Vec<String> = sheet_icons::search(name, Some(library), 8).into_iter().map(|m| m.name).collect();
+            let hints = if hints.is_empty() { "searchIcons with a shorter query".to_owned() } else { hints.join(", ") };
+            return Err(ToolError(format!("No {} icon named \"{name}\". Nothing was inserted. Try: {hints}.", library.id())));
+        };
+        let id = nodes[0].id().to_owned();
+        let ops = nodes.into_iter().map(|node| Operation::NodeInsert { node }).collect();
+        let (revision, changed) = apply_ops(db, design, draft, read_at, &format!("Insert {name} icon"), ops, &self.agent.name)?;
+        Ok(json!({ "nodeId": id, "result": { "applied": true, "revision": revision, "changedNodeIds": changed } }))
+    }
+
+    /// An icon drawn from SVG markup the agent sends, placed as `insertIcon` places one.
+    fn insert_svg(&self, args: &Value) -> Out {
+        let db = self.db;
+        let design = str_arg(args, "designId")?;
+        let draft = opt_str(args, "draftId");
+        let root = sheet_icons::svg::parse(str_arg(args, "svg")?)?;
+        let (doc, read_at) = load(db, design, draft)?;
+        let (parent, placed) = icon_place(&doc, args)?;
+        let num = |k: &str| args.get(k).and_then(Value::as_f64);
+        let at = match (num("left"), num("top")) {
+            (Some(l), Some(t)) => Some((l, t)),
+            _ => placed,
+        };
+        let opts = sheet_icons::Options {
+            parent: parent.clone(),
+            order: doc.next_order(parent.as_deref()),
+            size: num("size").filter(|s| *s > 0.0 && *s <= 2048.0),
+            color: opt_str(args, "color").map(str::to_owned),
+            stroke_width: None,
+            at,
+        };
+        let name = opt_str(args, "name").unwrap_or("SVG icon");
+        let nodes = sheet_icons::svg::custom_nodes(&root, name, &opts);
+        let id = nodes.first().map(|n| n.id().to_owned()).unwrap_or_default();
+        let ops = nodes.into_iter().map(|node| Operation::NodeInsert { node }).collect();
+        let (revision, changed) = apply_ops(db, design, draft, read_at, &format!("Insert {name} icon"), ops, &self.agent.name)?;
+        Ok(json!({ "nodeId": id, "result": { "applied": true, "revision": revision, "changedNodeIds": changed } }))
+    }
+
+    /// Sets, deletes and renames design variables (theme tokens) in one undoable step.
+    fn set_variables(&self, args: &Value) -> Out {
+        let db = self.db;
+        let design = str_arg(args, "designId")?;
+        let draft = opt_str(args, "draftId");
+        let bare = |k: &str| k.trim().trim_start_matches("--").to_owned();
+        let values = |v: Option<&Value>| -> Result<BTreeMap<String, Option<String>>, ToolError> {
+            let mut changes = BTreeMap::new();
+            for (k, v) in v.and_then(Value::as_object).into_iter().flatten() {
+                let value = match v {
+                    Value::Null => None,
+                    Value::String(s) => Some(s.clone()),
+                    Value::Number(n) => Some(n.to_string()),
+                    _ => return Err(ToolError(format!("The value for --{} must be a string (or null to delete it). Nothing was changed.", bare(k)))),
+                };
+                changes.insert(bare(k), value);
+            }
+            Ok(changes)
+        };
+        let changes = values(args.get("variables"))?;
+        let mut modes: Vec<(String, BTreeMap<String, Option<String>>)> = Vec::new();
+        for (mode, map) in args.get("modes").and_then(Value::as_object).into_iter().flatten() {
+            if !map.is_object() {
+                return Err(ToolError(format!("modes.{mode} must be an object of {{ name: value | null }}. Nothing was changed.")));
+            }
+            modes.push((mode.trim().to_owned(), values(Some(map))?));
+        }
+        let drop_modes: Vec<String> = args.get("deleteModes").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
+        let renames: Vec<(String, String)> = args
+            .get("rename")
+            .and_then(Value::as_object)
+            .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|to| (bare(k), bare(to)))).collect())
+            .unwrap_or_default();
+        if changes.is_empty() && renames.is_empty() && modes.is_empty() && drop_modes.is_empty() {
+            return Err(ToolError("Pass `variables` ({ name: value | null }), `modes` ({ dark: { name: value | null } }), `deleteModes` ([\"dark\"]) and/or `rename` ({ old: new }). Nothing was changed.".into()));
+        }
+        let (doc, read_at) = load(db, design, draft)?;
+        // Plan step by step on a scratch copy so later steps see earlier ones.
+        let mut plan = doc.clone();
+        let mut ops = Vec::new();
+        for (from, to) in &renames {
+            let step = plan.rename_variable_ops(from, to)?;
+            plan = plan.apply(&Transaction::new("plan", step.clone()))?.document;
+            ops.extend(step);
+        }
+        // Base values first, so modes can override variables made in the same call.
+        let mut step = |plan: &mut Document, next: Vec<Operation>| -> Result<(), ToolError> {
+            if !next.is_empty() {
+                *plan = plan.apply(&Transaction::new("plan", next.clone()))?.document;
+                ops.extend(next);
+            }
+            Ok(())
+        };
+        if !changes.is_empty() {
+            let next = plan.variable_ops(&changes)?;
+            step(&mut plan, next)?;
+        }
+        for (mode, values) in &modes {
+            let next = plan.mode_variable_ops(mode, values)?;
+            step(&mut plan, next)?;
+        }
+        for mode in &drop_modes {
+            let next = plan.delete_mode_ops(mode)?;
+            step(&mut plan, next)?;
+        }
+        if ops.is_empty() {
+            return Ok(json!({ "applied": false, "revision": read_at, "variables": doc.variables(), "modes": modes_json(&doc), "reason": "Nothing changed." }));
+        }
+        let (revision, _) = apply_ops(db, design, draft, read_at, "Set variables", ops, &self.agent.name)?;
+        let (after, _) = load(db, design, draft)?;
+        Ok(json!({ "applied": true, "revision": revision, "variables": after.variables(), "modes": modes_json(&after) }))
+    }
+
+    pub fn call(&self, name: &str, args: &Value) -> Out {
+        let db = self.db;
+        match name {
+            "listDesigns" => {
+                let now = now_ms();
+                let mut list = db.list(Listing::Active)?;
+                list.sort_by_key(|d| d.created_at);
+                Ok(Value::Array(
+                    list.into_iter()
+                        .map(|d| {
+                            let agents: Vec<String> = self.presence.in_design(&d.id, now).into_iter().filter(|a| a.agent.session != self.agent.session).map(|a| a.agent.name).collect();
+                            json!({ "id": d.id, "name": d.name, "revision": d.revision, "updatedAt": iso(d.updated_at), "openUrl": app_url(&d.id), "agents": agents })
+                        })
+                        .collect(),
+                ))
+            }
+            "getWebDocument" => {
+                let id = str_arg(args, "designId")?;
+                let rec = db.get(id)?;
+                let (document, revision) = match opt_str(args, "draftId") {
+                    Some(draft) => load(db, id, Some(draft))?,
+                    None => (rec.document, rec.summary.revision),
+                };
+                let document = match opt_str(args, "rootId") {
+                    Some(root) => subtree(document, root)?,
+                    None => document,
+                };
+                Ok(json!({ "status": "ready", "designId": id, "name": rec.summary.name, "revision": revision, "document": document }))
+            }
+            "getWebHTML" => {
+                let (document, revision) = load(db, str_arg(args, "designId")?, opt_str(args, "draftId"))?;
+                Ok(json!({ "revision": revision, "html": document.to_html() }))
+            }
+            "getWebCSS" => {
+                let (document, revision) = load(db, str_arg(args, "designId")?, opt_str(args, "draftId"))?;
+                Ok(json!({ "revision": revision, "css": document.to_css() }))
+            }
+            "applyWebTransaction" => self.apply_web_transaction(args),
+            "exportDesign" => {
+                let design = str_arg(args, "designId")?;
+                let format = str_arg(args, "format")?;
+                if !matches!(format, "html" | "png" | "jpg" | "json" | "tsx" | "jsx") {
+                    return Err(ToolError(format!("`format` must be html, tsx, jsx, png, jpg or json, not \"{format}\". Nothing was exported.")));
+                }
+                let tailwind = match opt_str(args, "styling").unwrap_or("css") {
+                    "css" => false,
+                    "tailwind" => true,
+                    other => return Err(ToolError(format!("`styling` must be css or tailwind, not \"{other}\". Nothing was exported."))),
+                };
+                // Checked before rendering so a bad path never costs a capture.
+                let target = match opt_str(args, "path") {
+                    Some(p) => Some(export_path(p)?),
+                    None => None,
+                };
+                let (document, revision) = load(db, design, opt_str(args, "draftId"))?;
+                let filename = format!("{}.{format}", slug(&document.name));
+                let (mime, bytes, size) = match format {
+                    "html" if tailwind => ("text/html", document.to_tailwind_page().into_bytes(), None),
+                    "html" => ("text/html", document.to_page().into_bytes(), None),
+                    "tsx" | "jsx" => {
+                        let styling = if tailwind { sheet_model::code::Styling::Tailwind } else { sheet_model::code::Styling::Inline };
+                        let lang = if format == "tsx" { sheet_model::code::Lang::Tsx } else { sheet_model::code::Lang::Jsx };
+                        ("text/plain", document.to_react(opt_str(args, "rootId"), styling, lang).map_err(ToolError)?.into_bytes(), None)
+                    }
+                    "json" => ("application/json", serde_json::to_string_pretty(&document)?.into_bytes(), None),
+                    _ => {
+                        let image = if format == "png" { ImageFormat::Png } else { ImageFormat::Jpeg };
+                        let shot = shoot(db, document, args, image)?;
+                        (image.mime(), shot.bytes, Some((shot.width, shot.height)))
+                    }
+                };
+                let mut meta = json!({ "filename": filename, "mimeType": mime, "bytes": bytes.len(), "revision": revision });
+                if let Some((w, h)) = size {
+                    meta["width"] = json!(w);
+                    meta["height"] = json!(h);
+                }
+                if let Some(path) = target {
+                    std::fs::write(&path, &bytes).map_err(|e| ToolError(format!("Could not write the export to {} ({e}). The design is unchanged; pass a path in a folder you can write to.", path.display())))?;
+                    meta["path"] = json!(path.display().to_string());
+                    return Ok(meta);
+                }
+                match size {
+                    // An image block, not base64 text: clients show it and models read it as an image.
+                    Some(_) => Ok(json!({ CONTENT_KEY: [
+                        { "type": "image", "data": crate::base64_encode(&bytes), "mimeType": mime },
+                        { "type": "text", "text": meta.to_string() },
+                    ] })),
+                    None => {
+                        meta["encoding"] = json!("utf8");
+                        meta["data"] = json!(String::from_utf8_lossy(&bytes));
+                        Ok(meta)
+                    }
+                }
+            }
+            "createDesign" => {
+                let d = db.create(str_arg(args, "name")?)?;
+                Ok(json!({ "id": d.id, "name": d.name, "revision": d.revision, "openUrl": app_url(&d.id) }))
+            }
+            "renameDesign" => {
+                let id = str_arg(args, "designId")?;
+                let name = str_arg(args, "name")?;
+                db.rename(id, name)?;
+                Ok(json!({ "id": id, "name": name }))
+            }
+            "deleteDesign" => {
+                if args.get("confirmed").and_then(Value::as_bool) != Some(true) {
+                    return Err(ToolError("Archiving a design needs confirmed: true, after the user agreed. Nothing was changed.".into()));
+                }
+                let id = str_arg(args, "designId")?;
+                db.set_archived(id, true)?;
+                Ok(json!({ "id": id, "archived": true, "note": "The design is archived: it leaves every list, and the owner can restore it or delete it for good from the Archived tab." }))
+            }
+            "listVersions" => {
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 50) as usize;
+                let versions = db.commits(str_arg(args, "designId")?, opt_str(args, "draftId"))?;
+                Ok(Value::Array(versions.into_iter().take(limit).map(|v| version_json(&v)).collect()))
+            }
+            "commitVersion" => {
+                let design = str_arg(args, "designId")?;
+                let draft = opt_str(args, "draftId");
+                let (doc, revision) = load(db, design, draft)?;
+                match db.commit(design, draft, str_arg(args, "message")?, &doc, true)? {
+                    Some(v) => Ok(json!({ "committed": true, "revision": revision, "version": version_json(&v) })),
+                    None => Ok(json!({ "committed": false, "revision": revision, "reason": "Nothing changed since the last version." })),
+                }
+            }
+            "listPages" => {
+                let (doc, revision) = load(db, str_arg(args, "designId")?, opt_str(args, "draftId"))?;
+                Ok(json!({
+                    "revision": revision,
+                    "pages": doc.pages().into_iter().map(|p| {
+                        let bounded = doc.is_bounded_page(&p.id);
+                        json!({ "pageId": p.id, "name": p.name, "bounded": bounded })
+                    }).collect::<Vec<_>>(),
+                }))
+            }
+            "createPage" => {
+                let design = str_arg(args, "designId")?;
+                let draft = opt_str(args, "draftId");
+                let (doc, read_at) = load(db, design, draft)?;
+                let n = doc.pages().len() + 1;
+                let default_name = format!("Page {n}");
+                let name = opt_str(args, "name").unwrap_or(&default_name);
+                let width = args.get("width").and_then(Value::as_f64).unwrap_or(sheet_model::pages::DEFAULT_PAGE_WIDTH);
+                let height = args.get("height").and_then(Value::as_f64).unwrap_or(sheet_model::pages::DEFAULT_PAGE_HEIGHT);
+                let node = page_node(PageSpec { name, order: doc.next_order(None), width, height, background: opt_str(args, "background"), open: false });
+                let id = node.id().to_owned();
+                let (revision, changed) = apply_ops(db, design, draft, read_at, "Create page", vec![Operation::NodeInsert { node }], &self.agent.name)?;
+                Ok(json!({ "pageId": id, "name": name, "revision": revision, "changedNodeIds": changed }))
+            }
+            "listFramePresets" => Ok(Value::Array(
+                FRAME_PRESET_GROUPS
+                    .iter()
+                    .map(|g| json!({ "id": g.id, "label": g.label, "presets": g.presets.iter().map(|p| json!({ "name": p.name, "width": p.width, "height": p.height })).collect::<Vec<_>>() }))
+                    .collect(),
+            )),
+            "createFrame" => {
+                let design = str_arg(args, "designId")?;
+                let draft = opt_str(args, "draftId");
+                let (doc, read_at) = load(db, design, draft)?;
+                let preset = match opt_str(args, "preset") {
+                    Some(p) => Some(find_preset(p).ok_or_else(|| ToolError(format!("No frame preset is called `{p}`; call listFramePresets for the names. Nothing was inserted.")))?),
+                    None => None,
+                };
+                let width = args.get("width").and_then(Value::as_f64).or(preset.map(|p| p.width)).unwrap_or(NEW_FRAME_SIZE.0);
+                let height = args.get("height").and_then(Value::as_f64).or(preset.map(|p| p.height)).unwrap_or(NEW_FRAME_SIZE.1);
+                let page = opt_str(args, "pageId").map(str::to_owned);
+                if let Some(p) = &page
+                    && !doc.is_page_node(p)
+                {
+                    return Err(ToolError(format!("`{p}` is not a page of this design; call listPages for page ids. Nothing was inserted.")));
+                }
+                let (fx, fy) = doc.free_frame_spot(page.as_deref());
+                let name = opt_str(args, "name").map(str::to_owned).or(preset.map(|p| p.name.to_owned())).unwrap_or_else(|| "Frame".into());
+                let node = frame_node(FrameSpec {
+                    parent: page.clone(),
+                    order: doc.next_order(page.as_deref()),
+                    name: &name,
+                    width,
+                    height,
+                    left: args.get("left").and_then(Value::as_f64).unwrap_or(fx),
+                    top: args.get("top").and_then(Value::as_f64).unwrap_or(fy),
+                });
+                let id = node.id().to_owned();
+                let (revision, changed) = apply_ops(db, design, draft, read_at, "Create frame", vec![Operation::NodeInsert { node }], &self.agent.name)?;
+                Ok(json!({ "frameId": id, "name": name, "width": width, "height": height, "revision": revision, "changedNodeIds": changed }))
+            }
+            "listComments" => {
+                let design = str_arg(args, "designId")?;
+                let status = opt_str(args, "status").unwrap_or("open");
+                let node = opt_str(args, "nodeId");
+                let rec = db.get(design)?;
+                let comments = db.comments(design)?;
+                Ok(Value::Array(
+                    comments
+                        .into_iter()
+                        .filter(|c| match status {
+                            "resolved" => c.resolved_at.is_some(),
+                            "all" => true,
+                            _ => c.resolved_at.is_none(),
+                        })
+                        .filter(|c| node.is_none_or(|n| n == c.node_id))
+                        .map(|c| {
+                            let exists = rec.document.nodes.contains_key(&c.node_id);
+                            json!({
+                                "id": c.id, "nodeId": c.node_id, "nodeLabel": c.node_label, "body": c.body, "author": c.author,
+                                "resolved": c.resolved_at.is_some(), "createdAt": iso(c.created_at), "nodeExists": exists,
+                                "html": if exists { Value::String(rec.document.node_html(&c.node_id)) } else { Value::Null },
+                            })
+                        })
+                        .collect(),
+                ))
+            }
+            "resolveComment" => {
+                let design = str_arg(args, "designId")?;
+                let comment = str_arg(args, "commentId")?;
+                let resolved = args.get("resolved").and_then(Value::as_bool).unwrap_or(true);
+                db.set_comment_resolved(design, comment, resolved)?;
+                Ok(json!({ "commentId": comment, "resolved": resolved }))
+            }
+            "listAgents" => {
+                let design = str_arg(args, "designId")?;
+                let now = now_ms();
+                Ok(json!({
+                    "you": self.agent.name,
+                    "agents": self.presence.in_design(design, now).into_iter().filter(|a| a.agent.session != self.agent.session).map(|a| json!({
+                        "name": a.agent.name, "kind": a.agent.kind.label(), "doing": a.tool, "nodeIds": a.node_ids,
+                        "working": a.working, "secondsAgo": (now - a.at_ms) / 1000,
+                    })).collect::<Vec<_>>(),
+                }))
+            }
+            "finishWork" => {
+                let design = str_arg(args, "designId")?;
+                self.presence.finish(design, &self.agent.session);
+                Ok(json!({ "designId": design, "finished": true }))
+            }
+            "listAssets" => Ok(Value::Array(
+                db.assets()?.into_iter().map(|(id, name, media, size)| json!({ "id": id, "name": name, "mediaType": media, "size": size, "url": format!("/api/asset/{id}") })).collect(),
+            )),
+            "listBranches" => Ok(Value::Array(db.drafts(str_arg(args, "designId")?)?.iter().map(draft_json).collect())),
+            "createBranch" => Ok(draft_json(&db.create_draft(str_arg(args, "designId")?, str_arg(args, "name")?.trim())?)),
+            "proposeBranch" => {
+                let d = db.transition_draft(str_arg(args, "designId")?, str_arg(args, "draftId")?, &[Status::Active], Status::Proposed, Some(opt_str(args, "description").unwrap_or("").trim()))?;
+                Ok(json!({ "id": d.id, "status": d.status.as_str() }))
+            }
+            "reopenBranch" => {
+                let d = db.transition_draft(str_arg(args, "designId")?, str_arg(args, "draftId")?, &[Status::Proposed, Status::Closed], Status::Active, None)?;
+                Ok(json!({ "id": d.id, "status": d.status.as_str() }))
+            }
+            "closeBranch" => {
+                if args.get("confirmed").and_then(Value::as_bool) != Some(true) {
+                    return Err(ToolError("Closing a branch needs confirmed: true, after the user agreed. Nothing was changed.".into()));
+                }
+                let d = db.transition_draft(str_arg(args, "designId")?, str_arg(args, "draftId")?, &[Status::Active, Status::Proposed], Status::Closed, None)?;
+                Ok(json!({ "id": d.id, "status": d.status.as_str() }))
+            }
+            "compareBranch" => {
+                let c = db.compare_draft(str_arg(args, "designId")?, str_arg(args, "draftId")?)?;
+                Ok(json!({ "draft": draft_json(&c.draft), "mainRevision": c.main_revision, "summary": c.summary, "conflicts": c.conflicts, "unresolved": c.unresolved }))
+            }
+            "applyBranch" => {
+                let design = str_arg(args, "designId")?;
+                let rev = |k: &str| args.get(k).and_then(Value::as_i64).ok_or_else(|| ToolError(format!("`{k}` is required: the revision compareBranch reported. Nothing was changed.")));
+                let choices: BTreeMap<String, String> = args.get("resolutions").and_then(|r| serde_json::from_value(r.clone()).ok()).unwrap_or_default();
+                match db.apply_draft(design, str_arg(args, "draftId")?, rev("expectedMainRevision")?, rev("expectedDraftRevision")?, &resolutions(&choices))? {
+                    BranchApply::Applied { revision, version_id, .. } => Ok(json!({ "applied": true, "revision": revision, "versionId": version_id, "unresolved": [] })),
+                    BranchApply::Unresolved { unresolved, conflicts } => Ok(json!({ "applied": false, "unresolved": unresolved, "conflicts": conflicts })),
+                }
+            }
+            "getWebScreenshot" => {
+                let design = str_arg(args, "designId")?;
+                let draft = opt_str(args, "draftId");
+                let (document, revision) = load(db, design, draft)?;
+                let root = opt_str(args, "rootId");
+                let shot = shoot(db, document, args, ImageFormat::Png)?;
+                let meta = json!({
+                    "mimeType": "image/png", "width": shot.width, "height": shot.height, "revision": revision,
+                    "target": { "designId": design, "draftId": draft, "rootId": root }, "skippedImages": [],
+                    "openUrl": app_url(design),
+                });
+                Ok(json!({ CONTENT_KEY: [
+                    { "type": "image", "data": crate::base64_encode(&shot.bytes), "mimeType": "image/png" },
+                    { "type": "text", "text": meta.to_string() },
+                ] }))
+            }
+            "searchIcons" => {
+                let library = match opt_str(args, "library") {
+                    Some(l) => Some(sheet_icons::Library::parse(l).ok_or_else(|| ToolError(format!("`library` must be hugeicons or lucide, not \"{l}\"."))) ?),
+                    None => None,
+                };
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 100) as usize;
+                let found = sheet_icons::search(args.get("query").and_then(Value::as_str).unwrap_or(""), library, limit);
+                Ok(Value::Array(found.into_iter().map(|m| json!({ "library": m.library.id(), "name": m.name })).collect()))
+            }
+            "insertIcon" => self.insert_icon(args),
+            "insertSvg" => self.insert_svg(args),
+            "listVariables" => {
+                let (doc, revision) = load(db, str_arg(args, "designId")?, opt_str(args, "draftId"))?;
+                Ok(json!({ "revision": revision, "variables": doc.variables(), "modes": modes_json(&doc) }))
+            }
+            "setVariables" => self.set_variables(args),
+            "styleIcon" => {
+                let design = str_arg(args, "designId")?;
+                let draft = opt_str(args, "draftId");
+                let node = str_arg(args, "nodeId")?;
+                let (doc, read_at) = load(db, design, draft)?;
+                if !sheet_icons::is_icon(doc.nodes.get(node)) {
+                    return Err(ToolError(format!("Node \"{node}\" is not an icon. Pass the nodeId insertIcon returned; nothing was changed.")));
+                }
+                let style = sheet_icons::Style {
+                    color: opt_str(args, "color").map(str::to_owned),
+                    size: args.get("size").and_then(Value::as_f64),
+                    stroke_width: args.get("strokeWidth").and_then(Value::as_f64),
+                };
+                let op = sheet_icons::style_operation(node, &style).ok_or_else(|| ToolError("Pass at least one of color, size or strokeWidth. Nothing was changed.".into()))?;
+                let (revision, changed) = apply_ops(db, design, draft, read_at, "Style icon", vec![op], &self.agent.name)?;
+                Ok(json!({ "applied": true, "revision": revision, "changedNodeIds": changed }))
+            }
+            "listShaders" => Ok(Value::Array(
+                sheet_shaders::all().iter().map(|s| json!({ "name": s.name, "label": s.label, "description": s.description, "params": s.param_specs_json() })).collect(),
+            )),
+            "insertShader" => self.insert_shader(args),
+            "styleShader" => {
+                let design = str_arg(args, "designId")?;
+                let draft = opt_str(args, "draftId");
+                let node = str_arg(args, "nodeId")?;
+                let (doc, read_at) = load(db, design, draft)?;
+                if !sheet_shaders::is_shader(doc.nodes.get(node)) {
+                    return Err(ToolError(format!("Node \"{node}\" is not a shader. Pass the nodeId insertShader returned; nothing was changed.")));
+                }
+                let size = |k: &str| args.get(k).and_then(Value::as_f64).filter(|v| *v > 0.0 && *v <= 8192.0);
+                let op = sheet_shaders::patch_operation(doc.nodes.get(node), args.get("params"), size("width"), size("height"))
+                    .ok_or_else(|| ToolError("Pass at least one of params, width or height. Nothing was changed.".into()))?;
+                let (revision, changed) = apply_ops(db, design, draft, read_at, "Style shader", vec![op], &self.agent.name)?;
+                Ok(json!({ "applied": true, "revision": revision, "changedNodeIds": changed }))
+            }
+            "writeHtml" => self.write_html(args),
+            "writeCode" => self.write_code(args),
+            "getSelection" => self.get_selection(args),
+            "getTreeSummary" => self.get_tree_summary(args),
+            "getComputedStyles" => self.get_computed_styles(args),
+            "setText" => self.set_text(args),
+            "listComponents" => self.list_components(args),
+            "exportCode" => self.export_code(args),
+            _ => Err(ToolError(format!("There is no tool called `{name}`; tools/list names every tool."))),
+        }
+    }
+
+    fn apply_web_transaction(&self, args: &Value) -> Out {
+        let design = str_arg(args, "designId")?;
+        let draft = opt_str(args, "draftId");
+        let expected = args
+            .get("expectedRevision")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| ToolError("`expectedRevision` is required: the revision getWebDocument returned. Nothing was changed.".into()))?;
+        let tx: Transaction = serde_json::from_value(args.get("transaction").cloned().unwrap_or(Value::Null))
+            .map_err(|e| ToolError(format!("The transaction is not a valid WebTransaction ({e}); nothing was applied. Each operation needs a `type` such as node.insert, node.patch, node.move, node.delete, rule.insert or rule.patch.")))?;
+        if tx.operations.is_empty() || tx.operations.len() > 2_000 {
+            return Err(ToolError("A transaction carries 1 to 2000 operations; nothing was applied.".into()));
+        }
+        if args.get("dryRun").and_then(Value::as_bool) == Some(true) {
+            let (doc, revision) = load(self.db, design, draft)?;
+            let result = doc.apply(&tx)?;
+            let mut changed: Vec<String> = result.changed.into_iter().collect();
+            changed.sort();
+            return Ok(json!({ "applied": false, "dryRun": true, "valid": true, "checked": "syntax and document", "revision": revision, "changedNodeIds": changed }));
+        }
+        match apply_target(self.db, design, draft, expected, &tx, &self.agent.name)? {
+            Applied::Applied { revision, changed, document, .. } => {
+                let mut out = json!({ "applied": true, "revision": revision, "changedNodeIds": changed });
+                if args.get("verbose").and_then(Value::as_bool) == Some(true) {
+                    out["document"] = serde_json::to_value::<&Document>(&document).unwrap_or(Value::Null);
+                }
+                Ok(out)
+            }
+            Applied::Stale { revision } => Ok(json!({ "applied": false, "reason": "stale", "revision": revision })),
+            Applied::Duplicate { revision } => Ok(json!({ "applied": true, "duplicate": true, "revision": revision, "changedNodeIds": [] })),
+        }
+    }
+}
+
+/// Node ids a call names, for the presence cursor and clash notes.
+pub fn touched_nodes(name: &str, args: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if name == "applyWebTransaction"
+        && let Some(ops) = args.pointer("/transaction/operations").and_then(Value::as_array)
+    {
+        for op in ops.iter().take(64) {
+            if let Some(id) = op.get("id").and_then(Value::as_str) {
+                out.push(id.to_owned());
+            } else if let Some(id) = op.pointer("/node/id").and_then(Value::as_str) {
+                out.push(id.to_owned());
+            }
+        }
+    } else if name == "writeHtml" || name == "writeCode" {
+        out.extend(["replaceId", "parentId"].iter().filter_map(|k| args.get(*k).and_then(Value::as_str).map(str::to_owned)));
+    } else if let Some(id) = args.get("nodeId").and_then(Value::as_str) {
+        out.push(id.to_owned());
+    }
+    out
+}
+
+/// Whether `n` is an element (used by callers that place things under it).
+pub fn is_element(doc: &Document, id: &str) -> bool {
+    matches!(doc.nodes.get(id), Some(Node::Element(_)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iso_dates() {
+        assert_eq!(iso(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(iso(1_793_292_219_437), "2026-10-29T16:43:39.437Z");
+    }
+}

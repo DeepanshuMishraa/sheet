@@ -1,0 +1,265 @@
+//! Component props in the inspector: an instance's values, and turning parts of a component
+//! into props (a text, a slot, a visibility toggle, a variant) as code components have them.
+
+use std::collections::BTreeMap;
+
+use rune::TextEdit;
+use sheet_db::Db;
+use sheet_model::components::{data_attribute, prop_name_from};
+use sheet_model::ops::{NodePatch, RulePatch};
+use sheet_model::{Component, Instance, Node, NodeId, Operation, Override, PropDef, PropKind, PropValue, StyleRule, Transaction};
+
+use crate::editor::Editor;
+
+/// A field open in the instance inspector.
+pub enum PropEdit {
+    /// The value of a text or attribute prop of one instance.
+    Value { instance: String, prop: String, field: TextEdit },
+    /// A new variant prop, typed as `size: sm, md, lg`.
+    NewVariant { component: String, field: TextEdit },
+}
+
+impl PropEdit {
+    pub fn field_mut(&mut self) -> &mut TextEdit {
+        match self {
+            PropEdit::Value { field, .. } | PropEdit::NewVariant { field, .. } => field,
+        }
+    }
+}
+
+/// The selection inside an instance: its record, the template node it mirrors, the component.
+pub struct Bound {
+    pub instance: Instance,
+    pub template: NodeId,
+    pub component: Component,
+}
+
+/// Placement belongs to the instance, never to a variant's look.
+const PLACEMENT: [&str; 6] = ["position", "left", "top", "right", "bottom", "z-index"];
+
+/// The attribute that marks a component's root, so its stylesheet rules match its copies.
+const MARK: &str = "data-component";
+
+impl Editor {
+    pub fn bound_selection(&self) -> Option<Bound> {
+        let id = self.selected.as_deref()?;
+        let b = self.doc.bound_index().get(id).cloned()?;
+        let instance = self.doc.instances.get(&b.instance)?.clone();
+        let component = self.doc.components.get(&instance.component_id)?.clone();
+        Some(Bound { instance, template: b.template, component })
+    }
+
+    /// The value an instance shows for prop `name`: its own, else the template's.
+    pub fn prop_value(&self, instance: &Instance, component: &Component, name: &str) -> PropValue {
+        if let Some(v) = instance.props.get(name) {
+            return v.clone();
+        }
+        match component.prop(name).map(|p| &p.kind) {
+            Some(PropKind::Text { target }) => match self.doc.nodes.get(target) {
+                Some(Node::Text(t)) => PropValue::Text(t.text.clone()),
+                _ => PropValue::Text(String::new()),
+            },
+            Some(PropKind::Attribute { target, attribute }) => PropValue::Text(self.doc.element(target).and_then(|e| e.attributes.get(attribute)).cloned().unwrap_or_default()),
+            Some(PropKind::Variant { default, .. }) => PropValue::Text(default.clone()),
+            Some(PropKind::Boolean { default, .. }) => PropValue::Bool(*default),
+            Some(PropKind::Slot { .. }) | None => PropValue::Text(String::new()),
+        }
+    }
+
+    pub fn set_prop(&mut self, db: &Db, instance: &str, name: &str, value: Option<PropValue>) {
+        let label = format!("Set {name}");
+        self.transact(db, Transaction::new(label, vec![Operation::InstanceSetProps { instance_id: instance.to_owned(), props: BTreeMap::from([(name.to_owned(), value)]) }]));
+    }
+
+    pub fn start_prop_value(&mut self, instance: &str, prop: &str) {
+        let Some(inst) = self.doc.instances.get(instance).cloned() else { return };
+        let Some(component) = self.doc.components.get(&inst.component_id).cloned() else { return };
+        let current = match self.prop_value(&inst, &component, prop) {
+            PropValue::Text(s) => s,
+            PropValue::Bool(b) => b.to_string(),
+        };
+        self.prop_edit = Some(PropEdit::Value { instance: instance.to_owned(), prop: prop.to_owned(), field: TextEdit::new(current) });
+    }
+
+    pub fn start_new_variant(&mut self, component: &str) {
+        self.prop_edit = Some(PropEdit::NewVariant { component: component.to_owned(), field: TextEdit::new("") });
+    }
+
+    pub fn commit_prop_edit(&mut self, db: &Db) {
+        match self.prop_edit.take() {
+            Some(PropEdit::Value { instance, prop, field }) => self.set_prop(db, &instance, &prop, Some(PropValue::Text(field.text.clone()))),
+            Some(PropEdit::NewVariant { component, field }) => self.add_variant(db, &component, &field.text),
+            None => {}
+        }
+    }
+
+    /// Replaces component `c`'s props with `props` as one undo step; a refusal goes to the
+    /// status line.
+    fn set_component_props(&mut self, db: &Db, c: &Component, props: Vec<PropDef>, label: String) {
+        self.transact(db, Transaction::new(label, vec![Operation::ComponentSetProps { id: c.id.clone(), props }]));
+    }
+
+    fn with_prop(&mut self, db: &Db, c: &Component, def: PropDef) {
+        let label = format!("Add {} prop to {}", def.name, c.name);
+        let mut props = c.props.clone();
+        props.push(def);
+        self.set_component_props(db, c, props, label);
+    }
+
+    fn taken(c: &Component) -> Vec<&str> {
+        c.props.iter().map(|p| p.name.as_str()).collect()
+    }
+
+    /// The template text node the selection shows: itself, or an element's only text child.
+    fn template_text(&self, template: &str) -> Option<NodeId> {
+        match self.doc.nodes.get(template)? {
+            Node::Text(_) => Some(template.to_owned()),
+            Node::Element(_) => {
+                let index = self.doc.index();
+                let kids = index.children(template);
+                match kids {
+                    [only] if matches!(self.doc.nodes.get(only), Some(Node::Text(_))) => Some(only.clone()),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    pub fn can_expose_text(&self) -> bool {
+        self.bound_selection().is_some_and(|b| self.template_text(&b.template).is_some_and(|t| !b.component.props.iter().any(|p| matches!(&p.kind, PropKind::Text { target } if *target == t))))
+    }
+
+    /// Makes the selected text of an instance a text prop of its component.
+    pub fn expose_text(&mut self, db: &Db) {
+        let Some(b) = self.bound_selection() else { return };
+        let Some(target) = self.template_text(&b.template) else {
+            self.status = Some("Select a text layer of the instance to make its text a prop.".into());
+            return;
+        };
+        let label = match self.doc.nodes.get(&b.template) {
+            Some(Node::Element(e)) => e.attributes.get(sheet_model::NAME_ATTRIBUTE).cloned().unwrap_or_else(|| "label".into()),
+            _ => "label".into(),
+        };
+        let name = prop_name_from(&label, &Self::taken(&b.component));
+        self.with_prop(db, &b.component, PropDef { name, kind: PropKind::Text { target } });
+    }
+
+    /// Makes the selected element of an instance a slot: its children become each
+    /// instance's own layers.
+    pub fn make_slot(&mut self, db: &Db) {
+        let Some(b) = self.bound_selection() else { return };
+        if !matches!(self.doc.nodes.get(&b.template), Some(Node::Element(_))) {
+            self.status = Some("Only an element can be a slot. Select the box that should hold the instance's own layers.".into());
+            return;
+        }
+        let taken = Self::taken(&b.component);
+        let name = if b.component.slot_targets().next().is_none() && !taken.contains(&"children") { "children".to_owned() } else { prop_name_from(&self.doc.layer_name(&b.template), &taken) };
+        self.with_prop(db, &b.component, PropDef { name, kind: PropKind::Slot { target: b.template.clone() } });
+    }
+
+    /// A boolean prop that shows or hides the selected part of the component.
+    pub fn add_visibility(&mut self, db: &Db) {
+        let Some(b) = self.bound_selection() else { return };
+        if b.component.template_root_ids.contains(&b.template) || !matches!(self.doc.nodes.get(&b.template), Some(Node::Element(_))) {
+            self.status = Some("Select a part inside the instance (not its root) to give it a show/hide prop.".into());
+            return;
+        }
+        let name = prop_name_from(&format!("show {}", self.doc.layer_name(&b.template)), &Self::taken(&b.component));
+        self.with_prop(db, &b.component, PropDef { name, kind: PropKind::Boolean { default: true, target: Some(b.template.clone()) } });
+    }
+
+    /// Adds a variant prop from `spec`, `size: sm, md, lg` (the first option is the default).
+    pub fn add_variant(&mut self, db: &Db, component: &str, spec: &str) {
+        let Some(c) = self.doc.components.get(component).cloned() else { return };
+        let Some((name, options)) = spec.split_once(':') else {
+            self.status = Some("Type a variant as name: option, option (for example size: sm, md, lg). Nothing was added.".into());
+            return;
+        };
+        let options: Vec<String> = options.split(',').map(|o| o.trim().to_owned()).filter(|o| !o.is_empty()).collect();
+        let Some(default) = options.first().cloned() else {
+            self.status = Some("A variant needs at least one option after the colon. Nothing was added.".into());
+            return;
+        };
+        let name = name.trim().to_owned();
+        self.with_prop(db, &c, PropDef { name, kind: PropKind::Variant { options, default } });
+    }
+
+    pub fn remove_prop(&mut self, db: &Db, component: &str, name: &str) {
+        let Some(c) = self.doc.components.get(component).cloned() else { return };
+        let props = c.props.iter().filter(|p| p.name != name).cloned().collect();
+        self.set_component_props(db, &c, props, format!("Remove {name} prop from {}", c.name));
+    }
+
+    /// Moves the selected instance root's style overrides into component rules for its
+    /// current value of variant `prop`: `[data-component="…"][data-size="lg"] { … }`. Template
+    /// inline values of those properties move to a base rule so the variant can win.
+    pub fn save_variant_style(&mut self, db: &Db, prop: &str) {
+        let Some(b) = self.bound_selection() else { return };
+        let root_id = b.instance.root_id.clone();
+        if self.selected.as_deref() != Some(root_id.as_str()) {
+            self.status = Some("Select the instance itself to save its look as a variant.".into());
+            return;
+        }
+        let Some(sheet_id) = b.component.stylesheet_id.clone().filter(|s| self.doc.stylesheets.contains_key(s)) else {
+            self.status = Some(format!("\"{}\" has no stylesheet to hold variant styles. Recreate it from the Components panel.", b.component.name));
+            return;
+        };
+        let PropValue::Text(value) = self.prop_value(&b.instance, &b.component, prop) else { return };
+        let (attributes, styles) = match b.instance.overrides.get(&root_id) {
+            Some(Override::CustomProperties { properties }) => (BTreeMap::new(), properties.clone()),
+            Some(Override::Attributes { attributes, properties }) => (attributes.clone(), properties.clone()),
+            _ => (BTreeMap::new(), BTreeMap::new()),
+        };
+        let (look, keep): (BTreeMap<_, _>, BTreeMap<_, _>) = styles.into_iter().partition(|(k, v)| v.is_some() && !PLACEMENT.contains(&k.as_str()));
+        if look.is_empty() {
+            self.status = Some(format!("Restyle this instance first; its style changes become the {prop}={value} look."));
+            return;
+        }
+        let Some(template_root) = b.component.template_root_ids.first().and_then(|r| self.doc.element(r)).cloned() else { return };
+        let mark = template_root.attributes.get(MARK).cloned().unwrap_or_else(|| crate::editor::slug(&b.component.name));
+        let base_selector = format!("[{MARK}=\"{mark}\"]");
+        let variant_selector = format!("{base_selector}[{}=\"{value}\"]", data_attribute(prop));
+        let mut ops = Vec::new();
+        // The template root: marked, and without inline values the rules now set.
+        let moved: BTreeMap<String, String> = look.keys().filter_map(|k| template_root.styles.get(k).map(|v| (k.clone(), v.clone()))).collect();
+        let mut root_attrs = BTreeMap::new();
+        if !template_root.attributes.contains_key(MARK) {
+            root_attrs.insert(MARK.to_owned(), Some(mark.clone()));
+        }
+        if !root_attrs.is_empty() || !moved.is_empty() {
+            let styles = moved.keys().map(|k| (k.clone(), None)).collect();
+            ops.push(Operation::NodePatch { id: template_root.id.clone(), patch: NodePatch::Element { tag: None, attributes: root_attrs, styles } });
+        }
+        let sheet = &self.doc.stylesheets[&sheet_id];
+        let mut next_order = sheet.rules.values().map(|r| r.order).fold(0.0_f64, f64::max) + 1.0;
+        let mut upsert = |selector: &str, declarations: BTreeMap<String, String>, ops: &mut Vec<Operation>| {
+            if declarations.is_empty() {
+                return;
+            }
+            match sheet.rules.values().find(|r| r.selector == selector && r.conditions.is_empty()) {
+                Some(rule) => ops.push(Operation::RulePatch {
+                    stylesheet_id: sheet_id.clone(),
+                    id: rule.id.clone(),
+                    patch: RulePatch { declarations: Some(declarations.into_iter().map(|(k, v)| (k, Some(v))).collect()), ..Default::default() },
+                }),
+                None => {
+                    let rule = StyleRule { id: sheet_model::new_id("rule"), selector: selector.to_owned(), declarations, conditions: Vec::new(), order: next_order };
+                    next_order += 1.0;
+                    ops.push(Operation::RuleInsert { stylesheet_id: sheet_id.clone(), rule });
+                }
+            }
+        };
+        upsert(&base_selector, moved, &mut ops);
+        upsert(&variant_selector, look.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect(), &mut ops);
+        // The instance keeps only its placement.
+        let instance_id = b.instance.id.clone();
+        ops.push(if keep.is_empty() && attributes.is_empty() {
+            Operation::InstanceClearOverride { instance_id, id: root_id }
+        } else if attributes.is_empty() {
+            Operation::InstanceSetOverride { instance_id, id: root_id, value: Override::CustomProperties { properties: keep } }
+        } else {
+            Operation::InstanceSetOverride { instance_id, id: root_id, value: Override::Attributes { attributes, properties: keep } }
+        });
+        self.transact(db, Transaction::new(format!("Save {prop}={value} look"), ops));
+    }
+}
