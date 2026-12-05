@@ -29,4 +29,4 @@ rune-fx = { workspace = true }
 tooling = ["rune/tooling"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSHapticFeedback", "NSEvent"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSHapticFeedback"] }

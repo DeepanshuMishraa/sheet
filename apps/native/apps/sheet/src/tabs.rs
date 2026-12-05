@@ -32,7 +32,7 @@ fn design_tab(t: &Theme, app: &App, id: &str, name: &str, on: bool) -> El {
         Some(edit) => el_name_field(t, edit),
         None => label(name.to_owned(), ty::SM, if on { t.ink } else { t.muted_fg }).truncate().shrink().min_w(0.0),
     };
-    let close = row().key(format!("tab/close/{id}")).size(18.0, 18.0).radius(5.0).center().hover(t.hover).focusable(true).label("Close tab")
+    let close = row().key(format!("tab/close/{id}")).size(18.0, 18.0).radius(5.0).center().hover(t.hover).focusable(true).felt().label("Close tab")
         .child(icon("close", 10.0, if on { t.muted_fg } else { t.muted_fg.alpha(0.55) }))
         .on_press(move |s: &mut App| s.close_tab(&close_id));
     tab_shell(t, format!("tab/{id}"), on).pl(10.0).pr(5.0).min_w(72.0).max_w(196.0).shrink()

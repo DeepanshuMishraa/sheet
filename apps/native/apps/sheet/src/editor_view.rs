@@ -638,7 +638,7 @@ fn zoom_pill(t: &Theme, ed: &Editor) -> El {
             }
         }))
         .child(
-            row().key("zoom/menu").h(28.0).w(52.0).radius(6.0).center().hover(t.hover).focusable(true).motion(mo::HOVER)
+            row().key("zoom/menu").h(28.0).w(52.0).radius(6.0).center().hover(t.hover).focusable(true).felt().motion(mo::HOVER)
                 .label("Zoom")
                 .child(label(pct, ty::MONO_SM, t.ink))
                 .on_press(|s: &mut App| {

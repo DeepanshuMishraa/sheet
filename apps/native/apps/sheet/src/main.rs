@@ -64,6 +64,7 @@ pub struct App {
     /// Where agents reach Sheet, or why the server isn't running here.
     pub server: Result<std::net::SocketAddr, String>,
     last_home_poll: f64,
+    last_press_haptic: Option<f64>,
     pub screen: Screen,
     /// The file browser while a design is open, kept with its laid-out thumbnails so going
     /// back is instant and only changed files lay out again.
@@ -109,13 +110,16 @@ fn asset_source(path: std::path::PathBuf) -> sheet_render::AssetSource {
 
 impl App {
     fn init() -> App {
-        let path = sheet_db::default_path();
+        // Headless runs (snapshots, scripts) leave the port to the real app.
+        let headless = std::env::args().any(|a| matches!(a.as_str(), "--snap" | "--script" | "--tree" | "--list-scenes"));
+        Self::init_at(sheet_db::default_path(), headless)
+    }
+
+    fn init_at(path: std::path::PathBuf, headless: bool) -> App {
         let db = Db::open(&path).map_err(|e| e.to_string());
         let prefs = settings::Prefs::load();
         let images = sheet_render::Images::new(asset_source(path.clone()), true);
         let player = sheet_shaders::Player::spawn();
-        // Headless runs (snapshots, scripts) leave the port to the real app.
-        let headless = std::env::args().any(|a| matches!(a.as_str(), "--snap" | "--script" | "--tree" | "--list-scenes"));
         let mut home = Home::new(images.clone(), player.clone());
         match &db {
             Ok(db) => {
@@ -140,6 +144,7 @@ impl App {
             presence,
             server,
             last_home_poll: 0.0,
+            last_press_haptic: None,
             screen: Screen::Home(home),
             parked_home: None,
             menu: None,
@@ -409,7 +414,6 @@ impl App {
 /// Watches the store: an agent's write reloads the open design, and the file list follows
 /// new, renamed and removed designs.
 fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
-    widgets::play_due_haptics(tx);
     // The editor follows agents' writes closely; the file list only looks every two seconds,
     // so it wakes the app half as often.
     let every = if matches!(s.screen, Screen::Editor(_)) { 400 } else { 1000 };
@@ -511,6 +515,49 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         root = root.child(menu::view(&s.theme(cx), m));
     }
     root
+}
+
+#[cfg(test)]
+#[test]
+fn navigation_haptics_fire_on_pointer_down() {
+    let mut app = App::init_at(":memory:".into(), true);
+    let design = app.db.as_ref().expect("test database").create("Haptics test").expect("test design").id;
+    app.open(&design);
+    app.go_home();
+    let mut rt = rune::Runtime::new(app, view, (1100.0, 760.0), rune::Env::default());
+    rt.frame(0.0);
+
+    let controls = [
+        "home/archived",
+        "home/recent",
+        "settings",
+        "settings/nav/Agents",
+        "settings/close",
+        &format!("tab/{design}"),
+        "branch-menu",
+        "menu/item/1/branch:main",
+        "tab/home",
+        &format!("tab/close/{design}"),
+    ];
+    for (index, key) in controls.into_iter().enumerate() {
+        let clock = 0.5 + index as f64 * 0.5;
+        rt.frame(clock);
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing control {key}"));
+        rt.pointer_down(x, y);
+        rt.frame(clock + 0.016);
+        assert_eq!(rt.take_haptics(), [rune::Haptic::Selection], "{key} on down");
+        rt.pointer_up(x, y);
+        rt.frame(clock + 0.032);
+        assert!(rt.take_haptics().is_empty(), "{key} on up");
+    }
+
+    rt.frame(6.0);
+    rt.update(|_, tx| tx.focus("settings", true));
+    rt.frame(6.016);
+    rt.key(KeyEvent { key: Key::Text(" ".into()), mods: rune::Mods::default() });
+    rt.frame(6.1);
+    assert!(rt.take_haptics().is_empty(), "keyboard navigation");
+    assert!(rt.state.settings.is_some(), "keyboard activation opened Settings");
 }
 
 fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {

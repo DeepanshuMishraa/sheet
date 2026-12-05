@@ -238,7 +238,7 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
 
     // Search opens the ⌘K palette: a glass capsule in the titlebar.
     let search = chrome_glass(t, row().key("search").w(SEARCH_W).h(30.0).pl(10.0).pr(6.0).radius(10.0).continuous_corners().items_center().gap(8.0))
-        .hover(t.hover).focusable(true).motion(mo::HOVER).label("Search files")
+        .hover(t.hover).focusable(true).felt().motion(mo::HOVER).label("Search files")
         .child(crate::icons::icon("search", 14.0, t.muted_fg))
         .child(label("Search files", ty::SM, t.muted_fg).grow(1.0))
         .child(crate::widgets::kbd(t, "⌘K"))

@@ -78,91 +78,25 @@ pub fn chrome_glass(t: &Theme, e: El) -> El {
         .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 3.0, spread: 0.0, color: Color::BLACK.alpha(if t.dark { 0.25 } else { 0.04 }), inset: false })
 }
 
-/// A haptic under the finger when a control is pressed. Rune's passive `on_any_press` sees
-/// every press in the window; the control plays only when the press lands inside it. With tap
-/// to click, macOS sends the click after the finger has left the trackpad, so only a physical
-/// press is felt.
+/// Requests a selection tick on primary pointer-down without consuming the press.
 pub trait Felt {
     fn felt(self) -> Self;
 }
 
 impl Felt for El {
     fn felt(self) -> Self {
-        self.on_any_press(|_: &mut App, button: rune::PointerButton, p: rune::PointerEvent, tx: &mut Tx| {
+        self.on_any_press(|app: &mut App, button: rune::PointerButton, p: rune::PointerEvent, tx: &mut Tx| {
+            tx.live_only();
             if button == rune::PointerButton::Primary && p.x >= 0.0 && p.y >= 0.0 && p.x <= p.w && p.y <= p.h {
-                press_tick(tx);
+                // Overlapping controls can observe the same press in the same input frame.
+                let now = tx.clock();
+                if app.last_press_haptic != Some(now) {
+                    app.last_press_haptic = Some(now);
+                    tick(tx);
+                }
             }
         })
     }
-}
-
-/// The haptic for pressing a control. On macOS a pattern played while the trackpad is clicking
-/// down, or as it clicks back up, is swallowed by its own click, so this one waits for the
-/// release: the press wakes the app, and [`play_due_haptics`], run from the app's poll on the
-/// main thread (AppKit ignores haptics asked for from other threads), watches the button and
-/// plays a beat after it comes up, while the finger still rests on the pad. Nested controls
-/// that all saw the press play it once.
-pub fn press_tick(tx: &mut Tx) {
-    #[cfg(target_os = "macos")]
-    {
-        PRESS.with(|p| {
-            if p.get().is_none() {
-                p.set(Some(Press::Held(std::time::Instant::now())));
-            }
-        });
-        tx.wake_after(WATCH);
-    }
-    #[cfg(not(target_os = "macos"))]
-    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
-}
-
-/// A press haptic waiting to play.
-#[cfg(target_os = "macos")]
-#[derive(Clone, Copy)]
-enum Press {
-    /// The button went down at this instant and is still held.
-    Held(std::time::Instant),
-    /// The button came up; play at this instant.
-    Due(std::time::Instant),
-}
-
-/// How often a held press checks the button.
-#[cfg(target_os = "macos")]
-const WATCH: std::time::Duration = std::time::Duration::from_millis(8);
-
-#[cfg(target_os = "macos")]
-thread_local! {
-    static PRESS: std::cell::Cell<Option<Press>> = const { std::cell::Cell::new(None) };
-}
-
-/// Plays a queued press haptic once it is due, or asks to be woken to look again. A press
-/// held longer than a second is a hold or a drag, which has haptics of its own, so it plays
-/// nothing. Called from the app's poll.
-pub fn play_due_haptics(tx: &mut Tx) {
-    #[cfg(target_os = "macos")]
-    PRESS.with(|p| {
-        const AFTER_RELEASE: std::time::Duration = std::time::Duration::from_millis(24);
-        let now = std::time::Instant::now();
-        match p.get() {
-            None => {}
-            Some(Press::Held(down)) if now.duration_since(down) > std::time::Duration::from_secs(1) => p.set(None),
-            Some(Press::Held(_)) => {
-                if objc2_app_kit::NSEvent::pressedMouseButtons() & 1 == 0 {
-                    p.set(Some(Press::Due(now + AFTER_RELEASE)));
-                    tx.wake_after(AFTER_RELEASE);
-                } else {
-                    tx.wake_after(WATCH);
-                }
-            }
-            Some(Press::Due(at)) if now >= at => {
-                p.set(None);
-                play(objc2_app_kit::NSHapticFeedbackPattern::Generic);
-            }
-            Some(Press::Due(at)) => tx.wake_after(at - now),
-        }
-    });
-    #[cfg(not(target_os = "macos"))]
-    let _ = tx;
 }
 
 /// A light haptic tick for a choice that changed (a tab, a segment, a tool, a slider step).
@@ -180,11 +114,10 @@ pub fn bump(tx: &mut Tx) {
     haptic(tx, rune::Haptic::Impact(rune::ImpactStrength::Medium));
 }
 
-/// Plays `h` on the trackpad. On macOS it goes straight to `NSHapticFeedbackManager`: Rune
-/// queues `Tx::haptic` until after the frame presents and its macOS present path discards the
-/// queue, so a press that redraws never felt anything. Other desktops have no haptics.
+/// Play through AppKit because Rune's macOS software renderer discards queued haptics.
+/// Headless tests record the request in Rune's queue instead of hitting the trackpad.
 fn haptic(tx: &mut Tx, h: rune::Haptic) {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(test)))]
     {
         use objc2_app_kit::NSHapticFeedbackPattern;
         let _ = tx;
@@ -195,11 +128,11 @@ fn haptic(tx: &mut Tx, h: rune::Haptic) {
         };
         play(pattern);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(not(target_os = "macos"), test))]
     tx.haptic(h);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 fn play(pattern: objc2_app_kit::NSHapticFeedbackPattern) {
     use objc2_app_kit::{NSHapticFeedbackManager, NSHapticFeedbackPerformanceTime, NSHapticFeedbackPerformer};
     NSHapticFeedbackManager::defaultPerformer().performFeedbackPattern_performanceTime(pattern, NSHapticFeedbackPerformanceTime::Now);
