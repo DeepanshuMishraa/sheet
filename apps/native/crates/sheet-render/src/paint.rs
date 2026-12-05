@@ -9,7 +9,7 @@ use sheet_css::style::{BorderStyle, ComputedStyle, Position, TextAlign};
 use sheet_layout::{Content, LaidBox, Layout, TextRun};
 use sheet_model::Document;
 
-use crate::text_host::{color, spans, style};
+use crate::text_host::{color, span_boxes, spans, style};
 
 pub struct Paint<'a> {
     pub layout: &'a Layout,
@@ -403,7 +403,7 @@ fn text_el(run: &TextRun, w: f32, h: f32, tint: Option<Color>) -> El {
         }
     }
     let ink = tint.map_or_else(|| color(run.base.color), |tint| tint.alpha(tint.a * run.base.color.a));
-    let mut t = rich(run.text.clone(), sp).font(style(run)).color(ink).w(w + 0.5).h(h);
+    let mut t = rich(run.text.clone(), sp).font(style(run)).color(ink).w(w + 0.5).h(h).span_boxes(span_boxes(run));
     t = match run.align {
         TextAlign::Center => t.align(Align::Center),
         TextAlign::End => t.align(Align::End),

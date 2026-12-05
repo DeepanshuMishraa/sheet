@@ -759,7 +759,7 @@ fn selection(t: &Theme, ed: &Editor, id: String) -> El {
     if !text && !svg {
         body = body.child(border(t, ed));
     }
-    body = body.child(shadow(t, ed, text, svg)).child(effects(t, ed)).child(css(t, ed));
+    body = body.child(shadow(t, ed, text, svg)).child(effects(t, ed)).child(motion(t, ed)).child(css(t, ed));
     body
 }
 
@@ -1111,6 +1111,35 @@ fn blending(t: &Theme, ed: &Editor) -> El {
         });
     });
     section(t, "Blending", true, None, Some(s))
+}
+
+/// A field with a small caption above it.
+fn captioned(t: &Theme, caption: &str, field: El) -> El {
+    col().grow(1.0).min_w(0.0).gap(4.0).child(label(caption.to_owned(), ty::XS, t.muted_fg)).child(field)
+}
+
+/// Transition and animation: each shorthand's first layer as fields. Other layers and keywords
+/// the fields don't show stay in the CSS as they were.
+fn motion(t: &Theme, ed: &Editor) -> El {
+    let transition = ed.style("transition").is_some();
+    let animation = ed.style("animation").is_some();
+    let present = transition || animation;
+    let toggle = add_remove(t, "motion", present, styles(&[("transition", "all 200ms ease")]), &["transition", "animation"], "Motion");
+    if !present {
+        return section(t, "Motion", false, Some(toggle), None);
+    }
+    let pair = |a: El, b: El| row().w_full().gap(6.0).child(a).child(b);
+    let q = |name: &'static str, hint: &str| quick(t, ed, name, Prefix::None, hint);
+    let sub = |title: &str| label(title.to_owned(), TextStyle { size: 11.0, weight: 600.0, ..ty::MEDIUM }, t.ink.alpha(0.8));
+    let body = col().w_full().gap(8.0)
+        .child(sub("Transition"))
+        .child(pair(captioned(t, "Property", q("transition/property", "all")), captioned(t, "Easing", q("transition/easing", "ease"))))
+        .child(pair(captioned(t, "Duration", q("transition/duration", "0ms")), captioned(t, "Delay", q("transition/delay", "0ms"))))
+        .child(sub("Animation").mt(4.0))
+        .child(pair(captioned(t, "Keyframes", q("animation/name", "none")), captioned(t, "Repeat", q("animation/iterations", "1"))))
+        .child(pair(captioned(t, "Duration", q("animation/duration", "0ms")), captioned(t, "Easing", q("animation/easing", "ease"))))
+        .child(pair(captioned(t, "Delay", q("animation/delay", "0ms")), el().grow(1.0)));
+    section(t, "Motion", true, Some(toggle), Some(body))
 }
 
 /// One effect: a function inside `filter` or `backdrop-filter`, driven by a slider.

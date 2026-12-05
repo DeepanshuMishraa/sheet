@@ -16,6 +16,7 @@ mod editor_view;
 mod home;
 mod icons;
 mod menu;
+mod motion;
 mod inspector;
 mod palette;
 mod tabs;

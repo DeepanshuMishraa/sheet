@@ -140,8 +140,12 @@ impl<'a> Builder<'a> {
             }
             Source::Element { .. } if self.tag(i) == "br" => b.line_break(),
             Source::Element { .. } => {
+                let start = b.open_box();
                 for c in self.flat_children(i) {
                     self.push_inline(b, c);
+                }
+                if let Some(boxed) = crate::text::InlineBox::from_style(self.style(i)) {
+                    b.close_box(start, boxed, self.st.nodes[i].node_id());
                 }
             }
             Source::Scope => {}

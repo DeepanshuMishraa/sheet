@@ -8,6 +8,7 @@
 
 pub mod cascade;
 pub mod color;
+pub mod container;
 pub mod length;
 pub mod paint;
 pub mod selector;
@@ -17,6 +18,7 @@ pub mod tokens;
 
 pub use cascade::{Env, Source, Styled, StyledTree};
 pub use color::Rgba;
+pub use container::{Container, ContainerSizes};
 pub use length::Length;
 pub use style::ComputedStyle;
 

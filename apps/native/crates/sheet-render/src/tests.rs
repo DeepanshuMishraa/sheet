@@ -231,3 +231,58 @@ fn relaying_out_one_free_root_matches_a_full_layout() {
         assert!(relayout_root(&before, &Some("p".into()), no_images(), &styled2, &layout2, &flow).is_none());
     }
 }
+
+#[test]
+fn container_queries_resize_children_from_their_containers_laid_out_width() {
+    let json = r##"{
+      "model":"web","schemaVersion":3,"id":"d","name":"Doc",
+      "nodes":{
+        "wide":{"kind":"element","id":"wide","parentId":null,"order":1,"namespace":"html","tag":"div","attributes":{"class":"wrap"},"styles":{"width":"600px","padding":"0 50px"}},
+        "a":{"kind":"element","id":"a","parentId":"wide","order":1,"namespace":"html","tag":"div","attributes":{"class":"item"},"styles":{"height":"10px"}},
+        "narrow":{"kind":"element","id":"narrow","parentId":null,"order":2,"namespace":"html","tag":"div","attributes":{"class":"wrap"},"styles":{"width":"300px"}},
+        "b":{"kind":"element","id":"b","parentId":"narrow","order":1,"namespace":"html","tag":"div","attributes":{"class":"item"},"styles":{"height":"10px"}}
+      },
+      "roots":["wide","narrow"],
+      "stylesheets":{"s":{"id":"s","name":"Main","order":1,"ruleOrder":["r1","r2","r3"],"rules":{
+        "r1":{"id":"r1","selector":".wrap","declarations":{"container-type":"inline-size","box-sizing":"border-box"},"conditions":[],"order":1},
+        "r2":{"id":"r2","selector":".item","declarations":{"width":"100px"},"conditions":[],"order":2},
+        "r3":{"id":"r3","selector":".item","declarations":{"width":"250px"},"conditions":[{"kind":"container","query":"(width >= 500px)"}],"order":3}
+      }}},
+      "stylesheetOrder":["s"],"components":{},"instances":{},"metadata":{"createdAt":0,"updatedAt":0}
+    }"##;
+    let d = match Document::parse(json) {
+        Ok(d) => d,
+        Err(e) => panic!("{e}"),
+    };
+    let (_, layout) = lay_out_in(&d, &None, (1440.0, 900.0), no_images());
+    let width = |id: &str| layout.by_node.get(id).map(|&b| layout.boxes[b].rect[2]);
+    assert_eq!(width("a"), Some(250.0), "600px less 100px of padding leaves a 500px content box, which matches");
+    assert_eq!(width("b"), Some(100.0), "a 300px container keeps the base width");
+}
+
+#[test]
+fn an_inline_elements_horizontal_padding_takes_room_in_its_line() {
+    let page = |pad: &str| {
+        let json = format!(r##"{{
+          "model":"web","schemaVersion":3,"id":"d","name":"Doc",
+          "nodes":{{
+            "p":{{"kind":"element","id":"p","parentId":null,"order":1,"namespace":"html","tag":"div","attributes":{{}},"styles":{{"position":"absolute","left":"0px","top":"0px"}}}},
+            "t1":{{"kind":"text","id":"t1","parentId":"p","order":1,"text":"Status "}},
+            "chip":{{"kind":"element","id":"chip","parentId":"p","order":2,"namespace":"html","tag":"span","attributes":{{}},"styles":{{"padding":"2px {pad}","border-radius":"999px","background":"#eeeeee"}}}},
+            "t2":{{"kind":"text","id":"t2","parentId":"chip","order":1,"text":"Live"}}
+          }},
+          "roots":["p"],"stylesheets":{{}},"stylesheetOrder":[],"components":{{}},"instances":{{}},
+          "metadata":{{"createdAt":0,"updatedAt":0}}
+        }}"##);
+        match Document::parse(&json) {
+            Ok(d) => d,
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let width = |d: &Document| {
+        let (_, layout) = lay_out(d, &None, no_images());
+        layout.by_node.get("p").map(|&b| layout.boxes[b].rect[2]).unwrap_or_default()
+    };
+    let (tight, padded) = (width(&page("0px")), width(&page("10px")));
+    assert!((padded - tight - 20.0).abs() < 1.0, "10px each side adds 20px: {tight} then {padded}");
+}

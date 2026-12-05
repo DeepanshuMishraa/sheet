@@ -40,8 +40,9 @@ should show live shaders: their frames come from a thread on the wall clock.
 
 The canvas is drawn by `crates/sheet-render/src/paint.rs`: every laid-out box becomes a Rune element
 with fills, per-side borders, radii, shadows, gradients (tiled when `background-size` asks),
-opacity layers, clipping, transforms, blur, inline SVG as vector shapes, rich text, and live
-shader frames.
+opacity layers, clipping, transforms, blur, inline SVG as vector shapes, rich text with padded
+inline boxes (badges, chips), and live shader frames. `@container` rules apply after a first
+layout measures each query container.
 
 ## What the app does
 
@@ -51,10 +52,8 @@ per click; moving and resizing (eight handles, Shift keeps the ratio); the frame
 inspector and on-canvas text editing; copy, paste, duplicate, group, restack; components and
 instances; images and the Assets tab; Icons and Shaders tabs; branches with conflict-by-conflict
 review; undo and redo through inverses; comments, history and export panels; hand-off links;
-settings (appearance, accents, agents, shortcuts, updates); agents editing live over MCP with
-avatars.
+settings (appearance, accents, agents, shortcuts, updates); motion fields in the inspector for
+`transition` and `animation`; agents editing live over MCP with avatars.
 
 MCP: 45 tools over HTTP and stdio.
 
-Not yet: HTML paste import, motion (transitions and animations) editing in the inspector,
-container queries, `display: inline` boxes with padding inside text.

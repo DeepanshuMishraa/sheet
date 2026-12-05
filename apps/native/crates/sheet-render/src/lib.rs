@@ -27,10 +27,32 @@ pub fn lay_out(doc: &Document, page: &PageId, images: &Images) -> (StyledTree, L
 pub fn lay_out_in(doc: &Document, page: &PageId, size: (f32, f32), images: &Images) -> (StyledTree, Layout) {
     fonts::register();
     let roots = doc.visible_roots(page);
-    let styled = StyledTree::build(doc, &roots, Env { viewport: size });
     let natural = |src: &str| images.get(src).map(|(_, s)| s);
     let mut host = RuneHost { images: &natural };
-    let layout = sheet_layout::layout(&styled, size, &mut host);
+    style_and_lay_out(doc, &roots, size, &mut host)
+}
+
+/// The cascade and layout of `roots`. With `@container` rules, the first layout measures each
+/// query container and a second cascade and layout apply the rules that match; a container's
+/// own size does not depend on what those rules change inside it, so one round settles.
+fn style_and_lay_out(doc: &Document, roots: &[String], size: (f32, f32), host: &mut dyn sheet_layout::Host) -> (StyledTree, Layout) {
+    let env = Env { viewport: size };
+    let styled = StyledTree::build(doc, roots, env);
+    let layout = sheet_layout::layout(&styled, size, host);
+    if !styled.container_queries {
+        return (styled, layout);
+    }
+    let sizes = styled.container_sizes(|id| {
+        let b = layout.boxes.get(*layout.by_node.get(id)?)?;
+        let s = &styled.nodes[b.styled].style;
+        let [_, _, w, h] = b.rect;
+        let pad = |l: &sheet_css::Length| l.resolve(w).unwrap_or(0.0);
+        let inner_w = w - s.border.left.width - s.border.right.width - pad(&s.padding.left) - pad(&s.padding.right);
+        let inner_h = h - s.border.top.width - s.border.bottom.width - pad(&s.padding.top) - pad(&s.padding.bottom);
+        Some((inner_w.max(0.0), inner_h.max(0.0)))
+    });
+    let styled = StyledTree::build_in(doc, roots, env, &sizes);
+    let layout = sheet_layout::layout(&styled, size, host);
     (styled, layout)
 }
 
@@ -54,10 +76,9 @@ pub fn relayout_root(doc: &Document, page: &PageId, images: &Images, styled: &St
         return None;
     }
     let size = page_box(doc, page);
-    let one_styled = StyledTree::build(doc, &[root.to_owned()], Env { viewport: size });
     let natural = |src: &str| images.get(src).map(|(_, s)| s);
     let mut host = RuneHost { images: &natural };
-    let one = sheet_layout::layout(&one_styled, size, &mut host);
+    let (one_styled, one) = style_and_lay_out(doc, &[root.to_owned()], size, &mut host);
     let new_box = *one.by_node.get(root)?;
 
     // Styled nodes 1.. of the new tree go after the old ones; its scope (0) is the old scope.

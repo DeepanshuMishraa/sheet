@@ -149,3 +149,44 @@ fn tailwind_variants_breakpoints_dark_mode_and_preflight_cascade() {
     let dark_p = ps.iter().find(|p| d.nodes.get(p.as_str()).and_then(|n| n.parent_id()).is_some_and(|parent| parent != card)).cloned().unwrap_or_default();
     assert_eq!(style(&wide, &dark_p).background_color.to_hex(), "#000000", "dark: follows data-theme");
 }
+
+#[test]
+fn container_rules_apply_from_the_nearest_container_once_it_is_measured() {
+    let json = r##"{
+      "model":"web","schemaVersion":3,"id":"d","name":"Doc",
+      "nodes":{
+        "wide":{"kind":"element","id":"wide","parentId":null,"order":1,"namespace":"html","tag":"div","attributes":{"class":"wrap"},"styles":{}},
+        "a":{"kind":"element","id":"a","parentId":"wide","order":1,"namespace":"html","tag":"p","attributes":{"class":"item"},"styles":{}},
+        "narrow":{"kind":"element","id":"narrow","parentId":null,"order":2,"namespace":"html","tag":"div","attributes":{"class":"wrap"},"styles":{}},
+        "b":{"kind":"element","id":"b","parentId":"narrow","order":1,"namespace":"html","tag":"p","attributes":{"class":"item"},"styles":{}},
+        "loose":{"kind":"element","id":"loose","parentId":null,"order":3,"namespace":"html","tag":"p","attributes":{"class":"item"},"styles":{}}
+      },
+      "roots":["wide","narrow","loose"],
+      "stylesheets":{"s":{"id":"s","name":"Main","order":1,"ruleOrder":["r1","r2","r3"],"rules":{
+        "r1":{"id":"r1","selector":".wrap","declarations":{"container":"card / inline-size"},"conditions":[],"order":1},
+        "r2":{"id":"r2","selector":".item","declarations":{"color":"red"},"conditions":[{"kind":"container","query":"(min-width: 400px)"}],"order":2},
+        "r3":{"id":"r3","selector":".item","declarations":{"font-size":"30px"},"conditions":[{"kind":"container","query":"nav (min-width: 1px)"}],"order":3}
+      }}},
+      "stylesheetOrder":["s"],"components":{},"instances":{},"metadata":{"createdAt":0,"updatedAt":0}
+    }"##;
+    let d = match Document::parse(json) {
+        Ok(d) => d,
+        Err(e) => panic!("{e}"),
+    };
+    let env = Env { viewport: (1440.0, 900.0) };
+    let first = StyledTree::build(&d, &d.roots, env);
+    assert!(first.container_queries);
+    let red = |t: &StyledTree, id: &str| t.nodes[t.by_id[id]].style.color == Rgba::rgb8(255, 0, 0);
+    assert!(!red(&first, "a"), "unmeasured containers apply no @container rule");
+    let sizes = first.container_sizes(|id| match id {
+        "wide" => Some((600.0, 100.0)),
+        "narrow" => Some((300.0, 100.0)),
+        _ => None,
+    });
+    assert_eq!(sizes.len(), 2, "only the containers are measured");
+    let second = StyledTree::build_in(&d, &d.roots, env, &sizes);
+    assert!(red(&second, "a"), "a 600px container passes (min-width: 400px)");
+    assert!(!red(&second, "b"), "a 300px container does not");
+    assert!(!red(&second, "loose"), "outside any container, nothing applies");
+    assert_ne!(second.nodes[second.by_id["a"]].style.font_size, 30.0, "a query for `nav` skips containers named `card`");
+}

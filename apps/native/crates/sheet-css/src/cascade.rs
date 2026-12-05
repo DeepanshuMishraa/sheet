@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use sheet_model::{Condition, Document, Node, NodeId};
 
+use crate::container::{Container, ContainerQuery, ContainerSizes};
 use crate::selector::{Element, Selector, Specificity, matches, parse_list};
 use crate::shorthand::expand;
 use crate::style::{ComputedStyle, compute};
@@ -28,6 +29,8 @@ pub struct Styled {
     /// The custom properties (without `--`) this node's winning declarations name in
     /// `var()`, sorted; empty for most nodes, so it costs no allocation.
     pub uses: Vec<Rc<str>>,
+    /// Set when this box is a query container (`container-type: inline-size` or `size`).
+    pub container: Option<Container>,
 }
 
 /// The variable names `var(--name…)` references in `value`, without `--`.
@@ -63,11 +66,27 @@ impl Styled {
 pub struct StyledTree {
     pub nodes: Vec<Styled>,
     pub by_id: HashMap<NodeId, usize>,
+    /// Whether any `@container` rule could apply, so a caller knows to measure the
+    /// containers and style again (`build_in`).
+    pub container_queries: bool,
+}
+
+impl StyledTree {
+    /// The containers that `@container` rules query, by node id, sized from `content_box`
+    /// (a node's laid-out content box). Empty when the sheets have no container rules.
+    pub fn container_sizes(&self, mut content_box: impl FnMut(&str) -> Option<(f32, f32)>) -> ContainerSizes {
+        if !self.container_queries {
+            return ContainerSizes::new();
+        }
+        self.nodes.iter().filter(|n| n.container.is_some()).filter_map(|n| n.node_id().and_then(|id| content_box(id).map(|s| (id.to_owned(), s)))).collect()
+    }
 }
 
 struct CompiledRule {
     selectors: Vec<Selector>,
     declarations: Vec<(String, String, bool)>,
+    /// `@container` conditions; each must hold against the nearest container that answers it.
+    containers: Vec<ContainerQuery>,
 }
 
 /// Stylesheets parsed once per document revision.
@@ -84,6 +103,22 @@ fn split_important(v: &str) -> (String, bool) {
         return (t[..i].trim().to_owned(), true);
     }
     (t.to_owned(), false)
+}
+
+/// Whether `query` holds for node `i`: tested against its nearest ancestor container that
+/// answers the query's name, at the size an earlier layout measured. No such container, or
+/// no measurement yet, means the rule does not apply.
+fn container_holds(query: &ContainerQuery, nodes: &[Styled], parent: &[Option<usize>], i: usize, sizes: &ContainerSizes) -> bool {
+    let mut at = parent.get(i).copied().flatten();
+    while let Some(p) = at {
+        if let Some(c) = nodes.get(p).and_then(|n| n.container.as_ref())
+            && c.answers(query.name.as_deref())
+        {
+            return nodes[p].node_id().and_then(|id| sizes.get(id)).is_some_and(|&size| query.matches(size, c.axes));
+        }
+        at = parent.get(p).copied().flatten();
+    }
+    false
 }
 
 /// `(min-width: 600px)` and friends against the page box.
@@ -138,13 +173,16 @@ impl Sheets {
             for rule in sheet.ordered_rules() {
                 let applies = rule.conditions.iter().all(|c| match c {
                     Condition::Media { query } => media_matches(query, viewport, false),
-                    Condition::Supports { .. } => true,
-                    // Container queries need the laid-out container; the canvas draws their base styles.
-                    Condition::Container { .. } => false,
+                    // Container conditions are tested per element, against its container.
+                    Condition::Supports { .. } | Condition::Container { .. } => true,
                 });
                 if !applies {
                     continue;
                 }
+                let containers = rule.conditions.iter().filter_map(|c| match c {
+                    Condition::Container { query } => Some(ContainerQuery::parse(query)),
+                    _ => None,
+                }).collect();
                 let Some(selectors) = parse_list(&rule.selector) else { continue };
                 let declarations = rule
                     .declarations
@@ -154,7 +192,7 @@ impl Sheets {
                         (k.trim().to_ascii_lowercase_keep_custom(), v, imp)
                     })
                     .collect();
-                rules.push(CompiledRule { selectors, declarations });
+                rules.push(CompiledRule { selectors, declarations, containers });
             }
         }
         Sheets { rules }
@@ -273,8 +311,15 @@ pub struct Env {
 
 impl StyledTree {
     /// Styles `roots` (one page's top-level nodes) under the document scope.
+    /// No `@container` rule applies here; see [`StyledTree::build_in`].
     pub fn build(doc: &Document, roots: &[NodeId], env: Env) -> StyledTree {
-        Self::build_inner(doc, roots, env, None)
+        Self::build_inner(doc, roots, env, &ContainerSizes::new(), None)
+    }
+
+    /// [`StyledTree::build`] with the containers measured by a layout of an earlier pass, so
+    /// `@container` rules apply where their container's size matches.
+    pub fn build_in(doc: &Document, roots: &[NodeId], env: Env, sizes: &ContainerSizes) -> StyledTree {
+        Self::build_inner(doc, roots, env, sizes, None)
     }
 
     /// CSS overrides for declarations that change when a subtree is reparented.
@@ -314,13 +359,13 @@ impl StyledTree {
     /// before units are resolved).
     pub fn matched_declarations(doc: &Document, page: &sheet_model::PageId, env: Env, ids: &HashSet<NodeId>) -> HashMap<NodeId, BTreeMap<String, String>> {
         let mut declarations = HashMap::new();
-        Self::build_inner(doc, &doc.visible_roots(page), env, Some(("", ids, &mut declarations)));
+        Self::build_inner(doc, &doc.visible_roots(page), env, &ContainerSizes::new(), Some(("", ids, &mut declarations)));
         declarations
     }
 
     fn subtree_declarations(doc: &Document, page: &sheet_model::PageId, env: Env, root: &str, ids: &HashSet<NodeId>) -> HashMap<NodeId, BTreeMap<String, String>> {
         let mut declarations = HashMap::new();
-        Self::build_inner(doc, &doc.visible_roots(page), env, Some((root, ids, &mut declarations)));
+        Self::build_inner(doc, &doc.visible_roots(page), env, &ContainerSizes::new(), Some((root, ids, &mut declarations)));
         declarations
     }
 
@@ -328,9 +373,11 @@ impl StyledTree {
         doc: &Document,
         roots: &[NodeId],
         env: Env,
+        sizes: &ContainerSizes,
         mut capture: Option<(&str, &HashSet<NodeId>, &mut HashMap<NodeId, BTreeMap<String, String>>)>,
     ) -> StyledTree {
         let sheets = Sheets::compile(doc, env.viewport);
+        let container_queries = sheets.rules.iter().any(|r| !r.containers.is_empty());
         let index = doc.index();
 
         // Flatten: scope first, then depth-first in document order.
@@ -390,7 +437,7 @@ impl StyledTree {
             let (node, parent) = order[i];
             let parent_style = parent.map(|p| nodes[p].style.clone()).unwrap_or_else(ComputedStyle::root);
             let parent_vars = parent.map(|p| vars[p].clone()).unwrap_or_default();
-            let (source, attributes, style, own_vars, uses) = match node {
+            let (source, attributes, style, own_vars, uses, container) = match node {
                 None | Some(Node::Element(_)) => {
                     let el = El { shape: &shape, i };
                     // (important, origin, specificity, order) → later wins.
@@ -407,6 +454,9 @@ impl StyledTree {
                         }
                     }
                     for rule in &sheets.rules {
+                        if !rule.containers.iter().all(|q| container_holds(q, &nodes, &shape.parent, i, sizes)) {
+                            continue;
+                        }
                         let best = rule.selectors.iter().filter(|s| matches(s, el)).map(|s| s.specificity).max();
                         if let Some(spec) = best {
                             for (k, v, imp) in &rule.declarations {
@@ -480,6 +530,7 @@ impl StyledTree {
                         }
                     }
                     let mut style = compute(&declared, &parent_style, rem, env.viewport);
+                    let container = node.and_then(|_| Container::from_declared(&declared));
                     let (source, attributes) = match node {
                         Some(Node::Element(e)) => {
                             ua_defaults(&e.tag, &declared, &mut style);
@@ -504,12 +555,12 @@ impl StyledTree {
                             (Source::Scope, BTreeMap::new())
                         }
                     };
-                    (source, attributes, style, own_vars, uses)
+                    (source, attributes, style, own_vars, uses, container)
                 }
                 Some(Node::Text(t)) => {
                     let mut style = parent_style.inherit();
                     style.display = crate::style::Display::Inline;
-                    (Source::Text { id: t.id.clone(), text: t.text.clone() }, BTreeMap::new(), style, parent_vars.clone(), Vec::new())
+                    (Source::Text { id: t.id.clone(), text: t.text.clone() }, BTreeMap::new(), style, parent_vars.clone(), Vec::new(), None)
                 }
             };
             if let Some(id) = match &source {
@@ -519,9 +570,9 @@ impl StyledTree {
                 by_id.insert(id, i);
             }
             vars.push(own_vars);
-            nodes.push(Styled { source, parent, children: children_of[i].clone(), style, attributes, uses });
+            nodes.push(Styled { source, parent, children: children_of[i].clone(), style, attributes, uses, container });
         }
-        StyledTree { nodes, by_id }
+        StyledTree { nodes, by_id, container_queries }
     }
 }
 

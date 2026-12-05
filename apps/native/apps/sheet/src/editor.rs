@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 use rune::{Live, TextEdit};
+use crate::motion::Motion;
 use sheet_css::StyledTree;
 use sheet_db::branches::{Draft, Status};
 use sheet_db::{Db, DesignSummary};
@@ -405,6 +406,8 @@ pub enum FieldKind {
     FillHex,
     /// The fill's opacity as a percentage.
     FillAlpha,
+    /// One part (by index) of the first layer of `transition` or `animation`.
+    Motion(crate::motion::Motion, usize),
 }
 
 /// The inspector's structured fields. Real CSS names, except the synthetic `rotation`,
@@ -430,12 +433,21 @@ pub const QUICK: &[(&str, FieldKind)] = &[
     ("letter-spacing", FieldKind::Length),
     ("padding", FieldKind::Length),
     ("gap", FieldKind::Length),
+    ("transition/property", FieldKind::Motion(Motion::Transition, 0)),
+    ("transition/duration", FieldKind::Motion(Motion::Transition, 1)),
+    ("transition/easing", FieldKind::Motion(Motion::Transition, 2)),
+    ("transition/delay", FieldKind::Motion(Motion::Transition, 3)),
+    ("animation/name", FieldKind::Motion(Motion::Animation, 0)),
+    ("animation/duration", FieldKind::Motion(Motion::Animation, 1)),
+    ("animation/easing", FieldKind::Motion(Motion::Animation, 2)),
+    ("animation/iterations", FieldKind::Motion(Motion::Animation, 3)),
+    ("animation/delay", FieldKind::Motion(Motion::Animation, 4)),
 ];
 
 /// The styles the structured fields stand for, which the CSS list leaves out.
 pub fn covered(css: &str) -> bool {
-    css != "filter" && QUICK.iter().any(|(k, kind)| *k == css && !matches!(kind, FieldKind::Rotation | FieldKind::FillHex | FieldKind::FillAlpha))
-        || matches!(css, "transform" | "background" | "color" | "position")
+    css != "filter" && QUICK.iter().any(|(k, kind)| *k == css && !matches!(kind, FieldKind::Rotation | FieldKind::FillHex | FieldKind::FillAlpha | FieldKind::Motion(..)))
+        || matches!(css, "transform" | "background" | "color" | "position" | "transition" | "animation")
 }
 
 /// What a drag on empty canvas does.
@@ -1456,6 +1468,7 @@ impl Editor {
                 FieldKind::Percent => style.and_then(|o| o.trim().parse::<f32>().ok()).map(|o| format!("{}", (o * 100.0).round())).unwrap_or_default(),
                 FieldKind::FillHex => fill.as_ref().map(|p| p.hex.clone()).unwrap_or_default(),
                 FieldKind::FillAlpha => fill.as_ref().map(|p| p.alpha.to_string()).unwrap_or_default(),
+                FieldKind::Motion(m, i) => e.styles.get(m.property()).and_then(|v| m.parse(v).parts.get(i).cloned()).unwrap_or_default(),
             }
         };
         self.quick = QUICK.iter().map(|&(k, kind)| {
@@ -2397,6 +2410,7 @@ impl Editor {
         let (prop, css): (String, Option<String>) = match kind {
             FieldKind::Length => (name.to_owned(), some(crate::props::length(&value))),
             FieldKind::Raw => (name.to_owned(), some(value)),
+            FieldKind::Motion(m, i) => (m.property().to_owned(), m.with_part(self.style(m.property()).unwrap_or(""), i, &value)),
             FieldKind::Rotation => {
                 let Ok(deg) = value.trim_end_matches('°').trim().parse::<f32>().or_else(|e| if value.is_empty() { Ok(0.0) } else { Err(e) }) else {
                     self.status = Some(format!("Rotation takes a number of degrees, not \u{201c}{value}\u{201d}. The layer was not rotated."));
@@ -4321,6 +4335,34 @@ mod tests {
         ed.commit_quick(&db, "fill");
         assert!(ed.status.as_deref().is_some_and(|s| s.contains("not a hex colour")));
         assert_eq!(style(&ed, &id, "background").as_deref(), Some("rgba(255, 0, 0, 0.5)"), "a bad value changes nothing");
+    }
+
+    #[test]
+    fn motion_fields_edit_one_part_of_the_transition_and_animation_shorthands() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 100.0, 100.0, "F");
+        let id = ed.selected.clone().unwrap_or_default();
+        ed.set_style(&db, "transition", Some("opacity 200ms ease-out".into()));
+        let field = |ed: &Editor, name: &str| ed.quick.iter().find(|f| f.name == name).map(|f| f.edit.text.clone());
+        assert_eq!(field(&ed, "transition/easing").as_deref(), Some("ease-out"), "fields show the shorthand's parts");
+        let set = |ed: &mut Editor, name: &str, v: &str| {
+            if let Some(f) = ed.quick.iter_mut().find(|f| f.name == name) {
+                f.edit = rune::TextEdit::new(v);
+            }
+        };
+        set(&mut ed, "transition/duration", "350");
+        ed.commit_quick(&db, "transition/duration");
+        assert_eq!(style(&ed, &id, "transition").as_deref(), Some("opacity 350ms ease-out"));
+        set(&mut ed, "animation/name", "pulse");
+        ed.commit_quick(&db, "animation/name");
+        set(&mut ed, "animation/iterations", "infinite");
+        ed.commit_quick(&db, "animation/iterations");
+        assert_eq!(style(&ed, &id, "animation").as_deref(), Some("pulse infinite"));
+        set(&mut ed, "animation/name", "");
+        ed.commit_quick(&db, "animation/name");
+        set(&mut ed, "animation/iterations", "");
+        ed.commit_quick(&db, "animation/iterations");
+        assert_eq!(style(&ed, &id, "animation"), None, "clearing every field removes the animation");
     }
 
     #[test]
