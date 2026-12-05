@@ -1,7 +1,8 @@
 //! Selectors: parsing, specificity and matching against the styled tree.
 //!
-//! The document is static in the canvas, so dynamic pseudo-classes (`:hover`, `:focus`, …)
-//! never match here; motion's visual states own those looks. `:root`, `html` and `body` mean
+//! The document is static in the canvas, so dynamic pseudo-classes (`:focus`, …) never match
+//! here. `:hover` matches only when the cascade is asked for one node's hover look (the
+//! inspector's transition preview). `:root`, `html` and `body` mean
 //! the document scope, as the TS renderer rewrites them to `:scope`.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -31,6 +32,8 @@ pub enum Pseudo {
     Not(Vec<Selector>),
     Is(Vec<Selector>),
     Where(Vec<Selector>),
+    /// `:hover`: the hovered element and its ancestors, when the cascade names one.
+    Hover,
     Never,
 }
 
@@ -69,6 +72,10 @@ pub trait Element: Copy {
     fn next_sibling(&self) -> Option<Self>;
     fn is_scope(&self) -> bool;
     fn has_children(&self) -> bool;
+    /// Whether the pointer is over this element (or a descendant). A still canvas has none.
+    fn hovered(&self) -> bool {
+        false
+    }
 }
 
 pub fn parse_list(s: &str) -> Option<Vec<Selector>> {
@@ -334,10 +341,11 @@ fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<Pseudo> {
         ("where", Some(a)) => Pseudo::Where(parse_list(a)?),
         // Dynamic and form states: false in a still document.
         (
-            "hover" | "active" | "focus" | "focus-visible" | "focus-within" | "visited" | "target" | "checked"
+            "active" | "focus" | "focus-visible" | "focus-within" | "visited" | "target" | "checked"
             | "disabled" | "invalid" | "placeholder-shown" | "has",
             _,
         ) => Pseudo::Never,
+        ("hover", None) => Pseudo::Hover,
         ("link" | "any-link", None) => Pseudo::Is(parse_list("a[href]")?),
         // An empty list matches everything (see `pseudo_matches`).
         ("enabled" | "valid", None) => Pseudo::Where(Vec::new()),
@@ -418,6 +426,7 @@ fn pseudo_matches<E: Element>(p: &Pseudo, e: E) -> bool {
         Pseudo::NthChild { a, b, from_end } => nth_matches(*a, *b, position(e, *from_end, false)),
         Pseudo::Not(list) => !list.iter().any(|s| matches(s, e)),
         Pseudo::Is(list) | Pseudo::Where(list) => list.is_empty() || list.iter().any(|s| matches(s, e)),
+        Pseudo::Hover => e.hovered(),
         Pseudo::Never => false,
     }
 }

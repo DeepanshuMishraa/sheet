@@ -170,6 +170,7 @@ fn prelude(c: &Condition) -> String {
         Condition::Media { query } => format!("@media {query}"),
         Condition::Container { query } => format!("@container {query}"),
         Condition::Supports { query } => format!("@supports {query}"),
+        Condition::Keyframes { name } => format!("@keyframes {name}"),
     }
 }
 

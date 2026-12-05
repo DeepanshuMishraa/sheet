@@ -175,6 +175,8 @@ impl Sheets {
                     Condition::Media { query } => media_matches(query, viewport, false),
                     // Container conditions are tested per element, against its container.
                     Condition::Supports { .. } | Condition::Container { .. } => true,
+                    // Keyframe blocks style no element; motion previews read them.
+                    Condition::Keyframes { .. } => false,
                 });
                 if !applies {
                     continue;
@@ -265,6 +267,8 @@ struct Shape<'a> {
     prev: Vec<Option<usize>>,
     next: Vec<Option<usize>>,
     has_children: Vec<bool>,
+    /// The hovered node and its ancestors, for `:hover`.
+    hovered: Vec<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -301,6 +305,9 @@ impl Element for El<'_, '_> {
     fn has_children(&self) -> bool {
         self.shape.has_children[self.i]
     }
+    fn hovered(&self) -> bool {
+        self.shape.hovered[self.i]
+    }
 }
 
 /// Inputs that change what the cascade yields.
@@ -313,13 +320,13 @@ impl StyledTree {
     /// Styles `roots` (one page's top-level nodes) under the document scope.
     /// No `@container` rule applies here; see [`StyledTree::build_in`].
     pub fn build(doc: &Document, roots: &[NodeId], env: Env) -> StyledTree {
-        Self::build_inner(doc, roots, env, &ContainerSizes::new(), None)
+        Self::build_inner(doc, roots, env, &ContainerSizes::new(), None, None)
     }
 
     /// [`StyledTree::build`] with the containers measured by a layout of an earlier pass, so
     /// `@container` rules apply where their container's size matches.
     pub fn build_in(doc: &Document, roots: &[NodeId], env: Env, sizes: &ContainerSizes) -> StyledTree {
-        Self::build_inner(doc, roots, env, sizes, None)
+        Self::build_inner(doc, roots, env, sizes, None, None)
     }
 
     /// CSS overrides for declarations that change when a subtree is reparented.
@@ -359,13 +366,25 @@ impl StyledTree {
     /// before units are resolved).
     pub fn matched_declarations(doc: &Document, page: &sheet_model::PageId, env: Env, ids: &HashSet<NodeId>) -> HashMap<NodeId, BTreeMap<String, String>> {
         let mut declarations = HashMap::new();
-        Self::build_inner(doc, &doc.visible_roots(page), env, &ContainerSizes::new(), Some(("", ids, &mut declarations)));
+        Self::build_inner(doc, &doc.visible_roots(page), env, &ContainerSizes::new(), None, Some(("", ids, &mut declarations)));
         declarations
+    }
+
+    /// The declarations that win for `id` at rest and while the pointer is over it, so a
+    /// preview can play a transition between the two.
+    pub fn hover_declarations(doc: &Document, page: &sheet_model::PageId, env: Env, id: &str) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+        let ids = HashSet::from([id.to_owned()]);
+        let roots = doc.visible_roots(page);
+        let mut rest = HashMap::new();
+        let mut hovered = HashMap::new();
+        Self::build_inner(doc, &roots, env, &ContainerSizes::new(), None, Some(("", &ids, &mut rest)));
+        Self::build_inner(doc, &roots, env, &ContainerSizes::new(), Some(id), Some(("", &ids, &mut hovered)));
+        (rest.remove(id).unwrap_or_default(), hovered.remove(id).unwrap_or_default())
     }
 
     fn subtree_declarations(doc: &Document, page: &sheet_model::PageId, env: Env, root: &str, ids: &HashSet<NodeId>) -> HashMap<NodeId, BTreeMap<String, String>> {
         let mut declarations = HashMap::new();
-        Self::build_inner(doc, &doc.visible_roots(page), env, &ContainerSizes::new(), Some((root, ids, &mut declarations)));
+        Self::build_inner(doc, &doc.visible_roots(page), env, &ContainerSizes::new(), None, Some((root, ids, &mut declarations)));
         declarations
     }
 
@@ -374,6 +393,7 @@ impl StyledTree {
         roots: &[NodeId],
         env: Env,
         sizes: &ContainerSizes,
+        hover: Option<&str>,
         mut capture: Option<(&str, &HashSet<NodeId>, &mut HashMap<NodeId, BTreeMap<String, String>>)>,
     ) -> StyledTree {
         let sheets = Sheets::compile(doc, env.viewport);
@@ -406,6 +426,7 @@ impl StyledTree {
             prev: vec![None; n],
             next: vec![None; n],
             has_children: vec![false; n],
+            hovered: vec![false; n],
         };
         for (node, parent) in &order {
             match node {
@@ -419,6 +440,12 @@ impl StyledTree {
                 }
             }
             shape.parent.push(*parent);
+        }
+        // `:hover` holds for the hovered node and every box it sits in.
+        let mut at = hover.and_then(|h| order.iter().position(|(node, _)| node.is_some_and(|n| n.id() == h)));
+        while let Some(i) = at {
+            shape.hovered[i] = true;
+            at = shape.parent[i];
         }
         for (i, kids) in children_of.iter().enumerate() {
             shape.has_children[i] = !kids.is_empty();

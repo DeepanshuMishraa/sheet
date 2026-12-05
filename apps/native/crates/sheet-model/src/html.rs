@@ -369,6 +369,7 @@ fn rules_in(s: &str, conditions: &[Condition], out: &mut Vec<(String, BTreeMap<S
                 "media" => Some(Condition::Media { query: query.to_owned() }),
                 "container" => Some(Condition::Container { query: query.to_owned() }),
                 "supports" => Some(Condition::Supports { query: query.to_owned() }),
+                "keyframes" | "-webkit-keyframes" if !query.is_empty() => Some(Condition::Keyframes { name: query.to_owned() }),
                 _ => None,
             };
             match cond {

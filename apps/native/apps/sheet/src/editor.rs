@@ -270,6 +270,8 @@ pub struct Editor {
     pub css_open: bool,
     /// A numeric field being scrubbed (its label dragged): the field and its value at the press.
     pub scrub: Option<(String, f32)>,
+    /// The selection's motion playing on the canvas, previewed each frame and never saved.
+    pub playing: Option<crate::playback::Playback>,
     /// Whether the commit dialog is open.
     pub committing: bool,
     /// Whether New design made this design in this session: left empty, it is discarded
@@ -433,14 +435,10 @@ pub const QUICK: &[(&str, FieldKind)] = &[
     ("letter-spacing", FieldKind::Length),
     ("padding", FieldKind::Length),
     ("gap", FieldKind::Length),
-    ("transition/property", FieldKind::Motion(Motion::Transition, 0)),
+    // Motion's times; its other parts are picked from menus.
     ("transition/duration", FieldKind::Motion(Motion::Transition, 1)),
-    ("transition/easing", FieldKind::Motion(Motion::Transition, 2)),
     ("transition/delay", FieldKind::Motion(Motion::Transition, 3)),
-    ("animation/name", FieldKind::Motion(Motion::Animation, 0)),
     ("animation/duration", FieldKind::Motion(Motion::Animation, 1)),
-    ("animation/easing", FieldKind::Motion(Motion::Animation, 2)),
-    ("animation/iterations", FieldKind::Motion(Motion::Animation, 3)),
     ("animation/delay", FieldKind::Motion(Motion::Animation, 4)),
 ];
 
@@ -647,6 +645,7 @@ impl Editor {
             components_resize: None,
             css_open: false,
             scrub: None,
+            playing: None,
             committing: false,
             created_here: false,
             head: None,
@@ -1468,7 +1467,10 @@ impl Editor {
                 FieldKind::Percent => style.and_then(|o| o.trim().parse::<f32>().ok()).map(|o| format!("{}", (o * 100.0).round())).unwrap_or_default(),
                 FieldKind::FillHex => fill.as_ref().map(|p| p.hex.clone()).unwrap_or_default(),
                 FieldKind::FillAlpha => fill.as_ref().map(|p| p.alpha.to_string()).unwrap_or_default(),
-                FieldKind::Motion(m, i) => e.styles.get(m.property()).and_then(|v| m.parse(v).parts.get(i).cloned()).unwrap_or_default(),
+                FieldKind::Motion(m, i) => {
+                    let part = e.styles.get(m.property()).and_then(|v| m.parse(v).parts.get(i).cloned()).unwrap_or_default();
+                    if m.is_time(i) { crate::motion::as_ms(&part) } else { part }
+                }
             }
         };
         self.quick = QUICK.iter().map(|&(k, kind)| {
@@ -1541,6 +1543,90 @@ impl Editor {
         } else {
             self.transact(db, Transaction::new(label, operations));
         }
+    }
+
+    /// Plays the selection's motion on the canvas from `clock`, or says why there is none.
+    pub fn play_motion(&mut self, clock: f64) {
+        self.stop_motion();
+        let Some(id) = self.style_target() else { return };
+        let Some(element) = self.doc.element(&id) else { return };
+        let styles = element.styles.clone();
+        let env = sheet_css::Env { viewport: sheet_render::page_box(&self.doc, &self.page) };
+        let (rest, hover) = StyledTree::hover_declarations(&self.doc, &self.page, env, &id);
+        match crate::playback::Playback::new(&self.doc, &id, &styles, rest, hover, clock) {
+            Ok(play) => self.playing = Some(play),
+            Err(silent) => self.status = Some(silent.message()),
+        }
+    }
+
+    /// Stops a playback and puts the layer back as it was.
+    pub fn stop_motion(&mut self) {
+        if self.playing.take().is_some() && let Gesture::Styling { base, .. } = std::mem::replace(&mut self.gesture, Gesture::Idle) {
+            self.doc = base;
+            self.relayout();
+        }
+    }
+
+    /// Shows the playback's frame at `clock`; false once nothing is playing. A playback stops
+    /// when its layer is no longer selected or another edit takes over.
+    pub fn step_motion(&mut self, clock: f64) -> bool {
+        let Some(play) = &self.playing else { return false };
+        let ours = match &self.gesture {
+            Gesture::Idle => true,
+            Gesture::Styling { id, .. } => *id == play.id,
+            _ => false,
+        };
+        if !ours || self.style_target().as_deref() != Some(play.id.as_str()) {
+            self.stop_motion();
+            return true;
+        }
+        match play.styles_at(clock) {
+            Some(styles) => {
+                self.preview_styles(styles);
+                true
+            }
+            None => {
+                self.stop_motion();
+                true
+            }
+        }
+    }
+
+    /// Gives the selection a preset animation: writes its `@keyframes` when the design has none
+    /// by that name, and sets `animation`, keeping any duration or easing already chosen.
+    pub fn apply_animation_preset(&mut self, db: &Db, preset: &crate::motion::Preset) {
+        let Some(id) = self.style_target() else { return };
+        let mut ops = Vec::new();
+        if !crate::playback::has_keyframes(&self.doc, preset.name) {
+            let sheet_id = match self.doc.ordered_stylesheets().first() {
+                Some(sheet) => sheet.id.clone(),
+                None => {
+                    let sheet = sheet_model::StyleSheet { id: sheet_model::new_id("sheet"), name: "Motion".into(), order: 0.0, rules: Default::default(), rule_order: Vec::new() };
+                    let id = sheet.id.clone();
+                    ops.push(Operation::StylesheetInsert { stylesheet: sheet });
+                    id
+                }
+            };
+            let mut order = self.doc.stylesheets.get(&sheet_id).map_or(0.0, |s| s.rules.values().map(|r| r.order).fold(0.0_f64, f64::max)) + 1.0;
+            for (selector, decls) in preset.frames {
+                let declarations = decls.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+                let rule = sheet_model::StyleRule { id: sheet_model::new_id("rule"), selector: (*selector).to_owned(), declarations, conditions: vec![sheet_model::Condition::Keyframes { name: preset.name.to_owned() }], order };
+                order += 1.0;
+                ops.push(Operation::RuleInsert { stylesheet_id: sheet_id.clone(), rule });
+            }
+        }
+        let current = self.style("animation").unwrap_or("").to_owned();
+        let mut layer = Motion::Animation.parse(&current);
+        let defaults = Motion::Animation.parse(&format!("{} {}", preset.name, preset.timing));
+        for (i, part) in layer.parts.iter_mut().enumerate() {
+            if i == 0 || part.is_empty() {
+                part.clone_from(&defaults.parts[i]);
+            }
+        }
+        let value = Motion::Animation.join(&layer);
+        let Some(op) = style_operation(&self.doc, &id, BTreeMap::from([("animation".to_owned(), value)])) else { return };
+        ops.push(op);
+        self.transact(db, Transaction::new(format!("Animate: {}", preset.title), ops));
     }
 
     /// Whether dragging `id` moves it: a box positioned by `left`/`top`.
@@ -2454,7 +2540,11 @@ impl Editor {
 
     /// Whether field `name` holds a number a drag on its label can scrub.
     pub fn scrubs(name: &str) -> bool {
-        QUICK.iter().any(|(k, kind)| *k == name && matches!(kind, FieldKind::Length | FieldKind::Rotation | FieldKind::Percent | FieldKind::FillAlpha))
+        QUICK.iter().any(|(k, kind)| *k == name && match kind {
+            FieldKind::Length | FieldKind::Rotation | FieldKind::Percent | FieldKind::FillAlpha => true,
+            FieldKind::Motion(m, i) => m.is_time(*i),
+            _ => false,
+        })
     }
 
     /// Starts a scrub on field `name`: its value now is what it holds, else what the layout
@@ -2475,7 +2565,9 @@ impl Editor {
     pub fn scrub_to(&mut self, delta: f32) {
         let Some((name, start)) = self.scrub.clone() else { return };
         let Some(&(_, kind)) = QUICK.iter().find(|(k, _)| *k == name) else { return };
-        let mut v = (start + delta).round();
+        // Times move 10ms per point (100ms with Shift), so a short drag spans a useful range.
+        let step = if matches!(kind, FieldKind::Motion(..)) { 10.0 } else { 1.0 };
+        let mut v = (start + delta * step).round();
         if matches!(kind, FieldKind::Percent | FieldKind::FillAlpha) {
             v = v.clamp(0.0, 100.0);
         } else if !matches!(name.as_str(), "left" | "top" | "rotation" | "letter-spacing") {
@@ -2502,6 +2594,7 @@ impl Editor {
             }
             FieldKind::Rotation => ("transform".to_owned(), crate::props::with_rotation(self.style("transform"), v)),
             FieldKind::Percent => (name.clone(), (v < 100.0).then(|| format!("{}", v / 100.0))),
+            FieldKind::Motion(m, i) => (m.property().to_owned(), m.with_part(self.style(m.property()).unwrap_or(""), i, &text)),
             _ => (name.clone(), Some(crate::props::length(&text))),
         };
         self.preview_styles(BTreeMap::from([(prop, css)]));
@@ -4338,31 +4431,46 @@ mod tests {
     }
 
     #[test]
-    fn motion_fields_edit_one_part_of_the_transition_and_animation_shorthands() {
+    fn motion_times_show_as_milliseconds_scrub_in_tens_and_keep_the_rest_of_the_shorthand() {
         let (db, mut ed) = editor();
         ed.add_frame(&db, 100.0, 100.0, "F");
         let id = ed.selected.clone().unwrap_or_default();
-        ed.set_style(&db, "transition", Some("opacity 200ms ease-out".into()));
+        ed.set_style(&db, "transition", Some("opacity 0.2s ease-out".into()));
         let field = |ed: &Editor, name: &str| ed.quick.iter().find(|f| f.name == name).map(|f| f.edit.text.clone());
-        assert_eq!(field(&ed, "transition/easing").as_deref(), Some("ease-out"), "fields show the shorthand's parts");
-        let set = |ed: &mut Editor, name: &str, v: &str| {
-            if let Some(f) = ed.quick.iter_mut().find(|f| f.name == name) {
-                f.edit = rune::TextEdit::new(v);
-            }
-        };
-        set(&mut ed, "transition/duration", "350");
-        ed.commit_quick(&db, "transition/duration");
-        assert_eq!(style(&ed, &id, "transition").as_deref(), Some("opacity 350ms ease-out"));
-        set(&mut ed, "animation/name", "pulse");
-        ed.commit_quick(&db, "animation/name");
-        set(&mut ed, "animation/iterations", "infinite");
-        ed.commit_quick(&db, "animation/iterations");
-        assert_eq!(style(&ed, &id, "animation").as_deref(), Some("pulse infinite"));
-        set(&mut ed, "animation/name", "");
-        ed.commit_quick(&db, "animation/name");
-        set(&mut ed, "animation/iterations", "");
-        ed.commit_quick(&db, "animation/iterations");
-        assert_eq!(style(&ed, &id, "animation"), None, "clearing every field removes the animation");
+        assert_eq!(field(&ed, "transition/duration").as_deref(), Some("200"), "0.2s reads as 200 ms");
+        ed.begin_scrub("transition/duration");
+        ed.scrub_to(15.0);
+        ed.end_scrub(&db, false);
+        assert_eq!(style(&ed, &id, "transition").as_deref(), Some("opacity 350ms ease-out"), "15 points is 150ms");
+        if let Some(f) = ed.quick.iter_mut().find(|f| f.name == "transition/delay") {
+            f.edit = rune::TextEdit::new("40");
+        }
+        ed.commit_quick(&db, "transition/delay");
+        assert_eq!(style(&ed, &id, "transition").as_deref(), Some("opacity 350ms ease-out 40ms"));
+    }
+
+    #[test]
+    fn an_animation_preset_writes_its_keyframes_once_and_plays_on_the_canvas_then_puts_the_layer_back() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 100.0, 100.0, "F");
+        let id = ed.selected.clone().unwrap_or_default();
+        let Some(fade) = crate::motion::PRESETS.iter().find(|p| p.name == "fade-in") else { panic!("a fade preset") };
+        ed.apply_animation_preset(&db, fade);
+        assert_eq!(style(&ed, &id, "animation").as_deref(), Some("fade-in 400ms ease-out"));
+        ed.apply_animation_preset(&db, fade);
+        let blocks = ed.doc.stylesheets.values().flat_map(|s| s.rules.values()).filter(|r| !r.conditions.is_empty()).count();
+        assert_eq!(blocks, 2, "from and to, written once");
+        assert!(ed.doc.to_css().contains("@keyframes fade-in{from{opacity:0"), "the keyframes export: {}", ed.doc.to_css());
+
+        ed.play_motion(0.0);
+        assert!(ed.playing.is_some());
+        assert!(ed.step_motion(0.2));
+        let mid: f32 = style(&ed, &id, "opacity").and_then(|o| o.parse().ok()).unwrap_or(-1.0);
+        assert!(mid > 0.3 && mid < 1.0, "halfway through an ease-out fade: {mid}");
+        assert!(ed.step_motion(0.5));
+        assert!(ed.playing.is_none(), "one run, then it ends");
+        assert_eq!(style(&ed, &id, "opacity"), None, "the layer is as it was; nothing was saved");
+        assert_eq!(style(&ed, &id, "animation").as_deref(), Some("fade-in 400ms ease-out"));
     }
 
     #[test]

@@ -52,8 +52,10 @@ per click; moving and resizing (eight handles, Shift keeps the ratio); the frame
 inspector and on-canvas text editing; copy, paste, duplicate, group, restack; components and
 instances; images and the Assets tab; Icons and Shaders tabs; branches with conflict-by-conflict
 review; undo and redo through inverses; comments, history and export panels; hand-off links;
-settings (appearance, accents, agents, shortcuts, updates); motion fields in the inspector for
-`transition` and `animation`; agents editing live over MCP with avatars.
+settings (appearance, accents, agents, shortcuts, updates); a Motion section for `transition`
+and `animation` (menus for property, easing, keyframes and repeat, drag-to-scrub times,
+animation presets saved as `@keyframes`, and Play to watch it on the canvas, a transition
+playing to its `:hover` look and back); agents editing live over MCP with avatars.
 
 MCP: 45 tools over HTTP and stdio.
 

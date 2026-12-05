@@ -190,3 +190,34 @@ fn container_rules_apply_from_the_nearest_container_once_it_is_measured() {
     assert!(!red(&second, "loose"), "outside any container, nothing applies");
     assert_ne!(second.nodes[second.by_id["a"]].style.font_size, 30.0, "a query for `nav` skips containers named `card`");
 }
+
+#[test]
+fn hover_rules_stay_off_the_still_canvas_but_give_the_hover_look_when_asked() {
+    let json = r##"{
+      "model":"web","schemaVersion":3,"id":"d","name":"Doc",
+      "nodes":{
+        "card":{"kind":"element","id":"card","parentId":null,"order":1,"namespace":"html","tag":"div","attributes":{"class":"card"},"styles":{"opacity":"0.8"}},
+        "label":{"kind":"element","id":"label","parentId":"card","order":1,"namespace":"html","tag":"p","attributes":{"class":"label"},"styles":{}}
+      },
+      "roots":["card"],
+      "stylesheets":{"s":{"id":"s","name":"Main","order":1,"ruleOrder":["r1","r2","r3"],"rules":{
+        "r1":{"id":"r1","selector":".card:hover","declarations":{"transform":"scale(1.05)"},"conditions":[],"order":1},
+        "r2":{"id":"r2","selector":".card:hover .label","declarations":{"color":"red"},"conditions":[],"order":2},
+        "r3":{"id":"r3","selector":"from","declarations":{"opacity":"0"},"conditions":[{"kind":"keyframes","name":"fade"}],"order":3}
+      }}},
+      "stylesheetOrder":["s"],"components":{},"instances":{},"metadata":{"createdAt":0,"updatedAt":0}
+    }"##;
+    let d = match Document::parse(json) {
+        Ok(d) => d,
+        Err(e) => panic!("{e}"),
+    };
+    let env = Env { viewport: (1440.0, 900.0) };
+    let still = StyledTree::build(&d, &d.roots, env);
+    assert_eq!(still.nodes[still.by_id["card"]].style.opacity, 0.8, "a keyframe block styles no element");
+    let (rest, hover) = StyledTree::hover_declarations(&d, &None, env, "card");
+    assert_eq!(rest.get("transform"), None, "the canvas is still");
+    assert_eq!(hover.get("transform").map(String::as_str), Some("scale(1.05)"));
+    assert_eq!(hover.get("opacity").map(String::as_str), Some("0.8"));
+    let (_, label_hover) = StyledTree::hover_declarations(&d, &None, env, "label");
+    assert_eq!(label_hover.get("color").map(String::as_str), Some("red"), "hovering a child hovers its ancestors too");
+}

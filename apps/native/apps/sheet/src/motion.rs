@@ -43,6 +43,11 @@ impl Motion {
         }
     }
 
+    /// Whether part `index` is a time (duration or delay).
+    pub fn is_time(self, index: usize) -> bool {
+        self.index("duration") == Some(index) || self.index("delay") == Some(index)
+    }
+
     /// The part index of field `part`, as in `duration`.
     pub fn index(self, part: &str) -> Option<usize> {
         self.parts().iter().position(|p| *p == part)
@@ -106,6 +111,68 @@ impl Motion {
             *p = part.trim().to_owned();
         }
         self.join(&layer)
+    }
+}
+
+/// The properties a transition commonly covers, as the Property menu lists them.
+pub const PROPERTIES: [(&str, &str); 8] = [
+    ("all", "All"),
+    ("opacity", "Opacity"),
+    ("transform", "Transform"),
+    ("background-color", "Background"),
+    ("color", "Text colour"),
+    ("border-color", "Border colour"),
+    ("box-shadow", "Shadow"),
+    ("filter", "Filter"),
+];
+
+/// Named timing functions, as the Easing menu lists them.
+pub const EASINGS_MENU: [(&str, &str); 8] = [
+    ("linear", "Linear"),
+    ("ease", "Ease"),
+    ("ease-in", "Ease in"),
+    ("ease-out", "Ease out"),
+    ("ease-in-out", "Ease in out"),
+    ("cubic-bezier(0.16, 1, 0.3, 1)", "Expo out"),
+    ("cubic-bezier(0.34, 1.56, 0.64, 1)", "Back out"),
+    ("steps(4)", "Steps"),
+];
+
+/// How many times an animation runs, as the Repeat menu lists them.
+pub const REPEATS: [(&str, &str); 4] = [("1", "Once"), ("2", "Twice"), ("3", "3 times"), ("infinite", "Forever")];
+
+/// What a menu shows for `value`: its name, or the value itself when no name fits.
+pub fn title_of(menu: &[(&str, &str)], value: &str, empty: &str) -> String {
+    let v = value.trim();
+    if v.is_empty() {
+        return empty.to_owned();
+    }
+    menu.iter().find(|(css, _)| css.eq_ignore_ascii_case(v)).map_or_else(|| v.to_owned(), |(_, t)| (*t).to_owned())
+}
+
+/// A ready-made animation: its `@keyframes` blocks and the timing it starts with.
+pub struct Preset {
+    pub name: &'static str,
+    pub title: &'static str,
+    pub frames: &'static [(&'static str, &'static [(&'static str, &'static str)])],
+    /// Duration, easing and repeat, as the shorthand writes them.
+    pub timing: &'static str,
+}
+
+pub const PRESETS: [Preset; 6] = [
+    Preset { name: "fade-in", title: "Fade in", frames: &[("from", &[("opacity", "0")]), ("to", &[("opacity", "1")])], timing: "400ms ease-out" },
+    Preset { name: "slide-up", title: "Slide up", frames: &[("from", &[("opacity", "0"), ("transform", "translateY(16px)")]), ("to", &[("opacity", "1"), ("transform", "translateY(0px)")])], timing: "500ms cubic-bezier(0.16, 1, 0.3, 1)" },
+    Preset { name: "scale-in", title: "Scale in", frames: &[("from", &[("opacity", "0"), ("transform", "scale(0.92)")]), ("to", &[("opacity", "1"), ("transform", "scale(1)")])], timing: "400ms cubic-bezier(0.34, 1.56, 0.64, 1)" },
+    Preset { name: "pulse", title: "Pulse", frames: &[("0%, 100%", &[("transform", "scale(1)")]), ("50%", &[("transform", "scale(1.06)")])], timing: "1200ms ease-in-out infinite" },
+    Preset { name: "float", title: "Float", frames: &[("0%, 100%", &[("transform", "translateY(0px)")]), ("50%", &[("transform", "translateY(-6px)")])], timing: "2400ms ease-in-out infinite" },
+    Preset { name: "spin", title: "Spin", frames: &[("from", &[("transform", "rotate(0deg)")]), ("to", &[("transform", "rotate(360deg)")])], timing: "1000ms linear infinite" },
+];
+
+/// A time as the scrub fields show it: whole milliseconds, with no unit.
+pub fn as_ms(css: &str) -> String {
+    match crate::playback::seconds(css) {
+        Some(s) if !css.trim().is_empty() => format!("{}", (s * 1000.0).round()),
+        _ => css.trim().to_owned(),
     }
 }
 

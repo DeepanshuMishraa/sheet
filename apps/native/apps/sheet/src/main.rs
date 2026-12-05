@@ -17,6 +17,7 @@ mod home;
 mod icons;
 mod menu;
 mod motion;
+mod playback;
 mod inspector;
 mod palette;
 mod tabs;
@@ -439,6 +440,13 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let Ok(db) = db else { return false };
     match screen {
         Screen::Editor(e) => {
+            // A playing motion draws every frame until it ends or stops.
+            if e.playing.is_some() {
+                changed |= e.step_motion(clock);
+                if e.playing.is_some() {
+                    tx.wake_after(std::time::Duration::ZERO);
+                }
+            }
             if e.gesture.is_idle()
                 && let Ok(Some(rev)) = match &e.branch { Some(b) => db.draft_revision(&e.design.id, &b.id), None => db.revision(&e.design.id) }
                 && rev != e.revision()
@@ -926,6 +934,18 @@ fn scene_layers_light(s: &mut App) {
     s.theme_choice = ThemeChoice::Light;
 }
 
+/// The inspector's Motion section: the first frame gets a transition and the Pulse preset.
+/// Writes to the database, so run it on a copy (`SHEET_DATA_DIR`), with a tall `--size`.
+fn scene_motion(s: &mut App) {
+    scene_inspector(s);
+    if let Some(preset) = motion::PRESETS.iter().find(|p| p.name == "pulse") {
+        s.with_editor(|e, db| {
+            e.set_style(db, "transition", Some("transform 250ms cubic-bezier(0.16, 1, 0.3, 1)".into()));
+            e.apply_animation_preset(db, preset);
+        });
+    }
+}
+
 fn scene_layers_dark(s: &mut App) {
     scene_layers(s);
     s.theme_choice = ThemeChoice::Dark;
@@ -994,7 +1014,7 @@ fn scene_toast_dark(s: &mut App) {
 
 fn main() {
     let spec = AppSpec::<App> {
-        scenes: &[("editor", scene_editor), ("inspector", scene_inspector), ("inspector-text", scene_inspector_text), ("layers", scene_layers), ("layers-light", scene_layers_light),("layers-dark", scene_layers_dark),("component", scene_component), ("panels", scene_panels), ("toast", scene_toast), ("toast-dark", scene_toast_dark), ("dark", scene_dark), ("settings", scene_settings), ("palette", scene_palette), ("palette-dark", scene_palette_dark), ("home-collapsed", scene_home_collapsed), ("settings-dark", scene_settings_dark), ("svg", scene_svg), ("svg-dark", scene_svg_dark)],
+        scenes: &[("editor", scene_editor), ("inspector", scene_inspector), ("inspector-text", scene_inspector_text), ("layers", scene_layers), ("layers-light", scene_layers_light),("layers-dark", scene_layers_dark), ("motion", scene_motion),("component", scene_component), ("panels", scene_panels), ("toast", scene_toast), ("toast-dark", scene_toast_dark), ("dark", scene_dark), ("settings", scene_settings), ("palette", scene_palette), ("palette-dark", scene_palette_dark), ("home-collapsed", scene_home_collapsed), ("settings-dark", scene_settings_dark), ("svg", scene_svg), ("svg-dark", scene_svg_dark)],
         min_size: Some((960.0, 620.0)),
         on_key: Some(on_key),
         poll: Some(poll),

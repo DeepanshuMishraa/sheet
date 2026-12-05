@@ -16,6 +16,7 @@ use crate::App;
 use crate::editor::{Editor, Gesture, covered};
 use crate::icons::icon;
 use crate::menu::{Item, Menu};
+use crate::motion::Motion;
 use crate::props::{Paint, ShadowLayer, dimension, replace_drop_shadow, shadow_parts};
 use crate::theme::{Theme, mo, ty};
 use crate::variables::Edit as VarEdit;
@@ -1118,28 +1119,119 @@ fn captioned(t: &Theme, caption: &str, field: El) -> El {
     col().grow(1.0).min_w(0.0).gap(4.0).child(label(caption.to_owned(), ty::XS, t.muted_fg)).child(field)
 }
 
-/// Transition and animation: each shorthand's first layer as fields. Other layers and keywords
-/// the fields don't show stay in the CSS as they were.
+/// A dropdown well: the current choice and a chevron; pressing it runs `open`, which opens a
+/// menu anchored to `key`.
+fn dropdown(t: &Theme, key: &'static str, text: String, help: &str, open: impl Fn(&mut App) + 'static) -> El {
+    row().key(key).w_full().h(28.0).px(8.0).gap(6.0).items_center().radius(7.0).fill(t.field).border(1.0, t.field_edge)
+        .focusable(true).label(help.to_owned()).cursor(Cursor::Pointer)
+        .child(label(text, ty::SM, t.ink).truncate().grow(1.0).min_w(0.0))
+        .child(icon("chevron-down", 10.0, t.muted_fg))
+        .on_press(open)
+}
+
+/// Sets part `index` of the selection's `transition` or `animation` as one undo step.
+fn set_motion_part(s: &mut App, m: Motion, index: usize, value: &str) {
+    s.with_editor(|e, db| {
+        let next = m.with_part(e.style(m.property()).unwrap_or(""), index, value);
+        e.set_styles(db, BTreeMap::from([(m.property().to_owned(), next)]), "Edit motion");
+    });
+}
+
+/// A part of a motion shorthand picked from `options` (CSS value, title).
+fn motion_choice(t: &Theme, ed: &Editor, key: &'static str, m: Motion, part: &str, options: &'static [(&'static str, &'static str)], empty: &'static str) -> El {
+    let Some(index) = m.index(part) else { return el() };
+    let current = ed.style(m.property()).and_then(|v| m.parse(v).parts.get(index).cloned()).unwrap_or_default();
+    let text = crate::motion::title_of(options, &current, empty);
+    dropdown(t, key, text.clone(), &text, move |s: &mut App| {
+        let mut menu = Menu::new(key, move |s, id, _| set_motion_part(s, m, index, id));
+        for (css, title) in options {
+            menu = menu.item(Item::new(*css, *title).checked(current.trim().eq_ignore_ascii_case(css)));
+        }
+        s.open_menu(menu);
+    })
+}
+
+/// The Keyframes menu: Sheet's presets, then the design's own `@keyframes`. A preset writes
+/// its keyframes into the design the first time it is used.
+fn keyframes_menu(anchor: &'static str, current: &str, own: &[String]) -> Menu {
+    let mut menu = Menu::new(anchor, |s, id, _| {
+        match crate::motion::PRESETS.iter().find(|p| p.name == id) {
+            Some(preset) => s.with_editor(|e, db| e.apply_animation_preset(db, preset)),
+            None => set_motion_part(s, Motion::Animation, 0, id),
+        }
+    }).heading("Presets");
+    for p in &crate::motion::PRESETS {
+        menu = menu.item(Item::new(p.name, p.title).checked(current == p.name));
+    }
+    if !own.is_empty() {
+        menu = menu.separator().heading("In this design");
+        for name in own {
+            menu = menu.item(Item::new(name.clone(), name.clone()).checked(current == name));
+        }
+    }
+    menu
+}
+
+/// The design's own `@keyframes` names that aren't presets.
+fn own_keyframes(ed: &Editor) -> Vec<String> {
+    crate::playback::keyframe_names(&ed.doc).into_iter().filter(|n| !crate::motion::PRESETS.iter().any(|p| p.name == n)).collect()
+}
+
+/// Transition and animation as pickers and scrub fields, with Play to watch them on the
+/// canvas. Each edits its shorthand's first layer; other layers and keywords stay as they were.
 fn motion(t: &Theme, ed: &Editor) -> El {
     let transition = ed.style("transition").is_some();
     let animation = ed.style("animation").is_some();
     let present = transition || animation;
-    let toggle = add_remove(t, "motion", present, styles(&[("transition", "all 200ms ease")]), &["transition", "animation"], "Motion");
-    if !present {
-        return section(t, "Motion", false, Some(toggle), None);
-    }
+    let playing = ed.playing.is_some();
+    let play = present.then(|| {
+        glyph(t, "motion/play".into(), if playing { "stop" } else { "play" }, playing, if playing { "Stop" } else { "Play on canvas" })
+            .on_press_tx(|s: &mut App, tx: &mut Tx| {
+                let clock = tx.clock();
+                s.with_editor(|e, _| if e.playing.is_some() { e.stop_motion() } else { e.play_motion(clock) });
+            })
+    });
     let pair = |a: El, b: El| row().w_full().gap(6.0).child(a).child(b);
-    let q = |name: &'static str, hint: &str| quick(t, ed, name, Prefix::None, hint);
-    let sub = |title: &str| label(title.to_owned(), TextStyle { size: 11.0, weight: 600.0, ..ty::MEDIUM }, t.ink.alpha(0.8));
-    let body = col().w_full().gap(8.0)
-        .child(sub("Transition"))
-        .child(pair(captioned(t, "Property", q("transition/property", "all")), captioned(t, "Easing", q("transition/easing", "ease"))))
-        .child(pair(captioned(t, "Duration", q("transition/duration", "0ms")), captioned(t, "Delay", q("transition/delay", "0ms"))))
-        .child(sub("Animation").mt(4.0))
-        .child(pair(captioned(t, "Keyframes", q("animation/name", "none")), captioned(t, "Repeat", q("animation/iterations", "1"))))
-        .child(pair(captioned(t, "Duration", q("animation/duration", "0ms")), captioned(t, "Easing", q("animation/easing", "ease"))))
-        .child(pair(captioned(t, "Delay", q("animation/delay", "0ms")), el().grow(1.0)));
-    section(t, "Motion", true, Some(toggle), Some(body))
+    let time = |name: &'static str| quick(t, ed, name, Prefix::Letter("ms"), "0");
+    let sub = |title: &str, toggle: El| row().w_full().h(24.0).items_center()
+        .child(label(title.to_owned(), TextStyle { size: 11.0, weight: 600.0, ..ty::MEDIUM }, t.ink.alpha(0.8)).grow(1.0))
+        .child(toggle);
+
+    let mut body = col().w_full().gap(8.0)
+        .child(sub("Transition", add_remove(t, "motion/transition", transition, styles(&[("transition", "all 200ms ease")]), &["transition"], "Transition")));
+    if transition {
+        body = body
+            .child(pair(
+                captioned(t, "Property", motion_choice(t, ed, "motion/transition/property", Motion::Transition, "property", &crate::motion::PROPERTIES, "All")),
+                captioned(t, "Easing", motion_choice(t, ed, "motion/transition/easing", Motion::Transition, "easing", &crate::motion::EASINGS_MENU, "Ease")),
+            ))
+            .child(pair(captioned(t, "Duration", time("transition/duration")), captioned(t, "Delay", time("transition/delay"))));
+    }
+    let name = ed.style("animation").map(|v| Motion::Animation.parse(v).parts[0].clone()).unwrap_or_default();
+    let own = own_keyframes(ed);
+    // Adding an animation starts from a preset, picked from the Keyframes menu.
+    let animation_toggle = if animation {
+        add_remove(t, "motion/animation", true, BTreeMap::new(), &["animation"], "Animation")
+    } else {
+        let own = own.clone();
+        glyph(t, "motion/animation/toggle".into(), "plus", false, "Add animation")
+            .on_press(move |s: &mut App| s.open_menu(keyframes_menu("motion/animation/toggle", "", &own)))
+    };
+    body = body.child(sub("Animation", animation_toggle).mt(2.0));
+    if animation {
+        let current = name.clone();
+        let title = crate::motion::PRESETS.iter().find(|p| p.name == name).map_or_else(|| if name.is_empty() { "None".to_owned() } else { name.clone() }, |p| p.title.to_owned());
+        body = body
+            .child(pair(
+                captioned(t, "Keyframes", dropdown(t, "motion/animation/name", title, "Keyframes", move |s: &mut App| {
+                    s.open_menu(keyframes_menu("motion/animation/name", &current, &own));
+                })),
+                captioned(t, "Repeat", motion_choice(t, ed, "motion/animation/iterations", Motion::Animation, "iterations", &crate::motion::REPEATS, "Once")),
+            ))
+            .child(pair(captioned(t, "Duration", time("animation/duration")), captioned(t, "Delay", time("animation/delay"))))
+            .child(pair(captioned(t, "Easing", motion_choice(t, ed, "motion/animation/easing", Motion::Animation, "easing", &crate::motion::EASINGS_MENU, "Ease")), el().grow(1.0)));
+    }
+    section(t, "Motion", present, play, Some(body))
 }
 
 /// One effect: a function inside `filter` or `backdrop-filter`, driven by a slider.

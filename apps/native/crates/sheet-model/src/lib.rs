@@ -124,6 +124,8 @@ pub enum Condition {
     Media { query: String },
     Container { query: String },
     Supports { query: String },
+    /// A block of `@keyframes name`: the rule's selector is its offsets (`from`, `50%`, `to`).
+    Keyframes { name: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
