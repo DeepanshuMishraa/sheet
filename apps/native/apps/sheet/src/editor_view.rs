@@ -780,7 +780,7 @@ fn zoom_pill(t: &Theme, ed: &Editor) -> El {
         .child(icon_button(t, "zoom/out", "minus", "Zoom out  ⌘-").on_press(|s: &mut App| {
             if let Some(e) = s.editor_mut() {
                 let c = [e.viewport[2] / 2.0, e.viewport[3] / 2.0];
-                e.zoom_about(c, 0.8);
+                e.zoom_about(c, 1.0 / crate::editor::ZOOM_STEP);
             }
         }))
         .child(
@@ -808,7 +808,7 @@ fn zoom_pill(t: &Theme, ed: &Editor) -> El {
         .child(icon_button(t, "zoom/in", "plus", "Zoom in  ⌘+").on_press(|s: &mut App| {
             if let Some(e) = s.editor_mut() {
                 let c = [e.viewport[2] / 2.0, e.viewport[3] / 2.0];
-                e.zoom_about(c, 1.25);
+                e.zoom_about(c, crate::editor::ZOOM_STEP);
             }
         }))
 }
@@ -1418,7 +1418,7 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
         .on_wheel(|s: &mut App, e: WheelEvent, tx: &mut Tx| {
             let Some(ed) = s.editor_mut() else { return false };
             if e.mods.cmd || e.mods.ctrl {
-                ed.zoom_about([e.x, e.y], (1.0 - e.dy / 200.0).clamp(0.5, 2.0));
+                ed.zoom_about([e.x, e.y], crate::editor::wheel_zoom_factor(&e));
             } else {
                 // Rune's wheel deltas already say which way the content moves (with the
                 // fingers under natural scrolling), and the pan is the content's offset, so

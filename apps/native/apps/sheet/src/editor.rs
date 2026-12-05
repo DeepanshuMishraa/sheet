@@ -549,6 +549,18 @@ impl AssetItem {
 
 pub const MIN_ZOOM: f32 = 0.05;
 pub const MAX_ZOOM: f32 = 16.0;
+/// One zoom step: the toolbar's zoom in / out and one notch of a ⌘ mouse wheel.
+pub const ZOOM_STEP: f32 = 1.25;
+
+/// How far a ⌘ / Ctrl wheel zooms. A notched wheel steps by [`ZOOM_STEP`] per notch, so its zoom
+/// does not depend on the OS lines-per-notch setting; a trackpad scales with its points. Shift
+/// turns a vertical wheel into `dx`, so the vertical turn is read from `unrouted_dy`.
+pub fn wheel_zoom_factor(e: &rune::WheelEvent) -> f32 {
+    match e.ticks {
+        Some(t) if t != 0.0 && !e.page => ZOOM_STEP.powf(-t).clamp(0.5, 2.0),
+        _ => (1.0 - e.unrouted_dy.unwrap_or(e.dy) / 200.0).clamp(0.5, 2.0),
+    }
+}
 
 fn px(v: Option<&String>) -> Option<f32> {
     v.and_then(|v| v.trim().strip_suffix("px").unwrap_or(v.trim()).parse::<f32>().ok())
@@ -3589,6 +3601,21 @@ mod tests {
 
     fn get(m: &BTreeMap<String, Option<String>>, k: &str) -> Option<String> {
         m.get(k).cloned().flatten()
+    }
+
+    #[test]
+    fn wheel_zoom_steps_per_notch_and_survives_shift() {
+        // A notched mouse wheel zooms by the toolbar's step per notch, whatever points it scrolls.
+        let notch_up = rune::WheelEvent::new(0.0, -120.0).ticks(Some(-1.0));
+        assert!((wheel_zoom_factor(&notch_up) - ZOOM_STEP).abs() < 1e-5);
+        let two_down = rune::WheelEvent::new(0.0, 240.0).ticks(Some(2.0));
+        assert!((wheel_zoom_factor(&two_down) - 1.0 / (ZOOM_STEP * ZOOM_STEP)).abs() < 1e-5);
+        // Shift moves a vertical delta into dx; the zoom still follows the vertical turn.
+        let shifted = rune::WheelEvent::new(-120.0, 0.0).unrouted_dy(Some(-120.0));
+        assert!(wheel_zoom_factor(&shifted) > 1.0);
+        // A trackpad scales smoothly with its points.
+        let precise = rune::WheelEvent::new(0.0, -20.0).precise(true);
+        assert!((wheel_zoom_factor(&precise) - 1.1).abs() < 1e-5);
     }
 
     fn editor() -> (Db, Editor) {

@@ -785,14 +785,14 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         (Key::Command('=') | Key::Command('+'), _) => {
             if let Some(e) = s.editor_mut() {
                 let c = [e.viewport[2] / 2.0, e.viewport[3] / 2.0];
-                e.zoom_about(c, 1.25);
+                e.zoom_about(c, crate::editor::ZOOM_STEP);
             }
             true
         }
         (Key::Command('-'), _) => {
             if let Some(e) = s.editor_mut() {
                 let c = [e.viewport[2] / 2.0, e.viewport[3] / 2.0];
-                e.zoom_about(c, 0.8);
+                e.zoom_about(c, 1.0 / crate::editor::ZOOM_STEP);
             }
             true
         }
