@@ -122,7 +122,13 @@ impl Document {
 
     /// Every stylesheet but Sheet's Tailwind ones, which real Tailwind replaces.
     pub fn css_without_tailwind(&self) -> String {
-        self.ordered_stylesheets().into_iter().filter(|s| s.name != crate::tailwind::STYLESHEET && s.name != crate::tailwind::BASE_STYLESHEET).map(sheet_css).collect()
+        self.ordered_stylesheets().into_iter().filter(|s| s.name != crate::tailwind::BASE_STYLESHEET).map(|sheet| {
+            if sheet.name != crate::tailwind::STYLESHEET {
+                return sheet_css(sheet);
+            }
+            let rules: Vec<_> = sheet.ordered_rules().into_iter().filter(|r| r.conditions.iter().any(|c| matches!(c, Condition::Keyframes { .. }))).collect();
+            rule_css(&rules)
+        }).collect()
     }
 
     /// A self-contained page: the document's CSS (scoped as the editor scopes it) and DOM.
@@ -170,12 +176,15 @@ fn prelude(c: &Condition) -> String {
         Condition::Media { query } => format!("@media {query}"),
         Condition::Container { query } => format!("@container {query}"),
         Condition::Supports { query } => format!("@supports {query}"),
-        Condition::Keyframes { name } => format!("@keyframes {name}"),
+        Condition::Keyframes { name, .. } => format!("@keyframes {name}"),
     }
 }
 
 fn sheet_css(sheet: &StyleSheet) -> String {
-    let rules = sheet.ordered_rules();
+    rule_css(&sheet.ordered_rules())
+}
+
+fn rule_css(rules: &[&crate::StyleRule]) -> String {
     let mut out = String::new();
     let mut i = 0;
     while i < rules.len() {

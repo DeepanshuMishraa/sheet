@@ -41,6 +41,24 @@ pub struct Layer {
     pub important: bool,
 }
 
+impl Layer {
+    fn active(&self, motion: Motion) -> bool {
+        let name = &self.parts[0];
+        !name.eq_ignore_ascii_case("none") && (motion == Motion::Transition || !name.is_empty())
+    }
+}
+
+fn list(mut value: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    loop {
+        let (first, rest) = split_layer(value);
+        out.push(first.trim());
+        let Some(rest) = rest else { break };
+        value = rest;
+    }
+    out
+}
+
 impl Motion {
     pub fn property(self) -> &'static str {
         match self {
@@ -69,7 +87,7 @@ impl Motion {
     pub fn parse(self, value: &str) -> Layer {
         let (value, important) = priority(value);
         let (first, rest) = split_layer(value);
-        let mut layer = Layer { parts: vec![String::new(); self.parts().len()], rest, important, ..Layer::default() };
+        let mut layer = Layer { parts: vec![String::new(); self.parts().len()], rest: rest.map(str::to_owned), important, ..Layer::default() };
         let dur = self.index("duration").unwrap_or(1);
         let delay = self.index("delay").unwrap_or(3);
         let easing = self.index("easing").unwrap_or(2);
@@ -101,55 +119,70 @@ impl Motion {
         }
     }
 
-    /// Every comma-separated layer of `value`.
+    pub fn extra_longhands(self) -> &'static [(&'static str, &'static [&'static str])] {
+        match self {
+            Motion::Transition => &[("transition-behavior", &["normal", "allow-discrete"])],
+            Motion::Animation => &[
+                ("animation-direction", &["normal", "reverse", "alternate", "alternate-reverse"]),
+                ("animation-fill-mode", &["none", "forwards", "backwards", "both"]),
+            ],
+        }
+    }
+
+    /// Every comma-separated layer of `value`, with a shared declaration priority.
     pub fn layers(self, value: &str) -> Vec<Layer> {
-        let mut out = Vec::new();
-        let mut next = Some(value.to_owned());
-        while let Some(v) = next {
-            let mut layer = self.parse(&v);
-            next = layer.rest.take();
+        let (value, important) = priority(value);
+        list(value).into_iter().map(|part| Layer { important, ..self.parse(part) }).collect()
+    }
+
+    /// Resolve comma-separated longhands by index, repeating short lists as CSS does.
+    pub fn effective_layers(self, decls: &BTreeMap<String, String>) -> Vec<Layer> {
+        let extras = self.extra_longhands();
+        let shortcode = decls.get(self.property());
+        let overrides: Vec<_> = self.longhands().iter().copied().chain(extras.iter().map(|(key, _)| *key)).map(|key| {
+            decls.get(key).map(|v| {
+                let (v, important) = priority(v);
+                (list(v), important)
+            })
+        }).collect();
+        if shortcode.is_none() && overrides.iter().all(Option::is_none) {
+            return Vec::new();
+        }
+        let shorthand = shortcode.map_or_else(|| vec![self.parse("")], |value| self.layers(value));
+        let count = overrides[0].as_ref().map_or(shorthand.len(), |(values, _)| values.len());
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut layer = shorthand[i % shorthand.len()].clone();
+            for (part, value) in overrides.iter().enumerate() {
+                let Some((values, important)) = value else { continue };
+                let v = values[i % values.len()].trim().to_owned();
+                layer.important |= important;
+                if let Some(field) = layer.parts.get_mut(part) {
+                    *field = v;
+                } else {
+                    let (_, keywords) = extras[part - self.longhands().len()];
+                    layer.extra.retain(|word| !keywords.iter().any(|keyword| word.eq_ignore_ascii_case(keyword)));
+                    layer.extra.push(v);
+                }
+            }
+            if !layer.active(self) {
+                continue;
+            }
             out.push(layer);
         }
         out
     }
 
-    /// The motion `decls` (the declarations that win for an element) set: the shorthand's first
-    /// layer with any longhand laid over it, as Tailwind's `transition duration-300` writes it.
-    /// A transition's property keeps its whole list (`color, opacity`); other longhands give
-    /// their first value. `None` when nothing is set, or it is `none`.
+    /// The first active layer for the inspector, carrying the other layers through edits.
     pub fn effective(self, decls: &BTreeMap<String, String>) -> Option<Layer> {
-        let mut any = false;
-        let mut layer = match decls.get(self.property()) {
-            Some(v) => {
-                any = true;
-                self.parse(v)
-            }
-            None => self.parse(""),
-        };
-        for (i, name) in self.longhands().iter().enumerate() {
-            if let Some(v) = decls.get(*name) {
-                let (v, important) = priority(v);
-                layer.important |= important;
-                layer.parts[i] = if self == Motion::Transition && i == 0 { v.to_owned() } else { split_layer(v).0.trim().to_owned() };
-                any = true;
-            }
-        }
-        let extra = match self {
-            Motion::Animation => "animation-direction",
-            Motion::Transition => "transition-behavior",
-        };
-        if let Some(v) = decls.get(extra) {
-            let (v, important) = priority(v);
-            layer.extra.retain(|word| match self {
-                Motion::Animation => !matches!(word.as_str(), "normal" | "reverse" | "alternate" | "alternate-reverse"),
-                Motion::Transition => !matches!(word.as_str(), "normal" | "allow-discrete"),
-            });
-            layer.extra.push(split_layer(v).0.trim().to_owned());
-            layer.important |= important;
-            any = true;
-        }
-        let none = layer.parts[0].eq_ignore_ascii_case("none") || (self == Motion::Animation && layer.parts[0].is_empty());
-        (any && !none).then_some(layer)
+        let mut layers = self.effective_layers(decls).into_iter();
+        let mut first = layers.next()?;
+        let remaining: Vec<_> = layers.filter_map(|layer| {
+            first.important |= layer.important;
+            self.join_value(&layer)
+        }).collect();
+        first.rest = (!remaining.is_empty()).then(|| remaining.join(", "));
+        Some(first)
     }
 
     /// The shorthand for `layer`, or `None` when its fields are all empty. A bare number is
@@ -288,7 +321,7 @@ pub fn as_ms(css: &str) -> String {
 }
 
 /// The first comma-separated layer and the rest, splitting outside parentheses.
-fn split_layer(value: &str) -> (&str, Option<String>) {
+fn split_layer(value: &str) -> (&str, Option<&str>) {
     let mut depth = 0usize;
     for (i, c) in value.char_indices() {
         match c {
@@ -296,7 +329,7 @@ fn split_layer(value: &str) -> (&str, Option<String>) {
             ')' => depth = depth.saturating_sub(1),
             ',' if depth == 0 => {
                 let rest = value[i + 1..].trim();
-                return (&value[..i], (!rest.is_empty()).then(|| rest.to_owned()));
+                return (&value[..i], (!rest.is_empty()).then_some(rest));
             }
             _ => {}
         }
@@ -385,8 +418,8 @@ mod tests {
             ("transition-duration".to_owned(), "150ms, 300ms".to_owned()),
         ]);
         let Some(layer) = Motion::Transition.effective(&decls) else { panic!("longhands make a transition") };
-        assert_eq!(layer.parts, ["color, opacity", "150ms", "", ""]);
-        assert_eq!(Motion::Transition.join(&layer).as_deref(), Some("color 150ms, opacity 150ms"));
+        assert_eq!(layer.parts, ["color", "150ms", "", ""]);
+        assert_eq!(Motion::Transition.join(&layer).as_deref(), Some("color 150ms, opacity 300ms"));
         let off = BTreeMap::from([("animation".to_owned(), "none".to_owned())]);
         assert!(Motion::Animation.effective(&off).is_none(), "`none` is no animation");
     }

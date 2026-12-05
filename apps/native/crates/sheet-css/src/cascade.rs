@@ -122,7 +122,7 @@ fn container_holds(query: &ContainerQuery, nodes: &[Styled], parent: &[Option<us
 }
 
 /// `(min-width: 600px)` and friends against the page box.
-pub(crate) fn media_matches(query: &str, viewport: (f32, f32), dark: bool) -> bool {
+pub fn media_matches(query: &str, viewport: (f32, f32), dark: bool) -> bool {
     let q = query.to_ascii_lowercase();
     // A comma list matches when any part does.
     q.split(',').any(|part| {
@@ -547,6 +547,9 @@ impl StyledTree {
                         let Some(v) = substitute(v, &own_vars, 0) else { continue };
                         for (lk, lv) in expand(k, &v) {
                             if let Some(captured) = &mut captured {
+                                if matches!(lk.as_str(), "animation" | "transition") {
+                                    captured.retain(|key: &String, _| !key.strip_prefix(&lk).is_some_and(|suffix| suffix.starts_with('-')));
+                                }
                                 captured.insert(lk.clone(), if *important { format!("{lv} !important") } else { lv.clone() });
                             }
                             if lv.eq_ignore_ascii_case("revert") {

@@ -1700,14 +1700,14 @@ fn css(t: &Theme, ed: &Editor) -> El {
     for (k, f) in ed.fields.iter().enumerate().filter(|(_, f)| show(&f.name)) {
         let name = f.name.clone();
         let input = text_input(&f.edit, ty::MONO_SM)
-            .single_line()
             .key(format!("prop/{}", f.name))
             .w_full()
             .color(t.ink)
             .on_edit(move |s: &mut App| s.editor_edit(|e| e.fields.get_mut(k).map(|f| &mut f.edit)))
-            .on_submit(move |s: &mut App, _| {
-                let name = name.clone();
+            .on_key(move |s: &mut App, key, _| {
+                if key.key != rune::Key::Enter { return false; }
                 s.with_editor(|e, db| e.commit_field(db, &name));
+                true
             });
         all = all.child(
             row().w_full().gap(8.0).items_center()
@@ -1751,7 +1751,7 @@ fn matched_rule(t: &Theme, i: usize, rule: &sheet_css::rules::Matched) -> El {
         card = card.child(
             row().w_full().gap(8.0)
                 .child(label(k.clone(), ty::MONO_XS, t.muted_fg).w(96.0).truncate())
-                .child(label(v.clone(), ty::MONO_XS, t.ink).truncate().grow(1.0).min_w(0.0)),
+                .child(label(v.clone(), ty::MONO_XS, t.ink).wrap().grow(1.0).min_w(0.0)),
         );
     }
     card

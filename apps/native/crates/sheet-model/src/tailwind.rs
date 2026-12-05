@@ -630,7 +630,7 @@ fn utility(u: &str) -> Option<Util> {
             None if value == "none" => "none".into(),
             None => arbitrary(value)?,
         }),
-        // Each sets `transform`, so on one element the last one wins; Tailwind composes them.
+        // The importer combines the components of these transform utilities.
         "scale" | "scale-x" | "scale-y" => {
             let f = match prefix { "scale-x" => "scaleX", "scale-y" => "scaleY", _ => "scale" };
             let n = value.parse::<f64>().ok().map(|n| format!("{}", n / 100.0)).or_else(|| arbitrary(value))?;
@@ -726,6 +726,8 @@ fn variant(v: &str) -> Option<Variant> {
 pub fn read(class: &str, defined: &HashSet<String>) -> Classes {
     let mut out = Classes::default();
     let mut animations: Vec<&str> = Vec::new();
+    let mut transforms = BTreeMap::<(String, usize), (String, Vec<Variant>, String)>::new();
+    let transform_kinds = ["translateX", "translateY", "rotate", "scale", "scaleX", "scaleY"];
     let (mut dir, mut from, mut via, mut to) = (None, None, None, None);
     for token in class.split_whitespace() {
         if defined.contains(token) {
@@ -746,6 +748,16 @@ pub fn read(class: &str, defined: &HashSet<String>) -> Classes {
         if let Some((name, _, _)) = util.strip_prefix("animate-").and_then(|v| ANIMATIONS.iter().find(|a| a.0 == v)) {
             animations.push(name);
         }
+        if let Util::Decls(decls) = &parsed
+            && let [(key, css)] = decls.as_slice()
+            && key == "transform"
+            && !util.starts_with('[')
+            && let Some(index) = css.split_once('(').and_then(|(name, _)| transform_kinds.iter().position(|kind| *kind == name))
+        {
+            let (prefix, _) = split_variants(token);
+            transforms.insert((prefix.join(":"), index), (token.to_owned(), variants, css.clone()));
+            continue;
+        }
         match (parsed, variants.is_empty()) {
             (Util::Decls(decls), true) => out.styles.extend(decls),
             (Util::Gradient(g), true) => match g {
@@ -763,6 +775,25 @@ pub fn read(class: &str, defined: &HashSet<String>) -> Classes {
                 out.rules.push(rule(token, &variants, " > * + *", decls));
             }
             (Util::Gradient(_), false) => out.keep.push(token.to_owned()),
+        }
+    }
+    if transforms.keys().all(|(scope, _)| scope.is_empty()) {
+        let combined = transforms.values().map(|(_, _, css)| css.as_str()).collect::<Vec<_>>().join(" ");
+        if !combined.is_empty() {
+            out.styles.entry("transform".into()).or_insert(combined);
+        }
+    } else {
+        // Rules for a utility must be identical across elements: the importer deduplicates
+        // by selector. Keep the original classes so the Tailwind export can use its own CSS.
+        let joined = transform_kinds.iter().enumerate().map(|(i, kind)| {
+            let neutral = match i { 0 | 1 => "0px", 2 => "0deg", _ => "1" };
+            format!("{kind}(var(--sheet-tw-transform-{i}, {neutral}))")
+        }).collect::<Vec<_>>().join(" ");
+        for ((_, index), (token, variants, css)) in transforms {
+            let property = format!("--sheet-tw-transform-{index}");
+            let value = css.split_once('(').and_then(|(_, value)| value.strip_suffix(')')).unwrap_or(&css).to_owned();
+            out.keep.push(token.clone());
+            out.rules.push(rule(&token, &variants, "", vec![(property, value), ("transform".into(), joined.clone())]));
         }
     }
     if let Some(dir) = dir {
@@ -784,7 +815,7 @@ pub fn read(class: &str, defined: &HashSet<String>) -> Classes {
     for name in animations {
         if let Some((_, _, frames)) = ANIMATIONS.iter().find(|a| a.0 == name) {
             for (offset, decls) in *frames {
-                out.rules.push(((*offset).to_owned(), d(decls).into_iter().collect(), vec![Condition::Keyframes { name: name.to_owned() }]));
+                out.rules.push(((*offset).to_owned(), d(decls).into_iter().collect(), vec![Condition::Keyframes { name: name.to_owned(), definition: None }]));
             }
         }
     }

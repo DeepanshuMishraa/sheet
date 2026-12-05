@@ -740,9 +740,9 @@ mod html_import {
         assert_eq!(root.styles.get("animation").map(String::as_str), Some("bounce 1s infinite"));
         assert_eq!(root.styles.get("transition-delay").map(String::as_str), Some("150ms"));
         let rules: Vec<&StyleRule> = doc.stylesheets.values().flat_map(|s| s.rules.values()).collect();
-        assert!(rules.iter().any(|r| r.selector.contains("hover:-translate-y-1") && r.declarations.get("transform").is_some_and(|t| t.starts_with("translateY(-4px)"))));
-        assert!(rules.iter().any(|r| r.declarations.get("transform").is_some_and(|t| t.starts_with("rotate(3deg)"))));
-        let bounce: Vec<&&StyleRule> = rules.iter().filter(|r| r.conditions == vec![Condition::Keyframes { name: "bounce".into() }]).collect();
+        assert!(rules.iter().any(|r| r.selector.contains("hover:-translate-y-1") && r.declarations.get("--sheet-tw-transform-1").is_some_and(|t| t == "-4px !important")));
+        assert!(rules.iter().any(|r| r.declarations.get("--sheet-tw-transform-2").is_some_and(|t| t == "3deg !important")));
+        let bounce: Vec<&&StyleRule> = rules.iter().filter(|r| r.conditions == vec![Condition::Keyframes { name: "bounce".into(), definition: None }]).collect();
         assert_eq!(bounce.len(), 2, "0%, 100% and 50%");
         assert!(doc.to_css().contains("@keyframes bounce{"), "{}", doc.to_css());
     }
@@ -948,4 +948,18 @@ export function Plans() {
         assert!(doc.nodes.values().any(|n| matches!(n, Node::Text(t) if t.text == "Hi")));
         assert!(crate::jsx::looks_like_jsx("export default function A() {}") && !crate::jsx::looks_like_jsx("<div class=\"a\">x</div>"));
     }
+}
+
+
+#[test]
+fn composed_tailwind_motion_keeps_generated_keyframes_and_distinct_authored_blocks() {
+    let doc = Document::empty("d", "D", 0.0);
+    let html = "<style>@keyframes fade{from{opacity:0}} @keyframes fade{to{opacity:1}}</style><div class='translate-x-4 rotate-45 animate-spin'></div>";
+    let import = doc.import_html(html, crate::html::Target::Append { parent: None }).unwrap();
+    let doc = doc.apply(&Transaction::new("Motion import", import.operations)).unwrap().document;
+    let root = doc.visible_roots(&None).pop().unwrap();
+    assert_eq!(doc.element(&root).unwrap().styles["transform"], "translateX(16px) rotate(45deg)");
+    let css = doc.css_without_tailwind();
+    assert_eq!(css.matches("@keyframes fade{").count(), 2);
+    assert!(css.contains("@keyframes spin{"));
 }

@@ -125,7 +125,11 @@ pub enum Condition {
     Container { query: String },
     Supports { query: String },
     /// A block of `@keyframes name`: the rule's selector is its offsets (`from`, `50%`, `to`).
-    Keyframes { name: String },
+    Keyframes {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        definition: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

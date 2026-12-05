@@ -272,6 +272,7 @@ pub struct Editor {
     pub scrub: Option<(String, f32)>,
     /// The selection's motion playing on the canvas, previewed each frame and never saved.
     pub playing: Option<crate::playback::Playback>,
+    pub(crate) motion_frame: Option<(Rc<Document>, Rc<StyledTree>, Rc<Layout>)>,
     /// The declarations that win on the inspector's target at rest (rules, then inline, then
     /// `!important` rules), for what its Motion section shows.
     pub declared: BTreeMap<String, String>,
@@ -652,6 +653,7 @@ impl Editor {
             css_open: false,
             scrub: None,
             playing: None,
+            motion_frame: None,
             declared: BTreeMap::new(),
             rules: Vec::new(),
             committing: false,
@@ -966,6 +968,7 @@ impl Editor {
     }
 
     fn relayout(&mut self) {
+        self.stop_motion();
         let (styled, layout) = lay_out(&self.doc, &self.page, &self.images);
         self.styled = Rc::new(styled);
         self.layout = Rc::new(layout);
@@ -1513,6 +1516,7 @@ impl Editor {
     /// Restyles the inspector's target live from the document as it was when the control was
     /// pressed, without saving; [`Editor::end_style_preview`] saves it.
     pub fn preview_styles(&mut self, styles: BTreeMap<String, Option<String>>) {
+        self.stop_motion();
         let (id, base) = match &self.gesture {
             Gesture::Styling { id, base, .. } => (id.clone(), base.clone()),
             Gesture::Idle => {
@@ -1569,7 +1573,7 @@ impl Editor {
         if let Some(name) = Motion::Animation.effective(&normal).map(|l| l.parts[0].clone()) {
             for sheet in self.doc.ordered_stylesheets() {
                 for rule in sheet.ordered_rules() {
-                    if rule.conditions.iter().any(|c| matches!(c, sheet_model::Condition::Keyframes { name: n } if *n == name)) {
+                    if rule.conditions.iter().any(|c| matches!(c, sheet_model::Condition::Keyframes { name: n, .. } if *n == name)) {
                         rules.push(sheet_css::rules::Matched { sheet: sheet.name.clone(), selector: rule.selector.clone(), conditions: vec![format!("@keyframes {name}")], declarations: rule.declarations.clone(), state: sheet_css::rules::State::Rest });
                     }
                 }
@@ -1587,12 +1591,12 @@ impl Editor {
     /// Inline longhands of `m` on the target, each mapped to removal: a shorthand written
     /// beside them would be ambiguous.
     fn inline_longhands_cleared(&self, m: Motion) -> BTreeMap<String, Option<String>> {
-        let inline = self.style_target().and_then(|id| self.doc.element(&id).map(|e| e.styles.clone())).unwrap_or_default();
-        let extra = match m {
-            Motion::Animation => "animation-direction",
-            Motion::Transition => "transition-behavior",
+        let doc = match &self.gesture {
+            Gesture::Styling { base, .. } => base,
+            _ => &self.doc,
         };
-        m.longhands().iter().copied().chain([extra]).filter(|k| inline.contains_key(*k)).map(|k| (k.to_owned(), None)).collect()
+        let inline = self.style_target().and_then(|id| doc.element(&id)).map(|e| &e.styles);
+        m.longhands().iter().copied().chain(m.extra_longhands().iter().map(|(key, _)| *key)).filter(|k| inline.is_some_and(|styles| styles.contains_key(*k))).map(|k| (k.to_owned(), None)).collect()
     }
 
     /// The styles that set part `index` of motion `m` to `value`: the shorthand, built on what
@@ -1601,6 +1605,9 @@ impl Editor {
         let mut layer = self.motion_layer(m).unwrap_or_else(|| m.parse(""));
         if let Some(p) = layer.parts.get_mut(index) {
             *p = value.trim().to_owned();
+        }
+        if m == Motion::Animation && index == 0 && layer.parts[1].is_empty() {
+            layer.parts[1] = "400ms".into();
         }
         let mut styles = self.inline_longhands_cleared(m);
         styles.insert(m.property().to_owned(), m.join(&layer));
@@ -1616,7 +1623,7 @@ impl Editor {
     /// Removes motion `m`: its inline styles go, and when a rule still sets it, an inline
     /// `none` turns it off.
     pub fn clear_motion(&mut self, db: &Db, m: Motion) {
-        let from_rules = self.rules.iter().any(|r| r.state == sheet_css::rules::State::Rest && r.declarations.keys().any(|k| k == m.property() || m.longhands().contains(&k.as_str())));
+        let from_rules = self.rules.iter().any(|r| r.state == sheet_css::rules::State::Rest && r.declarations.keys().any(|k| k == m.property() || m.longhands().contains(&k.as_str()) || m.extra_longhands().iter().any(|(key, _)| *key == k)));
         let mut styles = self.inline_longhands_cleared(m);
         let important = self.motion_layer(m).is_some_and(|layer| layer.important);
         styles.insert(m.property().to_owned(), from_rules.then(|| if important { "none !important".into() } else { "none".into() }));
@@ -1626,6 +1633,7 @@ impl Editor {
     /// Plays the selection's motion on the canvas from `clock`, or says why there is none.
     pub fn play_motion(&mut self, clock: f64) {
         self.stop_motion();
+        if !self.gesture.is_idle() || self.scrub.is_some() { return; }
         let Some(id) = self.style_target() else { return };
         if self.doc.element(&id).is_none() {
             return;
@@ -1633,43 +1641,53 @@ impl Editor {
         let env = sheet_css::Env { viewport: sheet_render::page_box(&self.doc, &self.page) };
         let sizes = sheet_render::container_sizes(&self.styled, &self.layout);
         let (rest, hover) = StyledTree::hover_declarations(&self.doc, &self.page, env, &id, &sizes);
-        match crate::playback::Playback::new(&self.doc, &id, rest, hover, clock) {
+        match crate::playback::Playback::new_in(&self.doc, &id, rest, hover, clock, env.viewport) {
             Ok(play) => self.playing = Some(play),
             Err(silent) => self.status = Some(silent.message()),
         }
     }
 
-    /// Stops a playback and puts the layer back as it was.
+    /// Discards the canvas-only frame without touching an active edit gesture.
     pub fn stop_motion(&mut self) {
-        if self.playing.take().is_some() && let Gesture::Styling { base, .. } = std::mem::replace(&mut self.gesture, Gesture::Idle) {
-            self.doc = base;
-            self.relayout();
+        self.playing = None;
+        if self.motion_frame.take().is_some() {
+            self.canvas_gen += 1;
         }
     }
 
-    /// Shows the playback's frame at `clock`; false once nothing is playing. A playback stops
-    /// when its layer is no longer selected or another edit takes over.
+    /// Samples into a temporary render document; saves and gestures read the authored document.
     pub fn step_motion(&mut self, clock: f64) -> bool {
         let Some(play) = &self.playing else { return false };
-        let ours = match &self.gesture {
-            Gesture::Idle => true,
-            Gesture::Styling { id, .. } => *id == play.id,
-            _ => false,
-        };
-        if !ours || self.style_target().as_deref() != Some(play.id.as_str()) {
+        if !self.gesture.is_idle() || self.style_target().as_deref() != Some(play.id.as_str()) {
             self.stop_motion();
             return true;
         }
-        match play.styles_at(clock) {
-            Some(styles) => {
-                self.preview_styles(styles);
-                true
+        let Some(styles) = play.styles_at(clock) else {
+            self.stop_motion();
+            return true;
+        };
+        if styles.is_empty() {
+            if self.motion_frame.take().is_some() {
+                self.canvas_gen += 1;
+                return true;
             }
-            None => {
-                self.stop_motion();
-                true
-            }
+            return false;
         }
+        let styles = styles.into_iter().map(|(k, v)| (k, v.map(|v| format!("{v} !important")))).collect();
+        let Some(op) = style_operation(&self.doc, &play.id, styles) else {
+            self.stop_motion();
+            return true;
+        };
+        match self.doc.apply(&Transaction::new("Motion preview", vec![op])) {
+            Ok(result) => {
+                let doc = Rc::new(result.document);
+                let (styled, layout) = lay_out(&doc, &self.page, &self.images);
+                self.motion_frame = Some((doc, Rc::new(styled), Rc::new(layout)));
+                self.canvas_gen += 1;
+            }
+            Err(_) => self.stop_motion(),
+        }
+        true
     }
 
     /// Gives the selection a preset animation: writes its `@keyframes` when the design has none
@@ -1690,7 +1708,7 @@ impl Editor {
             let mut order = self.doc.stylesheets.get(&sheet_id).map_or(0.0, |s| s.rules.values().map(|r| r.order).fold(0.0_f64, f64::max)) + 1.0;
             for (selector, decls) in preset.frames {
                 let declarations = decls.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
-                let rule = sheet_model::StyleRule { id: sheet_model::new_id("rule"), selector: (*selector).to_owned(), declarations, conditions: vec![sheet_model::Condition::Keyframes { name: preset.name.to_owned() }], order };
+                let rule = sheet_model::StyleRule { id: sheet_model::new_id("rule"), selector: (*selector).to_owned(), declarations, conditions: vec![sheet_model::Condition::Keyframes { name: preset.name.to_owned(), definition: None }], order };
                 order += 1.0;
                 ops.push(Operation::RuleInsert { stylesheet_id: sheet_id.clone(), rule });
             }
@@ -2644,6 +2662,7 @@ impl Editor {
         if !Editor::scrubs(name) {
             return;
         }
+        self.stop_motion();
         let typed = self.quick.iter().find(|f| f.name == name).and_then(|f| crate::props::number(&f.edit.text));
         let fallback = if matches!(kind, FieldKind::Percent | FieldKind::FillAlpha) { 100.0 } else { 0.0 };
         let start = typed.or_else(|| self.computed(name).and_then(|c| c.parse().ok())).unwrap_or(fallback);
@@ -2660,7 +2679,7 @@ impl Editor {
         let mut v = (start + delta * step).round();
         if matches!(kind, FieldKind::Percent | FieldKind::FillAlpha) {
             v = v.clamp(0.0, 100.0);
-        } else if !matches!(name.as_str(), "left" | "top" | "rotation" | "letter-spacing") {
+        } else if !matches!(name.as_str(), "left" | "top" | "rotation" | "letter-spacing" | "transition/delay" | "animation/delay") {
             v = v.max(0.0);
         }
         let text = format!("{v}");
@@ -4559,7 +4578,8 @@ mod tests {
         ed.play_motion(0.0);
         assert!(ed.playing.is_some());
         assert!(ed.step_motion(0.2));
-        let mid: f32 = style(&ed, &id, "opacity").and_then(|o| o.parse().ok()).unwrap_or(-1.0);
+        let mid = ed.motion_frame.as_ref().map(|(_, styled, _)| styled.nodes[styled.by_id[&id]].style.opacity).unwrap_or(-1.0);
+        assert_eq!(style(&ed, &id, "opacity"), None, "playback leaves the authored document untouched");
         assert!(mid > 0.3 && mid < 1.0, "halfway through an ease-out fade: {mid}");
         assert!(ed.step_motion(0.5));
         assert!(ed.playing.is_none(), "one run, then it ends");
@@ -4570,28 +4590,30 @@ mod tests {
     #[test]
     fn an_agents_tailwind_motion_shows_in_the_inspector_lists_its_rules_and_plays() {
         let (db, mut ed) = editor();
-        let html = r#"<button class="transition duration-300 ease-linear hover:scale-105">Go</button>"#;
+        let html = r#"<button class="transition duration-300 ease-linear hover:scale-105 hover:rotate-3">Go</button>"#;
         assert!(ed.paste_code(&db, html, false));
         let field = |ed: &Editor, name: &str| ed.quick.iter().find(|f| f.name == name).map(|f| f.edit.text.clone());
         assert_eq!(field(&ed, "transition/duration").as_deref(), Some("300"), "Tailwind's longhand shows in Motion");
         assert!(ed.motion_layer(Motion::Transition).is_some());
         assert!(
-            ed.rules.iter().any(|r| r.state == sheet_css::rules::State::Hover && r.declarations.get("transform").is_some_and(|v| v.contains("scale(1.05)"))),
+            ed.rules.iter().any(|r| r.state == sheet_css::rules::State::Hover && r.declarations.get("--sheet-tw-transform-3").is_some_and(|v| v.contains("1.05"))),
             "the hover rule is listed: {:?}", ed.rules
         );
         let id = ed.style_target().unwrap_or_default();
         ed.play_motion(0.0);
         assert!(ed.playing.is_some(), "{:?}", ed.status);
         ed.step_motion(0.15);
-        let mid = style(&ed, &id, "transform").unwrap_or_default();
-        assert_eq!(mid, "scale(1.025)", "halfway to the hover look");
+        let mid = ed.motion_frame.as_ref().and_then(|(doc, _, _)| doc.element(&id)?.styles.get("transform")).map(|v| v.trim_end_matches(" !important")).unwrap_or_default();
+        assert!(mid.contains("scale(1.025)") && mid.contains("rotate(1.5deg)"), "halfway to both hover transforms: {mid}");
         ed.stop_motion();
         assert_eq!(style(&ed, &id, "transform"), None, "stopping puts the layer back");
 
         // Editing a part writes one shorthand in place of the longhands.
         ed.set_motion(&db, Motion::Transition, 2, "ease-out");
         assert_eq!(style(&ed, &id, "transition-duration"), None);
-        assert!(style(&ed, &id, "transition").is_some_and(|t| t.contains("transform 300ms ease-out")), "{:?}", style(&ed, &id, "transition"));
+        let css = style(&ed, &id, "transition").expect("inline transition");
+        assert!(css.contains("color 300ms ease-out") && css.contains("transform 300ms linear"), "{css}");
+        assert_eq!(ed.motion_layer(Motion::Transition).expect("winning transition").parts[2], "ease-out");
     }
 
     #[test]
@@ -4604,10 +4626,38 @@ mod tests {
         assert!(ed.rules.iter().any(|r| r.conditions.iter().any(|c| c == "@keyframes glow")), "its keyframes are listed");
         ed.play_motion(0.0);
         ed.step_motion(0.5);
-        assert_eq!(style(&ed, &id, "opacity").as_deref(), Some("0.6"));
+        assert!(ed.motion_frame.as_ref().is_some_and(|(_, styled, _)| (styled.nodes[styled.by_id[&id]].style.opacity - 0.6).abs() < 0.001));
         ed.stop_motion();
         ed.clear_motion(&db, Motion::Animation);
         assert_eq!(style(&ed, &id, "animation").as_deref(), Some("none"), "the class still sets it, so inline turns it off");
+        assert!(ed.motion_layer(Motion::Animation).is_none());
+    }
+
+    #[test]
+    fn a_motion_scrub_uses_authored_styles_even_during_playback() {
+        let (db, mut ed) = editor();
+        let html = r#"<style>@keyframes glow{from{opacity:0}to{opacity:1}}.badge{animation:glow 1s linear infinite;transition-duration:75ms}</style><span class="badge" style="transition-property: opacity;transition-duration: 200ms">New</span>"#;
+        assert!(ed.paste_code(&db, html, false));
+        let id = ed.style_target().unwrap();
+        ed.play_motion(0.0);
+        assert!(ed.step_motion(0.5));
+        assert!(ed.gesture.is_idle());
+        assert_eq!(style(&ed, &id, "opacity"), None);
+        ed.begin_scrub("transition/duration");
+        ed.end_scrub(&db, false);
+        assert_eq!(style(&ed, &id, "opacity"), None);
+        ed.play_motion(0.0);
+        ed.step_motion(0.5);
+        ed.begin_scrub("transition/duration");
+        ed.scrub_to(10.0);
+        assert!(!ed.step_motion(0.65));
+        ed.scrub_to(15.0);
+        ed.end_scrub(&db, false);
+        assert_eq!(style(&ed, &id, "transition").as_deref(), Some("opacity 350ms"));
+        assert_eq!(style(&ed, &id, "transition-duration"), None);
+        assert_eq!(style(&ed, &id, "transition-property"), None);
+        assert_eq!(ed.motion_layer(Motion::Transition).unwrap().parts[1], "350ms");
+        ed.clear_motion(&db, Motion::Animation);
         assert!(ed.motion_layer(Motion::Animation).is_none());
     }
 

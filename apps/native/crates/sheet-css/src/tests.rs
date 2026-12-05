@@ -221,3 +221,22 @@ fn hover_rules_stay_off_the_still_canvas_but_give_the_hover_look_when_asked() {
     let (_, label_hover) = StyledTree::hover_declarations(&d, &None, env, "label", &Default::default());
     assert_eq!(label_hover.get("color").map(String::as_str), Some("red"), "hovering a child hovers its ancestors too");
 }
+
+
+#[test]
+fn scope_hover_and_root_order_match_between_css_list_and_canvas() {
+    let base = Document::empty("d", "D", 0.0);
+    let html = "<style>:root > div:first-child{opacity:.4} body:hover > div:first-child{opacity:.9}</style><div>First</div><div>Second</div>";
+    let import = base.import_html(html, sheet_model::html::Target::Append { parent: None }).unwrap();
+    let mut doc = base.apply(&sheet_model::Transaction::new("Fixture", import.operations)).unwrap().document;
+    let roots = doc.ordered_roots();
+    doc.roots.reverse();
+    let env = Env { viewport: (1440.0, 900.0) };
+    let (rest, hover) = StyledTree::hover_declarations(&doc, &None, env, &roots[0], &Default::default());
+    assert_eq!(rest["opacity"], ".4");
+    assert_eq!(hover["opacity"], ".9");
+    let matched = crate::rules::rules_for(&doc, env.viewport, &roots[0]);
+    assert!(matched.iter().any(|r| r.state == crate::rules::State::Rest));
+    assert!(matched.iter().any(|r| r.state == crate::rules::State::Hover));
+    assert!(crate::rules::rules_for(&doc, env.viewport, &roots[1]).is_empty());
+}

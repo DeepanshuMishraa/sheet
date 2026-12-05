@@ -1335,9 +1335,7 @@ fn pen_preview(t: &Theme, ed: &Editor) -> El {
 }
 
 fn canvas(t: &Theme, ed: &Editor) -> El {
-    let styled = ed.styled.clone();
-    let layout = ed.layout.clone();
-    let doc = ed.doc.clone();
+    let (doc, styled, layout) = ed.motion_frame.clone().unwrap_or_else(|| (ed.doc.clone(), ed.styled.clone(), ed.layout.clone()));
     let selected = ed.selected.clone();
     let drag_live = ed.drag_live.clone();
     // A page's stage colour is the colour behind its frames: the whole canvas, not a box.

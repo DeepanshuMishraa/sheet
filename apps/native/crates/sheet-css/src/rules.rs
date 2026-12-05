@@ -36,20 +36,22 @@ pub struct Matched {
 struct DocEl<'a> {
     doc: &'a Document,
     index: &'a Index,
-    id: &'a str,
+    id: Option<&'a str>,
+    roots: &'a [String],
     /// The hovered element, when asking for hover looks.
     hovered: Option<&'a str>,
 }
 
 impl<'a> DocEl<'a> {
     fn at(self, id: &'a str) -> DocEl<'a> {
-        DocEl { id, ..self }
+        DocEl { id: Some(id), ..self }
     }
     fn siblings(&self) -> Vec<&'a str> {
-        let parent = self.doc.nodes.get(self.id).and_then(|n| n.parent_id());
-        let ids: &'a [String] = match parent {
-            Some(p) => self.index.children(p),
-            None => &self.doc.roots,
+        let Some(id) = self.id else { return Vec::new() };
+        let ids = if self.roots.iter().any(|root| root == id) {
+            self.roots
+        } else {
+            self.doc.nodes.get(id).and_then(|n| n.parent_id()).map_or(self.roots, |p| self.index.children(p))
         };
         ids.iter().map(String::as_str).filter(|id| self.doc.element(id).is_some()).collect()
     }
@@ -57,7 +59,7 @@ impl<'a> DocEl<'a> {
 
 impl<'a> Element for DocEl<'a> {
     fn tag(&self) -> &str {
-        self.doc.element(self.id).map_or("", |e| e.tag.as_str())
+        self.id.and_then(|id| self.doc.element(id)).map_or("", |e| e.tag.as_str())
     }
     fn id(&self) -> Option<&str> {
         self.attr("id")
@@ -66,33 +68,38 @@ impl<'a> Element for DocEl<'a> {
         self.attr("class").is_some_and(|c| c.split_ascii_whitespace().any(|x| x == class))
     }
     fn attr(&self, name: &str) -> Option<&str> {
-        self.doc.element(self.id).and_then(|e| e.attributes.get(name)).map(String::as_str)
+        self.doc.element(self.id?).and_then(|e| e.attributes.get(name)).map(String::as_str)
     }
     fn parent(&self) -> Option<Self> {
-        let p = self.doc.nodes.get(self.id)?.parent_id()?;
+        let id = self.id?;
+        if self.roots.iter().any(|root| root == id) {
+            return Some(DocEl { id: None, ..*self });
+        }
+        let p = self.doc.nodes.get(id)?.parent_id()?;
         self.doc.element(p).map(|e| self.at(e.id.as_str()))
     }
     fn prev_sibling(&self) -> Option<Self> {
         let s = self.siblings();
-        let i = s.iter().position(|id| *id == self.id)?;
+        let i = s.iter().position(|id| Some(*id) == self.id)?;
         i.checked_sub(1).map(|j| self.at(s[j]))
     }
     fn next_sibling(&self) -> Option<Self> {
         let s = self.siblings();
-        let i = s.iter().position(|id| *id == self.id)?;
+        let i = s.iter().position(|id| Some(*id) == self.id)?;
         s.get(i + 1).map(|id| self.at(id))
     }
     fn is_scope(&self) -> bool {
-        false
+        self.id.is_none()
     }
     fn has_children(&self) -> bool {
-        !self.index.children(self.id).is_empty()
+        self.id.map_or(!self.roots.is_empty(), |id| !self.index.children(id).is_empty())
     }
     fn hovered(&self) -> bool {
         let Some(h) = self.hovered else { return false };
+        if self.id.is_none() { return true; }
         let mut at = Some(h);
         while let Some(id) = at {
-            if id == self.id {
+            if Some(id) == self.id {
                 return true;
             }
             at = self.doc.nodes.get(id).and_then(|n| n.parent_id());
@@ -106,7 +113,13 @@ impl<'a> Element for DocEl<'a> {
 /// out; `@container` rules are listed whatever the container's size.
 pub fn rules_for(doc: &Document, viewport: (f32, f32), id: &str) -> Vec<Matched> {
     let index = doc.index();
-    let rest = DocEl { doc, index: &index, id, hovered: None };
+    let mut top = id;
+    while let Some(parent) = doc.nodes.get(top).and_then(|node| node.parent_id()) {
+        top = parent;
+    }
+    let page = doc.is_page_node(top).then(|| top.to_owned());
+    let roots = doc.visible_roots(&page);
+    let rest = DocEl { doc, index: &index, id: Some(id), roots: &roots, hovered: None };
     let hover = DocEl { hovered: Some(id), ..rest };
     let mut out = Vec::new();
     for sheet in doc.ordered_stylesheets() {
@@ -131,7 +144,7 @@ pub fn rules_for(doc: &Document, viewport: (f32, f32), id: &str) -> Vec<Matched>
                 Condition::Media { query } => format!("@media {query}"),
                 Condition::Container { query } => format!("@container {query}"),
                 Condition::Supports { query } => format!("@supports {query}"),
-                Condition::Keyframes { name } => format!("@keyframes {name}"),
+                Condition::Keyframes { name, .. } => format!("@keyframes {name}"),
             }).collect();
             out.push(Matched { sheet: sheet.name.clone(), selector: rule.selector.clone(), conditions, declarations: rule.declarations.clone(), state });
         }

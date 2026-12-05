@@ -368,7 +368,7 @@ fn compound_matches<E: Element>(c: &Compound, e: E) -> bool {
         if !scope_ok || c.id.is_some() || !c.classes.is_empty() || !c.attrs.is_empty() {
             return false;
         }
-        return c.pseudos.iter().all(|p| matches!(p, Pseudo::Scope));
+        return c.pseudos.iter().all(|p| pseudo_matches(p, e));
     }
     if let Some(tag) = &c.tag
         && tag != "*"

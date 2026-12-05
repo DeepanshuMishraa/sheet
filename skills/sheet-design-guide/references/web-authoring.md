@@ -112,7 +112,9 @@ It does **not** hold `@font-face`. So:
   section to watch a layer's animation, or its transition to the `:hover` look
   and back.
 - Add a `prefers-reduced-motion: reduce` media condition on a rule that sets
-  `transition: none` for the same selectors.
+  `transition: none !important` and `animation: none !important` for the same
+  selectors. Keep inline motion declarations at normal priority so this rule
+  can override them.
 - Judge the static composition before adding motion, and keep it to a few
   meaningful moments.
 

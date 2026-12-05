@@ -95,8 +95,8 @@ pub fn mix(a: &str, b: &str, t: f32) -> String {
         return format!("rgba({}, {}, {}, {})", byte(l(x.r, y.r)), byte(l(x.g, y.g)), byte(l(x.b, y.b)), (l(x.a, y.a) * 1000.0).round() / 1000.0);
     }
     let (a, b) = match (a.trim(), b.trim()) {
-        ("none", other) => (identity(other), other.to_owned()),
-        (other, "none") => (other.to_owned(), identity(other)),
+        ("none", other) => (identity(other).unwrap_or_else(|| "none".into()), other.to_owned()),
+        (other, "none") => (other.to_owned(), identity(other).unwrap_or_else(|| "none".into())),
         (x, y) => (x.to_owned(), y.to_owned()),
     };
     let (sa, na) = shape(&a);
@@ -145,18 +145,27 @@ fn shape(value: &str) -> (Vec<String>, Vec<f32>) {
     (texts, nums)
 }
 
-/// A transform like `value` that does nothing: scales of 1, every other number 0.
-fn identity(value: &str) -> String {
+/// The identity for a supported transform or filter list, in the same units.
+fn identity(value: &str) -> Option<String> {
     let (texts, nums) = shape(value);
     let mut out = String::new();
     for (i, text) in texts.iter().enumerate() {
         out.push_str(text);
         if i < nums.len() {
-            let function = out.rsplit([' ', ')']).next().unwrap_or("");
-            out.push_str(if function.trim_start().starts_with("scale") { "1" } else { "0" });
+            let (head, _) = out.rsplit_once('(')?;
+            let function = head.rsplit([' ', ')']).next().unwrap_or("").trim();
+            let one = matches!(function, "scale" | "scaleX" | "scaleY" | "scaleZ" | "scale3d"
+                | "brightness" | "contrast" | "opacity" | "saturate");
+            let zero = matches!(function, "translate" | "translateX" | "translateY" | "translateZ" | "translate3d"
+                | "rotate" | "rotateX" | "rotateY" | "rotateZ" | "skew" | "skewX" | "skewY"
+                | "blur" | "grayscale" | "hue-rotate" | "invert" | "sepia");
+            if !one && !zero {
+                return None;
+            }
+            out.push_str(if zero { "0" } else if texts[i + 1].starts_with('%') { "100" } else { "1" });
         }
     }
-    out
+    Some(out)
 }
 
 /// One property's keyframes: offset (0–1), value, and the easing a keyframe sets for the
@@ -164,12 +173,24 @@ fn identity(value: &str) -> String {
 type Points = Vec<(f32, String, Option<Easing>)>;
 
 /// The keyframes of `@keyframes name` in `doc`, by property, with blocks merged by offset.
-pub fn keyframes(doc: &Document, name: &str) -> BTreeMap<String, Points> {
+fn keyframes(doc: &Document, name: &str, viewport: (f32, f32)) -> BTreeMap<String, Points> {
     let mut by_prop: BTreeMap<String, Points> = BTreeMap::new();
     for sheet in doc.ordered_stylesheets() {
+        let mut previous = None;
         for rule in sheet.ordered_rules() {
-            if !rule.conditions.iter().any(|c| matches!(c, Condition::Keyframes { name: n } if n == name)) {
+            let conditions = rule.conditions.as_slice();
+            let new_definition = previous.replace(conditions) != Some(conditions);
+            if !conditions.iter().any(|c| matches!(c, Condition::Keyframes { name: n, .. } if n == name))
+                || !conditions.iter().all(|c| match c {
+                    Condition::Keyframes { .. } => true,
+                    Condition::Media { query } => sheet_css::cascade::media_matches(query, viewport, false),
+                    Condition::Container { .. } | Condition::Supports { .. } => false,
+                })
+            {
                 continue;
+            }
+            if new_definition {
+                by_prop.clear();
             }
             let easing = rule.declarations.get("animation-timing-function").map(|e| Easing::parse(e));
             for offset in rule.selector.split(',').filter_map(offset) {
@@ -189,13 +210,13 @@ pub fn keyframes(doc: &Document, name: &str) -> BTreeMap<String, Points> {
 
 /// Whether `doc` has `@keyframes name`.
 pub fn has_keyframes(doc: &Document, name: &str) -> bool {
-    doc.stylesheets.values().any(|s| s.rules.values().any(|r| r.conditions.iter().any(|c| matches!(c, Condition::Keyframes { name: n } if n == name))))
+    doc.stylesheets.values().any(|s| s.rules.values().any(|r| r.conditions.iter().any(|c| matches!(c, Condition::Keyframes { name: n, .. } if n == name))))
 }
 
 /// Every `@keyframes` name in `doc`, sorted.
 pub fn keyframe_names(doc: &Document) -> Vec<String> {
     let mut names: Vec<String> = doc.stylesheets.values().flat_map(|s| s.rules.values()).flat_map(|r| r.conditions.iter()).filter_map(|c| match c {
-        Condition::Keyframes { name } => Some(name.clone()),
+        Condition::Keyframes { name, .. } => Some(name.clone()),
         _ => None,
     }).collect();
     names.sort();
@@ -211,21 +232,23 @@ fn offset(sel: &str) -> Option<f32> {
     }
 }
 
-/// The value of `points` at progress `p`, easing each segment between keyframes. `base` stands
-/// in at 0% and 100% when the keyframes leave them out, as CSS uses the element's own value.
-fn sample(points: &Points, base: Option<&str>, p: f32, easing: Easing) -> Option<String> {
-    let mut pts = points.clone();
-    let fallback = |pts: &Points, first: bool| base.map(str::to_owned).or_else(|| (if first { pts.first() } else { pts.last() }).map(|(_, v, _)| v.clone()));
-    if pts.first().is_none_or(|(o, _, _)| *o > 0.0) {
-        let v = fallback(&pts, true)?;
-        pts.insert(0, (0.0, v, None));
+/// Fills omitted endpoints once, using the element's resting value.
+fn fill_endpoints(points: &mut Points, base: &str) {
+    if let Some((offset, value, _)) = points.first()
+        && *offset > 0.0
+    {
+        points.insert(0, (0.0, if base.is_empty() { value.clone() } else { base.into() }, None));
     }
-    if pts.last().is_none_or(|(o, _, _)| *o < 1.0) {
-        let v = fallback(&pts, false)?;
-        pts.push((1.0, v, None));
+    if let Some((offset, value, _)) = points.last()
+        && *offset < 1.0
+    {
+        points.push((1.0, if base.is_empty() { value.clone() } else { base.into() }, None));
     }
-    let i = pts.windows(2).position(|w| p <= w[1].0).unwrap_or(pts.len().saturating_sub(2));
-    let (a, b) = (&pts[i], &pts[(i + 1).min(pts.len() - 1)]);
+}
+
+fn sample(points: &Points, p: f32, easing: Easing) -> Option<String> {
+    let a = points.partition_point(|point| point.0 < p).saturating_sub(1).min(points.len().saturating_sub(2));
+    let (a, b) = (points.get(a)?, points.get(a + 1)?);
     let span = (b.0 - a.0).max(f32::EPSILON);
     Some(mix(&a.1, &b.1, a.2.unwrap_or(easing).at((p - a.0) / span)))
 }
@@ -243,7 +266,7 @@ impl Timing {
         let part = |name: &str| motion.index(name).and_then(|i| layer.parts.get(i)).map(String::as_str).unwrap_or("");
         Timing {
             duration: seconds(part("duration")).unwrap_or(0.0).max(0.0),
-            delay: seconds(part("delay")).unwrap_or(0.0).max(0.0),
+            delay: seconds(part("delay")).unwrap_or(0.0),
             easing: if part("easing").is_empty() { Easing::EASE } else { Easing::parse(part("easing")) },
         }
     }
@@ -263,6 +286,7 @@ struct AnimationTrack {
     repeat: Repeat,
     alternate: bool,
     reverse: bool,
+    backwards: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -286,8 +310,7 @@ const HOLD: f32 = 0.5;
 pub struct Playback {
     pub id: String,
     pub start: f64,
-    base: BTreeMap<String, String>,
-    animation: Option<AnimationTrack>,
+    animations: Vec<AnimationTrack>,
     transition: Option<TransitionTrack>,
 }
 
@@ -316,72 +339,80 @@ impl Silent {
 }
 
 impl Playback {
-    /// The motion of `id` from `rest` and `hover`, the declarations that win at rest and under
-    /// the pointer: inline styles, class CSS and Tailwind alike.
-    pub fn new(doc: &Document, id: &str, rest: BTreeMap<String, String>, hover: BTreeMap<String, String>, start: f64) -> Result<Playback, Silent> {
+    #[cfg(test)]
+    fn new(doc: &Document, id: &str, rest: BTreeMap<String, String>, hover: BTreeMap<String, String>, start: f64) -> Result<Playback, Silent> {
+        Self::new_in(doc, id, rest, hover, start, (1440.0, 900.0))
+    }
+
+    /// Resolves the selected layer's authored and hover styles into playable tracks.
+    pub fn new_in(doc: &Document, id: &str, rest: BTreeMap<String, String>, hover: BTreeMap<String, String>, start: f64, viewport: (f32, f32)) -> Result<Playback, Silent> {
         let clean = |m: BTreeMap<String, String>| -> BTreeMap<String, String> { m.into_iter().map(|(k, v)| (k, v.trim_end_matches("!important").trim().to_owned())).collect() };
         let (rest, hover) = (clean(rest), clean(hover));
         let mut silent = Silent::NoMotion;
-        let animation = match Motion::Animation.effective(&rest) {
-            Some(layer) => {
-                let timing = Timing::of(Motion::Animation, &layer);
-                let name = layer.parts.first().cloned().unwrap_or_default();
-                let props = keyframes(doc, &name);
-                let repeat = match layer.parts.get(3).map(|r| r.trim().to_ascii_lowercase()).filter(|r| !r.is_empty()) {
-                    Some(r) if r == "infinite" => Repeat::Forever,
-                    Some(r) => Repeat::Times(r.parse::<f32>().unwrap_or(1.0).max(0.0)),
-                    None => Repeat::Times(1.0),
-                };
-                let has = |k: &str| layer.extra.iter().any(|e| e.eq_ignore_ascii_case(k));
-                if props.is_empty() {
-                    silent = Silent::MissingKeyframes(name);
-                    None
-                } else if timing.duration <= 0.0 {
-                    silent = Silent::ZeroDuration;
-                    None
-                } else {
-                    Some(AnimationTrack { props, timing, repeat, alternate: has("alternate") || has("alternate-reverse"), reverse: has("reverse") || has("alternate-reverse") })
-                }
+        let animations: Vec<_> = Motion::Animation.effective_layers(&rest).into_iter().filter_map(|layer| {
+            let timing = Timing::of(Motion::Animation, &layer);
+            let name = &layer.parts[0];
+            let mut props = keyframes(doc, name, viewport);
+            let repeat = match layer.parts[3].trim().to_ascii_lowercase().as_str() {
+                "infinite" => Repeat::Forever,
+                value => Repeat::Times(value.parse::<f32>().unwrap_or(1.0).max(0.0)),
+            };
+            let has = |k: &str| layer.extra.iter().any(|e| e.eq_ignore_ascii_case(k));
+            if props.is_empty() {
+                silent = Silent::MissingKeyframes(name.clone());
+                return None;
             }
-            None => None,
-        };
-        let transition = match Motion::Transition.effective(&rest) {
-            Some(first) => {
-                // Each covered property takes the timing of the layer that names it; a
-                // longhand list (`color, opacity`) shares one timing.
-                let mut layers = vec![first];
-                if let Some(more) = rest.get("transition").filter(|_| !rest.contains_key("transition-property")) {
-                    layers = Motion::Transition.layers(more);
-                }
-                let mut covers: Vec<(String, Timing)> = Vec::new();
-                for layer in &layers {
-                    let timing = Timing::of(Motion::Transition, layer);
-                    let list = if layer.parts[0].trim().is_empty() { "all".to_owned() } else { layer.parts[0].to_ascii_lowercase() };
-                    for p in list.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-                        covers.push((p.to_owned(), timing));
-                    }
-                }
-                let timing_of = |k: &str| covers.iter().rev().find(|(p, _)| p == "all" || p == k || k.starts_with(&format!("{p}-"))).map(|(_, t)| *t);
-                let props: BTreeMap<_, _> = hover.iter()
-                    .filter(|(k, v)| rest.get(*k) != Some(*v))
-                    .filter_map(|(k, v)| timing_of(k).filter(|t| t.duration > 0.0).map(|t| (k.clone(), (rest.get(k).cloned().unwrap_or_else(|| initial(k)), v.clone(), t))))
-                    .collect();
-                if props.is_empty() {
-                    let changes = hover.iter().any(|(k, v)| rest.get(k) != Some(v));
-                    if animation.is_none() && silent == Silent::NoMotion {
-                        silent = if changes { Silent::ZeroDuration } else { Silent::NoHoverLook };
-                    }
-                    None
-                } else {
-                    Some(TransitionTrack { props })
-                }
+            if timing.duration <= 0.0 {
+                silent = Silent::ZeroDuration;
+                return None;
             }
-            None => None,
+            for (key, points) in &mut props {
+                let fallback = initial(key);
+                fill_endpoints(points, rest.get(key).map_or(&fallback, String::as_str));
+            }
+            Some(AnimationTrack {
+                props, timing, repeat,
+                alternate: has("alternate") || has("alternate-reverse"),
+                reverse: has("reverse") || has("alternate-reverse"),
+                backwards: has("backwards") || has("both"),
+            })
+        }).collect();
+        let layers = Motion::Transition.effective_layers(&rest);
+        let transition = if layers.is_empty() {
+            None
+        } else {
+            let mut covers: Vec<(String, Timing)> = Vec::new();
+            for layer in &layers {
+                let timing = Timing::of(Motion::Transition, layer);
+                let prop = if layer.parts[0].trim().is_empty() { "all".to_owned() } else { layer.parts[0].to_ascii_lowercase() };
+                covers.push((prop, timing));
+            }
+            let timing_of = |k: &str| covers.iter().rev().find(|(p, _)| p == "all" || p == k || k.starts_with(&format!("{p}-"))).map(|(_, t)| *t);
+            let keys: std::collections::BTreeSet<_> = rest.keys().chain(hover.keys()).collect();
+            let mut changes = false;
+            let props: BTreeMap<_, _> = keys.into_iter()
+                .filter(|k| !k.starts_with("transition") && !k.starts_with("animation"))
+                .filter_map(|k| {
+                    let fallback = initial(k);
+                    let a = rest.get(k).unwrap_or(&fallback);
+                    let b = hover.get(k).unwrap_or(&fallback);
+                    if a == b || a.is_empty() || b.is_empty() { return None; }
+                    changes = true;
+                    timing_of(k).filter(|t| t.duration > 0.0).map(|t| (k.clone(), (a.clone(), b.clone(), t)))
+                }).collect();
+            if props.is_empty() {
+                if animations.is_empty() && silent == Silent::NoMotion {
+                    silent = if changes { Silent::ZeroDuration } else { Silent::NoHoverLook };
+                }
+                None
+            } else {
+                Some(TransitionTrack { props })
+            }
         };
-        if animation.is_none() && transition.is_none() {
+        if animations.is_empty() && transition.is_none() {
             return Err(silent);
         }
-        Ok(Playback { id: id.to_owned(), start, base: rest, animation, transition })
+        Ok(Playback { id: id.to_owned(), start, animations, transition })
     }
 
     /// The inline styles the layer shows at `clock`, or `None` once everything has played.
@@ -406,7 +437,7 @@ impl Playback {
                 }
             }
         }
-        if let Some(an) = &self.animation {
+        for an in &self.animations {
             let Timing { duration: d, delay, easing } = an.timing;
             let elapsed = (t - delay).max(0.0) / d;
             let done = match an.repeat {
@@ -415,6 +446,7 @@ impl Playback {
             };
             if !done {
                 running = true;
+                if t < delay && !an.backwards { continue; }
                 let round = elapsed.floor();
                 let mut p = elapsed - round;
                 if an.alternate && (round as u32) % 2 == 1 {
@@ -424,8 +456,7 @@ impl Playback {
                     p = 1.0 - p;
                 }
                 for (k, points) in &an.props {
-                    let base = self.base.get(k).cloned().or_else(|| Some(initial(k))).filter(|v| !v.is_empty());
-                    if let Some(v) = sample(points, base.as_deref(), p, easing) {
+                    if let Some(v) = sample(points, p, easing) {
                         out.insert(k.clone(), Some(v));
                     }
                 }
@@ -436,7 +467,7 @@ impl Playback {
 
     /// Whether this playback loops until stopped.
     pub fn forever(&self) -> bool {
-        self.animation.as_ref().is_some_and(|a| a.repeat == Repeat::Forever)
+        self.animations.iter().any(|a| a.repeat == Repeat::Forever)
     }
 }
 
@@ -528,6 +559,38 @@ mod tests {
         let at = |t: f64| play.styles_at(t).and_then(|s| s.get("transform").cloned().flatten());
         assert_eq!(at(0.4).as_deref(), Some("translateY(-10px)"), "the first stretch steps, so it holds");
         assert_eq!(at(0.75).as_deref(), Some("translateY(-5px)"), "the second has no keyframe easing, so it runs linear");
+    }
+
+    #[test]
+    fn transition_tracks_keep_their_own_delays_and_rest_only_properties() {
+        let doc = Document::empty("d", "D", 0.0);
+        let rest = BTreeMap::from([
+            ("transition-property".into(), "opacity, filter".into()),
+            ("transition-duration".into(), "1s, 2s".into()),
+            ("transition-delay".into(), "-250ms".into()),
+            ("transition-timing-function".into(), "linear".into()),
+            ("opacity".into(), "0".into()),
+            ("filter".into(), "none".into()),
+        ]);
+        let hover = BTreeMap::from([("filter".into(), "brightness(2)".into())]);
+        let play = Playback::new(&doc, "x", rest, hover, 0.0).unwrap();
+        let frame = play.styles_at(0.0).unwrap();
+        assert_eq!(frame["opacity"].as_deref(), Some("0.25"));
+        assert_eq!(frame["filter"].as_deref(), Some("brightness(1.125)"));
+    }
+
+    #[test]
+    fn later_active_animations_respect_delay_fill_and_media() {
+        let doc = Document::empty("d", "D", 0.0);
+        let html = "<style>@keyframes glow{from{opacity:0}to{opacity:1}} @media (min-width:2000px){@keyframes glow{from{opacity:.7}to{opacity:.8}}}</style><div></div>";
+        let import = doc.import_html(html, sheet_model::html::Target::Append { parent: None }).unwrap();
+        let doc = doc.apply(&sheet_model::Transaction::new("Import", import.operations)).unwrap().document;
+        let play = |css: &str| Playback::new(&doc, "x", BTreeMap::from([("animation".into(), css.into())]), BTreeMap::new(), 0.0).unwrap();
+        let normal = play("none, glow 1s linear 250ms");
+        assert!(normal.styles_at(0.1).unwrap().is_empty());
+        assert_eq!(normal.styles_at(0.5).unwrap()["opacity"].as_deref(), Some("0.25"));
+        assert_eq!(play("glow 1s linear 250ms backwards").styles_at(0.1).unwrap()["opacity"].as_deref(), Some("0"));
+        assert_eq!(play("glow 1s linear -250ms").styles_at(0.0).unwrap()["opacity"].as_deref(), Some("0.25"));
     }
 
     #[test]
