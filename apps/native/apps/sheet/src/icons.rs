@@ -41,6 +41,8 @@ svgs! {
     "images" => "duotone/images.svg",
     "sparkles" => "duotone/sparkles.svg",
     "folder" => "duotone/folder.svg",
+    // Drawn for Sheet in the set's two-tone style; Kubai has no house.
+    "home" => "duotone/home.svg",
     "archive" => "duotone/archive.svg",
     "file" => "duotone/file.svg",
     "comment" => "duotone/message-square.svg",

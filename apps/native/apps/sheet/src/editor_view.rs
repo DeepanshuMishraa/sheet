@@ -21,6 +21,8 @@ const LEFT: f32 = 260.0;
 const RIGHT: f32 = 288.0;
 const BAR: f32 = 48.0;
 const LAYER_ROW: f32 = 24.0;
+/// The Components panel's shortest height: its header and a row.
+const COMPONENTS_MIN: f32 = 72.0;
 /// The space between the editor's islands and around them.
 const GUTTER: f32 = 10.0;
 /// How far each level of the layers tree steps in.
@@ -70,10 +72,19 @@ fn titlebar(t: &Theme, s: &App, ed: &Editor, leading: f32) -> El {
                 .child(logo),
         );
     }
+    // Where to go next: back to the files, or straight into a new design. One glass capsule,
+    // as the file browser groups its theme and settings buttons.
+    let go = crate::widgets::chrome_glass(t, row().h(32.0).px(2.0).radius(10.0).continuous_corners().items_center())
+        .child(icon_button(t, "titlebar/home", "home", "All files").on_press(|s: &mut App| s.go_home()))
+        .child(icon_button(t, "titlebar/new", "plus", "New design").on_press_tx(|s: &mut App, tx: &mut Tx| {
+            s.create();
+            crate::tabs::reveal_active(s, tx);
+        }));
     row()
         .w_full()
         .h(BAR)
-        .pl(leading.max(12.0) + 4.0)
+        // Clear of the traffic lights by the same room Finder leaves before its first button.
+        .pl(leading.max(12.0) + 14.0)
         .pr(12.0)
         .gap(6.0)
         .items_center()
@@ -84,7 +95,8 @@ fn titlebar(t: &Theme, s: &App, ed: &Editor, leading: f32) -> El {
             }
         }))
         .child(crate::tabs::strip(t, s).ml(4.0))
-        .child(el().grow(1.0).min_w(8.0))
+        .child(el().w(8.0))
+        .child(go)
         .child(branch_chip)
         .child(agents)
         .child(commit_button(t, ed))
@@ -456,8 +468,30 @@ fn components(t: &Theme, ed: &Editor) -> El {
         .item(Item::new("selection", "From selection").icon("layers").enabled(selected));
         s.open_menu(m);
     });
+    // The rule above is the grip: drag it to give the components or the layers more room.
+    let held = ed.components_resize.is_some();
+    let grip = el().key("components/resize").w_full().h(9.0).px(12.0).items_center().hit().cursor(Cursor::ResizeNs).label("Resize components")
+        .child(el().w_full().h(1.0).fill(if held { t.accent } else { t.line.alpha(0.7) }))
+        .on_drag(|s: &mut App, d: &mut Drag, _tx: &mut Tx| {
+            let Some(e) = s.editor_mut() else { return };
+            match d.phase {
+                Phase::Down => e.components_resize = Some(e.components_h),
+                Phase::Move => {
+                    if let Some(from) = e.components_resize {
+                        // Leave the layers at least their header and a few rows.
+                        let most = (e.viewport[3] - 200.0).max(COMPONENTS_MIN);
+                        e.components_h = (from - d.dy).clamp(COMPONENTS_MIN, most);
+                    }
+                }
+                Phase::Up => {
+                    if let (Some(from), true) = (e.components_resize.take(), d.cancelled()) {
+                        e.components_h = from;
+                    }
+                }
+            }
+        });
     // A floor so a long layers list never squeezes the components down to their header.
-    col().w_full().min_h(120.0).max_h(200.0).child(inset_rule(t))
+    col().key("components/panel").w_full().h(ed.components_h).shrink().min_h(COMPONENTS_MIN).child(grip)
         .child(section(t, "Components", Some(add)).px(12.0).pt(4.0))
         .child(col().key("components").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list))
 }

@@ -1,6 +1,8 @@
-//! The titlebar's tab strip: Files, then one tab per open design. The tab on screen is raised;
-//! the others wait behind it with their history, camera and selection. Double-click the raised
-//! tab to rename its design; ⌘W closes it.
+//! The titlebar's tab strip: one tab per open design, scrolling sideways when they outgrow the
+//! bar. The tab on screen is raised; the others wait behind it with their history, camera and
+//! selection. Double-click the raised tab to rename its design; ⌘W closes it. ⌃⇥ and ⌃⇧⇥ (or
+//! ⌘⇧] and ⌘⇧[) step through the tabs, and ⌘1 to ⌘9 jump to one. The titlebar's Home button
+//! goes back to the files.
 
 use rune::{El, el, row, text_input};
 
@@ -62,27 +64,72 @@ fn el_name_field(t: &Theme, edit: &rune::TextEdit) -> El {
     ).h(24.0))
 }
 
-/// Files, then the open designs in strip order.
+/// The open designs in strip order, in a row that scrolls sideways once they outgrow the bar.
 pub fn strip(t: &Theme, app: &App) -> El {
-    let home_on = app.editor().is_none();
-    let home = tab_shell(t, "tab/home".into(), home_on).px(9.0)
-        .help("All files")
-        .child(icon("folder", 14.0, if home_on { t.ink } else { t.muted_fg }))
-        .on_press(|s: &mut App| {
-            if s.editor().is_some() {
-                s.go_home();
-            }
-        });
-    // On the file browser with nothing open, there is nowhere to switch to: no strip.
-    if home_on && app.tab_order.is_empty() {
-        return el();
-    }
-    let mut strip = row().key("tabs").gap(4.0).items_center().shrink().min_w(0.0).child(home);
+    let mut strip = row().key("tabs").gap(4.0).py(2.0).items_center().animated_changes();
     for id in &app.tab_order {
         let active = app.editor().filter(|e| &e.design.id == id);
         let name = active.or_else(|| app.background.iter().map(|b| b.as_ref()).find(|e| &e.design.id == id)).map(|e| e.design.name.clone());
         let Some(name) = name else { continue };
-        strip = strip.child(design_tab(t, app, id, &name, active.is_some()));
+        strip = strip.child(design_tab(t, app, id, &name, active.is_some())
+            .transition(rune::Transition::scale(0.94).combined(rune::Transition::opacity()))
+            .transition_motion(mo::ENTER, mo::EXIT));
     }
-    strip
+    el().key("tabs/scroll").grow(1.0).min_w(0.0).scroll_x().scroll_edge_fade(16.0).child(strip)
+}
+
+/// Where a step of `step` tabs from `at` lands among `len` tabs, wrapping at the ends. From the
+/// file browser (`at` is `None`) a step forward lands on the first tab and back on the last.
+fn step_from(len: usize, at: Option<usize>, step: isize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let len = len as isize;
+    let next = match at {
+        Some(at) => at as isize + step,
+        None if step > 0 => step - 1,
+        None => len + step,
+    };
+    Some(next.rem_euclid(len) as usize)
+}
+
+/// Scrolls the strip to the tab on screen, once the next frame has built it.
+pub fn reveal_active(app: &App, tx: &mut rune::Tx) {
+    if let Some(e) = app.editor() {
+        tx.scroll_into_view_in("tabs/scroll", format!("tab/{}", e.design.id));
+    }
+}
+
+impl App {
+    /// Shows the tab `step` places along the strip (⌃⇥, ⌃⇧⇥, ⌘⇧] and ⌘⇧[).
+    pub fn step_tab(&mut self, step: isize) -> bool {
+        let at = self.editor().and_then(|e| self.tab_order.iter().position(|t| *t == e.design.id));
+        let Some(next) = step_from(self.tab_order.len(), at, step) else { return false };
+        let id = self.tab_order[next].clone();
+        self.open(&id);
+        true
+    }
+
+    /// Shows tab `n` (⌘1 to ⌘8, counting from 1); ⌘9 shows the last, as browsers do.
+    pub fn show_tab(&mut self, n: usize) -> bool {
+        let at = if n == 9 { self.tab_order.len().checked_sub(1) } else { n.checked_sub(1) };
+        let Some(id) = at.and_then(|k| self.tab_order.get(k)).cloned() else { return false };
+        self.open(&id);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::step_from;
+
+    #[test]
+    fn stepping_wraps_at_both_ends_and_enters_from_the_file_browser() {
+        assert_eq!(step_from(3, Some(0), 1), Some(1));
+        assert_eq!(step_from(3, Some(2), 1), Some(0));
+        assert_eq!(step_from(3, Some(0), -1), Some(2));
+        assert_eq!(step_from(3, None, 1), Some(0));
+        assert_eq!(step_from(3, None, -1), Some(2));
+        assert_eq!(step_from(0, None, 1), None);
+    }
 }

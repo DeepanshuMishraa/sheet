@@ -536,7 +536,7 @@ fn navigation_haptics_fire_on_pointer_down() {
         &format!("tab/{design}"),
         "branch-menu",
         "menu/item/1/branch:main",
-        "tab/home",
+        "titlebar/home",
         &format!("tab/close/{design}"),
     ];
     for (index, key) in controls.into_iter().enumerate() {
@@ -558,6 +558,73 @@ fn navigation_haptics_fire_on_pointer_down() {
     rt.frame(6.1);
     assert!(rt.take_haptics().is_empty(), "keyboard navigation");
     assert!(rt.state.settings.is_some(), "keyboard activation opened Settings");
+}
+
+#[cfg(test)]
+#[test]
+fn control_tab_steps_through_design_tabs_and_wraps() {
+    let mut app = App::init_at(":memory:".into(), true);
+    let db = app.db.as_ref().expect("test database");
+    let ids: Vec<String> = ["One", "Two", "Three"].iter().map(|n| db.create(n).expect("test design").id).collect();
+    for id in &ids {
+        app.open(id);
+    }
+    let mut rt = rune::Runtime::new(app, view, (1100.0, 760.0), rune::Env::default());
+    rt.frame(0.0);
+    let on_screen = |rt: &rune::Runtime<App>| rt.state.editor().map(|e| e.design.id.clone());
+    let ctrl = |shift| rune::Mods { ctrl: true, shift, ..rune::Mods::default() };
+    // A test runtime has no window keymap, so keys go to `on_key` as the app would route them.
+    let press = |rt: &mut rune::Runtime<App>, ev: KeyEvent| rt.update(|s, tx| assert!(on_key_capture(s, &ev, tx), "{:?} was taken", ev.key));
+
+    press(&mut rt, KeyEvent { key: Key::Tab, mods: ctrl(false) });
+    rt.frame(0.1);
+    assert_eq!(on_screen(&rt).as_ref(), Some(&ids[0]), "⌃⇥ from the last tab wraps to the first");
+    press(&mut rt, KeyEvent { key: Key::Tab, mods: ctrl(true) });
+    rt.frame(0.2);
+    assert_eq!(on_screen(&rt).as_ref(), Some(&ids[2]), "⌃⇧⇥ steps back");
+    press(&mut rt, KeyEvent { key: Key::Command('2'), mods: rune::Mods { cmd: true, ..rune::Mods::default() } });
+    rt.frame(0.3);
+    assert_eq!(on_screen(&rt).as_ref(), Some(&ids[1]), "⌘2 shows the second tab");
+    assert!(rt.find("folder").is_none() && rt.find("tab/home").is_none(), "no Files tab in the strip");
+    assert!(rt.find("titlebar/home").is_some() && rt.find("titlebar/new").is_some(), "Home and New sit in the titlebar");
+}
+
+#[cfg(test)]
+#[test]
+fn dragging_the_components_rule_resizes_the_panel() {
+    let mut app = App::init_at(":memory:".into(), true);
+    let design = app.db.as_ref().expect("test database").create("Resize test").expect("test design").id;
+    app.open(&design);
+    let mut rt = rune::Runtime::new(app, view, (1100.0, 760.0), rune::Env::default());
+    rt.frame(0.0);
+    let before = rt.state.editor().map(|e| e.components_h).expect("editor");
+    let (x, y) = rt.find("components/resize").expect("the components grip");
+    rt.pointer_down(x, y);
+    rt.frame(0.016);
+    rt.pointer_move(x, y - 80.0);
+    rt.frame(0.032);
+    rt.pointer_up(x, y - 80.0);
+    rt.frame(0.048);
+    let e = rt.state.editor().expect("editor");
+    assert!((e.components_h - (before + 80.0)).abs() < 0.5, "dragging up 80 grows the panel by 80, got {} from {before}", e.components_h);
+    assert!(e.components_resize.is_none(), "release lets go of the grip");
+}
+
+/// The window's keymap, ahead of whatever has focus: tab switching works from a focused tab,
+/// a field or the canvas alike, as in a browser. ⌃⇥ and ⌃⇧⇥, or ⌘⇧] and ⌘⇧[, step through
+/// the tabs; ⌘1 to ⌘9 jump to one. Dialogs and menus keep their keys.
+fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.settings.is_some() || s.palette.is_some() || s.menu.is_some() || s.confirm_delete.is_some() || s.paint_picker.is_some() {
+        return false;
+    }
+    let taken = match ev.key {
+        Key::Tab if ev.mods.ctrl => s.step_tab(if ev.mods.shift { -1 } else { 1 }),
+        Key::Command(c @ (']' | '}' | '[' | '{')) if ev.mods.shift => s.step_tab(if matches!(c, ']' | '}') { 1 } else { -1 }),
+        Key::Command(c @ '1'..='9') if !ev.mods.shift && !ev.mods.alt => c.to_digit(10).is_some_and(|n| s.show_tab(n as usize)),
+        _ => return false,
+    };
+    crate::tabs::reveal_active(s, tx);
+    taken
 }
 
 fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -916,6 +983,7 @@ fn main() {
         .color_scheme(settings::Prefs::load().theme.scheme())
         .titlebar(rune::Titlebar::new(48.0).traffic_lights(18.0, 17.0))
         .window_backdrop(backdrop)
+        .on_key_capture(on_key_capture)
         // The window's vibrancy, the Liquid Glass islands and the titlebar capsules.
         .max_native_materials(12);
     // On macOS, chrome over Sheet's own content is liquid glass drawn in the window.

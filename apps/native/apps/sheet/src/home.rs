@@ -259,7 +259,7 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
         .on_press(|s: &mut App| s.home_sidebar_open = !s.home_sidebar_open);
     let sidebar_toggle = if open { chrome_glass(t, sidebar_toggle) } else { sidebar_toggle };
     let (window_w, _) = cx.window_size();
-    let bar = row().w_full().h(52.0).pl(leading.max(12.0) + 8.0).pr(12.0).items_center().gap(10.0).window_drag()
+    let bar = row().w_full().h(52.0).pl(leading.max(12.0) + 14.0).pr(12.0).items_center().gap(10.0).window_drag()
         .child(search.absolute(((window_w - SEARCH_W) / 2.0).round(), 11.0))
         .child(row().grow(1.0).min_w(0.0).items_center().gap(8.0).child(sidebar_toggle).children((!open).then(|| icon_button(t, "home/new", "plus", "New design").continuous_corners().on_press(|s: &mut App| s.create()))).child(crate::tabs::strip(t, s)))
         .child(el().w(SEARCH_W + 20.0))
