@@ -96,14 +96,21 @@ Prefer content-driven rules over device names.
 ## States and motion
 
 The document model holds style rules with a selector, declarations, and
-media/container/supports conditions. It does **not** hold `@keyframes` or
-`@font-face`, and HTML/CSS import drops them. So:
+media/container/supports/keyframes conditions. A `@keyframes name` block is
+stored as one rule per offset (selector `from`, `50%`, `to`) with the condition
+`{ "kind": "keyframes", "name": "<name>" }`; HTML/CSS import does this for you.
+It does **not** hold `@font-face`. So:
 
 - Hover, press, focus: rules with `:hover`, `:active`, `:focus-visible`, plus a
   `transition` on the base rule (for example `transition: transform .2s ease,
-  background-color .2s ease`).
-- There are no entrance or looping keyframe animations. For continuous motion
-  use a shader; for everything else use state transitions.
+  background-color .2s ease`). Tailwind's `transition duration-300 ease-out
+  hover:scale-105` works the same way.
+- Entrance and looping motion: an `animation` that names `@keyframes` in the
+  design, or Tailwind's `animate-spin`, `animate-ping`, `animate-pulse` and
+  `animate-bounce`, which bring their keyframes.
+- The canvas stays still. The person presses Play in the inspector's Motion
+  section to watch a layer's animation, or its transition to the `:hover` look
+  and back.
 - Add a `prefers-reduced-motion: reduce` media condition on a rule that sets
   `transition: none` for the same selectors.
 - Judge the static composition before adding motion, and keep it to a few

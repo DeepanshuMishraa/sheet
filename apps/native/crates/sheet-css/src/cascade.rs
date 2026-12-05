@@ -122,7 +122,7 @@ fn container_holds(query: &ContainerQuery, nodes: &[Styled], parent: &[Option<us
 }
 
 /// `(min-width: 600px)` and friends against the page box.
-fn media_matches(query: &str, viewport: (f32, f32), dark: bool) -> bool {
+pub(crate) fn media_matches(query: &str, viewport: (f32, f32), dark: bool) -> bool {
     let q = query.to_ascii_lowercase();
     // A comma list matches when any part does.
     q.split(',').any(|part| {

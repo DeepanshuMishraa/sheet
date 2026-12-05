@@ -135,6 +135,18 @@ const FONTS: &[(&str, &str)] = &[("sans", "ui-sans-serif, system-ui, sans-serif"
 
 /// Utilities with fixed declarations, both directions. Longer entries first so export
 /// prefers them.
+/// Tailwind's `animate-*` utilities: name, the `animation` they set, and their keyframes.
+type Frames = &'static [(&'static str, &'static [(&'static str, &'static str)])];
+const ANIMATIONS: &[(&str, &str, Frames)] = &[
+    ("spin", "spin 1s linear infinite", &[("to", &[("transform", "rotate(360deg)")])]),
+    ("ping", "ping 1s cubic-bezier(0, 0, 0.2, 1) infinite", &[("75%, 100%", &[("transform", "scale(2)"), ("opacity", "0")])]),
+    ("pulse", "pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite", &[("50%", &[("opacity", "0.5")])]),
+    ("bounce", "bounce 1s infinite", &[
+        ("0%, 100%", &[("transform", "translateY(-25%)"), ("animation-timing-function", "cubic-bezier(0.8, 0, 1, 1)")]),
+        ("50%", &[("transform", "none"), ("animation-timing-function", "cubic-bezier(0, 0, 0.2, 1)")]),
+    ]),
+];
+
 const FIXED: &[(&str, &[(&str, &str)])] = &[
     ("truncate", &[("overflow", "hidden"), ("text-overflow", "ellipsis"), ("white-space", "nowrap")]),
     ("transition", &[("transition-property", "color, background-color, border-color, text-decoration-color, fill, stroke, opacity, box-shadow, transform, filter, backdrop-filter"), ("transition-timing-function", "cubic-bezier(0.4, 0, 0.2, 1)"), ("transition-duration", "150ms")]),
@@ -612,6 +624,23 @@ fn utility(u: &str) -> Option<Util> {
             one(k, format!("span {n} / span {n}"))
         }
         "duration" => one("transition-duration", value.parse::<u32>().ok().map(|n| format!("{n}ms")).or_else(|| arbitrary(value))?),
+        "delay" => one("transition-delay", value.parse::<u32>().ok().map(|n| format!("{n}ms")).or_else(|| arbitrary(value))?),
+        "animate" => one("animation", match ANIMATIONS.iter().find(|a| a.0 == value) {
+            Some((_, css, _)) => (*css).to_owned(),
+            None if value == "none" => "none".into(),
+            None => arbitrary(value)?,
+        }),
+        // Each sets `transform`, so on one element the last one wins; Tailwind composes them.
+        "scale" | "scale-x" | "scale-y" => {
+            let f = match prefix { "scale-x" => "scaleX", "scale-y" => "scaleY", _ => "scale" };
+            let n = value.parse::<f64>().ok().map(|n| format!("{}", n / 100.0)).or_else(|| arbitrary(value))?;
+            one("transform", format!("{f}({})", negate(n)))
+        }
+        "rotate" => one("transform", format!("rotate({})", negate(value.parse::<f64>().ok().map(|n| format!("{n}deg")).or_else(|| arbitrary(value))?))),
+        "translate-x" | "translate-y" => {
+            let f = if prefix == "translate-x" { "translateX" } else { "translateY" };
+            one("transform", format!("{f}({})", negate(spacing(value, true)?)))
+        }
         "blur" => one("filter", format!("blur({})", table(BLURS, value).or_else(|| arbitrary(value))?)),
         "backdrop-blur" => one("backdrop-filter", format!("blur({})", table(BLURS, value).or_else(|| arbitrary(value))?)),
         "aspect" => one("aspect-ratio", arbitrary(value)?),
@@ -651,7 +680,7 @@ fn split_value(u: &str) -> Option<(&str, &str)> {
     const PREFIXES: &[&str] = &[
         "p", "px", "py", "pt", "pr", "pb", "pl", "m", "mx", "my", "mt", "mr", "mb", "ml", "space-x", "space-y", "gap", "gap-x", "gap-y", "w", "h", "min-w", "min-h", "max-w", "max-h", "size", "inset", "inset-x", "inset-y", "top", "right", "bottom", "left", "text", "bg", "from", "via",
         "to", "border", "border-t", "border-r", "border-b", "border-l", "border-x", "border-y", "rounded", "rounded-t", "rounded-r", "rounded-b", "rounded-l", "rounded-tl", "rounded-tr", "rounded-br", "rounded-bl", "shadow", "font", "leading", "tracking", "opacity", "z", "order", "basis", "flex",
-        "grid-cols", "grid-rows", "col-span", "row-span", "duration", "blur", "backdrop-blur", "aspect", "fill", "stroke", "cursor",
+        "grid-cols", "grid-rows", "col-span", "row-span", "duration", "delay", "animate", "scale", "scale-x", "scale-y", "rotate", "translate-x", "translate-y", "blur", "backdrop-blur", "aspect", "fill", "stroke", "cursor",
     ];
     for i in dashes {
         let (p, v) = (&u[..i], &u[i + 1..]);
@@ -696,6 +725,7 @@ fn variant(v: &str) -> Option<Variant> {
 /// defines; those stay plain classes even when a utility has the same name.
 pub fn read(class: &str, defined: &HashSet<String>) -> Classes {
     let mut out = Classes::default();
+    let mut animations: Vec<&str> = Vec::new();
     let (mut dir, mut from, mut via, mut to) = (None, None, None, None);
     for token in class.split_whitespace() {
         if defined.contains(token) {
@@ -713,6 +743,9 @@ pub fn read(class: &str, defined: &HashSet<String>) -> Classes {
             continue;
         };
         out.tailwind = true;
+        if let Some((name, _, _)) = util.strip_prefix("animate-").and_then(|v| ANIMATIONS.iter().find(|a| a.0 == v)) {
+            animations.push(name);
+        }
         match (parsed, variants.is_empty()) {
             (Util::Decls(decls), true) => out.styles.extend(decls),
             (Util::Gradient(g), true) => match g {
@@ -744,6 +777,14 @@ pub fn read(class: &str, defined: &HashSet<String>) -> Classes {
                 None => {
                     out.styles.insert("background".into(), gradient);
                 }
+            }
+        }
+    }
+    // `animate-spin` needs its `@keyframes`, as Tailwind's stylesheet carries them.
+    for name in animations {
+        if let Some((_, _, frames)) = ANIMATIONS.iter().find(|a| a.0 == name) {
+            for (offset, decls) in *frames {
+                out.rules.push(((*offset).to_owned(), d(decls).into_iter().collect(), vec![Condition::Keyframes { name: name.to_owned() }]));
             }
         }
     }

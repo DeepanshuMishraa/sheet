@@ -934,16 +934,17 @@ fn scene_layers_light(s: &mut App) {
     s.theme_choice = ThemeChoice::Light;
 }
 
-/// The inspector's Motion section: the first frame gets a transition and the Pulse preset.
-/// Writes to the database, so run it on a copy (`SHEET_DATA_DIR`), with a tall `--size`.
+/// The inspector's Motion and CSS sections for what an agent writes: a button styled with
+/// Tailwind motion utilities, pasted and selected. Writes to the database, so run it on a copy
+/// (`SHEET_DATA_DIR`), with a tall `--size`.
 fn scene_motion(s: &mut App) {
     scene_inspector(s);
-    if let Some(preset) = motion::PRESETS.iter().find(|p| p.name == "pulse") {
-        s.with_editor(|e, db| {
-            e.set_style(db, "transition", Some("transform 250ms cubic-bezier(0.16, 1, 0.3, 1)".into()));
-            e.apply_animation_preset(db, preset);
-        });
-    }
+    let html = r#"<button class="transition duration-300 ease-out hover:scale-105 animate-pulse px-4 py-2 rounded-lg bg-blue-500 text-white">Try it</button>"#;
+    s.with_editor(|e, db| {
+        e.select(None);
+        e.paste_code(db, html, false);
+        e.css_open = true;
+    });
 }
 
 fn scene_layers_dark(s: &mut App) {

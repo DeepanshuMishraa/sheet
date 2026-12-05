@@ -272,6 +272,12 @@ pub struct Editor {
     pub scrub: Option<(String, f32)>,
     /// The selection's motion playing on the canvas, previewed each frame and never saved.
     pub playing: Option<crate::playback::Playback>,
+    /// The declarations that win on the inspector's target at rest (rules, then inline, then
+    /// `!important` rules), for what its Motion section shows.
+    pub declared: BTreeMap<String, String>,
+    /// The stylesheet rules that style the inspector's target, and the `@keyframes` its
+    /// animation plays, for the CSS list.
+    pub rules: Vec<sheet_css::rules::Matched>,
     /// Whether the commit dialog is open.
     pub committing: bool,
     /// Whether New design made this design in this session: left empty, it is discarded
@@ -445,7 +451,7 @@ pub const QUICK: &[(&str, FieldKind)] = &[
 /// The styles the structured fields stand for, which the CSS list leaves out.
 pub fn covered(css: &str) -> bool {
     css != "filter" && QUICK.iter().any(|(k, kind)| *k == css && !matches!(kind, FieldKind::Rotation | FieldKind::FillHex | FieldKind::FillAlpha | FieldKind::Motion(..)))
-        || matches!(css, "transform" | "background" | "color" | "position" | "transition" | "animation")
+        || matches!(css, "transform" | "background" | "color" | "position")
 }
 
 /// What a drag on empty canvas does.
@@ -646,6 +652,8 @@ impl Editor {
             css_open: false,
             scrub: None,
             playing: None,
+            declared: BTreeMap::new(),
+            rules: Vec::new(),
             committing: false,
             created_here: false,
             head: None,
@@ -1443,6 +1451,7 @@ impl Editor {
             None => {}
         }
         let Some(target) = self.style_target() else { return };
+        self.sync_declared(&target);
         let Some(e) = self.doc.element(&target) else { return };
         let fill = if self.is_svg() {
             let paints = self.svg_paints();
@@ -1468,7 +1477,7 @@ impl Editor {
                 FieldKind::FillHex => fill.as_ref().map(|p| p.hex.clone()).unwrap_or_default(),
                 FieldKind::FillAlpha => fill.as_ref().map(|p| p.alpha.to_string()).unwrap_or_default(),
                 FieldKind::Motion(m, i) => {
-                    let part = e.styles.get(m.property()).and_then(|v| m.parse(v).parts.get(i).cloned()).unwrap_or_default();
+                    let part = m.effective(&self.declared).and_then(|l| l.parts.get(i).cloned()).unwrap_or_default();
                     if m.is_time(i) { crate::motion::as_ms(&part) } else { part }
                 }
             }
@@ -1545,15 +1554,85 @@ impl Editor {
         }
     }
 
+    /// Reads what styles `target`: its matching rules, and the declarations that win at rest.
+    fn sync_declared(&mut self, target: &str) {
+        let viewport = sheet_render::page_box(&self.doc, &self.page);
+        let mut rules = sheet_css::rules::rules_for(&self.doc, viewport, target);
+        // Tailwind's preflight resets every element it covers; listing it would bury the rest.
+        rules.retain(|r| r.sheet != sheet_model::tailwind::BASE_STYLESHEET);
+        let (mut normal, mut important) = (BTreeMap::new(), BTreeMap::new());
+        for r in rules.iter().filter(|r| r.state == sheet_css::rules::State::Rest) {
+            for (k, v) in &r.declarations {
+                if v.trim_end().ends_with("!important") { important.insert(k.clone(), v.clone()) } else { normal.insert(k.clone(), v.clone()) };
+            }
+        }
+        if let Some(e) = self.doc.element(target) {
+            normal.extend(e.styles.clone());
+        }
+        normal.extend(important);
+        // The keyframes the animation plays sit with the rules, so the CSS list shows them.
+        if let Some(name) = Motion::Animation.effective(&normal).map(|l| l.parts[0].clone()) {
+            for sheet in self.doc.ordered_stylesheets() {
+                for rule in sheet.ordered_rules() {
+                    if rule.conditions.iter().any(|c| matches!(c, sheet_model::Condition::Keyframes { name: n } if *n == name)) {
+                        rules.push(sheet_css::rules::Matched { sheet: sheet.name.clone(), selector: rule.selector.clone(), conditions: vec![format!("@keyframes {name}")], declarations: rule.declarations.clone(), state: sheet_css::rules::State::Rest });
+                    }
+                }
+            }
+        }
+        self.declared = normal;
+        self.rules = rules;
+    }
+
+    /// The motion `m` the inspector's target shows, from inline styles, class CSS or Tailwind.
+    pub fn motion_layer(&self, m: Motion) -> Option<crate::motion::Layer> {
+        m.effective(&self.declared)
+    }
+
+    /// Inline longhands of `m` on the target, each mapped to removal: a shorthand written
+    /// beside them would be ambiguous.
+    fn inline_longhands_cleared(&self, m: Motion) -> BTreeMap<String, Option<String>> {
+        let inline = self.style_target().and_then(|id| self.doc.element(&id).map(|e| e.styles.clone())).unwrap_or_default();
+        m.longhands().iter().filter(|k| inline.contains_key(**k)).map(|k| ((*k).to_owned(), None)).collect()
+    }
+
+    /// The styles that set part `index` of motion `m` to `value`: the shorthand, built on what
+    /// the target shows now (a class or Tailwind's longhands included), written inline.
+    pub fn motion_styles(&self, m: Motion, index: usize, value: &str) -> BTreeMap<String, Option<String>> {
+        let mut layer = self.motion_layer(m).unwrap_or_else(|| m.parse(""));
+        if let Some(p) = layer.parts.get_mut(index) {
+            *p = value.trim().to_owned();
+        }
+        let mut styles = self.inline_longhands_cleared(m);
+        styles.insert(m.property().to_owned(), m.join(&layer));
+        styles
+    }
+
+    /// Sets part `index` of motion `m` to `value` as one undo step.
+    pub fn set_motion(&mut self, db: &Db, m: Motion, index: usize, value: &str) {
+        let styles = self.motion_styles(m, index, value);
+        self.set_styles(db, styles, "Edit motion");
+    }
+
+    /// Removes motion `m`: its inline styles go, and when a rule still sets it, an inline
+    /// `none` turns it off.
+    pub fn clear_motion(&mut self, db: &Db, m: Motion) {
+        let from_rules = self.rules.iter().any(|r| r.state == sheet_css::rules::State::Rest && r.declarations.keys().any(|k| k == m.property() || m.longhands().contains(&k.as_str())));
+        let mut styles = self.inline_longhands_cleared(m);
+        styles.insert(m.property().to_owned(), from_rules.then(|| "none".to_owned()));
+        self.set_styles(db, styles, "Remove motion");
+    }
+
     /// Plays the selection's motion on the canvas from `clock`, or says why there is none.
     pub fn play_motion(&mut self, clock: f64) {
         self.stop_motion();
         let Some(id) = self.style_target() else { return };
-        let Some(element) = self.doc.element(&id) else { return };
-        let styles = element.styles.clone();
+        if self.doc.element(&id).is_none() {
+            return;
+        }
         let env = sheet_css::Env { viewport: sheet_render::page_box(&self.doc, &self.page) };
         let (rest, hover) = StyledTree::hover_declarations(&self.doc, &self.page, env, &id);
-        match crate::playback::Playback::new(&self.doc, &id, &styles, rest, hover, clock) {
+        match crate::playback::Playback::new(&self.doc, &id, rest, hover, clock) {
             Ok(play) => self.playing = Some(play),
             Err(silent) => self.status = Some(silent.message()),
         }
@@ -1615,16 +1694,16 @@ impl Editor {
                 ops.push(Operation::RuleInsert { stylesheet_id: sheet_id.clone(), rule });
             }
         }
-        let current = self.style("animation").unwrap_or("").to_owned();
-        let mut layer = Motion::Animation.parse(&current);
         let defaults = Motion::Animation.parse(&format!("{} {}", preset.name, preset.timing));
+        let mut layer = Motion::Animation.effective(&self.declared).unwrap_or_else(|| defaults.clone());
         for (i, part) in layer.parts.iter_mut().enumerate() {
             if i == 0 || part.is_empty() {
                 part.clone_from(&defaults.parts[i]);
             }
         }
-        let value = Motion::Animation.join(&layer);
-        let Some(op) = style_operation(&self.doc, &id, BTreeMap::from([("animation".to_owned(), value)])) else { return };
+        let mut styles = self.inline_longhands_cleared(Motion::Animation);
+        styles.insert("animation".to_owned(), Motion::Animation.join(&layer));
+        let Some(op) = style_operation(&self.doc, &id, styles) else { return };
         ops.push(op);
         self.transact(db, Transaction::new(format!("Animate: {}", preset.title), ops));
     }
@@ -2496,7 +2575,10 @@ impl Editor {
         let (prop, css): (String, Option<String>) = match kind {
             FieldKind::Length => (name.to_owned(), some(crate::props::length(&value))),
             FieldKind::Raw => (name.to_owned(), some(value)),
-            FieldKind::Motion(m, i) => (m.property().to_owned(), m.with_part(self.style(m.property()).unwrap_or(""), i, &value)),
+            FieldKind::Motion(m, i) => {
+                self.set_motion(db, m, i, &value);
+                return;
+            }
             FieldKind::Rotation => {
                 let Ok(deg) = value.trim_end_matches('°').trim().parse::<f32>().or_else(|e| if value.is_empty() { Ok(0.0) } else { Err(e) }) else {
                     self.status = Some(format!("Rotation takes a number of degrees, not \u{201c}{value}\u{201d}. The layer was not rotated."));
@@ -2594,7 +2676,11 @@ impl Editor {
             }
             FieldKind::Rotation => ("transform".to_owned(), crate::props::with_rotation(self.style("transform"), v)),
             FieldKind::Percent => (name.clone(), (v < 100.0).then(|| format!("{}", v / 100.0))),
-            FieldKind::Motion(m, i) => (m.property().to_owned(), m.with_part(self.style(m.property()).unwrap_or(""), i, &text)),
+            FieldKind::Motion(m, i) => {
+                let styles = self.motion_styles(m, i, &text);
+                self.preview_styles(styles);
+                return;
+            }
             _ => (name.clone(), Some(crate::props::length(&text))),
         };
         self.preview_styles(BTreeMap::from([(prop, css)]));
@@ -4471,6 +4557,60 @@ mod tests {
         assert!(ed.playing.is_none(), "one run, then it ends");
         assert_eq!(style(&ed, &id, "opacity"), None, "the layer is as it was; nothing was saved");
         assert_eq!(style(&ed, &id, "animation").as_deref(), Some("fade-in 400ms ease-out"));
+    }
+
+    #[test]
+    fn an_agents_tailwind_motion_shows_in_the_inspector_lists_its_rules_and_plays() {
+        let (db, mut ed) = editor();
+        let html = r#"<button class="transition duration-300 ease-linear hover:scale-105">Go</button>"#;
+        assert!(ed.paste_code(&db, html, false));
+        let field = |ed: &Editor, name: &str| ed.quick.iter().find(|f| f.name == name).map(|f| f.edit.text.clone());
+        assert_eq!(field(&ed, "transition/duration").as_deref(), Some("300"), "Tailwind's longhand shows in Motion");
+        assert!(ed.motion_layer(Motion::Transition).is_some());
+        assert!(
+            ed.rules.iter().any(|r| r.state == sheet_css::rules::State::Hover && r.declarations.get("transform").is_some_and(|v| v.contains("scale(1.05)"))),
+            "the hover rule is listed: {:?}", ed.rules
+        );
+        let id = ed.style_target().unwrap_or_default();
+        ed.play_motion(0.0);
+        assert!(ed.playing.is_some(), "{:?}", ed.status);
+        ed.step_motion(0.15);
+        let mid = style(&ed, &id, "transform").unwrap_or_default();
+        assert_eq!(mid, "scale(1.025)", "halfway to the hover look");
+        ed.stop_motion();
+        assert_eq!(style(&ed, &id, "transform"), None, "stopping puts the layer back");
+
+        // Editing a part writes one shorthand in place of the longhands.
+        ed.set_motion(&db, Motion::Transition, 2, "ease-out");
+        assert_eq!(style(&ed, &id, "transition-duration"), None);
+        assert!(style(&ed, &id, "transition").is_some_and(|t| t.contains("transform 300ms ease-out")), "{:?}", style(&ed, &id, "transition"));
+    }
+
+    #[test]
+    fn class_css_animations_play_and_removing_one_turns_it_off_inline() {
+        let (db, mut ed) = editor();
+        let html = r#"<style>@keyframes glow{from{opacity:0.2}to{opacity:1}}.badge{animation:glow 1s linear infinite}</style><span class="badge">New</span>"#;
+        assert!(ed.paste_code(&db, html, false));
+        let id = ed.style_target().unwrap_or_default();
+        assert_eq!(ed.motion_layer(Motion::Animation).map(|l| l.parts[0].clone()).as_deref(), Some("glow"));
+        assert!(ed.rules.iter().any(|r| r.conditions.iter().any(|c| c == "@keyframes glow")), "its keyframes are listed");
+        ed.play_motion(0.0);
+        ed.step_motion(0.5);
+        assert_eq!(style(&ed, &id, "opacity").as_deref(), Some("0.6"));
+        ed.stop_motion();
+        ed.clear_motion(&db, Motion::Animation);
+        assert_eq!(style(&ed, &id, "animation").as_deref(), Some("none"), "the class still sets it, so inline turns it off");
+        assert!(ed.motion_layer(Motion::Animation).is_none());
+    }
+
+    #[test]
+    fn tailwinds_animate_utilities_bring_their_keyframes() {
+        let (db, mut ed) = editor();
+        assert!(ed.paste_code(&db, r#"<div class="animate-spin w-4 h-4"></div>"#, false));
+        assert_eq!(ed.motion_layer(Motion::Animation).map(|l| l.parts[0].clone()).as_deref(), Some("spin"));
+        assert!(crate::playback::has_keyframes(&ed.doc, "spin"));
+        ed.play_motion(0.0);
+        assert!(ed.playing.as_ref().is_some_and(|p| p.forever()), "{:?}", ed.status);
     }
 
     #[test]

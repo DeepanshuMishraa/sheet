@@ -55,7 +55,9 @@ review; undo and redo through inverses; comments, history and export panels; han
 settings (appearance, accents, agents, shortcuts, updates); a Motion section for `transition`
 and `animation` (menus for property, easing, keyframes and repeat, drag-to-scrub times,
 animation presets saved as `@keyframes`, and Play to watch it on the canvas, a transition
-playing to its `:hover` look and back); agents editing live over MCP with avatars.
+playing to its `:hover` look and back, whether the motion is inline, class CSS or Tailwind);
+a CSS list that shows the rules styling the selection, `:hover` looks and keyframes included;
+agents editing live over MCP with avatars.
 
 MCP: 45 tools over HTTP and stdio.
 

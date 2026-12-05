@@ -274,10 +274,11 @@ When you are not alone:
   `expectedRevision`.
 - Treat `deleteDesign` and `closeBranch` as destructive. Obtain explicit
   confirmation, then pass `confirmed: true`. `deleteDesign` archives.
-- Keep motion restrained. The model has no `@keyframes` or `@font-face`, so
-  motion means CSS `transition` between states (`:hover`, `:focus-visible`,
-  `:active`) with a `prefers-reduced-motion` guard. Shaders are the only
-  continuously animated element. Judge the static composition first.
+- Keep motion restrained: a `transition` to a `:hover` or `:focus-visible` look,
+  or an `animation` naming `@keyframes` (raw CSS or Tailwind `animate-*`), with
+  a `prefers-reduced-motion` guard. The person presses Play in the inspector to
+  watch it on the canvas. There is no `@font-face`. Judge the static
+  composition first.
 
 ## Work efficiently
 

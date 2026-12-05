@@ -1131,16 +1131,13 @@ fn dropdown(t: &Theme, key: &'static str, text: String, help: &str, open: impl F
 
 /// Sets part `index` of the selection's `transition` or `animation` as one undo step.
 fn set_motion_part(s: &mut App, m: Motion, index: usize, value: &str) {
-    s.with_editor(|e, db| {
-        let next = m.with_part(e.style(m.property()).unwrap_or(""), index, value);
-        e.set_styles(db, BTreeMap::from([(m.property().to_owned(), next)]), "Edit motion");
-    });
+    s.with_editor(|e, db| e.set_motion(db, m, index, value));
 }
 
 /// A part of a motion shorthand picked from `options` (CSS value, title).
 fn motion_choice(t: &Theme, ed: &Editor, key: &'static str, m: Motion, part: &str, options: &'static [(&'static str, &'static str)], empty: &'static str) -> El {
     let Some(index) = m.index(part) else { return el() };
-    let current = ed.style(m.property()).and_then(|v| m.parse(v).parts.get(index).cloned()).unwrap_or_default();
+    let current = ed.motion_layer(m).and_then(|l| l.parts.get(index).cloned()).unwrap_or_default();
     let text = crate::motion::title_of(options, &current, empty);
     dropdown(t, key, text.clone(), &text, move |s: &mut App| {
         let mut menu = Menu::new(key, move |s, id, _| set_motion_part(s, m, index, id));
@@ -1177,11 +1174,20 @@ fn own_keyframes(ed: &Editor) -> Vec<String> {
     crate::playback::keyframe_names(&ed.doc).into_iter().filter(|n| !crate::motion::PRESETS.iter().any(|p| p.name == n)).collect()
 }
 
+/// The `+` that adds a transition (`all 200ms ease`), or the `−` that removes a motion,
+/// whether inline or from a class.
+fn motion_toggle(t: &Theme, key: &str, present: bool, m: Motion) -> El {
+    let (name, help) = if present { ("minus", "Remove") } else { ("plus", "Add") };
+    glyph(t, format!("{key}/toggle"), name, false, help).on_press(move |s: &mut App| {
+        s.with_editor(|e, db| if present { e.clear_motion(db, m) } else { e.set_styles(db, styles(&[("transition", "all 200ms ease")]), "Add transition") });
+    })
+}
+
 /// Transition and animation as pickers and scrub fields, with Play to watch them on the
 /// canvas. Each edits its shorthand's first layer; other layers and keywords stay as they were.
 fn motion(t: &Theme, ed: &Editor) -> El {
-    let transition = ed.style("transition").is_some();
-    let animation = ed.style("animation").is_some();
+    let transition = ed.motion_layer(Motion::Transition).is_some();
+    let animation = ed.motion_layer(Motion::Animation).is_some();
     let present = transition || animation;
     let playing = ed.playing.is_some();
     let play = present.then(|| {
@@ -1198,7 +1204,7 @@ fn motion(t: &Theme, ed: &Editor) -> El {
         .child(toggle);
 
     let mut body = col().w_full().gap(8.0)
-        .child(sub("Transition", add_remove(t, "motion/transition", transition, styles(&[("transition", "all 200ms ease")]), &["transition"], "Transition")));
+        .child(sub("Transition", motion_toggle(t, "motion/transition", transition, Motion::Transition)));
     if transition {
         body = body
             .child(pair(
@@ -1207,11 +1213,11 @@ fn motion(t: &Theme, ed: &Editor) -> El {
             ))
             .child(pair(captioned(t, "Duration", time("transition/duration")), captioned(t, "Delay", time("transition/delay"))));
     }
-    let name = ed.style("animation").map(|v| Motion::Animation.parse(v).parts[0].clone()).unwrap_or_default();
+    let name = ed.motion_layer(Motion::Animation).map(|l| l.parts[0].clone()).unwrap_or_default();
     let own = own_keyframes(ed);
     // Adding an animation starts from a preset, picked from the Keyframes menu.
     let animation_toggle = if animation {
-        add_remove(t, "motion/animation", true, BTreeMap::new(), &["animation"], "Animation")
+        motion_toggle(t, "motion/animation", true, Motion::Animation)
     } else {
         let own = own.clone();
         glyph(t, "motion/animation/toggle".into(), "plus", false, "Add animation")
@@ -1685,7 +1691,7 @@ fn css(t: &Theme, ed: &Editor) -> El {
             }
         });
     let show = |name: &str| !covered(name) || (ed.is_svg() && matches!(name, "background" | "color" | "box-shadow"));
-    let rest = ed.fields.iter().filter(|f| show(&f.name)).count();
+    let rest = ed.fields.iter().filter(|f| show(&f.name)).count() + ed.rules.len();
     let title = if rest > 0 { format!("CSS  {rest}") } else { "CSS".to_owned() };
     if !open {
         return section(t, &title, false, Some(toggle), None);
@@ -1694,6 +1700,7 @@ fn css(t: &Theme, ed: &Editor) -> El {
     for (k, f) in ed.fields.iter().enumerate().filter(|(_, f)| show(&f.name)) {
         let name = f.name.clone();
         let input = text_input(&f.edit, ty::MONO_SM)
+            .single_line()
             .key(format!("prop/{}", f.name))
             .w_full()
             .color(t.ink)
@@ -1718,5 +1725,34 @@ fn css(t: &Theme, ed: &Editor) -> El {
         }
     }));
     all = all.child(label("Add a property as name: value, then Return.", ty::XS, t.muted_fg));
+    if !ed.rules.is_empty() {
+        all = all.child(label("From stylesheets", TextStyle { size: 11.0, weight: 600.0, ..ty::MEDIUM }, t.ink.alpha(0.8)).mt(8.0));
+        for (i, rule) in ed.rules.iter().enumerate() {
+            all = all.child(matched_rule(t, i, rule));
+        }
+    }
     section(t, &title, true, Some(toggle), Some(all))
+}
+
+/// A stylesheet rule that styles the selection, read-only: where it applies and what it sets.
+/// Agents' class CSS, Tailwind variants, `:hover` looks and keyframes show here.
+fn matched_rule(t: &Theme, i: usize, rule: &sheet_css::rules::Matched) -> El {
+    let mut head = row().w_full().gap(6.0).items_center()
+        .child(label(rule.selector.clone(), ty::MONO_XS, t.ink).truncate().grow(1.0).min_w(0.0));
+    if rule.state == sheet_css::rules::State::Hover {
+        head = head.child(label("hover", ty::MONO_XS, t.muted_fg).px(5.0).h(16.0).radius(5.0).fill(t.field));
+    }
+    let mut card = col().key(format!("css/rule/{i}")).w_full().gap(3.0).px(8.0).py(8.0).radius(8.0).border(1.0, t.line.alpha(0.7));
+    for c in &rule.conditions {
+        card = card.child(label(c.clone(), ty::MONO_XS, t.muted_fg).truncate());
+    }
+    card = card.child(head);
+    for (k, v) in &rule.declarations {
+        card = card.child(
+            row().w_full().gap(8.0)
+                .child(label(k.clone(), ty::MONO_XS, t.muted_fg).w(96.0).truncate())
+                .child(label(v.clone(), ty::MONO_XS, t.ink).truncate().grow(1.0).min_w(0.0)),
+        );
+    }
+    card
 }

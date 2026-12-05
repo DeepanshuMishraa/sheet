@@ -4,6 +4,8 @@
 //! Only the first comma-separated layer is edited; other layers, and the parts the fields don't
 //! show (`alternate`, `forwards`, `paused`), are kept as they were.
 
+use std::collections::BTreeMap;
+
 /// One of the two motion shorthands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Motion {
@@ -77,10 +79,74 @@ impl Motion {
         layer
     }
 
+    /// The longhands, indexed as [`Motion::parts`].
+    pub fn longhands(self) -> &'static [&'static str] {
+        match self {
+            Motion::Transition => &["transition-property", "transition-duration", "transition-timing-function", "transition-delay"],
+            Motion::Animation => &["animation-name", "animation-duration", "animation-timing-function", "animation-iteration-count", "animation-delay"],
+        }
+    }
+
+    /// Every comma-separated layer of `value`.
+    pub fn layers(self, value: &str) -> Vec<Layer> {
+        let mut out = Vec::new();
+        let mut next = Some(value.to_owned());
+        while let Some(v) = next {
+            let mut layer = self.parse(&v);
+            next = layer.rest.take();
+            out.push(layer);
+        }
+        out
+    }
+
+    /// The motion `decls` (the declarations that win for an element) set: the shorthand's first
+    /// layer with any longhand laid over it, as Tailwind's `transition duration-300` writes it.
+    /// A transition's property keeps its whole list (`color, opacity`); other longhands give
+    /// their first value. `None` when nothing is set, or it is `none`.
+    pub fn effective(self, decls: &BTreeMap<String, String>) -> Option<Layer> {
+        let clean = |v: &str| v.trim().trim_end_matches("!important").trim().to_owned();
+        let mut any = false;
+        let mut layer = match decls.get(self.property()) {
+            Some(v) => {
+                any = true;
+                self.parse(&clean(v))
+            }
+            None => Layer { parts: vec![String::new(); self.parts().len()], extra: Vec::new(), rest: None },
+        };
+        for (i, name) in self.longhands().iter().enumerate() {
+            if let Some(v) = decls.get(*name) {
+                let v = clean(v);
+                layer.parts[i] = if self == Motion::Transition && i == 0 { v } else { split_layer(&v).0.trim().to_owned() };
+                any = true;
+            }
+        }
+        if self == Motion::Animation
+            && let Some(d) = decls.get("animation-direction").map(|d| clean(d))
+            && !layer.extra.contains(&d)
+        {
+            layer.extra.push(d);
+        }
+        let none = layer.parts[0].eq_ignore_ascii_case("none") || (self == Motion::Animation && layer.parts[0].is_empty());
+        (any && !none).then_some(layer)
+    }
+
     /// The shorthand for `layer`, or `None` when its fields are all empty. A bare number is
     /// milliseconds; a delay with no duration gets `0s`, since CSS reads the first time as the
-    /// duration.
+    /// duration. A transition covering a list of properties becomes one layer for each.
     pub fn join(self, layer: &Layer) -> Option<String> {
+        if self == Motion::Transition && layer.parts[0].contains(',') {
+            let joined: Vec<String> = layer.parts[0].split(',').map(str::trim).filter(|p| !p.is_empty()).filter_map(|p| {
+                let mut one = layer.clone();
+                one.parts[0] = p.to_owned();
+                one.rest = None;
+                self.join(&one)
+            }).collect();
+            let mut all = joined.join(", ");
+            if let Some(rest) = &layer.rest {
+                all = format!("{all}, {rest}");
+            }
+            return (!all.is_empty()).then_some(all);
+        }
         let dur = self.index("duration").unwrap_or(1);
         let delay = self.index("delay").unwrap_or(3);
         let mut parts: Vec<String> = layer.parts.iter().map(|p| p.trim().to_owned()).collect();
@@ -127,12 +193,13 @@ pub const PROPERTIES: [(&str, &str); 8] = [
 ];
 
 /// Named timing functions, as the Easing menu lists them.
-pub const EASINGS_MENU: [(&str, &str); 8] = [
+pub const EASINGS_MENU: [(&str, &str); 9] = [
     ("linear", "Linear"),
     ("ease", "Ease"),
     ("ease-in", "Ease in"),
     ("ease-out", "Ease out"),
     ("ease-in-out", "Ease in out"),
+    ("cubic-bezier(0.4, 0, 0.2, 1)", "Standard"),
     ("cubic-bezier(0.16, 1, 0.3, 1)", "Expo out"),
     ("cubic-bezier(0.34, 1.56, 0.64, 1)", "Back out"),
     ("steps(4)", "Steps"),
@@ -147,7 +214,20 @@ pub fn title_of(menu: &[(&str, &str)], value: &str, empty: &str) -> String {
     if v.is_empty() {
         return empty.to_owned();
     }
-    menu.iter().find(|(css, _)| css.eq_ignore_ascii_case(v)).map_or_else(|| v.to_owned(), |(_, t)| (*t).to_owned())
+    let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+    if let Some((_, t)) = menu.iter().find(|(css, _)| squash(css) == squash(v)) {
+        return (*t).to_owned();
+    }
+    if v.starts_with("cubic-bezier(") {
+        // Tailwind's `ease-*` curves, by the names Tailwind gives them.
+        const TAILWIND: [(&str, &str); 3] = [("cubic-bezier(0,0,0.2,1)", "Ease out"), ("cubic-bezier(0.4,0,1,1)", "Ease in"), ("cubic-bezier(0.4,0,0.6,1)", "Ease in out")];
+        return TAILWIND.iter().find(|(css, _)| *css == squash(v)).map_or("Custom curve", |(_, t)| *t).to_owned();
+    }
+    // A property list, as Tailwind's `transition` writes it.
+    if !v.contains('(') && v.contains(',') {
+        return format!("{} properties", v.split(',').filter(|p| !p.trim().is_empty()).count());
+    }
+    v.to_owned()
 }
 
 /// A ready-made animation: its `@keyframes` blocks and the timing it starts with.
@@ -163,7 +243,7 @@ pub const PRESETS: [Preset; 6] = [
     Preset { name: "fade-in", title: "Fade in", frames: &[("from", &[("opacity", "0")]), ("to", &[("opacity", "1")])], timing: "400ms ease-out" },
     Preset { name: "slide-up", title: "Slide up", frames: &[("from", &[("opacity", "0"), ("transform", "translateY(16px)")]), ("to", &[("opacity", "1"), ("transform", "translateY(0px)")])], timing: "500ms cubic-bezier(0.16, 1, 0.3, 1)" },
     Preset { name: "scale-in", title: "Scale in", frames: &[("from", &[("opacity", "0"), ("transform", "scale(0.92)")]), ("to", &[("opacity", "1"), ("transform", "scale(1)")])], timing: "400ms cubic-bezier(0.34, 1.56, 0.64, 1)" },
-    Preset { name: "pulse", title: "Pulse", frames: &[("0%, 100%", &[("transform", "scale(1)")]), ("50%", &[("transform", "scale(1.06)")])], timing: "1200ms ease-in-out infinite" },
+    Preset { name: "breathe", title: "Breathe", frames: &[("0%, 100%", &[("transform", "scale(1)")]), ("50%", &[("transform", "scale(1.06)")])], timing: "1200ms ease-in-out infinite" },
     Preset { name: "float", title: "Float", frames: &[("0%, 100%", &[("transform", "translateY(0px)")]), ("50%", &[("transform", "translateY(-6px)")])], timing: "2400ms ease-in-out infinite" },
     Preset { name: "spin", title: "Spin", frames: &[("from", &[("transform", "rotate(0deg)")]), ("to", &[("transform", "rotate(360deg)")])], timing: "1000ms linear infinite" },
 ];
@@ -243,6 +323,28 @@ mod tests {
         let value = "spin 1s linear infinite alternate, fade 300ms";
         assert_eq!(Motion::Animation.with_part(value, 1, "2").as_deref(), Some("spin 2ms linear infinite alternate, fade 300ms"));
         assert_eq!(Motion::Transition.with_part("all 200ms ease, color 1s", 0, "transform").as_deref(), Some("transform 200ms ease, color 1s"));
+    }
+
+    #[test]
+    fn menus_name_known_curves_and_property_lists() {
+        assert_eq!(title_of(&EASINGS_MENU, "cubic-bezier(0.4,0,0.2,1)", "Ease"), "Standard");
+        assert_eq!(title_of(&EASINGS_MENU, "cubic-bezier(0, 0, 0.2, 1)", "Ease"), "Ease out");
+        assert_eq!(title_of(&EASINGS_MENU, "cubic-bezier(0.1, 0.7, 0.3, 1)", "Ease"), "Custom curve");
+        assert_eq!(title_of(&PROPERTIES, "color, opacity", "All"), "2 properties");
+        assert_eq!(title_of(&PROPERTIES, "", "All"), "All");
+    }
+
+    #[test]
+    fn longhands_lay_over_the_shorthand_and_a_property_list_joins_as_layers() {
+        let decls = BTreeMap::from([
+            ("transition-property".to_owned(), "color, opacity".to_owned()),
+            ("transition-duration".to_owned(), "150ms, 300ms".to_owned()),
+        ]);
+        let Some(layer) = Motion::Transition.effective(&decls) else { panic!("longhands make a transition") };
+        assert_eq!(layer.parts, ["color, opacity", "150ms", "", ""]);
+        assert_eq!(Motion::Transition.join(&layer).as_deref(), Some("color 150ms, opacity 150ms"));
+        let off = BTreeMap::from([("animation".to_owned(), "none".to_owned())]);
+        assert!(Motion::Animation.effective(&off).is_none(), "`none` is no animation");
     }
 
     #[test]

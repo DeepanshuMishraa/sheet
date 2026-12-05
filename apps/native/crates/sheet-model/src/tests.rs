@@ -733,6 +733,21 @@ mod html_import {
     }
 
     #[test]
+    fn tailwind_motion_utilities_set_their_styles_and_animate_brings_its_keyframes() {
+        let html = r#"<div class="animate-bounce delay-150 hover:-translate-y-1 hover:rotate-3"></div>"#;
+        let (doc, plan) = import(&Document::empty("d", "D", 0.0), html, Target::Append { parent: None });
+        let root = doc.element(&plan.roots[0]).expect("div");
+        assert_eq!(root.styles.get("animation").map(String::as_str), Some("bounce 1s infinite"));
+        assert_eq!(root.styles.get("transition-delay").map(String::as_str), Some("150ms"));
+        let rules: Vec<&StyleRule> = doc.stylesheets.values().flat_map(|s| s.rules.values()).collect();
+        assert!(rules.iter().any(|r| r.selector.contains("hover:-translate-y-1") && r.declarations.get("transform").is_some_and(|t| t.starts_with("translateY(-4px)"))));
+        assert!(rules.iter().any(|r| r.declarations.get("transform").is_some_and(|t| t.starts_with("rotate(3deg)"))));
+        let bounce: Vec<&&StyleRule> = rules.iter().filter(|r| r.conditions == vec![Condition::Keyframes { name: "bounce".into() }]).collect();
+        assert_eq!(bounce.len(), 2, "0%, 100% and 50%");
+        assert!(doc.to_css().contains("@keyframes bounce{"), "{}", doc.to_css());
+    }
+
+    #[test]
     fn tailwind_classes_become_styles_and_variant_rules_and_export_back() {
         use crate::code::{Lang, Styling};
         let html = r#"<style>.card { color: red }</style><section class="card flex flex-col gap-4 p-6 bg-white hover:bg-blue-50 md:p-10 dark:bg-slate-900" style="width: 400px"><h2 class="text-xl font-bold">Studio</h2></section>"#;
