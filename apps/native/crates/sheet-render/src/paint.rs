@@ -483,23 +483,22 @@ fn text_el(run: &TextRun, w: f32, h: f32, tint: Option<Color>) -> El {
     t
 }
 
-impl Paint<'_> {
-    /// Paint order among siblings: in-flow boxes, then positioned ones by `z-index`.
-    fn ordered(&self, kids: &[usize]) -> Vec<usize> {
-        let mut out: Vec<(i32, usize, usize)> = kids
-            .iter()
-            .enumerate()
-            .map(|(k, &c)| {
-                let b = &self.layout.boxes[c];
-                let s = &self.styled.nodes[b.styled].style;
-                let tier = if b.anonymous || s.position == Position::Static { 0 } else { s.z_index.map(|z| if z < 0 { -1 } else { 1 + z }).unwrap_or(1) };
-                (tier, k, c)
-            })
-            .collect();
-        out.sort_by_key(|(tier, k, _)| (*tier, *k));
-        out.into_iter().map(|(_, _, c)| c).collect()
-    }
+/// Paint order among siblings: in-flow boxes, then positioned ones by `z-index`.
+pub fn in_paint_order(layout: &Layout, styled: &StyledTree, kids: &[usize]) -> Vec<usize> {
+    let mut out = kids.to_vec();
+    out.sort_by_key(|&i| {
+        let b = &layout.boxes[i];
+        let style = &styled.nodes[b.styled].style;
+        if b.anonymous || style.position == Position::Static {
+            0
+        } else {
+            style.z_index.map_or(1, |z| if z < 0 { -1 } else { i64::from(z) + 1 })
+        }
+    });
+    out
+}
 
+impl Paint<'_> {
     pub fn boxed(&self, i: usize, parent: [f32; 2], live: &dyn Fn(&str) -> Option<El>) -> Option<El> {
         let b = &self.layout.boxes[i];
         let node = &self.styled.nodes[b.styled];
@@ -610,7 +609,7 @@ impl Paint<'_> {
             }
             _ => {}
         }
-        for c in self.ordered(&b.children) {
+        for c in in_paint_order(self.layout, self.styled, &b.children) {
             if let Some(child) = self.boxed(c, [x, y], live) {
                 e = e.child(child);
             }
@@ -628,7 +627,7 @@ impl Paint<'_> {
     /// The page's top-level boxes in paint order, for drawing each one on its own (and
     /// rebuilding only the ones that changed).
     pub fn roots(&self) -> Vec<usize> {
-        self.layout.boxes.first().map(|root| self.ordered(&root.children)).unwrap_or_default()
+        self.layout.boxes.first().map(|root| in_paint_order(self.layout, self.styled, &root.children)).unwrap_or_default()
     }
 
     /// The whole page as one element of the page's laid-out size.
@@ -638,7 +637,7 @@ impl Paint<'_> {
         if let Some(bg) = background {
             world = world.fill(bg);
         }
-        for c in self.ordered(&root.children) {
+        for c in in_paint_order(self.layout, self.styled, &root.children) {
             if let Some(child) = self.boxed(c, [0.0, 0.0], live) {
                 world = world.child(child);
             }

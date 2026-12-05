@@ -61,6 +61,21 @@ pub struct Selector {
     pub specificity: Specificity,
 }
 
+impl Selector {
+    /// Whether matching can change when a sibling outside the subtree is omitted.
+    pub(crate) fn uses_siblings(&self) -> bool {
+        self.parts.iter().any(|(compound, link)| {
+            matches!(link, Some(Combinator::Adjacent | Combinator::Sibling))
+                || compound.pseudos.iter().any(|pseudo| match pseudo {
+                    Pseudo::FirstChild | Pseudo::LastChild | Pseudo::OnlyChild
+                    | Pseudo::FirstOfType | Pseudo::LastOfType | Pseudo::NthChild { .. } => true,
+                    Pseudo::Not(list) | Pseudo::Is(list) | Pseudo::Where(list) => list.iter().any(Self::uses_siblings),
+                    _ => false,
+                })
+        })
+    }
+}
+
 /// What matching needs from the styled tree.
 pub trait Element: Copy {
     fn tag(&self) -> &str;

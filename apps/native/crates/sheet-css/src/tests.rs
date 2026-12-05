@@ -261,3 +261,17 @@ fn composed_tailwind_transforms_respect_cascade_and_reset_inherited_slots() {
     let root = &tree.nodes[tree.by_id[&import.roots[0]]].style.transforms;
     assert!(matches!(root[0], Transform::Translate(x, _) if x.fixed() == Some(32.0)));
 }
+
+#[test]
+fn explicit_tailwind_transform_priority_applies_with_and_without_variants() {
+    let doc = Document::empty("d", "D", 0.0);
+    let html = r#"<div class="!translate-x-4" style="transform:translateY(9px)"></div>
+      <div class="translate-x-4! translate-x-8 hover:scale-105" style="transform:translateY(9px)"></div>"#;
+    let import = doc.import_html(html, sheet_model::html::Target::Append { parent: None }).unwrap();
+    let doc = doc.apply(&sheet_model::Transaction::new("Fixture", import.operations)).unwrap().document;
+    let tree = StyledTree::build(&doc, &doc.roots, Env { viewport: (1200.0, 900.0) });
+    for id in &import.roots {
+        let transforms = &tree.nodes[tree.by_id[id]].style.transforms;
+        assert!(matches!(transforms[0], crate::paint::Transform::Translate(x, _) if x.fixed() == Some(16.0)));
+    }
+}

@@ -67,10 +67,9 @@ fn style_and_lay_out(doc: &Document, roots: &[String], size: (f32, f32), host: &
 /// Only an absolutely placed top-level root is independent of its siblings, so anything else
 /// returns `None` and the caller lays the page out in full. Other roots keep their box and
 /// styled indices; the replaced root's old entries stay unreferenced until the next full
-/// layout. Sibling-position selectors (`:first-child` across top-level roots) see this root
-/// alone, so the next full layout is the exact one.
+/// layout. Container queries and selectors that need sibling context use full layout.
 pub fn relayout_root(doc: &Document, page: &PageId, images: &Images, styled: &StyledTree, layout: &Layout, root: &str) -> Option<(StyledTree, Layout)> {
-    if styled.container_queries {
+    if styled.container_queries || styled.sibling_selectors {
         return None;
     }
     let old_box = *layout.by_node.get(root)?;
@@ -91,6 +90,14 @@ pub fn relayout_root(doc: &Document, page: &PageId, images: &Images, styled: &St
 
     // Styled nodes 1.. of the new tree go after the old ones; its scope (0) is the old scope.
     let mut st = styled.clone();
+    let mut replaced = vec![old_styled];
+    while let Some(i) = replaced.pop() {
+        let node = &styled.nodes[i];
+        if let Some(id) = node.node_id() {
+            st.by_id.remove(id);
+        }
+        replaced.extend(&node.children);
+    }
     let off_s = st.nodes.len() - 1;
     let map_s = |i: usize| if i == 0 { 0 } else { i + off_s };
     for n in one_styled.nodes.into_iter().skip(1) {
@@ -113,6 +120,16 @@ pub fn relayout_root(doc: &Document, page: &PageId, images: &Images, styled: &St
 
     // Boxes 1.. likewise; the page box (0) stays the old one.
     let mut lay = layout.clone();
+    let mut replaced = vec![old_box];
+    while let Some(i) = replaced.pop() {
+        let b = &layout.boxes[i];
+        if let Some(id) = styled.nodes[b.styled].node_id()
+            && lay.by_node.get(id) == Some(&i)
+        {
+            lay.by_node.remove(id);
+        }
+        replaced.extend(&b.children);
+    }
     let off_b = lay.boxes.len() - 1;
     let map_b = |j: usize| if j == 0 { 0 } else { j + off_b };
     for b in one.boxes.into_iter().skip(1) {

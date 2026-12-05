@@ -69,6 +69,8 @@ pub struct StyledTree {
     /// Whether any `@container` rule could apply, so a caller knows to measure the
     /// containers and style again (`build_in`).
     pub container_queries: bool,
+    /// Whether the active sheet can match differently with one root styled in isolation.
+    pub sibling_selectors: bool,
 }
 
 impl StyledTree {
@@ -414,6 +416,8 @@ impl StyledTree {
     ) -> StyledTree {
         let sheets = Sheets::compile(doc, env.viewport);
         let container_queries = sheets.rules.iter().any(|r| !r.containers.is_empty());
+        let sibling_selectors = roots.len() > 1
+            && sheets.rules.iter().flat_map(|r| &r.selectors).any(Selector::uses_siblings);
         let index = doc.index();
 
         // Flatten: scope first, then depth-first in document order.
@@ -631,7 +635,7 @@ impl StyledTree {
             container_properties.push(container_values);
             nodes.push(Styled { source, parent, children: children_of[i].clone(), style, attributes, uses, container });
         }
-        StyledTree { nodes, by_id, container_queries }
+        StyledTree { nodes, by_id, container_queries, sibling_selectors }
     }
 }
 

@@ -219,8 +219,31 @@ fn keyframe_name(name: &str) -> &str {
         .unwrap_or(name)
 }
 
-pub fn playable_keyframes(doc: &Document, name: &str, viewport: (f32, f32)) -> bool {
-    !keyframes(doc, name, viewport).is_empty()
+/// Prefer the original playable name. A generated suffix can be reused only when
+/// its active keyframes match this preset, so another authored animation stays intact.
+pub fn preset_keyframe_name(doc: &Document, preset: &crate::motion::Preset, viewport: (f32, f32)) -> String {
+    if !has_keyframes(doc, preset.name) || !keyframes(doc, preset.name, viewport).is_empty() {
+        return preset.name.to_owned();
+    }
+    let mut expected: BTreeMap<String, Points> = BTreeMap::new();
+    for (selector, declarations) in preset.frames {
+        for position in selector.split(',').filter_map(offset) {
+            for &(property, value) in *declarations {
+                expected.entry(property.into()).or_default().push((position, value.into(), None));
+            }
+        }
+    }
+    for points in expected.values_mut() {
+        points.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    let mut suffix = 2_u64;
+    loop {
+        let name = format!("{}-{suffix}", preset.name);
+        if !has_keyframes(doc, &name) || keyframes(doc, &name, viewport) == expected {
+            return name;
+        }
+        suffix += 1;
+    }
 }
 
 /// Whether `doc` has `@keyframes name`.
@@ -305,6 +328,16 @@ struct AnimationTrack {
     forwards: bool,
 }
 
+impl AnimationTrack {
+    fn elapsed(&self, t: f32) -> f32 {
+        (t - self.timing.delay).max(0.0) / self.timing.duration
+    }
+
+    fn ended(&self, t: f32) -> bool {
+        t >= self.timing.delay && matches!(self.repeat, Repeat::Times(n) if self.elapsed(t) >= n)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct TransitionTrack {
     /// Property → (rest, hover, timing), for each property the transition covers that changes.
@@ -341,6 +374,8 @@ pub enum Silent {
     NoHoverLook,
     /// Everything it would play takes no time.
     ZeroDuration,
+    /// Every keyframed property is overridden by an important declaration.
+    ImportantStyles,
 }
 
 impl Silent {
@@ -350,6 +385,7 @@ impl Silent {
             Silent::MissingKeyframes(name) => format!("No @keyframes named \u{201c}{name}\u{201d} in this design, so the animation can't play. Pick a preset from Keyframes."),
             Silent::NoHoverLook => "The transition has nothing to animate: no :hover rule changes this layer. Add a `:hover` rule in CSS, then press Play.".into(),
             Silent::ZeroDuration => "The motion takes 0ms. Set a duration, then press Play.".into(),
+            Silent::ImportantStyles => "The animation cannot change these properties because they are set with !important.".into(),
         }
     }
 }
@@ -389,6 +425,10 @@ impl Playback {
                 }
                 !important
             });
+            if props.is_empty() {
+                silent = Silent::ImportantStyles;
+                return None;
+            }
             Some(AnimationTrack {
                 props, timing, repeat,
                 alternate: has("alternate") || has("alternate-reverse"),
@@ -443,11 +483,11 @@ impl Playback {
         let mut out = BTreeMap::new();
         let mut running = false;
         for an in &self.animations {
-            let Timing { duration: d, delay, easing } = an.timing;
-            let elapsed = (t - delay).max(0.0) / d;
-            let (elapsed, done) = match an.repeat {
-                Repeat::Times(n) if t >= delay && elapsed >= n => (n, true),
-                _ => (elapsed, false),
+            let Timing { delay, easing, .. } = an.timing;
+            let done = an.ended(t);
+            let elapsed = match an.repeat {
+                Repeat::Times(n) if done => n,
+                _ => an.elapsed(t),
             };
             running |= !done;
             if (done && !an.forwards) || (t < delay && !an.backwards) {
@@ -496,21 +536,28 @@ impl Playback {
         let t = (clock - self.start).max(0.0) as f32;
         let mut wait = f32::INFINITY;
         for track in &self.animations {
-            let Timing { duration, delay, .. } = track.timing;
+            let delay = track.timing.delay;
             if t < delay {
                 wait = wait.min(delay - t);
-            } else if track.repeat == Repeat::Forever || matches!(track.repeat, Repeat::Times(n) if t < delay + n * duration) {
+            } else if !track.ended(t) {
                 return std::time::Duration::ZERO;
             }
         }
         if let Some(track) = &self.transition {
             let forward = track.forward();
             let back = forward + HOLD;
-            if t < forward || (t >= back && t < back + forward) {
-                return std::time::Duration::ZERO;
-            }
-            if (forward..back).contains(&t) {
-                wait = wait.min(back - t);
+            let end = back + forward;
+            if t < end {
+                let (elapsed, boundary) = if t < back { (t, back) } else { (t - back, end) };
+                wait = wait.min(boundary - t);
+                for (_, _, timing) in track.props.values() {
+                    let elapsed = elapsed - timing.delay;
+                    if elapsed < 0.0 {
+                        wait = wait.min(-elapsed);
+                    } else if elapsed < timing.duration {
+                        return std::time::Duration::ZERO;
+                    }
+                }
             }
         }
         std::time::Duration::try_from_secs_f32(wait).unwrap_or_default()
@@ -658,6 +705,43 @@ mod tests {
         assert_eq!(filled.styles_at(1.5).unwrap()["opacity"].as_deref(), Some("0"));
         assert!(!play("none").styles_at(1.5).unwrap().contains_key("opacity"));
         assert!(filled.styles_at(2.0).is_none());
+    }
+
+    #[test]
+    fn idle_transition_windows_sleep_until_the_next_property_moves() {
+        let doc = Document::empty("d", "D", 0.0);
+        let rest = BTreeMap::from([
+            ("transition".into(), "opacity 1s linear 10s, color 1s linear 12s".into()),
+            ("opacity".into(), "1".into()),
+            ("color".into(), "black".into()),
+        ]);
+        let hover = BTreeMap::from([("opacity".into(), "0".into()), ("color".into(), "red".into())]);
+        let play = Playback::new(&doc, "x", rest, hover, 0.0).unwrap();
+        let sec = std::time::Duration::from_secs;
+        assert_eq!(play.next_wake(0.0), sec(10));
+        assert_eq!(play.next_wake(10.5), sec(0));
+        assert_eq!(play.next_wake(11.0), sec(1));
+        assert_eq!(play.next_wake(13.5), sec(10));
+    }
+
+    #[test]
+    fn repeat_sampling_and_scheduling_agree_near_the_float_boundary() {
+        let doc = Document::empty("d", "D", 0.0);
+        let html = "<style>@keyframes fade{from{opacity:0}to{opacity:1}}</style><div></div>";
+        let import = doc.import_html(html, sheet_model::html::Target::Append { parent: None }).unwrap();
+        let doc = doc.apply(&sheet_model::Transaction::new("Import", import.operations)).unwrap().document;
+        let rest = BTreeMap::from([("animation".into(), "fade 900ms linear 3, fade 1s linear 10s".into())]);
+        let play = Playback::new(&doc, "x", rest, BTreeMap::new(), 0.0).unwrap();
+        let boundary = f64::from(0.9_f32 * 3.0);
+        assert!(play.styles_at(boundary).unwrap().contains_key("opacity"));
+        assert!(play.next_wake(boundary).is_zero());
+        assert!(play.styles_at(2.71).unwrap().is_empty());
+        assert!(!play.next_wake(2.71).is_zero());
+        let rest = BTreeMap::from([
+            ("animation".into(), "fade 1s infinite".into()),
+            ("opacity".into(), "1 !important".into()),
+        ]);
+        assert_eq!(Playback::new(&doc, "x", rest, BTreeMap::new(), 0.0), Err(Silent::ImportantStyles));
     }
 
     #[test]

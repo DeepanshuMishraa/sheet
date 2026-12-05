@@ -1156,36 +1156,31 @@ impl Editor {
 
     /// The topmost document node drawn at page point `p`.
     pub fn hit(&self, p: [f32; 2]) -> Option<NodeId> {
-        fn walk(l: &Layout, st: &StyledTree, i: usize, p: [f32; 2], preview: bool, best: &mut Option<usize>) {
+        fn walk(l: &Layout, st: &StyledTree, i: usize, p: [f32; 2], preview: bool) -> Option<usize> {
             let b = &l.boxes[i];
             let [x, y, w, h] = b.rect;
             let s = &st.nodes[b.styled].style;
             let p = if preview && i != 0 && !b.anonymous {
-                if !s.visible || s.opacity <= 0.001 { return; }
+                if !s.visible || s.opacity <= 0.001 { return None; }
                 if s.transforms.is_empty() { p } else {
-                    let Some(point) = sheet_render::paint::BoxTransform::new(b.rect, s).unproject(p) else { return };
-                    point
+                    sheet_render::paint::BoxTransform::new(b.rect, s).unproject(p)?
                 }
             } else {
                 p
             };
             let inside = p[0] >= x && p[0] <= x + w && p[1] >= y && p[1] <= y + h;
-            let clips = s.overflow_x != sheet_css::style::Overflow::Visible;
+            let clips = s.overflow_x != sheet_css::style::Overflow::Visible
+                || s.overflow_y != sheet_css::style::Overflow::Visible;
             if clips && !inside {
-                return;
+                return None;
             }
-            if inside && !b.anonymous && i != 0 {
-                *best = Some(i);
-            }
-            for &c in &b.children {
-                walk(l, st, c, p, preview, best);
-            }
+            sheet_render::paint::in_paint_order(l, st, &b.children).into_iter().rev()
+                .find_map(|child| walk(l, st, child, p, preview))
+                .or_else(|| (inside && !b.anonymous && i != 0).then_some(i))
         }
         let preview = self.motion_frame.as_ref();
         let (styled, layout) = preview.map_or((&self.styled, &self.layout), |(_, styled, layout)| (styled, layout));
-        let mut best = None;
-        walk(layout, styled, 0, p, preview.is_some(), &mut best);
-        let b = &layout.boxes[best?];
+        let b = &layout.boxes[walk(layout, styled, 0, p, preview.is_some())?];
         styled.nodes[b.styled].node_id().map(str::to_owned)
     }
 
@@ -1769,12 +1764,7 @@ impl Editor {
         let Some(id) = self.style_target() else { return };
         let mut ops = Vec::new();
         let viewport = sheet_render::page_box(&self.doc, &self.page);
-        let mut name = preset.name.to_owned();
-        let mut suffix = 2;
-        while crate::playback::has_keyframes(&self.doc, &name) && !crate::playback::playable_keyframes(&self.doc, &name, viewport) {
-            name = format!("{}-{suffix}", preset.name);
-            suffix += 1;
-        }
+        let name = crate::playback::preset_keyframe_name(&self.doc, preset, viewport);
         if !crate::playback::has_keyframes(&self.doc, &name) {
             let sheet_id = match self.doc.ordered_stylesheets().first() {
                 Some(sheet) => sheet.id.clone(),
@@ -2486,8 +2476,8 @@ impl Editor {
         // A box stretched by its former parent can otherwise collapse on the open canvas.
         let styles = BTreeMap::from([
             ("position".to_owned(), Some("absolute".to_owned())),
-            ("left".to_owned(), Some(fmt_px((x + moved[0]).round()))),
-            ("top".to_owned(), Some(fmt_px((y + moved[1]).round()))),
+            ("left".to_owned(), Some(format!("{} !important", fmt_px((x + moved[0]).round())))),
+            ("top".to_owned(), Some(format!("{} !important", fmt_px((y + moved[1]).round())))),
             ("right".to_owned(), Some("auto".to_owned())),
             ("bottom".to_owned(), Some("auto".to_owned())),
             ("box-sizing".to_owned(), Some("border-box".to_owned())),
@@ -2665,7 +2655,7 @@ impl Editor {
 
     /// Commits the inspector row `name` from its edit field (an empty value removes it).
     pub fn commit_field(&mut self, db: &Db, name: &str) {
-        let Some(id) = self.selected.clone() else { return };
+        let Some(id) = self.style_target() else { return };
         let Some(field) = self.fields.iter().find(|f| f.name == name) else { return };
         let value = field.edit.text.trim().to_owned();
         let current = self.doc.element(&id).and_then(|e| e.styles.get(name)).cloned();
@@ -4168,6 +4158,20 @@ mod tests {
                     ("bottom".into(), Some("20px".into())),
                 ]), "Stretch to frame edges");
             }
+            if absolute {
+                let sheet = sheet_model::StyleSheet { id: "pin".into(), name: "Pin".into(), order: 1.0, rules: Default::default(), rule_order: Vec::new() };
+                let rule = sheet_model::StyleRule {
+                    id: "pin".into(), selector: ".pin".into(), order: 1.0, conditions: Vec::new(),
+                    declarations: [("left".into(), "12px !important".into()), ("top".into(), "16px !important".into())].into(),
+                };
+                ed.transact(&db, Transaction::new("Pin instance in CSS", vec![
+                    Operation::NodePatch { id: "a".into(), patch: NodePatch::Element {
+                        tag: None, styles: Default::default(), attributes: [("class".into(), Some("pin".into()))].into(),
+                    } },
+                    Operation::StylesheetInsert { stylesheet: sheet },
+                    Operation::RuleInsert { stylesheet_id: "pin".into(), rule },
+                ]));
+            }
             let original = ed.layout.boxes[ed.layout.by_node["a"]].rect;
             ed.select(Some("a".into()));
             ed.define_component(&db);
@@ -4700,34 +4704,58 @@ mod tests {
     }
 
     #[test]
-    fn a_preset_reuses_a_playable_name_when_its_original_name_is_inactive() {
+    fn a_preset_skips_unrelated_suffixes_and_reuses_its_own_keyframes() {
         let (db, mut ed) = editor();
-        assert!(ed.paste_code(&db, r#"<style>@media(min-width:2000px){@keyframes fade-in{from{opacity:.7}to{opacity:.8}}}</style><div></div>"#, false));
+        assert!(ed.paste_code(&db, r#"<style>@media(min-width:2000px){@keyframes fade-in{from{opacity:.7}to{opacity:.8}}}@keyframes fade-in-2{from{width:20px}to{width:80px}}</style><div></div>"#, false));
         let id = ed.style_target().unwrap();
         let preset = &crate::motion::PRESETS[0];
         ed.apply_animation_preset(&db, preset);
         ed.apply_animation_preset(&db, preset);
-        assert_eq!(style(&ed, &id, "animation").as_deref(), Some("fade-in-2 400ms ease-out"));
+        assert_eq!(style(&ed, &id, "animation").as_deref(), Some("fade-in-3 400ms ease-out"));
         ed.play_motion(0.0);
-        assert!(ed.playing.is_some(), "{:?}", ed.status);
+        assert!(ed.step_motion(0.2));
+        let (doc, _, _) = ed.motion_frame.as_ref().unwrap();
+        assert!(doc.element(&id).unwrap().styles.contains_key("opacity"));
     }
 
     #[test]
     fn a_hover_transition_uses_inherited_color_and_animations_leave_important_styles_alone() {
+        for (important, expected_opacity) in [("", 0.5), (" !important", 0.3)] {
+            let (db, mut ed) = editor();
+            let html = r#"<style>@supports (display:grid){@keyframes fade{from{opacity:0;transform:translateX(0px)}to{opacity:1;transform:translateX(20px)}}}.item:hover{color:#0000ff}</style><div style="color:#ff0000"><span class="item" style="transition:color 1s linear;animation:fade 1s linear;opacity:.3PRIORITY">Text</span></div>"#;
+            assert!(ed.paste_code(&db, &html.replace("PRIORITY", important), false));
+            let root = ed.style_target().unwrap();
+            let id = ed.doc.index().children(&root)[0].clone();
+            ed.select(Some(id.clone()));
+            ed.play_motion(0.0);
+            assert!(ed.step_motion(0.5));
+            let (doc, styled, _) = ed.motion_frame.as_ref().unwrap();
+            let style = &styled.nodes[styled.by_id[&id]].style;
+            assert!((style.color.r - 0.5).abs() < 0.005);
+            assert_eq!(style.color.g, 0.0);
+            assert!((style.color.b - 0.5).abs() < 0.005);
+            assert!((style.opacity - expected_opacity).abs() < 0.001);
+            assert_eq!(doc.element(&id).unwrap().styles["transform"], "translateX(10px)");
+        }
+    }
+
+    #[test]
+    fn overlapping_preview_frames_hit_in_paint_order_and_keep_sibling_styles() {
         let (db, mut ed) = editor();
-        let html = r#"<style>@supports (display:grid){@keyframes fade{from{opacity:0}to{opacity:1}}}.item:hover{color:#0000ff}</style><div style="color:#ff0000"><span class="item" style="transition:color 1s linear;animation:fade 2s;opacity:.3 !important">Text</span></div>"#;
+        let html = r#"<style>#first + #second{background-color:red}@keyframes slide{from{transform:translateX(0px)}to{transform:translateX(-100px)}}</style>
+            <div id="first" style="position:absolute;left:0;top:0;width:100px;height:100px;z-index:10"></div>
+            <div id="second" style="position:absolute;left:100px;top:0;width:100px;height:100px;z-index:1;animation:slide 1s linear"></div>"#;
         assert!(ed.paste_code(&db, html, false));
-        let root = ed.style_target().unwrap();
-        let id = ed.doc.index().children(&root)[0].clone();
-        ed.select(Some(id.clone()));
+        let find = |name: &str| ed.styled.nodes.iter().find(|n| n.attributes.get("id").is_some_and(|id| id == name)).unwrap().node_id().unwrap().to_owned();
+        let (first, second) = (find("first"), find("second"));
+        ed.select(Some(second.clone()));
         ed.play_motion(0.0);
         assert!(ed.step_motion(0.5));
+        assert!(ed.motion_root.is_none(), "sibling selectors need the full page");
         let (_, styled, _) = ed.motion_frame.as_ref().unwrap();
-        let style = &styled.nodes[styled.by_id[&id]].style;
-        assert!((style.color.r - 0.5).abs() < 0.005);
-        assert_eq!(style.color.g, 0.0);
-        assert!((style.color.b - 0.5).abs() < 0.005);
-        assert_eq!(style.opacity, 0.3);
+        assert_eq!(styled.nodes[styled.by_id[&second]].style.background_color.to_hex(), "#ff0000");
+        let [x, y, ..] = ed.displayed_rect(&second).unwrap();
+        assert_eq!(ed.hit([x + 5.0, y + 5.0]).as_deref(), Some(first.as_str()));
     }
 
     #[test]

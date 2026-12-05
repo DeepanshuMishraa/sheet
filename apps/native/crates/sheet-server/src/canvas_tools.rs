@@ -19,13 +19,14 @@ const MAX_STYLE_NODES: usize = 20;
 /// Layouts per page, computed on first use.
 struct Boxes<'d> {
     doc: &'d Document,
-    images: sheet_render::Images,
+    db: &'d sheet_db::Db,
+    images: Option<sheet_render::Images>,
     pages: HashMap<Option<NodeId>, (sheet_css::StyledTree, Layout)>,
 }
 
 impl<'d> Boxes<'d> {
-    fn new(doc: &'d Document, db: &sheet_db::Db) -> Self {
-        Boxes { doc, images: design_images(db, doc), pages: HashMap::new() }
+    fn new(doc: &'d Document, db: &'d sheet_db::Db) -> Self {
+        Boxes { doc, db, images: None, pages: HashMap::new() }
     }
 
     /// `[x, y, width, height]` of `id`'s border box, rounded to the pixel.
@@ -37,7 +38,10 @@ impl<'d> Boxes<'d> {
     }
 
     fn page(&mut self, page: &Option<NodeId>) -> &(sheet_css::StyledTree, Layout) {
-        self.pages.entry(page.clone()).or_insert_with(|| sheet_render::lay_out(self.doc, page, &self.images))
+        self.pages.entry(page.clone()).or_insert_with(|| {
+            let images = self.images.get_or_insert_with(|| design_images(self.db, self.doc));
+            sheet_render::lay_out(self.doc, page, images)
+        })
     }
 }
 

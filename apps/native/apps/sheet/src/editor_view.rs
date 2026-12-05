@@ -1203,31 +1203,33 @@ fn overlay(t: &Theme, ed: &Editor) -> El {
         let size = ed.displayed_rect(sel).map(|r| format!("{} × {}", r[2].round(), r[3].round())).unwrap_or_default();
         let outline = el().absolute(x, y).size(w.max(1.0), h.max(1.0)).border(1.5, tint).live_offset(&ed.drag_screen);
         layer = layer.child(outline);
-        // Edges first (thin strips), corners over them (the squares people grab).
-        let edges: [([i8; 2], [f32; 4], Cursor); 4] = [
-            ([0, -1], [x, y - 4.0, w, 8.0], Cursor::ResizeNs),
-            ([0, 1], [x, y + h - 4.0, w, 8.0], Cursor::ResizeNs),
-            ([-1, 0], [x - 4.0, y, 8.0, h], Cursor::ResizeEw),
-            ([1, 0], [x + w - 4.0, y, 8.0, h], Cursor::ResizeEw),
-        ];
-        for (handle, [hx, hy, hw, hh], cursor) in edges {
-            layer = layer.child(
-                el().key(format!("resize:{}{}", handle[0], handle[1])).absolute(hx, hy).size(hw.max(1.0), hh.max(1.0)).cursor(cursor).live_offset(&ed.drag_screen)
-                    .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| s.resize_drag(handle, d, tx)),
-            );
-        }
-        // Padding and gap pills on an auto-layout frame, under the corner squares.
-        if (matches!(ed.gesture, Gesture::Idle) || ed.spacing_start.is_some()) && w >= 48.0 && h >= 48.0 {
-            layer = spacing_handles(t, ed, layer, [x, y, w, h]);
-        }
-        for (hx, hy) in [(-1i8, -1i8), (1, -1), (-1, 1), (1, 1)] {
-            let cursor = if hx == hy { Cursor::ResizeNwse } else { Cursor::ResizeNesw };
-            let cx = if hx < 0 { x } else { x + w };
-            let cy = if hy < 0 { y } else { y + h };
-            layer = layer.child(
-                el().key(format!("resize:{hx}{hy}")).absolute(cx - 4.0, cy - 4.0).size(8.0, 8.0).radius(2.0).fill(Color::WHITE).border(1.5, tint).cursor(cursor).live_offset(&ed.drag_screen)
-                    .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| s.resize_drag([hx, hy], d, tx)),
-            );
+        if ed.playing.is_none() {
+            // Edges first (thin strips), corners over them (the squares people grab).
+            let edges: [([i8; 2], [f32; 4], Cursor); 4] = [
+                ([0, -1], [x, y - 4.0, w, 8.0], Cursor::ResizeNs),
+                ([0, 1], [x, y + h - 4.0, w, 8.0], Cursor::ResizeNs),
+                ([-1, 0], [x - 4.0, y, 8.0, h], Cursor::ResizeEw),
+                ([1, 0], [x + w - 4.0, y, 8.0, h], Cursor::ResizeEw),
+            ];
+            for (handle, [hx, hy, hw, hh], cursor) in edges {
+                layer = layer.child(
+                    el().key(format!("resize:{}{}", handle[0], handle[1])).absolute(hx, hy).size(hw.max(1.0), hh.max(1.0)).cursor(cursor).live_offset(&ed.drag_screen)
+                        .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| s.resize_drag(handle, d, tx)),
+                );
+            }
+            // Padding and gap pills on an auto-layout frame, under the corner squares.
+            if (matches!(ed.gesture, Gesture::Idle) || ed.spacing_start.is_some()) && w >= 48.0 && h >= 48.0 {
+                layer = spacing_handles(t, ed, layer, [x, y, w, h]);
+            }
+            for (hx, hy) in [(-1i8, -1i8), (1, -1), (-1, 1), (1, 1)] {
+                let cursor = if hx == hy { Cursor::ResizeNwse } else { Cursor::ResizeNesw };
+                let cx = if hx < 0 { x } else { x + w };
+                let cy = if hy < 0 { y } else { y + h };
+                layer = layer.child(
+                    el().key(format!("resize:{hx}{hy}")).absolute(cx - 4.0, cy - 4.0).size(8.0, 8.0).radius(2.0).fill(Color::WHITE).border(1.5, tint).cursor(cursor).live_offset(&ed.drag_screen)
+                        .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| s.resize_drag([hx, hy], d, tx)),
+                );
+            }
         }
         layer = layer
             // Above the box, as frame titles sit: these are page coordinates before the pan, so

@@ -326,11 +326,15 @@ fn an_inherited_container_shorthand_uses_the_nearest_ancestor() {
           <div class="leaf" style="height:10px"></div>
         </div>
       </div>"#;
-    let import = doc.import_html(html, sheet_model::html::Target::Append { parent: None }).unwrap();
-    let doc = doc.apply(&sheet_model::Transaction::new("Fixture", import.operations)).unwrap().document;
-    let (styled, layout) = lay_out(&doc, &None, no_images());
-    let leaf = styled.nodes.iter().find(|node| node.attributes.get("class").is_some_and(|value| value == "leaf")).unwrap();
-    assert_eq!(layout.boxes[layout.by_node[leaf.node_id().unwrap()]].rect[2], 400.0);
+    let width = |html: &str| {
+        let import = doc.import_html(html, sheet_model::html::Target::Append { parent: None }).unwrap();
+        let doc = doc.apply(&sheet_model::Transaction::new("Fixture", import.operations)).unwrap().document;
+        let (styled, layout) = lay_out(&doc, &None, no_images());
+        let leaf = styled.nodes.iter().find(|node| node.attributes.get("class").is_some_and(|value| value == "leaf")).unwrap();
+        layout.boxes[layout.by_node[leaf.node_id().unwrap()]].rect[2]
+    };
+    assert_eq!(width(&html.replace(";container:inherit", "")), 250.0);
+    assert_eq!(width(html), 400.0);
 }
 
 #[test]
@@ -348,4 +352,35 @@ fn a_nested_inline_box_keeps_one_outer_ring_across_the_text() {
     assert!(width > 100.0, "continuous border width: {width}");
     assert_eq!(radius, [6.0; 4]);
     assert_eq!(stroke, 2.0);
+}
+
+#[test]
+fn a_root_splice_removes_hidden_boxes_and_keeps_other_roots() {
+    let mut before = doc();
+    let Some(sheet_model::Node::Element(other)) = before.nodes.get_mut("p") else { panic!("fixture page") };
+    other.attributes.remove("data-sheet-page");
+    let (styled, layout) = lay_out(&before, &None, no_images());
+    let mut after = before.clone();
+    let Some(sheet_model::Node::Element(child)) = after.nodes.get_mut("b") else { panic!("fixture child") };
+    child.styles.insert("display".into(), "none".into());
+    let (_, sampled) = relayout_root(&after, &None, no_images(), &styled, &layout, "f").unwrap();
+    assert!(layout.by_node.contains_key("b"));
+    assert!(!sampled.by_node.contains_key("b"));
+    assert_eq!(sampled.by_node["p"], layout.by_node["p"]);
+}
+
+#[test]
+fn coincident_nested_spans_keep_their_own_rings_and_padding() {
+    let doc = Document::empty("d", "D", 0.0);
+    let html = r#"<p><span style="border:2px solid red;padding:0 8px"><span style="border:2px solid red;padding:0 4px">Live</span></span></p>"#;
+    let import = doc.import_html(html, sheet_model::html::Target::Append { parent: None }).unwrap();
+    let doc = doc.apply(&sheet_model::Transaction::new("Fixture", import.operations)).unwrap().document;
+    let (_, layout) = lay_out(&doc, &None, no_images());
+    let b = layout.boxes.iter().find(|b| matches!(&b.content, sheet_layout::Content::Text(run) if run.text == "Live")).unwrap();
+    let sheet_layout::Content::Text(run) = &b.content else { unreachable!() };
+    let rings = crate::text_host::nested_borders(run, b.rect[2] + 0.5);
+    assert_eq!(rings.len(), 2);
+    let [outer, inner] = [rings[0].0, rings[1].0];
+    assert_eq!(inner[0] - outer[0], 8.0);
+    assert_eq!(outer[2] - inner[2], 16.0);
 }

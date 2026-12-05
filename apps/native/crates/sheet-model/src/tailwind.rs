@@ -726,7 +726,7 @@ fn variant(v: &str) -> Option<Variant> {
 pub fn read(class: &str, defined: &HashSet<String>) -> Classes {
     let mut out = Classes::default();
     let mut animations: Vec<&str> = Vec::new();
-    let mut transforms = BTreeMap::<(String, usize), (String, Vec<Variant>, String)>::new();
+    let mut transforms = BTreeMap::<(String, usize, bool), (String, Vec<Variant>, String)>::new();
     let transform_kinds = ["translateX", "translateY", "rotate", "scale", "scaleX", "scaleY"];
     let (mut dir, mut from, mut via, mut to) = (None, None, None, None);
     for token in class.split_whitespace() {
@@ -735,6 +735,7 @@ pub fn read(class: &str, defined: &HashSet<String>) -> Classes {
             continue;
         }
         let (variants, util) = split_variants(token);
+        let important = util.starts_with('!') || util.ends_with('!');
         let util = util.trim_start_matches('!').trim_end_matches('!');
         let Some(variants) = variants.iter().map(|v| variant(v)).collect::<Option<Vec<_>>>() else {
             out.keep.push(token.to_owned());
@@ -755,7 +756,7 @@ pub fn read(class: &str, defined: &HashSet<String>) -> Classes {
             && let Some(index) = css.split_once('(').and_then(|(name, _)| transform_kinds.iter().position(|kind| *kind == name))
         {
             let (prefix, _) = split_variants(token);
-            transforms.insert((prefix.join(":"), index), (token.to_owned(), variants, css.clone()));
+            transforms.insert((prefix.join(":"), index, important), (token.to_owned(), variants, css.clone()));
             continue;
         }
         match (parsed, variants.is_empty()) {
@@ -777,7 +778,7 @@ pub fn read(class: &str, defined: &HashSet<String>) -> Classes {
             (Util::Gradient(_), false) => out.keep.push(token.to_owned()),
         }
     }
-    if transforms.keys().all(|(scope, _)| scope.is_empty()) {
+    if transforms.keys().all(|(scope, _, important)| scope.is_empty() && !important) {
         let combined = transforms.values().map(|(_, _, css)| css.as_str()).collect::<Vec<_>>().join(" ");
         if !combined.is_empty() {
             out.styles.entry("transform".into()).or_insert(combined);
@@ -795,7 +796,7 @@ pub fn read(class: &str, defined: &HashSet<String>) -> Classes {
             Variant::MinWidth(width) => Some(*width),
             _ => None,
         }).max().unwrap_or_default());
-        for ((_, index), (token, variants, css)) in transforms {
+        for ((_, index, important), (token, variants, css)) in transforms {
             let value = css.split_once('(').and_then(|(_, value)| value.strip_suffix(')')).unwrap_or(&css).to_owned();
             out.keep.push(token.clone());
             let decls = vec![(properties[index].clone(), value), ("transform".into(), joined.clone())];
@@ -804,7 +805,7 @@ pub fn read(class: &str, defined: &HashSet<String>) -> Classes {
             // A zero-specificity rule leaves its local utility overrides free to win.
             let (class, _, _) = rule(&token, &[], "", Vec::new());
             out.rules.push((format!(":where({class})"), properties.iter().zip(neutral).map(|(property, value)| (property.clone(), value.into())).collect(), Vec::new()));
-            if variants.is_empty() {
+            if variants.is_empty() && !important {
                 for value in declarations.values_mut() {
                     value.truncate(value.len() - " !important".len());
                 }

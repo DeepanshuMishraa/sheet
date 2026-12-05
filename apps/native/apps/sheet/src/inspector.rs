@@ -1706,12 +1706,19 @@ fn css(t: &Theme, ed: &Editor) -> El {
     let mut all = col().w_full().gap(4.0);
     for (k, f) in ed.fields.iter().enumerate().filter(|(_, f)| show(&f.name)) {
         let name = f.name.clone();
+        let target = ed.selected.clone();
+        let save = move |s: &mut App, _: &mut Tx| s.with_editor(|e, db| {
+            if e.selected == target {
+                e.commit_field(db, &name);
+            }
+        });
         let input = text_input(&f.edit, ty::MONO_SM)
             .key(format!("prop/{}", f.name))
             .w_full()
             .color(t.ink)
             .on_edit(move |s: &mut App| s.editor_edit(|e| e.fields.get_mut(k).map(|f| &mut f.edit)))
-            .on_submit(move |s: &mut App, _| s.with_editor(|e, db| e.commit_field(db, &name)));
+            .on_submit(save.clone())
+            .on_focus_lost(save);
         all = all.child(
             row().w_full().gap(8.0).items_center()
                 .child(label(f.name.clone(), ty::MONO_XS, t.muted_fg).w(96.0).truncate())
@@ -1758,4 +1765,35 @@ fn matched_rule(t: &Theme, i: usize, rule: &sheet_css::rules::Matched) -> El {
         );
     }
     card
+}
+
+#[cfg(test)]
+#[test]
+fn raw_css_value_is_saved_when_a_click_leaves_the_field() {
+    let mut app = App::init_at(":memory:".into(), true);
+    let design = app.db.as_ref().unwrap().create("CSS edit").unwrap().id;
+    app.open(&design);
+    app.with_editor(|ed, db| {
+        ed.add_frame(db, 100.0, 100.0, "Frame");
+        ed.set_style(db, "outline-offset", Some("2px".into()));
+        ed.css_open = true;
+    });
+    let id = app.editor().unwrap().selected.clone().unwrap();
+    let mut rt = rune::Runtime::new(app, |app: &App, cx| {
+        col().w_full()
+            .child(el().key("outside").h(24.0).w_full().hit())
+            .child(css(&app.theme(cx), app.editor().unwrap()))
+    }, (500.0, 400.0), rune::Env::default());
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("prop/outline-offset", false));
+    rt.frame(0.1);
+    rt.key(rune::KeyEvent { key: rune::Key::Command('a'), mods: rune::Mods { cmd: true, ..Default::default() } });
+    rt.key(rune::KeyEvent { key: rune::Key::Text("8px".into()), mods: rune::Mods::default() });
+    rt.frame(0.2);
+    assert_eq!(rt.state.editor().unwrap().doc.element(&id).unwrap().styles["outline-offset"], "2px");
+    let (x, y) = rt.find("outside").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.3);
+    assert_eq!(rt.state.editor().unwrap().doc.element(&id).unwrap().styles["outline-offset"], "8px");
 }
