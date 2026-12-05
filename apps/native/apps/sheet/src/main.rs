@@ -81,6 +81,8 @@ pub struct App {
     /// Decoded images (assets, data URLs, remote), shared by the browser and the editor.
     pub images: sheet_render::Images,
     pub prefs: settings::Prefs,
+    /// Where `prefs` saves: beside the database, or nowhere for an in-memory one (tests).
+    pub prefs_file: Option<std::path::PathBuf>,
     /// The Settings sheet, while it is open.
     pub settings: Option<settings::Settings>,
     /// Layers copied with ⌘C, as their subtrees (parents first).
@@ -117,7 +119,8 @@ impl App {
 
     fn init_at(path: std::path::PathBuf, headless: bool) -> App {
         let db = Db::open(&path).map_err(|e| e.to_string());
-        let prefs = settings::Prefs::load();
+        let prefs_file = (path.as_os_str() != ":memory:").then(|| path.with_file_name("settings.json"));
+        let prefs = prefs_file.as_deref().map(settings::Prefs::load_at).unwrap_or_default();
         let images = sheet_render::Images::new(asset_source(path.clone()), true);
         let player = sheet_shaders::Player::spawn();
         let mut home = Home::new(images.clone(), player.clone());
@@ -155,6 +158,7 @@ impl App {
             player,
             images,
             prefs,
+            prefs_file,
             settings: None,
             clipboard: Vec::new(),
             clipboard_html: String::new(),
@@ -591,13 +595,17 @@ fn control_tab_steps_through_design_tabs_and_wraps() {
 
 #[cfg(test)]
 #[test]
-fn dragging_the_components_rule_resizes_the_panel() {
+fn dragging_the_components_rule_resizes_the_panel_and_remembers_it() {
+    let dir = std::env::temp_dir().join(format!("sheet-components-h-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("settings.json");
     let mut app = App::init_at(":memory:".into(), true);
+    app.prefs_file = Some(file.clone());
     let design = app.db.as_ref().expect("test database").create("Resize test").expect("test design").id;
     app.open(&design);
     let mut rt = rune::Runtime::new(app, view, (1100.0, 760.0), rune::Env::default());
     rt.frame(0.0);
-    let before = rt.state.editor().map(|e| e.components_h).expect("editor");
+    let before = rt.state.prefs.components_h;
     let (x, y) = rt.find("components/resize").expect("the components grip");
     rt.pointer_down(x, y);
     rt.frame(0.016);
@@ -605,9 +613,12 @@ fn dragging_the_components_rule_resizes_the_panel() {
     rt.frame(0.032);
     rt.pointer_up(x, y - 80.0);
     rt.frame(0.048);
-    let e = rt.state.editor().expect("editor");
-    assert!((e.components_h - (before + 80.0)).abs() < 0.5, "dragging up 80 grows the panel by 80, got {} from {before}", e.components_h);
-    assert!(e.components_resize.is_none(), "release lets go of the grip");
+    let after = rt.state.prefs.components_h;
+    assert!((after - (before + 80.0)).abs() < 0.5, "dragging up 80 grows the panel by 80, got {after} from {before}");
+    assert!(rt.state.editor().is_some_and(|e| e.components_resize.is_none()), "release lets go of the grip");
+    let saved = settings::Prefs::load_at(&file).components_h;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!((saved - after.round()).abs() < 0.5, "the next launch opens at {saved}, not the dragged {after}");
 }
 
 /// The window's keymap, ahead of whatever has focus: tab switching works from a focused tab,
@@ -898,6 +909,27 @@ fn scene_svg_dark(s: &mut App) {
     s.theme_choice = ThemeChoice::Dark;
 }
 
+/// Every layer unfolded with a nested parent selected: the tree's guides and selection band.
+fn scene_layers(s: &mut App) {
+    scene_editor(s);
+    if let Some(e) = s.editor_mut() {
+        e.collapsed.clear();
+        e.refresh_rows();
+        let pick = e.rows.iter().find(|(id, depth)| *depth == 2 && e.index.children(id).len() > 1).map(|(id, _)| id.clone());
+        e.select(pick);
+    }
+}
+
+fn scene_layers_light(s: &mut App) {
+    scene_layers(s);
+    s.theme_choice = ThemeChoice::Light;
+}
+
+fn scene_layers_dark(s: &mut App) {
+    scene_layers(s);
+    s.theme_choice = ThemeChoice::Dark;
+}
+
 /// The editor with a text layer selected: the inspector's type controls.
 fn scene_inspector_text(s: &mut App) {
     scene_editor(s);
@@ -961,7 +993,7 @@ fn scene_toast_dark(s: &mut App) {
 
 fn main() {
     let spec = AppSpec::<App> {
-        scenes: &[("editor", scene_editor), ("inspector", scene_inspector), ("inspector-text", scene_inspector_text), ("component", scene_component), ("panels", scene_panels), ("toast", scene_toast), ("toast-dark", scene_toast_dark), ("dark", scene_dark), ("settings", scene_settings), ("palette", scene_palette), ("palette-dark", scene_palette_dark), ("home-collapsed", scene_home_collapsed), ("settings-dark", scene_settings_dark), ("svg", scene_svg), ("svg-dark", scene_svg_dark)],
+        scenes: &[("editor", scene_editor), ("inspector", scene_inspector), ("inspector-text", scene_inspector_text), ("layers", scene_layers), ("layers-light", scene_layers_light),("layers-dark", scene_layers_dark),("component", scene_component), ("panels", scene_panels), ("toast", scene_toast), ("toast-dark", scene_toast_dark), ("dark", scene_dark), ("settings", scene_settings), ("palette", scene_palette), ("palette-dark", scene_palette_dark), ("home-collapsed", scene_home_collapsed), ("settings-dark", scene_settings_dark), ("svg", scene_svg), ("svg-dark", scene_svg_dark)],
         min_size: Some((960.0, 620.0)),
         on_key: Some(on_key),
         poll: Some(poll),

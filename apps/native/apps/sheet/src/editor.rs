@@ -262,9 +262,8 @@ pub struct Editor {
     /// selection and closes without one; its button opens or closes it by hand.
     pub left_open: bool,
     pub right_open: bool,
-    /// The Components panel's height under the layers, set by dragging the rule above it,
-    /// and that height at the press while the rule is held.
-    pub components_h: f32,
+    /// The Components panel's height at the press while the rule above it is dragged; the
+    /// height itself is a preference (`Prefs::components_h`), kept across launches.
     pub components_resize: Option<f32>,
     /// The inspector's raw CSS list, folded by default.
     pub css_open: bool,
@@ -633,7 +632,6 @@ impl Editor {
             pen_hover: None,
             left_open: true,
             right_open: false,
-            components_h: 160.0,
             components_resize: None,
             css_open: false,
             scrub: None,

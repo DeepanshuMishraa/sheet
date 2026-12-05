@@ -20,13 +20,15 @@ use sheet_render::Paint;
 const LEFT: f32 = 260.0;
 const RIGHT: f32 = 288.0;
 const BAR: f32 = 48.0;
-const LAYER_ROW: f32 = 24.0;
+const LAYER_ROW: f32 = 28.0;
+/// Room before a top-level layer's chevron.
+const ROW_PAD: f32 = 8.0;
 /// The Components panel's shortest height: its header and a row.
 const COMPONENTS_MIN: f32 = 72.0;
 /// The space between the editor's islands and around them.
 const GUTTER: f32 = 10.0;
 /// How far each level of the layers tree steps in.
-const INDENT: f32 = 12.0;
+const INDENT: f32 = 14.0;
 
 // ---------------------------------------------------------------------------------------------
 // Titlebar
@@ -211,7 +213,8 @@ pub(crate) fn layer_glyph(node: &Node, depth: usize) -> &'static str {
         Node::Element(e) => match e.tag.as_str() {
             "svg" | "path" | "rect" | "circle" => "shapes",
             "img" => "image",
-            "span" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "label" | "strong" | "em" | "a" => "type",
+            "a" => "link",
+            "span" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "label" | "strong" | "em" => "type",
             "button" => "toggle",
             _ if depth == 0 => "hash",
             _ => "app-window",
@@ -219,15 +222,65 @@ pub(crate) fn layer_glyph(node: &Node, depth: usize) -> &'static str {
     }
 }
 
-/// A layer's mark, drawn light: a bare "T" for text, a hollow rounded square for a plain
-/// container, the glyph itself for frames, components, shapes, images and buttons.
-fn layer_mark(glyph: &'static str, c: Color) -> El {
+/// A layer's mark. A frame sits on a small tile, so the page's top level reads at a glance;
+/// text is a bare "T", a plain container a hollow square, anything else its glyph.
+fn layer_mark(t: &Theme, glyph: &'static str, c: Color, tile: Option<Color>) -> El {
     let mark = match glyph {
-        "type" => label("T", rune::TextStyle { size: 11.0, weight: 600.0, ..ty::SM }, c),
-        "app-window" => el().size(10.0, 10.0).radius(3.0).border(1.25, c),
+        "type" => label("T", rune::TextStyle { size: 11.0, weight: 500.0, ..ty::SM }, c),
+        // Corner brackets, as a frame tool draws them: a hollow square read as a checkbox.
+        "app-window" => icon("corners", 11.0, c),
+        "hash" => icon("hash", 11.0, c),
         g => icon(g, 12.0, c),
     };
-    el().size(14.0, 14.0).center().child(mark)
+    let base = el().size(16.0, 16.0).center().child(mark);
+    match tile {
+        Some(fill) => base.radius(4.5).continuous_corners().fill(fill).box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: t.edge, inset: false }),
+        None => base,
+    }
+}
+
+/// The words a layer's own text children say, on one line and cut to 40 characters, or `None`
+/// when it holds no text.
+fn spoken_text(ed: &Editor, kids: &[NodeId]) -> Option<String> {
+    let mut words = String::new();
+    for k in kids {
+        if let Some(Node::Text(t)) = ed.doc.nodes.get(k) {
+            for w in t.text.split_whitespace() {
+                if !words.is_empty() {
+                    words.push(' ');
+                }
+                words.push_str(w);
+            }
+        }
+    }
+    (!words.is_empty()).then(|| words.chars().take(40).collect())
+}
+
+/// Where row `id` sits in the selected layer's group: the selected row itself, a row inside
+/// it (with how many levels up the selected layer is), or neither. Walks the parent chain, so
+/// it costs the row's depth, not the list's length.
+#[derive(Clone, Copy, PartialEq)]
+enum Band {
+    Head,
+    Inside { up: usize },
+    Out,
+}
+
+fn band(ed: &Editor, id: &str) -> Band {
+    let Some(selected) = ed.selected.as_deref() else { return Band::Out };
+    if id == selected {
+        return Band::Head;
+    }
+    let mut up = 0;
+    let mut at = ed.doc.nodes.get(id).and_then(|n| n.parent_id());
+    while let Some(p) = at {
+        up += 1;
+        if p == selected {
+            return Band::Inside { up };
+        }
+        at = ed.doc.nodes.get(p).and_then(|n| n.parent_id());
+    }
+    Band::Out
 }
 
 /// One row of the layers tree. Built only while it is in view (the list is virtual).
@@ -238,16 +291,12 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
     let element_kids = kids.iter().filter(|k| matches!(ed.doc.nodes.get(*k), Some(Node::Element(_)))).count();
     let has_kids = !ed.instance_roots.contains(&id) && !(element_kids == 0 && kids.len() <= 1);
     let open = !ed.collapsed.contains(&id);
-    let selected = ed.selected.as_ref() == Some(&id);
     let hovered = ed.hovered.as_ref() == Some(&id);
-    let caret = if has_kids {
-        let caret_id = id.clone();
-        el().size(14.0, LAYER_ROW).center().child(chevron(open, t.muted_fg.alpha(0.8))).on_press(move |s: &mut App| {
-            s.with_editor(|e, db| e.toggle_collapsed(db, &caret_id));
-        })
-    } else {
-        el().w(14.0)
-    };
+    // The selected layer and everything inside it read as one group: a solid head and a faint
+    // band under its children, rounded only where the group starts and ends.
+    let here = band(ed, &id);
+    let group_tint = ed.selected.as_ref().and_then(|s| ed.in_instance.contains(s).then_some(t.component)).unwrap_or(t.selection);
+    let next_inside = ed.rows.get(row_at + 1).is_some_and(|(next, _)| matches!(band(ed, next), Band::Inside { .. }));
     let drop = match ed.layer_drop {
         Some(Some((i, z))) if i == row_at => Some(z),
         _ => None,
@@ -255,35 +304,96 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
     let edge = |z: DropZone| if drop == Some(z) { 2.0 } else { 0.0 };
     let drag_id = id.clone();
     let menu_id = id.clone();
+    let hover_id = id.clone();
     // Instances (and everything bound inside one) read in the component colour.
     let instance_root = ed.instance_roots.contains(&id);
     let tint = ed.in_instance.contains(&id).then_some(t.component);
     let glyph = if instance_root { "component" } else { layer_glyph(node, depth) };
-    // A layer still called by its tag (div, span, a) reads muted, so named layers lead.
+    let frame = glyph == "hash";
+    // A layer still called by its tag (div, span, a) steps back, so named layers lead.
     let name = ed.doc.layer_name(&id);
     let generic = matches!(node, Node::Element(e) if e.tag == name);
-    let fill = if drop == Some(DropZone::Inside) {
-        t.selection.alpha(0.18)
-    } else if selected {
-        tint.unwrap_or(t.selection).alpha(if t.dark { 0.22 } else { 0.12 })
-    } else if hovered {
-        t.hover
+    // An unnamed layer that holds text is called by its text ("Try Daymark", not "span"); its
+    // text node is folded into the row, so this is the only place the words show.
+    let spoken = if generic && element_kids == 0 { spoken_text(ed, kids) } else { None };
+    let (name, generic) = match spoken {
+        Some(words) => (words, false),
+        None => (name, generic),
+    };
+    let strong = if t.dark { 0.22 } else { 0.12 };
+    let faint = if t.dark { 0.07 } else { 0.045 };
+    let r = 7.0;
+    let (fill, corners) = match (drop, here) {
+        (Some(DropZone::Inside), _) => (t.selection.alpha(0.18), [r; 4]),
+        (_, Band::Head) => (group_tint.alpha(strong), if next_inside { [r, r, 0.0, 0.0] } else { [r; 4] }),
+        (_, Band::Inside { .. }) => (group_tint.alpha(faint), if next_inside { [0.0; 4] } else { [0.0, 0.0, r, r] }),
+        (_, Band::Out) if hovered => (t.hover, [r; 4]),
+        (_, Band::Out) => (Color::TRANSPARENT, [r; 4]),
+    };
+    let head = here == Band::Head;
+    let ink = tint.unwrap_or(if head || frame { t.ink } else { t.ink.alpha(0.86) });
+    // Marks inside a frame stay quiet; the names carry the tree.
+    let mark_ink = tint.unwrap_or(if head { group_tint } else if frame { t.ink.alpha(0.7) } else { t.muted_fg.alpha(0.55) });
+    let tile = frame.then(|| if head { group_tint.alpha(0.16) } else { t.ink.alpha(if t.dark { 0.08 } else { 0.05 }) });
+    let text = if generic {
+        label(name.clone(), ty::SM, if head { t.ink } else { t.muted_fg.alpha(0.85) })
     } else {
-        Color::TRANSPARENT
+        label(name.clone(), rune::TextStyle { weight: if frame || head { 520.0 } else { 430.0 }, ..ty::SM }, ink)
+    };
+    // A folded layer says how much it holds.
+    let count = (has_kids && !open).then(|| label(kids.len().to_string(), ty::MONO_XS, t.muted_fg.alpha(0.6)));
+    // The mark doubles as the fold toggle: pointing at a parent turns its mark into a chevron,
+    // so a tree at rest is only marks and names, with no column of arrows beside it.
+    let mark = if has_kids && hovered {
+        let chevron = el().size(12.0, 12.0).center().rotate(if open { std::f32::consts::FRAC_PI_2 } else { 0.0 })
+            .child(icon("chevron-right", 10.0, if head { group_tint } else { t.ink.alpha(0.75) }));
+        let slot = el().size(16.0, 16.0).center().child(chevron);
+        match tile {
+            Some(fill) => slot.radius(4.5).continuous_corners().fill(fill),
+            None => slot,
+        }
+    } else {
+        layer_mark(t, glyph, mark_ink, tile)
+    };
+    let mark = if has_kids {
+        let fold_id = id.clone();
+        mark.hit().label(if open { "Collapse" } else { "Expand" }).on_press(move |s: &mut App| s.with_editor(|e, db| e.toggle_collapsed(db, &fold_id)))
+    } else {
+        mark
+    };
+    // One guide only: under the selected layer's mark, down through what it holds.
+    let guide = match here {
+        Band::Inside { up } => {
+            let x = ROW_PAD + (depth - up) as f32 * INDENT + 7.5;
+            Some(el().absolute(x, 0.0).size(1.0, LAYER_ROW).fill(group_tint.alpha(0.45)))
+        }
+        _ => None,
     };
     row()
         .felt()
         .key(format!("layer/{id}"))
         .w_full()
         .h(LAYER_ROW)
-        .pl(4.0 + depth as f32 * INDENT)
+        .pl(ROW_PAD + depth as f32 * INDENT)
         .pr(8.0)
-        .gap(5.0)
+        .gap(8.0)
         .items_center()
-        .radius(6.0)
+        .corners(corners)
+        .continuous_corners()
         .fill(fill)
         .border_sides([edge(DropZone::Before), 0.0, edge(DropZone::After), 0.0], t.selection)
-        .hover(if selected { fill } else { t.hover })
+        .hover(if here == Band::Out { t.hover } else { fill })
+        .motion(mo::HOVER)
+        // The layer under the pointer is outlined on the canvas too, and the other way round.
+        .on_hover_change(move |s: &mut App, inside: bool, _tx: &mut Tx| {
+            let Some(e) = s.editor_mut() else { return };
+            if inside {
+                e.hovered = Some(hover_id.clone());
+            } else if e.hovered.as_deref() == Some(hover_id.as_str()) {
+                e.hovered = None;
+            }
+        })
+        .children(guide)
         .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut Tx| {
             if let Some(e) = s.editor_mut() {
                 e.select(Some(menu_id.clone()));
@@ -330,9 +440,9 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
                 }
             }
         })
-        .child(caret)
-        .child(layer_mark(glyph, tint.unwrap_or(if selected { t.ink } else { t.muted_fg.alpha(0.7) })))
-        .child(label(name.clone(), ty::SM, tint.unwrap_or(if generic && !selected { t.muted_fg } else { t.ink })).truncate().grow(1.0).min_w(0.0))
+        .child(mark)
+        .child(text.truncate().grow(1.0).min_w(0.0))
+        .children(count)
 }
 
 fn pages(t: &Theme, ed: &Editor) -> El {
@@ -382,7 +492,7 @@ fn pages(t: &Theme, ed: &Editor) -> El {
         .child(col().key("pages").w_full().max_h(LAYER_ROW * 4.0 + 3.0).scroll(ScrollSpec::default()).child(list))
 }
 
-fn layers(t: &Theme, ed: &Editor) -> El {
+fn layers(t: &Theme, ed: &Editor, components_h: f32) -> El {
     let tree = if ed.rows.is_empty() {
         empty(t, "This page is empty", "Add a frame from the toolbar, or let an agent design here.", Some(primary(t, "empty/frame", "Add a frame").on_press(|s: &mut App| s.with_editor(|e, db| e.add_frame(db, 1440.0, 900.0, "Desktop")))))
     } else {
@@ -408,11 +518,11 @@ fn layers(t: &Theme, ed: &Editor) -> El {
         .child(inset_rule(t))
         .child(section(t, "Layers", None).px(12.0).pt(4.0))
         .child(col().key("layers").w_full().grow(1.0).min_h(0.0).px(8.0).scroll(ScrollSpec::default()).child(tree))
-        .child(components(t, ed))
+        .child(components(t, ed, components_h))
 }
 
 /// Components under the layers: make one from the selection, insert an instance.
-fn components(t: &Theme, ed: &Editor) -> El {
+fn components(t: &Theme, ed: &Editor, height: f32) -> El {
     let mut list = col().w_full().gap(1.0).px(8.0).pb(8.0);
     if ed.doc.components.is_empty() {
         let cap = |k: &str| el().px(5.0).h(18.0).radius(4.0).center().fill(t.field).border(1.0, t.field_edge).child(label(k.to_owned(), ty::MONO_XS, t.muted_fg));
@@ -473,25 +583,27 @@ fn components(t: &Theme, ed: &Editor) -> El {
     let grip = el().key("components/resize").w_full().h(9.0).px(12.0).items_center().hit().cursor(Cursor::ResizeNs).label("Resize components")
         .child(el().w_full().h(1.0).fill(if held { t.accent } else { t.line.alpha(0.7) }))
         .on_drag(|s: &mut App, d: &mut Drag, _tx: &mut Tx| {
+            let now = s.prefs.components_h;
             let Some(e) = s.editor_mut() else { return };
             match d.phase {
-                Phase::Down => e.components_resize = Some(e.components_h),
+                Phase::Down => e.components_resize = Some(now),
                 Phase::Move => {
                     if let Some(from) = e.components_resize {
-                        // Leave the layers at least their header and a few rows.
+                        // Leave the layers at least their header and a few rows. The height
+                        // follows live and is saved once, on release.
                         let most = (e.viewport[3] - 200.0).max(COMPONENTS_MIN);
-                        e.components_h = (from - d.dy).clamp(COMPONENTS_MIN, most);
+                        s.prefs.components_h = (from - d.dy).clamp(COMPONENTS_MIN, most);
                     }
                 }
                 Phase::Up => {
-                    if let (Some(from), true) = (e.components_resize.take(), d.cancelled()) {
-                        e.components_h = from;
-                    }
+                    let Some(from) = e.components_resize.take() else { return };
+                    let h = if d.cancelled() { from } else { s.prefs.components_h };
+                    s.set_prefs(|p| p.components_h = h);
                 }
             }
         });
     // A floor so a long layers list never squeezes the components down to their header.
-    col().key("components/panel").w_full().h(ed.components_h).shrink().min_h(COMPONENTS_MIN).child(grip)
+    col().key("components/panel").w_full().h(height).shrink().min_h(COMPONENTS_MIN).child(grip)
         .child(section(t, "Components", Some(add)).px(12.0).pt(4.0))
         .child(col().key("components").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list))
 }
@@ -528,7 +640,7 @@ fn component_menu(id: &str, at: crate::menu::Anchor) -> Menu {
     .item(Item::new("delete", "Delete component").icon("trash").destructive())
 }
 
-fn left_panel(t: &Theme, ed: &Editor) -> El {
+fn left_panel(t: &Theme, ed: &Editor, components_h: f32) -> El {
     let segs = vec![
         Seg { id: "layers".into(), icon: Some("layers"), label: String::new(), help: Some("Layers".into()) },
         Seg { id: "assets".into(), icon: Some("images"), label: String::new(), help: Some("Assets".into()) },
@@ -556,7 +668,7 @@ fn left_panel(t: &Theme, ed: &Editor) -> El {
         });
     });
     let body = match ed.left {
-        LeftTab::Layers => layers(t, ed),
+        LeftTab::Layers => layers(t, ed, components_h),
         LeftTab::Assets => assets(t, ed),
         LeftTab::Icons => icons(t, ed),
         LeftTab::Shaders => shaders(t, ed),
@@ -818,7 +930,7 @@ pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
     // which runs the window's full height. A closed panel gives its room to the canvas.
     let mut panels = row().w_full().grow(1.0).min_h(0.0).px(GUTTER).pb(GUTTER).gap(GUTTER);
     if ed.left_open {
-        panels = panels.child(crate::theme::island(t, left_panel(t, ed)));
+        panels = panels.child(crate::theme::island(t, left_panel(t, ed, s.prefs.components_h)));
     }
     panels = panels.child(center);
     let main = col().grow(1.0).min_w(0.0).h_full().child(titlebar(t, s, ed, leading)).child(panels);
@@ -1518,5 +1630,28 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         let repeats: Vec<&str> = menu.ids().filter(|id| !seen.insert(*id)).collect();
         assert!(repeats.is_empty(), "repeated frame menu ids: {repeats:?}");
+    }
+
+    #[test]
+    fn the_selected_layer_bands_everything_inside_it_and_nothing_else() {
+        use super::{Band, band};
+        let Ok(db) = sheet_db::Db::in_memory() else { panic!("db") };
+        let Ok(d) = db.create("Band") else { panic!("create") };
+        let Ok(rec) = db.get(&d.id) else { panic!("get") };
+        let mut ed = crate::editor::Editor::open(rec.summary, rec.document, sheet_shaders::Player::spawn(), sheet_render::Images::default());
+        ed.add_frame(&db, 200.0, 100.0, "Card");
+        ed.insert_svg(&db, "<svg viewBox=\"0 0 24 24\"><path d=\"M0 0h24v24z\"/></svg>", "Mark");
+        ed.add_frame(&db, 80.0, 80.0, "Other");
+        let parent = |id: &str| ed.doc.nodes.get(id).and_then(|n| n.parent_id()).map(str::to_owned);
+        let Some((leaf, top)) = ed.doc.nodes.keys().find_map(|id| parent(id).and_then(|p| parent(&p)).map(|top| (id.clone(), top))) else {
+            panic!("no layer two levels deep");
+        };
+        let Some(other) = ed.doc.nodes.keys().find(|id| parent(id).is_none() && **id != top).cloned() else { panic!("no second top-level layer") };
+        ed.selected = Some(top.clone());
+        assert!(band(&ed, &top) == Band::Head);
+        assert!(band(&ed, &leaf) == Band::Inside { up: 2 }, "a grandchild is two levels under the selection");
+        assert!(band(&ed, &other) == Band::Out, "a sibling stays out of the band");
+        ed.selected = None;
+        assert!(band(&ed, &leaf) == Band::Out, "no selection, no band");
     }
 }

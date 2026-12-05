@@ -83,11 +83,16 @@ pub struct Prefs {
     /// How much of the desktop shows through the window's material (macOS): 0 is solid,
     /// 1 is the system material alone.
     pub vibrancy: f32,
+    /// The editor's Components panel height, as last dragged.
+    pub components_h: f32,
 }
+
+/// The Components panel's height before anyone drags it.
+pub const COMPONENTS_H: f32 = 160.0;
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { theme: ThemeChoice::System, accent: Accent::Mono, vibrancy: 1.0 }
+        Prefs { theme: ThemeChoice::System, accent: Accent::Mono, vibrancy: 1.0, components_h: COMPONENTS_H }
     }
 }
 
@@ -97,7 +102,11 @@ pub fn prefs_path() -> PathBuf {
 
 impl Prefs {
     pub fn load() -> Prefs {
-        let Ok(text) = std::fs::read_to_string(prefs_path()) else { return Prefs::default() };
+        Prefs::load_at(&prefs_path())
+    }
+
+    pub fn load_at(path: &std::path::Path) -> Prefs {
+        let Ok(text) = std::fs::read_to_string(path) else { return Prefs::default() };
         let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         Prefs {
             theme: match v["theme"].as_str() {
@@ -107,18 +116,19 @@ impl Prefs {
             },
             accent: v["accent"].as_str().and_then(Accent::parse).unwrap_or_default(),
             vibrancy: v["vibrancy"].as_f64().map(|x| (x as f32).clamp(0.0, 1.0)).unwrap_or(1.0),
+            components_h: v["componentsHeight"].as_f64().map(|x| x as f32).filter(|x| x.is_finite() && *x > 0.0).unwrap_or(COMPONENTS_H),
         }
     }
 
     /// Saves; a failure is returned for the status line, and the choice still applies now.
-    pub fn save(&self) -> Result<(), String> {
+    pub fn save_at(&self, path: &std::path::Path) -> Result<(), String> {
         let theme = match self.theme {
             ThemeChoice::System => "system",
             ThemeChoice::Light => "light",
             ThemeChoice::Dark => "dark",
         };
-        let text = serde_json::to_string_pretty(&json!({ "theme": theme, "accent": self.accent.id(), "vibrancy": self.vibrancy })).map_err(|e| e.to_string())?;
-        sheet_setup::write_atomic(&prefs_path(), &format!("{text}\n")).map_err(|e| format!("Settings could not be saved ({e}); they apply until Sheet quits."))
+        let text = serde_json::to_string_pretty(&json!({ "theme": theme, "accent": self.accent.id(), "vibrancy": self.vibrancy, "componentsHeight": self.components_h.round() })).map_err(|e| e.to_string())?;
+        sheet_setup::write_atomic(path, &format!("{text}\n")).map_err(|e| format!("Settings could not be saved ({e}); they apply until Sheet quits."))
     }
 }
 
@@ -155,10 +165,13 @@ impl App {
     pub fn set_prefs(&mut self, f: impl FnOnce(&mut Prefs)) {
         f(&mut self.prefs);
         self.theme_choice = self.prefs.theme;
-        if let Err(e) = self.prefs.save()
-            && let Some(s) = self.settings.as_mut()
-        {
-            s.messages = vec![e];
+        let Some(path) = &self.prefs_file else { return };
+        if let Err(e) = self.prefs.save_at(path) {
+            match (self.settings.as_mut(), &mut self.screen) {
+                (Some(s), _) => s.messages = vec![e],
+                (None, crate::Screen::Editor(ed)) => ed.status = Some(e),
+                (None, crate::Screen::Home(_)) => {}
+            }
         }
     }
 
