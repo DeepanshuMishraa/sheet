@@ -121,6 +121,11 @@ fn container_holds(query: &ContainerQuery, nodes: &[Styled], parent: &[Option<us
     false
 }
 
+/// Sheet currently treats feature queries as supported when resolving stylesheet rules.
+pub fn supports_matches(_query: &str) -> bool {
+    true
+}
+
 /// `(min-width: 600px)` and friends against the page box.
 pub fn media_matches(query: &str, viewport: (f32, f32), dark: bool) -> bool {
     let q = query.to_ascii_lowercase();
@@ -174,7 +179,8 @@ impl Sheets {
                 let applies = rule.conditions.iter().all(|c| match c {
                     Condition::Media { query } => media_matches(query, viewport, false),
                     // Container conditions are tested per element, against its container.
-                    Condition::Supports { .. } | Condition::Container { .. } => true,
+                    Condition::Supports { query } => supports_matches(query),
+                    Condition::Container { .. } => true,
                     // Keyframe blocks style no element; motion previews read them.
                     Condition::Keyframes { .. } => false,
                 });
@@ -377,9 +383,19 @@ impl StyledTree {
         let roots = doc.visible_roots(page);
         let mut rest = HashMap::new();
         let mut hovered = HashMap::new();
-        Self::build_inner(doc, &roots, env, sizes, None, Some(("", &ids, &mut rest)));
-        Self::build_inner(doc, &roots, env, sizes, Some(id), Some(("", &ids, &mut hovered)));
-        (rest.remove(id).unwrap_or_default(), hovered.remove(id).unwrap_or_default())
+        let rest_tree = Self::build_inner(doc, &roots, env, sizes, None, Some(("", &ids, &mut rest)));
+        let hover_tree = Self::build_inner(doc, &roots, env, sizes, Some(id), Some(("", &ids, &mut hovered)));
+        let colors = |tree: &StyledTree, mut values: BTreeMap<String, String>| {
+            if let Some(&i) = tree.by_id.get(id) {
+                let (value, important) = values.get("color").map_or_else(|| (String::new(), false), |v| split_important(v));
+                if !matches!(crate::color::parse_color(&value), Some(crate::color::ColorValue::Rgba(_))) {
+                    let color = tree.nodes[i].style.color.to_hex();
+                    values.insert("color".into(), if important { format!("{color} !important") } else { color });
+                }
+            }
+            values
+        };
+        (colors(&rest_tree, rest.remove(id).unwrap_or_default()), colors(&hover_tree, hovered.remove(id).unwrap_or_default()))
     }
 
     fn subtree_declarations(doc: &Document, page: &sheet_model::PageId, env: Env, root: &str, ids: &HashSet<NodeId>, sizes: &ContainerSizes) -> HashMap<NodeId, BTreeMap<String, String>> {
@@ -458,12 +474,14 @@ impl StyledTree {
 
         let mut nodes: Vec<Styled> = Vec::with_capacity(n);
         let mut vars: Vec<Rc<HashMap<String, Rc<str>>>> = Vec::with_capacity(n);
+        let mut container_properties: Vec<[Option<String>; 2]> = Vec::with_capacity(n);
         let mut by_id = HashMap::new();
         let mut rem = 16.0;
         for i in 0..n {
             let (node, parent) = order[i];
             let parent_style = parent.map(|p| nodes[p].style.clone()).unwrap_or_else(ComputedStyle::root);
             let parent_vars = parent.map(|p| vars[p].clone()).unwrap_or_default();
+            let mut container_values = [None, None];
             let (source, attributes, style, own_vars, uses, container) = match node {
                 None | Some(Node::Element(_)) => {
                     let el = El { shape: &shape, i };
@@ -559,6 +577,16 @@ impl StyledTree {
                             }
                         }
                     }
+                    for (slot, key) in ["container-type", "container-name"].into_iter().enumerate() {
+                        if declared.get(key).is_some_and(|value| value.eq_ignore_ascii_case("inherit")) {
+                            if let Some(value) = parent.and_then(|p| container_properties[p][slot].clone()) {
+                                declared.insert(key.to_owned(), value);
+                            } else {
+                                declared.remove(key);
+                            }
+                        }
+                        container_values[slot] = declared.get(key).cloned();
+                    }
                     let mut style = compute(&declared, &parent_style, rem, env.viewport);
                     let container = node.and_then(|_| Container::from_declared(&declared));
                     let (source, attributes) = match node {
@@ -600,6 +628,7 @@ impl StyledTree {
                 by_id.insert(id, i);
             }
             vars.push(own_vars);
+            container_properties.push(container_values);
             nodes.push(Styled { source, parent, children: children_of[i].clone(), style, attributes, uses, container });
         }
         StyledTree { nodes, by_id, container_queries }

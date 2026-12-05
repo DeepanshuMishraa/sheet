@@ -1,57 +1,56 @@
 //! Splitting CSS values: top-level commas and whitespace, with parentheses and quotes respected.
 
+fn top_level(s: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+    s.char_indices().filter(move |&(_, c)| {
+        if std::mem::take(&mut escaped) {
+            return false;
+        }
+        if c == '\\' {
+            escaped = true;
+            return false;
+        }
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            return false;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => return depth == 0,
+        }
+        false
+    })
+}
+
+/// Splits at the first unescaped separator outside parentheses and quotes.
+pub fn split_once_top(s: &str, sep: char) -> Option<(&str, &str)> {
+    let (i, _) = top_level(s).find(|&(_, c)| c == sep)?;
+    Some((&s[..i], &s[i + sep.len_utf8()..]))
+}
+
+fn split_at_boundaries(s: &str, boundary: impl Fn(char) -> bool) -> impl Iterator<Item = &str> {
+    let mut start = 0;
+    top_level(s).filter(move |&(_, c)| boundary(c)).chain(std::iter::once((s.len(), '\0'))).map(move |(i, c)| {
+        let part = &s[start..i];
+        start = i + c.len_utf8();
+        part
+    })
+}
+
 /// Splits `s` on `sep` outside parentheses and quotes.
 pub fn split_top(s: &str, sep: char) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut quote: Option<char> = None;
-    let mut start = 0;
-    for (i, c) in s.char_indices() {
-        match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, '"' | '\'') => quote = Some(c),
-            (None, '(') => depth += 1,
-            (None, ')') => depth -= 1,
-            (None, c) if c == sep && depth == 0 => {
-                out.push(s[start..i].trim());
-                start = i + c.len_utf8();
-            }
-            _ => {}
-        }
-    }
-    out.push(s[start..].trim());
-    out
+    split_at_boundaries(s, move |c| c == sep).map(str::trim).collect()
 }
 
 /// Splits on whitespace outside parentheses and quotes.
 pub fn split_ws(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut quote: Option<char> = None;
-    let mut start: Option<usize> = None;
-    for (i, c) in s.char_indices() {
-        let boundary = quote.is_none() && depth == 0 && c.is_whitespace();
-        match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, '"' | '\'') => quote = Some(c),
-            (None, '(') => depth += 1,
-            (None, ')') => depth -= 1,
-            _ => {}
-        }
-        if boundary {
-            if let Some(s0) = start.take() {
-                out.push(&s[s0..i]);
-            }
-        } else if start.is_none() {
-            start = Some(i);
-        }
-    }
-    if let Some(s0) = start {
-        out.push(&s[s0..]);
-    }
-    out
+    split_at_boundaries(s, char::is_whitespace).filter(|p| !p.is_empty()).collect()
 }
 
 /// `name(args)` → `(name, args)`, lowercased name.

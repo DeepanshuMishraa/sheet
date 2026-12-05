@@ -11,6 +11,61 @@ use sheet_model::Document;
 
 use crate::text_host::{color, span_boxes, spans, style};
 
+/// The transform the canvas painter applies to a laid-out box and its subtree.
+pub struct BoxTransform {
+    pivot: [f32; 2],
+    offset: [f32; 2],
+    scale: f32,
+    rotation: f32,
+}
+
+impl BoxTransform {
+    pub fn new(rect: [f32; 4], style: &ComputedStyle) -> Self {
+        let [x, y, w, h] = rect;
+        let mut offset = [0.0, 0.0];
+        let (mut sx, mut sy, mut rotation) = (1.0, 1.0, 0.0);
+        for transform in &style.transforms {
+            match *transform {
+                Transform::Translate(tx, ty) => {
+                    offset[0] += tx.resolve(w).unwrap_or(0.0);
+                    offset[1] += ty.resolve(h).unwrap_or(0.0);
+                }
+                Transform::Scale(x, y) => {
+                    sx *= x;
+                    sy *= y;
+                }
+                Transform::Rotate(r) => rotation += r,
+                Transform::Skew(..) => {}
+            }
+        }
+        let scale = (sx + sy) / 2.0;
+        Self {
+            pivot: [x + w * style.transform_origin[0], y + h * style.transform_origin[1]],
+            offset,
+            scale: if scale.is_finite() && scale >= 0.0 { scale } else { 1.0 },
+            rotation: if rotation.is_finite() { rotation } else { 0.0 },
+        }
+    }
+
+    pub fn project(&self, [x, y]: [f32; 2]) -> [f32; 2] {
+        let [px, py] = self.pivot;
+        let (sin, cos) = self.rotation.sin_cos();
+        [
+            px + self.offset[0] + ((x - px) * cos - (y - py) * sin) * self.scale,
+            py + self.offset[1] + ((x - px) * sin + (y - py) * cos) * self.scale,
+        ]
+    }
+
+    pub fn unproject(&self, [x, y]: [f32; 2]) -> Option<[f32; 2]> {
+        if self.scale <= 0.0 { return None; }
+        let [px, py] = self.pivot;
+        let x = (x - px - self.offset[0]) / self.scale;
+        let y = (y - py - self.offset[1]) / self.scale;
+        let (sin, cos) = self.rotation.sin_cos();
+        Some([px + x * cos + y * sin, py - x * sin + y * cos])
+    }
+}
+
 pub struct Paint<'a> {
     pub layout: &'a Layout,
     pub styled: &'a StyledTree,
@@ -415,6 +470,16 @@ fn text_el(run: &TextRun, w: f32, h: f32, tint: Option<Color>) -> El {
     } else if let Some(n) = run.line_clamp {
         t = t.max_lines(n as usize);
     }
+    if tint.is_none() {
+        let rings = crate::text_host::nested_borders(run, w + 0.5);
+        if !rings.is_empty() {
+            let mut text = el().size(w + 0.5, h).child(t.absolute(0.0, 0.0));
+            for ([x, y, w, h], radius, ink, stroke) in rings {
+                text = text.child(el().absolute(x, y).size(w, h).corners(radius).border(stroke, ink));
+            }
+            return text;
+        }
+    }
     t
 }
 
@@ -500,24 +565,11 @@ impl Paint<'_> {
                 if s.overflow_x != sheet_css::style::Overflow::Visible || s.overflow_y != sheet_css::style::Overflow::Visible {
                     e = e.clip_corners(radii);
                 }
-                let mut dx = 0.0;
-                let mut dy = 0.0;
-                for t in &s.transforms {
-                    match *t {
-                        Transform::Translate(tx, ty) => {
-                            dx += tx.resolve(w).unwrap_or(0.0);
-                            dy += ty.resolve(h).unwrap_or(0.0);
-                        }
-                        Transform::Scale(sx, sy) => e = e.scale((sx + sy) / 2.0),
-                        Transform::Rotate(r) => e = e.rotate(r),
-                        Transform::Skew(..) => {}
-                    }
-                }
-                if dx != 0.0 || dy != 0.0 {
-                    e = e.offset(dx, dy);
-                }
                 if !s.transforms.is_empty() {
-                    e = e.origin(s.transform_origin[0], s.transform_origin[1]);
+                    let transform = BoxTransform::new(b.rect, s);
+                    e = e.scale(transform.scale).rotate(transform.rotation)
+                        .offset(transform.offset[0], transform.offset[1])
+                        .origin(s.transform_origin[0], s.transform_origin[1]);
                 }
                 for (k, img) in s.background_images.iter().enumerate().rev() {
                     if let Some(layer) = background_layer(img, s, w, h, s.background_size.get(k), self.images) {

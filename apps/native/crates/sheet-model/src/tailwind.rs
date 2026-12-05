@@ -785,15 +785,31 @@ pub fn read(class: &str, defined: &HashSet<String>) -> Classes {
     } else {
         // Rules for a utility must be identical across elements: the importer deduplicates
         // by selector. Keep the original classes so the Tailwind export can use its own CSS.
-        let joined = transform_kinds.iter().enumerate().map(|(i, kind)| {
-            let neutral = match i { 0 | 1 => "0px", 2 => "0deg", _ => "1" };
-            format!("{kind}(var(--sheet-tw-transform-{i}, {neutral}))")
+        let properties: Vec<_> = transform_kinds.iter().enumerate().map(|(i, _)| format!("--sheet-tw-transform-{i}")).collect();
+        let neutral = ["0px", "0px", "0deg", "1", "1", "1"];
+        let joined = transform_kinds.iter().zip(&properties).zip(neutral).map(|((kind, property), neutral)| {
+            format!("{kind}(var({property}, {neutral}))")
         }).collect::<Vec<_>>().join(" ");
+        let mut transforms: Vec<_> = transforms.into_iter().collect();
+        transforms.sort_by_key(|(_, (_, variants, _))| variants.iter().filter_map(|variant| match variant {
+            Variant::MinWidth(width) => Some(*width),
+            _ => None,
+        }).max().unwrap_or_default());
         for ((_, index), (token, variants, css)) in transforms {
-            let property = format!("--sheet-tw-transform-{index}");
             let value = css.split_once('(').and_then(|(_, value)| value.strip_suffix(')')).unwrap_or(&css).to_owned();
             out.keep.push(token.clone());
-            out.rules.push(rule(&token, &variants, "", vec![(property, value), ("transform".into(), joined.clone())]));
+            let decls = vec![(properties[index].clone(), value), ("transform".into(), joined.clone())];
+            let (selector, mut declarations, conditions) = rule(&token, &variants, "", decls);
+            // Reset on every element with this utility, even when its variant isn't active.
+            // A zero-specificity rule leaves its local utility overrides free to win.
+            let (class, _, _) = rule(&token, &[], "", Vec::new());
+            out.rules.push((format!(":where({class})"), properties.iter().zip(neutral).map(|(property, value)| (property.clone(), value.into())).collect(), Vec::new()));
+            if variants.is_empty() {
+                for value in declarations.values_mut() {
+                    value.truncate(value.len() - " !important".len());
+                }
+            }
+            out.rules.push((selector, declarations, conditions));
         }
     }
     if let Some(dir) = dir {
@@ -837,6 +853,26 @@ fn rule(token: &str, variants: &[Variant], suffix: &str, decls: Vec<(String, Str
     let selector = if dark { format!("[data-theme=\"dark\"]{el}{suffix}, [data-theme=\"dark\"] {el}{suffix}") } else { format!("{el}{suffix}") };
     let declarations = decls.into_iter().map(|(k, v)| (k, format!("{v} !important"))).collect();
     (selector, declarations, conditions)
+}
+
+/// Import deduplication can leave a larger breakpoint's rule earlier when it was
+/// imported separately. Put transform rules in breakpoint order within their slots.
+pub(crate) fn order_transform_rules(rules: &mut [&crate::StyleRule]) {
+    let mut transforms: Vec<_> = rules.iter().enumerate().filter_map(|(i, &rule)| {
+        if !rule.declarations.contains_key("transform") || !rule.declarations.keys().any(|key| key.starts_with("--sheet-tw-transform-")) {
+            return None;
+        }
+        let width = rule.conditions.iter().filter_map(|condition| match condition {
+            Condition::Media { query } => query.strip_prefix("(min-width: ")?.strip_suffix("px)")?.parse::<u32>().ok(),
+            _ => None,
+        }).max().unwrap_or_default();
+        Some((i, width, rule))
+    }).collect();
+    let slots: Vec<_> = transforms.iter().map(|&(i, _, _)| i).collect();
+    transforms.sort_by_key(|&(_, width, _)| width);
+    for (slot, (_, _, rule)) in slots.into_iter().zip(transforms) {
+        rules[slot] = rule;
+    }
 }
 
 /// Class names a CSS selector mentions (`.card > .title:hover` → card, title).

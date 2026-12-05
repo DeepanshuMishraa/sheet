@@ -96,14 +96,18 @@ fn slug(name: &str) -> String {
     if s.is_empty() { "design".into() } else { s }
 }
 
+pub(crate) fn design_images(db: &Db, doc: &Document) -> sheet_render::Images {
+    // Snapshot the design's asset bytes while this connection is available.
+    let assets: std::collections::HashMap<String, Vec<u8>> =
+        sheet_render::asset_ids_in(doc).into_iter().filter_map(|id| db.asset_bytes(&id).ok().flatten().map(|(_, b)| (id, b))).collect();
+    sheet_render::Images::new(std::sync::Arc::new(move |id: &str| assets.get(id).cloned()), false)
+}
+
 /// Renders the capture `args` asks for (rootId, width, pixelRatio).
 fn shoot(db: &Db, doc: Document, args: &Value, format: ImageFormat) -> Result<sheet_render::Captured, ToolError> {
     let width = args.get("width").and_then(Value::as_f64).unwrap_or(1440.0).clamp(200.0, 3840.0) as f32;
     let pixel_ratio = args.get("pixelRatio").and_then(Value::as_f64).unwrap_or(1.0).clamp(1.0, 2.0) as f32;
-    // The design's own assets, read now: the capture runs on this thread with this connection.
-    let assets: std::collections::HashMap<String, Vec<u8>> =
-        sheet_render::asset_ids_in(&doc).into_iter().filter_map(|id| db.asset_bytes(&id).ok().flatten().map(|(_, b)| (id, b))).collect();
-    let images = sheet_render::Images::new(std::sync::Arc::new(move |id: &str| assets.get(id).cloned()), false);
+    let images = design_images(db, &doc);
     let opts = CaptureOptions { root: opt_str(args, "rootId"), width, pixel_ratio, format, images: &images };
     Ok(sheet_render::capture(std::rc::Rc::new(doc), &opts)?)
 }

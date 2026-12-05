@@ -316,3 +316,36 @@ fn an_inline_elements_horizontal_padding_takes_room_in_its_line() {
     let (tight, padded) = (width(&page("0px")), width(&page("10px")));
     assert!((padded - tight - 20.0).abs() < 1.0, "10px each side adds 20px: {tight} then {padded}");
 }
+
+#[test]
+fn an_inherited_container_shorthand_uses_the_nearest_ancestor() {
+    let doc = Document::empty("d", "D", 0.0);
+    let html = r#"<style>@container card (min-width:600px){.leaf{width:250px}}</style>
+      <div style="width:800px;container:card / inline-size">
+        <div style="width:400px;container:inherit">
+          <div class="leaf" style="height:10px"></div>
+        </div>
+      </div>"#;
+    let import = doc.import_html(html, sheet_model::html::Target::Append { parent: None }).unwrap();
+    let doc = doc.apply(&sheet_model::Transaction::new("Fixture", import.operations)).unwrap().document;
+    let (styled, layout) = lay_out(&doc, &None, no_images());
+    let leaf = styled.nodes.iter().find(|node| node.attributes.get("class").is_some_and(|value| value == "leaf")).unwrap();
+    assert_eq!(layout.boxes[layout.by_node[leaf.node_id().unwrap()]].rect[2], 400.0);
+}
+
+#[test]
+fn a_nested_inline_box_keeps_one_outer_ring_across_the_text() {
+    let doc = Document::empty("d", "D", 0.0);
+    let html = r#"<p><span style="border:2px solid red;padding:0 8px;border-radius:6px">Status <span style="padding:0 4px">Live</span> Now</span></p>"#;
+    let import = doc.import_html(html, sheet_model::html::Target::Append { parent: None }).unwrap();
+    let doc = doc.apply(&sheet_model::Transaction::new("Fixture", import.operations)).unwrap().document;
+    let (_, layout) = lay_out(&doc, &None, no_images());
+    let b = layout.boxes.iter().find(|b| matches!(&b.content, sheet_layout::Content::Text(run) if run.text.contains("Live"))).unwrap();
+    let sheet_layout::Content::Text(run) = &b.content else { unreachable!() };
+    let rings = crate::text_host::nested_borders(run, b.rect[2] + 0.5);
+    assert_eq!(rings.len(), 1);
+    let ([_, _, width, _], radius, _, stroke) = rings[0];
+    assert!(width > 100.0, "continuous border width: {width}");
+    assert_eq!(radius, [6.0; 4]);
+    assert_eq!(stroke, 2.0);
+}

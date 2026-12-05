@@ -354,6 +354,7 @@ fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<Pseudo> {
 }
 
 fn nth_matches(a: i32, b: i32, pos: i32) -> bool {
+    let (a, b, pos) = (i64::from(a), i64::from(b), i64::from(pos));
     if a == 0 {
         return pos == b;
     }

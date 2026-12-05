@@ -440,13 +440,6 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let Ok(db) = db else { return false };
     match screen {
         Screen::Editor(e) => {
-            // A playing motion draws every frame until it ends or stops.
-            if e.playing.is_some() {
-                changed |= e.step_motion(clock);
-                if e.playing.is_some() {
-                    tx.wake_after(std::time::Duration::ZERO);
-                }
-            }
             if e.gesture.is_idle()
                 && let Ok(Some(rev)) = match &e.branch { Some(b) => db.draft_revision(&e.design.id, &b.id), None => db.revision(&e.design.id) }
                 && rev != e.revision()
@@ -454,6 +447,10 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 changed |= e.reload(db);
             }
             changed |= e.images_arrived();
+            changed |= e.step_motion(clock);
+            if let Some(play) = &e.playing {
+                tx.wake_after(play.next_wake(clock));
+            }
             e.publish_focus(db);
             // Agents resolve comments over MCP; pick that up every couple of seconds.
             if due_home {

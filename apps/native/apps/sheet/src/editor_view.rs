@@ -1090,8 +1090,7 @@ fn overlay(t: &Theme, ed: &Editor) -> El {
     // without building the view again.
     let mut layer = el().key("overlay").absolute(0.0, 0.0).w_full().h_full().live_offset(&ed.live_pan);
     let rect_of = |id: &str| {
-        let &i = ed.layout.by_node.get(id)?;
-        let [x, y, w, h] = ed.layout.boxes[i].rect;
+        let [x, y, w, h] = ed.displayed_rect(id)?;
         Some([x * ed.zoom, y * ed.zoom, w * ed.zoom, h * ed.zoom])
     };
     // Each top-level frame's name above it, as the editor labels frames.
@@ -1201,12 +1200,7 @@ fn overlay(t: &Theme, ed: &Editor) -> El {
             Some(c) => c.name.clone(),
             None => ed.doc.layer_name(sel),
         };
-        let size = if let Some(&i) = ed.layout.by_node.get(sel) {
-            let r = ed.layout.boxes[i].rect;
-            format!("{} × {}", r[2].round(), r[3].round())
-        } else {
-            String::new()
-        };
+        let size = ed.displayed_rect(sel).map(|r| format!("{} × {}", r[2].round(), r[3].round())).unwrap_or_default();
         let outline = el().absolute(x, y).size(w.max(1.0), h.max(1.0)).border(1.5, tint).live_offset(&ed.drag_screen);
         layer = layer.child(outline);
         // Edges first (thin strips), corners over them (the squares people grab).
@@ -1358,11 +1352,12 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
     for (n, r) in paint.roots().into_iter().enumerate() {
         let id = styled.nodes[layout.boxes[r].styled].node_id().map(str::to_owned);
         let live_gen = if id.is_some() && id == ed.live_root { ed.live_gen } else { 0 };
+        let motion_gen = if id.is_some() && id == ed.motion_root { ed.motion_gen } else { 0 };
         let holds_selection = if id.is_some() && id == selected_root { selected.clone() } else { None };
         let key = format!("root/{}", id.as_deref().map_or_else(|| n.to_string(), str::to_owned));
         let (paint, live) = (&paint, &live);
         let lifting = if id.is_some() && id == lifted_root { lifted } else { None };
-        world = world.child(memo(key.clone(), (ed.canvas_gen, live_gen, holds_selection, t.dark, lifting), move || {
+        world = world.child(memo(key.clone(), (ed.canvas_gen, live_gen, motion_gen, holds_selection, t.dark, lifting), move || {
             paint.boxed(r, [0.0, 0.0], live).unwrap_or_else(el).key(key)
         }));
     }
@@ -1512,6 +1507,7 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx) {
                 Tool::Select | Tool::Hand => {}
             }
             let deepest = ed.hit(p);
+            ed.stop_motion();
             let hit = deepest.as_ref().map(|h| ed.pick(h));
             // A double click on text edits it in place: the text under the pointer, however
             // deep, not the layer one click deeper.

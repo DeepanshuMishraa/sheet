@@ -164,6 +164,9 @@ impl StyleSheet {
             self.rules.values().filter(|r| !self.rule_order.contains(&r.id)).collect();
         rest.sort_by(|a, b| a.order.total_cmp(&b.order));
         out.extend(rest);
+        if self.name == tailwind::STYLESHEET {
+            tailwind::order_transform_rules(&mut out);
+        }
         out
     }
 }

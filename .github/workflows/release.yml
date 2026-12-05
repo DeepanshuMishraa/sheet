@@ -91,12 +91,14 @@ jobs:
               mkdir -p dist/Sheet
               cp apps/native/target/release/sheet.exe dist/Sheet/Sheet.exe
               cp apps/native/target/release/sheet-mcp.exe dist/Sheet/
+              cp apps/native/crates/sheet-shaders/data/LICENSE-paper-shaders dist/Sheet/
               (cd dist && 7z a ../Sheet-windows-x64.zip Sheet)
               echo "file=Sheet-windows-x64.zip" >> "$GITHUB_OUTPUT" ;;
             Linux)
               mkdir -p dist/Sheet
               cp apps/native/target/release/sheet apps/native/target/release/sheet-mcp dist/Sheet/
               cp apps/native/apps/sheet/icons/icon.png dist/Sheet/sheet.png
+              cp apps/native/crates/sheet-shaders/data/LICENSE-paper-shaders dist/Sheet/
               tar -C dist -czf Sheet-linux-x64.tar.gz Sheet
               echo "file=Sheet-linux-x64.tar.gz" >> "$GITHUB_OUTPUT" ;;
           esac

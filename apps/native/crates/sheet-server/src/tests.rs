@@ -534,3 +534,27 @@ export default function Hero() {
     let (page, err) = call(addr, &sid, "exportDesign", json!({ "designId": design, "format": "html", "styling": "tailwind" }));
     assert!(!err && page["data"].as_str().is_some_and(|p| p.contains("cdn.tailwindcss.com")), "{page}");
 }
+
+#[test]
+fn computed_styles_measure_assets_before_matching_container_queries() {
+    use std::io::Cursor;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sheet.db");
+    let db = sheet_db::Db::open(&path).unwrap();
+    let mut png = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(180, 60).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let asset = db.create_asset("Wide", "image/png", png.get_ref()).unwrap();
+    let design = db.create("Query images").unwrap().id;
+    let addr = crate::spawn("127.0.0.1:0", path, crate::Presence::default()).unwrap();
+    let (sid, _) = post(addr, None, &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": "cursor" }, "capabilities": {} } }));
+    let html = format!(r#"<style>@container (min-width:150px){{.label{{color:red}}}}</style><div style="position:absolute;width:max-content;container-type:inline-size"><img src="/api/asset/{asset}"><div class="label" style="position:absolute">Label</div></div>"#);
+    let (import, err) = call(addr, &sid, "writeHtml", json!({ "designId": design, "html": html }));
+    assert!(!err, "{import}");
+    let (doc, err) = call(addr, &sid, "getWebDocument", json!({ "designId": design }));
+    assert!(!err, "{doc}");
+    let nodes = doc["document"]["nodes"].as_object().unwrap();
+    let (id, _) = nodes.iter().find(|(_, n)| n["attributes"]["class"] == "label").unwrap();
+    let (style, err) = call(addr, &sid, "getComputedStyles", json!({ "designId": design, "nodeIds": [id] }));
+    assert!(!err, "{style}");
+    assert_eq!(style["nodes"][id]["styles"]["color"], "red");
+}

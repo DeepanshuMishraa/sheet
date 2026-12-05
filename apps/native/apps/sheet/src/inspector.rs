@@ -1194,7 +1194,14 @@ fn motion(t: &Theme, ed: &Editor) -> El {
         glyph(t, "motion/play".into(), if playing { "stop" } else { "play" }, playing, if playing { "Stop" } else { "Play on canvas" })
             .on_press_tx(|s: &mut App, tx: &mut Tx| {
                 let clock = tx.clock();
-                s.with_editor(|e, _| if e.playing.is_some() { e.stop_motion() } else { e.play_motion(clock) });
+                s.with_editor(|e, _| {
+                    if e.playing.is_some() {
+                        e.stop_motion();
+                    } else {
+                        e.play_motion(clock);
+                        tx.wake_after(std::time::Duration::ZERO);
+                    }
+                });
             })
     });
     let pair = |a: El, b: El| row().w_full().gap(6.0).child(a).child(b);
@@ -1704,11 +1711,7 @@ fn css(t: &Theme, ed: &Editor) -> El {
             .w_full()
             .color(t.ink)
             .on_edit(move |s: &mut App| s.editor_edit(|e| e.fields.get_mut(k).map(|f| &mut f.edit)))
-            .on_key(move |s: &mut App, key, _| {
-                if key.key != rune::Key::Enter { return false; }
-                s.with_editor(|e, db| e.commit_field(db, &name));
-                true
-            });
+            .on_submit(move |s: &mut App, _| s.with_editor(|e, db| e.commit_field(db, &name)));
         all = all.child(
             row().w_full().gap(8.0).items_center()
                 .child(label(f.name.clone(), ty::MONO_XS, t.muted_fg).w(96.0).truncate())
@@ -1751,7 +1754,7 @@ fn matched_rule(t: &Theme, i: usize, rule: &sheet_css::rules::Matched) -> El {
         card = card.child(
             row().w_full().gap(8.0)
                 .child(label(k.clone(), ty::MONO_XS, t.muted_fg).w(96.0).truncate())
-                .child(label(v.clone(), ty::MONO_XS, t.ink).wrap().grow(1.0).min_w(0.0)),
+                .child(label(v.clone(), ty::MONO_XS, t.ink).wrap_anywhere().grow(1.0).min_w(0.0)),
         );
     }
     card

@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
-use rune::text::Span;
+use rune::text::{Span, SpanBox, SpanBoxRun, parley::Alignment};
 use rune::{Color, Family, TextStyle};
 use sheet_css::Rgba;
 use sheet_layout::{Host, TextRun};
@@ -101,6 +101,9 @@ fn box_runs(run: &TextRun) -> Cow<'_, [sheet_layout::text::InlineBox]> {
         b.pad_left = leading;
         b.pad_right = *trailing;
         b.background = active.iter().rev().find_map(|b| b.background);
+        if inner.start != start || inner.end != *end {
+            b.border = None;
+        }
         if inner.start != start {
             b.radius[0] = 0.0;
             b.radius[3] = 0.0;
@@ -131,21 +134,91 @@ pub fn span_boxes(run: &TextRun, decorations: bool) -> Vec<(std::ops::Range<usiz
         .collect()
 }
 
+/// Borders that enclose split runs, in the coordinates of the shaped text. Rune
+/// accepts nonoverlapping span boxes, so these rings paint over the flattened runs.
+pub(crate) fn nested_borders(run: &TextRun, width: f32) -> Vec<([f32; 4], [f32; 4], Color, f32)> {
+    let Cow::Owned(flat) = box_runs(run) else { return Vec::new() };
+    let split: Vec<_> = run.boxes.iter().filter_map(|b| {
+        let border = b.border?;
+        let whole = flat.iter().any(|part| part.start == b.start && part.end == b.end && part.border == b.border);
+        (!whole).then_some((b, border))
+    }).collect();
+    if split.is_empty() { return Vec::new(); }
+
+    let probe: Vec<_> = flat.iter().map(|b| SpanBoxRun {
+        start: b.start as u32,
+        end: b.end as u32,
+        style: SpanBox::new().pad_x(b.pad_left, b.pad_right).bg(Color::WHITE),
+    }).collect();
+    let align = match run.align {
+        sheet_css::style::TextAlign::Start => Alignment::Start,
+        sheet_css::style::TextAlign::Center => Alignment::Center,
+        sheet_css::style::TextAlign::End => Alignment::End,
+        sheet_css::style::TextAlign::Justify => Alignment::Justify,
+    };
+    let style = style(run);
+    with_box_layout(run, &spans(run), style, &probe, Some(width), align, |layout| {
+        let limit = if run.wrap { run.line_clamp.map_or(layout.len(), |n| n as usize) } else { 1 };
+        let mut rings = Vec::new();
+        for line in 0..layout.len().min(limit) {
+            let mut pieces = Vec::new();
+            rune::text::span_box_decorations_in_lines(layout, line..line + 1, &probe, style.size, 1.0, [0.0, 0.0], &mut pieces);
+            let Some(shaped_line) = layout.get(line) else { continue };
+            let bytes = shaped_line.text_range();
+            for &(b, (ink, stroke)) in &split {
+                let mut rect: Option<[f32; 4]> = None;
+                for piece in pieces.iter().filter(|p| (b.start..b.end).contains(&(p.byte as usize))) {
+                    let [x, y, w, h] = piece.rect;
+                    rect = Some(match rect {
+                        Some([x0, y0, x1, y1]) => [x0.min(x), y0.min(y), x1.max(x + w), y1.max(y + h)],
+                        None => [x, y, x + w, y + h],
+                    });
+                }
+                let Some([x, y, right, bottom]) = rect else { continue };
+                let (mut left_edge, mut right_edge) = (bytes.contains(&b.start), bytes.contains(&b.end.saturating_sub(1)));
+                if layout.is_rtl() {
+                    std::mem::swap(&mut left_edge, &mut right_edge);
+                }
+                let mut radius = b.radius;
+                if !left_edge { radius[0] = 0.0; radius[3] = 0.0; }
+                if !right_edge { radius[1] = 0.0; radius[2] = 0.0; }
+                rings.push(([x, y, right - x, bottom - y], radius, color(ink), stroke));
+            }
+        }
+        rings
+    })
+}
+
 /// Measure the same span boxes used in painting. Rune's ordinary inline slots do not
 /// keep a leading pad with its next glyph or a trailing pad with its previous glyph.
 fn measure_span_boxes(run: &TextRun, spans: &[Span], style: TextStyle, width: Option<f32>) -> (f32, f32) {
-    use rune::text::{self, SpanBoxRun, TextInput, TextSystem, parley::Alignment};
-
-    thread_local! {
-        static TEXT: std::cell::RefCell<TextSystem> = std::cell::RefCell::new(TextSystem::default());
-    }
     let boxes: Vec<_> = span_boxes(run, false).into_iter().map(|(range, style)| SpanBoxRun {
         start: range.start as u32,
         end: range.end as u32,
         style,
     }).collect();
+    with_box_layout(run, spans, style, &boxes, width, Alignment::Start, |layout| {
+        let w = if width.is_some() { layout.width() } else { layout.full_width() };
+        (rune::text::text_width(w), rune::text::spec_height(layout, style, 1.0, true))
+    })
+}
+
+fn with_box_layout<T>(
+    run: &TextRun,
+    spans: &[Span],
+    style: TextStyle,
+    boxes: &[SpanBoxRun],
+    width: Option<f32>,
+    align: Alignment,
+    read: impl FnOnce(&rune::text::parley::Layout<rune::text::Ink>) -> T,
+) -> T {
+    use rune::text::{self, TextInput, TextSystem};
+
+    thread_local! {
+        static TEXT: std::cell::RefCell<TextSystem> = std::cell::RefCell::new(TextSystem::default());
+    }
     let spec = TextInput {
-        content: &run.text, spans, span_boxes: &boxes, style,
+        content: &run.text, spans, span_boxes: boxes, style,
         blocks: &[], code_block: text::CodeBlockLayout::DEFAULT, pills: &[], inline_boxes: &[],
         line_widgets: &[], no_wrap_ranges: &[], span_styles: &[], element_features: &[],
         mono_tab_columns: text::DEFAULT_MONO_TAB_COLUMNS, line_height_mode: text::LineHeightMode::Relative,
@@ -155,9 +228,7 @@ fn measure_span_boxes(run: &TextRun, spans: &[Span], style: TextStyle, width: Op
     };
     TEXT.with_borrow_mut(|system| {
         system.begin_frame();
-        let layout = system.layout_for_spec(&spec, 1.0, width, Alignment::Start);
-        let w = if width.is_some() { layout.width() } else { layout.full_width() };
-        (text::text_width(w), text::spec_height(&layout, style, 1.0, true))
+        read(&system.layout_for_spec(&spec, 1.0, width, align))
     })
 }
 

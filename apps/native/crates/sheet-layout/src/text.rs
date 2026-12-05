@@ -80,7 +80,7 @@ pub struct TextRun {
     pub text: String,
     pub base: TextBase,
     pub spans: Vec<TextSpan>,
-    /// Boxed inline elements, by byte range; they never overlap (an inner box wins).
+    /// Boxed inline elements, by byte range. Nested elements may overlap until shaping.
     pub boxes: Vec<InlineBox>,
     pub align: TextAlign,
     pub wrap: bool,

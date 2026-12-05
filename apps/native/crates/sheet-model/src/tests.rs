@@ -748,6 +748,18 @@ mod html_import {
     }
 
     #[test]
+    fn responsive_transform_rules_stay_in_breakpoint_order_across_imports() {
+        let (doc, _) = import(&Document::empty("d", "D", 0.0), r#"<div class="lg:translate-x-8"></div>"#, Target::Append { parent: None });
+        let (doc, _) = import(&doc, r#"<div class="lg:translate-x-8 md:translate-x-4"></div>"#, Target::Append { parent: None });
+        let sheet = doc.stylesheets.values().find(|s| s.name == crate::tailwind::STYLESHEET).unwrap();
+        let rules: Vec<_> = sheet.ordered_rules().into_iter().filter_map(|rule| match rule.conditions.as_slice() {
+            [Condition::Media { query }] => Some(query.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(rules, ["(min-width: 768px)", "(min-width: 1024px)"]);
+    }
+
+    #[test]
     fn tailwind_classes_become_styles_and_variant_rules_and_export_back() {
         use crate::code::{Lang, Styling};
         let html = r#"<style>.card { color: red }</style><section class="card flex flex-col gap-4 p-6 bg-white hover:bg-blue-50 md:p-10 dark:bg-slate-900" style="width: 400px"><h2 class="text-xl font-bold">Studio</h2></section>"#;

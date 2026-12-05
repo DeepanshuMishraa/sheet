@@ -6,9 +6,11 @@
 
 use std::collections::BTreeMap;
 
-fn priority(value: &str) -> (&str, bool) {
+use sheet_css::tokens::{split_once_top, split_top, split_ws};
+
+pub(crate) fn priority(value: &str) -> (&str, bool) {
     let value = value.trim();
-    if let Some((value, suffix)) = value.rsplit_once('!')
+    if let Some((value, suffix)) = split_once_top(value, '!')
         && suffix.trim().eq_ignore_ascii_case("important")
     {
         return (value.trim_end(), true);
@@ -39,6 +41,8 @@ pub struct Layer {
     pub extra: Vec<String>,
     pub rest: Option<String>,
     pub important: bool,
+    priorities: Option<Vec<bool>>,
+    following: Vec<Layer>,
 }
 
 impl Layer {
@@ -46,17 +50,6 @@ impl Layer {
         let name = &self.parts[0];
         !name.eq_ignore_ascii_case("none") && (motion == Motion::Transition || !name.is_empty())
     }
-}
-
-fn list(mut value: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    loop {
-        let (first, rest) = split_layer(value);
-        out.push(first.trim());
-        let Some(rest) = rest else { break };
-        value = rest;
-    }
-    out
 }
 
 impl Motion {
@@ -86,12 +79,12 @@ impl Motion {
 
     pub fn parse(self, value: &str) -> Layer {
         let (value, important) = priority(value);
-        let (first, rest) = split_layer(value);
+        let (first, rest) = split_once_top(value, ',').map_or((value, None), |(first, rest)| (first, Some(rest.trim())));
         let mut layer = Layer { parts: vec![String::new(); self.parts().len()], rest: rest.map(str::to_owned), important, ..Layer::default() };
         let dur = self.index("duration").unwrap_or(1);
         let delay = self.index("delay").unwrap_or(3);
         let easing = self.index("easing").unwrap_or(2);
-        for token in tokens(first) {
+        for token in split_ws(first).into_iter().map(str::to_owned) {
             let lower = token.to_ascii_lowercase();
             if is_time(&lower) {
                 let at = if layer.parts[dur].is_empty() { dur } else { delay };
@@ -125,6 +118,7 @@ impl Motion {
             Motion::Animation => &[
                 ("animation-direction", &["normal", "reverse", "alternate", "alternate-reverse"]),
                 ("animation-fill-mode", &["none", "forwards", "backwards", "both"]),
+                ("animation-play-state", &["running", "paused"]),
             ],
         }
     }
@@ -132,31 +126,38 @@ impl Motion {
     /// Every comma-separated layer of `value`, with a shared declaration priority.
     pub fn layers(self, value: &str) -> Vec<Layer> {
         let (value, important) = priority(value);
-        list(value).into_iter().map(|part| Layer { important, ..self.parse(part) }).collect()
+        split_top(value, ',').into_iter().map(|part| Layer { important, ..self.parse(part) }).collect()
     }
 
     /// Resolve comma-separated longhands by index, repeating short lists as CSS does.
     pub fn effective_layers(self, decls: &BTreeMap<String, String>) -> Vec<Layer> {
+        self.resolved_layers(decls).into_iter().filter(|layer| layer.active(self)).collect()
+    }
+
+    fn resolved_layers(self, decls: &BTreeMap<String, String>) -> Vec<Layer> {
         let extras = self.extra_longhands();
         let shortcode = decls.get(self.property());
         let overrides: Vec<_> = self.longhands().iter().copied().chain(extras.iter().map(|(key, _)| *key)).map(|key| {
             decls.get(key).map(|v| {
                 let (v, important) = priority(v);
-                (list(v), important)
+                (split_top(v, ','), important)
             })
         }).collect();
         if shortcode.is_none() && overrides.iter().all(Option::is_none) {
             return Vec::new();
         }
         let shorthand = shortcode.map_or_else(|| vec![self.parse("")], |value| self.layers(value));
-        let count = overrides[0].as_ref().map_or(shorthand.len(), |(values, _)| values.len());
+        let shorthand_important = shorthand[0].important;
+        let wins = |important: bool| important || !shorthand_important;
+        let count = overrides[0].as_ref().filter(|(_, important)| wins(*important)).map_or(shorthand.len(), |(values, _)| values.len());
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
             let mut layer = shorthand[i % shorthand.len()].clone();
+            let mut priorities = vec![shorthand_important; overrides.len()];
             for (part, value) in overrides.iter().enumerate() {
-                let Some((values, important)) = value else { continue };
+                let Some((values, important)) = value.as_ref().filter(|(_, important)| wins(*important)) else { continue };
+                priorities[part] = *important;
                 let v = values[i % values.len()].trim().to_owned();
-                layer.important |= important;
                 if let Some(field) = layer.parts.get_mut(part) {
                     *field = v;
                 } else {
@@ -165,8 +166,9 @@ impl Motion {
                     layer.extra.push(v);
                 }
             }
-            if !layer.active(self) {
-                continue;
+            layer.important = priorities.contains(&true);
+            if layer.important && priorities.contains(&false) {
+                layer.priorities = Some(priorities);
             }
             out.push(layer);
         }
@@ -175,14 +177,55 @@ impl Motion {
 
     /// The first active layer for the inspector, carrying the other layers through edits.
     pub fn effective(self, decls: &BTreeMap<String, String>) -> Option<Layer> {
-        let mut layers = self.effective_layers(decls).into_iter();
-        let mut first = layers.next()?;
-        let remaining: Vec<_> = layers.filter_map(|layer| {
-            first.important |= layer.important;
-            self.join_value(&layer)
-        }).collect();
+        if let Some(value) = decls.get(self.property())
+            && self.longhands().iter().chain(self.extra_longhands().iter().map(|(key, _)| key)).all(|key| !decls.contains_key(*key))
+        {
+            let first = self.parse(value);
+            if first.active(self) {
+                return Some(first);
+            }
+        }
+        let mut layers = self.resolved_layers(decls).into_iter();
+        let mut first = layers.find(|layer| layer.active(self))?;
+        first.following = layers.collect();
+        let remaining: Vec<_> = first.following.iter().map(|layer| self.join_value(layer).unwrap_or_else(|| "none".into())).collect();
         first.rest = (!remaining.is_empty()).then(|| remaining.join(", "));
         Some(first)
+    }
+
+    /// Writes a shorthand for uniform priority and individual declarations for mixed priority.
+    pub fn declarations(self, layer: &Layer) -> BTreeMap<String, Option<String>> {
+        let Some(priorities) = &layer.priorities else {
+            return BTreeMap::from([(self.property().to_owned(), self.join(layer))]);
+        };
+        let defaults: &[&str] = match self {
+            Motion::Transition => &["all", "0s", "ease", "0s"],
+            Motion::Animation => &["none", "0s", "ease", "1", "0s"],
+        };
+        let properties = self.longhands().iter().zip(defaults).enumerate().map(|(i, (&key, &default))| (key, default, Some(i), &[][..]));
+        let extras = self.extra_longhands().iter().map(|&(key, values)| (key, values[0], None, values));
+        properties.chain(extras).zip(priorities).map(|((key, default, part, keywords), important)| {
+            let values = std::iter::once(layer).chain(&layer.following).map(|layer| {
+                let value = match part {
+                    Some(i) => layer.parts[i].trim(),
+                    None => layer.extra.iter().find(|value| keywords.iter().any(|keyword| value.eq_ignore_ascii_case(keyword))).map_or(default, String::as_str),
+                };
+                if value.is_empty() { default.to_owned() }
+                else if part.is_some_and(|i| self.is_time(i)) && value.parse::<f32>().is_ok() { format!("{value}ms") }
+                else { value.to_owned() }
+            }).collect::<Vec<_>>();
+            let value = if self == Motion::Transition && part == Some(0) {
+                values.join(", ")
+            } else if self == Motion::Transition && layer.parts[0].contains(',') {
+                // The edited first layer may cover several properties. Repeat its timing
+                // once per property before the timing for the remaining layers.
+                let repeats = split_top(&layer.parts[0], ',').len();
+                std::iter::repeat_n(values[0].as_str(), repeats).chain(values[1..].iter().map(String::as_str)).collect::<Vec<_>>().join(", ")
+            } else {
+                values.join(", ")
+            };
+            (key.to_owned(), Some(if *important { format!("{value} !important") } else { value }))
+        }).collect()
     }
 
     /// The shorthand for `layer`, or `None` when its fields are all empty. A bare number is
@@ -320,48 +363,6 @@ pub fn as_ms(css: &str) -> String {
     }
 }
 
-/// The first comma-separated layer and the rest, splitting outside parentheses.
-fn split_layer(value: &str) -> (&str, Option<&str>) {
-    let mut depth = 0usize;
-    for (i, c) in value.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                let rest = value[i + 1..].trim();
-                return (&value[..i], (!rest.is_empty()).then_some(rest));
-            }
-            _ => {}
-        }
-    }
-    (value, None)
-}
-
-/// Words split on white space outside parentheses, so `cubic-bezier(0, 0, 1, 1)` is one.
-fn tokens(value: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut word = String::new();
-    let mut depth = 0usize;
-    for c in value.chars() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        if c.is_whitespace() && depth == 0 {
-            if !word.is_empty() {
-                out.push(std::mem::take(&mut word));
-            }
-        } else {
-            word.push(c);
-        }
-    }
-    if !word.is_empty() {
-        out.push(word);
-    }
-    out
-}
-
 fn is_time(token: &str) -> bool {
     let n = token.strip_suffix("ms").or_else(|| token.strip_suffix('s'));
     n.is_some_and(|n| n.parse::<f32>().is_ok())
@@ -400,6 +401,45 @@ mod tests {
         let value = "spin 1s linear infinite alternate, fade 300ms";
         assert_eq!(Motion::Animation.with_part(value, 1, "2").as_deref(), Some("spin 2ms linear infinite alternate, fade 300ms"));
         assert_eq!(Motion::Transition.with_part("all 200ms ease, color 1s", 0, "transform").as_deref(), Some("transform 200ms ease, color 1s"));
+    }
+
+    #[test]
+    fn editing_keeps_quoted_and_escaped_animation_names() {
+        let motion = Motion::Animation;
+        let css = r#"spin 1s, "soft glow" 2s, "soft\", glow" 3s, soft\ glow 4s"#;
+        let declarations = BTreeMap::from([("animation".into(), css.into())]);
+        let mut layer = motion.effective(&declarations).unwrap();
+        layer.parts[1] = "500ms".into();
+        let edited = motion.declarations(&layer).remove("animation").flatten().unwrap();
+        assert_eq!(edited, r#"spin 500ms, "soft glow" 2s, "soft\", glow" 3s, soft\ glow 4s"#);
+        let reparsed = motion.layers(&edited);
+        assert_eq!(reparsed[1].parts[0], r#""soft glow""#);
+        assert_eq!(reparsed[2].parts[0], r#""soft\", glow""#);
+        assert_eq!(reparsed[3].parts[0], r"soft\ glow");
+    }
+
+    #[test]
+    fn longhands_respect_and_preserve_priority_when_editing() {
+        let motion = Motion::Animation;
+        let mut declarations = BTreeMap::from([
+            ("animation".into(), "wave 1s reverse, spin 2s !important".into()),
+            ("animation-duration".into(), "3s".into()),
+            ("animation-direction".into(), "alternate".into()),
+        ]);
+        let layer = motion.effective(&declarations).unwrap();
+        assert_eq!(layer.parts[1], "1s");
+        assert_eq!(layer.extra, ["reverse"]);
+
+        declarations.insert("animation".into(), "wave 1s reverse, spin 2s".into());
+        declarations.insert("animation-duration".into(), "3s, 4s !important".into());
+        let mut layer = motion.effective(&declarations).unwrap();
+        layer.parts[2] = "linear".into();
+        let write = motion.declarations(&layer);
+        assert!(!write.contains_key("animation"));
+        assert_eq!(write["animation-timing-function"].as_deref(), Some("linear, ease"));
+        assert_eq!(write["animation-duration"].as_deref(), Some("3s, 4s !important"));
+        assert_eq!(write["animation-direction"].as_deref(), Some("alternate, alternate"));
+        assert_eq!(write["animation-name"].as_deref(), Some("wave, spin"));
     }
 
     #[test]

@@ -273,6 +273,9 @@ pub struct Editor {
     /// The selection's motion playing on the canvas, previewed each frame and never saved.
     pub playing: Option<crate::playback::Playback>,
     pub(crate) motion_frame: Option<(Rc<Document>, Rc<StyledTree>, Rc<Layout>)>,
+    motion_sample: Option<BTreeMap<String, Option<String>>>,
+    pub(crate) motion_root: Option<NodeId>,
+    pub(crate) motion_gen: u64,
     /// The declarations that win on the inspector's target at rest (rules, then inline, then
     /// `!important` rules), for what its Motion section shows.
     pub declared: BTreeMap<String, String>,
@@ -654,6 +657,9 @@ impl Editor {
             scrub: None,
             playing: None,
             motion_frame: None,
+            motion_sample: None,
+            motion_root: None,
+            motion_gen: 0,
             declared: BTreeMap::new(),
             rules: Vec::new(),
             committing: false,
@@ -963,12 +969,17 @@ impl Editor {
             return false;
         }
         self.images_seen = g;
-        self.relayout();
+        self.clear_motion_frame();
+        self.layout_document();
         true
     }
 
     fn relayout(&mut self) {
         self.stop_motion();
+        self.layout_document();
+    }
+
+    fn layout_document(&mut self) {
         let (styled, layout) = lay_out(&self.doc, &self.page, &self.images);
         self.styled = Rc::new(styled);
         self.layout = Rc::new(layout);
@@ -1118,13 +1129,47 @@ impl Editor {
         self.fitted = true;
     }
 
+    pub fn displayed_rect(&self, id: &str) -> Option<[f32; 4]> {
+        let Some((_, styled, layout)) = &self.motion_frame else {
+            return self.layout.by_node.get(id).map(|&i| self.layout.boxes[i].rect);
+        };
+        let [x, y, w, h] = layout.boxes[*layout.by_node.get(id)?].rect;
+        let mut points = [[x, y], [x + w, y], [x, y + h], [x + w, y + h]];
+        let mut at = styled.by_id.get(id).copied();
+        while let Some(i) = at {
+            let node = &styled.nodes[i];
+            if !node.style.transforms.is_empty()
+                && let Some(b) = node.node_id().and_then(|id| layout.by_node.get(id)).map(|&i| &layout.boxes[i])
+                && !b.anonymous
+            {
+                let transform = sheet_render::paint::BoxTransform::new(b.rect, &node.style);
+                points = points.map(|point| transform.project(point));
+            }
+            at = node.parent;
+        }
+        let x0 = points.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+        let y0 = points.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+        let x1 = points.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+        let y1 = points.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+        Some([x0, y0, x1 - x0, y1 - y0])
+    }
+
     /// The topmost document node drawn at page point `p`.
     pub fn hit(&self, p: [f32; 2]) -> Option<NodeId> {
-        fn walk(l: &Layout, st: &StyledTree, i: usize, p: [f32; 2], best: &mut Option<usize>) {
+        fn walk(l: &Layout, st: &StyledTree, i: usize, p: [f32; 2], preview: bool, best: &mut Option<usize>) {
             let b = &l.boxes[i];
             let [x, y, w, h] = b.rect;
-            let inside = p[0] >= x && p[0] <= x + w && p[1] >= y && p[1] <= y + h;
             let s = &st.nodes[b.styled].style;
+            let p = if preview && i != 0 && !b.anonymous {
+                if !s.visible || s.opacity <= 0.001 { return; }
+                if s.transforms.is_empty() { p } else {
+                    let Some(point) = sheet_render::paint::BoxTransform::new(b.rect, s).unproject(p) else { return };
+                    point
+                }
+            } else {
+                p
+            };
+            let inside = p[0] >= x && p[0] <= x + w && p[1] >= y && p[1] <= y + h;
             let clips = s.overflow_x != sheet_css::style::Overflow::Visible;
             if clips && !inside {
                 return;
@@ -1133,13 +1178,15 @@ impl Editor {
                 *best = Some(i);
             }
             for &c in &b.children {
-                walk(l, st, c, p, best);
+                walk(l, st, c, p, preview, best);
             }
         }
+        let preview = self.motion_frame.as_ref();
+        let (styled, layout) = preview.map_or((&self.styled, &self.layout), |(_, styled, layout)| (styled, layout));
         let mut best = None;
-        walk(&self.layout, &self.styled, 0, p, &mut best);
-        let b = &self.layout.boxes[best?];
-        self.styled.nodes[b.styled].node_id().map(str::to_owned)
+        walk(layout, styled, 0, p, preview.is_some(), &mut best);
+        let b = &layout.boxes[best?];
+        styled.nodes[b.styled].node_id().map(str::to_owned)
     }
 
     /// Every layer drawn at page point `p`, deepest first, as the selection would take it: a
@@ -1610,7 +1657,8 @@ impl Editor {
             layer.parts[1] = "400ms".into();
         }
         let mut styles = self.inline_longhands_cleared(m);
-        styles.insert(m.property().to_owned(), m.join(&layer));
+        styles.insert(m.property().to_owned(), None);
+        styles.extend(m.declarations(&layer));
         styles
     }
 
@@ -1650,9 +1698,15 @@ impl Editor {
     /// Discards the canvas-only frame without touching an active edit gesture.
     pub fn stop_motion(&mut self) {
         self.playing = None;
-        if self.motion_frame.take().is_some() {
+        self.clear_motion_frame();
+    }
+
+    fn clear_motion_frame(&mut self) {
+        self.motion_sample = None;
+        if self.motion_frame.take().is_some() && self.motion_root.is_none() {
             self.canvas_gen += 1;
         }
+        self.motion_root = None;
     }
 
     /// Samples into a temporary render document; saves and gestures read the authored document.
@@ -1666,27 +1720,46 @@ impl Editor {
             self.stop_motion();
             return true;
         };
-        if styles.is_empty() {
-            if self.motion_frame.take().is_some() {
-                self.canvas_gen += 1;
-                return true;
-            }
+        if self.motion_sample.as_ref() == Some(&styles) {
             return false;
         }
-        let styles = styles.into_iter().map(|(k, v)| (k, v.map(|v| format!("{v} !important")))).collect();
-        let Some(op) = style_operation(&self.doc, &play.id, styles) else {
+        if styles.is_empty() {
+            let changed = self.motion_frame.is_some();
+            self.clear_motion_frame();
+            self.motion_sample = Some(styles);
+            return changed;
+        }
+        let id = play.id.clone();
+        let Some(op) = style_operation(&self.doc, &id, styles.clone()) else {
             self.stop_motion();
             return true;
         };
-        match self.doc.apply(&Transaction::new("Motion preview", vec![op])) {
-            Ok(result) => {
-                let doc = Rc::new(result.document);
-                let (styled, layout) = lay_out(&doc, &self.page, &self.images);
-                self.motion_frame = Some((doc, Rc::new(styled), Rc::new(layout)));
-                self.canvas_gen += 1;
+        let Ok(result) = self.doc.apply(&Transaction::new("Motion preview", vec![op])) else {
+            self.stop_motion();
+            return true;
+        };
+        let doc = Rc::new(result.document);
+        let root = self.top_root(&self.layout, &id);
+        let partial = root.as_deref()
+            .filter(|root| *root != id || !styles.contains_key("position"))
+            .and_then(|root| sheet_render::relayout_root(&doc, &self.page, &self.images, &self.styled, &self.layout, root));
+        let (styled, layout) = match partial {
+            Some(frame) => {
+                if self.motion_frame.is_some() && self.motion_root.is_none() {
+                    self.canvas_gen += 1;
+                }
+                self.motion_root = root;
+                self.motion_gen += 1;
+                frame
             }
-            Err(_) => self.stop_motion(),
-        }
+            None => {
+                self.motion_root = None;
+                self.canvas_gen += 1;
+                lay_out(&doc, &self.page, &self.images)
+            }
+        };
+        self.motion_sample = Some(styles);
+        self.motion_frame = Some((doc, Rc::new(styled), Rc::new(layout)));
         true
     }
 
@@ -1695,7 +1768,14 @@ impl Editor {
     pub fn apply_animation_preset(&mut self, db: &Db, preset: &crate::motion::Preset) {
         let Some(id) = self.style_target() else { return };
         let mut ops = Vec::new();
-        if !crate::playback::has_keyframes(&self.doc, preset.name) {
+        let viewport = sheet_render::page_box(&self.doc, &self.page);
+        let mut name = preset.name.to_owned();
+        let mut suffix = 2;
+        while crate::playback::has_keyframes(&self.doc, &name) && !crate::playback::playable_keyframes(&self.doc, &name, viewport) {
+            name = format!("{}-{suffix}", preset.name);
+            suffix += 1;
+        }
+        if !crate::playback::has_keyframes(&self.doc, &name) {
             let sheet_id = match self.doc.ordered_stylesheets().first() {
                 Some(sheet) => sheet.id.clone(),
                 None => {
@@ -1708,12 +1788,12 @@ impl Editor {
             let mut order = self.doc.stylesheets.get(&sheet_id).map_or(0.0, |s| s.rules.values().map(|r| r.order).fold(0.0_f64, f64::max)) + 1.0;
             for (selector, decls) in preset.frames {
                 let declarations = decls.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
-                let rule = sheet_model::StyleRule { id: sheet_model::new_id("rule"), selector: (*selector).to_owned(), declarations, conditions: vec![sheet_model::Condition::Keyframes { name: preset.name.to_owned(), definition: None }], order };
+                let rule = sheet_model::StyleRule { id: sheet_model::new_id("rule"), selector: (*selector).to_owned(), declarations, conditions: vec![sheet_model::Condition::Keyframes { name: name.clone(), definition: None }], order };
                 order += 1.0;
                 ops.push(Operation::RuleInsert { stylesheet_id: sheet_id.clone(), rule });
             }
         }
-        let defaults = Motion::Animation.parse(&format!("{} {}", preset.name, preset.timing));
+        let defaults = Motion::Animation.parse(&format!("{name} {}", preset.timing));
         let mut layer = Motion::Animation.effective(&self.declared).unwrap_or_else(|| defaults.clone());
         for (i, part) in layer.parts.iter_mut().enumerate() {
             if i == 0 || part.is_empty() {
@@ -1721,7 +1801,8 @@ impl Editor {
             }
         }
         let mut styles = self.inline_longhands_cleared(Motion::Animation);
-        styles.insert("animation".to_owned(), Motion::Animation.join(&layer));
+        styles.insert("animation".to_owned(), None);
+        styles.extend(Motion::Animation.declarations(&layer));
         let Some(op) = style_operation(&self.doc, &id, styles) else { return };
         ops.push(op);
         self.transact(db, Transaction::new(format!("Animate: {}", preset.title), ops));
@@ -2415,7 +2496,11 @@ impl Editor {
         ]);
         let parent_id = self.page.clone();
         let order = self.doc.next_order(parent_id.as_deref());
-        let mut tx = Transaction::new("Move instance onto canvas", vec![Operation::NodeMove { id: id.to_owned(), parent_id, order }]);
+        let Some(geometry) = style_operation(&self.doc, id, styles.clone()) else {
+            self.status = Some("This instance has an override that prevents moving it onto the canvas. Clear the override first.".into());
+            return;
+        };
+        let mut tx = Transaction::new("Move instance onto canvas", vec![Operation::NodeMove { id: id.to_owned(), parent_id, order }, geometry]);
         let moved = match self.doc.apply(&tx) {
             Ok(moved) => moved.document,
             Err(error) => {
@@ -2432,9 +2517,12 @@ impl Editor {
             Default::default()
         };
         let mut patches = StyledTree::reparented_styles(&self.doc, &moved, &self.page, env, id, (&before, &after));
-        patches.entry(id.to_owned()).or_default().extend(styles);
+        if let Some(patch) = patches.get_mut(id) {
+            patch.retain(|key, _| !styles.contains_key(key));
+        }
         for (node, styles) in patches {
-            let Some(op) = style_operation(&self.doc, &node, styles) else {
+            if styles.is_empty() { continue; }
+            let Some(op) = style_operation(&moved, &node, styles) else {
                 self.status = Some("This instance has an override that prevents preserving its appearance. Clear the override before moving it out of the frame.".into());
                 return;
             };
@@ -4585,6 +4673,61 @@ mod tests {
         assert!(ed.playing.is_none(), "one run, then it ends");
         assert_eq!(style(&ed, &id, "opacity"), None, "the layer is as it was; nothing was saved");
         assert_eq!(style(&ed, &id, "animation").as_deref(), Some("fade-in 400ms ease-out"));
+    }
+
+    #[test]
+    fn motion_only_rebuilds_the_animated_frame_and_hits_its_displayed_position() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 100.0, 100.0, "Other");
+        ed.select(None);
+        assert!(ed.paste_code(&db, r#"<style>@keyframes slide{from{transform:translateX(0px)}to{transform:translateX(200px)}}</style><div style="position:absolute;left:10px;top:10px;width:20px;height:20px;animation:slide 1s linear"></div>"#, false));
+        let id = ed.style_target().unwrap();
+        let authored = ed.layout.boxes[ed.layout.by_node[&id]].rect;
+        let generation = ed.canvas_gen;
+        ed.play_motion(0.0);
+        assert!(ed.step_motion(0.5));
+        assert_eq!(ed.motion_root.as_deref(), Some(id.as_str()));
+        assert_eq!(ed.canvas_gen, generation);
+        assert!(!ed.step_motion(0.5));
+        let [x, y, ..] = ed.displayed_rect(&id).unwrap();
+        assert_eq!([x, y], [authored[0] + 100.0, authored[1]]);
+        assert_eq!(ed.hit([x + 5.0, y + 5.0]).as_deref(), Some(id.as_str()));
+        assert_eq!(ed.layout.boxes[ed.layout.by_node[&id]].rect, authored);
+        ed.clear_motion_frame();
+        ed.layout_document();
+        assert_eq!(ed.playing.as_ref().map(|play| play.start), Some(0.0));
+        assert!(ed.step_motion(0.5));
+    }
+
+    #[test]
+    fn a_preset_reuses_a_playable_name_when_its_original_name_is_inactive() {
+        let (db, mut ed) = editor();
+        assert!(ed.paste_code(&db, r#"<style>@media(min-width:2000px){@keyframes fade-in{from{opacity:.7}to{opacity:.8}}}</style><div></div>"#, false));
+        let id = ed.style_target().unwrap();
+        let preset = &crate::motion::PRESETS[0];
+        ed.apply_animation_preset(&db, preset);
+        ed.apply_animation_preset(&db, preset);
+        assert_eq!(style(&ed, &id, "animation").as_deref(), Some("fade-in-2 400ms ease-out"));
+        ed.play_motion(0.0);
+        assert!(ed.playing.is_some(), "{:?}", ed.status);
+    }
+
+    #[test]
+    fn a_hover_transition_uses_inherited_color_and_animations_leave_important_styles_alone() {
+        let (db, mut ed) = editor();
+        let html = r#"<style>@supports (display:grid){@keyframes fade{from{opacity:0}to{opacity:1}}}.item:hover{color:#0000ff}</style><div style="color:#ff0000"><span class="item" style="transition:color 1s linear;animation:fade 2s;opacity:.3 !important">Text</span></div>"#;
+        assert!(ed.paste_code(&db, html, false));
+        let root = ed.style_target().unwrap();
+        let id = ed.doc.index().children(&root)[0].clone();
+        ed.select(Some(id.clone()));
+        ed.play_motion(0.0);
+        assert!(ed.step_motion(0.5));
+        let (_, styled, _) = ed.motion_frame.as_ref().unwrap();
+        let style = &styled.nodes[styled.by_id[&id]].style;
+        assert!((style.color.r - 0.5).abs() < 0.005);
+        assert_eq!(style.color.g, 0.0);
+        assert!((style.color.b - 0.5).abs() < 0.005);
+        assert_eq!(style.opacity, 0.3);
     }
 
     #[test]

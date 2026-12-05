@@ -11,24 +11,21 @@ use sheet_model::code::{Lang, Styling};
 use sheet_model::html::Target;
 use sheet_model::{Document, Node, NodeId, Operation, Override, PropKind, PropValue};
 
-use crate::tools::{Ctx, Out, ToolError, apply_ops, iso, load, opt_str, str_arg};
+use crate::tools::{Ctx, Out, ToolError, apply_ops, design_images, iso, load, opt_str, str_arg};
 
 const MAX_OUTLINE_LINES: usize = 1_500;
 const MAX_STYLE_NODES: usize = 20;
 
-fn images() -> sheet_render::Images {
-    sheet_render::Images::new(std::sync::Arc::new(|_| None), false)
-}
-
 /// Layouts per page, computed on first use.
 struct Boxes<'d> {
     doc: &'d Document,
+    images: sheet_render::Images,
     pages: HashMap<Option<NodeId>, (sheet_css::StyledTree, Layout)>,
 }
 
 impl<'d> Boxes<'d> {
-    fn new(doc: &'d Document) -> Self {
-        Boxes { doc, pages: HashMap::new() }
+    fn new(doc: &'d Document, db: &sheet_db::Db) -> Self {
+        Boxes { doc, images: design_images(db, doc), pages: HashMap::new() }
     }
 
     /// `[x, y, width, height]` of `id`'s border box, rounded to the pixel.
@@ -40,7 +37,7 @@ impl<'d> Boxes<'d> {
     }
 
     fn page(&mut self, page: &Option<NodeId>) -> &(sheet_css::StyledTree, Layout) {
-        self.pages.entry(page.clone()).or_insert_with(|| sheet_render::lay_out(self.doc, page, &images()))
+        self.pages.entry(page.clone()).or_insert_with(|| sheet_render::lay_out(self.doc, page, &self.images))
     }
 }
 
@@ -116,7 +113,7 @@ impl Ctx<'_> {
                 (d, r, None)
             }
         };
-        let mut boxes = Boxes::new(&doc);
+        let mut boxes = Boxes::new(&doc, self.db);
         let nodes: Vec<Value> = focus
             .selection
             .iter()
@@ -153,7 +150,7 @@ impl Ctx<'_> {
             None => doc.visible_roots(&None),
         };
         let index = doc.index();
-        let mut boxes = Boxes::new(&doc);
+        let mut boxes = Boxes::new(&doc, self.db);
         let bound = doc.bound_index();
         let slots = doc.live_slots();
         let mut lines = Vec::new();
@@ -245,7 +242,7 @@ impl Ctx<'_> {
             }
             by_page.entry(sheet_render::page_of(&doc, id)).or_default().insert(id.clone());
         }
-        let mut boxes = Boxes::new(&doc);
+        let mut boxes = Boxes::new(&doc, self.db);
         let mut out = serde_json::Map::new();
         for (page, set) in by_page {
             let viewport = sheet_render::page_box(&doc, &page);

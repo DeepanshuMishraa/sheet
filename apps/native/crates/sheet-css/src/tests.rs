@@ -240,3 +240,24 @@ fn scope_hover_and_root_order_match_between_css_list_and_canvas() {
     assert!(matched.iter().any(|r| r.state == crate::rules::State::Hover));
     assert!(crate::rules::rules_for(&doc, env.viewport, &roots[1]).is_empty());
 }
+
+#[test]
+fn composed_tailwind_transforms_respect_cascade_and_reset_inherited_slots() {
+    let doc = Document::empty("d", "D", 0.0);
+    let html = r#"<div class="translate-x-4 lg:translate-x-8 md:translate-x-6">
+      <div id="child" class="rotate-3 hover:scale-105"></div>
+      <div id="inline" class="rotate-3 hover:scale-105" style="transform:translateY(9px)"></div>
+    </div>"#;
+    let import = doc.import_html(html, sheet_model::html::Target::Append { parent: None }).unwrap();
+    let doc = doc.apply(&sheet_model::Transaction::new("Fixture", import.operations)).unwrap().document;
+    let tree = StyledTree::build(&doc, &doc.roots, Env { viewport: (1200.0, 900.0) });
+    let transforms = |name: &str| {
+        let node = tree.nodes.iter().find(|node| node.attributes.get("id").is_some_and(|id| id == name)).unwrap();
+        &node.style.transforms
+    };
+    use crate::paint::Transform;
+    assert!(matches!(transforms("child")[0], Transform::Translate(x, _) if x.fixed() == Some(0.0)));
+    assert!(matches!(transforms("inline").as_slice(), [Transform::Translate(_, y)] if y.fixed() == Some(9.0)));
+    let root = &tree.nodes[tree.by_id[&import.roots[0]]].style.transforms;
+    assert!(matches!(root[0], Transform::Translate(x, _) if x.fixed() == Some(32.0)));
+}
