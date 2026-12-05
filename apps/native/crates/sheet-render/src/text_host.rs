@@ -1,6 +1,7 @@
 //! Layout's text and image questions, answered by Rune's shaper.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 use rune::text::Span;
@@ -74,16 +75,55 @@ pub fn spans(run: &TextRun) -> Vec<Span> {
         .collect()
 }
 
+/// Rune renders one box per byte range. Flatten nested boxes into nonoverlapping runs,
+/// keeping each box's padding at its original edges for both layout and painting.
+fn box_runs(run: &TextRun) -> Cow<'_, [sheet_layout::text::InlineBox]> {
+    if run.boxes.windows(2).all(|pair| pair[0].end <= pair[1].start) {
+        return Cow::Borrowed(&run.boxes);
+    }
+    let mut edges = BTreeMap::<_, (Vec<_>, f32)>::new();
+    for b in &run.boxes {
+        edges.entry(b.start).or_default().0.push(b);
+        edges.entry(b.end).or_default().1 += b.pad_right;
+    }
+    let mut active = Vec::new();
+    let mut boxes = Vec::new();
+    let mut edges = edges.into_iter().peekable();
+    while let Some((start, (opening, _))) = edges.next() {
+        let Some((end, (_, trailing))) = edges.peek() else { break };
+        active.retain(|b: &&sheet_layout::text::InlineBox| b.end > start);
+        let leading = opening.iter().map(|b| b.pad_left).sum();
+        active.extend(opening);
+        let Some(inner) = active.last() else { continue };
+        let mut b = (*inner).clone();
+        b.start = start;
+        b.end = *end;
+        b.pad_left = leading;
+        b.pad_right = *trailing;
+        b.background = active.iter().rev().find_map(|b| b.background);
+        if inner.start != start {
+            b.radius[0] = 0.0;
+            b.radius[3] = 0.0;
+        }
+        if inner.end != *end {
+            b.radius[1] = 0.0;
+            b.radius[2] = 0.0;
+        }
+        boxes.push(b);
+    }
+    Cow::Owned(boxes)
+}
+
 /// The boxed inline elements as Rune draws them, by byte range.
-pub fn span_boxes(run: &TextRun) -> Vec<(std::ops::Range<usize>, rune::text::SpanBox)> {
-    run.boxes
+pub fn span_boxes(run: &TextRun, decorations: bool) -> Vec<(std::ops::Range<usize>, rune::text::SpanBox)> {
+    box_runs(run)
         .iter()
         .map(|b| {
             let mut sb = rune::text::SpanBox::new().pad_x(b.pad_left, b.pad_right).corners(b.radius);
-            if let Some(bg) = b.background {
+            if decorations && let Some(bg) = b.background {
                 sb = sb.bg(color(bg));
             }
-            if let Some((c, w)) = b.border {
+            if decorations && let Some((c, w)) = b.border {
                 sb = sb.border(color(c), w);
             }
             (b.start..b.end, sb)
@@ -91,18 +131,34 @@ pub fn span_boxes(run: &TextRun) -> Vec<(std::ops::Range<usize>, rune::text::Spa
         .collect()
 }
 
-/// Zero-height slots as wide as each box's padding, at its edges, for measuring.
-fn pad_slots(run: &TextRun) -> Vec<(usize, rune::text::InlineBox)> {
-    let mut slots = Vec::new();
-    for b in &run.boxes {
-        if b.pad_left > 0.0 {
-            slots.push((b.start, rune::text::InlineBox::new(b.pad_left, 0.0)));
-        }
-        if b.pad_right > 0.0 {
-            slots.push((b.end, rune::text::InlineBox::new(b.pad_right, 0.0)));
-        }
+/// Measure the same span boxes used in painting. Rune's ordinary inline slots do not
+/// keep a leading pad with its next glyph or a trailing pad with its previous glyph.
+fn measure_span_boxes(run: &TextRun, spans: &[Span], style: TextStyle, width: Option<f32>) -> (f32, f32) {
+    use rune::text::{self, SpanBoxRun, TextInput, TextSystem, parley::Alignment};
+
+    thread_local! {
+        static TEXT: std::cell::RefCell<TextSystem> = std::cell::RefCell::new(TextSystem::default());
     }
-    slots
+    let boxes: Vec<_> = span_boxes(run, false).into_iter().map(|(range, style)| SpanBoxRun {
+        start: range.start as u32,
+        end: range.end as u32,
+        style,
+    }).collect();
+    let spec = TextInput {
+        content: &run.text, spans, span_boxes: &boxes, style,
+        blocks: &[], code_block: text::CodeBlockLayout::DEFAULT, pills: &[], inline_boxes: &[],
+        line_widgets: &[], no_wrap_ranges: &[], span_styles: &[], element_features: &[],
+        mono_tab_columns: text::DEFAULT_MONO_TAB_COLUMNS, line_height_mode: text::LineHeightMode::Relative,
+        text_indent: 0.0, hanging_indent: text::HangingIndent::None, shape_key: None, wrap_anywhere: false,
+        pretty: false, total_fit: false, redacted: false, by_line: false, by_paragraph: false,
+        dir: text::TextDir::Auto,
+    };
+    TEXT.with_borrow_mut(|system| {
+        system.begin_frame();
+        let layout = system.layout_for_spec(&spec, 1.0, width, Alignment::Start);
+        let w = if width.is_some() { layout.width() } else { layout.full_width() };
+        (text::text_width(w), text::spec_height(&layout, style, 1.0, true))
+    })
 }
 
 /// Rune's measurement with no window: the same shaping the frame will draw with.
@@ -112,20 +168,49 @@ pub struct RuneHost<'a> {
 
 impl Host for RuneHost<'_> {
     fn measure_text(&mut self, run: &TextRun, max_width: Option<f32>) -> (f32, f32) {
-        // A boxed inline element's horizontal padding is room in the line. Rune lays a
-        // `SpanBox`'s padding out but measures only fixed slots, so each pad is measured as a
-        // zero-height slot at the box's edge: the same width, in the same place.
-        let slots = pad_slots(run);
-        let (w, h) = if slots.is_empty() {
-            rune::text::measure(&run.text, &spans(run), style(run), max_width)
+        let style = style(run);
+        let spans = spans(run);
+        let (w, h) = if run.boxes.is_empty() {
+            rune::text::measure(&run.text, &spans, style, max_width)
         } else {
-            rune::text::measure_inline(&run.text, &spans(run), &slots, style(run), max_width)
+            measure_span_boxes(run, &spans, style, max_width)
         };
         // A CSS line box is the line height even when the font's own extent is smaller.
-        let lines = (h / style(run).line_px()).round().max(1.0);
+        let lines = (h / style.line_px()).round().max(1.0);
         (w, h.max(lines * run.base.line_height))
     }
     fn image_size(&mut self, src: &str) -> Option<(f32, f32)> {
         (self.images)(src)
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_inline_boxes_keep_all_padding_in_both_text_passes() {
+        let base = sheet_css::ComputedStyle::root();
+        let mut run = sheet_layout::text::RunBuilder::new(&base);
+        let mut outer = base.clone();
+        outer.padding.left = sheet_css::Length::px(8.0);
+        outer.padding.right = sheet_css::Length::px(8.0);
+        let mut inner = base.clone();
+        inner.padding.left = sheet_css::Length::px(2.0);
+        inner.padding.right = sheet_css::Length::px(2.0);
+        run.push("Status ", &base, None);
+        let start = run.open_box();
+        run.push("Live", &inner, None);
+        run.close_box(start, sheet_layout::text::InlineBox::from_style(&inner).unwrap(), Some("inner"));
+        run.close_box(start, sheet_layout::text::InlineBox::from_style(&outer).unwrap(), Some("outer"));
+        let run = run.finish();
+        assert_eq!(run.boxes.len(), 2);
+        let boxes = box_runs(&run);
+        assert_eq!((boxes[0].pad_left, boxes[0].pad_right), (10.0, 10.0));
+        let mut host = RuneHost { images: &|_| None };
+        let expanded = host.measure_text(&run, None).0;
+        let plain = rune::text::measure(&run.text, &spans(&run), style(&run), None).0;
+        assert!((expanded - plain - 20.0).abs() < 1.0);
     }
 }

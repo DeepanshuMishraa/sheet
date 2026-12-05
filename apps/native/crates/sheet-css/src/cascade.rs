@@ -108,13 +108,13 @@ fn split_important(v: &str) -> (String, bool) {
 /// Whether `query` holds for node `i`: tested against its nearest ancestor container that
 /// answers the query's name, at the size an earlier layout measured. No such container, or
 /// no measurement yet, means the rule does not apply.
-fn container_holds(query: &ContainerQuery, nodes: &[Styled], parent: &[Option<usize>], i: usize, sizes: &ContainerSizes) -> bool {
+fn container_holds(query: &ContainerQuery, nodes: &[Styled], parent: &[Option<usize>], i: usize, sizes: &ContainerSizes, root_units: crate::length::Units) -> bool {
     let mut at = parent.get(i).copied().flatten();
     while let Some(p) = at {
         if let Some(c) = nodes.get(p).and_then(|n| n.container.as_ref())
-            && c.answers(query.name.as_deref())
+            && c.answers(query.name.as_deref()) && query.supports(c.axes)
         {
-            return nodes[p].node_id().and_then(|id| sizes.get(id)).is_some_and(|&size| query.matches(size, c.axes));
+            return nodes[p].node_id().and_then(|id| sizes.get(id)).is_some_and(|&size| query.matches_with_units(size, c.axes, &crate::length::Units { em: nodes[p].style.font_size, ..root_units }));
         }
         at = parent.get(p).copied().flatten();
     }
@@ -330,11 +330,11 @@ impl StyledTree {
     }
 
     /// CSS overrides for declarations that change when a subtree is reparented.
-    pub fn reparented_styles(before: &Document, after: &Document, page: &sheet_model::PageId, env: Env, root: &str) -> BTreeMap<NodeId, BTreeMap<String, Option<String>>> {
+    pub fn reparented_styles(before: &Document, after: &Document, page: &sheet_model::PageId, env: Env, root: &str, sizes: (&ContainerSizes, &ContainerSizes)) -> BTreeMap<NodeId, BTreeMap<String, Option<String>>> {
         let mut ids: HashSet<_> = before.descendants(&before.index(), root).into_iter().collect();
         ids.insert(root.to_owned());
-        let old = Self::subtree_declarations(before, page, env, root, &ids);
-        let mut new = Self::subtree_declarations(after, page, env, root, &ids);
+        let old = Self::subtree_declarations(before, page, env, root, &ids, sizes.0);
+        let mut new = Self::subtree_declarations(after, page, env, root, &ids, sizes.1);
         let mut overrides = BTreeMap::new();
         for (id, old) in old {
             let Some(mut new) = new.remove(&id) else { continue };
@@ -364,27 +364,27 @@ impl StyledTree {
     /// The declarations that win for each of `ids` on `page`: rules and inline styles in
     /// cascade order, shorthands expanded and `var()` resolved (what devtools calls computed,
     /// before units are resolved).
-    pub fn matched_declarations(doc: &Document, page: &sheet_model::PageId, env: Env, ids: &HashSet<NodeId>) -> HashMap<NodeId, BTreeMap<String, String>> {
+    pub fn matched_declarations(doc: &Document, page: &sheet_model::PageId, env: Env, ids: &HashSet<NodeId>, sizes: &ContainerSizes) -> HashMap<NodeId, BTreeMap<String, String>> {
         let mut declarations = HashMap::new();
-        Self::build_inner(doc, &doc.visible_roots(page), env, &ContainerSizes::new(), None, Some(("", ids, &mut declarations)));
+        Self::build_inner(doc, &doc.visible_roots(page), env, sizes, None, Some(("", ids, &mut declarations)));
         declarations
     }
 
     /// The declarations that win for `id` at rest and while the pointer is over it, so a
     /// preview can play a transition between the two.
-    pub fn hover_declarations(doc: &Document, page: &sheet_model::PageId, env: Env, id: &str) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    pub fn hover_declarations(doc: &Document, page: &sheet_model::PageId, env: Env, id: &str, sizes: &ContainerSizes) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
         let ids = HashSet::from([id.to_owned()]);
         let roots = doc.visible_roots(page);
         let mut rest = HashMap::new();
         let mut hovered = HashMap::new();
-        Self::build_inner(doc, &roots, env, &ContainerSizes::new(), None, Some(("", &ids, &mut rest)));
-        Self::build_inner(doc, &roots, env, &ContainerSizes::new(), Some(id), Some(("", &ids, &mut hovered)));
+        Self::build_inner(doc, &roots, env, sizes, None, Some(("", &ids, &mut rest)));
+        Self::build_inner(doc, &roots, env, sizes, Some(id), Some(("", &ids, &mut hovered)));
         (rest.remove(id).unwrap_or_default(), hovered.remove(id).unwrap_or_default())
     }
 
-    fn subtree_declarations(doc: &Document, page: &sheet_model::PageId, env: Env, root: &str, ids: &HashSet<NodeId>) -> HashMap<NodeId, BTreeMap<String, String>> {
+    fn subtree_declarations(doc: &Document, page: &sheet_model::PageId, env: Env, root: &str, ids: &HashSet<NodeId>, sizes: &ContainerSizes) -> HashMap<NodeId, BTreeMap<String, String>> {
         let mut declarations = HashMap::new();
-        Self::build_inner(doc, &doc.visible_roots(page), env, &ContainerSizes::new(), None, Some((root, ids, &mut declarations)));
+        Self::build_inner(doc, &doc.visible_roots(page), env, sizes, None, Some((root, ids, &mut declarations)));
         declarations
     }
 
@@ -481,7 +481,7 @@ impl StyledTree {
                         }
                     }
                     for rule in &sheets.rules {
-                        if !rule.containers.iter().all(|q| container_holds(q, &nodes, &shape.parent, i, sizes)) {
+                        if !rule.containers.iter().all(|q| container_holds(q, &nodes, &shape.parent, i, sizes, crate::length::Units { em: rem, rem, vw: env.viewport.0, vh: env.viewport.1 })) {
                             continue;
                         }
                         let best = rule.selectors.iter().filter(|s| matches(s, el)).map(|s| s.specificity).max();

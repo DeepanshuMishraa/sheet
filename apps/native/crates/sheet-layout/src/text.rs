@@ -196,15 +196,15 @@ impl RunBuilder {
     }
 
     /// Ends the inline element opened at `start`, boxed as `boxed` says. A space collapsed in
-    /// from before the element is outside its box, as a browser draws it. An empty element, or
-    /// one overlapping a box already closed inside it, gets no box.
+    /// from before the element is outside its box, as a browser draws it. Nested boxes keep
+    /// their own padding, and outer backgrounds paint before inner ones.
     pub fn close_box(&mut self, start: usize, mut boxed: InlineBox, node: Option<&str>) {
         let mut start = start;
         if self.run.text[start..].starts_with(' ') {
             start += 1;
         }
         let end = self.run.text.len();
-        if end <= start || self.run.boxes.iter().any(|b| b.start < end && start < b.end) {
+        if end <= start {
             return;
         }
         // The box paints the element's background; its text needs no highlight as well.

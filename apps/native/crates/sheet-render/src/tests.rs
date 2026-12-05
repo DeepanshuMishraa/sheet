@@ -261,6 +261,36 @@ fn container_queries_resize_children_from_their_containers_laid_out_width() {
 }
 
 #[test]
+fn nested_container_queries_use_resolved_sizes_and_container_font_units() {
+    let json = r##"{
+      "model":"web","schemaVersion":3,"id":"d","name":"Doc",
+      "nodes":{
+        "outer":{"kind":"element","id":"outer","parentId":null,"order":1,"namespace":"html","tag":"div","attributes":{},"styles":{"width":"1000px","height":"500px","container":"parent / size"}},
+        "inner":{"kind":"element","id":"inner","parentId":"outer","order":1,"namespace":"html","tag":"div","attributes":{"class":"inner"},"styles":{"container":"child / size","container-type":"inline-size !important","box-sizing":"border-box","padding":"0 10%","border":"20px none","font-size":"32px"}},
+        "leaf":{"kind":"element","id":"leaf","parentId":"inner","order":1,"namespace":"html","tag":"div","attributes":{"class":"leaf"},"styles":{"width":"10px","height":"10px"}}
+      },
+      "roots":["outer"],
+      "stylesheets":{"s":{"id":"s","name":"Main","order":1,"ruleOrder":["init","grow","match","em","axis"],"rules":{
+        "init":{"id":"init","selector":".inner","declarations":{"width":"300px"},"conditions":[],"order":1},
+        "grow":{"id":"grow","selector":".inner","declarations":{"width":"600px"},"conditions":[{"kind":"container","query":"parent (width >= 800px)"}],"order":2},
+        "match":{"id":"match","selector":".leaf","declarations":{"width":"250px !important"},"conditions":[{"kind":"container","query":"child (width >= 400px) and (width < 450px)"}],"order":3},
+        "em":{"id":"em","selector":".leaf","declarations":{"width":"300px !important"},"conditions":[{"kind":"container","query":"child (width >= 15em)"}],"order":4},
+        "axis":{"id":"axis","selector":".leaf","declarations":{"width":"350px !important"},"conditions":[{"kind":"container","query":"not (height >= 400px)"}],"order":5}
+      }}},
+      "stylesheetOrder":["s"],"components":{},"instances":{},"metadata":{"createdAt":0,"updatedAt":0}
+    }"##;
+    let doc = Document::parse(json).expect("container query fixture");
+    let viewport = (1440.0, 900.0);
+    let (styled, layout) = lay_out_in(&doc, &None, viewport, no_images());
+    let sizes = container_sizes(&styled, &layout);
+    assert_eq!(sizes["inner"].0, 400.0);
+    assert_eq!(layout.boxes[layout.by_node["leaf"]].rect[2], 250.0);
+    let ids = ["leaf".to_owned()].into_iter().collect();
+    let captured = StyledTree::matched_declarations(&doc, &None, Env { viewport }, &ids, &sizes);
+    assert_eq!(captured["leaf"]["width"], "250px !important");
+}
+
+#[test]
 fn an_inline_elements_horizontal_padding_takes_room_in_its_line() {
     let page = |pad: &str| {
         let json = format!(r##"{{

@@ -59,6 +59,12 @@ pub fn expand(name: &str, value: &str) -> Vec<(String, String)> {
         }
     };
     match name {
+        "container" => {
+            let (name, kind) = if global { (v, v) } else {
+                v.split_once('/').map_or((v, "normal"), |(n, t)| (n.trim(), t.trim()))
+            };
+            vec![("container-name".into(), name.into()), ("container-type".into(), kind.into())]
+        }
         "margin" => sides("margin-", ""),
         "padding" => sides("padding-", ""),
         "inset" => sides("", ""),

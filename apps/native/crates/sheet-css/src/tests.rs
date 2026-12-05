@@ -214,10 +214,10 @@ fn hover_rules_stay_off_the_still_canvas_but_give_the_hover_look_when_asked() {
     let env = Env { viewport: (1440.0, 900.0) };
     let still = StyledTree::build(&d, &d.roots, env);
     assert_eq!(still.nodes[still.by_id["card"]].style.opacity, 0.8, "a keyframe block styles no element");
-    let (rest, hover) = StyledTree::hover_declarations(&d, &None, env, "card");
+    let (rest, hover) = StyledTree::hover_declarations(&d, &None, env, "card", &Default::default());
     assert_eq!(rest.get("transform"), None, "the canvas is still");
     assert_eq!(hover.get("transform").map(String::as_str), Some("scale(1.05)"));
     assert_eq!(hover.get("opacity").map(String::as_str), Some("0.8"));
-    let (_, label_hover) = StyledTree::hover_declarations(&d, &None, env, "label");
+    let (_, label_hover) = StyledTree::hover_declarations(&d, &None, env, "label", &Default::default());
     assert_eq!(label_hover.get("color").map(String::as_str), Some("red"), "hovering a child hovers its ancestors too");
 }

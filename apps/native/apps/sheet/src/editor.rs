@@ -1560,16 +1560,11 @@ impl Editor {
         let mut rules = sheet_css::rules::rules_for(&self.doc, viewport, target);
         // Tailwind's preflight resets every element it covers; listing it would bury the rest.
         rules.retain(|r| r.sheet != sheet_model::tailwind::BASE_STYLESHEET);
-        let (mut normal, mut important) = (BTreeMap::new(), BTreeMap::new());
-        for r in rules.iter().filter(|r| r.state == sheet_css::rules::State::Rest) {
-            for (k, v) in &r.declarations {
-                if v.trim_end().ends_with("!important") { important.insert(k.clone(), v.clone()) } else { normal.insert(k.clone(), v.clone()) };
-            }
-        }
-        if let Some(e) = self.doc.element(target) {
-            normal.extend(e.styles.clone());
-        }
-        normal.extend(important);
+        let sizes = sheet_render::container_sizes(&self.styled, &self.layout);
+        let mut matched = StyledTree::matched_declarations(
+            &self.doc, &self.page, sheet_css::Env { viewport }, &HashSet::from([target.to_owned()]), &sizes,
+        );
+        let normal = matched.remove(target).unwrap_or_default();
         // The keyframes the animation plays sit with the rules, so the CSS list shows them.
         if let Some(name) = Motion::Animation.effective(&normal).map(|l| l.parts[0].clone()) {
             for sheet in self.doc.ordered_stylesheets() {
@@ -1593,7 +1588,11 @@ impl Editor {
     /// beside them would be ambiguous.
     fn inline_longhands_cleared(&self, m: Motion) -> BTreeMap<String, Option<String>> {
         let inline = self.style_target().and_then(|id| self.doc.element(&id).map(|e| e.styles.clone())).unwrap_or_default();
-        m.longhands().iter().filter(|k| inline.contains_key(**k)).map(|k| ((*k).to_owned(), None)).collect()
+        let extra = match m {
+            Motion::Animation => "animation-direction",
+            Motion::Transition => "transition-behavior",
+        };
+        m.longhands().iter().copied().chain([extra]).filter(|k| inline.contains_key(*k)).map(|k| (k.to_owned(), None)).collect()
     }
 
     /// The styles that set part `index` of motion `m` to `value`: the shorthand, built on what
@@ -1619,7 +1618,8 @@ impl Editor {
     pub fn clear_motion(&mut self, db: &Db, m: Motion) {
         let from_rules = self.rules.iter().any(|r| r.state == sheet_css::rules::State::Rest && r.declarations.keys().any(|k| k == m.property() || m.longhands().contains(&k.as_str())));
         let mut styles = self.inline_longhands_cleared(m);
-        styles.insert(m.property().to_owned(), from_rules.then(|| "none".to_owned()));
+        let important = self.motion_layer(m).is_some_and(|layer| layer.important);
+        styles.insert(m.property().to_owned(), from_rules.then(|| if important { "none !important".into() } else { "none".into() }));
         self.set_styles(db, styles, "Remove motion");
     }
 
@@ -1631,7 +1631,8 @@ impl Editor {
             return;
         }
         let env = sheet_css::Env { viewport: sheet_render::page_box(&self.doc, &self.page) };
-        let (rest, hover) = StyledTree::hover_declarations(&self.doc, &self.page, env, &id);
+        let sizes = sheet_render::container_sizes(&self.styled, &self.layout);
+        let (rest, hover) = StyledTree::hover_declarations(&self.doc, &self.page, env, &id, &sizes);
         match crate::playback::Playback::new(&self.doc, &id, rest, hover, clock) {
             Ok(play) => self.playing = Some(play),
             Err(silent) => self.status = Some(silent.message()),
@@ -2405,7 +2406,14 @@ impl Editor {
             }
         };
         let env = sheet_css::Env { viewport: sheet_render::page_box(&self.doc, &self.page) };
-        let mut patches = StyledTree::reparented_styles(&self.doc, &moved, &self.page, env, id);
+        let before = sheet_render::container_sizes(&self.styled, &self.layout);
+        let after = if self.styled.container_queries {
+            let (styled, layout) = sheet_render::lay_out_in(&moved, &self.page, env.viewport, &self.images);
+            sheet_render::container_sizes(&styled, &layout)
+        } else {
+            Default::default()
+        };
+        let mut patches = StyledTree::reparented_styles(&self.doc, &moved, &self.page, env, id, (&before, &after));
         patches.entry(id.to_owned()).or_default().extend(styles);
         for (node, styles) in patches {
             let Some(op) = style_operation(&self.doc, &node, styles) else {

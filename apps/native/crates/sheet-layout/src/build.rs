@@ -38,6 +38,8 @@ pub struct LaidBox {
     pub content: Content,
     /// Border box `[x, y, w, h]` in page coordinates, with relative offsets applied.
     pub rect: [f32; 4],
+    /// Dimensions inside the resolved padding, borders, and scrollbars.
+    pub content_size: (f32, f32),
     pub children: Vec<usize>,
 }
 
@@ -448,7 +450,11 @@ fn collect(taffy: &TaffyTree<Ctx>, meta: &mut HashMap<NodeId, Meta>, st: &Styled
     {
         out.by_node.insert(node.to_owned(), index);
     }
-    out.boxes.push(LaidBox { styled: m.styled, anonymous: m.anonymous, content: m.content, rect: [x, y, l.size.width, l.size.height], children: Vec::new() });
+    let content_size = (
+        (l.size.width - l.padding.left - l.padding.right - l.border.left - l.border.right - l.scrollbar_size.width).max(0.0),
+        (l.size.height - l.padding.top - l.padding.bottom - l.border.top - l.border.bottom - l.scrollbar_size.height).max(0.0),
+    );
+    out.boxes.push(LaidBox { content_size, styled: m.styled, anonymous: m.anonymous, content: m.content, rect: [x, y, l.size.width, l.size.height], children: Vec::new() });
     let kids: Vec<NodeId> = taffy.children(id).unwrap_or_default();
     let mut child_indices = Vec::with_capacity(kids.len());
     for k in kids {

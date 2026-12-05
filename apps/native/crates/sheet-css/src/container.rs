@@ -3,9 +3,8 @@
 //! of a given size.
 //!
 //! A container's size comes from layout, which comes after the cascade. So the cascade runs
-//! once without sizes (no `@container` rule applies), layout measures each container, and
-//! the cascade runs again with those sizes (`StyledTree::build_in`). `sheet-render` does both
-//! passes.
+//! first without sizes. `sheet-render` feeds layout measurements back into the cascade
+//! until the sizes settle or the pass limit is reached.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -34,22 +33,12 @@ impl Container {
     /// The container a box's declared values make it, if any. `container-type: normal` (the
     /// default) is not a size container, so it answers no size query.
     pub fn from_declared(declared: &BTreeMap<String, String>) -> Option<Container> {
-        let (mut kind, mut names) = (declared.get("container-type").map(String::as_str), declared.get("container-name").map(String::as_str));
-        // `container: <name> / <type>`, or a lone name.
-        if let Some(short) = declared.get("container") {
-            match short.split_once('/') {
-                Some((n, t)) => {
-                    names = Some(n.trim());
-                    kind = Some(t.trim());
-                }
-                None => names = Some(short.trim()),
-            }
-        }
-        let axes = match kind.map(str::trim) {
+        let axes = match declared.get("container-type").map(String::as_str) {
             Some("inline-size") => Axes::Inline,
             Some("size") => Axes::Both,
             _ => return None,
         };
+        let names = declared.get("container-name");
         let names = names.map(|n| n.split_whitespace().filter(|n| *n != "none").map(str::to_owned).collect()).unwrap_or_default();
         Some(Container { names, axes })
     }
@@ -80,75 +69,96 @@ impl ContainerQuery {
         }
     }
 
-    /// Whether the condition holds for a container of content size `size` with `axes`. A
-    /// height test on an inline-size container is unknown, which CSS treats as false.
+    /// Size-contained ancestors support every axis used by a query, including under negation.
+    pub fn supports(&self, axes: Axes) -> bool {
+        axes == Axes::Both || !self.condition.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .any(|word| matches!(word, "height" | "min-height" | "max-height" | "block-size" | "min-block-size" | "max-block-size" | "aspect-ratio" | "orientation"))
+    }
+
+    #[cfg(test)]
     pub fn matches(&self, size: (f32, f32), axes: Axes) -> bool {
-        let height = (axes == Axes::Both).then_some(size.1);
-        let c = self.condition.trim();
-        if c.is_empty() {
-            return true;
-        }
-        c.split(" or ").any(|part| part.split(" and ").all(|clause| clause_holds(clause.trim(), size.0, height)))
+        self.matches_with_units(size, axes, &crate::length::Units { em: 16.0, rem: 16.0, vw: 0.0, vh: 0.0 })
+    }
+
+    pub fn matches_with_units(&self, size: (f32, f32), axes: Axes, units: &crate::length::Units) -> bool {
+        self.supports(axes) && condition(&self.condition, size, units, 0) == Some(true)
     }
 }
 
-/// One `(feature: value)` or range clause, optionally negated with `not`.
-fn clause_holds(clause: &str, width: f32, height: Option<f32>) -> bool {
-    let (negate, clause) = match clause.strip_prefix("not ") {
-        Some(rest) => (true, rest.trim()),
-        None => (false, clause),
-    };
-    let inner = clause.trim_start_matches('(').trim_end_matches(')').trim();
-    let holds = match inner.split_once(':') {
-        Some((feature, value)) => {
-            let Some(v) = px(value.trim()) else { return false };
-            match feature.trim() {
-                "min-width" => width >= v,
-                "max-width" => width <= v,
-                "width" => (width - v).abs() < 0.5,
-                "min-height" => height.is_some_and(|h| h >= v),
-                "max-height" => height.is_some_and(|h| h <= v),
-                "height" => height.is_some_and(|h| (h - v).abs() < 0.5),
-                "orientation" => return false,
-                _ => false,
+/// The first operator outside parentheses. CSS allows whitespace on either side of a keyword.
+fn split_top<'a>(s: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
+    let mut depth = 0usize;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && s[i..].starts_with(op) => {
+                let (left, right) = (&s[..i], &s[i + op.len()..]);
+                if left.ends_with(|c: char| c.is_whitespace() || c == ')')
+                    && right.starts_with(|c: char| c.is_whitespace() || c == '(')
+                {
+                    return Some((left, right));
+                }
             }
+            _ => {}
         }
-        None if inner.starts_with("orientation") => false,
-        None => match range(inner, width, height) {
-            Some(holds) => holds,
-            None => return false,
-        },
-    };
-    holds != negate
+    }
+    None
 }
 
-/// Range syntax: `width > 400px`, `400px <= width`, `200px < width < 600px`.
-fn range(inner: &str, width: f32, height: Option<f32>) -> Option<bool> {
-    let tokens = split_range(inner);
-    let value_of = |t: &str| match t {
-        "width" | "inline-size" => Some(Some(width)),
-        "height" | "block-size" => Some(height),
+/// `None` is unknown and stays unknown under negation.
+fn condition(s: &str, size: (f32, f32), units: &crate::length::Units, depth: usize) -> Option<bool> {
+    if depth >= 128 { return None; }
+    let s = s.trim();
+    if s.is_empty() { return Some(true); }
+    for (op, decisive) in [("or", true), ("and", false)] {
+        if let Some((left, right)) = split_top(s, op) {
+            let left = condition(left, size, units, depth + 1);
+            if left == Some(decisive) { return left; }
+            let right = condition(right, size, units, depth + 1);
+            return if right == Some(decisive) { right } else { left.zip(right).map(|(l, _)| l) };
+        }
+    }
+    if let Some(rest) = s.strip_prefix("not").filter(|rest| rest.starts_with(|c: char| c.is_whitespace() || c == '(')) {
+        return condition(rest, size, units, depth + 1).map(|v| !v);
+    }
+    if let Some(inner) = s.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        return condition(inner, size, units, depth + 1);
+    }
+    if let Some((feature, value)) = s.split_once(':') {
+        let feature = feature.trim();
+        let (op, axis) = if let Some(axis) = feature.strip_prefix("min-") { (">=", axis) }
+            else if let Some(axis) = feature.strip_prefix("max-") { ("<=", axis) }
+            else { ("=", feature) };
+        return compare(axis_size(axis, size)?, op, px(value.trim(), units)?);
+    }
+    let tokens = split_range(s);
+    if tokens.len() < 3 || tokens.len().is_multiple_of(2) { return None; }
+    let operand = |t: &str| axis_size(t, size).or_else(|| px(t, units));
+    let mut holds = true;
+    for i in (0..tokens.len() - 2).step_by(2) {
+        holds &= compare(operand(&tokens[i])?, &tokens[i + 1], operand(&tokens[i + 2])?)?;
+    }
+    Some(holds)
+}
+
+fn axis_size(axis: &str, (w, h): (f32, f32)) -> Option<f32> {
+    match axis {
+        "width" | "inline-size" => Some(w),
+        "height" | "block-size" => Some(h),
         _ => None,
-    };
-    let operand = |t: &str| -> Option<Option<f32>> { value_of(t).or_else(|| px(t).map(Some)) };
-    if tokens.len() < 3 || tokens.len().is_multiple_of(2) {
-        return None;
     }
-    let mut ok = true;
-    for w in (0..tokens.len() - 2).step_by(2) {
-        let (a, op, b) = (operand(&tokens[w])?, tokens[w + 1].as_str(), operand(&tokens[w + 2])?);
-        // A side that is an unknown height makes the whole test false.
-        let (Some(a), Some(b)) = (a, b) else { return Some(false) };
-        ok &= match op {
-            "<" => a < b,
-            "<=" => a <= b,
-            ">" => a > b,
-            ">=" => a >= b,
-            "=" => (a - b).abs() < 0.5,
-            _ => return None,
-        };
-    }
-    Some(ok)
+}
+
+fn compare(a: f32, op: &str, b: f32) -> Option<bool> {
+    Some(match op {
+        "<" => a < b,
+        "<=" => a <= b,
+        ">" => a > b,
+        ">=" => a >= b,
+        "=" => (a - b).abs() < 0.5,
+        _ => return None,
+    })
 }
 
 /// `200px<width<=600px` into `["200px", "<", "width", "<=", "600px"]`.
@@ -178,11 +188,8 @@ fn split_range(s: &str) -> Vec<String> {
     out
 }
 
-/// A length in px; `em` and `rem` count 16px, as container queries resolve them against the
-/// initial font size.
-fn px(value: &str) -> Option<f32> {
-    let units = crate::length::Units { em: 16.0, rem: 16.0, vw: 0.0, vh: 0.0 };
-    crate::length::parse_length(value, &units).and_then(|l| l.fixed())
+fn px(value: &str, units: &crate::length::Units) -> Option<f32> {
+    crate::length::parse_length(value, units).and_then(|l| l.fixed())
 }
 
 #[cfg(test)]
@@ -194,10 +201,19 @@ mod tests {
     }
 
     #[test]
+    fn condition_groups_keep_their_axes_and_unknown_values() {
+        let q = ContainerQuery::parse("((min-width: 400px) or (max-width: 200px)) and (min-height: 100px)");
+        assert!(!q.matches((500.0, 50.0), Axes::Both));
+        assert!(q.matches((500.0, 100.0), Axes::Both));
+        assert!(!ContainerQuery::parse("not (min-height: 10px)").matches((500.0, 0.0), Axes::Inline));
+        assert!(!ContainerQuery::parse("not (unknown: 10px)").matches((500.0, 0.0), Axes::Both));
+    }
+
+    #[test]
     fn container_type_and_the_shorthand_make_a_container() {
         assert_eq!(Container::from_declared(&declared(&[])), None);
         assert_eq!(Container::from_declared(&declared(&[("container-type", "normal")])), None);
-        let c = Container::from_declared(&declared(&[("container", "card sidebar / size")]));
+        let c = Container::from_declared(&crate::shorthand::expand("container", "card sidebar / size").into_iter().collect());
         assert_eq!(c, Some(Container { names: vec!["card".into(), "sidebar".into()], axes: Axes::Both }));
         let c = Container::from_declared(&declared(&[("container-type", "inline-size"), ("container-name", "card")]));
         assert!(c.as_ref().is_some_and(|c| c.answers(Some("card")) && c.answers(None) && !c.answers(Some("nav"))));

@@ -23,7 +23,7 @@ fn images() -> sheet_render::Images {
 /// Layouts per page, computed on first use.
 struct Boxes<'d> {
     doc: &'d Document,
-    pages: HashMap<Option<NodeId>, Layout>,
+    pages: HashMap<Option<NodeId>, (sheet_css::StyledTree, Layout)>,
 }
 
 impl<'d> Boxes<'d> {
@@ -34,10 +34,13 @@ impl<'d> Boxes<'d> {
     /// `[x, y, width, height]` of `id`'s border box, rounded to the pixel.
     fn rect(&mut self, id: &str) -> Option<[f32; 4]> {
         let page = sheet_render::page_of(self.doc, id);
-        let doc = self.doc;
-        let layout = self.pages.entry(page.clone()).or_insert_with(|| sheet_render::lay_out(doc, &page, &images()).1);
+        let (_, layout) = self.page(&page);
         let b = layout.by_node.get(id).and_then(|i| layout.boxes.get(*i))?;
         Some(b.rect.map(f32::round))
+    }
+
+    fn page(&mut self, page: &Option<NodeId>) -> &(sheet_css::StyledTree, Layout) {
+        self.pages.entry(page.clone()).or_insert_with(|| sheet_render::lay_out(self.doc, page, &images()))
     }
 }
 
@@ -246,7 +249,9 @@ impl Ctx<'_> {
         let mut out = serde_json::Map::new();
         for (page, set) in by_page {
             let viewport = sheet_render::page_box(&doc, &page);
-            let matched = sheet_css::StyledTree::matched_declarations(&doc, &page, sheet_css::Env { viewport }, &set);
+            let (styled, layout) = boxes.page(&page);
+            let sizes = sheet_render::container_sizes(styled, layout);
+            let matched = sheet_css::StyledTree::matched_declarations(&doc, &page, sheet_css::Env { viewport }, &set, &sizes);
             for id in set {
                 out.insert(id.clone(), json!({ "styles": matched.get(&id), "box": boxes.rect(&id), "inline": doc.element(&id).map(|e| &e.styles) }));
             }

@@ -32,27 +32,32 @@ pub fn lay_out_in(doc: &Document, page: &PageId, size: (f32, f32), images: &Imag
     style_and_lay_out(doc, &roots, size, &mut host)
 }
 
-/// The cascade and layout of `roots`. With `@container` rules, the first layout measures each
-/// query container and a second cascade and layout apply the rules that match; a container's
-/// own size does not depend on what those rules change inside it, so one round settles.
+/// Resolve container queries against the same content boxes that layout produced.
+pub fn container_sizes(styled: &StyledTree, layout: &Layout) -> sheet_css::ContainerSizes {
+    styled.container_sizes(|id| {
+        let b = layout.boxes.get(*layout.by_node.get(id)?)?;
+        Some(b.content_size)
+    })
+}
+
 fn style_and_lay_out(doc: &Document, roots: &[String], size: (f32, f32), host: &mut dyn sheet_layout::Host) -> (StyledTree, Layout) {
     let env = Env { viewport: size };
-    let styled = StyledTree::build(doc, roots, env);
-    let layout = sheet_layout::layout(&styled, size, host);
-    if !styled.container_queries {
-        return (styled, layout);
+    let mut styled = StyledTree::build(doc, roots, env);
+    let mut layout = sheet_layout::layout(&styled, size, host);
+    if styled.container_queries {
+        let mut sizes = sheet_css::ContainerSizes::new();
+        // An ancestor rule can resize a nested query container. Stop once measurements
+        // agree, and cap the work for cyclic or unusually deep author styles.
+        for _ in 0..32 {
+            let next = container_sizes(&styled, &layout);
+            if next == sizes {
+                break;
+            }
+            sizes = next;
+            styled = StyledTree::build_in(doc, roots, env, &sizes);
+            layout = sheet_layout::layout(&styled, size, host);
+        }
     }
-    let sizes = styled.container_sizes(|id| {
-        let b = layout.boxes.get(*layout.by_node.get(id)?)?;
-        let s = &styled.nodes[b.styled].style;
-        let [_, _, w, h] = b.rect;
-        let pad = |l: &sheet_css::Length| l.resolve(w).unwrap_or(0.0);
-        let inner_w = w - s.border.left.width - s.border.right.width - pad(&s.padding.left) - pad(&s.padding.right);
-        let inner_h = h - s.border.top.width - s.border.bottom.width - pad(&s.padding.top) - pad(&s.padding.bottom);
-        Some((inner_w.max(0.0), inner_h.max(0.0)))
-    });
-    let styled = StyledTree::build_in(doc, roots, env, &sizes);
-    let layout = sheet_layout::layout(&styled, size, host);
     (styled, layout)
 }
 
@@ -65,6 +70,9 @@ fn style_and_lay_out(doc: &Document, roots: &[String], size: (f32, f32), host: &
 /// layout. Sibling-position selectors (`:first-child` across top-level roots) see this root
 /// alone, so the next full layout is the exact one.
 pub fn relayout_root(doc: &Document, page: &PageId, images: &Images, styled: &StyledTree, layout: &Layout, root: &str) -> Option<(StyledTree, Layout)> {
+    if styled.container_queries {
+        return None;
+    }
     let old_box = *layout.by_node.get(root)?;
     let page_root = layout.boxes.first()?;
     if !page_root.children.contains(&old_box) {

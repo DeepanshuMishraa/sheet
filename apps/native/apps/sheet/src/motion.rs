@@ -6,6 +6,16 @@
 
 use std::collections::BTreeMap;
 
+fn priority(value: &str) -> (&str, bool) {
+    let value = value.trim();
+    if let Some((value, suffix)) = value.rsplit_once('!')
+        && suffix.trim().eq_ignore_ascii_case("important")
+    {
+        return (value.trim_end(), true);
+    }
+    (value, false)
+}
+
 /// One of the two motion shorthands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Motion {
@@ -28,6 +38,7 @@ pub struct Layer {
     /// Keywords no field shows, kept in order.
     pub extra: Vec<String>,
     pub rest: Option<String>,
+    pub important: bool,
 }
 
 impl Motion {
@@ -56,8 +67,9 @@ impl Motion {
     }
 
     pub fn parse(self, value: &str) -> Layer {
+        let (value, important) = priority(value);
         let (first, rest) = split_layer(value);
-        let mut layer = Layer { parts: vec![String::new(); self.parts().len()], extra: Vec::new(), rest };
+        let mut layer = Layer { parts: vec![String::new(); self.parts().len()], rest, important, ..Layer::default() };
         let dur = self.index("duration").unwrap_or(1);
         let delay = self.index("delay").unwrap_or(3);
         let easing = self.index("easing").unwrap_or(2);
@@ -70,7 +82,9 @@ impl Motion {
                 layer.parts[easing] = token;
             } else if self == Motion::Animation && (lower == "infinite" || lower.parse::<f32>().is_ok()) {
                 layer.parts[self.index("iterations").unwrap_or(3)] = token;
-            } else if self == Motion::Animation && ANIMATION_KEYWORDS.contains(&lower.as_str()) {
+            } else if (self == Motion::Animation && ANIMATION_KEYWORDS.contains(&lower.as_str()))
+                || (self == Motion::Transition && matches!(lower.as_str(), "normal" | "allow-discrete"))
+            {
                 layer.extra.push(token);
             } else {
                 layer.parts[0] = token;
@@ -104,27 +118,35 @@ impl Motion {
     /// A transition's property keeps its whole list (`color, opacity`); other longhands give
     /// their first value. `None` when nothing is set, or it is `none`.
     pub fn effective(self, decls: &BTreeMap<String, String>) -> Option<Layer> {
-        let clean = |v: &str| v.trim().trim_end_matches("!important").trim().to_owned();
         let mut any = false;
         let mut layer = match decls.get(self.property()) {
             Some(v) => {
                 any = true;
-                self.parse(&clean(v))
+                self.parse(v)
             }
-            None => Layer { parts: vec![String::new(); self.parts().len()], extra: Vec::new(), rest: None },
+            None => self.parse(""),
         };
         for (i, name) in self.longhands().iter().enumerate() {
             if let Some(v) = decls.get(*name) {
-                let v = clean(v);
-                layer.parts[i] = if self == Motion::Transition && i == 0 { v } else { split_layer(&v).0.trim().to_owned() };
+                let (v, important) = priority(v);
+                layer.important |= important;
+                layer.parts[i] = if self == Motion::Transition && i == 0 { v.to_owned() } else { split_layer(v).0.trim().to_owned() };
                 any = true;
             }
         }
-        if self == Motion::Animation
-            && let Some(d) = decls.get("animation-direction").map(|d| clean(d))
-            && !layer.extra.contains(&d)
-        {
-            layer.extra.push(d);
+        let extra = match self {
+            Motion::Animation => "animation-direction",
+            Motion::Transition => "transition-behavior",
+        };
+        if let Some(v) = decls.get(extra) {
+            let (v, important) = priority(v);
+            layer.extra.retain(|word| match self {
+                Motion::Animation => !matches!(word.as_str(), "normal" | "reverse" | "alternate" | "alternate-reverse"),
+                Motion::Transition => !matches!(word.as_str(), "normal" | "allow-discrete"),
+            });
+            layer.extra.push(split_layer(v).0.trim().to_owned());
+            layer.important |= important;
+            any = true;
         }
         let none = layer.parts[0].eq_ignore_ascii_case("none") || (self == Motion::Animation && layer.parts[0].is_empty());
         (any && !none).then_some(layer)
@@ -134,12 +156,21 @@ impl Motion {
     /// milliseconds; a delay with no duration gets `0s`, since CSS reads the first time as the
     /// duration. A transition covering a list of properties becomes one layer for each.
     pub fn join(self, layer: &Layer) -> Option<String> {
+        self.join_value(layer).map(|mut value| {
+            if layer.important {
+                value.push_str(" !important");
+            }
+            value
+        })
+    }
+
+    fn join_value(self, layer: &Layer) -> Option<String> {
         if self == Motion::Transition && layer.parts[0].contains(',') {
             let joined: Vec<String> = layer.parts[0].split(',').map(str::trim).filter(|p| !p.is_empty()).filter_map(|p| {
                 let mut one = layer.clone();
                 one.parts[0] = p.to_owned();
                 one.rest = None;
-                self.join(&one)
+                self.join_value(&one)
             }).collect();
             let mut all = joined.join(", ");
             if let Some(rest) = &layer.rest {
@@ -159,10 +190,10 @@ impl Motion {
             parts[dur] = "0s".into();
         }
         let mut words: Vec<&str> = parts.iter().map(String::as_str).filter(|p| !p.is_empty()).collect();
+        words.extend(layer.extra.iter().map(String::as_str));
         if words.is_empty() {
             return layer.rest.clone();
         }
-        words.extend(layer.extra.iter().map(String::as_str));
         let first = words.join(" ");
         Some(match &layer.rest {
             Some(rest) => format!("{first}, {rest}"),
@@ -310,6 +341,19 @@ fn is_easing(token: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_a_transition_keeps_its_behavior_layers_and_priority() {
+        let css = "opacity 200ms allow-discrete, color 1s ease !IMPORTANT";
+        assert_eq!(
+            Motion::Transition.with_part(css, 1, "350").as_deref(),
+            Some("opacity 350ms allow-discrete, color 1s ease !important"),
+        );
+        let declarations = BTreeMap::from([("transition".into(), css.into())]);
+        let layer = Motion::Transition.effective(&declarations).expect("transition");
+        assert_eq!(layer.parts[0], "opacity");
+        assert!(layer.important);
+    }
 
     #[test]
     fn a_transition_splits_into_its_fields_and_joins_back() {

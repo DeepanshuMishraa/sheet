@@ -40,8 +40,9 @@ should show live shaders: their frames come from a thread on the wall clock.
 
 The canvas is drawn by `crates/sheet-render/src/paint.rs`: every laid-out box becomes a Rune element
 with fills, per-side borders, radii, shadows, gradients (tiled when `background-size` asks),
-opacity layers, clipping, transforms, blur, inline SVG as vector shapes, rich text with padded
-inline boxes (badges, chips), and live shader frames. `@container` rules apply after a first
+opacity layers, clipping, transforms, blur, inline SVG as vector shapes, rich text with horizontally padded
+inline boxes (badges, chips), and live shader frames. Inline boxes
+use the text line height and do not draw top or bottom padding. `@container` rules apply after a first
 layout measures each query container.
 
 ## What the app does

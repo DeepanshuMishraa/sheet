@@ -1,6 +1,8 @@
 node_modules
 .DS_Store
 data/
+!/apps/native/crates/sheet-icons/data/
+!/apps/native/crates/sheet-shaders/data/
 dist
 dist-ssr
 *.local

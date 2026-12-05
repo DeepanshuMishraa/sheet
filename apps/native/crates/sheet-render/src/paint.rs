@@ -403,7 +403,7 @@ fn text_el(run: &TextRun, w: f32, h: f32, tint: Option<Color>) -> El {
         }
     }
     let ink = tint.map_or_else(|| color(run.base.color), |tint| tint.alpha(tint.a * run.base.color.a));
-    let mut t = rich(run.text.clone(), sp).font(style(run)).color(ink).w(w + 0.5).h(h).span_boxes(span_boxes(run));
+    let mut t = rich(run.text.clone(), sp).font(style(run)).color(ink).w(w + 0.5).h(h).span_boxes(span_boxes(run, tint.is_none()));
     t = match run.align {
         TextAlign::Center => t.align(Align::Center),
         TextAlign::End => t.align(Align::End),
