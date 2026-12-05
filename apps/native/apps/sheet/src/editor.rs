@@ -3115,11 +3115,8 @@ impl Editor {
     /// The text tool: a text layer at `at` (page points), open for typing with its
     /// placeholder selected so the first key replaces it.
     pub fn add_text(&mut self, db: &Db, at: [f32; 2]) -> bool {
-        let text = Node::Text(sheet_model::TextNode { id: sheet_model::new_id("text"), parent_id: None, order: 0.0, text: "Text".into() });
-        let extra = [("font-size", "16px".to_owned()), ("color", "#1c1c1c".to_owned()), ("line-height", "1.4".to_owned())];
         self.tool = Tool::Select;
-        let drawn = Drawn { size: false, children: vec![text], ..Drawn::html([at[0], at[1], 0.0, 0.0], "Text", &extra, "Add text") };
-        let Some(id) = self.insert_drawn(db, drawn) else { return false };
+        let Some(id) = self.insert_text_layer(db, at, None) else { return false };
         if !self.begin_canvas_text(&id) {
             return false;
         }
@@ -3128,6 +3125,38 @@ impl Editor {
             ct.edit.set_selection(0, n);
         }
         true
+    }
+
+    /// Drops plain text at `at` (page points), or imports markup using the paste target.
+    pub fn drop_text(&mut self, db: &Db, at: [f32; 2], text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        self.commit_canvas_text(db);
+        if crate::code_clipboard::looks_like_html(text) {
+            self.paste_html(db, text.trim());
+        } else {
+            self.insert_text_layer(db, at, Some(text));
+        }
+    }
+
+    fn insert_text_layer(&mut self, db: &Db, at: [f32; 2], content: Option<&str>) -> Option<NodeId> {
+        let text = Node::Text(sheet_model::TextNode {
+            id: sheet_model::new_id("text"),
+            parent_id: None,
+            order: 0.0,
+            text: content.unwrap_or("Text").to_owned(),
+        });
+        let mut styles = vec![("font-size", "16px".to_owned()), ("color", "#1c1c1c".to_owned()), ("line-height", "1.4".to_owned())];
+        if content.is_some() {
+            styles.push(("white-space", "pre-wrap".to_owned()));
+        }
+        let drawn = Drawn {
+            size: false,
+            children: vec![text],
+            ..Drawn::html([at[0], at[1], 0.0, 0.0], "Text", &styles, "Add text")
+        };
+        self.insert_drawn(db, drawn)
     }
 
     /// The pen tool's press at `p` (page points): closes the path on its first point, else adds
@@ -4203,6 +4232,37 @@ mod tests {
             Some(Node::Text(t)) => Some(t.text.clone()),
             _ => None,
         }).as_deref(), Some("Hello"));
+    }
+
+    #[test]
+    fn dropped_text_preserves_whitespace_and_undoes_as_one_layer() {
+        let (db, mut ed) = editor();
+        let content = "First line\n  Second line";
+        ed.drop_text(&db, [40.0, 60.0], content);
+        let id = ed.selected.clone().expect("text layer");
+        assert_eq!(ed.style("left"), Some("40px"));
+        assert_eq!(ed.style("top"), Some("60px"));
+        assert_eq!(ed.style("white-space"), Some("pre-wrap"));
+        let (child, _) = ed.text_target(&id).expect("editable text");
+        assert!(matches!(&ed.doc.nodes[&child], Node::Text(node) if node.text == content));
+        assert!(ed.canvas_text.is_none());
+        assert_eq!(ed.undo.len(), 1);
+
+        ed.undo(&db);
+        assert!(!ed.doc.nodes.contains_key(&id));
+        assert!(!ed.doc.nodes.contains_key(&child));
+    }
+
+    #[test]
+    fn dropping_markup_imports_into_the_selected_container() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 200.0, 100.0, "Card");
+        let frame = ed.selected.clone().expect("frame");
+        ed.drop_text(&db, [40.0, 60.0], "<button>Buy</button>");
+        let selected = ed.selected.as_deref().expect("imported layer");
+        let button = ed.doc.element(selected).expect("imported button element");
+        assert_eq!(button.tag, "button");
+        assert_eq!(button.parent_id.as_deref(), Some(frame.as_str()));
     }
 
     #[test]

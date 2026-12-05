@@ -1260,6 +1260,11 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
             });
         })
         .accepts_extensions(&["html", "htm", "jsx", "tsx", "png", "jpg", "jpeg", "gif", "webp"])
+        .on_drop_text(|s: &mut App, text, tx| {
+            if let Some(p) = tx.drop_point() {
+                s.with_editor(|ed, db| ed.drop_text(db, ed.to_page([p.x, p.y]), text));
+            }
+        })
         .on_layout(|s: &mut App, r| {
             if let Some(e) = s.editor_mut() {
                 e.viewport = r;

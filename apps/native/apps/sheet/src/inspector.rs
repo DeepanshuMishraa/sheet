@@ -544,6 +544,7 @@ pub(crate) fn svg_dialog(t: &Theme, d: &crate::editor::SvgDraft) -> El {
     let name = text_input(&d.name, ty::MONO_SM)
         .single_line()
         .key("svg/name")
+        .label("Icon name")
         .color(t.ink)
         .placeholder("untitled", t.muted_fg)
         .on_edit(|s: &mut App| s.editor_edit(svg_icon_name))
@@ -553,7 +554,7 @@ pub(crate) fn svg_dialog(t: &Theme, d: &crate::editor::SvgDraft) -> El {
         Some(Ok((shapes, _))) => (t.success, format!("{} shape{}", shapes.len(), if shapes.len() == 1 { "" } else { "s" })),
         Some(Err(e)) => (t.destructive, e.to_string().split(". ").next().unwrap_or("Not valid SVG").to_owned()),
     };
-    let lines = d.code.text.lines().count().max(1);
+    let lines = d.code.text.split('\n').count();
     // The name hugs its text (12pt mono is 7.2pt a glyph), so ".svg" reads as its extension.
     let name_w = (if d.name.text.is_empty() { 8 } else { d.name.text.chars().count() } as f32 * 7.2).min(180.0);
     let tab = row().w_full().h(36.0).px(12.0).gap(8.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line)
@@ -578,6 +579,7 @@ pub(crate) fn svg_dialog(t: &Theme, d: &crate::editor::SvgDraft) -> El {
             .syntax_theme(syntax)
             .style(ty::MONO_SM)
             .plain()
+            .wrap_anywhere(true)
             .tab_width(2)
             .auto_close_pairs(true)
             .height(318.0)
