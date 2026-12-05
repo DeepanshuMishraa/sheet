@@ -12,6 +12,8 @@ cargo run -p sheet-server --bin sheet-mcp            # the MCP server alone, for
 cargo run -p sheet-server --bin sheet-mcp -- --stdio # MCP over stdio, for clients that spawn it
 ```
 
+From the extracted Linux release, run `./Sheet/install-desktop.sh` to add Sheet and its icon to your app menu.
+
 Headless (Rune's tooling, debug builds):
 
 ```sh

@@ -24,6 +24,9 @@ sheet-server = { workspace = true }
 serde_json = { workspace = true }
 rune-fx = { workspace = true }
 
+[build-dependencies]
+embed-resource = "3"
+
 [features]
 # Rune's headless tooling (--snap, --script, --trace) in release builds, for profiling.
 tooling = ["rune/tooling"]

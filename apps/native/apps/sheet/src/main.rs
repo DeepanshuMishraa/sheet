@@ -1010,7 +1010,31 @@ fn scene_toast_dark(s: &mut App) {
     s.theme_choice = ThemeChoice::Dark;
 }
 
+#[cfg(target_os = "macos")]
+fn set_unbundled_app_icon() {
+    let bundled = std::env::current_exe().is_ok_and(|exe| {
+        exe.ancestors().nth(2).is_some_and(|contents| {
+            contents.ends_with("Contents") && contents.join("Info.plist").is_file()
+        })
+    });
+    // A .app provides its icon to macOS. Cargo runs the bare executable.
+    if !bundled
+        && let Err(error) = rune::set_app_icon(include_bytes!("../icons/icon.icns").to_vec())
+    {
+        eprintln!("Could not load the Sheet app icon: {error}");
+    }
+}
+
 fn main() {
+    #[cfg(target_os = "macos")]
+    set_unbundled_app_icon();
+    #[cfg(target_os = "windows")]
+    rune::set_app_icon_resource(1); // Resource ID in icons/sheet.rc.
+    #[cfg(target_os = "linux")]
+    if let Err(error) = rune::set_app_icon(include_bytes!("../icons/linux/256.png").to_vec()) {
+        eprintln!("Could not load the Sheet app icon: {error}");
+    }
+
     let spec = AppSpec::<App> {
         scenes: &[("editor", scene_editor), ("inspector", scene_inspector), ("inspector-text", scene_inspector_text), ("layers", scene_layers), ("layers-light", scene_layers_light),("layers-dark", scene_layers_dark), ("motion", scene_motion),("component", scene_component), ("panels", scene_panels), ("toast", scene_toast), ("toast-dark", scene_toast_dark), ("dark", scene_dark), ("settings", scene_settings), ("palette", scene_palette), ("palette-dark", scene_palette_dark), ("home-collapsed", scene_home_collapsed), ("settings-dark", scene_settings_dark), ("svg", scene_svg), ("svg-dark", scene_svg_dark)],
         min_size: Some((960.0, 620.0)),
@@ -1037,6 +1061,8 @@ fn main() {
         .on_key_capture(on_key_capture)
         // The window's vibrancy, the Liquid Glass islands and the titlebar capsules.
         .max_native_materials(12);
+    #[cfg(target_os = "linux")]
+    let app = app.app_id("design.sheet");
     // On macOS, chrome over Sheet's own content is liquid glass drawn in the window.
     let app = if lens::ON { app.compositor(lens::GlassCompositor::default()) } else { app };
     app.run();

@@ -34,6 +34,16 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+# Modern macOS masks the layered icon itself. Older systems use icon.icns.
+xcode_major="$(xcodebuild -version 2>/dev/null | sed -n 's/^Xcode \([0-9][0-9]*\).*/\1/p' || true)"
+if (( ${xcode_major:-0} >= 26 )); then
+  xcrun actool "$here/apps/sheet/icons/AppIcon.icon" \
+    --compile "$app/Contents/Resources" --app-icon AppIcon --platform macosx \
+    --target-device mac --minimum-deployment-target 13.0 \
+    --output-partial-info-plist "$out/icon-info.plist" --output-format human-readable-text
+  /usr/libexec/PlistBuddy -c 'Add :CFBundleIconName string AppIcon' "$app/Contents/Info.plist"
+  rm "$out/icon-info.plist"
+fi
 # Ad-hoc signed, not notarized.
 codesign --force --deep --sign - "$app"
 hdiutil create -volname Sheet -srcfolder "$app" -ov -format UDZO "$out/Sheet-macos-arm64.dmg"

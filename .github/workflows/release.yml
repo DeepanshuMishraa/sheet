@@ -98,6 +98,8 @@ jobs:
               mkdir -p dist/Sheet
               cp apps/native/target/release/sheet apps/native/target/release/sheet-mcp dist/Sheet/
               cp apps/native/apps/sheet/icons/icon.png dist/Sheet/sheet.png
+              cp -R apps/native/apps/sheet/icons/linux dist/Sheet/icons
+              install -m755 apps/native/scripts/install-linux-desktop.sh dist/Sheet/install-desktop.sh
               cp apps/native/crates/sheet-shaders/data/LICENSE-paper-shaders dist/Sheet/
               tar -C dist -czf Sheet-linux-x64.tar.gz Sheet
               echo "file=Sheet-linux-x64.tar.gz" >> "$GITHUB_OUTPUT" ;;
