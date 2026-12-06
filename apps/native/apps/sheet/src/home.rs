@@ -1,17 +1,17 @@
-//! The design browser: every file as a tile with a drawn thumbnail, plus search and archive.
+//! The design browser: one calm grid of designs, led by a blank canvas to start the next one.
+//! A tile lifts toward the pointer; deleting is immediate and undoable for a few seconds.
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-use rune::{Cx, El, ScrollSpec, col, el, row};
+use rune::{Color, Cx, El, ScrollSpec, Shadow, col, el, row};
 use sheet_db::{DesignSummary, Listing};
 
-use crate::widgets::Felt;
 use crate::App;
 use crate::menu::{Anchor, Item, Menu};
-use crate::theme::{Theme, ty};
-use crate::theme::mo;
-use crate::widgets::{card, chip_shell, chrome_glass, empty, icon_button, label, primary, primary_icon, theme_toggle, vibrant};
+use crate::theme::{Theme, mo, ty};
+use crate::widgets::{Felt, card, chip_shell, chrome_glass, icon_button, kbd, label, theme_toggle, vibrant};
 
 /// A file's thumbnail, drawn once into an image: one element per tile instead of the
 /// design's thousands, so the file list commits, lays out and scrolls cheaply.
@@ -30,44 +30,105 @@ pub struct Thumb {
     pub preview: Option<Rc<Preview>>,
 }
 
+/// A design deleted from the grid but still recoverable: the database holds it archived until
+/// the undo window closes, another design is deleted, or the notice is dismissed.
+pub struct PendingDelete {
+    pub id: String,
+    pub name: String,
+    pub since: Instant,
+}
+
+/// How long a deleted design can be brought back.
+pub const UNDO_WINDOW: Duration = Duration::from_secs(6);
+
 /// The thumbnail box in a tile, in points, and its margin around the page.
 const THUMB: (f32, f32) = (384.0, 248.0);
 const THUMB_PAD: f32 = 12.0;
-/// The file list's widest measure and its side margin inside the card.
+/// The grid's widest measure and its side margin inside the card.
 const MAX_W: f32 = 1240.0;
-const PAD_X: f32 = 40.0;
-/// The sidebar's width, and the space between and around the islands.
-const SIDEBAR_W: f32 = 220.0;
+const PAD_X: f32 = 48.0;
 const GUTTER: f32 = 10.0;
+/// Space between tiles, and the narrowest a column gets.
+const GAP: f32 = 28.0;
+const MIN_COL: f32 = 220.0;
+const RADIUS: f32 = 14.0;
 
 pub struct Home {
-    pub listing: Listing,
     pub designs: Vec<DesignSummary>,
     /// Thumbnails by design id.
     pub previews: HashMap<String, Thumb>,
     pub error: Option<String>,
     pub images: sheet_render::Images,
     pub player: sheet_shaders::Player,
+    /// The tile under the pointer (`tile/<id>` or `home/new`), which lifts.
+    pub hovered: Option<String>,
+    pub pending_delete: Option<PendingDelete>,
 }
 
 impl Home {
     pub fn new(images: sheet_render::Images, player: sheet_shaders::Player) -> Home {
-        Home { listing: Listing::Active, designs: Vec::new(), previews: HashMap::new(), error: None, images, player }
+        Home { designs: Vec::new(), previews: HashMap::new(), error: None, images, player, hovered: None, pending_delete: None }
     }
 
     /// Lists the files again and drops previews that are out of date. The previews themselves
     /// are built by [`Home::build_previews`] a few per frame, so the window shows at once.
     pub fn refresh(&mut self, db: &sheet_db::Db) {
-        match db.list(self.listing) {
+        match db.list(Listing::Active) {
             Ok(list) => {
                 self.designs = list;
                 self.error = None;
             }
-            Err(e) => self.error = Some(e.to_string()),
+            Err(e) => self.error = Some(format!("Your designs could not be listed: {e}. Nothing was changed; reopen Sheet to try again.")),
         }
-        // Keep both listings' thumbnails until their design changes or is permanently deleted.
+        // Keep thumbnails until their design changes or is permanently deleted, so an undone
+        // delete shows its tile again at once.
         if !self.previews.is_empty() && let Ok(revisions) = db.design_revisions() {
             self.previews.retain(|id, thumb| revisions.get(id) == Some(&thumb.revision));
+        }
+    }
+
+    /// Takes design `id` off the grid, recoverable with [`Home::undo_delete`] for
+    /// [`UNDO_WINDOW`]. A design still waiting from an earlier delete is removed for good first.
+    pub fn delete(&mut self, db: &sheet_db::Db, id: &str) -> Result<(), sheet_db::DbError> {
+        self.purge(db)?;
+        let name = self.designs.iter().find(|d| d.id == id).map_or_else(|| "Untitled".to_owned(), |d| d.name.clone());
+        db.set_archived(id, true)?;
+        self.pending_delete = Some(PendingDelete { id: id.to_owned(), name, since: Instant::now() });
+        Ok(())
+    }
+
+    /// Brings the last deleted design back. Returns whether there was one.
+    pub fn undo_delete(&mut self, db: &sheet_db::Db) -> Result<bool, sheet_db::DbError> {
+        let Some(p) = self.pending_delete.take() else { return Ok(false) };
+        if let Err(e) = db.set_archived(&p.id, false) {
+            self.pending_delete = Some(p);
+            return Err(e);
+        }
+        Ok(true)
+    }
+
+    /// Removes the design waiting on undo for good, if any.
+    pub fn purge(&mut self, db: &sheet_db::Db) -> Result<(), sheet_db::DbError> {
+        if let Some(p) = &self.pending_delete {
+            db.delete(&p.id)?;
+            self.pending_delete = None;
+        }
+        Ok(())
+    }
+
+    /// Purges the pending delete once its undo window has passed at `now`. Returns whether
+    /// anything changed on screen.
+    pub fn purge_expired(&mut self, db: &sheet_db::Db, now: Instant) -> bool {
+        match &self.pending_delete {
+            Some(p) if now.duration_since(p.since) >= UNDO_WINDOW => {
+                let name = p.name.clone();
+                if let Err(e) = self.purge(db) {
+                    self.pending_delete = None;
+                    self.error = Some(format!("\u{201c}{name}\u{201d} could not be removed for good: {e}. It stays hidden from your designs; delete it again later."));
+                }
+                true
+            }
+            _ => false,
         }
     }
 
@@ -80,8 +141,8 @@ impl Home {
     /// Draws missing (then image-stale) thumbnails, newest first, for about `budget` of wall
     /// time (at least one). Returns whether any was drawn; a stale one stays up until its
     /// replacement is ready, and a file that can't be read shows an empty tile.
-    pub fn build_previews(&mut self, db: &sheet_db::Db, budget: std::time::Duration) -> bool {
-        let start = std::time::Instant::now();
+    pub fn build_previews(&mut self, db: &sheet_db::Db, budget: Duration) -> bool {
+        let start = Instant::now();
         let generation = self.images.generation();
         let mut todo: Vec<(bool, String, i64)> = self
             .designs
@@ -121,34 +182,34 @@ impl Home {
     }
 }
 
+/// How long ago `ms` was, in the fewest words: "just now", "5m ago", "3w ago".
 fn ago(ms: i64) -> String {
     let secs = ((sheet_db::now_ms() - ms) / 1000).max(0);
+    const DAY: i64 = 86_400;
     match secs {
-        0..=59 => "Just now".into(),
+        0..=59 => "just now".into(),
         60..=3599 => format!("{}m ago", secs / 60),
         3600..=86_399 => format!("{}h ago", secs / 3600),
-        _ => format!("{}d ago", secs / 86_400),
+        _ if secs < 7 * DAY => format!("{}d ago", secs / DAY),
+        _ if secs < 30 * DAY => format!("{}w ago", secs / (7 * DAY)),
+        _ if secs < 365 * DAY => format!("{}mo ago", secs / (30 * DAY)),
+        _ => format!("{}y ago", secs / (365 * DAY)),
     }
 }
 
 fn preview(t: &Theme, p: &Preview) -> El {
     match p {
-        Preview::Empty => el().w_full().h_full().center().child(label("Empty", ty::XS, t.muted_fg)),
+        Preview::Empty => el().w_full().h_full().center().child(label("Nothing drawn yet", ty::XS, t.muted_fg)),
         Preview::Image(px) => el().w_full().h_full().pixels(px),
     }
 }
 
-fn file_menu(anchor: Anchor, id: String, archived: bool) -> Menu {
-    let menu = Menu::new(anchor, move |s: &mut App, action, _| s.file_action(&id, action));
-    if archived {
-        menu.item(Item::new("restore", "Restore").icon("history")).separator().item(Item::new("delete", "Delete forever").icon("trash").destructive())
-    } else {
-        menu.item(Item::new("open", "Open").icon("file"))
-            .item(Item::new("duplicate", "Duplicate").icon("copy"))
-            .separator()
-            .item(Item::new("archive", "Archive").icon("archive"))
-            .item(Item::new("delete-confirm", "Delete…").icon("trash").destructive())
-    }
+fn file_menu(anchor: Anchor, id: String) -> Menu {
+    Menu::new(anchor, move |s: &mut App, action, _| s.file_action(&id, action))
+        .item(Item::new("open", "Open").icon("file"))
+        .item(Item::new("duplicate", "Duplicate").icon("copy"))
+        .separator()
+        .item(Item::new("delete", "Delete").icon("trash").destructive())
 }
 
 impl App {
@@ -156,229 +217,264 @@ impl App {
         match action {
             "open" => self.open(id),
             "duplicate" => self.duplicate(id),
-            "archive" => self.archive(id),
-            "restore" => self.restore(id),
-            "delete" => self.delete_forever(id),
-            "delete-confirm" => {
-                let name = match &self.screen {
-                    crate::Screen::Home(h) => h.designs.iter().find(|d| d.id == id).map(|d| d.name.clone()),
-                    crate::Screen::Editor(_) => None,
-                };
-                self.confirm_delete = Some((id.to_owned(), name.unwrap_or_else(|| "this design".into())));
-            }
+            "delete" => self.delete_design(id),
             _ => {}
         }
     }
 
-    fn open_file_menu(&mut self, id: String, archived: bool, anchor: Anchor) {
-        self.open_menu(file_menu(anchor, id, archived));
+    fn open_file_menu(&mut self, id: String, anchor: Anchor) {
+        self.open_menu(file_menu(anchor, id));
+    }
+
+    /// Lifts the tile `key` under the pointer, and lowers it when the pointer leaves.
+    fn hover_tile(&mut self, key: &str, on: bool) {
+        if let crate::Screen::Home(h) = &mut self.screen {
+            if on {
+                h.hovered = Some(key.to_owned());
+            } else if h.hovered.as_deref() == Some(key) {
+                h.hovered = None;
+            }
+        }
     }
 }
 
-/// One file: its thumbnail in a rounded frame that fills its grid column, then its name and
-/// when it changed. The menu button shows on hover (or focus) and stays while its menu is
-/// open; a tile's frame darkens its edge under the pointer instead of filling behind it.
-fn tile(t: &Theme, d: &DesignSummary, p: Option<&Rc<Preview>>, archived: bool, menu_key: Option<&str>, order: usize) -> El {
-    let id_open = d.id.clone();
-    let id_menu = d.id.clone();
-    let id_more = d.id.clone();
+/// The frame a tile's picture sits in. It rises a few points toward the pointer with a deeper
+/// shadow under it, as a card picked up off a table.
+fn frame(t: &Theme, lifted: bool) -> El {
+    let (edge, edge_hover) = if t.dark { (Color::WHITE.alpha(0.07), Color::WHITE.alpha(0.16)) } else { (Color::BLACK.alpha(0.07), Color::BLACK.alpha(0.13)) };
+    let depth = if t.dark { 0.5 } else { 0.14 };
+    let shadow = if lifted {
+        Shadow { x: 0.0, y: 14.0, blur: 28.0, spread: -10.0, color: Color::BLACK.alpha(depth), inset: false }
+    } else {
+        Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: Color::BLACK.alpha(depth * 0.25), inset: false }
+    };
+    el().w_full().aspect_ratio(THUMB.0 / THUMB.1).radius(RADIUS).continuous_corners().clip_rounded(RADIUS)
+        .border(1.0, edge).hover_border(edge_hover)
+        .box_shadow(shadow)
+        .offset(0.0, if lifted { -3.0 } else { 0.0 }).offset_motion(mo::LIFT)
+        .motion(mo::HOVER)
+}
+
+/// Fades a tile in a beat after the one before it, so the grid settles in reading order.
+fn arrive(e: El, order: usize) -> El {
+    e.transition(rune::Transition::offset(0.0, 8.0).combined(rune::Transition::opacity()))
+        .transition_motion(mo::ENTER, mo::EXIT)
+        .enter_delay(order.min(12) as f32 * 0.03)
+}
+
+/// The first tile: a blank canvas. Its plus turns a quarter on hover, a small promise that
+/// something starts here.
+fn new_tile(t: &Theme, hovered: bool) -> El {
+    const KEY: &str = "home/new";
+    let well = if t.dark { Color::WHITE.alpha(if hovered { 0.05 } else { 0.03 }) } else { Color::BLACK.alpha(if hovered { 0.035 } else { 0.022 }) };
+    let plus = chip_shell(t, el().size(44.0, 44.0).radius(22.0).center())
+        .scale(if hovered { 1.08 } else { 1.0 }).scale_motion(mo::LIFT)
+        .rotate(if hovered { std::f32::consts::FRAC_PI_2 } else { 0.0 }).rotate_motion(mo::LIFT)
+        .child(crate::icons::icon("plus", 18.0, t.ink));
+    arrive(
+        col().key(KEY).w_full().min_w(0.0).gap(12.0)
+            .hover_group_pointer()
+            .focusable(true).label("New design")
+            .felt().press_scale(0.985).motion(mo::HOVER)
+            .on_hover_change(|s: &mut App, on: bool, _tx: &mut rune::Tx| s.hover_tile(KEY, on))
+            .on_press_tx(|s: &mut App, tx: &mut rune::Tx| {
+                s.create();
+                crate::tabs::reveal_active(s, tx);
+            })
+            .child(frame(t, hovered).fill(well).center()
+                // The one hover in Sheet you can feel: a tick as the pointer enters the card.
+                .on_hover_change_any(|on: bool, tx: &mut rune::Tx| {
+                    if on {
+                        crate::widgets::tick(tx);
+                    }
+                })
+                .child(plus))
+            .child(
+                row().w_full().pl(2.0).gap(6.0).items_center()
+                    .child(col().grow(1.0).min_w(0.0).gap(2.0)
+                        .child(label("New design", ty::MEDIUM, t.ink))
+                        .child(label("Blank canvas", ty::XS, t.muted_fg)))
+                    .child(kbd(t, "⌘N").group_opacity(0.0, 1.0).motion(mo::HOVER)),
+            ),
+        0,
+    )
+}
+
+/// One design: its picture, which lifts and leans in a little under the pointer, then its name
+/// and when it last changed. The menu button shows on hover (or focus) and stays while its
+/// menu is open.
+fn tile(t: &Theme, d: &DesignSummary, p: Option<&Rc<Preview>>, hovered: bool, menu_key: Option<&str>, order: usize) -> El {
+    let key = format!("tile/{}", d.id);
+    let (id_open, id_menu, id_more, hover_key) = (d.id.clone(), d.id.clone(), d.id.clone(), key.clone());
     let more_key = format!("more/{}", d.id);
-    let thumb = match p {
+    let menu_open = menu_key == Some(more_key.as_str());
+    let lifted = hovered || menu_open;
+    let picture = match p {
         Some(p) => preview(t, p),
         None => el().w_full().h_full(),
-    };
-    let menu_open = menu_key == Some(more_key.as_str());
-    let more = el().key(more_key.clone()).size(24.0, 24.0).radius(7.0).center().hover(t.hover).focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER)
-        .fill(if menu_open { t.hover } else { rune::Color::TRANSPARENT })
+    }
+    // Inside the frame's clip, so the zoom stays within the rounded corners.
+    .scale(if lifted { 1.025 } else { 1.0 }).scale_motion(mo::LEAN);
+    let more = el().key(more_key.clone()).size(26.0, 26.0).radius(8.0).center().hover(t.hover).focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER)
+        .fill(if menu_open { t.hover } else { Color::TRANSPARENT })
         .group_opacity(if menu_open { 1.0 } else { 0.0 }, 1.0)
         .label("More")
         .help("More")
         .child(crate::icons::icon("more", 15.0, t.muted_fg))
-        .on_press(move |s: &mut App| s.open_file_menu(id_more.clone(), archived, Anchor::Key(more_key.clone())));
-    let (edge, edge_hover) = if t.dark { (rune::Color::WHITE.alpha(0.07), rune::Color::WHITE.alpha(0.18)) } else { (rune::Color::BLACK.alpha(0.07), rune::Color::BLACK.alpha(0.16)) };
-    col()
-        .key(format!("tile/{}", d.id))
-        .w_full()
-        .min_w(0.0)
-        .gap(10.0)
-        .hover_group_pointer()
-        .focusable(true)
-        .label(d.name.clone())
-        .felt().press_scale(0.985)
-        .motion(mo::HOVER)
-        .transition(rune::Transition::offset(0.0, 6.0).combined(rune::Transition::opacity()))
-        .transition_motion(mo::ENTER, mo::EXIT)
-        .enter_delay(order.min(12) as f32 * 0.025)
-        .on_press(move |s: &mut App| {
-            if !archived {
-                s.open(&id_open);
-            }
-        })
-        .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut rune::Tx| s.open_file_menu(id_menu.clone(), archived, p.into()))
-        .child(
-            el().w_full().aspect_ratio(THUMB.0 / THUMB.1).radius(12.0).continuous_corners().clip_rounded(12.0).fill(t.canvas)
-                .border(1.0, edge).hover_border(edge_hover).motion(mo::HOVER)
-                .child(thumb),
-        )
-        .child(
-            row().w_full().pl(2.0).gap(6.0).items_center()
-                .child(col().grow(1.0).min_w(0.0).gap(1.0)
-                    .child(label(d.name.clone(), ty::MEDIUM, t.ink).truncate())
-                    .child(label(format!("{} · {} layers", ago(d.updated_at), d.node_count), ty::XS, t.muted_fg).truncate()))
-                .child(more),
-        )
+        .on_press(move |s: &mut App| s.open_file_menu(id_more.clone(), Anchor::Key(more_key.clone())));
+    arrive(
+        col().key(key).w_full().min_w(0.0).gap(12.0)
+            .hover_group_pointer()
+            .focusable(true).label(d.name.clone())
+            .felt().press_scale(0.985).motion(mo::HOVER)
+            .on_hover_change(move |s: &mut App, on: bool, _tx: &mut rune::Tx| s.hover_tile(&hover_key, on))
+            .on_press(move |s: &mut App| s.open(&id_open))
+            .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut rune::Tx| s.open_file_menu(id_menu.clone(), p.into()))
+            .child(frame(t, lifted).fill(t.canvas).child(picture))
+            .child(
+                row().w_full().pl(2.0).gap(6.0).items_center()
+                    .child(col().grow(1.0).min_w(0.0).gap(2.0)
+                        .child(label(d.name.clone(), ty::MEDIUM, t.ink).truncate())
+                        .child(label(format!("Edited {}", ago(d.updated_at)), ty::XS, t.muted_fg).truncate()))
+                    .child(more),
+            ),
+        order,
+    )
+}
+
+/// What the header says under its title: how much is here and how fresh it is, or an
+/// invitation when nothing is.
+fn summary(designs: &[DesignSummary]) -> String {
+    match designs {
+        [] => "Nothing here yet. Start with a blank canvas, or ask your agent to make something.".into(),
+        [d] => format!("1 design \u{b7} edited {}", ago(d.updated_at)),
+        [d, ..] => format!("{} designs \u{b7} last edited {}", designs.len(), ago(d.updated_at)),
+    }
 }
 
 pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
     let t = &s.theme(cx);
     s.view_theme.set(*t);
     let leading = cx.chrome_insets().leading;
-    let shown: Vec<&DesignSummary> = home.designs.iter().collect();
-    let archived = home.listing == Listing::Archived;
+    let (window_w, _) = cx.window_size();
 
-    // Search opens the ⌘K palette: a glass capsule in the titlebar.
+    // Search opens the ⌘K palette: a glass capsule on the window's centre line.
+    const SEARCH_W: f32 = 340.0;
     let search = chrome_glass(t, row().key("search").w(SEARCH_W).h(30.0).pl(10.0).pr(6.0).radius(10.0).continuous_corners().items_center().gap(8.0))
-        .hover(t.hover).focusable(true).felt().motion(mo::HOVER).label("Search files")
+        .hover(t.hover).focusable(true).felt().motion(mo::HOVER).label("Search designs")
         .child(crate::icons::icon("search", 14.0, t.muted_fg))
-        .child(label("Search files", ty::SM, t.muted_fg).grow(1.0))
-        .child(crate::widgets::kbd(t, "⌘K"))
+        .child(label("Search designs", ty::SM, t.muted_fg).grow(1.0))
+        .child(kbd(t, "⌘K"))
         .on_press_tx(|s: &mut App, tx: &mut rune::Tx| s.open_palette(tx));
-    let sidebar = sidebar(t, archived, shown.len());
-    // Left, centre and right groups share the bar's width in thirds, so search sits at the
-    // window's true centre whatever the sides hold.
     let tools = chrome_glass(t, row().h(32.0).px(2.0).gap(0.0).radius(10.0).continuous_corners().items_center())
         .child(theme_toggle(t, "theme"))
         .child(icon_button(t, "settings", "settings", "Settings  ⌘,").on_press(|s: &mut App| s.open_settings()));
-    // Search sits on the window's centre line (not the centre of what the traffic lights
-    // leave), with the tabs and the actions either side of it.
-    const SEARCH_W: f32 = 340.0;
-    // Beside the traffic lights, as Finder and Mail place theirs: hides or shows the sidebar.
-    let open = s.home_sidebar_open;
-    let sidebar_toggle = icon_button(t, "home/sidebar", "sidebar", if open { "Hide sidebar" } else { "Show sidebar" })
-        .continuous_corners()
-        .on_press(|s: &mut App| s.home_sidebar_open = !s.home_sidebar_open);
-    let sidebar_toggle = if open { chrome_glass(t, sidebar_toggle) } else { sidebar_toggle };
-    let (window_w, _) = cx.window_size();
     let bar = row().w_full().h(52.0).pl(leading.max(12.0) + 14.0).pr(12.0).items_center().gap(10.0).window_drag()
         .child(search.absolute(((window_w - SEARCH_W) / 2.0).round(), 11.0))
-        .child(row().grow(1.0).min_w(0.0).items_center().gap(8.0).child(sidebar_toggle).children((!open).then(|| icon_button(t, "home/new", "plus", "New design").continuous_corners().on_press(|s: &mut App| s.create()))).child(crate::tabs::strip(t, s)))
+        .child(row().grow(1.0).min_w(0.0).items_center().child(crate::tabs::strip(t, s)))
         .child(el().w(SEARCH_W + 20.0))
-        .child(row().grow(1.0).min_w(0.0).gap(8.0).items_center().justify_end().child(tools));
+        .child(row().grow(1.0).min_w(0.0).items_center().justify_end().child(tools));
 
     let menu_key = match s.menu.as_ref().map(|m| &m.anchor) {
         Some(Anchor::Key(k)) => Some(k.as_str()),
         _ => None,
     };
-    // As many columns as fit at 220 points or more; they share the width, so the grid's
-    // right edge lines up with the header's.
-    const GAP: f32 = 24.0;
-    let side_w = if s.home_sidebar_open { SIDEBAR_W + GUTTER } else { 0.0 };
-    let content_w = (window_w - side_w - 2.0 * GUTTER).min(MAX_W) - 2.0 * PAD_X;
-    let columns = (((content_w + GAP) / (220.0 + GAP)).floor() as usize).clamp(1, 6);
-    let mut grid = col().w_full().grid_columns(&vec![rune::GridTrack::new(0.0, 1.0); columns]).gap(GAP).animated_changes();
-    for (order, d) in shown.iter().enumerate() {
-        grid = grid.child(tile(t, d, home.previews.get(&d.id).and_then(|t| t.preview.as_ref()), archived, menu_key, order));
+    // As many columns as fit; they share the width, so the grid's edges line up with the header.
+    let content_w = (window_w - 2.0 * GUTTER).min(MAX_W) - 2.0 * PAD_X;
+    let columns = (((content_w + GAP) / (MIN_COL + GAP)).floor() as usize).clamp(1, 6);
+    let hovered = home.hovered.as_deref();
+    let mut grid = col().w_full().grid_columns(&vec![rune::GridTrack::new(0.0, 1.0); columns]).gaps(GAP + 8.0, GAP).animated_changes()
+        .child(new_tile(t, hovered == Some("home/new")));
+    for (order, d) in home.designs.iter().enumerate() {
+        let lifted = hovered.is_some_and(|k| k.strip_prefix("tile/") == Some(d.id.as_str()));
+        grid = grid.child(tile(t, d, home.previews.get(&d.id).and_then(|t| t.preview.as_ref()), lifted, menu_key, order + 1));
     }
-    let body = if shown.is_empty() {
-        if archived {
-            empty(t, "Nothing archived", "Files you archive wait here until you restore them or delete them for good.", None)
-        } else {
-            empty(t, "Design with your agent, or by hand", "Start a design here, or connect an agent in Settings › Agents and ask it to make one.", Some(primary(t, "new-empty", "New design").on_press(|s: &mut App| s.create())))
-        }
-    } else {
-        grid
-    };
 
-    let mut main = col().w_full().max_w(MAX_W).px(PAD_X).pt(36.0).pb(56.0).self_center();
+    let mut main = col().w_full().max_w(MAX_W).px(PAD_X).pt(44.0).pb(72.0).self_center();
     if let Some(err) = &home.error {
-        main = main.child(row().w_full().mb(16.0).px(12.0).py(8.0).radius(8.0).fill(t.destructive.alpha(0.1))
-            .child(label(format!("Your files could not be listed: {err} Nothing was changed."), ty::SM, t.destructive)));
+        main = main.child(row().w_full().mb(20.0).px(12.0).py(8.0).radius(10.0).continuous_corners().fill(t.destructive.alpha(0.1))
+            .child(label(err.clone(), ty::SM, t.destructive).wrap().grow(1.0).min_w(0.0)));
     }
-    let count = match shown.len() {
-        1 => "1 design".to_owned(),
-        n => format!("{n} designs"),
-    };
     main = main
-        .child(col().w_full().gap(4.0).pb(24.0)
-            .child(label(if archived { "Archived" } else { "Recent" }, ty::HEADING, t.ink))
-            .child(label(count, ty::SM, t.muted_fg)))
-        .child(body);
+        .child(col().w_full().gap(6.0).pb(32.0)
+            .child(label("Designs", ty::HEADING, t.ink))
+            .child(label(summary(&home.designs), ty::SM, t.muted_fg).wrap()))
+        .child(grid);
 
-    // The sidebar sits straight on the window's vibrancy, beside the solid card of files.
-    let content = card(t, col().grow(1.0).min_w(0.0).h_full().min_h(0.0)).child(col().key("home/scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(main));
-    let mut root = col().w_full().h_full().child(bar).child(row().w_full().grow(1.0).min_h(0.0).px(GUTTER).pb(GUTTER).gap(GUTTER).children(s.home_sidebar_open.then_some(sidebar)).child(content));
-    if let Some((id, name)) = &s.confirm_delete {
-        root = root.child(confirm_delete(t, id, name));
-    }
+    // The undo notice rises from the bottom of the card while a delete can still be taken back.
+    let notice = home.pending_delete.as_ref().map(|p| {
+        let undo = crate::widgets::ghost(t, "home/undo", "Undo").on_press(|s: &mut App| s.undo_delete());
+        crate::widgets::toast_with(t, "home/deleted", &format!("Deleted \u{201c}{}\u{201d}", p.name), crate::widgets::Notice::Info, Some(undo), |s: &mut App| s.dismiss_delete())
+    });
+    let content = card(t, col().grow(1.0).min_w(0.0).h_full().min_h(0.0))
+        .child(col().key("home/scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(main))
+        .child(col().pin(Some(0.0), None, Some(0.0), Some(20.0)).px(16.0).items_center().child(notice.unwrap_or_else(el)));
+    let root = col().w_full().h_full().child(bar).child(row().w_full().grow(1.0).min_h(0.0).px(GUTTER).pb(GUTTER).child(content));
     vibrant(t, root)
-}
-
-/// The file browser's sidebar, flat on the vibrancy: the one action that starts work, then the
-/// two listings as rows. The row on screen sits on a glass chip.
-fn sidebar(t: &Theme, archived: bool, count: usize) -> El {
-    let row_for = |key: &str, glyph: &'static str, name: &str, on: bool, listing: Listing| {
-        let item = row().key(key.to_owned()).w_full().h(30.0).px(10.0).gap(10.0).radius(9.0).continuous_corners().items_center().focusable(true).label(name.to_owned());
-        let item = if on { chip_shell(t, item) } else { item.hover(t.hover).felt().press_scale(mo::PRESS).motion(mo::HOVER) };
-        item.child(crate::icons::icon(glyph, 15.0, if on { t.ink } else { t.muted_fg }))
-            .child(label(name.to_owned(), if on { ty::MEDIUM } else { ty::SM }, if on { t.ink } else { t.muted_fg }).grow(1.0))
-            .child(if on { label(format!("{count}"), ty::MONO_XS, t.muted_fg) } else { el() })
-            .on_press(move |s: &mut App| {
-                if !on {
-                    s.show_listing(listing);
-                }
-            })
-    };
-    let new = primary_icon(t, "new", "plus", "New design").w_full().on_press(|s: &mut App| s.create());
-    col().w(SIDEBAR_W).h_full().px(6.0).pt(4.0).gap(2.0)
-        .child(new)
-        .child(label("Library", ty::LABEL, t.muted_fg).px(10.0).pt(18.0).pb(6.0))
-        .child(row_for("home/recent", "history", "Recent", !archived, Listing::Active))
-        .child(row_for("home/archived", "archive", "Archived", archived, Listing::Archived))
-}
-
-/// Delete's confirmation: it cannot be undone, so it says so and asks once.
-fn confirm_delete(t: &Theme, id: &str, name: &str) -> El {
-    let id = id.to_owned();
-    let panel = col().w(380.0).padding(20.0).gap(10.0)
-        .child(row().gap(10.0).items_center()
-            .child(el().size(32.0, 32.0).radius(9.0).center().fill(t.destructive.alpha(0.12)).child(crate::icons::icon("trash", 16.0, t.destructive)))
-            .child(label(format!("Delete \u{201c}{name}\u{201d}?"), ty::MEDIUM, t.ink).truncate().grow(1.0).min_w(0.0)))
-        .child(label("The design, its branches, commits and comments are removed from this Mac for good. This cannot be undone. Archive it instead to keep a way back.", ty::SM, t.muted_fg).wrap().w_full())
-        .child(row().w_full().gap(6.0).pt(6.0)
-            .child(el().grow(1.0))
-            .child(crate::widgets::ghost(t, "delete/cancel", "Cancel").on_press(|s: &mut App| s.confirm_delete = None))
-            .child(row().key("delete/confirm").h(28.0).px(12.0).radius(8.0).items_center().fill(t.destructive).hover(rune::Color::WHITE.alpha(0.1)).focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER)
-                .child(label("Delete", ty::MEDIUM, rune::Color::WHITE))
-                .on_press(move |s: &mut App| s.delete_design(&id))));
-    crate::widgets::modal(t, "delete", panel, |s: &mut App| s.confirm_delete = None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn home_with(db: &sheet_db::Db) -> Home {
+        let mut home = Home::new(sheet_render::Images::default(), sheet_shaders::Player::spawn());
+        home.refresh(db);
+        home
+    }
+
+    fn listed(home: &Home) -> Vec<&str> {
+        home.designs.iter().map(|d| d.name.as_str()).collect()
+    }
+
     #[test]
-    fn switching_listings_keeps_thumbnails_until_a_design_changes() {
+    fn a_deleted_design_comes_back_on_undo() {
+        let Ok(db) = sheet_db::Db::in_memory() else { panic!("db") };
+        let Ok(a) = db.create("A") else { panic!("create") };
+        let mut home = home_with(&db);
+        assert!(home.delete(&db, &a.id).is_ok());
+        home.refresh(&db);
+        assert!(listed(&home).is_empty(), "the tile leaves at once");
+        assert_eq!(home.pending_delete.as_ref().map(|p| p.name.as_str()), Some("A"));
+        assert!(matches!(home.undo_delete(&db), Ok(true)));
+        home.refresh(&db);
+        assert_eq!(listed(&home), ["A"]);
+        assert!(home.pending_delete.is_none());
+        assert!(matches!(home.undo_delete(&db), Ok(false)), "nothing left to undo");
+    }
+
+    #[test]
+    fn a_delete_becomes_permanent_after_the_undo_window_or_the_next_delete() {
         let Ok(db) = sheet_db::Db::in_memory() else { panic!("db") };
         let (Ok(a), Ok(b)) = (db.create("A"), db.create("B")) else { panic!("create") };
-        assert!(db.set_archived(&b.id, true).is_ok());
-        let mut home = Home::new(sheet_render::Images::default(), sheet_shaders::Player::spawn());
-        home.refresh(&db);
+        let mut home = home_with(&db);
+        assert!(home.delete(&db, &a.id).is_ok());
+        assert!(home.delete(&db, &b.id).is_ok());
+        assert!(db.get(&a.id).is_err(), "the earlier delete is purged by the next one");
+        let Some(since) = home.pending_delete.as_ref().map(|p| p.since) else { panic!("pending") };
+        assert!(!home.purge_expired(&db, since + Duration::from_secs(1)), "still undoable");
+        assert!(db.get(&b.id).is_ok());
+        assert!(home.purge_expired(&db, since + UNDO_WINDOW));
+        assert!(db.get(&b.id).is_err(), "gone for good once the window closes");
+        assert!(home.pending_delete.is_none() && home.error.is_none());
+    }
+
+    #[test]
+    fn thumbnails_stay_until_their_design_changes() {
+        let Ok(db) = sheet_db::Db::in_memory() else { panic!("db") };
+        let (Ok(a), Ok(b)) = (db.create("A"), db.create("B")) else { panic!("create") };
+        let mut home = home_with(&db);
         for d in [&a, &b] {
             let Ok(rec) = db.get(&d.id) else { panic!("get") };
             home.previews.insert(d.id.clone(), Thumb { revision: rec.summary.revision, images: home.images.generation(), preview: None });
         }
-        home.listing = Listing::Archived;
+        assert!(home.delete(&db, &b.id).is_ok() && matches!(home.undo_delete(&db), Ok(true)));
         home.refresh(&db);
-        assert!(!home.previews_pending());
-        home.listing = Listing::Active;
-        home.refresh(&db);
-        assert!(!home.previews_pending());
+        assert!(!home.previews_pending(), "an undone delete keeps its thumbnail");
         let Ok(rec) = db.get(&a.id) else { panic!("get") };
         assert!(db.save(&a.id, &rec.document, rec.summary.revision).is_ok());
-        assert!(db.delete(&b.id).is_ok());
         home.refresh(&db);
         assert!(home.previews_pending());
-        assert!(home.previews.is_empty());
+        assert!(!home.previews.contains_key(&a.id));
     }
 }

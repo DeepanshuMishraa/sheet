@@ -20,7 +20,7 @@ use crate::motion::Motion;
 use crate::props::{Paint, ShadowLayer, dimension, replace_drop_shadow, shadow_parts};
 use crate::theme::{Theme, mo, ty};
 use crate::variables::Edit as VarEdit;
-use crate::widgets::{Seg, Slide, empty, field, field_input, floating, ghost, icon_button, kbd, label, primary, segmented, slider};
+use crate::widgets::{Seg, Slide, empty, field, field_input, ghost, icon_button, kbd, label, primary, segmented, slider, solid_sheet};
 
 /// What sits before a field's value: a letter (X, W), an icon, or nothing.
 #[derive(Clone, Copy)]
@@ -1402,7 +1402,7 @@ pub fn paint_picker(t: &Theme, picker: &PaintPicker) -> El {
             preview_picker(s, |picker| picker.alpha = (value * 100.0).round() as u8);
         }
     });
-    floating(t, col().key("paint-picker").w(240.0).padding(12.0).gap(10.0), 14.0)
+    solid_sheet(t, col().key("paint-picker").w(240.0).padding(12.0).gap(10.0), 14.0)
         .label("Colour picker")
         .child(color)
         .child(alpha)

@@ -10,7 +10,7 @@ use crate::widgets::Felt;
 use crate::App;
 use crate::icons::icon;
 use crate::theme::{Theme, mo, ty};
-use crate::widgets::{floating, label};
+use crate::widgets::{label, solid_sheet};
 
 /// What the menu hangs from.
 #[derive(Clone, Debug, PartialEq)]
@@ -142,10 +142,8 @@ pub fn view(t: &Theme, menu: &Menu) -> El {
             Entry::Item(item) => item_row(t, item, n, with_icons, menu.pick.clone()),
         });
     }
-    let panel = floating(t, col().key("menu/panel").min_w(200.0).max_w(300.0).clip_rounded(12.0), 12.0);
-    // Off macOS the panel frosts what it covers instead of wearing lens glass.
-    let panel = if crate::lens::ON { panel } else { panel.fill(if t.dark { t.float.alpha(0.86) } else { Color::WHITE.alpha(0.86) }).backdrop_blur(24.0) };
-    let panel = panel
+    // A plain solid surface on every platform, as the ⌘K palette: no lens glass or frost.
+    let panel = solid_sheet(t, col().key("menu/panel").min_w(200.0).max_w(300.0).clip_rounded(12.0), 12.0)
         .child(col().key("menu/scroll").w_full().shrink().min_h(0.0).max_h(440.0).scroll(rune::ScrollSpec::default()).child(list))
         .anchored_fit(anchor_key, Side::Bottom, Align::Start, 6.0)
         .animated_changes()

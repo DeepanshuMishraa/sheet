@@ -315,6 +315,10 @@ pub mod mo {
     /// Menus: quicker than a popover, so a pick never waits on the panel.
     pub const MENU_IN: Curve = Curve::tween(0.12, OUT);
     pub const MENU_OUT: Curve = Curve::tween(0.07, Easing::EASE_IN);
+    /// A file tile rising toward the pointer, and settling back.
+    pub const LIFT: Spring = Spring::new(0.3, 0.0);
+    /// A thumbnail leaning in under the pointer: slower than the lift, so it reads as depth.
+    pub const LEAN: Spring = Spring::new(0.55, 0.0);
     /// A pressed button's scale.
     pub const PRESS: f32 = 0.97;
 }

@@ -30,7 +30,7 @@ mod variables;
 mod widgets;
 
 use rune::{AppSpec, Cx, Drag, El, Key, KeyEvent, TextEdit, Tx, el};
-use sheet_db::{Db, Listing};
+use sheet_db::Db;
 
 use crate::editor::Editor;
 use crate::home::Home;
@@ -100,10 +100,6 @@ pub struct App {
     pub tab_order: Vec<String>,
     /// The ⌘K palette, while it is open.
     pub palette: Option<palette::Palette>,
-    /// A design waiting on Delete's confirmation: its id and name.
-    pub confirm_delete: Option<(String, String)>,
-    /// Whether the file browser shows its sidebar (New design, Recent, Archived).
-    pub home_sidebar_open: bool,
 }
 
 /// Asset bytes read from the database at `path`; each read opens its own connection, since
@@ -168,8 +164,6 @@ impl App {
             background: Vec::new(),
             tab_order: Vec::new(),
             palette: None,
-            confirm_delete: None,
-            home_sidebar_open: true,
         }
     }
 
@@ -232,13 +226,6 @@ impl App {
         if let (Ok(db), Screen::Home(h)) = (db, screen) {
             f(h, db);
         }
-    }
-
-    pub fn show_listing(&mut self, listing: Listing) {
-        self.with_home(|h, db| {
-            h.listing = listing;
-            h.refresh(db);
-        });
     }
 
     /// Shows design `id` in its tab: the one on screen, a tab behind it brought forward, or a
@@ -367,13 +354,40 @@ impl App {
         }
     }
 
-    /// Deletes design `id` for good, after the confirmation dialog: its tab closes first.
+    /// Takes design `id` off the file list at once, undoable for a few seconds (`home.rs`):
+    /// its tab closes first.
     pub fn delete_design(&mut self, id: &str) {
-        self.confirm_delete = None;
         if self.tab_order.iter().any(|t| t == id) {
             self.close_tab(id);
         }
-        self.home_action(|db| db.set_archived(id, true).and_then(|_| db.delete(id)));
+        self.with_home(|h, db| {
+            let result = h.delete(db, id);
+            h.refresh(db);
+            if let Err(e) = result {
+                h.error = Some(format!("This design could not be deleted: {e}. It is still in your designs; try again."));
+            }
+        });
+    }
+
+    /// Brings back the design deleted last, while its undo notice shows.
+    pub fn undo_delete(&mut self) {
+        self.with_home(|h, db| {
+            let result = h.undo_delete(db);
+            h.refresh(db);
+            if let Err(e) = result {
+                h.error = Some(format!("The deleted design could not be restored: {e}. It is kept until the notice closes; press Undo again."));
+            }
+        });
+    }
+
+    /// Closes the undo notice, removing its design for good.
+    pub fn dismiss_delete(&mut self) {
+        self.with_home(|h, db| {
+            if let Err(e) = h.purge(db) {
+                h.pending_delete = None;
+                h.error = Some(format!("The deleted design could not be removed for good: {e}. It stays hidden from your designs."));
+            }
+        });
     }
 
     fn home_action(&mut self, f: impl FnOnce(&Db) -> Result<(), sheet_db::DbError>) {
@@ -387,19 +401,6 @@ impl App {
 
     pub fn duplicate(&mut self, id: &str) {
         self.home_action(|db| db.duplicate(id).map(|_| ()));
-    }
-
-    pub fn archive(&mut self, id: &str) {
-        self.home_action(|db| db.set_archived(id, true));
-    }
-
-    pub fn restore(&mut self, id: &str) {
-        self.home_action(|db| db.set_archived(id, false));
-    }
-
-    /// The only hard delete, reachable from the Archived tab alone.
-    pub fn delete_forever(&mut self, id: &str) {
-        self.home_action(|db| db.delete(id));
     }
 
     pub fn canvas_drag(&mut self, d: &mut Drag, tx: &mut Tx) {
@@ -480,7 +481,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         Screen::Home(h) => {
             if due_home {
                 *last_home_poll = clock;
-                if let Ok(list) = db.list(h.listing) {
+                if let Ok(list) = db.list(sheet_db::Listing::Active) {
                     let same = list.len() == h.designs.len()
                         && list.iter().zip(&h.designs).all(|(a, b)| a.id == b.id && a.revision == b.revision && a.name == b.name);
                     if !same {
@@ -488,6 +489,12 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                         changed = true;
                     }
                 }
+            }
+            // A delete becomes permanent once its undo notice has been up long enough.
+            if let Some(p) = &h.pending_delete {
+                let left = home::UNDO_WINDOW.saturating_sub(p.since.elapsed());
+                tx.wake_after(left.max(std::time::Duration::from_millis(16)));
+                changed |= h.purge_expired(db, std::time::Instant::now());
             }
             // Thumbnails lay out a few per frame (about 8 ms of each), newest first.
             if h.previews_pending() {
@@ -538,8 +545,6 @@ fn navigation_haptics_fire_on_pointer_down() {
     rt.frame(0.0);
 
     let controls = [
-        "home/archived",
-        "home/recent",
         "settings",
         "settings/nav/Agents",
         "settings/close",
@@ -670,7 +675,7 @@ fn dragging_the_components_rule_resizes_the_panel_and_remembers_it() {
 /// a field or the canvas alike, as in a browser. ⌃⇥ and ⌃⇧⇥, or ⌘⇧] and ⌘⇧[, step through
 /// the tabs; ⌘1 to ⌘9 jump to one. Dialogs and menus keep their keys.
 fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.settings.is_some() || s.palette.is_some() || s.menu.is_some() || s.confirm_delete.is_some() || s.paint_picker.is_some() {
+    if s.settings.is_some() || s.palette.is_some() || s.menu.is_some() || s.paint_picker.is_some() {
         return false;
     }
     let taken = match ev.key {
@@ -724,12 +729,6 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return ev.key == Key::Escape;
     }
-    if s.confirm_delete.is_some() {
-        if ev.key == Key::Escape {
-            s.confirm_delete = None;
-        }
-        return ev.key == Key::Escape;
-    }
     // Text commands work on a selected text layer, and while typing into one on the canvas.
     if let Some(command) = text_keys::command_for(&ev.key, ev.mods.shift, ev.mods.alt)
         && (!in_field || tx.focused().is_some_and(|k| k == "canvas-text"))
@@ -751,6 +750,17 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Command(c) if c.eq_ignore_ascii_case(&'k') && s.settings.is_none() => {
             s.open_palette(tx);
+            return true;
+        }
+        // ⌘N starts a new design from anywhere.
+        Key::Command(c) if c.eq_ignore_ascii_case(&'n') && !ev.mods.shift && !ev.mods.alt && s.settings.is_none() && !in_field => {
+            s.create();
+            tabs::reveal_active(s, tx);
+            return true;
+        }
+        // ⌘Z on the file list takes back the last delete while its notice shows.
+        Key::Command(c) if c.eq_ignore_ascii_case(&'z') && !ev.mods.shift && matches!(&s.screen, Screen::Home(h) if h.pending_delete.is_some()) => {
+            s.undo_delete();
             return true;
         }
         // ⌘W closes the design tab on screen.
@@ -1019,8 +1029,18 @@ fn scene_settings_dark(s: &mut App) {
     s.open_settings();
 }
 
-fn scene_home_collapsed(s: &mut App) {
-    s.home_sidebar_open = false;
+fn scene_home_light(s: &mut App) {
+    s.theme_choice = ThemeChoice::Light;
+}
+
+/// The file list's Undo notice up and the second tile lifted as if under the pointer. The
+/// notice is only shown: nothing in the database is deleted.
+fn scene_home_undo(s: &mut App) {
+    s.theme_choice = ThemeChoice::Light;
+    if let Screen::Home(h) = &mut s.screen {
+        h.pending_delete = h.designs.first().map(|d| home::PendingDelete { id: d.id.clone(), name: d.name.clone(), since: std::time::Instant::now() });
+        h.hovered = h.designs.get(1).map(|d| format!("tile/{}", d.id));
+    }
 }
 
 fn scene_palette_dark(s: &mut App) {
@@ -1075,7 +1095,7 @@ fn main() {
     }
 
     let spec = AppSpec::<App> {
-        scenes: &[("editor", scene_editor), ("inspector", scene_inspector), ("inspector-text", scene_inspector_text), ("layers", scene_layers), ("layers-light", scene_layers_light),("layers-dark", scene_layers_dark), ("motion", scene_motion),("component", scene_component), ("panels", scene_panels), ("toast", scene_toast), ("toast-dark", scene_toast_dark), ("dark", scene_dark), ("settings", scene_settings), ("palette", scene_palette), ("palette-dark", scene_palette_dark), ("home-collapsed", scene_home_collapsed), ("settings-dark", scene_settings_dark), ("svg", scene_svg), ("svg-dark", scene_svg_dark)],
+        scenes: &[("editor", scene_editor), ("inspector", scene_inspector), ("inspector-text", scene_inspector_text), ("layers", scene_layers), ("layers-light", scene_layers_light),("layers-dark", scene_layers_dark), ("motion", scene_motion),("component", scene_component), ("panels", scene_panels), ("toast", scene_toast), ("toast-dark", scene_toast_dark), ("dark", scene_dark), ("settings", scene_settings), ("palette", scene_palette), ("palette-dark", scene_palette_dark), ("home-light", scene_home_light), ("home-undo", scene_home_undo), ("settings-dark", scene_settings_dark), ("svg", scene_svg), ("svg-dark", scene_svg_dark)],
         min_size: Some((960.0, 620.0)),
         on_key: Some(on_key),
         poll: Some(poll),

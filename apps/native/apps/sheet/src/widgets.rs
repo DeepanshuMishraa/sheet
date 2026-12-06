@@ -439,6 +439,11 @@ impl Notice {
 /// (one line when it fits, wrapping up to 420 points), a tinted mark, and a dismiss button
 /// that stays beside the text, never across the canvas.
 pub fn toast(t: &Theme, key: &str, message: &str, notice: Notice, close: impl Fn(&mut App) + 'static) -> El {
+    toast_with(t, key, message, notice, None, close)
+}
+
+/// A [`toast`] with an action (such as Undo) between the message and the dismiss button.
+pub fn toast_with(t: &Theme, key: &str, message: &str, notice: Notice, action: Option<El>, close: impl Fn(&mut App) + 'static) -> El {
     let (mark, tint) = match notice {
         Notice::Success => ("check", t.success),
         Notice::Info => ("info", t.ink),
@@ -487,6 +492,7 @@ pub fn toast(t: &Theme, key: &str, message: &str, notice: Notice, close: impl Fn
         .transition_motion(mo::ENTER, mo::EXIT)
         .child(badge)
         .child(label(message.to_owned(), ty::SM, t.ink).wrap().max_w(420.0).min_w(0.0).shrink().py(3.0))
+        .children(action)
         .child(close)
 }
 

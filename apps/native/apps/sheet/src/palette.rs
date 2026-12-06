@@ -103,40 +103,44 @@ impl App {
     }
 }
 
-fn hit_row(t: &Theme, hit: &Hit, n: usize, on: bool) -> El {
+/// The list's geometry, fixed so the one highlight can be placed under any row by arithmetic
+/// and glide there, instead of each row drawing (and blinking) a highlight of its own.
+const ROW: f32 = 34.0;
+const CAPTION: f32 = 28.0;
+const LIST_PAD: f32 = 6.0;
+
+/// Where row `n` starts in the list: its padding, the captions above it, the rows before it.
+fn row_top(n: usize, designs: usize) -> f32 {
+    let captions = usize::from(designs > 0) + usize::from(n >= designs);
+    LIST_PAD + captions as f32 * CAPTION + n as f32 * ROW
+}
+
+fn hit_row(t: &Theme, hit: &Hit, n: usize) -> El {
     let (glyph, title, meta): (&'static str, String, String) = match hit {
-        Hit::Design { name, updated_at, layers, .. } => ("file", name.clone(), format!("{} · {layers} layers", crate::panels::ago(*updated_at))),
-        Hit::New => ("plus", "New design".into(), String::new()),
+        Hit::Design { name, updated_at, .. } => ("file", name.clone(), crate::panels::ago(*updated_at)),
+        Hit::New => ("plus", "New design".into(), "⌘N".into()),
         Hit::Settings => ("settings", "Settings".into(), "⌘,".into()),
     };
     let pick = hit.clone();
-    // The highlight is a glossy accent slab, ink turned to the accent's foreground.
-    let (ink, soft) = if on { (t.accent_fg, t.accent_fg.alpha(0.75)) } else { (t.ink, t.muted_fg) };
-    let tile = el().size(28.0, 28.0).radius(8.0).continuous_corners().center()
-        .fill(if on { Color::WHITE.alpha(0.2) } else { t.field })
-        .child(icon(glyph, 15.0, if on { t.accent_fg } else { t.muted_fg }));
-    let base = row().key(format!("palette/hit/{n}")).w_full().h(44.0).px(8.0).gap(12.0).radius(12.0).continuous_corners().items_center().focusable(true).felt();
-    // One highlight slab for the whole list: it springs from row to row (matched by key), so
-    // arrowing through results glides instead of blinking.
-    let base = if on {
-        let slab = el().key("palette/highlight").matched("palette/highlight").matched_in_place().matched_motion(rune::Spring::new(0.26, 0.06))
-            .absolute(0.0, 0.0).w_full().h_full().radius(12.0).continuous_corners();
-        base.child(crate::theme::gloss(t, t.accent, slab))
-    } else {
-        base.hover(t.hover).motion(mo::HOVER)
-    };
-    let mut r = base
-        .child(tile)
-        .child(label(title, ty::MEDIUM, ink).truncate().grow(1.0).min_w(0.0))
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| s.palette_pick(pick.clone(), tx));
-    if !meta.is_empty() {
-        r = r.child(label(meta, ty::XS, soft).pr(4.0));
-    }
-    r
+    let r = row().key(format!("palette/hit/{n}")).w_full().h(ROW).px(10.0).gap(10.0).items_center().focusable(true).felt()
+        .label(title.clone())
+        // A moving pointer takes the highlight as the arrows do. Only real movement counts:
+        // the list scrolling under a resting pointer leaves the keyboard's row alone.
+        .on_pointer_move(move |s: &mut App, _: rune::PointerPress| {
+            if let Some(p) = s.palette.as_mut()
+                && p.at != n
+            {
+                p.at = n;
+            }
+        })
+        .on_press_tx(move |s: &mut App, tx: &mut Tx| s.palette_pick(pick.clone(), tx))
+        .child(icon(glyph, 14.0, t.muted_fg))
+        .child(label(title, ty::SM, t.ink).truncate().grow(1.0).min_w(0.0));
+    if meta.is_empty() { r } else { r.child(label(meta, ty::XS, t.muted_fg)) }
 }
 
 pub fn view(t: &Theme, p: &Palette) -> El {
-    let input = text_input(&p.query, rune::TextStyle { size: 18.0, weight: 450.0, ..ty::MEDIUM })
+    let input = text_input(&p.query, rune::TextStyle { size: 15.0, weight: 400.0, ..ty::MEDIUM })
         .key("palette/input")
         .w_full()
         .color(t.ink)
@@ -155,9 +159,16 @@ pub fn view(t: &Theme, p: &Palette) -> El {
         .on_input_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| s.palette_key(ev, tx));
     let hits = p.hits();
     let at = p.at.min(hits.len().saturating_sub(1));
-    let mut list = col().w_full().gap(2.0).px(8.0).pb(8.0);
     let designs = hits.iter().filter(|h| matches!(h, Hit::Design { .. })).count();
-    let caption = |s: &'static str| label(s, ty::LABEL, t.muted_fg).px(10.0).pt(8.0).pb(4.0);
+    let mut list = col().w_full().px(6.0).py(LIST_PAD);
+    if !hits.is_empty() {
+        // One soft slab under the rows. It glides to the highlighted row on a quick spring with
+        // no overshoot; the rows' text never changes colour, so nothing flickers as it passes.
+        let fill = if t.dark { Color::WHITE.alpha(0.08) } else { Color::BLACK.alpha(0.055) };
+        list = list.child(el().key("palette/highlight").pin(Some(6.0), Some(0.0), Some(6.0), None).h(ROW).radius(8.0).continuous_corners().fill(fill)
+            .offset(0.0, row_top(at, designs)).offset_motion(rune::Spring::new(0.16, 0.0)));
+    }
+    let caption = |s: &'static str| row().h(CAPTION).px(10.0).pt(6.0).items_center().child(label(s, ty::LABEL, t.muted_fg));
     if designs > 0 {
         list = list.child(caption(if p.query.text.trim().is_empty() { "Recent" } else { "Designs" }));
     }
@@ -165,26 +176,20 @@ pub fn view(t: &Theme, p: &Palette) -> El {
         if n == designs {
             list = list.child(caption("Actions"));
         }
-        list = list.child(hit_row(t, h, n, n == at));
+        list = list.child(hit_row(t, h, n));
     }
     if hits.is_empty() {
-        list = list.child(label(format!("Nothing is named like \u{201c}{}\u{201d}.", p.query.text.trim()), ty::SM, t.muted_fg).px(10.0).py(16.0));
+        list = list.child(label(format!("Nothing is named like \u{201c}{}\u{201d}.", p.query.text.trim()), ty::SM, t.muted_fg).px(10.0).py(14.0));
     }
-    let hint = |k: &'static str, s: &'static str| row().gap(6.0).items_center().child(kbd(t, k)).child(label(s, ty::XS, t.muted_fg));
-    let panel = solid_sheet(t, col().key("palette").w(620.0).clip_rounded(22.0), 22.0)
-        .child(row().w_full().h(60.0).px(20.0).gap(12.0).items_center()
-            .child(icon("search", 18.0, t.muted_fg))
+    let panel = solid_sheet(t, col().key("palette").w(540.0).clip_rounded(14.0), 14.0)
+        .child(row().w_full().h(48.0).px(16.0).gap(10.0).items_center()
+            .child(icon("search", 15.0, t.muted_fg))
             .child(el().grow(1.0).min_w(0.0).child(input))
             .child(kbd(t, "esc")))
-        .child(el().w_full().h(1.0).px(20.0).child(el().w_full().h(1.0).fill(t.line.alpha(0.6))))
+        .child(el().w_full().h(1.0).fill(t.line.alpha(0.5)))
         .child(col().key("palette/list").w_full().max_h(400.0).scroll(ScrollSpec::default()).child(list))
-        .child(row().w_full().h(36.0).px(20.0).gap(16.0).items_center()
-            .child(hint("↑↓", "Move"))
-            .child(hint("↩", "Open"))
-            .child(el().grow(1.0))
-            .child(label(format!("{} designs", p.designs.len()), ty::XS, t.muted_fg)))
         .animated_changes()
-        .transition(Transition::scale(0.97).combined(Transition::opacity()))
+        .transition(Transition::scale(0.98).combined(Transition::opacity()))
         .transition_motion(mo::MENU_IN, mo::MENU_OUT)
         .enter_in_instant()
         .on_press(|_: &mut App| {});
