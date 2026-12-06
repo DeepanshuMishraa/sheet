@@ -364,9 +364,15 @@ fn shortcuts(t: &Theme) -> El {
         ("⌘+  ⌘-  ⌘0", "Zoom in, out, to fit"),
         ("⌘,", "Settings"),
     ] {
-        list.push(row().w_full().h(36.0).px(14.0).items_center().child(label(what, ty::SM, t.ink).grow(1.0)).child(kbd(t, keys)));
+        list.push(
+            row().role("none").w_full().h(36.0).px(14.0).items_center()
+                .child(el().role("term").grow(1.0).child(label(what, ty::SM, t.ink)))
+                .child(kbd(t, keys).role("definition")),
+        );
     }
-    col().w_full().child(heading(t, "Shortcuts", "Double-click text on the canvas to edit it in place; drag a field's label to scrub its number; right-click a layer for everything else.")).child(group(t, list))
+    col().w_full()
+        .child(heading(t, "Shortcuts", "Double-click text on the canvas to edit it in place; drag a field's label to scrub its number; right-click a layer for everything else."))
+        .child(group(t, list).role("description-list").label("Keyboard shortcuts"))
 }
 
 fn about(t: &Theme, app: &App) -> El {
@@ -449,6 +455,31 @@ pub fn view(t: &Theme, app: &App, s: &Settings) -> El {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcuts_expose_actions_and_key_bindings_as_pairs() {
+        let mut rt = rune::Runtime::new(
+            (),
+            |_, _| shortcuts(&Theme::light()),
+            (550.0, 1000.0),
+            rune::Env::default(),
+        );
+        rt.frame(0.0);
+        let tree = rt.accessibility_json();
+        let list = tree["children"].as_array().expect("accessibility children")
+            .iter().find(|node| node["role"] == "description-list").expect("shortcuts list");
+        let entries = list["children"].as_array().expect("shortcuts entries");
+        assert_eq!(list["name"], "Keyboard shortcuts");
+        assert_eq!(entries.len() % 2, 0);
+        for pair in entries.chunks_exact(2) {
+            assert_eq!(pair[0]["role"], "term");
+            assert_eq!(pair[1]["role"], "definition");
+        }
+        assert_eq!(entries[0]["children"][0]["name"], "Search designs");
+        assert_eq!(entries[1]["children"][0]["name"], "⌘K");
+    }
+
     #[test]
     fn versions_compare_numerically() {
         assert!(super::newer("1.10.0", "1.9.2"));

@@ -41,9 +41,9 @@ sheet-shaders = { path = "crates/sheet-shaders" }
 sheet-server = { path = "crates/sheet-server" }
 sheet-setup = { path = "crates/sheet-setup" }
 
-rune = { git = "https://github.com/anomalyco/rune", rev = "e9680087fbf02bcde72cf139fdb02cf1d0045c96", features = ["native-file-dialog"] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "e9680087fbf02bcde72cf139fdb02cf1d0045c96" }
-rune-fx = { git = "https://github.com/anomalyco/rune", rev = "e9680087fbf02bcde72cf139fdb02cf1d0045c96" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "9e142df3d93a4c37df15a0b42393498d928f0f01", features = ["native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "9e142df3d93a4c37df15a0b42393498d928f0f01" }
+rune-fx = { git = "https://github.com/anomalyco/rune", rev = "9e142df3d93a4c37df15a0b42393498d928f0f01" }
 taffy = { version = "0.15", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -52,15 +52,15 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 # Rune patches crates it builds on. Cargo does not inherit these from a dependency, so they
 # sit here at the same rev as `rune`.
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "e9680087fbf02bcde72cf139fdb02cf1d0045c96" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "e9680087fbf02bcde72cf139fdb02cf1d0045c96" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "e9680087fbf02bcde72cf139fdb02cf1d0045c96" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "e9680087fbf02bcde72cf139fdb02cf1d0045c96" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "e9680087fbf02bcde72cf139fdb02cf1d0045c96" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "e9680087fbf02bcde72cf139fdb02cf1d0045c96" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "e9680087fbf02bcde72cf139fdb02cf1d0045c96" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "e9680087fbf02bcde72cf139fdb02cf1d0045c96" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "e9680087fbf02bcde72cf139fdb02cf1d0045c96" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "9e142df3d93a4c37df15a0b42393498d928f0f01" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "9e142df3d93a4c37df15a0b42393498d928f0f01" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "9e142df3d93a4c37df15a0b42393498d928f0f01" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "9e142df3d93a4c37df15a0b42393498d928f0f01" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "9e142df3d93a4c37df15a0b42393498d928f0f01" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "9e142df3d93a4c37df15a0b42393498d928f0f01" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "9e142df3d93a4c37df15a0b42393498d928f0f01" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "9e142df3d93a4c37df15a0b42393498d928f0f01" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "9e142df3d93a4c37df15a0b42393498d928f0f01" }
 
 [profile.dev]
 debug = "line-tables-only"
