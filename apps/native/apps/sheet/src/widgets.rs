@@ -132,8 +132,8 @@ fn haptic(tx: &mut Tx, h: rune::Haptic) {
     tx.haptic(h);
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
-fn play(pattern: objc2_app_kit::NSHapticFeedbackPattern) {
+#[cfg(target_os = "macos")]
+pub(crate) fn play(pattern: objc2_app_kit::NSHapticFeedbackPattern) {
     use objc2_app_kit::{NSHapticFeedbackManager, NSHapticFeedbackPerformanceTime, NSHapticFeedbackPerformer};
     NSHapticFeedbackManager::defaultPerformer().performFeedbackPattern_performanceTime(pattern, NSHapticFeedbackPerformanceTime::Now);
 }

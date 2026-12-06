@@ -33,4 +33,5 @@ embed-resource = "3"
 tooling = ["rune/tooling"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSHapticFeedback"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSHapticFeedback", "NSWindow"] }

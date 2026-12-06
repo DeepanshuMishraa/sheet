@@ -31,6 +31,8 @@ mod lens;
 mod theme;
 mod variables;
 mod widgets;
+#[cfg(any(target_os = "macos", test))]
+mod window_haptics;
 
 use rune::{AppSpec, Cx, Drag, El, Key, KeyEvent, TextEdit, Tx, el};
 use sheet_db::Db;
@@ -1290,5 +1292,7 @@ fn main() {
     let app = app.app_id("design.sheet");
     // On macOS, chrome over Sheet's own content is liquid glass drawn in the window.
     let app = if lens::ON { app.compositor(lens::GlassCompositor::default()) } else { app };
+    #[cfg(target_os = "macos")]
+    let app = window_haptics::install(app);
     app.run();
 }
