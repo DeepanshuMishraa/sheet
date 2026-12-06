@@ -5,12 +5,20 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 use sheet_db::branches::{BranchApply, Draft, Status, resolutions};
 use sheet_db::{Applied, Db, Listing, VersionSummary, now_ms};
-use sheet_model::frames::{FRAME_PRESET_GROUPS, FrameSpec, NEW_FRAME_SIZE, PageSpec, find_preset, frame_node, page_node};
+use sheet_model::frames::{DeviceFrame, FRAME_PRESET_GROUPS, FrameSpec, NEW_FRAME_SIZE, PageSpec, find_preset, frame_node_with_device, page_node};
 use sheet_model::{Document, Node, Operation, Transaction};
 
 use sheet_render::{CaptureOptions, ImageFormat};
 
 use crate::presence::{Activity, Agent, CLAIM_MS, Presence};
+
+fn device_json(device: DeviceFrame, scale: f64) -> Value {
+    let inset = |px: f32| (f64::from(px) * scale).round();
+    json!({
+        "id": device.id,
+        "safeArea": { "top": inset(device.safe_top), "bottom": inset(device.safe_bottom), "left": 0, "right": 0 },
+    })
+}
 
 pub struct ToolError(pub String);
 
@@ -106,7 +114,7 @@ pub(crate) fn design_images(db: &Db, doc: &Document) -> sheet_render::Images {
 /// Renders the capture `args` asks for (rootId, width, pixelRatio).
 fn shoot(db: &Db, doc: Document, args: &Value, format: ImageFormat) -> Result<sheet_render::Captured, ToolError> {
     let width = args.get("width").and_then(Value::as_f64).unwrap_or(1440.0).clamp(200.0, 3840.0) as f32;
-    let pixel_ratio = args.get("pixelRatio").and_then(Value::as_f64).unwrap_or(1.0).clamp(1.0, 2.0) as f32;
+    let pixel_ratio = args.get("pixelRatio").and_then(Value::as_f64).unwrap_or(1.0) as f32;
     let images = design_images(db, &doc);
     let opts = CaptureOptions { root: opt_str(args, "rootId"), width, pixel_ratio, format, images: &images };
     Ok(sheet_render::capture(std::rc::Rc::new(doc), &opts)?)
@@ -554,7 +562,13 @@ impl Ctx<'_> {
             "listFramePresets" => Ok(Value::Array(
                 FRAME_PRESET_GROUPS
                     .iter()
-                    .map(|g| json!({ "id": g.id, "label": g.label, "presets": g.presets.iter().map(|p| json!({ "name": p.name, "width": p.width, "height": p.height })).collect::<Vec<_>>() }))
+                    .map(|g| json!({ "id": g.id, "label": g.label, "presets": g.presets.iter().map(|p| {
+                        let mut item = json!({ "name": p.name, "width": p.width, "height": p.height });
+                        if let Some(device) = p.device() {
+                            item["device"] = device_json(device, 1.0);
+                        }
+                        item
+                    }).collect::<Vec<_>>() }))
                     .collect(),
             )),
             "createFrame" => {
@@ -567,15 +581,18 @@ impl Ctx<'_> {
                 };
                 let width = args.get("width").and_then(Value::as_f64).or(preset.map(|p| p.width)).unwrap_or(NEW_FRAME_SIZE.0);
                 let height = args.get("height").and_then(Value::as_f64).or(preset.map(|p| p.height)).unwrap_or(NEW_FRAME_SIZE.1);
+                let device = preset.and_then(|p| p.device());
                 let page = opt_str(args, "pageId").map(str::to_owned);
                 if let Some(p) = &page
                     && !doc.is_page_node(p)
                 {
                     return Err(ToolError(format!("`{p}` is not a page of this design; call listPages for page ids. Nothing was inserted.")));
                 }
-                let (fx, fy) = doc.free_frame_spot(page.as_deref());
+                let scale = device.map_or(1.0, |d| d.scale(width, height).max(0.0));
+                let outset = device.map_or(0.0, |d| d.outset * scale);
+                let (fx, fy) = doc.free_frame_spot_with_outset(page.as_deref(), outset);
                 let name = opt_str(args, "name").map(str::to_owned).or(preset.map(|p| p.name.to_owned())).unwrap_or_else(|| "Frame".into());
-                let node = frame_node(FrameSpec {
+                let node = frame_node_with_device(FrameSpec {
                     parent: page.clone(),
                     order: doc.next_order(page.as_deref()),
                     name: &name,
@@ -583,10 +600,14 @@ impl Ctx<'_> {
                     height,
                     left: args.get("left").and_then(Value::as_f64).unwrap_or(fx),
                     top: args.get("top").and_then(Value::as_f64).unwrap_or(fy),
-                });
+                }, device);
                 let id = node.id().to_owned();
                 let (revision, changed) = apply_ops(db, design, draft, read_at, "Create frame", vec![Operation::NodeInsert { node }], &self.agent.name)?;
-                Ok(json!({ "frameId": id, "name": name, "width": width, "height": height, "revision": revision, "changedNodeIds": changed }))
+                let mut result = json!({ "frameId": id, "name": name, "width": width, "height": height, "revision": revision, "changedNodeIds": changed });
+                if let Some(device) = device {
+                    result["device"] = device_json(device, scale);
+                }
+                Ok(result)
             }
             "listComments" => {
                 let design = str_arg(args, "designId")?;

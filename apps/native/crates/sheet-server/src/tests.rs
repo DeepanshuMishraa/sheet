@@ -37,6 +37,95 @@ fn call(addr: std::net::SocketAddr, sid: &str, name: &str, args: Value) -> (Valu
 }
 
 #[test]
+fn agent_builds_separate_mobile_screens_and_exports_only_the_screen() {
+    use sheet_model::frames::DEVICE_ATTRIBUTE;
+
+    let dir = std::env::temp_dir().join(sheet_model::new_id("sheet-mobile-test"));
+    let addr = crate::spawn("127.0.0.1:0", dir.join("sheet.db"), crate::Presence::default()).expect("server starts");
+    let (sid, _) = post(addr, None, &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": "codex" }, "capabilities": {} } }));
+    let tool = |name, args| {
+        let (result, err) = call(addr, &sid, name, args);
+        assert!(!err, "{name}: {result}");
+        result
+    };
+    let created = tool("createDesign", json!({ "name": "Mobile screens" }));
+    let design = created["id"].as_str().expect("design id");
+    let today = tool("createFrame", json!({ "designId": design, "preset": "iPhone 18 Pro", "name": "Today" }));
+    let activity = tool("createFrame", json!({ "designId": design, "preset": "iphone 18 pro", "name": "Activity" }));
+    let first = today["frameId"].as_str().expect("Today screen");
+    let second = activity["frameId"].as_str().expect("Activity screen");
+    for screen in [&today, &activity] {
+        assert_eq!(screen["width"], 402.0);
+        assert_eq!(screen["height"], 874.0);
+        assert_eq!(screen["device"]["id"], "iphone-18-pro");
+        assert_eq!(screen["device"]["safeArea"]["top"], 62.0);
+        assert_eq!(screen["device"]["safeArea"]["bottom"], 34.0);
+    }
+    assert_ne!(first, second);
+    tool("writeHtml", json!({
+        "designId": design, "parentId": first,
+        "html": "<main data-name='Today content' style='position:absolute;left:-5px;top:-5px;width:412px;height:884px;box-sizing:border-box;padding:90px 24px;background:#ff4000'>Today</main>"
+    }));
+    tool("writeCode", json!({
+        "designId": design, "parentId": second, "language": "jsx",
+        "code": "export default function Activity() { return <main data-name=\"Activity content\">Activity</main>; }"
+    }));
+    let desktop = tool("createFrame", json!({ "designId": design, "preset": "MacBook Air", "name": "Desktop" }));
+    let plain = tool("createFrame", json!({ "designId": design, "width": 402, "height": 874, "left": 80, "top": 80, "name": "Untyped portrait" }));
+    let plain_id = plain["frameId"].as_str().expect("untyped frame");
+    tool("writeHtml", json!({
+        "designId": design, "parentId": plain_id,
+        "html": "<div style='width:100%;height:100%;background:#0000ff'></div>"
+    }));
+    let result = tool("getWebDocument", json!({ "designId": design }));
+    let nodes = result["document"]["nodes"].as_object().expect("persisted nodes");
+    assert_eq!(nodes[first]["styles"]["left"], "80px");
+    assert_eq!(nodes[second]["styles"]["left"], "572px");
+    assert_eq!(nodes[first]["styles"]["top"], nodes[second]["styles"]["top"]);
+    for (id, name) in [(first, "Today content"), (second, "Activity content")] {
+        assert!(nodes[id]["parentId"].is_null());
+        assert_eq!(nodes[id]["attributes"][DEVICE_ATTRIBUTE], "iphone-18-pro");
+        assert!(nodes.values().any(|node| node["parentId"] == id && node["attributes"]["data-name"] == name));
+    }
+    for frame in [&desktop, &plain] {
+        assert!(frame["device"].is_null());
+        let id = frame["frameId"].as_str().expect("regular frame");
+        assert!(nodes[id]["attributes"][DEVICE_ATTRIBUTE].is_null());
+    }
+
+    for format in ["html", "tsx", "jsx"] {
+        let output = tool("exportDesign", json!({ "designId": design, "format": format, "rootId": first }));
+        let data = output["data"].as_str().expect("markup");
+        assert!(data.contains("Today") && !data.contains(DEVICE_ATTRIBUTE), "{format}: {data}");
+    }
+    let json_export = tool("exportDesign", json!({ "designId": design, "format": "json" }));
+    let saved = sheet_model::Document::parse(json_export["data"].as_str().expect("JSON")).expect("authored document");
+    assert_eq!(saved.nodes.len(), nodes.len(), "chrome never becomes export nodes");
+
+    let png = dir.join("today.png");
+    let (export, err) = call(addr, &sid, "exportDesign", json!({
+        "designId": design, "format": "png", "rootId": first, "path": png, "pixelRatio": 3
+    }));
+    if err && std::env::var_os("RUNE_ALLOW_NO_GPU").is_some() && export.to_string().contains("No GPU") {
+        let _ = std::fs::remove_dir_all(dir);
+        return;
+    }
+    assert!(!err, "{export}");
+    assert_eq!((export["width"].as_u64(), export["height"].as_u64()), (Some(1206), Some(2622)));
+    let pixels = image::open(&png).expect("exported PNG").to_rgba8();
+    assert_eq!(pixels.dimensions(), (1206, 2622));
+    for (x, y) in [(0, 0), (603, 60), (1205, 2621)] {
+        let [r, g, b, a] = pixels.get_pixel(x, y).0;
+        assert!(r > 245 && g.abs_diff(64) < 8 && b < 8 && a == 255, "screen content at ({x}, {y}): {r}, {g}, {b}, {a}");
+    }
+    let jpg = dir.join("activity.jpg");
+    let output = tool("exportDesign", json!({ "designId": design, "format": "jpg", "rootId": second, "path": jpg }));
+    assert_eq!((output["width"].as_u64(), output["height"].as_u64()), (Some(402), Some(874)));
+    assert_eq!(image::image_dimensions(&jpg).expect("exported JPEG"), (402, 874));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn agent_session_creates_a_frame_and_patches_it() {
     let dir = std::env::temp_dir().join(sheet_model::new_id("sheet-test"));
     let path = dir.join("sheet.db");

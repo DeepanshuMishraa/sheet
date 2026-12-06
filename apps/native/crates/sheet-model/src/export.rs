@@ -56,6 +56,9 @@ impl Document {
                     }
                 }
                 for (k, v) in &attributes {
+                    if k == crate::frames::DEVICE_ATTRIBUTE {
+                        continue;
+                    }
                     out.push(' ');
                     out.push_str(k);
                     out.push_str("=\"");

@@ -500,12 +500,22 @@ pub fn in_paint_order(layout: &Layout, styled: &StyledTree, kids: &[usize]) -> V
 
 impl Paint<'_> {
     pub fn boxed(&self, i: usize, parent: [f32; 2], live: &dyn Fn(&str) -> Option<El>) -> Option<El> {
+        self.boxed_with(i, parent, live, &|_, _, _, content| content)
+    }
+
+    /// Lets the editor wrap a painted design box before applying its transform and live offset.
+    pub fn boxed_with(
+        &self, i: usize, parent: [f32; 2], live: &dyn Fn(&str) -> Option<El>,
+        wrap: &impl Fn(&str, [f32; 4], bool, El) -> El,
+    ) -> Option<El> {
         let b = &self.layout.boxes[i];
         let node = &self.styled.nodes[b.styled];
         if !b.anonymous && self.skip.is_some_and(|id| node.node_id() == Some(id)) {
             return None;
         }
         let s = &node.style;
+        let clips = s.overflow_x != sheet_css::style::Overflow::Visible
+            || s.overflow_y != sheet_css::style::Overflow::Visible;
         let [x, y, w, h] = b.rect;
         let mut e = el().absolute(x - parent[0], y - parent[1]).size(w.max(0.0), h.max(0.0));
         if !b.anonymous
@@ -561,14 +571,8 @@ impl Paint<'_> {
                 if s.backdrop_blur > 0.0 {
                     e = e.backdrop_blur(s.backdrop_blur);
                 }
-                if s.overflow_x != sheet_css::style::Overflow::Visible || s.overflow_y != sheet_css::style::Overflow::Visible {
+                if clips {
                     e = e.clip_corners(radii);
-                }
-                if !s.transforms.is_empty() {
-                    let transform = BoxTransform::new(b.rect, s);
-                    e = e.scale(transform.scale).rotate(transform.rotation)
-                        .offset(transform.offset[0], transform.offset[1])
-                        .origin(s.transform_origin[0], s.transform_origin[1]);
                 }
                 for (k, img) in s.background_images.iter().enumerate().rev() {
                     if let Some(layer) = background_layer(img, s, w, h, s.background_size.get(k), self.images) {
@@ -610,16 +614,24 @@ impl Paint<'_> {
             _ => {}
         }
         for c in in_paint_order(self.layout, self.styled, &b.children) {
-            if let Some(child) = self.boxed(c, [x, y], live) {
+            if let Some(child) = self.boxed_with(c, [x, y], live, wrap) {
                 e = e.child(child);
             }
         }
-        if !b.anonymous
-            && let Some(id) = node.node_id()
-            && let Some(wrapper) = live(id)
-        {
-            // The box being dragged rides a live offset so a move redraws nothing else.
-            return Some(wrapper.child(e));
+        if !b.anonymous {
+            if let Some(id) = node.node_id() {
+                e = wrap(id, [x - parent[0], y - parent[1], w, h], clips, e);
+            }
+            if !s.transforms.is_empty() {
+                let transform = BoxTransform::new(b.rect, s);
+                e = e.scale(transform.scale).rotate(transform.rotation)
+                    .offset(transform.offset[0], transform.offset[1])
+                    .origin(s.transform_origin[0], s.transform_origin[1]);
+            }
+            if let Some(wrapper) = node.node_id().and_then(live) {
+                // The box being dragged rides a live offset so a move redraws nothing else.
+                e = wrapper.child(e);
+            }
         }
         Some(e)
     }

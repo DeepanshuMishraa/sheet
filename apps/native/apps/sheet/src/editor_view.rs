@@ -718,14 +718,16 @@ fn right_panel(t: &Theme, ed: &Editor) -> El {
 /// ids are unique (rows are keyed by them), so the two shortcuts at the top get their own
 /// prefix.
 fn frame_menu() -> Menu {
+    let phone = sheet_model::frames::IPHONE_18_PRO;
     let mut m = Menu::new("tool/frame", |s: &mut App, picked, _| {
         let Some(name) = picked.strip_prefix("frame:").or_else(|| picked.strip_prefix("quick:")) else { return };
-        let found = sheet_model::frames::find_preset(name).map(|p| (p.width as f32, p.height as f32, p.name));
-        let (w, h, n) = found.unwrap_or((1440.0, 900.0, "Desktop"));
-        s.with_editor(|e, db| e.add_frame(db, w, h, n));
+        s.with_editor(|e, db| match sheet_model::frames::find_preset(name) {
+            Some(preset) => e.add_preset_frame(db, preset),
+            None => e.add_frame(db, 1440.0, 900.0, "Desktop"),
+        });
     })
     .item(Item::new("quick:Desktop", "Desktop  1440 × 900"))
-    .item(Item::new("quick:iPhone 16", "iPhone 16  393 × 852"));
+    .item(Item::new(format!("quick:{}", phone.name), format!("{}  {} × {}", phone.name, phone.width, phone.height)));
     for g in sheet_model::frames::FRAME_PRESET_GROUPS {
         m = m.separator().heading(g.label);
         for p in g.presets {
@@ -1093,6 +1095,10 @@ fn overlay(t: &Theme, ed: &Editor) -> El {
         let [x, y, w, h] = ed.displayed_rect(id)?;
         Some([x * ed.zoom, y * ed.zoom, w * ed.zoom, h * ed.zoom])
     };
+    let device_outset = |id: &str, w, h| {
+        ed.doc.nodes.get(id).and_then(sheet_model::frames::DeviceFrame::of)
+            .map_or(0.0, |d| (d.outset * d.scale(w, h)) as f32)
+    };
     // Each top-level frame's name above it, as the editor labels frames.
     let index = ed.index.clone();
     let frames: Vec<NodeId> = match &ed.page {
@@ -1103,7 +1109,7 @@ fn overlay(t: &Theme, ed: &Editor) -> El {
         if !matches!(ed.doc.nodes.get(&id), Some(Node::Element(_))) || ed.selected.as_ref() == Some(&id) {
             continue;
         }
-        let Some([x, y, w, _]) = rect_of(&id) else { continue };
+        let Some([x, y, w, h]) = rect_of(&id) else { continue };
         if w < 24.0 {
             continue;
         }
@@ -1112,7 +1118,7 @@ fn overlay(t: &Theme, ed: &Editor) -> El {
             label(ed.doc.layer_name(&id), ty::XS, t.muted_fg)
                 .truncate()
                 .max_w(w)
-                .absolute(x, y - 17.0)
+                .absolute(x, y - 17.0 - device_outset(&id, w.into(), h.into()))
                 .key(format!("frame-label/{id}"))
                 .on_press(move |s: &mut App| {
                     if let Some(e) = s.editor_mut() {
@@ -1231,11 +1237,19 @@ fn overlay(t: &Theme, ed: &Editor) -> El {
                 );
             }
         }
+        let outset = device_outset(sel, w.into(), h.into());
+        let title_y = y - 17.0 - outset;
+        let size_above = outset > 0.0 && w >= 150.0;
+        let (size_x, size_y, title_w) = if size_above {
+            (x + w - 80.0, title_y, w - 80.0)
+        } else {
+            (x + w / 2.0 - 40.0, y + h + 6.0 + outset, w.max(80.0))
+        };
         layer = layer
             // Above the box, as frame titles sit: these are page coordinates before the pan, so
             // clamping to the layer's top would push a frame at y = 0's label inside it.
-            .child(label(name, ty::XS, tint).truncate().max_w(w.max(80.0)).absolute(x, y - 17.0).live_offset(&ed.drag_screen))
-            .child(el().absolute(x + w / 2.0 - 40.0, y + h + 6.0).w(80.0).center().child(
+            .child(label(name, ty::XS, tint).truncate().max_w(title_w).absolute(x, title_y).live_offset(&ed.drag_screen))
+            .child(el().absolute(size_x, size_y).w(80.0).center().child(
                 el().px(6.0).py(2.0).radius(6.0).fill(tint).child(label(size, ty::MONO_XS, Color::WHITE)),
             ).live_offset(&ed.drag_screen));
     }
@@ -1348,6 +1362,12 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
     };
     let paint = Paint { layout: &layout, styled: &styled, doc: &doc, media: &ed.shader_frames, images: &ed.images, skip: lifted };
     let live = |id: &str| -> Option<El> { (selected.as_deref() == Some(id)).then(|| el().absolute(0.0, 0.0).live_offset(&drag_live)) };
+    let wrap = |id: &str, rect, clips, content| {
+        match doc.nodes.get(id).and_then(sheet_model::frames::DeviceFrame::of) {
+            Some(device) => crate::device_preview::wrap(device, rect, clips, content, (selected.as_deref() == Some(id)).then_some(t.selection)),
+            None => content,
+        }
+    };
     let selected_root = selected.as_deref().and_then(|s| ed.top_root(&layout, s));
     let lifted_root = lifted.and_then(|id| ed.top_root(&layout, id));
     let mut world = el().size(layout.size.0, layout.size.1);
@@ -1357,16 +1377,16 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
         let motion_gen = if id.is_some() && id == ed.motion_root { ed.motion_gen } else { 0 };
         let holds_selection = if id.is_some() && id == selected_root { selected.clone() } else { None };
         let key = format!("root/{}", id.as_deref().map_or_else(|| n.to_string(), str::to_owned));
-        let (paint, live) = (&paint, &live);
+        let (paint, live, wrap) = (&paint, &live, &wrap);
         let lifting = if id.is_some() && id == lifted_root { lifted } else { None };
         // Duplicated designs share node IDs, and Rune keeps these memos across tabs.
         let version = (&ed.design.id, ed.design.revision, ed.canvas_gen, live_gen, motion_gen, holds_selection, t.dark, lifting);
         world = world.child(memo(key.clone(), version, move || {
-            paint.boxed(r, [0.0, 0.0], live).unwrap_or_else(el).key(key)
+            paint.boxed_with(r, [0.0, 0.0], live, wrap).unwrap_or_else(el).key(key)
         }));
     }
     if let Some(i) = lifted.and_then(|id| layout.by_node.get(id))
-        && let Some(preview) = (Paint { skip: None, ..paint }).boxed(*i, [0.0, 0.0], &|_| None)
+        && let Some(preview) = (Paint { skip: None, ..paint }).boxed_with(*i, [0.0, 0.0], &|_| None, &wrap)
     {
         world = world.child(el().key("instance-drag-preview").absolute(0.0, 0.0).live_offset(&drag_live).child(preview));
     }

@@ -91,15 +91,14 @@ your next `applyWebTransaction`.
    `theme` stylesheet and show in the editor's Variables panel, where the
    person edits them. From here on, style with `var(--name)`, never raw hex or
    px a token covers. Then `getWebDocument` for the current `revision`.
-4. `createFrame` with a preset from `listFramePresets` (for example
-   `"iPhone 16"`) or a width and height. Page 1 starts empty and has no edge,
-   and the frame lands on it white, free-positioned and named, exactly as the
-   editor's Frame tool makes one. Keep the returned `nodeId`. Each additional
-   screen or variant is another `createFrame`, which sets itself about 48px to
-   the right of the last; never a child of the first and never a bigger frame.
+4. `createFrame` with a preset from `listFramePresets` or a width and height.
+   For mobile, choose `"iPhone 18 Pro"` (402 × 874 logical px) once per screen.
+   Keep each returned `frameId`. Omit coordinates for automatic side-by-side
+   spacing. The device preview appears in the editor, and `device.safeArea`
+   gives the insets for placing content.
    Then one `applyWebTransaction` with base typography and reusable classes
    (built on the variables) and the frame's first content, inserted with
-   `parentId: nodeId`. Use `createPage` only when the
+   `parentId: frameId`. Use `createPage` only when the
    user asks for separate pages.
 5. Add sections with one transaction each: nodes first, then the rules that
    style them.
@@ -108,7 +107,7 @@ your next `applyWebTransaction`.
 7. Add icons with `insertIcon` (library) or `insertSvg` (your own SVG markup,
    such as a logo; shapes, groups and gradients only, with `currentColor` so
    `styleIcon` can recolour it), and any shader backdrops with `insertShader`.
-8. Capture the frame with `getWebScreenshot` and follow the validation steps
+8. Capture each frame with `getWebScreenshot { rootId: frameId }` and follow the validation steps
    below. Patch any issues you can verify and take a final capture.
 9. Share the editor URL returned by `listDesigns`.
 

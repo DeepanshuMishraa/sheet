@@ -84,6 +84,8 @@ struct Scene {
     doc: Rc<Document>,
     styled: StyledTree,
     layout: Layout,
+    /// Isolate a mobile screen from other canvas layers in its design.
+    screen: Option<usize>,
     /// The region captured, in page CSS px.
     region: [f32; 4],
     background: Color,
@@ -119,7 +121,7 @@ pub fn thumbnail(doc: Rc<Document>, styled: StyledTree, layout: Layout, size: (f
     let stage = doc.stage_color(&None).and_then(parse_color).map(|c| color(c.resolve(sheet_css::Rgba::BLACK)));
     let gpu = gpu()?;
     let shaders = shader_stills_at(&gpu, &doc, &styled, &layout, (k * ratio).clamp(0.25, 2.0));
-    let scene = Scene { doc, styled, layout, region, background: stage.unwrap_or(Color::TRANSPARENT), shaders, images: images.clone() };
+    let scene = Scene { doc, styled, layout, screen: None, region, background: stage.unwrap_or(Color::TRANSPARENT), shaders, images: images.clone() };
     let (pw, ph) = ((w * ratio).ceil() as u32, (h * ratio).ceil() as u32);
     // The scene lays out at page size and the device scale shrinks it into the thumbnail.
     let mut rt = Runtime::new(scene, view, (region[2], region[3]), rune::Env::new(false, k * ratio));
@@ -147,7 +149,10 @@ fn shader_stills_at(gpu: &Gpu, doc: &Document, styled: &StyledTree, layout: &Lay
 
 fn view(s: &Scene, _: &mut Cx<Scene>) -> El {
     let paint = Paint { layout: &s.layout, styled: &s.styled, doc: &s.doc, media: &s.shaders, images: &s.images, skip: None };
-    let world = paint.world(None, &|_| None).absolute(-s.region[0], -s.region[1]);
+    let world = match s.screen {
+        Some(i) => el().child(paint.boxed(i, [0.0, 0.0], &|_| None).unwrap_or_else(el)),
+        None => paint.world(None, &|_| None),
+    }.absolute(-s.region[0], -s.region[1]);
     el().size(s.region[2], s.region[3]).fill(s.background).clip_rounded(0.0).child(world)
 }
 
@@ -180,6 +185,9 @@ fn scene(doc: Rc<Document>, opts: &CaptureOptions<'_>) -> Result<Scene, CaptureE
         Some(_) => page_box(&doc, &page),
     };
     let (styled, layout) = lay_out_in(&doc, &page, size, opts.images);
+    let screen = opts.root
+        .filter(|id| doc.nodes.get(*id).and_then(sheet_model::frames::DeviceFrame::of).is_some())
+        .and_then(|id| layout.by_node.get(id).copied());
     let stage = doc.stage_color(&page).and_then(parse_color).map(|c| color(c.resolve(sheet_css::Rgba::BLACK)));
     let region = match opts.root {
         Some(id) => layout
@@ -191,12 +199,13 @@ fn scene(doc: Rc<Document>, opts: &CaptureOptions<'_>) -> Result<Scene, CaptureE
             .ok_or_else(|| CaptureError::NotDrawn(id.to_owned()))?,
         None => content_bounds(&layout).unwrap_or([0.0, 0.0, size.0, size.1]),
     };
-    Ok(Scene { doc, styled, layout, region, background: stage.unwrap_or(Color::WHITE), shaders: Frames::default(), images: opts.images.clone() })
+    let background = if screen.is_some() { Color::TRANSPARENT } else { stage.unwrap_or(Color::WHITE) };
+    Ok(Scene { doc, styled, layout, screen, region, background, shaders: Frames::default(), images: opts.images.clone() })
 }
 
 /// Renders `opts.root` (or Page 1) of `doc` to an encoded image.
 pub fn capture(doc: Rc<Document>, opts: &CaptureOptions<'_>) -> Result<Captured, CaptureError> {
-    let ratio = opts.pixel_ratio.clamp(1.0, 2.0);
+    let ratio = opts.pixel_ratio.clamp(1.0, 3.0);
     let mut scene = scene(doc, opts)?;
     let (w, h) = (scene.region[2], scene.region[3]);
     let (pw, ph) = ((w * ratio).ceil() as u32, (h * ratio).ceil() as u32);

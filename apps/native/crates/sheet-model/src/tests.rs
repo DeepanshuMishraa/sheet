@@ -1,6 +1,29 @@
 use super::*;
 use crate::ops::NodePatch;
 
+#[test]
+fn mobile_screen_designation_round_trips_and_leaves_exports_as_markup() {
+    use crate::frames::{DeviceFrame, FrameSpec, IPHONE_18_PRO, frame_node_with_device};
+
+    let Some(preset) = IPHONE_18_PRO.device() else { panic!("default phone preset has a device") };
+    let screen = frame_node_with_device(FrameSpec {
+        parent: None, order: 1.0, name: "Home", width: IPHONE_18_PRO.width, height: IPHONE_18_PRO.height,
+        left: 80.0, top: 80.0,
+    }, Some(preset));
+    let id = screen.id().to_owned();
+    let doc = Document::empty("mobile", "Mobile", 1.0)
+        .apply(&Transaction::new("Add mobile screen", vec![Operation::NodeInsert { node: screen }]))
+        .expect("insert mobile screen").document;
+    let reloaded = Document::parse(&serde_json::to_string(&doc).expect("encode")).expect("reload");
+    assert_eq!(reloaded.nodes.get(&id).and_then(DeviceFrame::of), Some(preset));
+    let (left, top) = reloaded.free_frame_spot_with_outset(None, preset.outset);
+    assert_eq!((left, top), (572.0, 80.0));
+    let html = reloaded.to_page();
+    assert!(html.contains("width:402px") && html.contains("height:874px"));
+    assert!(!html.contains(crate::frames::DEVICE_ATTRIBUTE));
+    assert!(!reloaded.to_tailwind_page().contains(crate::frames::DEVICE_ATTRIBUTE));
+}
+
 fn sample() -> Document {
     let json = r#"{
       "model":"web","schemaVersion":3,"id":"d","name":"Doc",

@@ -2856,9 +2856,19 @@ impl Editor {
         std::iter::once(id.to_owned()).chain(self.doc.descendants(&index, id)).filter_map(|n| self.doc.nodes.get(&n).cloned()).collect()
     }
 
-    /// Inserts copied layers with fresh ids under `parent`, nudged 16px when free-positioned.
+    /// Inserts copied layers with fresh ids under `parent`.
     fn insert_copy(&mut self, db: &Db, nodes: &[Node], parent: Option<NodeId>, label: &str) {
         let Some(first) = nodes.first() else { return };
+        let device_spot = match first {
+            Node::Element(e) if parent.as_deref().is_none_or(|id| self.doc.is_page_node(id)) => {
+                sheet_model::frames::DeviceFrame::of(first).map(|d| {
+                    let w = px(e.styles.get("width")).map_or(d.preset.width, f64::from);
+                    let h = px(e.styles.get("height")).map_or(d.preset.height, f64::from);
+                    self.doc.free_frame_spot_with_outset(parent.as_deref(), d.outset * d.scale(w, h).max(0.0))
+                })
+            }
+            _ => None,
+        };
         let fresh: std::collections::HashMap<&str, String> = nodes.iter().map(|n| (n.id(), sheet_model::new_id(if matches!(n, Node::Text(_)) { "text" } else { "element" }))).collect();
         let order = self.doc.next_order(parent.as_deref());
         let mut ops = Vec::new();
@@ -2872,9 +2882,14 @@ impl Editor {
                     e.parent_id = new_parent;
                     if is_root {
                         e.order = order;
-                        for k in ["left", "top"] {
-                            if let Some(v) = px(e.styles.get(k)) {
-                                e.styles.insert(k.to_owned(), fmt_px(v + 16.0));
+                        if let Some((left, top)) = device_spot {
+                            e.styles.insert("left".into(), sheet_model::frames::px(left));
+                            e.styles.insert("top".into(), sheet_model::frames::px(top));
+                        } else {
+                            for k in ["left", "top"] {
+                                if let Some(v) = px(e.styles.get(k)) {
+                                    e.styles.insert(k.to_owned(), fmt_px(v + 16.0));
+                                }
                             }
                         }
                     }
@@ -3323,36 +3338,24 @@ impl Editor {
 
     /// Adds a frame from the frame tool, beside what is on the page.
     pub fn add_frame(&mut self, db: &Db, w: f32, h: f32, name: &str) {
+        self.add_frame_with_device(db, w.into(), h.into(), name, None);
+    }
+
+    pub fn add_preset_frame(&mut self, db: &Db, preset: sheet_model::frames::FramePreset) {
+        self.add_frame_with_device(db, preset.width, preset.height, preset.name, preset.device());
+    }
+
+    fn add_frame_with_device(&mut self, db: &Db, width: f64, height: f64, name: &str, device: Option<sheet_model::frames::DeviceFrame>) {
+        use sheet_model::frames::{FrameSpec, frame_node_with_device};
         let bounds = sheet_render::content_bounds(&self.layout);
-        let (left, top) = match bounds {
-            Some(b) => (b[0] + b[2] + 80.0, b[1]),
-            None => (80.0, 80.0),
+        let (left, top) = match (device, bounds) {
+            (Some(d), _) => self.doc.free_frame_spot_with_outset(self.page.as_deref(), d.outset),
+            (_, Some(b)) => ((b[0] + b[2] + 80.0).into(), b[1].into()),
+            (_, None) => (80.0, 80.0),
         };
-        let id = sheet_model::new_id("element");
-        let order = self.doc.ordered_roots().iter().filter_map(|r| self.doc.nodes.get(r)).map(Node::order).fold(0.0, f64::max) + 1024.0;
-        let mut styles = BTreeMap::new();
-        for (k, v) in [
-            ("position", "absolute".to_owned()),
-            ("left", fmt_px(left)),
-            ("top", fmt_px(top)),
-            ("width", fmt_px(w)),
-            ("height", fmt_px(h)),
-            ("background", "#ffffff".to_owned()),
-            ("overflow", "hidden".to_owned()),
-        ] {
-            styles.insert(k.to_owned(), v);
-        }
-        let mut attributes = BTreeMap::new();
-        attributes.insert(sheet_model::NAME_ATTRIBUTE.to_owned(), name.to_owned());
-        let node = Node::Element(sheet_model::ElementNode {
-            id: id.clone(),
-            parent_id: self.page.clone(),
-            order,
-            namespace: sheet_model::Namespace::Html,
-            tag: "div".into(),
-            attributes,
-            styles,
-        });
+        let spec = FrameSpec { parent: self.page.clone(), order: self.doc.next_order(self.page.as_deref()), name, width, height, left, top };
+        let node = frame_node_with_device(spec, device);
+        let id = node.id().to_owned();
         self.transact(db, Transaction::new("Add frame", vec![Operation::NodeInsert { node }]));
         self.select(Some(id));
     }
@@ -4075,6 +4078,36 @@ mod tests {
         // Picking an installed font replaces the first family and keeps the fallbacks.
         ed.set_variable(&db, "font-sans", "\"Geist\", sans-serif");
         assert_eq!(ed.doc.variables().get("font-sans").map(String::as_str), Some("\"Geist\", sans-serif"));
+    }
+
+    #[test]
+    fn mobile_screen_allows_editing_and_reparenting_component_instances() {
+        use sheet_model::{frames::IPHONE_18_PRO, pages::DropZone};
+
+        let (db, mut ed) = editor();
+        ed.add_preset_frame(&db, IPHONE_18_PRO);
+        let screen = ed.selected.clone().expect("phone");
+        ed.add_rect(&db, [120.0, 180.0, 100.0, 50.0]);
+        ed.define_component(&db);
+        let root = ed.selected.clone().expect("component instance");
+        let component = &ed.doc.instance_rooted_at(&root).expect("instance").component_id;
+        let template = ed.doc.components[component].template_root_ids[0].clone();
+        ed.patch_styles(&db, &template, [("background".into(), Some("#ff0000".into()))].into(), "Edit component");
+
+        assert_eq!(ed.doc.element(&root).expect("root").styles["background"], "#ff0000");
+        assert_eq!(ed.doc.nodes[&root].parent_id(), Some(screen.as_str()));
+        ed.commit_instance_canvas_drop(&db, &root, [440.0, 0.0]);
+        assert_eq!(ed.doc.nodes[&root].parent_id(), None);
+        let placed = ed.displayed_rect(&root).expect("instance outside the screen");
+        assert_eq!(ed.hit([placed[0] + 10.0, placed[1] + 10.0]).as_deref(), Some(root.as_str()));
+
+        ed.move_layer(&db, &root, Some((&screen, DropZone::Inside)));
+        assert_eq!(ed.doc.nodes[&root].parent_id(), Some(screen.as_str()));
+        assert_eq!(ed.displayed_rect(&root), Some(placed), "reparent preserves the canvas position");
+        ed.commit_move(&db, &root, 60.0, 100.0);
+        assert_eq!(ed.displayed_rect(&root), Some([140.0, 180.0, 100.0, 50.0]));
+        assert_eq!(ed.hit([150.0, 190.0]).as_deref(), Some(root.as_str()));
+        assert_eq!(ed.doc.element(&root).expect("root").styles["background"], "#ff0000");
     }
 
     #[test]

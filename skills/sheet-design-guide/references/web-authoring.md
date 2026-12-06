@@ -36,11 +36,15 @@ classes or conditions.
 
 ## Pages and naming
 
-Page 1 is empty when a design is created and has no edge. Put each screen or
-variant on it as its own top-level frame (`parentId: null`, `position: absolute`,
-`left`, `top`, `width`, `height`), side by side. Build a mobile design as several
-frames, not one long one. Extra pages (`createPage`) are for when the user asks
-for separate pages; each is isolated, with its own layers. Reuse a theme
+Page 1 is empty when a design is created and has no edge. Use `createFrame`
+once per screen or variant to place top-level frames side by side. For
+mobile, use `preset: "iPhone 18 Pro"` for each screen and pass its returned
+`frameId` as `parentId` for its content. The preset creates a 402 × 874
+logical screen and accounts for editor hardware in automatic spacing.
+The screen supports inline-size container queries. Use the returned
+`device.safeArea` for interactive content and let backgrounds fill the screen.
+Extra pages (`createPage`) are for when the user asks for separate pages.
+Each is isolated, with its own layers. Reuse a theme
 stylesheet across frames and pages; rules are global, content is not.
 
 Name layers you will want to find again with `data-name` (`"Nav"`, `"Hero"`,

@@ -13,6 +13,7 @@ mod text_keys;
 mod variable_modes;
 mod editor;
 mod editor_view;
+mod device_preview;
 mod home;
 mod icons;
 mod menu;
@@ -654,6 +655,137 @@ fn switching_designs_keeps_canvas_memos_with_their_design() {
     rt.update(|app, _| app.open(&original.id));
     rt.frame(0.3);
     assert_eq!(fill(&rt), rune::Color::WHITE);
+}
+
+#[cfg(test)]
+#[test]
+fn mobile_screen_chrome_follows_the_editor_camera_and_stays_out_of_hits() {
+    use sheet_model::frames::{DeviceFrame, IPHONE_18_PRO};
+
+    let mut app = App::init_at(":memory:".into(), true);
+    let db = app.db.as_ref().expect("test database");
+    let mobile = db.create("Mobile").expect("mobile design").id;
+    let plain = db.create("Untyped").expect("untyped design").id;
+    app.open(&plain);
+    app.with_editor(|ed, db| ed.add_frame(db, 402.0, 874.0, "Portrait"));
+    app.open(&mobile);
+    app.with_editor(|ed, db| {
+        ed.add_preset_frame(db, IPHONE_18_PRO);
+        let first = ed.selected.clone().expect("first screen selected");
+        let [x, y, w, h] = ed.displayed_rect(&first).expect("screen bounds");
+        assert_eq!((w, h), (402.0, 874.0));
+        assert_eq!(ed.hit([x - 8.0, y + h / 2.0]), None, "the bezel is not a layer");
+        assert_eq!(ed.hit([x + w / 2.0, y + 24.0]), Some(first.clone()), "the island leaves the screen editable");
+        ed.duplicate(db);
+        let duplicate = ed.selected.as_deref().expect("duplicate selected");
+        assert_ne!(duplicate, first);
+        assert!(ed.doc.nodes.get(duplicate).and_then(DeviceFrame::of).is_some());
+        let [next, _, _, _] = ed.displayed_rect(duplicate).expect("duplicate bounds");
+        assert!(next > x + w + 42.0, "the two bezels fit side by side");
+    });
+
+    let mut rt = rune::Runtime::new(app, view, (1440.0, 920.0), rune::Env::default());
+    rt.frame(0.0);
+    let bezels = |rt: &rune::Runtime<App>| {
+        rt.elements().into_iter().filter(|e| e.key.as_deref() == Some("device-bezel")).count()
+    };
+    assert_eq!(bezels(&rt), 2);
+    assert!(rt.find("device-safe-area").is_some());
+    let before = rt.find("device-island").expect("island before camera movement");
+    rt.update(|app, _| app.with_editor(|ed, _| ed.set_camera([65.0, 35.0], 0.65)));
+    rt.frame(0.1);
+    assert_eq!(bezels(&rt), 2);
+    assert_ne!(rt.find("device-island").expect("island after camera movement"), before);
+
+    rt.update(|app, _| app.open(&plain));
+    rt.frame(0.2);
+    assert_eq!(bezels(&rt), 0);
+    rt.update(|app, _| {
+        app.close_tab(&mobile);
+        app.open(&mobile);
+    });
+    rt.frame(0.3);
+    assert_eq!(bezels(&rt), 2);
+}
+
+#[cfg(test)]
+#[test]
+fn mobile_screen_respects_overflow_and_canvas_pointer_selection() {
+    use sheet_model::{frames::IPHONE_18_PRO, pages::DropZone};
+
+    let mut app = App::init_at(":memory:".into(), true);
+    let design = app.db.as_ref().expect("database").create("Mobile editing").expect("design").id;
+    app.open(&design);
+    let mut ids = None;
+    app.with_editor(|ed, db| {
+        ed.add_preset_frame(db, IPHONE_18_PRO);
+        let screen = ed.selected.clone().expect("screen");
+        ed.add_rect(db, [48.0, 260.0, 25.0, 32.0]);
+        let outside = ed.selected.clone().expect("outside sibling");
+        assert_eq!(ed.doc.nodes[&outside].parent_id(), None);
+        ed.move_layer(db, &outside, Some((&screen, DropZone::Before)));
+        ed.add_rect(db, [120.0, 100.0, 210.0, 60.0]);
+        let inside = ed.selected.clone().expect("screen child");
+        assert_eq!(ed.doc.nodes[&inside].parent_id(), Some(screen.as_str()));
+        ed.select(Some(screen.clone()));
+        ids = Some((screen, outside, inside));
+    });
+    let (screen, outside, inside) = ids.expect("editor");
+
+    let mut rt = rune::Runtime::new(app, view, (1260.0, 1040.0), rune::Env::default());
+    rt.frame(0.0);
+    rt.update(|app, _| app.with_editor(|ed, _| ed.set_camera([25.0, 0.0], 0.85)));
+    rt.frame(0.1);
+    let window_point = |rt: &rune::Runtime<App>, [x, y]: [f32; 2]| {
+        let ed = rt.state.editor().expect("editor");
+        (ed.viewport[0] + ed.pan[0] + x * ed.zoom, ed.viewport[1] + ed.pan[1] + y * ed.zoom)
+    };
+    for (index, (p, expected)) in [([160.0, 142.0], &inside), ([281.0, 104.0], &inside), ([70.0, 270.0], &outside)].into_iter().enumerate() {
+        let clock = 0.2 + index as f64 * 0.2;
+        let (x, y) = window_point(&rt, p);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(clock);
+        assert_eq!(rt.state.editor().unwrap().selected.as_ref(), Some(expected), "canvas click at {p:?}");
+        rt.update(|app, _| app.with_editor(|ed, _| ed.select(Some(screen.clone()))));
+        rt.frame(clock + 0.1);
+    }
+
+    // The same authored overflow must govern selection and what the native canvas paints.
+    rt.update(|app, _| app.with_editor(|ed, db| {
+        ed.add_rect(db, [85.0, 370.0, 40.0, 40.0]);
+        let child = ed.selected.clone().expect("overflow child");
+        ed.patch_styles(db, &child, [("background".into(), Some("#ff0000".into()))].into(), "Tint");
+        ed.commit_move(db, &child, -15.0, 290.0);
+        ed.select(None);
+    }));
+    rt.frame(0.8);
+    let point = [72.0, 387.0];
+    assert_eq!(rt.state.editor().unwrap().hit(point), None, "default clipping");
+    use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
+    let gpu = match Gpu::try_new(Gpu::instance(), None) {
+        Ok(gpu) => gpu,
+        Err(_) if std::env::var_os("RUNE_ALLOW_NO_GPU").is_some() => return,
+        Err(error) => panic!("GPU: {error}"),
+    };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let output = Offscreen::new(&gpu.device, 1260, 1040);
+    let (x, y) = window_point(&rt, point);
+    let offset = (y as usize * 1260 + x as usize) * 4;
+    let mut shows_red = |rt: &mut rune::Runtime<App>| {
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &output, rt);
+        let rgba = output.read(&gpu.device);
+        rgba[offset] > 230 && rgba[offset + 1] < 20 && rgba[offset + 2] < 20
+    };
+    assert!(!shows_red(&mut rt), "hidden overflow stays clipped");
+    rt.update(|app, _| app.with_editor(|ed, db| {
+        ed.patch_styles(db, &screen, [("overflow".into(), Some("visible".into()))].into(), "Show overflow");
+    }));
+    rt.frame(0.9);
+    let ed = rt.state.editor().unwrap();
+    let hit = ed.hit(point).expect("visible overflow is selectable");
+    assert_eq!(ed.doc.nodes[&hit].parent_id(), Some(screen.as_str()));
+    assert!(shows_red(&mut rt), "visible overflow paints over the bezel");
 }
 
 #[cfg(test)]

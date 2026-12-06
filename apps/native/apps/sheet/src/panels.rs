@@ -153,17 +153,18 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
         body = body.child(label("Styling", ty::LABEL, t.muted_fg)).child(styling);
     }
     if image || code {
-        let scales = segmented(t, "export/scale", segs(&[("1", "1×"), ("2", "2×")]), if ed.export_scale == 2.0 { "2" } else { "1" }, |s: &mut App, id, _| {
-            if let Some(e) = s.editor_mut() {
-                e.export_scale = if id == "2" { 2.0 } else { 1.0 };
-            }
-        });
         let what = segmented(t, "export/what", segs(&[("page", "Page"), ("selection", "Selection")]), if ed.export_selection { "selection" } else { "page" }, |s: &mut App, id, _| {
             if let Some(e) = s.editor_mut() {
                 e.export_selection = id == "selection";
             }
         });
         if image {
+            let scale = ed.export_scale.to_string();
+            let scales = segmented(t, "export/scale", segs(&[("1", "1×"), ("2", "2×"), ("3", "3×")]), &scale, |s: &mut App, id, _| {
+                if let (Some(e), Ok(scale)) = (s.editor_mut(), id.parse()) {
+                    e.export_scale = scale;
+                }
+            });
             body = body.child(label("Scale", ty::LABEL, t.muted_fg)).child(scales);
         }
         body = body.child(label("What", ty::LABEL, t.muted_fg)).child(what);

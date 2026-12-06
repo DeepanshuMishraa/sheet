@@ -739,6 +739,16 @@ fn selection(t: &Theme, ed: &Editor, id: String) -> El {
             .child(label(name, ty::MEDIUM, t.ink).truncate().grow(1.0).min_w(0.0))
             .child(row().h(20.0).px(6.0).radius(6.0).items_center().fill(t.well).child(label(tag, ty::MONO_XS, t.muted_fg))),
     );
+    if let Some(device) = ed.doc.nodes.get(&id).and_then(sheet_model::frames::DeviceFrame::of)
+        && let Some(i) = ed.layout.by_node.get(&id)
+    {
+        let [_, _, w, h] = ed.layout.boxes[*i].rect;
+        let scale = device.scale(w.into(), h.into());
+        body = body.child(label(
+            format!("Safe area · {:.0}px top, {:.0}px bottom", f64::from(device.safe_top) * scale, f64::from(device.safe_bottom) * scale),
+            ty::XS, t.muted_fg,
+        ).key("device-safe-area-info").px(12.0).pt(8.0));
+    }
     if let Some(c) = component(t, ed, &id) {
         body = body.child(c);
     }

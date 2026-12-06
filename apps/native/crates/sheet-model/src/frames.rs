@@ -4,11 +4,54 @@ use std::collections::BTreeMap;
 
 use crate::{Document, ElementNode, NAME_ATTRIBUTE, Namespace, Node, NodeId, PAGE_ATTRIBUTE};
 
+/// Persisted editor presentation metadata. Markup exports omit this attribute.
+pub const DEVICE_ATTRIBUTE: &str = "data-sheet-device";
+pub const IPHONE_18_PRO: FramePreset = p("iPhone 18 Pro", 402.0, 874.0);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeviceFrame {
+    pub id: &'static str,
+    pub preset: FramePreset,
+    pub corner_radius: f32,
+    /// Space outside the logical screen for the body and hardware buttons.
+    pub outset: f64,
+    pub safe_top: f32,
+    pub safe_bottom: f32,
+}
+
+const IPHONE_18_PRO_DEVICE: DeviceFrame = DeviceFrame {
+    id: "iphone-18-pro",
+    preset: IPHONE_18_PRO,
+    corner_radius: 62.0,
+    outset: 21.0,
+    safe_top: 62.0,
+    safe_bottom: 34.0,
+};
+
+impl DeviceFrame {
+    pub fn of(node: &Node) -> Option<Self> {
+        match node {
+            Node::Element(e) if e.attributes.get(DEVICE_ATTRIBUTE).map(String::as_str) == Some(IPHONE_18_PRO_DEVICE.id) => Some(IPHONE_18_PRO_DEVICE),
+            _ => None,
+        }
+    }
+
+    pub fn scale(self, width: f64, height: f64) -> f64 {
+        (width / self.preset.width).min(height / self.preset.height)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FramePreset {
     pub name: &'static str,
     pub width: f64,
     pub height: f64,
+}
+
+impl FramePreset {
+    pub fn device(self) -> Option<DeviceFrame> {
+        (self == IPHONE_18_PRO).then_some(IPHONE_18_PRO_DEVICE)
+    }
 }
 
 pub struct FramePresetGroup {
@@ -23,7 +66,7 @@ const fn p(name: &'static str, width: f64, height: f64) -> FramePreset {
 
 pub const FRAME_PRESET_GROUPS: &[FramePresetGroup] = &[
     FramePresetGroup { id: "phone", label: "Phone", presets: &[
-        p("iPhone 18 Pro", 402.0, 874.0), p("iPhone 18 Pro Max", 440.0, 956.0), p("iPhone Duo", 466.0, 678.0),
+        IPHONE_18_PRO, p("iPhone 18 Pro Max", 440.0, 956.0), p("iPhone Duo", 466.0, 678.0),
         p("iPhone Duo unfolded", 890.0, 626.0), p("iPhone 17", 402.0, 874.0), p("iPhone Air", 420.0, 912.0),
         p("iPhone 16", 393.0, 852.0), p("iPhone 16 Plus", 430.0, 932.0), p("iPhone 16e", 390.0, 844.0),
         p("iPhone 13 mini", 375.0, 812.0), p("iPhone SE", 375.0, 667.0), p("Google Pixel 11", 412.0, 924.0),
@@ -84,6 +127,10 @@ impl Document {
 
     /// Where the next top-level frame goes: a gap right of the rightmost positioned child.
     pub fn free_frame_spot(&self, parent: Option<&str>) -> (f64, f64) {
+        self.free_frame_spot_with_outset(parent, 0.0)
+    }
+
+    pub fn free_frame_spot_with_outset(&self, parent: Option<&str>, outset: f64) -> (f64, f64) {
         let mut right: Option<f64> = None;
         let mut top: Option<f64> = None;
         for child in self.ordered_children(parent) {
@@ -95,13 +142,17 @@ impl Document {
                 continue;
             }
             let (Some(left), Some(width)) = (pixels(e.styles.get("left")), pixels(e.styles.get("width"))) else { continue };
-            right = Some(right.map_or(left + width, |r: f64| r.max(left + width)));
+            let edge = left + width + DeviceFrame::of(child).map_or(0.0, |d| {
+                let height = pixels(e.styles.get("height")).unwrap_or(d.preset.height);
+                d.outset * d.scale(width, height).max(0.0)
+            });
+            right = Some(right.map_or(edge, |r: f64| r.max(edge)));
             let t = pixels(e.styles.get("top")).unwrap_or(0.0);
             top = Some(top.map_or(t, |x: f64| x.min(t)));
         }
         match right {
             None => FIRST_FRAME_ORIGIN,
-            Some(r) => (r + FRAME_GAP, top.unwrap_or(FIRST_FRAME_ORIGIN.1)),
+            Some(r) => (r + FRAME_GAP + outset, top.unwrap_or(FIRST_FRAME_ORIGIN.1)),
         }
     }
 
@@ -122,6 +173,10 @@ pub struct FrameSpec<'a> {
 }
 
 pub fn frame_node(spec: FrameSpec<'_>) -> Node {
+    frame_node_with_device(spec, None)
+}
+
+pub fn frame_node_with_device(spec: FrameSpec<'_>, device: Option<DeviceFrame>) -> Node {
     let mut attributes = BTreeMap::new();
     attributes.insert(NAME_ATTRIBUTE.to_owned(), spec.name.to_owned());
     let mut styles = BTreeMap::new();
@@ -135,6 +190,10 @@ pub fn frame_node(spec: FrameSpec<'_>) -> Node {
         ("overflow", "hidden".to_owned()),
     ] {
         styles.insert(k.to_owned(), v);
+    }
+    if let Some(device) = device {
+        attributes.insert(DEVICE_ATTRIBUTE.to_owned(), device.id.to_owned());
+        styles.insert("container-type".into(), "inline-size".into());
     }
     Node::Element(ElementNode { id: crate::new_id("element"), parent_id: spec.parent, order: spec.order, namespace: Namespace::Html, tag: "div".into(), attributes, styles })
 }

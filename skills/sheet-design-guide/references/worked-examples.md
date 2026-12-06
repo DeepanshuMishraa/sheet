@@ -7,6 +7,7 @@ and `styles`. Text is its own node.
 ## Contents
 
 - [Start a new design](#start-a-new-design)
+- [Build two mobile screens](#build-two-mobile-screens)
 - [Add a section](#add-a-section)
 - [Define and place a component](#define-and-place-a-component)
 - [Add a shader backdrop](#add-a-shader-backdrop)
@@ -93,6 +94,44 @@ Next transaction: theme stylesheet and the design's top-level frame.
 }
 // -> { "applied": true, "revision": 2, "document": { ... } }
 ```
+
+## Build two mobile screens
+
+After `createDesign` and `setVariables`, call `createFrame` twice without
+coordinates. Keep the different `frameId` values returned by the calls.
+
+```jsonc
+// createFrame
+{ "designId": "design_abc", "preset": "iPhone 18 Pro", "name": "Today" }
+// -> frameId: element_today
+
+// createFrame
+{ "designId": "design_abc", "preset": "iPhone 18 Pro", "name": "Activity" }
+// -> frameId: element_activity
+
+// writeHtml
+{
+  "designId": "design_abc",
+  "parentId": "element_today",
+  "html": "<main data-name='Today' style='box-sizing:border-box;min-height:100%;padding:62px var(--space-4) 34px;background:var(--bg);color:var(--text)'><h1>Today</h1></main>"
+}
+
+// writeHtml
+{
+  "designId": "design_abc",
+  "parentId": "element_activity",
+  "html": "<main data-name='Activity' style='box-sizing:border-box;min-height:100%;padding:62px var(--space-4) 34px;background:var(--bg);color:var(--text)'><h1>Activity</h1></main>"
+}
+
+// getWebScreenshot (repeat for the other screen)
+{ "designId": "design_abc", "rootId": "element_today" }
+
+// exportDesign when asked for a 3× PNG of Today
+{ "designId": "design_abc", "rootId": "element_today", "format": "png", "pixelRatio": 3 }
+```
+
+Use the insets returned by `createFrame` if the screen size differs. Keep the
+bezel and camera out of the markup. Sheet draws them around the editable screen.
 
 ## Add a section
 

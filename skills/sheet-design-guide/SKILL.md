@@ -63,9 +63,9 @@ Pages the person adds in the editor work the same way.
 
 - Make each frame with `createFrame`: pass a preset name from
   `listFramePresets` (Phone, Tablet, Desktop, Presentation, Smartwatch, Paper,
-  Social media; for example `"iPhone 16"`) or a `width` and `height`. It makes
-  the same white, free-positioned, named frame the editor's Frame tool makes,
-  and sets it about 48px right of the last one. Use the returned `nodeId` as
+  Social media) or a `width` and `height`. It makes the same free-positioned
+  frame as the editor's Frame tool and spaces it beside existing frames.
+  Use the returned `frameId` as
   `parentId` for what goes inside. Only reach for a raw top-level `node.insert`
   (`parentId` null, `position:absolute`, `left`, `top`, `width`, `height`) when
   `createFrame` cannot say what you need.
@@ -78,6 +78,25 @@ Pages the person adds in the editor work the same way.
 - Reach for `createPage` only when the user asks for separate pages. The rules
   below apply to those.
 
+## Mobile screens
+
+- For a mobile request, call `createFrame { designId, preset: "iPhone 18 Pro", name }`
+  once per requested screen. Use each screen's `frameId` as `parentId` in
+  `writeHtml`, `writeCode` and layer inserts. Leave `left` and `top` out so
+  Sheet places the screens side by side with clearance around the hardware.
+- The default portrait screen is 402 × 874 logical px. Its background can go
+  edge to edge. Keep controls and important content within the returned
+  `device.safeArea` (62px top, 34px bottom by default), with suitable
+  horizontal padding. Use ordinary editable layout inside the screen.
+- Sheet supplies the bezel, rounded preview mask, and Dynamic Island on the
+  canvas. The rounded mask follows the screen's Clip content setting. Leave
+  the device chrome out of authored layers. Capture or export a screen
+  with `rootId: frameId` for just its design. Set `pixelRatio: 3` for
+  1206 × 2622 pixels at the default screen size.
+- When separate pages are requested, pass each `pageId` to `createFrame`.
+  Give a new bounded page enough space to contain its screen at the chosen
+  position, including the device preview. Keep unrelated existing pages as-is.
+
 ## Named pages (only when asked)
 
 When the user asks for variants, options, alternates, themes (light and dark),
@@ -85,7 +104,8 @@ breakpoints, or more than one screen as separate pages, each one is its own page
 
 - Call `createPage` once per variant, with its own name ("Hero A", "Hero B",
   "Dark") and the size that variant needs. Insert that variant's nodes with
-  `parentId` set to that page's `pageId`.
+  `parentId` set to that page's `pageId`, or to the mobile screen's `frameId`
+  if the variant is mobile.
 - Never place two variants side by side inside one page. Never widen or resize a
   page (root `width`/`height` patch) to make room for another variant. A page's
   size is the size of one design, so a 3040px-wide page holding two 1440px
@@ -196,6 +216,7 @@ When you are not alone:
    reusable class rules.
 6. **Build in meaningful batches.** Start with `createFrame` on Page 1 (see
    "Page 1 starts empty"); each variant or extra screen is another `createFrame`.
+   For mobile, use the iPhone 18 Pro preset (see "Mobile screens").
    Then write one coherent section per call inside that frame with
    `writeHtml { designId, parentId: frameId, html }`: ordinary HTML plus a
    `<style>` block becomes editable layers and stylesheet rules in one undoable
