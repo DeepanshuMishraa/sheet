@@ -184,19 +184,53 @@ pub fn kbd(t: &Theme, keys: &str) -> El {
     row().h(18.0).px(5.0).radius(5.0).items_center().fill(t.field).border(1.0, t.field_edge).child(label(keys, ty::MONO_XS, t.muted_fg))
 }
 
+thread_local! {
+    /// The knob control (switch, segmented, slider) a pointer is holding, by key. Builders
+    /// only see the theme, so the drag handlers record it here and the next build reads it.
+    static HELD: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Records a drag on the control `key`: held from pointer-down until it is let go.
+fn hold(key: &str, phase: rune::Phase) {
+    HELD.with(|h| match phase {
+        rune::Phase::Down => *h.borrow_mut() = Some(key.to_owned()),
+        rune::Phase::Up => *h.borrow_mut() = None,
+        _ => {}
+    });
+}
+
+/// Whether the control `key` is held right now.
+fn held(key: &str) -> bool {
+    HELD.with(|h| h.borrow().as_deref() == Some(key))
+}
+
+/// The far shadow a held drop of glass casts: near ones would refract into its rim.
+fn drop_shadow(t: &Theme) -> rune::Shadow {
+    rune::Shadow { x: 0.0, y: 6.0, blur: 14.0, spread: -2.0, color: Color::BLACK.alpha(if t.dark { 0.45 } else { 0.18 }), inset: false }
+}
+
 /// A switch, as macOS draws one: a capsule that fills with the accent when on and a white
 /// knob that slides across on a spring. Tap it to flip it, or hold the knob and drag it left
 /// or right: it flips as soon as the drag heads the other way, with a haptic tick. `set` runs
-/// with the new value only when it changes.
+/// with the new value only when it changes. While held, the knob swells into clear glass (on
+/// macOS) and the track bends through it, as iOS's liquid glass switches do.
 pub fn switch(t: &Theme, key: &str, on: bool, set: impl Fn(&mut App, bool) + 'static) -> El {
     const W: f32 = 32.0;
     const H: f32 = 20.0;
     const KNOB: f32 = 16.0;
+    let grabbed = held(key);
     let knob_id = format!("{key}/knob");
     let knob = el().key(knob_id.clone()).matched(knob_id).matched_in_place().matched_motion(rune::Spring::new(0.28, 0.12))
-        .size(KNOB, KNOB).radius(KNOB / 2.0).fill(Color::WHITE)
-        .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.5, spread: 0.0, color: Color::BLACK.alpha(0.25), inset: false })
-        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: Color::BLACK.alpha(0.08), inset: false });
+        .size(KNOB, KNOB).radius(KNOB / 2.0)
+        .scale(if grabbed { 1.45 } else { 1.0 }).scale_motion(mo::GROW);
+    let knob = match (grabbed, crate::lens::ON) {
+        (true, true) => knob.box_shadow(drop_shadow(t)).child(crate::lens::glass_layer(crate::lens::Glass::drop(t.dark), KNOB / 2.0)),
+        (true, false) => knob.fill(Color::WHITE.alpha(0.55)).box_shadow(drop_shadow(t)),
+        (false, _) => knob.fill(Color::WHITE)
+            .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.5, spread: 0.0, color: Color::BLACK.alpha(0.25), inset: false })
+            .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: Color::BLACK.alpha(0.08), inset: false }),
+    };
+    let held_key = key.to_owned();
     let track = if on { t.accent } else if t.dark { Color::WHITE.alpha(0.16) } else { Color::BLACK.alpha(0.12) };
     // What the switch shows during this gesture, so a drag flips it once per direction.
     let shown = std::rc::Rc::new(std::cell::Cell::new(on));
@@ -208,6 +242,7 @@ pub fn switch(t: &Theme, key: &str, on: bool, set: impl Fn(&mut App, bool) + 'st
         .child(knob)
         .child(el().grow(if on { 0.0 } else { 1.0 }))
         .on_drag(move |s: &mut App, d: &mut rune::Drag, tx: &mut Tx| {
+            hold(&held_key, d.phase);
             let want = match d.phase {
                 rune::Phase::Down => {
                     shown.set(on);
@@ -269,8 +304,9 @@ pub fn segmented(t: &Theme, key: &str, segs: Vec<Seg>, chosen: &str, pick: impl 
         // Options share the width equally, so a drag's offset in option widths says which
         // option is under the pointer.
         let drag = {
-            let (pick, ids, landed) = (pick.clone(), ids.clone(), landed.clone());
+            let (pick, ids, landed, held_key) = (pick.clone(), ids.clone(), landed.clone(), key.to_owned());
             move |a: &mut App, d: &mut rune::Drag, tx: &mut Tx| {
+                hold(&held_key, d.phase);
                 if d.phase == rune::Phase::Down || d.w <= 0.0 {
                     return;
                 }
@@ -291,11 +327,17 @@ pub fn segmented(t: &Theme, key: &str, segs: Vec<Seg>, chosen: &str, pick: impl 
             // top, a hairline edge and a soft drop. It slides to the next choice on a spring
             // with a little give, so a drag feels like it carries the knob.
             let (top, bottom) = if t.dark { (Color::WHITE.alpha(0.22), Color::WHITE.alpha(0.12)) } else { (Color::WHITE, rune::color::hex("#fafaf9").unwrap_or(Color::WHITE)) };
+            // While held it swells and clears, so the track shows through the glass.
+            let grabbed = held(key);
             let knob = el().key(pill_id.clone()).matched(pill_id.clone()).matched_in_place().matched_motion(rune::Spring::new(0.32, 0.18))
                 .absolute(0.0, 0.0).w_full().h_full().radius(8.0).continuous_corners()
+                .scale(if grabbed { 1.22 } else { 1.0 }).scale_motion(mo::GROW)
                 .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: if crate::lens::ON { Color::TRANSPARENT } else if t.dark { Color::WHITE.alpha(0.12) } else { Color::BLACK.alpha(0.1) }, inset: false });
             // On macOS the knob is a drop of lens glass; elsewhere a lit white chip.
-            cell = cell.child(if crate::lens::ON {
+            cell = cell.child(if grabbed {
+                let knob = knob.box_shadow(drop_shadow(t));
+                if crate::lens::ON { knob.child(crate::lens::glass_layer(crate::lens::Glass::drop(t.dark), 8.0)) } else { knob.fill(top.alpha(0.5)) }
+            } else if crate::lens::ON {
                 knob.child(crate::lens::glass_layer(crate::lens::Glass::knob(t.dark), 8.0))
             } else {
                 knob.fill(bottom).gradient(top, bottom)
@@ -513,8 +555,26 @@ pub fn slider(t: &Theme, key: &str, name: &str, readout: String, value: f32, cha
     }
     .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: if crate::lens::ON { Color::TRANSPARENT } else if t.dark { Color::WHITE.alpha(0.12) } else { Color::BLACK.alpha(0.1) }, inset: false })
     .child(handle);
+    // While held, a drop of clear glass swells over the handle and rides with it, so the pill's
+    // end and the field bend through it. It lands at its place at once (only its size springs),
+    // so it never trails the pointer.
+    let grabbed = held(key);
+    let (drop_w, drop_h) = (46.0, H + 8.0);
+    let drop = el().key(format!("{key}/drop"))
+        .pin(None, Some((H - 2.0 * INSET - drop_h) / 2.0), Some(6.5 - drop_w / 2.0), None).size(drop_w, drop_h)
+        .radius(drop_h / 2.0).continuous_corners()
+        .motion(Spring::NONE).animated_changes()
+        .scale(if grabbed { 1.0 } else { 0.0 }).scale_motion(mo::GROW)
+        .box_shadow(drop_shadow(t));
+    let drop = if crate::lens::ON {
+        drop.child(crate::lens::glass_layer(crate::lens::Glass::drop(t.dark), drop_h / 2.0))
+    } else {
+        drop.fill(Color::WHITE.alpha(if t.dark { 0.18 } else { 0.5 }))
+    };
+    let pill = pill.child(drop);
     let side = |e: El, left: Option<f32>, right: Option<f32>| e.pin(left, Some(0.0), right, Some(0.0));
     let step = std::rc::Rc::new(std::cell::Cell::new((v * 20.0).round() as i32));
+    let held_key = key.to_owned();
     row().key(key.to_owned()).w_full().min_w(0.0).h(H).padding(INSET).radius(R).continuous_corners().fill(t.field).items_center().focusable(true).label(name.to_owned())
         .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: Color::BLACK.alpha(if t.dark { 0.3 } else { 0.06 }), inset: true })
         .child(el().w(base).h_full())
@@ -523,6 +583,7 @@ pub fn slider(t: &Theme, key: &str, name: &str, readout: String, value: f32, cha
         .child(side(row().items_center(), Some(10.0), None).child(label(name, ty::SM, t.ink)))
         .child(side(row().items_center(), None, Some(16.0)).child(label(readout, ty::MONO_SM, t.muted_fg)))
         .on_drag(move |s: &mut App, d: &mut rune::Drag, tx: &mut Tx| {
+            hold(&held_key, d.phase);
             let span = (d.w - 2.0 * INSET - base).max(1.0);
             let at = ((d.x - INSET - base) / span).clamp(0.0, 1.0);
             let now = (at * 20.0).round() as i32;

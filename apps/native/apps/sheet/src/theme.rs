@@ -319,6 +319,8 @@ pub mod mo {
     pub const LIFT: Spring = Spring::new(0.3, 0.0);
     /// A thumbnail leaning in under the pointer: slower than the lift, so it reads as depth.
     pub const LEAN: Spring = Spring::new(0.55, 0.0);
+    /// A held knob swelling into a drop of glass and settling back, with a little give.
+    pub const GROW: Spring = Spring::new(0.32, 0.28);
     /// A pressed button's scale.
     pub const PRESS: f32 = 0.97;
 }

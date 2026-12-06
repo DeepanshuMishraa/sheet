@@ -48,6 +48,11 @@ impl Glass {
     pub fn knob(dark: bool) -> Glass {
         if dark { Glass { frost: 0.3, veil: 0.7, shade: 0.34, bevel: 8.0 } } else { Glass { frost: 0.15, veil: 0.7, shade: 1.0, bevel: 8.0 } }
     }
+
+    /// A knob while it is held: a clear drop with a deep rim, so the track bends through it.
+    pub fn drop(dark: bool) -> Glass {
+        if dark { Glass { frost: 0.0, veil: 0.08, shade: 0.5, bevel: 10.0 } } else { Glass { frost: 0.0, veil: 0.06, shade: 1.0, bevel: 10.0 } }
+    }
 }
 
 /// Whether in-window glass is drawn: macOS only.

@@ -17,8 +17,9 @@ use crate::theme::{Accent, Theme, elevation, gloss, mo, ty};
 use crate::widgets::{Felt, accent_shell, chip_shell, label, solid_sheet, tick};
 use crate::{App, ThemeChoice};
 
-/// Plays the welcome on every launch while it is being tuned. Set to `false` to show it once.
-pub const ALWAYS: bool = true;
+/// Plays the welcome on every launch while it is being tuned. `false` shows it once: finishing
+/// or skipping it saves `onboarded` in the prefs.
+pub const ALWAYS: bool = false;
 /// How long the welcome takes to fade off the file list at the end.
 const LEAVE_SECS: f64 = 0.45;
 
