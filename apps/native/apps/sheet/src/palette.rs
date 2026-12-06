@@ -24,6 +24,7 @@ pub enum Hit {
     Design { id: String, name: String, updated_at: i64, layers: usize },
     New,
     Settings,
+    Welcome,
 }
 
 impl Palette {
@@ -49,6 +50,9 @@ impl Palette {
         if words.is_empty() || matches("settings") {
             out.push(Hit::Settings);
         }
+        if !words.is_empty() && (matches("show welcome") || matches("onboarding")) {
+            out.push(Hit::Welcome);
+        }
         out
     }
 }
@@ -71,8 +75,8 @@ impl App {
             Hit::Design { id, .. } => self.open(&id),
             Hit::New => self.create(),
             Hit::Settings => self.open_settings(),
+            Hit::Welcome => self.open_onboarding(tx),
         }
-        let _ = tx;
     }
 
     /// Arrows, Return and Escape while the palette's field has focus.
@@ -120,6 +124,7 @@ fn hit_row(t: &Theme, hit: &Hit, n: usize) -> El {
         Hit::Design { name, updated_at, .. } => ("file", name.clone(), crate::panels::ago(*updated_at)),
         Hit::New => ("plus", "New design".into(), "⌘N".into()),
         Hit::Settings => ("settings", "Settings".into(), "⌘,".into()),
+        Hit::Welcome => ("sparkles", "Show welcome".into(), String::new()),
     };
     let pick = hit.clone();
     let r = row().key(format!("palette/hit/{n}")).w_full().h(ROW).px(10.0).gap(10.0).items_center().focusable(true).felt()

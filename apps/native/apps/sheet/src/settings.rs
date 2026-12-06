@@ -85,6 +85,8 @@ pub struct Prefs {
     pub vibrancy: f32,
     /// The editor's Components panel height, as last dragged.
     pub components_h: f32,
+    /// Whether the welcome overlay has been seen (or skipped), so it shows once.
+    pub onboarded: bool,
 }
 
 /// The Components panel's height before anyone drags it.
@@ -92,7 +94,7 @@ pub const COMPONENTS_H: f32 = 160.0;
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { theme: ThemeChoice::System, accent: Accent::Mono, vibrancy: 1.0, components_h: COMPONENTS_H }
+        Prefs { theme: ThemeChoice::System, accent: Accent::Mono, vibrancy: 1.0, components_h: COMPONENTS_H, onboarded: false }
     }
 }
 
@@ -117,6 +119,7 @@ impl Prefs {
             accent: v["accent"].as_str().and_then(Accent::parse).unwrap_or_default(),
             vibrancy: v["vibrancy"].as_f64().map(|x| (x as f32).clamp(0.0, 1.0)).unwrap_or(1.0),
             components_h: v["componentsHeight"].as_f64().map(|x| x as f32).filter(|x| x.is_finite() && *x > 0.0).unwrap_or(COMPONENTS_H),
+            onboarded: v["onboarded"].as_bool().unwrap_or(false),
         }
     }
 
@@ -127,12 +130,12 @@ impl Prefs {
             ThemeChoice::Light => "light",
             ThemeChoice::Dark => "dark",
         };
-        let text = serde_json::to_string_pretty(&json!({ "theme": theme, "accent": self.accent.id(), "vibrancy": self.vibrancy, "componentsHeight": self.components_h.round() })).map_err(|e| e.to_string())?;
+        let text = serde_json::to_string_pretty(&json!({ "theme": theme, "accent": self.accent.id(), "vibrancy": self.vibrancy, "componentsHeight": self.components_h.round(), "onboarded": self.onboarded })).map_err(|e| e.to_string())?;
         sheet_setup::write_atomic(path, &format!("{text}\n")).map_err(|e| format!("Settings could not be saved ({e}); they apply until Sheet quits."))
     }
 }
 
-fn home() -> PathBuf {
+pub(crate) fn home() -> PathBuf {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default()
 }
 

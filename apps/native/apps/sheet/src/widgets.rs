@@ -353,24 +353,6 @@ pub fn card(t: &Theme, e: El) -> El {
         .box_shadow(rune::Shadow { x: 0.0, y: 2.0, blur: 8.0, spread: -2.0, color: t.shadow, inset: false })
 }
 
-/// A floating panel (menus, the palette, pickers, dialogs). On macOS it is frosted lens glass
-/// over whatever it covers; elsewhere a solid surface. Pass `e` before adding its children
-/// (the glass goes first, under them) with `radius` matching its corners.
-pub fn floating(t: &Theme, e: El, radius: f32) -> El {
-    let [highlight, contact, ambient] = elevation(t);
-    let e = e.radius(radius).continuous_corners();
-    // The lens bends what lies just outside its edge into its rim, so glass keeps only the
-    // wide, far-off lift: a hairline or contact shadow there turns into a grey ring.
-    if crate::lens::ON {
-        return e.box_shadow(ambient).child(crate::lens::glass_layer(crate::lens::Glass::panel(t.dark), radius));
-    }
-    e.fill(t.float)
-        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: t.edge, inset: false })
-        .box_shadow(highlight)
-        .box_shadow(contact)
-        .box_shadow(ambient)
-}
-
 /// The surface of a window-like panel (dialogs, the ⌘K palette): the window's own colour, a
 /// faint hairline and a soft, deep shadow. No glass and no lit rim: these are windows, not
 /// chrome.

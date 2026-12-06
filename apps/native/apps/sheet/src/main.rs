@@ -16,6 +16,7 @@ mod editor_view;
 mod home;
 mod icons;
 mod menu;
+mod onboarding;
 mod motion;
 mod playback;
 mod inspector;
@@ -24,6 +25,7 @@ mod tabs;
 mod panels;
 mod props;
 mod settings;
+mod sound;
 mod lens;
 mod theme;
 mod variables;
@@ -100,6 +102,10 @@ pub struct App {
     pub tab_order: Vec<String>,
     /// The ⌘K palette, while it is open.
     pub palette: Option<palette::Palette>,
+    /// The welcome, while it is up (`onboarding.rs`).
+    pub onboarding: Option<onboarding::Onboarding>,
+    /// A snapshot or script run, with no real windows to open.
+    headless: bool,
 }
 
 /// Asset bytes read from the database at `path`; each read opens its own connection, since
@@ -119,6 +125,7 @@ impl App {
         let db = Db::open(&path).map_err(|e| e.to_string());
         let prefs_file = (path.as_os_str() != ":memory:").then(|| path.with_file_name("settings.json"));
         let prefs = prefs_file.as_deref().map(settings::Prefs::load_at).unwrap_or_default();
+        let onboarding = (!headless && (onboarding::ALWAYS || !prefs.onboarded)).then(|| onboarding::Onboarding::new());
         let images = sheet_render::Images::new(asset_source(path.clone()), true);
         let player = sheet_shaders::Player::spawn();
         let mut home = Home::new(images.clone(), player.clone());
@@ -164,6 +171,8 @@ impl App {
             background: Vec::new(),
             tab_order: Vec::new(),
             palette: None,
+            onboarding,
+            headless,
         }
     }
 
@@ -427,7 +436,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     tx.wake_after(std::time::Duration::from_millis(every));
     let now = sheet_db::now_ms();
     let presence = s.presence.clone();
-    let mut changed = false;
+    let mut changed = onboarding::poll(s, clock, tx);
     let due_home = clock - s.last_home_poll > 2.0;
     // An update check and the agent status answer from threads: look often while one is
     // pending, and redraw only when an answer lands.
@@ -519,6 +528,10 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     // `instant_changes`: layout, text, mounts and screen switches land at once instead of on
     // Rune's default springs and fades. Menus, dialogs and toasts opt back in.
     let mut root = el().key("root").w_full().h_full().instant_changes().child(screen);
+    // The welcome covers the window while it is up, and fades off the file list at the end.
+    if s.onboarding.is_some() {
+        root = root.child(onboarding::view(s, cx));
+    }
     if let Some(p) = &s.palette {
         root = root.child(palette::view(&s.theme(cx), p));
     }
@@ -689,6 +702,9 @@ fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if onboarding::on_key(s, ev, tx) {
+        return true;
+    }
     if s.paint_picker.is_some() {
         if ev.key == Key::Escape {
             inspector::close_paint_picker(s, false);
@@ -1033,6 +1049,23 @@ fn scene_home_light(s: &mut App) {
     s.theme_choice = ThemeChoice::Light;
 }
 
+/// The welcome's intro mid-beat, and its three pages a few seconds in.
+fn scene_welcome_intro(s: &mut App) {
+    s.onboarding = Some(onboarding::Onboarding::new().at(onboarding::Page::Intro, 1.4));
+}
+
+fn scene_welcome(s: &mut App) {
+    s.onboarding = Some(onboarding::Onboarding::new().at(onboarding::Page::Tour, 6.0));
+}
+
+fn scene_welcome_setup(s: &mut App) {
+    s.onboarding = Some(onboarding::Onboarding::new().at(onboarding::Page::Setup, 6.0));
+}
+
+fn scene_welcome_ready(s: &mut App) {
+    s.onboarding = Some(onboarding::Onboarding::new().at(onboarding::Page::Welcome, 6.0));
+}
+
 /// The file list's Undo notice up and the second tile lifted as if under the pointer. The
 /// notice is only shown: nothing in the database is deleted.
 fn scene_home_undo(s: &mut App) {
@@ -1085,6 +1118,7 @@ fn set_unbundled_app_icon() {
 }
 
 fn main() {
+    onboarding::register_fonts();
     #[cfg(target_os = "macos")]
     set_unbundled_app_icon();
     #[cfg(target_os = "windows")]
@@ -1095,7 +1129,7 @@ fn main() {
     }
 
     let spec = AppSpec::<App> {
-        scenes: &[("editor", scene_editor), ("inspector", scene_inspector), ("inspector-text", scene_inspector_text), ("layers", scene_layers), ("layers-light", scene_layers_light),("layers-dark", scene_layers_dark), ("motion", scene_motion),("component", scene_component), ("panels", scene_panels), ("toast", scene_toast), ("toast-dark", scene_toast_dark), ("dark", scene_dark), ("settings", scene_settings), ("palette", scene_palette), ("palette-dark", scene_palette_dark), ("home-light", scene_home_light), ("home-undo", scene_home_undo), ("settings-dark", scene_settings_dark), ("svg", scene_svg), ("svg-dark", scene_svg_dark)],
+        scenes: &[("editor", scene_editor), ("inspector", scene_inspector), ("inspector-text", scene_inspector_text), ("layers", scene_layers), ("layers-light", scene_layers_light),("layers-dark", scene_layers_dark), ("motion", scene_motion),("component", scene_component), ("panels", scene_panels), ("toast", scene_toast), ("toast-dark", scene_toast_dark), ("dark", scene_dark), ("settings", scene_settings), ("palette", scene_palette), ("palette-dark", scene_palette_dark), ("home-light", scene_home_light), ("welcome", scene_welcome), ("welcome-setup", scene_welcome_setup), ("welcome-ready", scene_welcome_ready), ("welcome-intro", scene_welcome_intro), ("home-undo", scene_home_undo), ("settings-dark", scene_settings_dark), ("svg", scene_svg), ("svg-dark", scene_svg_dark)],
         min_size: Some((960.0, 620.0)),
         on_key: Some(on_key),
         poll: Some(poll),

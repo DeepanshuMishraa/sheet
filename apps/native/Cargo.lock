@@ -3417,6 +3417,7 @@ name = "sheet"
 version = "1.2.0"
 dependencies = [
  "embed-resource",
+ "image",
  "objc2-app-kit 0.3.2",
  "rune",
  "rune-fx",

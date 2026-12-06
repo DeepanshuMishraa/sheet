@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use rune::{Align, Color, El, Side, Transition, Tx, col, el, row};
+use rune::{Align, El, Side, Transition, Tx, col, el, row};
 
 use crate::widgets::Felt;
 use crate::App;

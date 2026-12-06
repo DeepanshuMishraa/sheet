@@ -138,3 +138,25 @@ pub fn agent_logo(agent: sheet_setup::Agent, size: f32, ink: Color) -> El {
     };
     rune::icon(logo, size).color(ink)
 }
+
+/// An agent's logo in its own brand colours where it has them (Claude Code, Codex, VS Code,
+/// Antigravity). Cursor, GitHub Copilot and OpenCode are single-colour marks and draw in `ink`.
+pub fn agent_logo_color(agent: sheet_setup::Agent, size: f32, ink: Color) -> El {
+    use sheet_setup::Agent;
+
+    static CLAUDE_CODE: Icon = Icon::svg("claude-code-color", include_str!("../icons/agents/color/claude-code.svg"));
+    static CODEX: Icon = Icon::svg("codex-color", include_str!("../icons/agents/color/codex.svg"));
+    static VS_CODE: Icon = Icon::svg("vscode-color", include_str!("../icons/agents/color/vscode.svg"));
+    static ANTIGRAVITY: Icon = Icon::svg("antigravity-color", include_str!("../icons/agents/color/antigravity.svg"));
+
+    let logo = match agent {
+        Agent::ClaudeCode => &CLAUDE_CODE,
+        Agent::Codex => &CODEX,
+        Agent::VsCode => &VS_CODE,
+        Agent::Antigravity => &ANTIGRAVITY,
+        Agent::Cursor | Agent::GithubCopilot | Agent::OpenCode => return agent_logo(agent, size, ink),
+    };
+    // Codex's blossom fills only the middle of its box (its tile is dropped); match the others.
+    let size = if agent == Agent::Codex { size * 1.3 } else { size };
+    rune::icon(logo, size)
+}
