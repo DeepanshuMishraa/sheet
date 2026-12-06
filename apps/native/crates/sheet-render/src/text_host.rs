@@ -242,7 +242,7 @@ fn with_box_layout<T>(
 }
 
 /// Hit tests and highlights use the same shaping and alignment as the canvas renderer.
-fn with_review_text<T>(run: &TextRun, width: f32, read: impl FnOnce(&rune::text::parley::Layout<rune::text::Ink>, usize) -> T) -> T {
+pub(crate) fn with_review_text<T>(run: &TextRun, width: f32, read: impl FnOnce(&rune::text::parley::Layout<rune::text::Ink>, usize) -> T) -> T {
     let boxes: Vec<_> = span_boxes(run, false).into_iter().map(|(range, style)| SpanBoxRun {
         start: range.start as u32, end: range.end as u32, style,
     }).collect();

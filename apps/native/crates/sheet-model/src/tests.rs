@@ -1064,3 +1064,30 @@ fn prototype_actions_reject_handlers_and_nonweb_urls() {
         assert!(doc.interactions("a").is_empty());
     }
 }
+
+    #[test]
+    fn export_presets_round_trip_and_stay_out_of_html() {
+        use crate::export_presets::{self, ExportPreset, PresetFormat, Scale};
+        let first = ExportPreset::after(None);
+        let second = ExportPreset::after(Some(&first));
+        assert_eq!(second.label(), "2× PNG");
+        assert_eq!(second.file_name("card"), "card@2x.png");
+        let value = export_presets::serialize(&[first.clone(), second.clone()]);
+        assert_eq!(export_presets::parse(value.as_deref()), Ok(vec![first.clone(), second]));
+        assert_eq!(export_presets::serialize(&[]), None);
+        assert!(export_presets::parse(Some(r#"[{"scale":9,"format":"png"}]"#)).is_err(), "9× is out of range");
+        assert!(export_presets::parse(Some("not json")).is_err());
+        assert_eq!(Scale::new(3).map(Scale::next), Scale::new(1));
+        assert_eq!(Scale::new(4), None, "capture stops at 3×");
+        assert_eq!(PresetFormat::Pdf.next(), PresetFormat::Png);
+        assert_eq!(export_presets::duplicate_names(&[first.clone(), first], "a"), vec!["a.png".to_owned()]);
+
+        let doc = Document::empty("d", "D", 0.0);
+        let import = doc.import_html(r#"<div id="x">Hi</div>"#, crate::html::Target::Append { parent: None }).unwrap();
+        let mut doc = doc.apply(&Transaction::new("Fixture", import.operations)).unwrap().document;
+        let id = doc.nodes.keys().find(|id| doc.element(id).is_some()).cloned().unwrap();
+        if let Some(Node::Element(e)) = doc.nodes.get_mut(&id) {
+            e.attributes.insert(export_presets::ATTRIBUTE.into(), "[]".into());
+        }
+        assert!(!doc.to_html().contains(export_presets::ATTRIBUTE));
+    }

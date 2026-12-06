@@ -8,6 +8,11 @@ use sheet_css::glass::Material;
 const CANVAS: u32 = 0x5347_0000;
 const GROUP_MASK: u32 = 0xffff;
 
+/// A glass layer filling its parent, outside the canvas: the inspector previews presets with it.
+pub fn preview(glass: Material, radius: f32) -> El {
+    layer(glass, [radius; 4], None)
+}
+
 pub(crate) fn layer(glass: Material, corners: [f32; 4], group: Option<usize>) -> El {
     let lane = |n: f32, max: u32| (n.clamp(0.0, 1.0) * max as f32).round() as u32;
     let tint =

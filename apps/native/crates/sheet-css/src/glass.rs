@@ -68,4 +68,10 @@ impl Material {
             shadow: number("--glass-shadow", 0.4, 1.0),
         })
     }
+
+    /// The material a set of authored glass properties (`--glass`, `--glass-frost`, ...) makes,
+    /// or `None` for `--glass: none` or no `--glass` at all. Tints resolve against black.
+    pub fn from_properties(props: &std::collections::BTreeMap<String, String>) -> Option<Self> {
+        Self::from_css(props.get("--glass")?, Rgba::BLACK, |key| props.get(key).cloned())
+    }
 }

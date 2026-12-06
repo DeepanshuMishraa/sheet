@@ -30,8 +30,7 @@ pub struct Thumb {
     pub preview: Option<Rc<Preview>>,
 }
 
-/// A design deleted from the grid but still recoverable: the database holds it archived until
-/// the undo window closes, another design is deleted, or the notice is dismissed.
+/// The most recent archive operation, while its shortcut to restore is visible.
 pub struct PendingDelete {
     pub id: String,
     pub name: String,
@@ -55,6 +54,9 @@ const RADIUS: f32 = 14.0;
 
 pub struct Home {
     pub designs: Vec<DesignSummary>,
+    pub archived: bool,
+    pub by_name: bool,
+    pub list_view: bool,
     /// Thumbnails by design id.
     pub previews: HashMap<String, Thumb>,
     pub error: Option<String>,
@@ -67,13 +69,13 @@ pub struct Home {
 
 impl Home {
     pub fn new(images: sheet_render::Images, player: sheet_shaders::Player) -> Home {
-        Home { designs: Vec::new(), previews: HashMap::new(), error: None, images, player, hovered: None, pending_delete: None }
+        Home { designs: Vec::new(), archived: false, by_name: false, list_view: false, previews: HashMap::new(), error: None, images, player, hovered: None, pending_delete: None }
     }
 
     /// Lists the files again and drops previews that are out of date. The previews themselves
     /// are built by [`Home::build_previews`] a few per frame, so the window shows at once.
     pub fn refresh(&mut self, db: &sheet_db::Db) {
-        match db.list(Listing::Active) {
+        match db.list(if self.archived { Listing::Archived } else { Listing::Active }) {
             Ok(list) => {
                 self.designs = list;
                 self.error = None;
@@ -88,9 +90,8 @@ impl Home {
     }
 
     /// Takes design `id` off the grid, recoverable with [`Home::undo_delete`] for
-    /// [`UNDO_WINDOW`]. A design still waiting from an earlier delete is removed for good first.
+    /// [`UNDO_WINDOW`]. Older archived designs can be restored from the Archived view.
     pub fn delete(&mut self, db: &sheet_db::Db, id: &str) -> Result<(), sheet_db::DbError> {
-        self.purge(db)?;
         let name = self.designs.iter().find(|d| d.id == id).map_or_else(|| "Untitled".to_owned(), |d| d.name.clone());
         db.set_archived(id, true)?;
         self.pending_delete = Some(PendingDelete { id: id.to_owned(), name, since: Instant::now() });
@@ -107,29 +108,13 @@ impl Home {
         Ok(true)
     }
 
-    /// Removes the design waiting on undo for good, if any.
-    pub fn purge(&mut self, db: &sheet_db::Db) -> Result<(), sheet_db::DbError> {
-        if let Some(p) = &self.pending_delete {
-            db.delete(&p.id)?;
+    /// Dismisses the undo notice after its timeout. The document stays in Archived.
+    pub fn expire_undo(&mut self, now: Instant) -> bool {
+        if self.pending_delete.as_ref().is_some_and(|p| now.duration_since(p.since) >= UNDO_WINDOW) {
             self.pending_delete = None;
+            return true;
         }
-        Ok(())
-    }
-
-    /// Purges the pending delete once its undo window has passed at `now`. Returns whether
-    /// anything changed on screen.
-    pub fn purge_expired(&mut self, db: &sheet_db::Db, now: Instant) -> bool {
-        match &self.pending_delete {
-            Some(p) if now.duration_since(p.since) >= UNDO_WINDOW => {
-                let name = p.name.clone();
-                if let Err(e) = self.purge(db) {
-                    self.pending_delete = None;
-                    self.error = Some(format!("\u{201c}{name}\u{201d} could not be removed for good: {e}. It stays hidden from your designs; delete it again later."));
-                }
-                true
-            }
-            _ => false,
-        }
+        false
     }
 
     /// Whether some listed file has no thumbnail, or one drawn before images it shows arrived.
@@ -386,11 +371,42 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
     let content_w = (window_w - 2.0 * GUTTER).min(MAX_W) - 2.0 * PAD_X;
     let columns = (((content_w + GAP) / (MIN_COL + GAP)).floor() as usize).clamp(1, 6);
     let hovered = home.hovered.as_deref();
-    let mut grid = col().w_full().grid_columns(&vec![rune::GridTrack::new(0.0, 1.0); columns]).gaps(GAP + 8.0, GAP).animated_changes()
-        .child(new_tile(t, hovered == Some("home/new")));
-    for (order, d) in home.designs.iter().enumerate() {
-        let lifted = hovered.is_some_and(|k| k.strip_prefix("tile/") == Some(d.id.as_str()));
-        grid = grid.child(tile(t, d, home.previews.get(&d.id).and_then(|t| t.preview.as_ref()), lifted, menu_key, order + 1));
+    let mut designs: Vec<_> = home.designs.iter().collect();
+    if home.by_name {
+        designs.sort_by_cached_key(|design| design.name.to_lowercase());
+    }
+    let list = home.list_view || home.archived;
+    let mut grid = col().w_full().gap(6.0);
+    if !list {
+        grid = grid.grid_columns(&vec![rune::GridTrack::new(0.0, 1.0); columns]).gaps(GAP + 8.0, GAP)
+            .animated_changes().child(new_tile(t, hovered == Some("home/new")));
+    }
+    for (order, d) in designs.into_iter().enumerate() {
+        let id = d.id.clone();
+        if home.archived {
+            grid = grid.child(row().key(format!("archive/{id}")).w_full().items_center().gap(8.0)
+                .child(label(d.name.clone(), ty::SM, t.ink).truncate().grow(1.0))
+                .child(crate::widgets::ghost(t, &format!("restore/{id}"), "Restore")
+                    .on_press(move |s: &mut App| s.with_home(|h, db| {
+                        if let Err(error) = db.set_archived(&id, false) {
+                            h.error = Some(error.to_string());
+                        } else {
+                            if h.pending_delete.as_ref().is_some_and(|p| p.id == id) {
+                                h.pending_delete = None;
+                            }
+                            h.refresh(db);
+                        }
+                    }))));
+        } else if list {
+            grid = grid.child(row().key(format!("tile/{id}")).w_full().h(34.0).px(8.0).items_center().gap(8.0)
+                .hover(t.hover).focusable(true).label(d.name.clone())
+                .child(label(d.name.clone(), ty::SM, t.ink).truncate().grow(1.0))
+                .child(label(crate::panels::ago(d.updated_at), ty::XS, t.muted_fg))
+                .on_press(move |s: &mut App| s.open(&id)));
+        } else {
+            let lifted = hovered.is_some_and(|k| k.strip_prefix("tile/") == Some(d.id.as_str()));
+            grid = grid.child(tile(t, d, home.previews.get(&d.id).and_then(|t| t.preview.as_ref()), lifted, menu_key, order + 1));
+        }
     }
 
     let mut main = col().w_full().max_w(MAX_W).px(PAD_X).pt(44.0).pb(72.0).self_center();
@@ -403,7 +419,17 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
     }
     main = main
         .child(col().w_full().gap(6.0).pb(32.0)
-            .child(label("Designs", ty::HEADING, t.ink))
+            .child(row().w_full().items_center().gap(8.0)
+                .child(label(if home.archived { "Archived" } else { "Designs" }, ty::HEADING, t.ink).grow(1.0))
+                .child(crate::widgets::ghost(t, "home/archive", if home.archived { "Active designs" } else { "Archived" })
+                    .on_press(|s: &mut App| s.with_home(|h, db| { h.archived = !h.archived; h.refresh(db); })))
+                .child(crate::widgets::ghost(t, "home/sort", if home.by_name { "Sort: Name" } else { "Sort: Recent" })
+                    .on_press(|s: &mut App| s.with_home(|h, _| h.by_name = !h.by_name)))
+                .children((!home.archived).then(|| row().gap(6.0)
+                    .child(crate::widgets::ghost(t, "home/layout", if home.list_view { "Grid" } else { "List" })
+                        .on_press(|s: &mut App| s.with_home(|h, _| h.list_view = !h.list_view)))
+                    .child(crate::widgets::ghost(t, "home/new-button", "New design").on_press(|s: &mut App| s.create()))
+                    .child(crate::menu::import_button(t)))))
             .child(label(summary(&home.designs), ty::SM, t.muted_fg).wrap()))
         .child(grid);
 
@@ -450,18 +476,18 @@ mod tests {
     }
 
     #[test]
-    fn a_delete_becomes_permanent_after_the_undo_window_or_the_next_delete() {
+    fn archived_designs_survive_the_undo_window_and_the_next_archive() {
         let Ok(db) = sheet_db::Db::in_memory() else { panic!("db") };
         let (Ok(a), Ok(b)) = (db.create("A"), db.create("B")) else { panic!("create") };
         let mut home = home_with(&db);
         assert!(home.delete(&db, &a.id).is_ok());
         assert!(home.delete(&db, &b.id).is_ok());
-        assert!(db.get(&a.id).is_err(), "the earlier delete is purged by the next one");
+        assert!(db.get(&a.id).is_ok(), "the earlier archived design still exists");
         let Some(since) = home.pending_delete.as_ref().map(|p| p.since) else { panic!("pending") };
-        assert!(!home.purge_expired(&db, since + Duration::from_secs(1)), "still undoable");
+        assert!(!home.expire_undo(since + Duration::from_secs(1)), "still undoable");
         assert!(db.get(&b.id).is_ok());
-        assert!(home.purge_expired(&db, since + UNDO_WINDOW));
-        assert!(db.get(&b.id).is_err(), "gone for good once the window closes");
+        assert!(home.expire_undo(since + UNDO_WINDOW));
+        assert!(db.get(&b.id).is_ok(), "the archived design still exists");
         assert!(home.pending_delete.is_none() && home.error.is_none());
     }
 

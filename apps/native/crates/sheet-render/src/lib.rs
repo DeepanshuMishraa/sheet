@@ -17,6 +17,7 @@ use sheet_model::{Document, PageId};
 pub use capture::{CaptureError, CaptureOptions, Captured, Frames, ImageFormat, capture, thumbnail};
 pub mod glass;
 pub mod web_assets;
+pub mod vector;
 pub use images::{AssetSource, Images, asset_ids_in};
 pub use paint::{Media, NoMedia, Paint, SvgPaintKind, content_bounds, icon_el, icon_el_in, shape_d, svg_paints};
 pub use text_host::{RuneHost, color};

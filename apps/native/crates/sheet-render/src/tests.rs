@@ -447,3 +447,24 @@ fn glass_group_joins_adjacent_sibling_lenses() {
     let join = image.get_pixel(42, 22);
     assert!(join[1] > join[0], "the overlap bridge is glass: {join:?}");
 }
+
+#[test]
+fn svg_export_draws_boxes_borders_gradients_and_wrapped_text_as_vectors() {
+    let doc = Document::empty("d", "D", 0.0);
+    let html = r#"<div style="position:absolute;left:0;top:0;width:240px;padding:12px;background:linear-gradient(90deg,#ff0000,#0000ff);border:2px solid #00ff00;border-radius:8px"><p style="margin:0;font-size:16px;color:#111111">A headline long enough to wrap onto a second line &amp; more</p></div>"#;
+    let import = doc.import_html(html, sheet_model::html::Target::Append { parent: None }).unwrap();
+    let doc = doc.apply(&sheet_model::Transaction::new("Fixture", import.operations)).unwrap().document;
+    let out = crate::vector::svg(Rc::new(doc), &opts(None, 1.0)).unwrap();
+    assert!(out.svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""), "{}", out.svg);
+    assert!(out.svg.contains("<linearGradient"), "the gradient is a vector gradient");
+    assert!(out.svg.contains("stroke=\"#00ff00\""), "the border is a stroke");
+    assert!(out.svg.matches("<text ").count() >= 2, "the paragraph wraps into lines: {}", out.svg);
+    assert!(out.svg.contains("&amp; more"), "text is escaped");
+    assert!(out.width > 200.0 && out.height > 0.0);
+}
+
+#[test]
+fn svg_export_of_a_missing_node_says_so() {
+    let err = crate::vector::svg(Rc::new(doc()), &opts(Some("nope"), 1.0)).unwrap_err();
+    assert!(matches!(err, CaptureError::MissingNode(_)));
+}

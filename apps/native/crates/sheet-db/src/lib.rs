@@ -17,6 +17,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sheet_model::Document;
 
 pub const LOCAL_USER: &str = "local";
+/// The `page_key` that stands for Page 1, which has no node id.
+const PAGE_ONE_KEY: &str = "";
 
 #[derive(Debug)]
 pub enum DbError {
@@ -150,6 +152,7 @@ CREATE TABLE IF NOT EXISTS `asset` (`id` text PRIMARY KEY NOT NULL, `user_id` te
 CREATE TABLE IF NOT EXISTS `user_preferences` (`user_id` text PRIMARY KEY NOT NULL, `shortcuts` text NOT NULL, `updated_at` integer NOT NULL, FOREIGN KEY (`user_id`) REFERENCES `user`(`id`) ON UPDATE no action ON DELETE cascade);
 CREATE TABLE IF NOT EXISTS `design_comment` (`id` text NOT NULL, `design_id` text NOT NULL, `user_id` text NOT NULL, `node_id` text NOT NULL, `node_label` text NOT NULL, `body` text NOT NULL, `author` text DEFAULT 'user' NOT NULL, `resolved_at` integer, `created_at` integer NOT NULL, `updated_at` integer NOT NULL, PRIMARY KEY(`id`, `user_id`), FOREIGN KEY (`design_id`,`user_id`) REFERENCES `design`(`id`,`user_id`) ON UPDATE no action ON DELETE cascade);
 CREATE TABLE IF NOT EXISTS `design_layer_state` (`design_id` text NOT NULL, `user_id` text NOT NULL, `collapsed` text NOT NULL, `updated_at` integer NOT NULL, PRIMARY KEY(`design_id`, `user_id`), FOREIGN KEY (`design_id`,`user_id`) REFERENCES `design`(`id`,`user_id`) ON UPDATE no action ON DELETE cascade);
+CREATE TABLE IF NOT EXISTS `design_view_state` (`design_id` text NOT NULL, `user_id` text NOT NULL, `page_key` text NOT NULL, `pan_x` real NOT NULL, `pan_y` real NOT NULL, `zoom` real NOT NULL, `updated_at` integer NOT NULL, PRIMARY KEY(`design_id`, `user_id`, `page_key`), FOREIGN KEY (`design_id`,`user_id`) REFERENCES `design`(`id`,`user_id`) ON UPDATE no action ON DELETE cascade);
 CREATE TABLE IF NOT EXISTS `editor_focus` (`user_id` text PRIMARY KEY NOT NULL, `design_id` text NOT NULL, `draft_id` text, `page_id` text, `selection` text NOT NULL, `updated_at` integer NOT NULL);
 "#;
 
@@ -446,6 +449,42 @@ impl Db {
         Ok(())
     }
 
+    /// The camera (pan and zoom) last used on each page of `design`. Page 1, which has no node,
+    /// is `None`. Rows with a zoom that is not a positive number are skipped.
+    pub fn page_cameras(&self, design: &str) -> Result<Vec<(Option<String>, [f32; 2], f32)>, DbError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT page_key, pan_x, pan_y, zoom FROM design_view_state WHERE design_id = ?1 AND user_id = ?2")
+            .map_err(sql("read page cameras"))?;
+        let rows = stmt
+            .query_map(params![design, LOCAL_USER], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?)))
+            .map_err(sql("read page cameras"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (key, x, y, zoom) = row.map_err(sql("read page cameras"))?;
+            if !(zoom.is_finite() && zoom > 0.0 && x.is_finite() && y.is_finite()) {
+                continue;
+            }
+            let page = (key != PAGE_ONE_KEY).then_some(key);
+            out.push((page, [x as f32, y as f32], zoom as f32));
+        }
+        Ok(out)
+    }
+
+    /// Remembers the camera on one page of `design`, replacing the one saved before.
+    pub fn set_page_camera(&self, design: &str, page: Option<&str>, pan: [f32; 2], zoom: f32) -> Result<(), DbError> {
+        if !(zoom.is_finite() && zoom > 0.0 && pan[0].is_finite() && pan[1].is_finite()) {
+            return Err(DbError::Invalid(format!("The camera (pan {pan:?}, zoom {zoom}) is not a real position, so it was not remembered. The design itself is unchanged.")));
+        }
+        self.conn
+            .execute(
+                "INSERT INTO design_view_state (design_id, user_id, page_key, pan_x, pan_y, zoom, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(design_id, user_id, page_key) DO UPDATE SET pan_x = excluded.pan_x, pan_y = excluded.pan_y, zoom = excluded.zoom, updated_at = excluded.updated_at",
+                params![design, LOCAL_USER, page.unwrap_or(PAGE_ONE_KEY), f64::from(pan[0]), f64::from(pan[1]), f64::from(zoom), now_ms()],
+            )
+            .map_err(sql("save page camera"))?;
+        Ok(())
+    }
+
     /// Tells agents what the person has selected: the open design, its branch and page, and
     /// the selected node ids. One row; the latest editor to write wins.
     pub fn set_editor_focus(&self, focus: &EditorFocus) -> Result<(), DbError> {
@@ -679,6 +718,20 @@ mod tests {
         assert!(db.set_collapsed_layers(&d.id, &["a".into(), "b".into()]).is_ok());
         assert!(db.set_collapsed_layers(&d.id, &["b".into()]).is_ok());
         assert_eq!(db.collapsed_layers(&d.id).ok(), Some(vec!["b".to_owned()]));
+    }
+
+    #[test]
+    fn page_cameras_are_remembered_per_page_and_reject_bad_values() {
+        let Ok(db) = Db::in_memory() else { panic!("db opens") };
+        let Ok(d) = db.create("Card") else { panic!("create") };
+        assert_eq!(db.page_cameras(&d.id).ok().map(|c| c.len()), Some(0));
+        assert!(db.set_page_camera(&d.id, None, [10.0, -20.0], 0.5).is_ok());
+        assert!(db.set_page_camera(&d.id, Some("page_2"), [1.0, 2.0], 2.0).is_ok());
+        assert!(db.set_page_camera(&d.id, None, [30.0, 40.0], 0.25).is_ok());
+        assert!(db.set_page_camera(&d.id, None, [0.0, 0.0], 0.0).is_err());
+        let Ok(mut cams) = db.page_cameras(&d.id) else { panic!("read cameras") };
+        cams.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(cams, vec![(None, [30.0, 40.0], 0.25), (Some("page_2".to_owned()), [1.0, 2.0], 2.0)]);
     }
 
     #[test]

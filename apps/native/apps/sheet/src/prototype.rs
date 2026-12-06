@@ -28,7 +28,6 @@ pub(crate) struct Prototype {
     key_focus: bool,
     device: PreviewDevice,
     device_picker: bool,
-    hotspots: bool,
     hotspots_until: Option<f64>,
     pub render: Option<Frame>,
     basis: Option<Frame>,
@@ -120,7 +119,6 @@ impl Prototype {
             key_focus: false,
             device: PreviewDevice::Frame,
             device_picker: false,
-            hotspots: false,
             hotspots_until: None,
             render: None,
             basis: None,
@@ -545,6 +543,7 @@ impl Editor {
         let current = play.current.clone();
         self.prototype = Some(Box::new(play));
         self.play_scene_clips(Some(current));
+        self.fit_prototype();
         self.canvas_gen += 1;
     }
 
@@ -554,7 +553,7 @@ impl Editor {
             self.reset_play_scene_orbits();
             let (page, selection, pan, zoom) = play.original;
             if page != self.page {
-                self.set_page(page);
+                self.set_play_page(page);
                 self.fitted = true;
             }
             self.select(selection.filter(|id| self.doc.nodes.contains_key(id)));
@@ -585,25 +584,22 @@ impl Editor {
             play.device = device;
             play.scroll.clear();
             play.refresh(self, clock);
-            if let Some((_, _, layout)) = &play.render
-                && let Some(&index) = layout.by_node.get(&play.current)
-            {
-                let [x, y, w, h] = layout.boxes[index].rect;
-                let zx = (self.viewport[2] - 80.0).max(64.0) / w.max(1.0);
-                let zy = (self.viewport[3] - 100.0).max(64.0) / h.max(1.0);
-                let zoom = self.zoom.min(zx).min(zy);
-                self.set_camera(
-                    [
-                        (self.viewport[2] - w * zoom) * 0.5 - x * zoom,
-                        (self.viewport[3] - h * zoom) * 0.5 - y * zoom,
-                    ],
-                    zoom,
-                );
-            }
             self.canvas_gen += 1;
         }
         play.device_picker = false;
         self.show_prototype(play);
+        self.fit_prototype();
+    }
+
+    pub(crate) fn fit_prototype(&mut self) {
+        let Some(play) = &self.prototype else { return };
+        let Some([x, y, w, h]) = self.displayed_rect(&play.current) else { return };
+        let [_, _, vw, vh] = self.viewport;
+        if vw <= 0.0 || vh <= 0.0 {
+            return;
+        }
+        let zoom = ((vw - 48.0) / w.max(1.0)).min((vh - 112.0) / h.max(1.0)).clamp(crate::editor::MIN_ZOOM, 1.0);
+        self.set_camera([(vw - w * zoom) * 0.5 - x * zoom, (vh - h * zoom) * 0.5 - y * zoom], zoom);
     }
 
     fn play_hit(&self, play: &Prototype, point: [f32; 2]) -> Option<NodeId> {
@@ -703,7 +699,7 @@ impl Editor {
         let page = sheet_render::page_of(&self.doc, to);
         let same_page = page == self.page;
         if !same_page {
-            self.set_page(page);
+            self.set_play_page(page);
             self.fitted = true;
         }
         let Some([x, y, w, h]) = self.displayed_rect(to) else {
@@ -1173,20 +1169,20 @@ pub(crate) fn outline(t: &crate::theme::Theme, ed: &Editor, mut layer: rune::El)
         .get(&id)
         .and_then(sheet_model::frames::DeviceFrame::of)
         .map_or(0.0, |device| device.outset as f32 * ed.zoom);
-    let top = y - 35.0 - outset;
+    let top = y - 54.0 - outset;
+    // Each control is its own named button, so a screen reader (and accessibility-driven
+    // tools) can press Exit without landing on the window's close button.
     let control = |caption: &str, key: &str| {
-        label(caption, ty::XS, t.ink)
+        row()
             .key(key.to_owned())
+            .h(23.0)
             .px(6.0)
+            .radius(6.0)
+            .items_center()
+            .hover(t.hover)
             .focusable(true)
-    };
-    let browser = |caption: &str, key: &str, mode: BrowserPlay, help: &str| {
-        let frame = id.clone();
-        control(caption, key)
-            .help(help.to_owned())
-            .on_press_tx(move |s: &mut App, tx| {
-                s.prototype_browser(&frame, mode, tx);
-            })
+            .label(caption.to_owned())
+            .child(label(caption, ty::XS, t.ink))
     };
     let dock = row()
         .key("play-controls")
@@ -1205,7 +1201,7 @@ pub(crate) fn outline(t: &crate::theme::Theme, ed: &Editor, mut layer: rune::El)
                 .size(w, h)
                 .border(1.5, t.selection),
         );
-        if play.hotspots || play.hotspots_until.is_some() {
+        if play.hotspots_until.is_some() {
             for hotspot in tree_ids(&ed.doc, &id)
                 .into_iter()
                 .filter(|id| focusable(&ed.doc, id))
@@ -1232,14 +1228,15 @@ pub(crate) fn outline(t: &crate::theme::Theme, ed: &Editor, mut layer: rune::El)
             )
             .child(
                 control("Hotspots", "prototype/hotspots")
-                    .color(if play.hotspots { t.selection } else { t.ink })
-                    .on_press(|s: &mut App| {
+                    .on_press_tx(|s: &mut App, tx: &mut Tx| {
                         if let Some(play) = s.editor_mut().and_then(|ed| ed.prototype.as_mut()) {
-                            play.hotspots = !play.hotspots;
+                            let timeout = Duration::from_millis(580);
+                            play.hotspots_until = Some(tx.clock() + timeout.as_secs_f64());
+                            tx.wake_after(timeout);
                         }
                     }),
             )
-            .child(control("Stop", "prototype/stop").on_press(|s: &mut App| {
+            .child(control("Exit", "prototype/stop").help("Exit Play · Esc").on_press(|s: &mut App| {
                 if let Some(ed) = s.editor_mut() {
                     ed.stop_prototype();
                 }
@@ -1255,19 +1252,7 @@ pub(crate) fn outline(t: &crate::theme::Theme, ed: &Editor, mut layer: rune::El)
                             }
                         }
                     }),
-            )
-            .child(browser(
-                "Browser",
-                "prototype/browser",
-                BrowserPlay::Html,
-                "Open live browser Play",
-            ))
-            .child(browser(
-                "Compare",
-                "prototype/compare",
-                BrowserPlay::Compare,
-                "Compare with a native capture at the same size",
-            )),
+            ),
         );
         if play.device_picker {
             let mut picker = row()
@@ -1302,28 +1287,13 @@ pub(crate) fn outline(t: &crate::theme::Theme, ed: &Editor, mut layer: rune::El)
         }
         layer
     } else if ed.gesture.is_idle() && ed.canvas_text.is_none() {
-        let device_frame = id.clone();
-        let html = browser(
-            "Browser",
-            "prototype/browser",
-            BrowserPlay::Html,
-            "Open live browser Play",
-        );
-        let react = browser(
-            "React",
-            "prototype/react",
-            BrowserPlay::React,
-            "Run the frame in React",
-        );
-        let compare = browser(
-            "Compare",
-            "prototype/compare",
-            BrowserPlay::Compare,
-            "Compare with a native capture at the same size",
-        );
+        use crate::menu::{Item, Menu};
+        use crate::widgets::{icon_button, primary_icon};
+        let menu_frame = id.clone();
         layer.child(
             dock.child(
-                control("Play", "prototype/play")
+                primary_icon(t, "prototype/play", "play", "Play")
+                    .h(24.0)
                     .help("Play frame · ⌘↩")
                     .on_press_tx(move |s: &mut App, tx| {
                         s.with_editor(|ed, db| {
@@ -1332,23 +1302,32 @@ pub(crate) fn outline(t: &crate::theme::Theme, ed: &Editor, mut layer: rune::El)
                         });
                     }),
             )
-            .child(html)
-            .child(react)
-            .child(compare)
-            .child(
-                control("Device", "prototype/device")
-                    .help("Choose a preview viewport")
-                    .on_press_tx(move |s: &mut App, tx| {
-                        s.with_editor(|ed, db| {
-                            ed.commit_canvas_text(db);
-                            ed.start_prototype(device_frame.clone(), tx.clock());
-                            if let Some(play) = &mut ed.prototype {
-                                play.device_picker = true;
+            .child(icon_button(t, "prototype/options", "more", "Play options")
+                .on_press(move |s: &mut App| {
+                    let frame = menu_frame.clone();
+                    s.open_menu(Menu::new("prototype/options", move |s, item, tx| {
+                        match item {
+                            "browser" => s.prototype_browser(&frame, BrowserPlay::Html, tx),
+                            "react" => s.prototype_browser(&frame, BrowserPlay::React, tx),
+                            "compare" => s.prototype_browser(&frame, BrowserPlay::Compare, tx),
+                            "device" => {
+                                s.with_editor(|ed, db| {
+                                    ed.commit_canvas_text(db);
+                                    ed.start_prototype(frame.clone(), tx.clock());
+                                    if let Some(play) = &mut ed.prototype {
+                                        play.device_picker = true;
+                                    }
+                                });
+                                tx.focus("prototype/device/frame", true);
                             }
-                        });
-                        tx.focus("prototype/device/frame", true);
-                    }),
-            ),
+                            _ => {}
+                        }
+                    })
+                    .item(Item::new("browser", "Open in browser"))
+                    .item(Item::new("react", "Run as React"))
+                    .item(Item::new("compare", "Compare"))
+                    .item(Item::new("device", "Device")));
+                })),
         )
     } else {
         layer

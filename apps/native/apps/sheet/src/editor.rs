@@ -10,6 +10,7 @@ use sheet_db::branches::{Draft, Status};
 use sheet_db::{Db, DesignSummary};
 use sheet_layout::Layout;
 use sheet_model::ops::NodePatch;
+use sheet_model::export_presets::{self, ExportPreset, PresetFormat};
 use sheet_model::{Document, Node, NodeId, Operation, PageId, Transaction};
 
 use sheet_render::lay_out;
@@ -140,6 +141,7 @@ pub struct Editor {
     pub undo: Vec<Transaction>,
     pub redo: Vec<Transaction>,
     pub pan: [f32; 2],
+    page_cameras: std::collections::HashMap<PageId, ([f32; 2], f32)>,
     pub zoom: f32,
     pub live_pan: Live<[f32; 2]>,
     pub live_zoom: Live<f32>,
@@ -185,6 +187,8 @@ pub struct Editor {
     pub show_resolved: bool,
     pub export_format: ExportFormat,
     pub export_scale: f32,
+    pub export_preview: Option<crate::panels::ExportPreview>,
+    pub export_code_preview: Option<crate::panels::CodePreview>,
     pub figma_report: Option<crate::figma_import::Report>,
     /// Export the selection alone (else the page).
     pub export_selection: bool,
@@ -269,6 +273,10 @@ pub struct Editor {
     /// selection and closes without one; its button opens or closes it by hand.
     pub left_open: bool,
     pub right_open: bool,
+    /// View > Rulers: pixel rulers along the canvas top and left edges.
+    pub rulers: bool,
+    /// View > Pixel Grid: a one-pixel grid drawn once zoomed in far enough to see pixels.
+    pub pixel_grid: bool,
     /// The Components panel's height at the press while the rule above it is dragged; the
     /// height itself is a preference (`Prefs::components_h`), kept across launches.
     pub components_resize: Option<f32>,
@@ -505,6 +513,8 @@ pub enum RightTab {
 pub enum ExportFormat {
     Png,
     Jpg,
+    Svg,
+    Pdf,
     Html,
     Tsx,
     Jsx,
@@ -512,17 +522,24 @@ pub enum ExportFormat {
 }
 
 impl ExportFormat {
-    pub const ALL: [ExportFormat; 6] = [ExportFormat::Png, ExportFormat::Jpg, ExportFormat::Html, ExportFormat::Tsx, ExportFormat::Jsx, ExportFormat::Json];
+    pub const ALL: [ExportFormat; 8] = [ExportFormat::Png, ExportFormat::Jpg, ExportFormat::Svg, ExportFormat::Pdf, ExportFormat::Html, ExportFormat::Tsx, ExportFormat::Jsx, ExportFormat::Json];
 
     pub fn ext(self) -> &'static str {
         match self {
             ExportFormat::Png => "png",
             ExportFormat::Jpg => "jpg",
+            ExportFormat::Svg => "svg",
+            ExportFormat::Pdf => "pdf",
             ExportFormat::Html => "html",
             ExportFormat::Tsx => "tsx",
             ExportFormat::Jsx => "jsx",
             ExportFormat::Json => "json",
         }
+    }
+
+    /// A picture of the design (with a scale), rather than code.
+    pub fn is_image(self) -> bool {
+        matches!(self, ExportFormat::Png | ExportFormat::Jpg | ExportFormat::Svg | ExportFormat::Pdf)
     }
 }
 
@@ -597,6 +614,7 @@ impl Editor {
             undo: Vec::new(),
             redo: Vec::new(),
             pan: [0.0, 0.0],
+            page_cameras: Default::default(),
             zoom: 1.0,
             live_pan: Live::new([0.0, 0.0]),
             live_zoom: Live::new(1.0),
@@ -633,6 +651,8 @@ impl Editor {
             show_resolved: false,
             export_format: ExportFormat::Png,
             export_scale: 2.0,
+            export_preview: None,
+            export_code_preview: None,
             figma_report: None,
             export_selection: false,
             export_tailwind: false,
@@ -678,7 +698,9 @@ impl Editor {
             pen: Vec::new(),
             pen_hover: None,
             left_open: true,
-            right_open: false,
+            right_open: true,
+            rulers: false,
+            pixel_grid: true,
             components_resize: None,
             css_open: false,
             scrub: None,
@@ -874,16 +896,16 @@ impl Editor {
     pub fn save_version(&mut self, db: &Db) {
         self.refresh_versions(db);
         let name = self.version_name.text.trim().to_owned();
-        let name = if name.is_empty() { format!("Commit {}", self.versions.len() + 1) } else { name };
+        let name = if name.is_empty() { format!("Version {}", self.versions.len() + 1) } else { name };
         let target = self.branch.as_ref().map(|b| b.id.clone());
         let notice = match db.commit(&self.design.id, target.as_deref(), &name, &self.doc, true) {
             Ok(Some(v)) => {
                 self.status_seen = None;
                 self.version_name = TextEdit::new("");
                 self.committing = false;
-                format!("Committed \u{201c}{}\u{201d} to {} (+{} \u{2212}{} ~{}).", v.message, self.target_name(), v.added, v.removed, v.changed)
+                format!("Saved \u{201c}{}\u{201d} as a version of {} (+{} \u{2212}{} ~{}).", v.message, self.target_name(), v.added, v.removed, v.changed)
             }
-            Ok(None) => format!("Nothing changed on {} since its last commit, so nothing was committed.", self.target_name()),
+            Ok(None) => format!("Nothing changed on {} since its last saved version, so no version was saved.", self.target_name()),
             Err(e) => e.to_string(),
         };
         self.refresh_versions(db);
@@ -892,7 +914,7 @@ impl Editor {
 
     /// What is open, as people read it: "Main" or the branch's name.
     pub fn target_name(&self) -> String {
-        self.branch.as_ref().map_or_else(|| "Main".to_owned(), |b| b.name.clone())
+        self.branch.as_ref().map_or_else(|| "Main design".to_owned(), |b| b.name.clone())
     }
 
     /// Opens or closes the commit dialog.
@@ -905,7 +927,7 @@ impl Editor {
         if self.dirty {
             self.committing = true;
         } else {
-            self.status = Some(format!("Nothing changed on {} since its last commit.", self.target_name()));
+            self.status = Some(format!("Nothing changed on {} since its last saved version.", self.target_name()));
         }
     }
 
@@ -935,7 +957,7 @@ impl Editor {
                 self.relayout();
                 self.status = None;
             }
-            Err(e) => self.status = Some(format!("{e}. The commit was not checked out; {} is as it was.", self.target_name())),
+            Err(e) => self.status = Some(format!("{e}. The version was not restored; {} is as it was.", self.target_name())),
         }
     }
 
@@ -983,12 +1005,79 @@ impl Editor {
                 Ok((code.into_bytes(), format!("{}.{}", sheet_model::code::pascal(&self.design.name), f.ext())))
             }
             ExportFormat::Json => serde_json::to_vec_pretty(&*self.doc).map(|b| (b, name("json"))).map_err(|e| e.to_string()),
+            ExportFormat::Svg => {
+                let opts = sheet_render::CaptureOptions { root: root.as_deref(), width: 1440.0, pixel_ratio: self.export_scale, format: sheet_render::ImageFormat::Png, images: &self.images };
+                sheet_render::vector::svg(self.doc.clone(), &opts).map(|v| (v.svg.into_bytes(), name("svg"))).map_err(|e| e.to_string())
+            }
+            ExportFormat::Pdf => {
+                let opts = sheet_render::CaptureOptions { root: root.as_deref(), width: 1440.0, pixel_ratio: self.export_scale, format: sheet_render::ImageFormat::Jpeg, images: &self.images };
+                sheet_render::vector::pdf(self.doc.clone(), &opts).map(|bytes| (bytes, name("pdf"))).map_err(|e| e.to_string())
+            }
             f @ (ExportFormat::Png | ExportFormat::Jpg) => {
                 let format = if f == ExportFormat::Png { sheet_render::ImageFormat::Png } else { sheet_render::ImageFormat::Jpeg };
                 let opts = sheet_render::CaptureOptions { root: root.as_deref(), width: 1440.0, pixel_ratio: self.export_scale, format, images: &self.images };
                 sheet_render::capture(self.doc.clone(), &opts).map(|c| (c.bytes, name(f.ext()))).map_err(|e| e.to_string())
             }
         }
+    }
+
+    /// The selected layer's export presets, or why they could not be read.
+    pub fn export_presets(&self) -> Result<Vec<ExportPreset>, String> {
+        let Some(id) = self.selected.as_deref() else { return Ok(Vec::new()) };
+        let value = self.doc.element(id).and_then(|e| e.attributes.get(export_presets::ATTRIBUTE));
+        export_presets::parse(value.map(String::as_str))
+    }
+
+    /// Replaces the selected layer's export presets as one undoable edit.
+    pub fn set_export_presets(&mut self, db: &Db, presets: &[ExportPreset], label: &str) {
+        let Some(id) = self.selected.clone() else { return };
+        if self.doc.element(&id).is_none() {
+            self.status = Some("Only elements can carry export settings. Select the text's parent box instead.".into());
+            return;
+        }
+        let attributes = BTreeMap::from([(export_presets::ATTRIBUTE.to_owned(), export_presets::serialize(presets))]);
+        let op = Operation::NodePatch { id, patch: NodePatch::Element { tag: None, attributes, styles: BTreeMap::new() } };
+        self.transact(db, Transaction::new(label, vec![op]));
+    }
+
+    /// Changes one preset of the selected layer; `edit` gets a copy to change.
+    pub fn edit_export_preset(&mut self, db: &Db, index: Option<usize>, label: &str, edit: impl FnOnce(&mut Vec<ExportPreset>, Option<usize>)) {
+        match self.export_presets() {
+            Ok(mut presets) => {
+                edit(&mut presets, index);
+                self.set_export_presets(db, &presets, label);
+            }
+            Err(e) => self.status = Some(e),
+        }
+    }
+
+    /// The file name a layer's presets start from: its layer name as a slug.
+    pub fn layer_file_base(&self, id: &str) -> String {
+        slug(&self.doc.layer_name(id))
+    }
+
+    /// Every file the selected layer's presets make, as (file name, bytes).
+    pub fn export_layer_files(&self) -> Result<Vec<(String, Vec<u8>)>, String> {
+        let Some(id) = self.selected.as_deref() else { return Err("Select a layer to export.".into()) };
+        let presets = self.export_presets()?;
+        if presets.is_empty() {
+            return Err("This layer has no export presets. Add one with + in the Export section.".into());
+        }
+        let base = self.layer_file_base(id);
+        let dupes = export_presets::duplicate_names(&presets, &base);
+        if !dupes.is_empty() {
+            return Err(format!("Two presets would both write {}. Give one a different suffix.", dupes.join(", ")));
+        }
+        presets.iter().map(|p| {
+            let format = if p.format == PresetFormat::Png || p.format == PresetFormat::Svg { sheet_render::ImageFormat::Png } else { sheet_render::ImageFormat::Jpeg };
+            let opts = sheet_render::CaptureOptions { root: Some(id), width: 1440.0, pixel_ratio: f32::from(p.scale.get()), format, images: &self.images };
+            let bytes = match p.format {
+                PresetFormat::Png | PresetFormat::Jpg => sheet_render::capture(self.doc.clone(), &opts).map(|c| c.bytes),
+                PresetFormat::Svg => sheet_render::vector::svg(self.doc.clone(), &opts).map(|v| v.svg.into_bytes()),
+                PresetFormat::Pdf => sheet_render::vector::pdf(self.doc.clone(), &opts),
+            };
+            bytes.map(|b| (p.file_name(&base), b)).map_err(|e| format!("{} failed ({e})", p.file_name(&base)))
+        }).collect()
     }
 
     pub fn refresh_assets(&mut self, db: &Db) {
@@ -1163,9 +1252,21 @@ impl Editor {
     }
 
     /// Folds or unfolds a layer in the layers panel, and remembers it for the next open.
-    pub fn toggle_collapsed(&mut self, db: &Db, id: &str) {
-        if !self.collapsed.remove(id) {
+    pub fn toggle_collapsed(&mut self, db: &Db, id: &str, recursive: bool) {
+        let opening = self.collapsed.remove(id);
+        if !opening {
             self.collapsed.insert(id.to_owned());
+        } else if recursive {
+            let mut descendants = self.index.children(id).to_vec();
+            while let Some(child) = descendants.pop() {
+                self.collapsed.remove(&child);
+                descendants.extend_from_slice(self.index.children(&child));
+            }
+        } else {
+            self.collapsed.extend(self.index.children(id).iter().filter(|child| {
+                self.index.children(child).iter().any(|id| self.doc.element(id).is_some())
+                    || self.index.children(child).len() > 1
+            }).cloned());
         }
         self.rows = Rc::new(self.layer_rows());
         self.rows_gen += 1;
@@ -1185,6 +1286,46 @@ impl Editor {
                 self.rows_gen += 1;
             }
             Err(e) => self.status = Some(format!("The folded layers could not be read ({e}); every layer starts open.")),
+        }
+    }
+
+    /// Restores the camera each page had when this design was last open, so it reopens where
+    /// the person left it instead of zoomed to fit.
+    pub fn load_cameras(&mut self, db: &Db) {
+        match db.page_cameras(&self.design.id) {
+            Ok(cams) => {
+                for (page, pan, zoom) in cams {
+                    if page.as_ref().is_none_or(|id| self.doc.nodes.contains_key(id)) {
+                        self.page_cameras.insert(page, (pan, zoom.clamp(MIN_ZOOM, MAX_ZOOM)));
+                    }
+                }
+            }
+            Err(e) => self.status = Some(format!("The saved camera could not be read ({e}); the canvas zooms to fit instead.")),
+        }
+    }
+
+    /// Writes every page's camera (the one on screen included), so the design reopens where
+    /// the person left it next launch.
+    pub fn save_cameras(&mut self, db: &Db) {
+        if self.fitted && self.prototype.is_none() {
+            self.page_cameras.insert(self.page.clone(), (self.pan, self.zoom));
+        }
+        for (page, (pan, zoom)) in &self.page_cameras {
+            if let Err(e) = db.set_page_camera(&self.design.id, page.as_deref(), *pan, *zoom) {
+                self.status = Some(format!("The camera could not be remembered ({e}); the design opens zoomed to fit next time."));
+                return;
+            }
+        }
+    }
+
+    /// The first camera for the page on screen: the one saved for it, else zoom to fit.
+    pub fn fit_or_restore(&mut self) {
+        match self.page_cameras.get(&self.page).copied() {
+            Some((pan, zoom)) => {
+                self.set_camera(pan, zoom);
+                self.fitted = true;
+            }
+            None => self.fit(),
         }
     }
 
@@ -1234,6 +1375,20 @@ impl Editor {
 
     pub fn set_page(&mut self, page: PageId) {
         self.stop_prototype();
+        if self.page == page {
+            return;
+        }
+        if self.fitted {
+            self.page_cameras.insert(self.page.clone(), (self.pan, self.zoom));
+        }
+        self.set_play_page(page);
+        if let Some(&(pan, zoom)) = self.page_cameras.get(&self.page) {
+            self.set_camera(pan, zoom);
+            self.fitted = true;
+        }
+    }
+
+    pub(crate) fn set_play_page(&mut self, page: PageId) {
         self.page = page;
         self.selected = None;
         self.sync_stage_fields();
@@ -1530,10 +1685,6 @@ impl Editor {
     pub fn select(&mut self, id: Option<NodeId>) {
         let id = id.map(|id| self.selection_target(&id).to_owned());
         if self.selected != id {
-            // The inspector follows the selection; Comments, History and Export stay put.
-            if self.right == RightTab::Design {
-                self.right_open = id.is_some();
-            }
             self.selected = id;
             self.sync_fields();
             self.sync_selection_vars();
@@ -2124,7 +2275,7 @@ impl Editor {
 
     /// A new branch of what is open: of Main, or of the open branch (with its work so far).
     pub fn create_branch(&mut self, db: &Db) {
-        let name = format!("Branch {}", self.branches.len() + 1);
+        let name = format!("Draft {}", self.branches.len() + 1);
         let from = self.branch.as_ref().map(|b| b.id.clone());
         match db.create_draft_from(&self.design.id, &name, from.as_deref()) {
             Ok(d) => self.switch_branch(db, Some(&d.id)),
@@ -3112,6 +3263,16 @@ impl Editor {
 
     /// Wraps the selection in a group: a plain box in its place, keeping where it sits.
     pub fn group(&mut self, db: &Db) {
+        self.wrap_selection(db, "Group", &[]);
+    }
+
+    /// Object > Frame Selection: like Group, but the wrapper is named Frame and clips its content.
+    pub fn frame_selection(&mut self, db: &Db) {
+        self.wrap_selection(db, "Frame", &[("overflow", "hidden")]);
+    }
+
+    /// Wraps the selection in a new box that takes its place, named `name`, with `extra` styles.
+    fn wrap_selection(&mut self, db: &Db, name: &str, extra: &[(&str, &str)]) {
         let Some(id) = self.selected.clone() else { return };
         if !self.editable(&id) {
             return;
@@ -3134,13 +3295,23 @@ impl Editor {
             zero.insert("top".to_owned(), Some("0px".to_owned()));
             ops.push(Operation::NodePatch { id: id.clone(), patch: NodePatch::Element { tag: None, attributes: BTreeMap::new(), styles: zero } });
         }
+        for (k, v) in extra {
+            gstyles.insert((*k).to_owned(), (*v).to_owned());
+        }
         let mut attrs = BTreeMap::new();
-        attrs.insert(sheet_model::NAME_ATTRIBUTE.to_owned(), "Group".to_owned());
+        attrs.insert(sheet_model::NAME_ATTRIBUTE.to_owned(), name.to_owned());
         let group = Node::Element(sheet_model::ElementNode { id: gid.clone(), parent_id: node.parent_id().map(str::to_owned), order: node.order(), namespace: sheet_model::Namespace::Html, tag: "div".into(), attributes: attrs, styles: gstyles });
         ops.insert(0, Operation::NodeInsert { node: group });
         ops.push(Operation::NodeMove { id: id.clone(), parent_id: Some(gid.clone()), order: 1024.0 });
-        self.transact(db, Transaction::new("Group", ops));
+        self.transact(db, Transaction::new(name, ops));
         self.select(Some(gid));
+    }
+
+    /// View > Hide UI: closes both side panels, or opens both when either is closed.
+    pub fn toggle_ui(&mut self) {
+        let show = !(self.left_open && self.right_open);
+        self.left_open = show;
+        self.right_open = show;
     }
 
     /// Moves a group's children into its place and removes the group.
@@ -3579,6 +3750,14 @@ impl Editor {
         }
         self.select(Some(id.clone()));
         Some(id)
+    }
+
+    pub fn add_glass(&mut self, db: &Db) {
+        let Some(css) = sheet_model::glass::preset("regular") else { return };
+        let extra: Vec<_> = css.iter().map(|(key, value)| (key.as_str(), value.clone())).collect();
+        let [x, y] = self.to_page([self.viewport[2] * 0.5, self.viewport[3] * 0.5]);
+        self.insert_drawn(db, Drawn::html([x - 80.0, y - 50.0, 160.0, 100.0], "Glass", &extra, "Add glass"));
+        self.tool = Tool::Select;
     }
 
     /// The rectangle tool: a grey box over `rect` in page points; a click (a box under 2
@@ -4592,13 +4771,71 @@ mod tests {
         let (db, mut ed) = editor();
         ed.add_frame(&db, 200.0, 100.0, "Card");
         let frame = ed.selected.clone().unwrap_or_default();
-        ed.toggle_collapsed(&db, &frame);
+        ed.toggle_collapsed(&db, &frame, false);
         let Ok(rec) = db.get(&ed.design.id) else { panic!("get") };
         let mut again = Editor::open(rec.summary, rec.document, sheet_shaders::Player::spawn(), sheet_render::Images::default());
         again.load_collapsed(&db);
         assert!(again.collapsed.contains(&frame));
-        again.toggle_collapsed(&db, &frame);
+        again.toggle_collapsed(&db, &frame, false);
         assert_eq!(db.collapsed_layers(&ed.design.id).ok(), Some(Vec::new()));
+    }
+
+    #[test]
+    fn the_camera_reopens_where_it_was_left() {
+        let (db, mut ed) = editor();
+        ed.viewport = [0.0, 0.0, 800.0, 600.0];
+        ed.add_frame(&db, 200.0, 100.0, "Card");
+        ed.fit();
+        ed.set_camera([120.0, -40.0], 2.0);
+        ed.save_cameras(&db);
+        let Ok(rec) = db.get(&ed.design.id) else { panic!("get") };
+        let mut again = Editor::open(rec.summary, rec.document, sheet_shaders::Player::spawn(), sheet_render::Images::default());
+        again.viewport = [0.0, 0.0, 800.0, 600.0];
+        again.load_cameras(&db);
+        again.fit_or_restore();
+        assert_eq!((again.pan, again.zoom), ([120.0, -40.0], 2.0), "{:?}", again.status);
+        assert!(again.fitted);
+    }
+
+    #[test]
+    fn frame_selection_wraps_and_clips_and_ui_toggles() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 40.0, 20.0, "Card");
+        let card = ed.selected.clone().unwrap_or_default();
+        ed.frame_selection(&db);
+        let frame = ed.selected.clone().unwrap_or_default();
+        assert_ne!(frame, card);
+        assert_eq!(ed.doc.nodes.get(&card).and_then(Node::parent_id), Some(frame.as_str()));
+        assert_eq!(ed.doc.layer_name(&frame), "Frame");
+        assert_eq!(ed.doc.element(&frame).and_then(|e| e.styles.get("overflow")).map(String::as_str), Some("hidden"));
+        ed.toggle_ui();
+        assert!(!ed.left_open && !ed.right_open);
+        ed.left_open = true;
+        ed.toggle_ui();
+        assert!(ed.left_open && ed.right_open, "a half-hidden UI shows in full");
+        assert_eq!(crate::editor_view::ruler_step(1.0), 50.0);
+        assert_eq!(crate::editor_view::ruler_step(16.0), 5.0);
+    }
+
+    #[test]
+    fn layer_export_presets_save_undo_and_make_files() {
+        use sheet_model::export_presets::{ExportPreset, PresetFormat};
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 40.0, 20.0, "Card");
+        assert!(ed.export_layer_files().is_err(), "no presets yet");
+        ed.edit_export_preset(&db, None, "Add", |p, _| p.push(ExportPreset::after(None)));
+        ed.edit_export_preset(&db, None, "Add", |p, _| { let last = p.last().cloned(); p.push(ExportPreset::after(last.as_ref())) });
+        ed.edit_export_preset(&db, Some(1), "Format", |p, i| if let Some(p) = i.and_then(|i| p.get_mut(i)) { p.format = PresetFormat::Svg });
+        let Ok(presets) = ed.export_presets() else { panic!("{:?}", ed.status) };
+        assert_eq!(presets.iter().map(ExportPreset::label).collect::<Vec<_>>(), ["1× PNG", "2× SVG"]);
+        let Ok(files) = ed.export_layer_files() else { panic!("export") };
+        let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["card.png", "card@2x.svg"]);
+        assert!(files[0].1.starts_with(b"\x89PNG"));
+        assert!(std::str::from_utf8(&files[1].1).is_ok_and(|s| s.contains("<svg")));
+        ed.undo(&db);
+        assert_eq!(ed.export_presets().map(|p| p.len()), Ok(2));
+        assert_eq!(ed.export_presets().map(|p| p[1].format), Ok(PresetFormat::Png), "undo restores the format");
     }
 
     #[test]
@@ -5104,13 +5341,13 @@ mod tests {
     }
 
     #[test]
-    fn the_inspector_follows_the_selection() {
+    fn the_inspector_stays_open_without_a_selection() {
         let (db, mut ed) = editor();
-        assert!(!ed.right_open);
+        assert!(ed.right_open);
         ed.add_frame(&db, 100.0, 100.0, "F");
         assert!(ed.right_open);
         ed.select(None);
-        assert!(!ed.right_open);
+        assert!(ed.right_open);
         ed.set_right(&db, RightTab::Comments);
         assert!(ed.right_open, "Comments opens the panel");
     }

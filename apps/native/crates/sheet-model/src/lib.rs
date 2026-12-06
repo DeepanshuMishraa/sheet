@@ -11,6 +11,7 @@ pub mod code;
 pub mod components;
 pub mod diff;
 mod export;
+pub mod export_presets;
 pub use export::SCENE_RUNTIME;
 pub mod html;
 pub mod interactions;

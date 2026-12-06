@@ -36,13 +36,13 @@ const INDENT: f32 = 14.0;
 fn titlebar(t: &Theme, s: &App, ed: &Editor, leading: f32) -> El {
     let branch = match &ed.branch {
         Some(b) => b.name.clone(),
-        None => "Main".to_owned(),
+        None => "Drafts".to_owned(),
     };
     let chip = row().key("branch-menu").h(28.0).pl(9.0).pr(7.0).gap(6.0).radius(8.0).continuous_corners().items_center();
     // A branch tints the chip in the accent, so working off Main never goes unnoticed.
     let branch_chip = if ed.branch.is_some() { chip.fill(t.accent.alpha(0.12)) } else { crate::widgets::chrome_glass(t, chip) }
         .hover(t.hover).focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER)
-        .label("Branches")
+        .label("Drafts")
         .child(icon("branch", 14.0, t.muted_fg))
         .child(label(branch, ty::SM, t.ink))
         .child(chevron(true, t.muted_fg))
@@ -112,15 +112,15 @@ fn commit_button(t: &Theme, ed: &Editor) -> El {
     if !ed.dirty {
         // Nothing to commit: a quiet, inert button.
         return row().key("commit/open").h(30.0).pl(10.0).pr(14.0).gap(6.0).radius(10.0).continuous_corners().items_center().fill(t.well)
-            .help(format!("No changes on {} since its last commit", ed.target_name()))
+            .help(format!("No changes on {} since its last saved version", ed.target_name()))
             .child(icon("check", 14.0, t.muted_fg.alpha(0.6)))
-            .child(label("Commit", ty::MEDIUM, t.muted_fg.alpha(0.6)));
+            .child(label("Save version", ty::MEDIUM, t.muted_fg.alpha(0.6)));
     }
     // The same glossy accent slab as every other primary action.
     crate::widgets::accent_shell(t, row().key("commit/open").h(30.0).pl(10.0).pr(14.0).gap(6.0).radius(10.0).continuous_corners().items_center())
-        .help(format!("Commit {}  ⌘S", ed.target_name()))
+        .help(format!("Save a version of {}  ⌘S", ed.target_name()))
         .child(icon("check", 14.0, t.accent_fg))
-        .child(label("Commit", ty::MEDIUM, t.accent_fg))
+        .child(label("Save version", ty::MEDIUM, t.accent_fg))
         .on_press_tx(|s: &mut App, tx: &mut Tx| {
             s.with_editor(|e, db| e.toggle_commit(db));
             if s.editor().is_some_and(|e| e.committing) {
@@ -135,8 +135,8 @@ fn commit_dialog(t: &Theme, ed: &Editor) -> El {
         .key("version-name")
         .w_full()
         .color(t.ink)
-        .placeholder(format!("Commit {}", ed.versions.len() + 1), t.muted_fg)
-        .label("Commit message")
+        .placeholder(format!("Version {}", ed.versions.len() + 1), t.muted_fg)
+        .label("Version name")
         .on_edit(|s: &mut App| s.editor_edit(|e| Some(&mut e.version_name)))
         .on_submit(|s: &mut App, _| s.with_editor(|e, db| e.save_version(db)));
     let mut recent = col().w_full().gap(2.0);
@@ -149,15 +149,15 @@ fn commit_dialog(t: &Theme, ed: &Editor) -> El {
         );
     }
     if ed.versions.is_empty() {
-        recent = recent.child(label(format!("No commits on {} yet.", ed.target_name()), ty::XS, t.muted_fg));
+        recent = recent.child(label(format!("No saved versions of {} yet.", ed.target_name()), ty::XS, t.muted_fg));
     }
     col().w(420.0).padding(18.0).gap(12.0)
         .child(row().w_full().gap(8.0).items_center()
-            .child(label("Commit", ty::TITLE, t.ink).grow(1.0))
+            .child(label("Save version", ty::TITLE, t.ink).grow(1.0))
             .child(row().h(24.0).pl(6.0).pr(8.0).gap(6.0).radius(7.0).items_center().fill(t.field).border(1.0, t.field_edge)
                 .child(icon("branch", 13.0, t.muted_fg))
                 .child(label(ed.target_name(), ty::SM, t.ink))))
-        .child(label("Saves the design as it is now in this branch's history. Check out any commit later from History.", ty::SM, t.muted_fg).wrap().w_full())
+        .child(label("Saves the design as it is now. Go back to any saved version later from History.", ty::SM, t.muted_fg).wrap().w_full())
         .child(field_input(t, input, "version-name").h(34.0))
         .child(col().w_full().gap(4.0).child(label("Recent", ty::LABEL, t.muted_fg)).child(recent))
         .child(row().w_full().gap(6.0).pt(4.0)
@@ -180,22 +180,22 @@ fn panel_toggle(t: &Theme, key: &str, glyph: &'static str, open: bool, help: &st
 }
 
 fn branch_menu(ed: &Editor) -> Menu {
-    let mut m = Menu::new("branch-menu", |s: &mut App, id, _| s.branch_action(id)).heading("Branches").item(Item::new("branch:main", "Main").checked(ed.branch.is_none()));
+    let mut m = Menu::new("branch-menu", |s: &mut App, id, _| s.branch_action(id)).heading("Drafts").item(Item::new("branch:main", "Main design").checked(ed.branch.is_none()));
     for b in &ed.branches {
         let on = ed.branch.as_ref().is_some_and(|x| x.id == b.id);
         let name = if b.status == sheet_db::branches::Status::Proposed { format!("{} · proposed", b.name) } else { b.name.clone() };
         m = m.item(Item::new(format!("branch:{}", b.id), name).checked(on));
     }
     let from = match &ed.branch {
-        Some(b) => format!("New branch from {}", b.name),
-        None => "New branch from Main".to_owned(),
+        Some(b) => format!("New draft from {}", b.name),
+        None => "New draft from the main design".to_owned(),
     };
-    m = m.separator().item(Item::new("branch-new", from).icon("plus")).item(Item::new("branch-commit", "Commit…").icon("check").keys("mod+s"));
+    m = m.separator().item(Item::new("branch-new", from).icon("plus")).item(Item::new("branch-commit", "Save version…").icon("check").keys("mod+s"));
     if ed.branch.is_some() {
         m = m
             .separator()
-            .item(Item::new("branch-apply", "Apply to Main…").icon("branch"))
-            .item(Item::new("branch-close", "Close branch").icon("close").destructive());
+            .item(Item::new("branch-apply", "Apply to main design…").icon("branch"))
+            .item(Item::new("branch-close", "Close draft").icon("close").destructive());
     }
     m
 }
@@ -226,10 +226,9 @@ pub(crate) fn layer_glyph(node: &Node, depth: usize) -> &'static str {
 }
 
 /// A layer's mark. A frame sits on a small tile, so the page's top level reads at a glance;
-/// text is a bare "T", a plain container a hollow square, anything else its glyph.
+/// a plain container uses a hollow square.
 fn layer_mark(t: &Theme, glyph: &'static str, c: Color, tile: Option<Color>) -> El {
     let mark = match glyph {
-        "type" => label("T", rune::TextStyle { size: 11.0, weight: 500.0, ..ty::SM }, c),
         // Corner brackets, as a frame tool draws them: a hollow square read as a checkbox.
         "app-window" => icon("corners", 11.0, c),
         "hash" => icon("hash", 11.0, c),
@@ -323,9 +322,18 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
     // An unnamed layer that holds text is called by its text ("Try Daymark", not "span"); its
     // text node is folded into the row, so this is the only place the words show.
     let spoken = if generic && element_kids == 0 { spoken_text(ed, kids) } else { None };
-    let (name, generic) = match spoken {
-        Some(words) => (words, false),
-        None => (name, generic),
+    let tag = generic.then(|| name.clone());
+    let name = match (tag.as_deref(), spoken) {
+        (Some("a"), Some(words)) => format!("Link: {words}"),
+        (_, Some(words)) => words,
+        (Some("a"), None) => "Link".into(),
+        (Some("nav"), None) => "Nav".into(),
+        (Some("svg"), None) => ed.doc.element(&id)
+            .and_then(|e| e.attributes.get("aria-label").or_else(|| e.attributes.get("data-icon-name")))
+            .map_or_else(|| "Icon".into(), |name| format!("Icon: {name}")),
+        (Some("img"), None) => "Image".into(),
+        (Some("div"), None) => "Container".into(),
+        _ => name,
     };
     let strong = if t.dark { 0.22 } else { 0.12 };
     let faint = if t.dark { 0.07 } else { 0.045 };
@@ -364,7 +372,7 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
     };
     let mark = if has_kids {
         let fold_id = id.clone();
-        mark.hit().label(if open { "Collapse" } else { "Expand" }).on_press(move |s: &mut App| s.with_editor(|e, db| e.toggle_collapsed(db, &fold_id)))
+        mark.hit().label(if open { "Collapse" } else { "Expand" }).on_press_tx(move |s: &mut App, tx: &mut Tx| s.with_editor(|e, db| e.toggle_collapsed(db, &fold_id, tx.mods().alt)))
     } else {
         mark
     };
@@ -449,6 +457,7 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
         })
         .child(mark)
         .child(text.truncate().grow(1.0).min_w(0.0))
+        .children(tag.map(|tag| label(tag, ty::MONO_XS, t.muted_fg.alpha(0.6))))
         .children(count)
 }
 
@@ -465,6 +474,7 @@ fn pages(t: &Theme, ed: &Editor) -> El {
                 t,
                 text_input(edit, ty::SM)
                     .key(format!("{key}/name"))
+                    .label("Page name")
                     .w_full()
                     .color(t.ink)
                     .on_edit(|s: &mut App| s.editor_edit(|e| e.page_edit.as_mut().map(|(_, edit)| edit)))
@@ -499,7 +509,7 @@ fn pages(t: &Theme, ed: &Editor) -> El {
         .child(col().key("pages").w_full().max_h(LAYER_ROW * 4.0 + 3.0).scroll(ScrollSpec::default()).child(list))
 }
 
-fn layers(t: &Theme, ed: &Editor, components_h: f32) -> El {
+fn layers(t: &Theme, ed: &Editor) -> El {
     let tree = if ed.rows.is_empty() {
         empty(t, "This page is empty", "Add a frame from the toolbar, or let an agent design here.", Some(primary(t, "empty/frame", "Add a frame").on_press(|s: &mut App| s.with_editor(|e, db| e.add_frame(db, 1440.0, 900.0, "Desktop")))))
     } else {
@@ -525,7 +535,6 @@ fn layers(t: &Theme, ed: &Editor, components_h: f32) -> El {
         .child(inset_rule(t))
         .child(section(t, "Layers", None).px(12.0).pt(4.0))
         .child(col().key("layers").w_full().grow(1.0).min_h(0.0).px(8.0).scroll(ScrollSpec::default()).child(tree))
-        .child(components(t, ed, components_h))
 }
 
 /// Components under the layers: make one from the selection, insert an instance.
@@ -554,6 +563,7 @@ fn components(t: &Theme, ed: &Editor, height: f32) -> El {
                 text_input(edit, ty::SM)
                     .key(key.clone())
                     .autofocus()
+                    .label("Component name")
                     .w_full()
                     .color(t.ink)
                     .on_edit(|s: &mut App| s.editor_edit(|e| e.component_edit.as_mut().map(|(_, edit)| edit)))
@@ -564,11 +574,15 @@ fn components(t: &Theme, ed: &Editor, height: f32) -> El {
         }
         let (id, menu_id) = (c.id.clone(), c.id.clone());
         let uses = ed.doc.instances.values().filter(|i| i.component_id == c.id).count();
+        let duplicate = ed.doc.components.values().any(|other| other.id != c.id && other.name.eq_ignore_ascii_case(&c.name));
+        let generic = matches!(c.name.as_str(), "div" | "span" | "a" | "p" | "svg" | "nav" | "button");
         list = list.child(
             row().key(format!("component/{}", c.id)).w_full().h(LAYER_ROW).px(6.0).gap(7.0).items_center().radius(6.0).hover(t.component.alpha(0.08)).focusable(true).felt().press_scale(mo::PRESS)
                 .help("Click to insert an instance · right-click to rename, copy or delete")
                 .child(el().size(14.0, 14.0).center().child(icon("component", 12.0, t.component)))
                 .child(label(c.name.clone(), ty::SM, t.ink).truncate().grow(1.0).min_w(0.0))
+                .children((duplicate || generic).then(|| label("!", ty::SM, t.destructive)
+                    .help(if duplicate { "Another component has this name" } else { "Name this component for what it does" })))
                 .child(label(format!("{uses}"), ty::MONO_XS, t.muted_fg).px(5.0).h(16.0).radius(5.0).fill(t.field))
                 .on_press(move |s: &mut App| s.with_editor(|e, db| e.insert_instance(db, &id)))
                 .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut Tx| s.open_menu(component_menu(&menu_id, p.into()))),
@@ -675,8 +689,8 @@ fn left_panel(t: &Theme, ed: &Editor, components_h: f32) -> El {
         });
     });
     let body = match ed.left {
-        LeftTab::Layers => layers(t, ed, components_h),
-        LeftTab::Assets => assets(t, ed),
+        LeftTab::Layers => layers(t, ed),
+        LeftTab::Assets => col().w_full().grow(1.0).min_h(0.0).child(assets(t, ed)).child(components(t, ed, components_h)),
         LeftTab::Icons => icons(t, ed),
         LeftTab::Shaders => shaders(t, ed),
     };
@@ -766,19 +780,39 @@ fn toolbar(t: &Theme, ed: &Editor) -> El {
         .child(el().w(4.0))
         .child(vdivider(t))
         .child(el().w(4.0))
-        .child(tool(t, "tool/image", "image", false).help("Images").on_press(|s: &mut App| s.with_editor(|e, db| {
-            e.refresh_assets(db);
-            e.set_left(LeftTab::Assets);
-        })))
-        .child(tool(t, "tool/icons", "shapes", false).help("Icons").on_press(|s: &mut App| {
-            if let Some(e) = s.editor_mut() {
-                e.set_left(LeftTab::Icons);
-            }
-        }))
-        .child(tool(t, "tool/shaders", "sparkles", false).help("Shaders").on_press(|s: &mut App| {
-            if let Some(e) = s.editor_mut() {
-                e.set_left(LeftTab::Shaders);
-            }
+        .child(tool(t, "tool/insert", "plus", false).help("Insert").on_press(|s: &mut App| {
+            s.open_menu(Menu::new("tool/insert", |s, id, tx| match id {
+                "image" | "model" | "splat" => {
+                    let (title, extensions): (&str, &[&str]) = match id {
+                        "image" => ("Upload image", &["png", "jpg", "jpeg", "gif", "webp"]),
+                        "model" => ("Insert 3D model", &["glb", "gltf"]),
+                        _ => ("Insert Gaussian splat", &["ply", "splat", "spz"]),
+                    };
+                    tx.open_files(rune::FileDialogOptions { title: title.into(), ..Default::default() }.filter(title, extensions),
+                        |s: &mut App, result, _| match result {
+                            Ok(Some(paths)) => s.with_editor(|e, db| {
+                                e.upload_assets(db, &paths);
+                                e.set_left(LeftTab::Assets);
+                            }),
+                            Ok(None) => {}
+                            Err(err) => {
+                                if let Some(e) = s.editor_mut() {
+                                    e.status = Some(format!("Could not open the file picker ({err})."));
+                                }
+                            }
+                        });
+                }
+                "glass" => s.with_editor(|e, db| e.add_glass(db)),
+                "shader" => s.with_editor(|e, _| e.set_left(LeftTab::Shaders)),
+                "icon" => s.with_editor(|e, _| e.set_left(LeftTab::Icons)),
+                _ => {}
+            })
+            .item(Item::new("model", "3D model…"))
+            .item(Item::new("splat", "Gaussian splat…"))
+            .item(Item::new("glass", "Liquid Glass"))
+            .item(Item::new("shader", "Shader"))
+            .item(Item::new("image", "Image…"))
+            .item(Item::new("icon", "Icon")));
         }))
         .child(el().w(4.0))
         .child(vdivider(t))
@@ -923,8 +957,11 @@ pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
     let t = &s.theme(cx);
     s.view_theme.set(*t);
     let leading = cx.chrome_insets().leading;
-    let mut center = el().grow(1.0).h_full().min_w(0.0)
-        .child(canvas(t, ed))
+    let playing = ed.prototype.is_some();
+    let mut center = el().key("canvas-card").grow(1.0).h_full().min_w(0.0).child(canvas(t, ed));
+    if !playing {
+        center = center
+        .child(guides(t, ed))
         .child(col().pin(Some(0.0), None, Some(0.0), Some(16.0)).px(16.0).items_center().gap(10.0)
             .child(match &ed.status {
                 Some(msg) => toast(t, "status", msg, Notice::of(msg), |s: &mut App| {
@@ -936,19 +973,20 @@ pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
             })
             .child(toolbar(t, ed)))
         .child(zoom_pill(t, ed).pin(None, None, Some(16.0), Some(20.0)));
-    center = card(t, center);
+    }
+    center = card(t, center).key("canvas-island");
     // Three islands float on the window's vibrancy with one 10-point gutter between and
     // around them: the layers (glass), the canvas (a solid card) and the inspector (glass),
     // which runs the window's full height. A closed panel gives its room to the canvas.
     let mut panels = row().w_full().grow(1.0).min_h(0.0).px(GUTTER).pb(GUTTER).gap(GUTTER);
-    if ed.left_open {
-        panels = panels.child(crate::theme::island(t, left_panel(t, ed, s.prefs.components_h)));
+    if ed.left_open && !playing {
+        panels = panels.child(crate::theme::island(t, left_panel(t, ed, s.prefs.components_h)).key("left-island"));
     }
     panels = panels.child(center);
-    let main = col().grow(1.0).min_w(0.0).h_full().child(titlebar(t, s, ed, leading)).child(panels);
+    let main = col().key("editor-main").grow(1.0).min_w(0.0).h_full().child(titlebar(t, s, ed, leading)).child(panels.key("editor-panels"));
     let mut root = row().w_full().h_full().child(main);
-    if ed.right_open {
-        root = root.child(col().h_full().py(GUTTER).pr(GUTTER).child(crate::theme::island(t, right_panel(t, ed, s.prefs.review_agents)).grow(1.0).min_h(0.0)));
+    if ed.right_open && !playing {
+        root = root.child(col().key("right-island").h_full().py(GUTTER).pr(GUTTER).child(crate::theme::island(t, right_panel(t, ed, s.prefs.review_agents)).grow(1.0).min_h(0.0)));
     }
     if ed.committing {
         root = root.child(modal(t, "commit", commit_dialog(t, ed), |s: &mut App| {
@@ -1121,27 +1159,49 @@ fn overlay(t: &Theme, ed: &Editor) -> El {
         Some(p) => index.children(p).to_vec(),
         None => ed.doc.visible_roots(&None),
     };
-    for id in frames {
-        if !matches!(ed.doc.nodes.get(&id), Some(Node::Element(_))) || ed.selected.as_ref() == Some(&id) {
+    // Later roots paint above earlier ones. Reserve the selected title first.
+    let mut titles = Vec::new();
+    let candidates: Vec<_> = frames.into_iter().rev().filter_map(|id| {
+        if !matches!(ed.doc.nodes.get(&id), Some(Node::Element(_))) {
+            return None;
+        }
+        let [x, y, w, h] = rect_of(&id)?;
+        Some((id.clone(), x, y - 17.0 - device_outset(&id, w.into(), h.into()), w))
+    }).collect();
+    if let Some(sel) = &ed.selected
+        && let Some([x, y, w, h]) = rect_of(sel)
+    {
+        titles.push([x, y - 17.0 - device_outset(sel, w.into(), h.into()), w.max(80.0)]);
+    }
+    for (id, x, y, w) in candidates.iter().cloned() {
+        if ed.selected.as_ref() == Some(&id) {
             continue;
         }
-        let Some([x, y, w, h]) = rect_of(&id) else { continue };
-        if w < 24.0 {
+        let width = titles.iter().filter(|[_, top, _]| (y - top).abs() < 17.0)
+            .fold(w.max(160.0), |available, &[left, _, used]| {
+                if left <= x && x < left + used { 0.0 }
+                else if left > x { available.min(left - x - 4.0) }
+                else { available }
+            });
+        let width = candidates.iter().filter(|(_, left, top, _)| *left > x && (y - top).abs() < 17.0)
+            .fold(width, |available, (_, left, _, _)| available.min(left - x - 4.0));
+        if width < 24.0 {
             continue;
         }
-        let pick = id.clone();
-        layer = layer.child(
-            label(ed.doc.layer_name(&id), ty::XS, t.muted_fg)
-                .truncate()
-                .max_w(w)
-                .absolute(x, y - 17.0 - device_outset(&id, w.into(), h.into()))
-                .key(format!("frame-label/{id}"))
-                .on_press(move |s: &mut App| {
-                    if let Some(e) = s.editor_mut() {
-                        e.select(Some(pick.clone()));
-                    }
-                }),
-        );
+        let name = ed.doc.layer_name(&id);
+        let measured = rune::text::measure(&name, &[], ty::XS, None).0;
+        titles.push([x, y, width.min(measured)]);
+        let title = label(name.clone(), ty::XS, t.muted_fg)
+            .truncate().max_w(width).absolute(x, y).key(format!("frame-label/{id}"));
+        layer = layer.child(if ed.tool == Tool::Select {
+            title.hit().label(name).on_press(move |s: &mut App| {
+                if let Some(e) = s.editor_mut() {
+                    e.select(Some(id.clone()));
+                }
+            })
+        } else {
+            title
+        });
     }
     // The in-place text field, over the text's own box, at its size and zoom.
     if let Some(ct) = &ed.canvas_text
@@ -1167,6 +1227,7 @@ fn overlay(t: &Theme, ed: &Editor) -> El {
                     .child(
                         text_input(&ct.edit, font)
                             .key("canvas-text")
+                            .label("Text")
                             .absolute(4.0, 2.0)
                             .w(fw)
                             .color(ink)
@@ -1343,6 +1404,81 @@ fn pen_preview(t: &Theme, ed: &Editor) -> El {
     out
 }
 
+/// The zoom at which the pixel grid appears: one page pixel is 8 screen points.
+pub const PIXEL_GRID_ZOOM: f32 = 8.0;
+const RULER: f32 = 20.0;
+const RULER_SIDE: f32 = 34.0;
+
+/// The page pixels between ruler ticks: the first step at least 50 points apart on screen.
+pub fn ruler_step(zoom: f32) -> f32 {
+    [1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0]
+        .into_iter().find(|s| s * zoom >= 50.0).unwrap_or(10000.0)
+}
+
+/// The pixel grid and the rulers, drawn over the canvas and under the toolbar.
+fn guides(t: &Theme, ed: &Editor) -> El {
+    let [_, _, vw, vh] = ed.viewport;
+    let (zoom, [px, py]) = (ed.zoom, ed.pan);
+    let mut layer = el().key("guides").absolute(0.0, 0.0).w_full().h_full();
+    if ed.pixel_grid && zoom >= PIXEL_GRID_ZOOM && vw > 0.0 && vh > 0.0 {
+        // In zoomed page points and shifted by the live pan, like the overlay; a margin of
+        // one screen each way keeps lines under a pan until the view is rebuilt.
+        let mut grid = el().key("pixel-grid").absolute(0.0, 0.0).w_full().h_full().live_offset(&ed.live_pan);
+        let line = t.ink.alpha(0.08);
+        let span = |pan: f32, len: f32| ((-pan - len) / zoom).floor() as i64..=((2.0 * len - pan) / zoom).ceil() as i64;
+        let (xs, ys) = (span(px, vw), span(py, vh));
+        let (top, height) = (*ys.start() as f32 * zoom, (ys.end() - ys.start()) as f32 * zoom);
+        let (left, width) = (*xs.start() as f32 * zoom, (xs.end() - xs.start()) as f32 * zoom);
+        for x in xs {
+            grid = grid.child(el().absolute(x as f32 * zoom, top).size(1.0, height).fill(line));
+        }
+        for y in ys {
+            grid = grid.child(el().absolute(left, y as f32 * zoom).size(width, 1.0).fill(line));
+        }
+        layer = layer.child(grid);
+    }
+    if !ed.rulers || vw <= 0.0 || vh <= 0.0 {
+        return layer;
+    }
+    let step = ruler_step(zoom);
+    let edge = t.line;
+    let tick = t.muted_fg.alpha(0.6);
+    let selected = ed.selected.as_deref().and_then(|id| ed.displayed_rect(id));
+    // The top ruler starts right of the left one, which is wide enough for `-2.5k`.
+    let (side, high) = (RULER_SIDE, RULER);
+    let mut top = el().key("ruler/top").pin(Some(side), Some(0.0), Some(0.0), None).h(high).fill(t.card).border_sides([0.0, 0.0, 1.0, 0.0], edge).clip_rounded(0.0).label("Horizontal ruler");
+    let mut left = el().key("ruler/left").pin(Some(0.0), Some(high), None, Some(0.0)).w(side).fill(t.card).border_sides([0.0, 1.0, 0.0, 0.0], edge).clip_rounded(0.0).label("Vertical ruler");
+    if let Some([x, y, w, h]) = selected {
+        top = top.child(el().absolute(x * zoom + px - side, 0.0).size((w * zoom).max(1.0), high).fill(t.selection.alpha(0.18)));
+        left = left.child(el().absolute(0.0, y * zoom + py - high).size(side, (h * zoom).max(1.0)).fill(t.selection.alpha(0.18)));
+    }
+    let ticks = |pan: f32, len: f32, start: f32| {
+        let first = ((start - pan) / zoom / step).floor() as i64;
+        let last = ((len - pan) / zoom / step).ceil() as i64;
+        (first..=last).map(move |i| (ruler_label(i as f32 * step), i as f32 * step * zoom + pan - start))
+    };
+    for (v, at) in ticks(px, vw, side) {
+        top = top.child(el().absolute(at, high - 6.0).size(1.0, 6.0).fill(tick))
+            .child(label(v, ty::MONO_XS, t.muted_fg).absolute(at + 3.0, 2.0));
+    }
+    for (v, at) in ticks(py, vh, high) {
+        left = left.child(el().absolute(side - 6.0, at).size(6.0, 1.0).fill(tick))
+            .child(label(v, ty::MONO_XS, t.muted_fg).absolute(2.0, at + 2.0));
+    }
+    let corner = el().key("ruler/corner").pin(Some(0.0), Some(0.0), None, None).size(side, high).fill(t.card)
+        .border_sides([0.0, 1.0, 1.0, 0.0], edge);
+    layer.child(top).child(left).child(corner)
+}
+
+/// A ruler value short enough for the vertical ruler: `500`, `1.5k`, `-10k`.
+pub fn ruler_label(v: f32) -> String {
+    if v.abs() < 1000.0 {
+        return format!("{v}");
+    }
+    let k = v / 1000.0;
+    if (k - k.round()).abs() < 0.05 { format!("{:.0}k", k) } else { format!("{:.1}k", k) }
+}
+
 fn canvas(t: &Theme, ed: &Editor) -> El {
     let (doc, styled, layout) = ed.prototype.as_ref().and_then(|play| play.render.clone())
         .or_else(|| ed.motion_frame.clone()).unwrap_or_else(|| (ed.doc.clone(), ed.styled.clone(), ed.layout.clone()));
@@ -1377,14 +1513,15 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
         let motion_gen = if id.is_some() && id == ed.motion_root { ed.motion_gen } else { 0 };
         let holds_selection = if id.is_some() && id == selected_root { selected.clone() } else { None };
         let key = format!("root/{}", id.as_deref().map_or_else(|| n.to_string(), str::to_owned));
-        let dim = ed.prototype.as_ref().is_some_and(|play| ed.top_root(&layout, &play.current) != id);
+        if ed.prototype.as_ref().is_some_and(|play| ed.top_root(&layout, &play.current) != id) {
+            continue;
+        }
         let (paint, live, wrap) = (&paint, &live, &wrap);
         let lifting = if id.is_some() && id == lifted_root { lifted } else { None };
         // Duplicated designs share node IDs, and Rune keeps these memos across tabs.
         let version = (&ed.design.id, ed.design.revision, ed.canvas_gen, live_gen, motion_gen, holds_selection, t.dark, lifting);
         world = world.child(memo(key.clone(), version, move || {
-            let rendered = paint.boxed_with(r, [0.0, 0.0], live, wrap).unwrap_or_else(el).key(key);
-            if dim { rendered.opacity(0.4) } else { rendered }
+            paint.boxed_with(r, [0.0, 0.0], live, wrap).unwrap_or_else(el).key(key)
         }));
     }
     if let Some(i) = lifted.and_then(|id| layout.by_node.get(id))
@@ -1436,9 +1573,12 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
         })
         .on_layout(|s: &mut App, r| {
             if let Some(e) = s.editor_mut() {
+                let resized = e.viewport[2..] != r[2..];
                 e.viewport = r;
-                if !e.fitted {
-                    e.fit();
+                if e.prototype.is_some() && resized {
+                    e.fit_prototype();
+                } else if !e.fitted && e.prototype.is_none() {
+                    e.fit_or_restore();
                 }
                 e.sync_shaders();
             }

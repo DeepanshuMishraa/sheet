@@ -157,8 +157,8 @@ pub fn tool(t: &Theme, key: &str, name: &'static str, on: bool) -> El {
 }
 
 /// A text field in a well.
-pub fn field(t: &Theme, key: &str, edit: &TextEdit, style: TextStyle, bind: impl for<'a> Fn(&'a mut App) -> &'a mut TextEdit + 'static) -> El {
-    field_input(t, text_input(edit, style).key(key.to_owned()).w_full().color(t.ink).on_edit(bind), key)
+pub fn field(t: &Theme, key: &str, name: &str, edit: &TextEdit, style: TextStyle, bind: impl for<'a> Fn(&'a mut App) -> &'a mut TextEdit + 'static) -> El {
+    field_input(t, text_input(edit, style).key(key.to_owned()).label(name.to_owned()).w_full().color(t.ink).on_edit(bind), key)
 }
 
 /// The well around an input built by the caller (to add `on_submit` and the like).
@@ -440,7 +440,7 @@ impl Notice {
     /// message that says what went wrong is never shown as a success), then completions,
     /// else a plain note.
     pub fn of(message: &str) -> Notice {
-        if message.starts_with("Committed “") {
+        if message.starts_with("Saved “") && message.contains("” as a version of ") {
             return Notice::Success;
         }
         let m = format!(" {} ", message.to_ascii_lowercase());

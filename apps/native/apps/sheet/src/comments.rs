@@ -618,7 +618,7 @@ impl Editor {
                 || comparison.draft.revision != preview.draft_revision)
         {
             self.comment_ui.comparison = None;
-            self.status = Some("Main or the branch changed. Compare the fix again.".into());
+            self.status = Some("The main design or the draft changed. Compare the fix again.".into());
             return;
         }
         if !comparison.unresolved.is_empty() {
@@ -788,6 +788,7 @@ fn state_text(status: &Status) -> String {
 fn input(t: &Theme, ed: &Editor, key: &str) -> El {
     let input = text_input(&ed.comment_draft, ty::SM)
         .key(key)
+        .label("Write a comment")
         .w_full()
         .color(t.ink)
         .placeholder("Write a comment", t.muted_fg)
@@ -796,7 +797,48 @@ fn input(t: &Theme, ed: &Editor, key: &str) -> El {
     field_input(t, input, key)
 }
 
-fn composer_buttons(t: &Theme) -> El {
+/// Agents a comment can be sent to by name; anything else means any agent.
+pub const COMMENT_AGENTS: [&str; 3] = ["claude", "codex", "cursor"];
+
+/// Sets who `Send to …` assigns to, and remembers it for the next launch.
+fn pick_agent(s: &mut App, id: &str) {
+    let agent = COMMENT_AGENTS.into_iter().find(|a| *a == id);
+    if let Some(ed) = s.editor_mut() {
+        ed.remember_agent(agent);
+    }
+    s.set_prefs(|p| p.comment_agent = agent);
+}
+
+impl Editor {
+    /// The agent `Send to …` assigns to, as chosen last time (`None` is any agent).
+    pub fn remember_agent(&mut self, agent: Option<&str>) {
+        self.comment_ui.batch_target = agent.map(str::to_owned);
+    }
+}
+
+fn composer_buttons(t: &Theme, ed: &Editor) -> El {
+    use crate::menu::{Item, Menu};
+    use sheet_server::AgentKind;
+    let mut targets = vec![("any", "Any agent")];
+    for activity in &ed.agents {
+        let kind = activity.agent.kind;
+        let id = match kind {
+            AgentKind::Claude => "claude",
+            AgentKind::Codex => "codex",
+            AgentKind::Cursor => "cursor",
+            _ => continue,
+        };
+        if !targets.iter().any(|(key, _)| *key == id) {
+            targets.push((id, kind.label()));
+        }
+    }
+    let target = ed.comment_ui.batch_target.as_deref().unwrap_or("any");
+    let name = match target {
+        "claude" => "Claude",
+        "codex" => "Codex",
+        "cursor" => "Cursor",
+        _ => "Any agent",
+    };
     row()
         .items_center()
         .gap(6.0)
@@ -805,10 +847,19 @@ fn composer_buttons(t: &Theme) -> El {
                 .on_press(|s: &mut App| s.with_editor(|e, db| e.save_comment(db, false))),
         )
         .child(
-            ghost(t, "comment/post-assign", "Post and assign")
-                .help("Assign to any agent")
+            ghost(t, "comment/post-assign", format!("Send to {name}"))
                 .on_press(|s: &mut App| s.with_editor(|e, db| e.save_comment(db, true))),
         )
+        .child(ghost(t, "comment/assign-target", "▾").label("Choose an agent")
+            .on_press(move |s: &mut App| {
+                let mut menu = Menu::new("comment/assign-target", |s, id, _| {
+                    pick_agent(s, id);
+                });
+                for &(id, name) in &targets {
+                    menu = menu.item(Item::new(id, name));
+                }
+                s.open_menu(menu);
+            }))
 }
 
 pub fn overlay(t: &Theme, ed: &Editor, mut layer: El) -> El {
@@ -1047,7 +1098,7 @@ pub fn overlay(t: &Theme, ed: &Editor, mut layer: El) -> El {
                 .fill(t.float)
                 .border(1.0, t.border)
                 .child(input(t, ed, "comment-pin-draft"))
-                .child(composer_buttons(t)),
+                .child(composer_buttons(t, ed)),
         );
     }
     layer
@@ -1098,72 +1149,36 @@ pub fn panel(t: &Theme, ed: &Editor, review_agents: u8) -> El {
                 .w_full(),
             );
         }
-    } else if ed.comment_ui.pending.is_none() {
-        if let Some(id) = ed.selected.as_ref() {
-            body = body
-                .child(
-                    label(
-                        format!("Comment on {}", ed.doc.layer_name(id)),
-                        ty::XS,
-                        t.muted_fg,
-                    )
-                    .truncate(),
-                )
-                .child(input(t, ed, "comment-draft"))
-                .child(composer_buttons(t));
-        } else {
-            body = body.child(
-                primary(t, "comment/start", "Add comment")
-                    .on_press(|s: &mut App| s.with_editor(|e, db| e.begin_comment_mode(db))),
-            );
-        }
     }
-    let resolved = ed
-        .comments
-        .iter()
-        .filter(|c| c.resolved_at.is_some())
-        .count();
-    body = body.child(
-        row()
-            .gap(6.0)
-            .child(
-                ghost(
-                    t,
-                    "comments/toggle",
-                    if ed.show_resolved {
-                        "Show open".to_owned()
-                    } else {
-                        format!("Resolved {resolved}")
-                    },
-                )
-                .on_press(|s: &mut App| {
-                    if let Some(e) = s.editor_mut() {
-                        e.show_resolved = !e.show_resolved;
-                    }
-                }),
-            )
-            .child(
-                ghost(
-                    t,
-                    "comments/page-filter",
-                    if ed.comment_ui.shown_page_only {
-                        "This page"
-                    } else {
-                        "All pages"
-                    },
-                )
-                .on_press(|s: &mut App| {
-                    if let Some(e) = s.editor_mut() {
-                        e.comment_ui.shown_page_only = !e.comment_ui.shown_page_only;
-                    }
-                }),
-            ),
-    );
+    let resolved = ed.comments.iter().filter(|c| c.resolved_at.is_some()).count();
+    let open = ed.comments.len() - resolved;
+    body = body.child(segmented(t, "comments/status", vec![
+        Seg { id: "open".into(), icon: None, label: format!("Open {open}"), help: None },
+        Seg { id: "resolved".into(), icon: None, label: format!("Resolved {resolved}"), help: None },
+    ], if ed.show_resolved { "resolved" } else { "open" }, |s, id, _| {
+        if let Some(ed) = s.editor_mut() {
+            ed.show_resolved = id == "resolved";
+        }
+    })).child(ghost(t, "comments/page-filter", if ed.comment_ui.shown_page_only {
+        "This page ▾"
+    } else {
+        "All pages ▾"
+    }).on_press(|s: &mut App| {
+        use crate::menu::{Item, Menu};
+        s.open_menu(Menu::new("comments/page-filter", |s, id, _| {
+            if let Some(ed) = s.editor_mut() {
+                ed.comment_ui.shown_page_only = id == "page";
+            }
+        })
+        .item(Item::new("all", "All pages"))
+        .item(Item::new("page", "This page")));
+    }));
     if ed.comments.len() > 1 {
         body = body.child(field_input(
             t,
             text_input(&ed.comment_ui.filter, ty::SM)
                 .key("comment-filter")
+                .label("Filter comments")
                 .w_full()
                 .color(t.ink)
                 .placeholder("Filter by author, agent, or status", t.muted_fg)
@@ -1191,9 +1206,7 @@ pub fn panel(t: &Theme, ed: &Editor, review_agents: u8) -> El {
             Vec::from(options),
             agent,
             |s, id, _| {
-                if let Some(ed) = s.editor_mut() {
-                    ed.comment_ui.batch_target = Some(id.to_owned());
-                }
+                pick_agent(s, id);
             },
         ));
         let agent = agent.to_owned();
@@ -1230,11 +1243,11 @@ pub fn panel(t: &Theme, ed: &Editor, review_agents: u8) -> El {
             if ed.show_resolved {
                 "No resolved comments."
             } else {
-                "No open comments."
+                "Press C and click anywhere to leave feedback. Assign it to an agent and review the fix before it lands."
             },
             ty::XS,
             t.muted_fg,
-        ));
+        ).wrap().w_full());
     }
     col()
         .key("comments")
@@ -1295,6 +1308,7 @@ fn thread(t: &Theme, ed: &Editor, c: &Comment, number: usize, review_agents: u8)
     let reply_id = id.clone();
     let input = text_input(&ed.comment_ui.reply, ty::SM)
         .key("comment-reply")
+        .label(if editing { "Edit message" } else { "Reply" })
         .w_full()
         .color(t.ink)
         .placeholder(if editing { "Edit message" } else { "Reply" }, t.muted_fg)
@@ -1444,7 +1458,7 @@ fn thread(t: &Theme, ed: &Editor, c: &Comment, number: usize, review_agents: u8)
                         "Allow direct fix"
                     },
                 )
-                .help("Allow an agent to fix this comment on Main")
+                .help("Allow an agent to fix this comment on the main design")
                 .on_press(move |s: &mut App| {
                     s.with_editor(|e, db| {
                         if let Err(error) =

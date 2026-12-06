@@ -56,6 +56,7 @@ fn el_name_field(t: &Theme, edit: &rune::TextEdit) -> El {
         t,
         text_input(edit, ty::SM)
             .key("design-name")
+            .label("Design name")
             .w_full()
             .color(t.ink)
             .on_edit(|s: &mut App| s.editor_edit(|e| Some(e.name_edit.get_or_insert_with(|| rune::TextEdit::new("")))))

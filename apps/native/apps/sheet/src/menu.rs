@@ -101,6 +101,58 @@ const NEW_DESIGN: FileAction = ("file/new-design", "New Design", |app, tx| {
 const FIGMA_LINK: FileAction = ("file/import-figma-link", "Import Figma Link…", App::show_figma_link_dialog);
 const FIGMA_FILE: FileAction = ("file/import-figma-file", "Import Figma File…", App::choose_figma_files);
 
+const PAPER: FileAction = ("file/import-paper", "Import from Paper", |_, tx| {
+    tx.read_clipboard::<App>(|s, clipboard, tx| {
+        let text = clipboard.text().trim();
+        let code = if crate::code_clipboard::looks_like_html(text) { text } else { clipboard.html().unwrap_or(text) };
+        if !crate::code_clipboard::looks_like_html(code) {
+            let message = "In Paper, select your layers and choose Copy as React CSS. Then try again.";
+            match &mut s.screen {
+                crate::Screen::Home(h) => h.error = Some(message.into()),
+                crate::Screen::Editor(e) => e.status = Some(message.into()),
+            }
+            return;
+        }
+        if s.editor().is_none() {
+            NEW_DESIGN.2(s, tx);
+        }
+        s.with_editor(|e, db| { e.paste_html(db, code); });
+    });
+});
+const HTML: FileAction = ("file/import-html", "Import HTML…", |_, tx| {
+    tx.open_files(rune::FileDialogOptions { title: "Import HTML".into(), ..Default::default() }.filter("HTML", &["html", "htm"]),
+        |s: &mut App, result, tx| {
+            match result {
+                Ok(Some(paths)) => {
+                    if s.editor().is_none() {
+                        NEW_DESIGN.2(s, tx);
+                    }
+                    s.with_editor(|e, db| e.open_code(db, &paths));
+                }
+                Ok(None) => {}
+                Err(error) => match &mut s.screen {
+                    crate::Screen::Home(h) => h.error = Some(error.to_string()),
+                    crate::Screen::Editor(e) => e.status = Some(error.to_string()),
+                },
+            }
+        });
+});
+const IMPORTS: [FileAction; 4] = [FIGMA_LINK, FIGMA_FILE, PAPER, HTML];
+
+pub fn import_button(t: &Theme) -> El {
+    crate::widgets::ghost(t, "home/import", "Import…").on_press(|s: &mut App| {
+        let mut menu = Menu::new("home/import", |s, id, tx| {
+            if let Some((_, _, action)) = IMPORTS.into_iter().find(|(key, _, _)| *key == id) {
+                action(s, tx);
+            }
+        });
+        for (id, title, _) in IMPORTS {
+            menu = menu.item(Item::new(id, title));
+        }
+        s.open_menu(menu);
+    })
+}
+
 #[cfg(target_os = "macos")]
 pub fn install_file_menu(app: rune::App<App>) -> rune::App<App> {
     let item = |(id, title, action): FileAction| rune::MenuItem::new(title, action).id(id).menu("File");
@@ -108,6 +160,102 @@ pub fn install_file_menu(app: rune::App<App>) -> rune::App<App> {
         .menu_item(rune::MenuItem::separator().menu("File"))
         .menu_item(item(FIGMA_LINK))
         .menu_item(item(FIGMA_FILE))
+        .menu_item(item(PAPER))
+        .menu_item(item(HTML))
+        .menu_item(item(("file/close-tab", "Close Tab", |s, _| {
+            if let Some(id) = s.editor().map(|e| e.design.id.clone()) {
+                s.close_tab(&id);
+            }
+        })))
+        .menu_item(item(("file/save-version", "Save Version…", |s, tx| {
+            s.with_editor(|e, db| e.toggle_commit(db));
+            if s.editor().is_some_and(|e| e.committing) {
+                tx.focus("version-name", false);
+            }
+        })))
+        .menu_item(item(("file/export", "Export…", |s, _| {
+            s.with_editor(|e, db| e.set_right(db, crate::editor::RightTab::Export));
+        })))
+        .menu_item(rune::MenuItem::new("Zoom to Fit", |s: &mut App, _| {
+            if let Some(e) = s.editor_mut() { e.fit(); }
+        }).id("view/fit").menu("View"))
+        .menu_item(rune::MenuItem::new("Zoom to Selection", |s: &mut App, _| {
+            let Some(e) = s.editor_mut() else { return };
+            let Some([x, y, w, h]) = e.selected.as_deref().and_then(|id| e.displayed_rect(id)) else { return };
+            let [_, _, vw, vh] = e.viewport;
+            let zoom = ((vw - 80.0) / w.max(1.0)).min((vh - 80.0) / h.max(1.0)).clamp(crate::editor::MIN_ZOOM, 1.0);
+            e.set_camera([(vw - w * zoom) * 0.5 - x * zoom, (vh - h * zoom) * 0.5 - y * zoom], zoom);
+        }).id("view/selection").menu("View"))
+        .menu_item(rune::MenuItem::new("Actual Size", |s: &mut App, _| {
+            if let Some(e) = s.editor_mut() {
+                e.zoom_about([e.viewport[2] * 0.5, e.viewport[3] * 0.5], 1.0 / e.zoom);
+            }
+        }).id("view/actual-size").menu("View"))
+        .menu_item(rune::MenuItem::separator().menu("View"))
+        .menu_item(rune::MenuItem::new(RULERS.1, RULERS.2).id(RULERS.0).menu("View"))
+        .menu_item(rune::MenuItem::new(PIXEL_GRID.1, PIXEL_GRID.2).id(PIXEL_GRID.0).menu("View"))
+        .menu_item(rune::MenuItem::new(TOGGLE_UI.1, TOGGLE_UI.2).id(TOGGLE_UI.0).menu("View"))
+        .menu_item(rune::MenuItem::separator().menu("View"))
+        .menu_item(rune::MenuItem::new("Play", |s: &mut App, tx| {
+            s.with_editor(|e, db| {
+                if let Some(frame) = e.play_frame() {
+                    e.commit_canvas_text(db);
+                    e.start_prototype(frame, tx.clock());
+                }
+            });
+        }).id("view/play").menu("View"))
+        .menu_item(rune::MenuItem::new("Group", |s: &mut App, _| {
+            s.with_editor(|e, db| e.group(db));
+        }).id("object/group").menu("Object"))
+        .menu_item(rune::MenuItem::new(FRAME_SELECTION.1, FRAME_SELECTION.2).id(FRAME_SELECTION.0).menu("Object"))
+        .menu_item(rune::MenuItem::new("Bring Forward", |s: &mut App, _| {
+            s.with_editor(|e, db| e.restack(db, true));
+        }).id("object/forward").menu("Object"))
+        .menu_item(rune::MenuItem::new("Ungroup", |s: &mut App, _| {
+            s.with_editor(|e, db| e.ungroup(db));
+        }).id("object/ungroup").menu("Object"))
+        .menu_item(rune::MenuItem::new("Align Left", |s: &mut App, _| {
+            s.with_editor(|e, db| e.align_in_parent(db, true, 0.0));
+        }).id("object/align-left").menu("Object"))
+        .menu_item(rune::MenuItem::new("Keyboard Shortcuts", |s: &mut App, _| {
+            s.open_settings();
+            if let Some(settings) = &mut s.settings {
+                settings.section = crate::settings::Section::Shortcuts;
+            }
+        }).id("help/shortcuts").menu("Help"))
+        .menu_item(rune::MenuItem::new(DOCS.1, DOCS.2).id(DOCS.0).menu("Help"))
+        .menu_item(rune::MenuItem::new(REPORT_BUG.1, REPORT_BUG.2).id(REPORT_BUG.0).menu("Help"))
+}
+
+// View, Object and Help commands shared by the macOS menu bar and the File button elsewhere.
+const RULERS: FileAction = ("view/rulers", "Rulers", |s, _| {
+    if let Some(e) = s.editor_mut() { e.rulers = !e.rulers; }
+});
+const PIXEL_GRID: FileAction = ("view/pixel-grid", "Pixel Grid", |s, _| {
+    if let Some(e) = s.editor_mut() {
+        e.pixel_grid = !e.pixel_grid;
+        if e.pixel_grid && e.zoom < crate::editor_view::PIXEL_GRID_ZOOM {
+            e.status = Some(format!("The pixel grid shows from {:.0}% zoom. Zoom in to see it.", crate::editor_view::PIXEL_GRID_ZOOM * 100.0));
+        }
+    }
+});
+const TOGGLE_UI: FileAction = ("view/toggle-ui", "Show/Hide UI", |s, _| {
+    if let Some(e) = s.editor_mut() { e.toggle_ui(); }
+});
+const FRAME_SELECTION: FileAction = ("object/frame", "Frame Selection", |s, _| s.with_editor(|e, db| e.frame_selection(db)));
+const DOCS: FileAction = ("help/docs", "Sheet Documentation", |s, tx| open_link(s, tx, "https://github.com/DeepanshuMishraa/sheet#readme"));
+const REPORT_BUG: FileAction = ("help/bug", "Report a Bug…", |s, tx| open_link(s, tx, "https://github.com/DeepanshuMishraa/sheet/issues/new"));
+#[cfg(not(target_os = "macos"))]
+const MORE: [FileAction; 6] = [RULERS, PIXEL_GRID, TOGGLE_UI, FRAME_SELECTION, DOCS, REPORT_BUG];
+
+fn open_link(s: &mut App, tx: &mut Tx, url: &str) {
+    if let Err(err) = tx.open_url(url) {
+        let message = format!("Could not open {url} ({err}). Open it in your browser.");
+        match s.editor_mut() {
+            Some(e) => e.status = Some(message),
+            None => eprintln!("{message}"),
+        }
+    }
 }
 
 // Rune's native menu bar is unavailable with Sheet's custom titlebar off macOS.
@@ -116,8 +264,7 @@ pub fn file_button(t: &Theme) -> El {
     crate::widgets::ghost(t, "file/menu", "File").on_press(|app: &mut App| {
         let item = |(id, title, _): FileAction| Item::new(id, title);
         app.open_menu(Menu::new("file/menu", |app, picked, tx| {
-            if let Some((_, _, action)) = [NEW_DESIGN, FIGMA_LINK, FIGMA_FILE]
-                .into_iter()
+            if let Some((_, _, action)) = std::iter::once(NEW_DESIGN).chain(IMPORTS).chain(MORE)
                 .find(|(id, _, _)| *id == picked)
             {
                 action(app, tx);
@@ -126,7 +273,17 @@ pub fn file_button(t: &Theme) -> El {
         .item(item(NEW_DESIGN))
         .separator()
         .item(item(FIGMA_LINK))
-        .item(item(FIGMA_FILE)));
+        .item(item(FIGMA_FILE))
+        .item(item(PAPER))
+        .item(item(HTML))
+        .separator()
+        .item(item(RULERS))
+        .item(item(PIXEL_GRID))
+        .item(item(TOGGLE_UI))
+        .item(item(FRAME_SELECTION))
+        .separator()
+        .item(item(DOCS))
+        .item(item(REPORT_BUG)));
     })
 }
 

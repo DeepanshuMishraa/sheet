@@ -13,10 +13,10 @@ use crate::text_host::{color, span_boxes, spans, style};
 
 /// The transform the canvas painter applies to a laid-out box and its subtree.
 pub struct BoxTransform {
-    pivot: [f32; 2],
-    offset: [f32; 2],
-    scale: f32,
-    rotation: f32,
+    pub(crate) pivot: [f32; 2],
+    pub(crate) offset: [f32; 2],
+    pub(crate) scale: f32,
+    pub(crate) rotation: f32,
 }
 
 impl BoxTransform {
@@ -95,7 +95,7 @@ fn radius(l: Length, w: f32, h: f32) -> f32 {
     l.resolve(w.min(h)).unwrap_or(0.0).max(0.0).min(w.min(h) / 2.0)
 }
 
-fn corners(s: &ComputedStyle, w: f32, h: f32) -> [f32; 4] {
+pub(crate) fn corners(s: &ComputedStyle, w: f32, h: f32) -> [f32; 4] {
     s.radius.map(|r| radius(r, w, h))
 }
 

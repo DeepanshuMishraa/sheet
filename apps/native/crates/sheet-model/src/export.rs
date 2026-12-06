@@ -63,7 +63,7 @@ impl Document {
                     }
                 }
                 for (k, v) in &attributes {
-                    if k == crate::frames::DEVICE_ATTRIBUTE {
+                    if k == crate::frames::DEVICE_ATTRIBUTE || k == crate::export_presets::ATTRIBUTE {
                         continue;
                     }
                     out.push(' ');

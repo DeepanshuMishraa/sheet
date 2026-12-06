@@ -28,6 +28,19 @@ should show live shaders or 3D scenes. Their frames come from a worker on the wa
 
 ## Play and MCP latency
 
+On macOS, replay Play in a real window against a **temporary copy** of the review
+database. The script expects the `system` design and its Desktop frame.
+
+```sh
+SHEET_DATA_DIR=/path/to/temp-copy SHEET_SCENE_DESIGN=system \
+  target/debug/sheet --scene editor --window-script scripts/play-window-smoke.json
+```
+
+The script selects Desktop by its canvas label, then enters and exits Play
+twice. Rune prints `rune-script-done` when the replay completes. The window
+should still be open in the editor.
+
+
 Run the [local latency benchmark](LATENCY.md) to measure how fast saved edits reach browser Play.
 On Apple M4, a native Play script with three linked frames, hover states, a form
 and animation sampled 840 frames on a 120 Hz virtual clock at 1440 × 900 pt and

@@ -30,6 +30,30 @@ enum Prefix {
     None,
 }
 
+/// What a screen reader says for a quick field: the inspector's words, not the CSS property.
+fn quick_label(name: &str) -> String {
+    match name {
+        "left" => "X position",
+        "top" => "Y position",
+        "width" => "Width",
+        "height" => "Height",
+        "rotation" => "Rotation",
+        "border-radius" => "Corner radius",
+        "border-width" => "Border width",
+        "border-color" => "Border colour",
+        "fill" => "Fill colour",
+        "fill-alpha" => "Fill opacity",
+        "font-size" => "Font size",
+        "line-height" => "Line height",
+        "letter-spacing" => "Letter spacing",
+        "gap" => "Gap",
+        "padding" => "Padding",
+        "box-shadow" | "text-shadow" | "filter" => "Shadow",
+        other => return other.replace('-', " "),
+    }
+    .to_owned()
+}
+
 /// A structured field bound to the editor's `quick` row `name`: commits on Return and when it
 /// loses focus. `hint` shows when it is empty (the computed value, Fit, Auto, …).
 fn quick(t: &Theme, ed: &Editor, name: &'static str, prefix: Prefix, hint: &str) -> El {
@@ -38,6 +62,7 @@ fn quick(t: &Theme, ed: &Editor, name: &'static str, prefix: Prefix, hint: &str)
     let input = text_input(&ed.quick[k].edit, ty::MONO_SM)
         .single_line()
         .key(format!("prop/q/{name}"))
+        .label(quick_label(name))
         .w_full()
         .color(t.ink)
         .placeholder(hint, t.muted_fg.alpha(0.7))
@@ -120,16 +145,103 @@ fn add_remove(t: &Theme, key: &str, present: bool, add: BTreeMap<String, Option<
     })
 }
 
+/// Export presets for the selected layer: each row is a scale and a format, and one press
+/// writes every row's file into a folder.
+fn export_section(t: &Theme, ed: &Editor, id: &str) -> El {
+    use sheet_model::export_presets::{ExportPreset, Scale};
+    if ed.doc.element(id).is_none() {
+        return el();
+    }
+    let presets = match ed.export_presets() {
+        Ok(p) => p,
+        Err(e) => return section(t, "Export", true, None, Some(label(e, ty::XS, t.muted_fg).wrap().w_full())),
+    };
+    let last = presets.last().cloned();
+    let add = icon_button(t, "export-layer/add", "plus", "Add export preset").on_press(move |s: &mut App| {
+        let next = ExportPreset::after(last.as_ref());
+        s.with_editor(|e, db| e.edit_export_preset(db, None, "Add export preset", |p, _| p.push(next)));
+    });
+    if presets.is_empty() {
+        return section(t, "Export", false, Some(add), None);
+    }
+    // A suffix still at its default follows the scale; one typed by hand would be kept.
+    let default_suffix = |s: Scale| if s.get() == 1 { String::new() } else { format!("@{}x", s.get()) };
+    let chip = |key: String, text: String, help: &str| row().key(key).h(26.0).px(8.0).radius(6.0).items_center()
+        .fill(t.field).border(1.0, t.field_edge).hover(t.hover).focusable(true).felt().press_scale(mo::PRESS)
+        .help(help.to_owned()).label(help.to_owned())
+        .child(label(text, ty::MONO_XS, t.ink));
+    let base = ed.layer_file_base(id);
+    let mut body = col().w_full().gap(6.0);
+    for (i, p) in presets.iter().enumerate() {
+        let scale = chip(format!("export-layer/{i}/scale"), format!("{}×", p.scale.get()), "Export scale")
+            .on_press(move |s: &mut App| s.with_editor(|e, db| e.edit_export_preset(db, Some(i), "Change export scale", |p, i| {
+                if let Some(p) = i.and_then(|i| p.get_mut(i)) {
+                    let follows = p.suffix == default_suffix(p.scale);
+                    p.scale = p.scale.next();
+                    if follows { p.suffix = default_suffix(p.scale); }
+                }
+            })));
+        let format = chip(format!("export-layer/{i}/format"), p.format.ext().to_uppercase(), "Export format")
+            .on_press(move |s: &mut App| s.with_editor(|e, db| e.edit_export_preset(db, Some(i), "Change export format", |p, i| {
+                if let Some(p) = i.and_then(|i| p.get_mut(i)) { p.format = p.format.next(); }
+            })));
+        let remove = icon_button(t, &format!("export-layer/{i}/remove"), "minus", "Remove export preset")
+            .on_press(move |s: &mut App| s.with_editor(|e, db| e.edit_export_preset(db, Some(i), "Remove export preset", |p, i| {
+                if let Some(i) = i.filter(|i| *i < p.len()) { p.remove(i); }
+            })));
+        body = body.child(row().w_full().gap(4.0).items_center()
+            .child(scale).child(format)
+            .child(label(p.file_name(&base), ty::MONO_XS, t.muted_fg).truncate().grow(1.0).min_w(0.0).px(4.0))
+            .child(remove));
+    }
+    let dupes = sheet_model::export_presets::duplicate_names(&presets, &base);
+    if !dupes.is_empty() {
+        body = body.child(label(format!("Two presets write {}; the second would overwrite the first.", dupes.join(", ")), ty::XS, t.destructive).wrap().w_full());
+    }
+    let n = presets.len();
+    let export = ghost(t, "export-layer/save", if n == 1 { "Export layer…".to_owned() } else { format!("Export {n} files…") })
+        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+            let Some(e) = s.editor_mut() else { return };
+            let files = match e.export_layer_files() {
+                Ok(f) => f,
+                Err(err) => {
+                    e.status = Some(format!("The layer could not be exported: {err} The design is unchanged."));
+                    return;
+                }
+            };
+            let options = rune::FileDialogOptions { title: "Export layer to folder".into(), ..Default::default() };
+            tx.open_folder(options, move |s: &mut App, result, _| {
+                let message = match result {
+                    Ok(Some(dir)) => {
+                        let failed: Vec<String> = files.iter()
+                            .filter_map(|(name, bytes)| std::fs::write(dir.join(name), bytes).err().map(|e| format!("{name} ({e})")))
+                            .collect();
+                        Some(if failed.is_empty() {
+                            format!("Exported {} to {}.", files.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "), dir.display())
+                        } else {
+                            format!("Could not write {} in {}. Check the folder is writable; other files were saved.", failed.join(", "), dir.display())
+                        })
+                    }
+                    Ok(None) => None,
+                    Err(err) => Some(format!("The folder dialog could not open ({err}). Nothing was exported.")),
+                };
+                if let Some(e) = s.editor_mut() {
+                    e.status = message;
+                }
+            });
+        });
+    section(t, "Export", true, Some(add), Some(body.child(export)))
+}
+
 fn styles(pairs: &[(&str, &str)]) -> BTreeMap<String, Option<String>> {
     pairs.iter().map(|(k, v)| ((*k).to_owned(), Some((*v).to_owned()))).collect()
 }
 
 pub fn view(t: &Theme, ed: &Editor) -> El {
-    let props = match ed.selected.clone() {
-        Some(id) => selection(t, ed, id),
-        None => page(t, ed),
-    };
-    col().w_full().child(variables(t, ed)).child(props)
+    match ed.selected.clone() {
+        Some(id) => selection(t, ed, id).key("selection-settings"),
+        None => col().key("page-settings").w_full().child(page(t, ed)).child(variables(t, ed)),
+    }
 }
 
 /// A foldable panel header as the reference draws it: chevron, title, count, then actions.
@@ -162,6 +274,7 @@ fn inline_input(t: &Theme, edit: &rune::TextEdit, key: &str, mono: bool, placeho
     text_input(edit, if mono { ty::MONO_SM } else { ty::SM })
         .single_line()
         .key(key.to_owned())
+        .label(if placeholder.is_empty() { if mono { "Value" } else { "Name" } } else { placeholder }.to_owned())
         .autofocus()
         .w_full()
         .color(t.ink)
@@ -764,6 +877,9 @@ fn selection(t: &Theme, ed: &Editor, id: String) -> El {
     } else {
         body = body.child(fill(t, ed, text));
     }
+    if !text && !svg {
+        body = body.child(liquid_glass(t, ed, &id));
+    }
     if text {
         body = body.child(type_section(t, ed));
     }
@@ -772,12 +888,11 @@ fn selection(t: &Theme, ed: &Editor, id: String) -> El {
     }
     body = body.child(shadow(t, ed, text, svg)).child(effects(t, ed));
     if !text && !svg {
-        body = body.child(liquid_glass(t, ed, &id));
         if let Some(asset) = sheet_3d::Asset::of(ed.doc.nodes.get(&id)) {
             body = body.child(scene_inspector(t, &id, asset));
         }
     }
-    body = body.child(motion(t, ed)).child(css(t, ed));
+    body = body.child(motion(t, ed)).child(export_section(t, ed, &id)).child(css(t, ed));
     body
 }
 
@@ -790,6 +905,7 @@ fn page(t: &Theme, ed: &Editor) -> El {
     // One well as the reference draws it: swatch, hex, then the opacity in percent.
     let hex = text_input(&ed.stage_edit, ty::MONO_SM)
         .key("page/stage")
+        .label("Page background color")
         .grow(1.0)
         .min_w(0.0)
         .color(t.ink)
@@ -798,6 +914,7 @@ fn page(t: &Theme, ed: &Editor) -> El {
         .on_submit(|s: &mut App, _| s.with_editor(|e, db| e.commit_stage(db)));
     let alpha = text_input(&ed.stage_alpha_edit, ty::MONO_SM)
         .key("page/stage-alpha")
+        .label("Page background opacity")
         .w(34.0)
         .color(t.ink)
         .on_edit(|s: &mut App| s.editor_edit(|e| Some(&mut e.stage_alpha_edit)))
@@ -1128,7 +1245,7 @@ fn blending(t: &Theme, ed: &Editor) -> El {
             Slide::Done { cancelled } => e.end_style_preview(db, cancelled, "Opacity"),
         });
     });
-    section(t, "Blending", true, None, Some(s))
+    section(t, "Opacity", true, None, Some(s))
 }
 
 /// A field with a small caption above it.
@@ -1321,20 +1438,29 @@ fn effects(t: &Theme, ed: &Editor) -> El {
 
 fn liquid_glass(t: &Theme, ed: &Editor, id: &str) -> El {
     let material = ed.styled.by_id.get(id).and_then(|&i| ed.styled.nodes[i].style.glass);
-    let mode = ed.style("--glass").unwrap_or_default().to_owned();
-    let preset = dropdown(t, "glass/preset", if material.is_some() { "Choose preset" } else { "None" }.into(),
-        "Liquid Glass preset", move |s: &mut App| {
-            let mut menu = Menu::new("glass/preset", |s, id, _| {
-                if let Some(css) = sheet_model::glass::preset(id) {
-                    s.with_editor(|e, db| e.set_styles(db, css.into_iter().map(|(k, v)| (k, Some(v))).collect(), "Liquid Glass"));
-                }
-            });
-            for (key, label) in sheet_model::glass::PRESETS {
-                menu = menu.item(Item::new(*key, *label).checked(mode == *key));
-            }
-            s.open_menu(menu);
-        });
-    let mut body = col().gap(8.0).w_full().child(preset);
+    let mut swatches = row().w_full().flex_wrap().gap(6.0);
+    for &(key, name) in sheet_model::glass::PRESETS {
+        let Some(css) = sheet_model::glass::preset(key) else { continue };
+        // Each swatch is the real material over a small striped backdrop, so frost, tint and
+        // refraction read before the preset is applied.
+        let mut tile = el().size(68.0, 40.0).radius(8.0).clip_rounded(8.0).fill(t.well).border(1.0, t.edge);
+        for (i, color) in [t.accent, t.destructive, t.success, t.ink].into_iter().enumerate() {
+            tile = tile.child(el().absolute(6.0 + i as f32 * 15.0, 0.0).size(7.0, 40.0).fill(color.alpha(0.85)));
+        }
+        if let Some(glass) = sheet_css::glass::Material::from_properties(&css) {
+            tile = tile.child(el().absolute(12.0, 8.0).size(44.0, 24.0).child(sheet_render::glass::preview(glass, 7.0)));
+        }
+        let applied = material.is_some_and(|m| Some(m) == sheet_css::glass::Material::from_properties(&css));
+        swatches = swatches.child(col().key(format!("glass/preset/{key}")).padding(3.0).gap(3.0).items_center().radius(10.0)
+            .fill(if applied { t.hover } else { Color::TRANSPARENT })
+            .hover(t.hover).focusable(true).felt().press_scale(mo::PRESS).label(format!("{name} glass"))
+            .child(tile)
+            .child(label(name, ty::XS, if applied { t.ink } else { t.muted_fg }))
+            .on_press(move |s: &mut App| {
+                s.with_editor(|e, db| e.set_styles(db, css.clone().into_iter().map(|(k, v)| (k, Some(v))).collect(), "Liquid Glass"));
+            }));
+    }
+    let mut body = col().gap(8.0).w_full().child(swatches);
     if let Some(glass) = material {
         for (property, title, value, max, unit) in [
             ("--glass-frost", "Frost", glass.frost, 1.0, ""),
@@ -1351,13 +1477,21 @@ fn liquid_glass(t: &Theme, ed: &Editor, id: &str) -> El {
                 });
             }));
         }
+        let tint = glass.tint;
+        body = body.child(slider(t, "glass/tint", "Tint opacity", format!("{:.0}%", tint.a * 100.0), tint.a,
+            move |s: &mut App, v, phase, _| {
+                s.with_editor(|e, db| match phase {
+                    Slide::Moving => e.preview_styles(BTreeMap::from([("--glass-tint".into(), Some(tint.with_alpha(v).to_hex()))])),
+                    Slide::Done { cancelled } => e.end_style_preview(db, cancelled, "Liquid Glass tint"),
+                });
+            }));
         let radius = ed.style("border-radius").unwrap_or("0").trim_end_matches("px").parse::<f32>().unwrap_or_default();
         let snippet = glass.swiftui(radius, radius >= 999.0);
         body = body.child(ghost(t, "glass/copy-swiftui", "Copy SwiftUI").on_press_tx(move |_: &mut App, tx| {
             tx.copy_rich(rune::ClipboardContent::new(snippet.clone()));
         }));
     }
-    section(t, "Liquid Glass", material.is_some(), None, Some(body))
+    section(t, "Liquid Glass", true, None, Some(body))
 }
 
 fn scene_inspector(t: &Theme, id: &str, asset: sheet_3d::Asset) -> El {
@@ -1751,6 +1885,7 @@ fn type_section(t: &Theme, ed: &Editor) -> El {
             t,
             text_input(edit, ty::SM)
                 .key("prop/text")
+                .label("Text content")
                 .w_full()
                 .color(t.ink)
                 .on_edit(|s: &mut App| s.editor_edit(|e| e.text_edit.as_mut()))
@@ -1829,6 +1964,7 @@ fn css(t: &Theme, ed: &Editor) -> El {
         });
         let input = text_input(&f.edit, ty::MONO_SM)
             .key(format!("prop/{}", f.name))
+            .label(f.name.clone())
             .w_full()
             .color(t.ink)
             .on_edit(move |s: &mut App| s.editor_edit(|e| e.fields.get_mut(k).map(|f| &mut f.edit)))
@@ -1841,7 +1977,7 @@ fn css(t: &Theme, ed: &Editor) -> El {
         );
     }
     let style: TextStyle = ty::MONO_SM;
-    all = all.child(field(t, "prop/new", &ed.new_prop, style, |s: &mut App| s.editor_edit(|e| Some(&mut e.new_prop))).on_key(|s: &mut App, k, _| {
+    all = all.child(field(t, "prop/new", "New CSS declaration", &ed.new_prop, style, |s: &mut App| s.editor_edit(|e| Some(&mut e.new_prop))).on_key(|s: &mut App, k, _| {
         if k.key == rune::Key::Enter {
             s.with_editor(|e, db| e.commit_new_prop(db));
             true

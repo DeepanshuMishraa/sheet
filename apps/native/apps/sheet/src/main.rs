@@ -239,7 +239,7 @@ impl App {
         }
     }
 
-    fn with_home(&mut self, f: impl FnOnce(&mut Home, &Db)) {
+    pub(crate) fn with_home(&mut self, f: impl FnOnce(&mut Home, &Db)) {
         let App { db, screen, .. } = self;
         if let (Ok(db), Screen::Home(h)) = (db, screen) {
             f(h, db);
@@ -254,6 +254,7 @@ impl App {
         if self.editor().is_some_and(|e| e.design.id == id) {
             return;
         }
+        self.with_editor(|e, db| e.save_cameras(db));
         let App { db, background, images, player, .. } = self;
         let Ok(db) = db else { return };
         let opened = match background.iter().position(|e| e.design.id == id) {
@@ -275,6 +276,8 @@ impl App {
                 ed.refresh_comments(db);
                 ed.refresh_versions(db);
                 ed.load_collapsed(db);
+                ed.load_cameras(db);
+                ed.remember_agent(self.prefs.comment_agent);
                 Box::new(ed)
             }),
         };
@@ -298,6 +301,7 @@ impl App {
     /// Goes to the file browser; the open design stays in its tab.
     pub fn close_editor(&mut self) {
         self.menu = None;
+        self.with_editor(|e, db| e.save_cameras(db));
         let mut home = self.parked_home.take().unwrap_or_else(|| Home::new(self.images.clone(), self.player.clone()));
         if let Ok(db) = &self.db {
             home.refresh(db);
@@ -398,14 +402,9 @@ impl App {
         });
     }
 
-    /// Closes the undo notice, removing its design for good.
+    /// Closes the undo notice.
     pub fn dismiss_delete(&mut self) {
-        self.with_home(|h, db| {
-            if let Err(e) = h.purge(db) {
-                h.pending_delete = None;
-                h.error = Some(format!("The deleted design could not be removed for good: {e}. It stays hidden from your designs."));
-            }
-        });
+        self.with_home(|h, _| h.pending_delete = None);
     }
 
     fn home_action(&mut self, f: impl FnOnce(&Db) -> Result<(), sheet_db::DbError>) {
@@ -521,11 +520,11 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                     }
                 }
             }
-            // A delete becomes permanent once its undo notice has been up long enough.
+            // The archive undo notice expires on its own.
             if let Some(p) = &h.pending_delete {
                 let left = home::UNDO_WINDOW.saturating_sub(p.since.elapsed());
                 tx.wake_after(left.max(std::time::Duration::from_millis(16)));
-                changed |= h.purge_expired(db, std::time::Instant::now());
+                changed |= h.expire_undo(std::time::Instant::now());
             }
             // Thumbnails lay out a few per frame (about 8 ms of each), newest first.
             if h.previews_pending() {
@@ -814,6 +813,22 @@ fn mobile_screen_respects_overflow_and_canvas_pointer_selection() {
 
 #[cfg(test)]
 #[test]
+fn the_comment_agent_is_remembered_and_unknown_names_mean_any() {
+    let dir = std::env::temp_dir().join(format!("sheet-comment-agent-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("settings.json");
+    let prefs = settings::Prefs { comment_agent: Some("codex"), ..settings::Prefs::default() };
+    prefs.save_at(&file).expect("save");
+    let loaded = settings::Prefs::load_at(&file).comment_agent;
+    std::fs::write(&file, r#"{"commentAgent":"skynet"}"#).expect("write");
+    let unknown = settings::Prefs::load_at(&file).comment_agent;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(loaded, Some("codex"));
+    assert_eq!(unknown, None, "an agent Sheet does not know falls back to any agent");
+}
+
+#[cfg(test)]
+#[test]
 fn dragging_the_components_rule_resizes_the_panel_and_remembers_it() {
     let dir = std::env::temp_dir().join(format!("sheet-components-h-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
@@ -822,6 +837,10 @@ fn dragging_the_components_rule_resizes_the_panel_and_remembers_it() {
     app.prefs_file = Some(file.clone());
     let design = app.db.as_ref().expect("test database").create("Resize test").expect("test design").id;
     app.open(&design);
+    app.with_editor(|ed, db| {
+        ed.refresh_assets(db);
+        ed.set_left(editor::LeftTab::Assets);
+    });
     let mut rt = rune::Runtime::new(app, view, (1100.0, 760.0), rune::Env::default());
     rt.frame(0.0);
     let before = rt.state.prefs.components_h;
@@ -1021,6 +1040,14 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.with_editor(|e, db| e.duplicate(db));
             true
         }
+        (Key::Command('\\'), m) if !m.alt && !in_field && s.editor().is_some() => {
+            if let Some(e) = s.editor_mut() { e.toggle_ui(); }
+            true
+        }
+        (Key::Command(c), m) if c.eq_ignore_ascii_case(&'g') && m.alt && !in_field => {
+            s.with_editor(|e, db| e.frame_selection(db));
+            true
+        }
         (Key::Command(c), m) if c.eq_ignore_ascii_case(&'g') && !in_field => {
             if m.shift { s.with_editor(|e, db| e.ungroup(db)) } else { s.with_editor(|e, db| e.group(db)) }
             true
@@ -1081,6 +1108,10 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 }
                 e.select(None);
             }
+            true
+        }
+        (Key::Text(t), m) if !in_field && !m.cmd && m.shift && t.eq_ignore_ascii_case("r") && s.editor().is_some() => {
+            if let Some(e) = s.editor_mut() { e.rulers = !e.rulers; }
             true
         }
         (Key::Text(t), m) if !in_field && !m.cmd && matches!(t.as_str(), "v" | "h" | "r" | "p" | "t") && s.editor().is_some() => {
@@ -1345,6 +1376,7 @@ fn main() {
         .titlebar(rune::Titlebar::new(48.0).traffic_lights(18.0, 17.0))
         .window_backdrop(backdrop)
         .on_key_capture(on_key_capture)
+        .on_quit(save_cameras_on_quit)
         // The window's vibrancy, the Liquid Glass islands and the titlebar capsules.
         .max_native_materials(12);
     #[cfg(target_os = "linux")]
@@ -1356,6 +1388,22 @@ fn main() {
     #[cfg(target_os = "macos")]
     let app = window_haptics::install(app);
     app.run();
+}
+
+/// Remembers where each open design's camera was, so the next launch reopens there.
+fn save_cameras_on_quit(app: &mut App, _: &mut Tx) {
+    // A quit nobody asked for (see the Play report in ux-review.md) is easier to trace with its
+    // reason and what was on screen in the log.
+    let playing = app.editor().is_some_and(|e| e.prototype.is_some());
+    eprintln!("sheet: quitting ({:?}){}", rune::quit_reason(), if playing { " while playing a prototype" } else { "" });
+    let App { db, screen, background, .. } = app;
+    let Ok(db) = db else { return };
+    if let Screen::Editor(ed) = screen {
+        ed.save_cameras(db);
+    }
+    for ed in background.iter_mut() {
+        ed.save_cameras(db);
+    }
 }
 
 #[cfg(test)]

@@ -81,15 +81,15 @@ impl std::fmt::Display for CaptureError {
 
 impl std::error::Error for CaptureError {}
 
-struct Scene {
-    doc: Rc<Document>,
-    styled: StyledTree,
-    layout: Layout,
+pub(crate) struct Scene {
+    pub(crate) doc: Rc<Document>,
+    pub(crate) styled: StyledTree,
+    pub(crate) layout: Layout,
     /// Isolate a mobile screen from other canvas layers in its design.
     screen: Option<usize>,
     /// The region captured, in page CSS px.
-    region: [f32; 4],
-    background: Color,
+    pub(crate) region: [f32; 4],
+    pub(crate) background: Color,
     /// Each shader box's still frame, rendered before the scene is drawn.
     shaders: Frames,
     images: crate::Images,
@@ -187,7 +187,7 @@ fn gpu() -> Result<Rc<Gpu>, CaptureError> {
 }
 
 /// The region and background a capture of `opts.root` shows, with the layout it comes from.
-fn scene(doc: Rc<Document>, opts: &CaptureOptions<'_>) -> Result<Scene, CaptureError> {
+pub(crate) fn scene(doc: Rc<Document>, opts: &CaptureOptions<'_>) -> Result<Scene, CaptureError> {
     let page = match opts.root {
         Some(id) if !doc.nodes.contains_key(id) => return Err(CaptureError::MissingNode(id.to_owned())),
         Some(id) => page_of(&doc, id),
@@ -310,7 +310,7 @@ fn draw_scene(gpu: &Gpu, target: &Offscreen, renderer: &mut Renderer, rt: &mut R
     renderer.submit(queue, encoder);
 }
 
-fn encode(rgba: &[u8], w: u32, h: u32, format: ImageFormat) -> Result<Vec<u8>, CaptureError> {
+pub(crate) fn encode(rgba: &[u8], w: u32, h: u32, format: ImageFormat) -> Result<Vec<u8>, CaptureError> {
     use image::ImageEncoder;
     let mut out = Vec::new();
     let err = |e: image::ImageError| CaptureError::Encode(e.to_string());

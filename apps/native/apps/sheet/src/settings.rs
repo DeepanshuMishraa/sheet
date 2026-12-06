@@ -88,6 +88,8 @@ pub struct Prefs {
     /// Whether the welcome overlay has been seen (or skipped), so it shows once.
     pub onboarded: bool,
     pub review_agents: u8,
+    /// Who `Send to …` assigns comments to, as last picked; `None` is any agent.
+    pub comment_agent: Option<&'static str>,
 }
 
 /// The Components panel's height before anyone drags it.
@@ -95,7 +97,7 @@ pub const COMPONENTS_H: f32 = 160.0;
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { theme: ThemeChoice::System, accent: Accent::Mono, vibrancy: 1.0, components_h: COMPONENTS_H, onboarded: false, review_agents: 0 }
+        Prefs { theme: ThemeChoice::System, accent: Accent::Mono, vibrancy: 1.0, components_h: COMPONENTS_H, onboarded: false, review_agents: 0, comment_agent: None }
     }
 }
 
@@ -124,6 +126,7 @@ impl Prefs {
             review_agents: crate::review_cli::SUPPORTED.into_iter()
                 .filter(|a| v["reviewAgents"].as_array().is_some_and(|names| names.iter().any(|name| name == a.id())))
                 .fold(0, |flags, agent| flags | crate::review_cli::bit(agent)),
+            comment_agent: v["commentAgent"].as_str().and_then(|name| crate::comments::COMMENT_AGENTS.into_iter().find(|a| *a == name)),
         }
     }
 
@@ -136,7 +139,7 @@ impl Prefs {
         };
         let review_agents: Vec<_> = crate::review_cli::SUPPORTED.into_iter()
             .filter(|a| self.review_agents & crate::review_cli::bit(*a) != 0).map(sheet_setup::Agent::id).collect();
-        let text = serde_json::to_string_pretty(&json!({ "theme": theme, "accent": self.accent.id(), "vibrancy": self.vibrancy, "componentsHeight": self.components_h.round(), "onboarded": self.onboarded, "reviewAgents": review_agents })).map_err(|e| e.to_string())?;
+        let text = serde_json::to_string_pretty(&json!({ "theme": theme, "accent": self.accent.id(), "vibrancy": self.vibrancy, "componentsHeight": self.components_h.round(), "onboarded": self.onboarded, "reviewAgents": review_agents, "commentAgent": self.comment_agent })).map_err(|e| e.to_string())?;
         sheet_setup::write_atomic(path, &format!("{text}\n")).map_err(|e| format!("Settings could not be saved ({e}); they apply until Sheet quits."))
     }
 }
@@ -358,7 +361,7 @@ fn shortcuts(t: &Theme) -> El {
     let mut list = Vec::new();
     for (keys, what) in [
         ("⌘K", "Search designs"),
-        ("⌘S", "Commit"),
+        ("⌘S", "Save version"),
         ("⌘W", "Close the design tab"),
         ("V", "Select"),
         ("H", "Hand"),
