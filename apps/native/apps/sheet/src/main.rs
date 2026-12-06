@@ -601,6 +601,45 @@ fn control_tab_steps_through_design_tabs_and_wraps() {
 
 #[cfg(test)]
 #[test]
+fn switching_designs_keeps_canvas_memos_with_their_design() {
+    use sheet_model::{Node, Operation, Transaction, frames::{FrameSpec, frame_node}};
+
+    let mut app = App::init_at(":memory:".into(), true);
+    let db = app.db.as_ref().expect("test database");
+    let original = db.create("Original").expect("test design");
+    let mut node = frame_node(FrameSpec {
+        parent: None, order: 0.0, name: "Card", width: 100.0, height: 100.0, left: 80.0, top: 80.0,
+    });
+    let key = format!("root/{}", node.id());
+    db.apply(&original.id, original.revision, &Transaction::new("Insert card", vec![
+        Operation::NodeInsert { node: node.clone() },
+    ]), "user").expect("insert card");
+    let copy = db.create("Copy").expect("test design");
+    let Node::Element(frame) = &mut node else { panic!("expected a frame element") };
+    frame.styles.insert("background".into(), "#ff0000".into());
+    db.apply(&copy.id, copy.revision, &Transaction::new("Insert copied card", vec![
+        Operation::NodeInsert { node },
+    ]), "user").expect("insert copied card");
+
+    app.open(&original.id);
+    let mut rt = rune::Runtime::new(app, view, (1100.0, 760.0), rune::Env::default());
+    let fill = |rt: &rune::Runtime<App>| {
+        rt.elements().into_iter().find(|el| el.key.as_deref() == Some(&key)).expect("canvas card").fill
+    };
+    rt.frame(0.0);
+    assert_eq!(fill(&rt), rune::Color::WHITE);
+    rt.update(|app, _| app.go_home());
+    rt.frame(0.1);
+    rt.update(|app, _| app.open(&copy.id));
+    rt.frame(0.2);
+    assert_eq!(fill(&rt).hex(), "#ff0000ff");
+    rt.update(|app, _| app.open(&original.id));
+    rt.frame(0.3);
+    assert_eq!(fill(&rt), rune::Color::WHITE);
+}
+
+#[cfg(test)]
+#[test]
 fn dragging_the_components_rule_resizes_the_panel_and_remembers_it() {
     let dir = std::env::temp_dir().join(format!("sheet-components-h-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");

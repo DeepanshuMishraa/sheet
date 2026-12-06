@@ -2,7 +2,7 @@
 //! canvas in a raised card with a floating toolbar, and the inspector on the right. The side
 //! panels sit on the window's vibrancy; the canvas card is solid.
 
-use rune::{Color, Cursor, Cx, Drag, El, GrowthSpec, MagnifyEvent, Phase, PointerButton, ScrollSpec, Tx, WheelEvent, col, el, memo, row, text_input};
+use rune::{Color, Cursor, Cx, Drag, El, GrowthSpec, MagnifyEvent, Phase, PointerButton, ScrollGlide, ScrollSpec, Tx, WheelEvent, col, el, memo, row, text_input};
 use sheet_model::pages::DropZone;
 use sheet_model::{Node, NodeId};
 use sheet_server::AgentKind;
@@ -509,7 +509,7 @@ fn layers(t: &Theme, ed: &Editor, components_h: f32) -> El {
                             None => el(),
                         },
                     )
-                    .virtual_rows_version((ed.rows_gen, ed.version)),
+                    .virtual_rows_version((&ed.design.id, ed.design.revision, ed.rows_gen, ed.version)),
             )
             .child(el().w_full().h(2.0).radius(1.0).fill(if top_level { t.selection } else { Color::TRANSPARENT }))
     };
@@ -1359,7 +1359,9 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
         let key = format!("root/{}", id.as_deref().map_or_else(|| n.to_string(), str::to_owned));
         let (paint, live) = (&paint, &live);
         let lifting = if id.is_some() && id == lifted_root { lifted } else { None };
-        world = world.child(memo(key.clone(), (ed.canvas_gen, live_gen, motion_gen, holds_selection, t.dark, lifting), move || {
+        // Duplicated designs share node IDs, and Rune keeps these memos across tabs.
+        let version = (&ed.design.id, ed.design.revision, ed.canvas_gen, live_gen, motion_gen, holds_selection, t.dark, lifting);
+        world = world.child(memo(key.clone(), version, move || {
             paint.boxed(r, [0.0, 0.0], live).unwrap_or_else(el).key(key)
         }));
     }
@@ -1527,7 +1529,8 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx) {
             ed.select(hit.clone());
             // The layers panel follows: unfold down to the layer and bring its row into view.
             if let Some(row) = hit.as_deref().and_then(|id| ed.expand_to(id)) {
-                tx.scroll_to_y("layers", (row as f32 * LAYER_ROW - 3.0 * LAYER_ROW).max(0.0));
+                let offset = (row.saturating_sub(3) as f32) * LAYER_ROW;
+                tx.scroll_to_glide("layers", 0.0, offset, ScrollGlide::new().pre_jump(false));
             }
             ed.gesture = match hit.as_deref() {
                 Some(id) => match ed.movable(id) {

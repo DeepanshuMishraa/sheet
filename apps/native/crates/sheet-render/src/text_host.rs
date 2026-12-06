@@ -229,7 +229,7 @@ fn with_box_layout<T>(
     let spec = TextInput {
         content: &run.text, spans, span_boxes: boxes, style,
         blocks: &[], code_block: text::CodeBlockLayout::DEFAULT, pills: &[], inline_boxes: &[],
-        line_widgets: &[], no_wrap_ranges: &[], span_styles: &[], element_features: &[],
+        line_widgets: &[], line_layouts: &[], no_wrap_ranges: &[], span_styles: &[], element_features: &[],
         mono_tab_columns: text::DEFAULT_MONO_TAB_COLUMNS, line_height_mode: text::LineHeightMode::Relative,
         text_indent: 0.0, hanging_indent: text::HangingIndent::None, shape_key: None, wrap_anywhere: false,
         pretty: false, total_fit: false, redacted: false, by_line: false, by_paragraph: false,
