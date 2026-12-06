@@ -62,14 +62,10 @@ See [AGENTS.md](./AGENTS.md) and [apps/native/README.md](./apps/native/README.md
 
 ## Credits
 
-Sheet began as a fork of [lassejlv/loora](https://github.com/lassejlv/loora),
-the canvas design tool for agents created by [Lasse (@lassejlv)](https://github.com/lassejlv).
-It has since diverged into a local-first desktop app with its own history, but
-the original idea and foundation are theirs. Thank you.
+The original Tauri prototype began as a fork of [Loora](https://github.com/lassejlv/loora)
+by Lasse Vestergaard. The current desktop app is a Rust rewrite built on Rune.
 
 ## License
 
-[AGPL-3.0-or-later](./LICENSE). Original work © Lasse ([lassejlv/loora](https://github.com/lassejlv/loora));
-modifications © 2026 Deepanshu Mishra. Fork, modify, and self-host freely; if
-you offer a modified version over a network, you must share its source under the
-same license.
+Sheet is available under the [MIT License](./LICENSE). Bundled third-party
+components and assets are covered by their own licenses.

@@ -7,10 +7,10 @@ description: Build, edit, refine, troubleshoot, and review polished responsive p
 
 Create real, editable Sheet designs through the MCP tools. The source of truth is
 a **web-native document**: a tree of real HTML/SVG elements plus authored
-stylesheets, components, and instances. The browser is the layout engine, so
-layout is ordinary CSS (flex, grid, media and container queries). Computed
-styles are never stored. Work like a designer: understand the product, establish
-a system, build coherent sections, inspect the render, and refine.
+stylesheets, components, and instances. Sheet computes CSS and lays out frames
+in Rust, using Taffy for flexbox and grid. Media and container queries are part
+of the authored CSS. Computed styles are never stored. Start with the user's task and the existing theme.
+Author the frame in sections, then review the result at its intended size.
 
 ## Gate the MCP surface first
 
@@ -48,9 +48,8 @@ schema-display limitation, not permission to guess. Use `references/web-schema.m
 | Pick a design, target Main or a branch, compare, propose, or apply | [tool-workflows.md](references/tool-workflows.md) | |
 | Read or resolve comments pinned to elements | [tool-workflows.md](references/tool-workflows.md) | [web-schema.md](references/web-schema.md) before the edit that answers a comment |
 | Write any `applyWebTransaction` payload | [web-schema.md](references/web-schema.md) | [worked-examples.md](references/worked-examples.md) for known-good payloads |
-| Compose layout, styles, responsive rules, components, icons, or shaders | [web-authoring.md](references/web-authoring.md) | [design-craft.md](references/design-craft.md) for new or materially restyled work |
-| Review pixels with image vision | [design-craft.md](references/design-craft.md) | [tool-workflows.md](references/tool-workflows.md) for screenshot limits |
-| Verify without image vision | [tool-workflows.md](references/tool-workflows.md) | [web-schema.md](references/web-schema.md) |
+| Build responsive frames, components, or visual assets | [web-authoring.md](references/web-authoring.md) | [design-craft.md](references/design-craft.md) for composition and visual checks |
+| Verify a design | [tool-workflows.md](references/tool-workflows.md) | [design-craft.md](references/design-craft.md) when you can inspect a screenshot |
 
 For a one-field text or spacing tweak, read `web-schema.md` and the target node;
 do not load every reference.
@@ -176,15 +175,14 @@ When you are not alone:
    `listDesigns` and select the target explicitly. Read structure with
    `getTreeSummary` (one line per layer, with ids), and `getWebDocument` with a
    `rootId` only when you need full node JSON. Keep the returned `revision`.
-2. **Protect the target.** Confirm Main or a branch. Carry the same `designId`
-   and optional `draftId` through every call. For a broad or speculative
-   redesign, prefer a new branch. Never silently switch targets.
+2. **Choose the edit target.** Use `designId` throughout the session. Supply
+   `draftId` on each call for branch work and omit it for Main. Use a separate
+   branch for an exploratory redesign and tell the user where the edits land.
 3. **Check for comments.** When editing an existing design, `listComments` shows
    any open feedback that should shape the work.
-4. **Form a visual direction.** Extract audience, job, hierarchy, mood,
-   constraints, and required states. If the prompt is underspecified, choose a
-   coherent direction and state it briefly; do not default to a generic
-   dashboard.
+4. **Set the visual priorities.** Use the brief to decide what the audience
+   should see first, what they need to do, and which states the frame must
+   cover. State any design assumption that changes the result.
 5. **Establish the system: theme tokens on every design.** `listVariables`
    and reuse what exists. For a new design (or one without tokens), call
    `setVariables` before any screen: colours, spacing, radii, font families
@@ -314,10 +312,10 @@ When you are not alone:
   your edit onto the new document, and send a new transaction with the new
   revision. Never resend the old one blindly.
 - On "Node ... already exists" or "does not exist", re-read and use real ids.
-- On a read-only branch, inspect its status. Reopen a proposed branch only when
-  the user wants further edits.
-- On merge revision drift, call `compareBranch` again. Never reuse stale
-  revisions or guess conflict resolutions.
+- Check the branch status when a write is refused. Use `reopenBranch` for a
+  proposed branch when the user requests more changes there.
+- If Main or the draft changed after a merge comparison, refresh it with
+  `compareBranch` and resolve conflicts against the returned revisions.
 - On a legacy design that reports it must be migrated, stop and tell the user;
   do not attempt to reconstruct or overwrite it.
 - On screenshot failure, keep the successful edit and be explicit that visual

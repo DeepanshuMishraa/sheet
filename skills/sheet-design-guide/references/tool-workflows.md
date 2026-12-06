@@ -7,9 +7,9 @@ Select tools, preserve the target, and finish safely. Grounded in
 
 - [Target model](#target-model)
 - [Tool map](#tool-map)
-- [Create a new design](#create-a-new-design)
-- [Edit an existing design](#edit-an-existing-design)
-- [Use branches safely](#use-branches-safely)
+- [New designs](#create-a-new-design)
+- [Edits](#edit-an-existing-design)
+- [Branches](#use-branches-safely)
 - [Work from element comments](#work-from-element-comments)
 - [Validate the visual result](#validate-the-visual-result)
 - [Export](#export)
@@ -108,9 +108,9 @@ your next `applyWebTransaction`.
 7. Add icons with `insertIcon` (library) or `insertSvg` (your own SVG markup,
    such as a logo; shapes, groups and gradients only, with `currentColor` so
    `styleIcon` can recolour it), and any shader backdrops with `insertShader`.
-8. `getWebScreenshot`; inspect it with the vision or non-vision path below.
-9. Patch the largest verified issues, then render again.
-10. Return the design's editor URL from `listDesigns`.
+8. Capture the frame with `getWebScreenshot` and follow the validation steps
+   below. Patch any issues you can verify and take a final capture.
+9. Share the editor URL returned by `listDesigns`.
 
 Prefer one transaction per section over dozens of one-node calls, but split
 large pages so any rejection stays local.
@@ -191,12 +191,10 @@ Limits to keep in mind:
 
 ### With image vision
 
-Inspect the PNG using the rubric in `design-craft.md`. Fix the largest visible
-issue and render again.
+Compare the capture with the brief using the checks in `design-craft.md`.
+Capture the edited frame again after correcting a visible issue.
 
 ### Without image vision
-
-Do not pretend to inspect pixels.
 
 1. Call `getWebScreenshot` at desktop and narrow widths to prove the document
    renders without error.

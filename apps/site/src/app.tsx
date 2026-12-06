@@ -404,7 +404,7 @@ export function App() {
           <Ticks />
           Sheet
         </span>
-        <span className="muted">Open source · AGPL-3.0</span>
+        <span className="muted">Open source · MIT</span>
         <a href={REPO} data-cuelume-navigate>
           GitHub
         </a>

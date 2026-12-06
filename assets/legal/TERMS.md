@@ -52,9 +52,9 @@ Sheet is provided without a guarantee of uptime, fixes, or response times. You c
 
 ## 9. Intellectual property and license
 
-The Sheet source code is licensed under the GNU Affero General Public License v3.0 or later (see [LICENSE](../../LICENSE)). Sheet began as a fork of [lassejlv/loora](https://github.com/lassejlv/loora), and the original work remains credited to its author under the same license. Third-party components keep their own licenses.
+The Sheet source code is available under the [MIT License](../../LICENSE). Third-party components and assets are covered by their own licenses.
 
-These Terms do not limit the rights the AGPL gives you. If they conflict with the AGPL for the source code, the AGPL controls.
+If these Terms conflict with the MIT License for the source code, the MIT License controls.
 
 ## 10. Privacy
 
