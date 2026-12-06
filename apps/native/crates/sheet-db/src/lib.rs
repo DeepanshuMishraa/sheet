@@ -6,7 +6,9 @@
 #![forbid(unsafe_code)]
 
 pub mod b64;
+mod asset_files;
 pub mod branches;
+pub mod comments;
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -85,16 +87,7 @@ pub struct VersionSummary {
     pub changed: i64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Comment {
-    pub id: String,
-    pub node_id: String,
-    pub node_label: String,
-    pub body: String,
-    pub author: String,
-    pub resolved_at: Option<i64>,
-    pub created_at: i64,
-}
+pub use comments::Comment;
 
 /// What a stored-document transaction did.
 #[derive(Debug)]
@@ -104,6 +97,23 @@ pub enum Applied {
     Stale { revision: i64 },
     /// The same transaction id already landed; nothing was written again.
     Duplicate { revision: i64 },
+}
+
+/// A new asset with its ID allocated before the import writes its canvas transaction.
+/// The importer can reference it in layers, then save the rows and layers together.
+pub struct ImportAsset<'a> {
+    id: String,
+    name: String,
+    media_type: &'a str,
+    bytes: &'a [u8],
+}
+
+impl<'a> ImportAsset<'a> {
+    pub fn new(name: String, media_type: &'a str, bytes: &'a [u8]) -> Self {
+        Self { id: sheet_model::new_id("asset"), name, media_type, bytes }
+    }
+
+    pub fn id(&self) -> &str { &self.id }
 }
 
 /// The design, branch, page and selection open in the editor, for agents' `getSelection`.
@@ -123,6 +133,7 @@ pub enum Listing {
 
 pub struct Db {
     conn: Connection,
+    asset_dir: Option<PathBuf>,
 }
 
 const SCHEMA: &str = r#"
@@ -166,25 +177,27 @@ impl Db {
             let _ = std::fs::create_dir_all(dir);
         }
         let conn = Connection::open(path).map_err(|source| DbError::Open { path: path.into(), source })?;
-        Db::init(conn)
+        let dir = (path != Path::new(":memory:")).then(|| path.with_file_name("assets"));
+        Db::init(conn, dir)
     }
 
     pub fn in_memory() -> Result<Db, DbError> {
-        Db::init(Connection::open_in_memory().map_err(sql("open in-memory database"))?)
+        Db::init(Connection::open_in_memory().map_err(sql("open in-memory database"))?, None)
     }
 
-    fn init(conn: Connection) -> Result<Db, DbError> {
+    fn init(conn: Connection, asset_dir: Option<PathBuf>) -> Result<Db, DbError> {
         conn.pragma_update(None, "journal_mode", "WAL").map_err(sql("enable WAL"))?;
         conn.pragma_update(None, "foreign_keys", "ON").map_err(sql("enable foreign keys"))?;
         conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(sql("set busy timeout"))?;
         conn.execute_batch(SCHEMA).map_err(sql("create schema"))?;
+        comments::migrate(&conn)?;
         let now = now_ms();
         conn.execute(
             "INSERT OR IGNORE INTO user (id, name, email, created_at, updated_at) VALUES (?1, 'Local', 'local@sheet.local', ?2, ?2)",
             params![LOCAL_USER, now],
         )
         .map_err(sql("create the local user"))?;
-        Ok(Db { conn })
+        Ok(Db { conn, asset_dir })
     }
 
     pub fn list(&self, listing: Listing) -> Result<Vec<DesignSummary>, DbError> {
@@ -410,26 +423,6 @@ impl Db {
         Ok((revision, doc))
     }
 
-    pub fn create_comment(&self, design: &str, node_id: &str, node_label: &str, body: &str) -> Result<Comment, DbError> {
-        let body = body.trim();
-        if body.is_empty() || body.chars().count() > 2000 {
-            return Err(DbError::Invalid("A comment needs 1 to 2000 characters. Nothing was saved.".into()));
-        }
-        let c = Comment { id: sheet_model::new_id("comment"), node_id: node_id.into(), node_label: node_label.into(), body: body.into(), author: "user".into(), resolved_at: None, created_at: now_ms() };
-        self.conn
-            .execute(
-                "INSERT INTO design_comment (id, design_id, user_id, node_id, node_label, body, author, resolved_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?8)",
-                params![c.id, design, LOCAL_USER, c.node_id, c.node_label, c.body, c.author, c.created_at],
-            )
-            .map_err(sql("save comment"))?;
-        Ok(c)
-    }
-
-    pub fn delete_comment(&self, design: &str, comment: &str) -> Result<(), DbError> {
-        self.conn.execute("DELETE FROM design_comment WHERE id = ?1 AND design_id = ?2 AND user_id = ?3", params![comment, design, LOCAL_USER]).map_err(sql("delete comment"))?;
-        Ok(())
-    }
-
     /// The layers folded shut in the editor's layers panel for `design`; empty when none were saved.
     pub fn collapsed_layers(&self, design: &str) -> Result<Vec<String>, DbError> {
         let json: Option<String> = self
@@ -486,22 +479,34 @@ impl Db {
         Document::parse(&json).map_err(|source| DbError::Document { design: version.into(), source })
     }
 
-    pub fn comments(&self, design: &str) -> Result<Vec<Comment>, DbError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, node_id, node_label, body, author, resolved_at, created_at FROM design_comment WHERE design_id = ?1 AND user_id = ?2 ORDER BY created_at")
-            .map_err(sql("list comments"))?;
-        let rows = stmt
-            .query_map(params![design, LOCAL_USER], |r| {
-                Ok(Comment { id: r.get(0)?, node_id: r.get(1)?, node_label: r.get(2)?, body: r.get(3)?, author: r.get(4)?, resolved_at: r.get(5)?, created_at: r.get(6)? })
-            })
-            .map_err(sql("list comments"))?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(sql("read comments"))
-    }
-
     /// Applies `tx` to the stored document if it is still at `expected`, logging it for
     /// idempotency: a retry with the same transaction id reports the revision it made.
     pub fn apply(&self, design: &str, expected: i64, tx: &sheet_model::Transaction, author: &str) -> Result<Applied, DbError> {
+        let write = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate).map_err(sql("begin design edit"))?;
+        let applied = self.apply_main_locked(design, expected, tx, author)?;
+        write.commit().map_err(sql("commit design edit"))?;
+        Ok(applied)
+    }
+
+    /// Installs an import's assets and revisions together. A stale, failed, or duplicate
+    /// transaction cannot leave asset rows behind. Large content-addressed blobs are safe
+    /// to reuse even if the database write that staged one was rolled back.
+    pub fn apply_import(&self, design: &str, branch: Option<&str>, expected: i64, tx: &sheet_model::Transaction, assets: &[ImportAsset<'_>]) -> Result<Applied, DbError> {
+        let write = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate).map_err(sql("begin import"))?;
+        let applied = match branch {
+            Some(branch) => self.apply_draft_locked(design, branch, expected, tx),
+            None => self.apply_main_locked(design, expected, tx, "editor"),
+        }?;
+        if matches!(applied, Applied::Applied { .. }) {
+            for asset in assets {
+                self.save_asset(&asset.id, &asset.name, asset.media_type, asset.bytes)?;
+            }
+        }
+        write.commit().map_err(sql("commit import"))?;
+        Ok(applied)
+    }
+
+    fn apply_main_locked(&self, design: &str, expected: i64, tx: &sheet_model::Transaction, author: &str) -> Result<Applied, DbError> {
         let logged: Option<i64> = self
             .conn
             .query_row(
@@ -533,18 +538,6 @@ impl Db {
         Ok(Applied::Applied { revision, changed, document: doc, inverse: result.inverse })
     }
 
-    pub fn set_comment_resolved(&self, design: &str, comment: &str, resolved: bool) -> Result<(), DbError> {
-        let at = resolved.then(now_ms);
-        let n = self
-            .conn
-            .execute(
-                "UPDATE design_comment SET resolved_at = ?1, updated_at = ?2 WHERE id = ?3 AND design_id = ?4 AND user_id = ?5",
-                params![at, now_ms(), comment, design, LOCAL_USER],
-            )
-            .map_err(sql("resolve comment"))?;
-        if n == 0 { Err(DbError::NotFound { design: format!("{design} comment {comment}") }) } else { Ok(()) }
-    }
-
     pub fn assets(&self) -> Result<Vec<(String, String, String, i64)>, DbError> {
         let mut stmt = self
             .conn
@@ -562,25 +555,32 @@ impl Db {
             .map_err(sql("read revision"))
     }
 
-    /// The largest asset the TS app accepted, kept so both open the same files.
-    pub const MAX_ASSET_BYTES: usize = 5 * 1024 * 1024;
+    pub const MAX_ASSET_BYTES: usize = 1024 * 1024 * 1024;
 
-    /// Stores image bytes as an asset; returns its id, served at `/api/asset/<id>`.
+    /// Stores an image or 3D asset. Small assets keep the legacy inline representation.
     pub fn create_asset(&self, name: &str, media_type: &str, bytes: &[u8]) -> Result<String, DbError> {
-        if bytes.len() > Self::MAX_ASSET_BYTES {
-            return Err(DbError::Invalid(format!("\"{name}\" is {:.1} MB; assets are limited to 5 MB. Nothing was saved.", bytes.len() as f64 / 1_048_576.0)));
-        }
-        if !media_type.starts_with("image/") {
-            return Err(DbError::Invalid(format!("\"{name}\" is {media_type}, not an image. Nothing was saved.")));
-        }
         let id = sheet_model::new_id("asset");
+        self.save_asset(&id, name, media_type, bytes)?;
+        Ok(id)
+    }
+
+    fn save_asset(&self, id: &str, name: &str, media_type: &str, bytes: &[u8]) -> Result<(), DbError> {
+        if bytes.len() > Self::MAX_ASSET_BYTES {
+            return Err(DbError::Invalid(format!("\"{name}\" exceeds the 1 GiB asset limit. Compress or resize the file and try again.")));
+        }
+        if !media_type.starts_with("image/") && !matches!(media_type, "model/gltf-binary" | "model/gltf+json" | "application/x-gaussian-splat") {
+            return Err(DbError::Invalid(format!("\"{name}\" has an unsupported asset type ({media_type}).")));
+        }
+        let key = self.asset_dir.as_ref().filter(|_| bytes.len() > asset_files::INLINE_LIMIT)
+            .map(|dir| asset_files::write(dir, id, bytes)).transpose()?;
+        let data = key.is_none().then(|| b64::encode(bytes));
         self.conn
             .execute(
-                "INSERT INTO asset (id, user_id, name, media_type, size, storage_key, data, created_at) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)",
-                params![id, LOCAL_USER, name, media_type, bytes.len() as i64, b64::encode(bytes), now_ms()],
+                "INSERT INTO asset (id, user_id, name, media_type, size, storage_key, data, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![id, LOCAL_USER, name, media_type, bytes.len() as i64, key, data, now_ms()],
             )
             .map_err(sql("save asset"))?;
-        Ok(id)
+        Ok(())
     }
 
     pub fn delete_asset(&self, id: &str) -> Result<(), DbError> {
@@ -590,10 +590,45 @@ impl Db {
 
     /// An asset's media type and decoded bytes.
     pub fn asset_bytes(&self, id: &str) -> Result<Option<(String, Vec<u8>)>, DbError> {
-        Ok(self.asset(id)?.and_then(|(media, data)| {
+        use std::io::Read;
+        let Some((media, size, mut reader)) = self.asset_reader(id)? else { return Ok(None) };
+        let mut bytes = Vec::with_capacity(size);
+        reader.read_to_end(&mut bytes).map_err(asset_files::io)?;
+        Ok(Some((media, bytes)))
+    }
+
+    pub fn database_path(&self) -> Option<&Path> {
+        self.conn.path().filter(|p| !p.is_empty()).map(Path::new)
+    }
+
+    /// Worker threads read assets without running migrations or acquiring a SQLite write lock.
+    pub fn read_asset_at(path: &Path, id: &str) -> Result<Option<(String, Vec<u8>)>, DbError> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|source| DbError::Open { path: path.into(), source })?;
+        conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(sql("set busy timeout"))?;
+        Db { conn, asset_dir: Some(path.with_file_name("assets")) }.asset_bytes(id)
+    }
+
+    /// Opens the asset as a stream. Sidecar assets can go directly to an HTTP response.
+    pub fn asset_reader(&self, id: &str) -> Result<Option<(String, usize, Box<dyn std::io::Read + Send>)>, DbError> {
+        let row = self.conn.query_row(
+            "SELECT media_type, data, storage_key FROM asset WHERE id = ?1 AND user_id = ?2",
+            params![id, LOCAL_USER],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?)),
+        ).optional().map_err(sql("read asset"))?;
+        let Some((media, data, key)) = row else { return Ok(None) };
+        if let Some(data) = data {
             let body = data.split_once(',').map(|(_, b)| b).unwrap_or(&data);
-            b64::decode(body).map(|bytes| (media, bytes))
-        }))
+            return Ok(b64::decode(body).map(|bytes| {
+                let len = bytes.len();
+                let reader: Box<dyn std::io::Read + Send> = Box::new(std::io::Cursor::new(bytes));
+                (media, len, reader)
+            }));
+        }
+        match (self.asset_dir.as_deref(), key.as_deref()) {
+            (Some(dir), Some(key)) => asset_files::read(dir, key, media),
+            _ => Ok(None),
+        }
     }
 
     pub fn asset(&self, id: &str) -> Result<Option<(String, String)>, DbError> {
@@ -608,6 +643,33 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_assets_and_transaction_commit_or_roll_back_together() {
+        let db = Db::in_memory().expect("db opens");
+        let design = db.create("Import").expect("design");
+        let draft = db.create_draft(&design.id, "Draft import").expect("draft");
+        let tx = sheet_model::Transaction::new("Import", vec![sheet_model::Operation::PageSetName { name: Some("Imported page".into()) }]);
+        for branch in [None, Some(draft.id.as_str())] {
+            let assets = [
+                ImportAsset::new("valid.png".into(), "image/png", b"sample bytes"),
+                ImportAsset::new("bad.zip".into(), "application/zip", b"sample bytes"),
+            ];
+            assert!(db.apply_import(&design.id, branch, 0, &tx, &assets).is_err());
+            assert!(db.assets().expect("asset library").iter().all(|entry| entry.0 != assets[0].id()));
+            let (revision, doc) = match branch {
+                Some(id) => { let (draft, _, doc) = db.draft(&design.id, id).unwrap(); (draft.revision, doc) }
+                None => { let record = db.get(&design.id).unwrap(); (record.summary.revision, record.document) }
+            };
+            assert_eq!(revision, 0, "the document and log roll back with asset rows");
+            assert!(doc.metadata.page_one_name.is_none());
+            assert!(matches!(db.apply_import(&design.id, branch, 0, &tx, &assets[..1]), Ok(Applied::Applied { revision: 1, .. })));
+            let retry = ImportAsset::new("retry.png".into(), "image/png", b"sample bytes");
+            assert!(matches!(db.apply_import(&design.id, branch, 0, &tx, &[retry]), Ok(Applied::Duplicate { revision: 1 })));
+            assert_eq!(db.assets().unwrap().iter().filter(|entry| entry.0 == assets[0].id()).count(), 1);
+        }
+        assert_eq!(db.assets().unwrap().len(), 2);
+    }
 
     #[test]
     fn collapsed_layers_are_remembered_per_design() {
@@ -665,5 +727,65 @@ mod tests {
         assert!(db.comments(&d.id).is_ok_and(|l| l.len() == 1 && l[0].resolved_at.is_some()));
         assert!(db.delete_comment(&d.id, &c.id).is_ok());
         assert!(db.comments(&d.id).is_ok_and(|l| l.is_empty()));
+    }
+}
+
+#[cfg(test)]
+mod comment_tests {
+    use super::*;
+    use comments::{Anchor, NewComment, Status};
+
+    #[test]
+    fn comment_migration_keeps_legacy_ids_replies_and_resolution_without_resurrecting_deletions() {
+        let db = Db::in_memory().expect("database");
+        let d = db.create("Old reviews").expect("design");
+        db.conn.execute("DELETE FROM comment_migration", []).expect("remove migration marker");
+        db.conn.execute("DROP TRIGGER legacy_comment_inserted", []).expect("simulate old writer before upgrade");
+        db.conn.execute(
+            "INSERT INTO design_comment VALUES ('legacy', ?1, ?2, 'node', 'Card', 'Move the icon', 'user', 42, 12, 42)",
+            params![d.id, LOCAL_USER],
+        ).expect("record from older release");
+        comments::migrate(&db.conn).expect("migrate old review");
+        let c = db.comment(&d.id, "legacy").expect("migrated thread");
+        assert_eq!(c.messages.len(), 1);
+        assert_eq!(c.body, "Move the icon");
+        assert_eq!(c.resolved_at, Some(42));
+        assert!(matches!(c.anchor, Anchor::Node { node_id, .. } if node_id == "node"));
+        db.delete_comment(&d.id, "legacy").expect("delete thread");
+        comments::migrate(&db.conn).expect("reopen database");
+        assert!(db.comments(&d.id).expect("list threads").is_empty());
+        let activity = db.comment_activity(&d.id, "legacy").expect("activity survives comment deletion");
+        assert_eq!(activity[0].event["kind"], "deleted");
+        assert_eq!(activity[1].event["kind"], "posted");
+        db.conn.execute(
+            "INSERT INTO design_comment VALUES ('still-open', ?1, ?2, 'node', 'Card', 'Check comment bridging', 'user', NULL, 80, 80)",
+            params![d.id, LOCAL_USER],
+        ).expect("old app posts after upgrade");
+        db.conn.execute("UPDATE design_comment SET resolved_at = 90, updated_at = 90 WHERE id = 'still-open'", []).expect("old app resolves");
+        assert_eq!(db.comment(&d.id, "still-open").expect("new thread").resolved_at, Some(90));
+        db.set_archived(&d.id, true).expect("archive design");
+        db.delete(&d.id).expect("delete archived design and its activity");
+        assert!(db.comment_activity(&d.id, "legacy").expect("query deleted design").is_empty());
+    }
+
+    #[test]
+    fn comment_assignment_is_atomic_and_claims_are_exclusive() {
+        let db = Db::in_memory().expect("database");
+        let d = db.create("Review").expect("design");
+        let c = db.create_comment_thread(&d.id, NewComment {
+            anchor: Anchor::Canvas { page_id: None, at: [10.0, 20.0] },
+            label: "Canvas", body: "Add a footer", author: "user", assign: None, markup: Vec::new(),
+        }).expect("thread");
+        assert!(db.assign_comments(&d.id, &[&c.id, "missing"], "codex").is_err());
+        assert_eq!(db.comment(&d.id, &c.id).expect("rolled back thread").status, Status::Open);
+        db.assign_comments(&d.id, &[&c.id], "codex").expect("assign");
+        assert!(db.claim_comment(&d.id, &c.id, "Claude", "other", "Claude", 30000).is_err());
+        db.claim_comment(&d.id, &c.id, "Codex", "one", "Codex", 30000).expect("claim");
+        assert!(db.claim_comment(&d.id, &c.id, "Codex", "two", "Codex 2", 30000).is_err());
+        db.claim_comment(&d.id, &c.id, "Codex", "one", "Codex", 30000).expect("renew lease");
+        db.reply_to_comment(&d.id, &c.id, "Codex", "Working on a draft").expect("reply");
+        assert_eq!(db.comment(&d.id, &c.id).expect("thread").messages.len(), 2);
+        let activity = db.comment_activity(&d.id, &c.id).expect("comment activity");
+        assert_eq!(activity.iter().filter(|entry| entry.event["current"]["kind"] == "working").count(), 1, "renewing a claim does not clutter the activity log");
     }
 }

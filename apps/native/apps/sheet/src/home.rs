@@ -370,7 +370,10 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
         .child(theme_toggle(t, "theme"))
         .child(icon_button(t, "settings", "settings", "Settings  ⌘,").on_press(|s: &mut App| s.open_settings()));
     let bar = row().w_full().h(52.0).pl(leading.max(12.0) + 14.0).pr(12.0).items_center().gap(10.0).window_drag()
-        .child(search.absolute(((window_w - SEARCH_W) / 2.0).round(), 11.0))
+        .child(search.absolute(((window_w - SEARCH_W) / 2.0).round(), 11.0));
+    #[cfg(not(target_os = "macos"))]
+    let bar = bar.child(crate::menu::file_button(t));
+    let bar = bar
         .child(row().grow(1.0).min_w(0.0).items_center().child(crate::tabs::strip(t, s)))
         .child(el().w(SEARCH_W + 20.0))
         .child(row().grow(1.0).min_w(0.0).items_center().justify_end().child(tools));
@@ -394,6 +397,9 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
     if let Some(err) = &home.error {
         main = main.child(row().w_full().mb(20.0).px(12.0).py(8.0).radius(10.0).continuous_corners().fill(t.destructive.alpha(0.1))
             .child(label(err.clone(), ty::SM, t.destructive).wrap().grow(1.0).min_w(0.0)));
+    }
+    if s.figma_import.importing_from_home() {
+        main = main.child(label("Reading Figma layers…", ty::SM, t.muted_fg).key("home/figma-importing").mb(20.0));
     }
     main = main
         .child(col().w_full().gap(6.0).pb(32.0)

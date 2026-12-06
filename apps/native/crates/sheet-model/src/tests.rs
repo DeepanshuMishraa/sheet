@@ -998,3 +998,69 @@ fn composed_tailwind_motion_keeps_generated_keyframes_and_distinct_authored_bloc
     assert_eq!(css.matches("@keyframes fade{").count(), 2);
     assert!(css.contains("@keyframes spin{"));
 }
+
+#[test]
+fn prototype_interactions_follow_transactions_and_html_id_remapping() {
+    use crate::interactions::{Action, Interaction, Trigger};
+
+    let doc = sample();
+    let item = Interaction {
+        id: "highlight".into(),
+        trigger: Trigger::Click,
+        action: Action::ToggleClass { target: "a".into(), class: "highlighted".into() },
+    };
+    let added = doc.apply(&Transaction::new("Wire prototype", vec![Operation::InteractionAdd {
+        id: "b".into(), interaction: item.clone(),
+    }])).expect("valid interaction");
+    assert_eq!(added.document.interactions("b"), [item.clone()]);
+    assert_eq!(added.document.apply(&added.inverse).expect("undo").document.interactions("b"), []);
+    assert!(added.document.apply(&Transaction::new("Duplicate", vec![Operation::InteractionAdd {
+        id: "b".into(), interaction: item.clone(),
+    }])).is_err());
+    let mut changed = item.clone();
+    changed.trigger = Trigger::Focus;
+    let updated = added.document.apply(&Transaction::new("Change trigger", vec![Operation::InteractionUpdate {
+        id: "b".into(), interaction: changed.clone(),
+    }])).expect("update trigger");
+    assert_eq!(updated.document.interactions("b"), [changed]);
+    let removed = updated.document.apply(&Transaction::new("Remove interaction", vec![Operation::InteractionRemove {
+        id: "b".into(), interaction_id: item.id.clone(),
+    }])).expect("remove trigger");
+    assert!(removed.document.interactions("b").is_empty());
+    assert_eq!(removed.document.apply(&removed.inverse).expect("undo delete").document.interactions("b"), updated.document.interactions("b"));
+
+    let html = added.document.to_page();
+    assert!(html.contains("data-sheet-play-id=\"a\"") && html.contains("IntersectionObserver"));
+    for lang in [crate::code::Lang::Jsx, crate::code::Lang::Tsx] {
+        let react = added.document.to_react(None, crate::code::Styling::Inline, lang).expect("export React");
+        assert!(react.contains("mountSheetPrototype") && react.contains("data-sheet-play-id=\"b\""));
+        assert!(react.contains("useSheetEffect") && react.contains("toggleClass"));
+    }
+    let empty = Document::empty("imported", "Imported", 0.0);
+    let imported = empty.import_html(&html, crate::html::Target::Append { parent: None }).expect("import exported prototype");
+    let imported = empty.apply(&Transaction::new("Import prototype", imported.operations)).expect("apply imported prototype").document;
+    let root = imported.ordered_roots().remove(0);
+    let index = imported.index();
+    let child = &index.children(&root)[0];
+    assert_eq!(imported.interactions(child), [Interaction {
+        action: Action::ToggleClass { target: root, class: "highlighted".into() }, ..item
+    }]);
+}
+
+#[test]
+fn prototype_actions_reject_handlers_and_nonweb_urls() {
+    use crate::interactions::{Action, Interaction, Trigger};
+
+    for action in [
+        Action::SetAttribute { target: "b".into(), name: "onfocus".into(), value: Some("alert(1)".into()) },
+        Action::OpenUrl { url: "javascript:alert(1)".into() },
+        Action::Navigate { frame: "b".into(), transition: Default::default() },
+    ] {
+        let doc = sample();
+        let interaction = Interaction { id: "unsafe".into(), trigger: Trigger::Click, action };
+        assert!(doc.apply(&Transaction::new("Invalid prototype", vec![Operation::InteractionAdd {
+            id: "a".into(), interaction,
+        }])).is_err());
+        assert!(doc.interactions("a").is_empty());
+    }
+}

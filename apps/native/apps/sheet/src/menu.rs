@@ -92,6 +92,44 @@ pub enum Entry {
 /// Runs with the picked item's id.
 pub type Pick = Rc<dyn Fn(&mut App, &str, &mut Tx)>;
 
+type FileAction = (&'static str, &'static str, fn(&mut App, &mut Tx));
+
+const NEW_DESIGN: FileAction = ("file/new-design", "New Design", |app, tx| {
+    app.create();
+    crate::tabs::reveal_active(app, tx);
+});
+const FIGMA_LINK: FileAction = ("file/import-figma-link", "Import Figma Link…", App::show_figma_link_dialog);
+const FIGMA_FILE: FileAction = ("file/import-figma-file", "Import Figma File…", App::choose_figma_files);
+
+#[cfg(target_os = "macos")]
+pub fn install_file_menu(app: rune::App<App>) -> rune::App<App> {
+    let item = |(id, title, action): FileAction| rune::MenuItem::new(title, action).id(id).menu("File");
+    app.menu_item(item(NEW_DESIGN))
+        .menu_item(rune::MenuItem::separator().menu("File"))
+        .menu_item(item(FIGMA_LINK))
+        .menu_item(item(FIGMA_FILE))
+}
+
+// Rune's native menu bar is unavailable with Sheet's custom titlebar off macOS.
+#[cfg(not(target_os = "macos"))]
+pub fn file_button(t: &Theme) -> El {
+    crate::widgets::ghost(t, "file/menu", "File").on_press(|app: &mut App| {
+        let item = |(id, title, _): FileAction| Item::new(id, title);
+        app.open_menu(Menu::new("file/menu", |app, picked, tx| {
+            if let Some((_, _, action)) = [NEW_DESIGN, FIGMA_LINK, FIGMA_FILE]
+                .into_iter()
+                .find(|(id, _, _)| *id == picked)
+            {
+                action(app, tx);
+            }
+        })
+        .item(item(NEW_DESIGN))
+        .separator()
+        .item(item(FIGMA_LINK))
+        .item(item(FIGMA_FILE)));
+    })
+}
+
 pub struct Menu {
     pub anchor: Anchor,
     pub entries: Vec<Entry>,

@@ -332,6 +332,7 @@ impl Ctx<'_> {
             if !path.is_absolute() || !path.parent().is_some_and(std::path::Path::is_dir) {
                 return Err(ToolError(format!("`path` must be absolute, in a folder that exists, not \"{raw}\". Nothing was exported.")));
             }
+            let code = sheet_render::web_assets::save_web_assets(self.db, &path, &code)?;
             std::fs::write(&path, &code).map_err(|e| ToolError(format!("Could not write {} ({e}). The design is unchanged; pass a path you can write to.", path.display())))?;
             return Ok(json!({ "revision": revision, "path": path.display().to_string(), "bytes": code.len() }));
         }

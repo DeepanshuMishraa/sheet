@@ -397,8 +397,14 @@ impl Playback {
     }
 
     /// Resolves the selected layer's authored and hover styles into playable tracks.
-    pub fn new_in(doc: &Document, id: &str, rest: BTreeMap<String, String>, hover: BTreeMap<String, String>, start: f64, viewport: (f32, f32)) -> Result<Playback, Silent> {
+    pub fn new_in(doc: &Document, id: &str, mut rest: BTreeMap<String, String>, mut hover: BTreeMap<String, String>, start: f64, viewport: (f32, f32)) -> Result<Playback, Silent> {
         use crate::motion::priority;
+        if let Some(asset) = sheet_3d::Asset::of(doc.nodes.get(id)) {
+            for (key, value) in sheet_css::cascade::SCENE_CAMERA_PROPERTIES.into_iter().zip(asset.params.camera.values()) {
+                rest.entry(key.into()).or_insert_with(|| value.to_string());
+                hover.entry(key.into()).or_insert_with(|| value.to_string());
+            }
+        }
         let mut silent = Silent::NoMotion;
         let animations: Vec<_> = Motion::Animation.effective_layers(&rest).into_iter().filter_map(|layer| {
             let timing = Timing::of(Motion::Animation, &layer);
@@ -479,6 +485,11 @@ impl Playback {
 
     /// The inline styles the layer shows at `clock`, or `None` once everything has played.
     pub fn styles_at(&self, clock: f64) -> Option<BTreeMap<String, Option<String>>> {
+        let (styles, running) = self.sample(clock);
+        running.then_some(styles)
+    }
+
+    pub(crate) fn sample(&self, clock: f64) -> (BTreeMap<String, Option<String>>, bool) {
         let t = (clock - self.start).max(0.0) as f32;
         let mut out = BTreeMap::new();
         let mut running = false;
@@ -528,7 +539,7 @@ impl Playback {
                 }
             }
         }
-        running.then_some(out)
+        (out, running)
     }
 
     /// Wait for a delayed track or the end of a hover hold when nothing is moving.
@@ -570,6 +581,49 @@ impl Playback {
 }
 
 /// A property's value when nothing sets it, for the ones motion commonly moves.
+/// Only the forward half of a transition, from the last visible values to the new cascade.
+pub(crate) struct LiveTransition {
+    start: f64,
+    track: TransitionTrack,
+}
+
+impl LiveTransition {
+    pub(crate) fn new(from: &BTreeMap<String, String>, to: &BTreeMap<String, String>, start: f64) -> Option<Self> {
+        use crate::motion::priority;
+        let layers = Motion::Transition.effective_layers(to);
+        if layers.is_empty() { return None; }
+        let keys = from.keys().chain(to.keys()).collect::<std::collections::BTreeSet<_>>();
+        let props = keys.into_iter().filter_map(|key| {
+            if key.starts_with("transition") || key.starts_with("animation") || key.starts_with("--") {
+                return None;
+            }
+            let fallback = initial(key);
+            let before = from.get(key).map_or(fallback.as_str(), |v| priority(v).0);
+            let after = to.get(key).map_or(fallback.as_str(), |v| priority(v).0);
+            if before == after || before.is_empty() || after.is_empty() { return None; }
+            let layer = layers.iter().rev().find(|layer| {
+                let prop = layer.parts[0].trim();
+                prop.is_empty() || prop == "all" || key == prop || key.strip_prefix(prop).is_some_and(|rest| rest.starts_with('-'))
+            })?;
+            let timing = Timing::of(Motion::Transition, layer);
+            (timing.duration > 0.0).then(|| (key.clone(), (before.to_owned(), after.to_owned(), timing)))
+        }).collect::<BTreeMap<_, _>>();
+        (!props.is_empty()).then_some(Self { start, track: TransitionTrack { props } })
+    }
+
+    pub(crate) fn running(&self, clock: f64) -> bool {
+        (clock - self.start) < f64::from(self.track.forward())
+    }
+
+    pub(crate) fn values_at(&self, clock: f64) -> BTreeMap<String, String> {
+        let elapsed = (clock - self.start) as f32;
+        self.track.props.iter().filter_map(|(name, (from, to, timing))| {
+            let p = ((elapsed - timing.delay) / timing.duration).clamp(0.0, 1.0);
+            (p < 1.0).then(|| (name.clone(), mix(from, to, timing.easing.at(p))))
+        }).collect()
+    }
+}
+
 fn initial(prop: &str) -> String {
     match prop {
         "opacity" => "1",

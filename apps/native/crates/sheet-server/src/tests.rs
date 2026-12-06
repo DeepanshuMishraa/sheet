@@ -647,3 +647,258 @@ fn computed_styles_measure_assets_before_matching_container_queries() {
     assert!(!err, "{style}");
     assert_eq!(style["nodes"][id]["styles"]["color"], "red");
 }
+
+#[test]
+fn comment_tools_return_context_and_resolve_shared_proposals_on_apply() {
+    use sheet_db::comments::{Anchor, NewComment};
+    let temp = tempfile::tempdir().expect("temp");
+    let path = temp.path().join("sheet.db");
+    let db = sheet_db::Db::open(&path).expect("db");
+    let addr = crate::spawn("127.0.0.1:0", path, crate::Presence::default()).expect("server");
+    let open_session = |client| post(addr, None, &json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "clientInfo": { "name": client } }
+    })).0;
+    let sid = open_session("claude");
+    let other = open_session("codex");
+    let tool = |name, args| {
+        let (result, err) = call(addr, &sid, name, args);
+        assert!(!err, "{name}: {result}");
+        result
+    };
+    let created = tool("createDesign", json!({ "name": "Review" }));
+    let design = created["id"].as_str().expect("design id");
+    let frame = tool("createFrame", json!({ "designId": design, "name": "Landing", "width": 300, "height": 100 }));
+    let node = frame["frameId"].as_str().expect("frame id");
+    let designer = db.create_comment_thread(design, NewComment {
+        anchor: Anchor::Node { node_id: node.into(), at: Some([0.5, 0.5]), fallback: None },
+        label: "Landing", body: "Change background @claude", author: "user", assign: None, markup: Vec::new(),
+    }).expect("designer note");
+    let agent = tool("createComment", json!({
+        "designId": design, "body": "Add a footer here", "anchor": { "kind": "canvas", "pageId": null, "at": [80, 225] },
+        "markup": [{ "kind": "arrow", "from": [75, 200], "to": [80, 225] }]
+    }));
+    let note = agent["id"].as_str().expect("agent comment id");
+    assert_eq!(agent["markup"][0]["kind"], "arrow");
+    let (_, crop) = post(addr, Some(&sid), &json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+            "name": "getCommentContext", "arguments": { "designId": design, "commentId": note }
+        }
+    }));
+    assert_eq!(crop["result"]["isError"], false);
+    let picture = &crop["result"]["content"][1];
+    if picture["type"] == "image" {
+        let png = crate::base64_decode(picture["data"].as_str().expect("image block")).expect("base64");
+        assert_eq!(image::load_from_memory(&png).expect("comment crop").width(), 200);
+    } else {
+        assert!(std::env::var_os("RUNE_ALLOW_NO_GPU").is_some(), "comment image missing: {crop}");
+    }
+    let mut notes = vec![designer.id.clone(), note.to_owned()];
+    for offset in 0..3 {
+        let extra = tool("createComment", json!({
+            "designId": design, "body": format!("Check detail {offset}"), "anchor": { "kind": "canvas", "pageId": null, "at": [320 + offset * 80, 225] },
+        }));
+        notes.push(extra["id"].as_str().expect("extra pin ID").into());
+    }
+    let ids: Vec<_> = notes.iter().map(String::as_str).collect();
+    db.assign_comments(design, &ids, "claude").expect("send pins together");
+    let assigned = tool("waitForComments", json!({ "designId": design, "timeoutMs": 100 }));
+    assert_eq!(assigned.as_array().map(Vec::len), Some(5));
+    assert!(assigned[0]["status"]["batchId"].is_string());
+    assert!(assigned.as_array().unwrap().iter().all(|c| c["status"]["batchId"] == assigned[0]["status"]["batchId"]));
+    let (none, err) = call(addr, &other, "waitForComments", json!({ "designId": design, "timeoutMs": 100 }));
+    assert!(!err, "{none}");
+    assert_eq!(none, json!([]));
+    let context = tool("getCommentContext", json!({ "designId": design, "commentId": designer.id, "includeImage": false }));
+    assert!(context["nodes"][0]["html"].as_str().is_some_and(|html| html.contains("Landing")));
+    assert!(context["computed"]["nodes"][node]["styles"].is_object());
+    assert!(call(addr, &sid, "claimComment", json!({ "designId": design, "commentId": designer.id })).1, "claim the whole job");
+    assert!(call(addr, &other, "claimComment", json!({ "designId": design, "commentIds": notes })).1, "return work to its assigned agent");
+    let batch = tool("claimComment", json!({ "designId": design, "commentIds": notes }));
+    assert_eq!(batch["claimed"].as_array().map(Vec::len), Some(5));
+    assert_eq!(batch["claimed"][0]["status"]["kind"], "working");
+    assert!(batch["claimed"][0]["status"]["session"].is_null());
+    let reply = tool("replyToComment", json!({ "designId": design, "commentId": designer.id, "body": "The fix is in a draft." }));
+    let message = reply["message"]["id"].as_str().expect("reply id");
+    assert!(call(addr, &other, "editCommentMessage", json!({ "designId": design, "commentId": designer.id, "messageId": message, "body": "Not my reply." })).1);
+    tool("editCommentMessage", json!({ "designId": design, "commentId": designer.id, "messageId": message, "body": "The background fix is in a draft." }));
+    tool("reactToComment", json!({ "designId": design, "commentId": designer.id, "messageId": message }));
+    let thread = db.comment(design, &designer.id).expect("edited thread");
+    assert_eq!(thread.messages[1].body, "The background fix is in a draft.");
+    assert!(thread.messages[1].edited_at.is_some());
+    assert_eq!(thread.messages[1].agreements, ["Claude"]);
+    let context = tool("getCommentContext", json!({ "designId": design, "commentId": designer.id, "includeImage": false, "includeActivity": true }));
+    let activity = context["activity"].as_array().expect("activity");
+    assert!(activity.iter().any(|a| a["event"]["kind"] == "edited" && a["event"]["previous"] == "The fix is in a draft."));
+    assert!(activity.iter().any(|a| a["event"]["kind"] == "reaction"));
+    assert!(activity.iter().all(|a| a["event"]["current"]["session"].is_null()));
+    let draft = db.create_draft(design, "Landing review").expect("draft");
+    let changed = tool("applyWebTransaction", json!({
+        "designId": design, "draftId": draft.id, "expectedRevision": draft.revision,
+        "transaction": { "id": "review-edit", "label": "Adjust background", "operations": [
+            { "type": "node.patch", "id": node, "patch": { "kind": "element", "styles": { "background-color": "#eaeaea" } } }
+        ]}
+    }));
+    assert_eq!(changed["applied"], true);
+    assert!(call(addr, &sid, "proposeFix", json!({ "designId": design, "commentIds": [designer.id], "draftId": draft.id })).1);
+    tool("proposeFix", json!({ "designId": design, "commentIds": notes, "draftId": draft.id }));
+    let review = tool("listComments", json!({ "designId": design, "status": "proposed", "agent": "Claude" }));
+    assert_eq!(review.as_array().map(Vec::len), Some(5));
+    assert!(review.as_array().unwrap().iter().all(|c| c["status"]["branchId"] == draft.id));
+    let no_match = tool("listComments", json!({ "designId": design, "status": "proposed", "agent": "Codex" }));
+    assert_eq!(no_match, json!([]));
+    assert!(call(addr, &sid, "resolveComment", json!({ "designId": design, "commentId": note })).1, "proposals resolve only when the branch is applied");
+    let comparison = db.compare_draft(design, &draft.id).expect("compare");
+    let applied = db.apply_draft(design, &draft.id, comparison.main_revision, comparison.draft.revision, &Default::default()).expect("apply");
+    let sheet_db::branches::BranchApply::Applied { version_id, .. } = applied else { panic!("merged cleanly") };
+    let resolved = tool("listComments", json!({ "designId": design, "status": "resolved", "pageId": null }));
+    assert_eq!(resolved.as_array().map(Vec::len), Some(5));
+    assert_eq!(resolved[0]["status"]["transactionIds"], json!(["review-edit"]));
+    assert_eq!(resolved[0]["status"]["versionId"], version_id);
+    assert!(resolved.as_array().unwrap().iter().any(|c| c["messages"].as_array().map(Vec::len) == Some(2)));
+    tool("resolveComment", json!({ "designId": design, "commentId": note, "resolved": false }));
+    assert_eq!(tool("listComments", json!({ "designId": design }))[0]["id"], note);
+}
+
+#[test]
+fn play_browser_serves_a_read_only_scoped_frame_with_live_revision() {
+    fn get_bytes(addr: std::net::SocketAddr, path: &str) -> Vec<u8> {
+        let mut socket = TcpStream::connect(addr).expect("server connection");
+        socket.set_read_timeout(Some(std::time::Duration::from_secs(15))).expect("read timeout");
+        write!(socket, "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").expect("request");
+        let mut response = Vec::new();
+        socket.read_to_end(&mut response).expect("response");
+        response
+    }
+
+    fn get(addr: std::net::SocketAddr, path: &str) -> String {
+        String::from_utf8(get_bytes(addr, path)).expect("text response")
+    }
+
+    let dir = tempfile::tempdir().expect("database directory");
+    let addr = crate::spawn("127.0.0.1:0", dir.path().join("sheet.db"), crate::Presence::default()).expect("server starts");
+    let (sid, _) = post(addr, None, &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": "codex" }, "capabilities": {} } }));
+    let tool = |name, args| {
+        let (value, error) = call(addr, &sid, name, args);
+        assert!(!error, "{name}: {value}");
+        value
+    };
+    let created = tool("createDesign", json!({ "name": "Play test" }));
+    let design = created["id"].as_str().expect("design id");
+    let mut frames = Vec::new();
+    for label in ["First frame", "Destination frame", "Private notes"] {
+        let result = tool("createFrame", json!({ "designId": design, "name": label, "width": 400, "height": 220 }));
+        frames.push(result["frameId"].as_str().expect("frame id").to_owned());
+    }
+    for (id, text) in frames.iter().zip(["A screen to play", "Another screen", "Scoped out"]) {
+        tool("writeHtml", json!({ "designId": design, "parentId": id, "html": format!("<button>{text}</button>") }));
+    }
+    let ply = b"ply\nformat ascii 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\nend_header\n0 0 0\n1 0 0\n";
+    let asset = tool("upload3dAsset", json!({ "name": "play-points.ply", "data": crate::base64_encode(ply) }));
+    let material = tool("insertSplat", json!({
+        "designId": design, "parentId": frames[0], "assetId": asset["id"], "width": 80, "height": 64
+    }));
+    let material = material["nodeId"].as_str().expect("material node id");
+    let saved = tool("setInteractions", json!({
+        "designId": design, "nodeId": frames[0], "interactions": [{
+            "id": "next", "trigger": { "kind": "click" },
+            "action": { "kind": "navigate", "frame": frames[1] }
+        }]
+    }));
+    assert_eq!(tool("getPlayState", json!({ "designId": design }))["playing"], false);
+    let url = crate::play::url(addr, dir.path(), design, None, &frames[0]).expect("local link");
+    let path = &url[url.find("/api/play/").expect("play path")..];
+    let shell = get(addr, path);
+    assert!(shell.starts_with("HTTP/1.1 200") && shell.contains("allow-scripts") && shell.contains("/revision"));
+    let frame = get(addr, &format!("{path}/frame"));
+    assert!(frame.starts_with("HTTP/1.1 200") && frame.contains("A screen to play") && frame.contains("Another screen"));
+    assert!(!frame.contains("Scoped out") && frame.contains("data-sheet-play-frame"));
+    assert!(frame.contains("data-sheet-play-orbit") && frame.contains("data-sheet-play-still"));
+    let compare = get(addr, &format!("{path}/compare?device=phone"));
+    assert!(compare.starts_with("HTTP/1.1 200") && compare.contains("--width:402px") && compare.contains("const comparing = true"));
+    let phone = get(addr, &format!("{path}/frame?device=phone"));
+    assert!(phone.contains("data-sheet-play-size=\"402,874\"") && phone.contains("width:402px !important"));
+    let private = sheet_db::b64::encode_url(frames[2].as_bytes());
+    assert!(get(addr, &format!("{path}/native?frame={private}")).starts_with("HTTP/1.1 404"));
+    assert!(get(addr, &format!("{path}/still/{private}")).starts_with("HTTP/1.1 404"));
+
+    let png = |body: &[u8]| {
+        let split = body.windows(4).position(|part| part == b"\r\n\r\n").expect("HTTP header ends");
+        image::load_from_memory(&body[split + 4..]).expect("valid Play PNG")
+    };
+    let native = get_bytes(addr, &format!("{path}/native?device=phone"));
+    if native.starts_with(b"HTTP/1.1 200") {
+        let image = png(&native);
+        assert_eq!((image.width(), image.height()), (402, 874));
+        let material = sheet_db::b64::encode_url(material.as_bytes());
+        let still = get_bytes(addr, &format!("{path}/still/{material}?device=phone&yaw=120&pitch=12"));
+        assert!(still.starts_with(b"HTTP/1.1 200"), "the scoped material renders");
+        let image = png(&still);
+        assert_eq!((image.width(), image.height()), (80, 64));
+    } else {
+        assert!(native.starts_with(b"HTTP/1.1 422"), "only a renderer failure is allowed on headless hardware");
+    }
+
+    let react = get(addr, &format!("{path}/react"));
+    assert!(react.starts_with("HTTP/1.1 200") && react.contains("/frame/react"));
+    let react_frame = get(addr, &format!("{path}/frame/react"));
+    assert!(react_frame.starts_with("HTTP/1.1 200") && react_frame.contains("id=\"sheet-react-preview\""));
+    assert!(react_frame.contains("/react-runtime.js") && react_frame.contains("nonce"));
+    let runtime = get(addr, &format!("{path}/react-runtime.js"));
+    assert!(runtime.starts_with("HTTP/1.1 200") && runtime.contains("text/javascript"));
+    let revision = get(addr, &format!("{path}/revision"));
+    assert!(revision.ends_with(&saved["revision"].to_string()));
+
+    use std::io::{BufRead, BufReader};
+    let mut stream = TcpStream::connect(addr).expect("event stream connection");
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(8))).expect("event stream timeout");
+    write!(stream, "GET {path}/events HTTP/1.1\r\nHost: {addr}\r\n\r\n").expect("event stream request");
+    let mut stream = BufReader::new(stream);
+    let next_event = |stream: &mut BufReader<TcpStream>| -> i64 {
+        loop {
+            let mut line = String::new();
+            assert!(stream.read_line(&mut line).expect("event stream response") > 0);
+            if let Some(data) = line.strip_prefix("data: ") {
+                return data.trim().parse().expect("event data is a revision");
+            }
+        }
+    };
+    assert_eq!(next_event(&mut stream), saved["revision"].as_i64().expect("initial revision"));
+    let edited = tool("writeHtml", json!({ "designId": design, "parentId": frames[0], "html": "<p>Live edit</p>" }));
+    assert_eq!(next_event(&mut stream), edited["revision"].as_i64().expect("updated revision"));
+    assert_ne!(get(addr, &format!("{path}/revision")), revision);
+    assert!(get(addr, &format!("{path}/frame")).contains("Live edit"));
+    let bad_path = format!("{path}bad");
+    assert!(get(addr, &bad_path).starts_with("HTTP/1.1 404"));
+}
+
+#[test]
+fn surface_tools_create_edit_and_export_glass_and_splats() {
+    let dir = tempfile::tempdir().expect("server directory");
+    let addr = crate::spawn("127.0.0.1:0", dir.path().join("sheet.db"), crate::Presence::default()).expect("server");
+    let (sid, _) = post(addr, None, &json!({ "jsonrpc":"2.0", "id":1, "method":"initialize", "params":{"clientInfo":{"name":"codex"}} }));
+    let (d, _) = call(addr, &sid, "createDesign", json!({"name":"Surface tools"}));
+    let design = d["id"].as_str().expect("design ID");
+    let (glass, err) = call(addr, &sid, "insertGlass", json!({"designId":design,"preset":"clear","shape":"capsule"}));
+    assert!(!err, "{glass}");
+    let (style, err) = call(addr, &sid, "styleGlass", json!({
+        "designId":design,"nodeId":glass["nodeId"],"params":{"frost":0.19,"tint":"#a7dafa44"}
+    }));
+    assert!(!err, "{style}");
+    let ply = "ply\nformat ascii 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\nend_header\n0 0 0\n1 0 0\n";
+    let (asset, err) = call(addr, &sid, "upload3dAsset", json!({"name":"points.ply","data":crate::base64_encode(ply.as_bytes())}));
+    assert!(!err, "{asset}");
+    let (splat, err) = call(addr, &sid, "insertSplat", json!({"designId":design,"assetId":asset["id"]}));
+    assert!(!err, "{splat}");
+    let (after, err) = call(addr, &sid, "style3d", json!({"designId":design,"nodeId":splat["nodeId"],"params":{"camera":{"distance":4.0}}}));
+    assert!(!err, "{after}");
+    let dir = tempfile::tempdir().expect("export directory");
+    let path = dir.path().join("design.html");
+    let (out, err) = call(addr, &sid, "exportDesign", json!({"designId":design,"format":"html","path":path}));
+    assert!(!err, "{out}");
+    let html = std::fs::read_to_string(path).expect("HTML");
+    assert!(html.contains("backdrop-filter:blur"));
+    assert!(html.contains("sheet-assets/"));
+    assert_eq!(std::fs::read_dir(dir.path().join("sheet-assets")).expect("sidecar directory").count(), 1);
+}
+
+mod benchmarks;

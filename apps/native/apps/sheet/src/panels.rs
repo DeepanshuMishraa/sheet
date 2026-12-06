@@ -22,61 +22,6 @@ fn card(t: &Theme) -> El {
     col().w_full().gap(6.0).padding(10.0).radius(8.0).fill(t.well)
 }
 
-pub fn comments(t: &Theme, ed: &Editor) -> El {
-    let mut body = col().w_full().gap(8.0).px(12.0).py(10.0);
-    match &ed.selected {
-        Some(id) => {
-            let input = text_input(&ed.comment_draft, ty::SM)
-                .key("comment-draft")
-                .w_full()
-                .color(t.ink)
-                .placeholder(format!("Comment on {}", ed.doc.layer_name(id)), t.muted_fg)
-                .on_edit(|s: &mut App| s.editor_edit(|e| Some(&mut e.comment_draft)))
-                .on_submit(|s: &mut App, _| s.with_editor(|e, db| e.add_comment(db)));
-            body = body.child(field_input(t, input, "comment-draft")).child(primary(t, "comment/add", "Comment").on_press(|s: &mut App| s.with_editor(|e, db| e.add_comment(db))));
-        }
-        None => body = body.child(label("Select a layer to comment on it. Agents read open comments with listComments.", ty::XS, t.muted_fg).wrap().w_full()),
-    }
-    let resolved = ed.comments.iter().filter(|c| c.resolved_at.is_some()).count();
-    body = body.child(
-        row().w_full().items_center().pt(4.0)
-            .child(label(if ed.show_resolved { "Resolved" } else { "Open" }, ty::LABEL, t.muted_fg).grow(1.0))
-            .child(ghost(t, "comments/toggle", if ed.show_resolved { "Show open".to_owned() } else { format!("Resolved {resolved}") }).on_press(|s: &mut App| {
-                if let Some(e) = s.editor_mut() {
-                    e.show_resolved = !e.show_resolved;
-                }
-            })),
-    );
-    let shown: Vec<&sheet_db::Comment> = ed.comments.iter().filter(|c| c.resolved_at.is_some() == ed.show_resolved).collect();
-    if shown.is_empty() {
-        body = body.child(label(if ed.show_resolved { "Nothing resolved yet." } else { "No open comments." }, ty::XS, t.muted_fg));
-    }
-    for c in shown.into_iter().rev() {
-        let exists = ed.doc.nodes.contains_key(&c.node_id);
-        let (pick, res, del, id) = (c.node_id.clone(), c.id.clone(), c.id.clone(), c.id.clone());
-        let resolved_now = c.resolved_at.is_some();
-        let who = if c.author == "user" { "You".to_owned() } else { c.author.clone() };
-        body = body.child(
-            card(t).key(format!("comment/{id}"))
-                .child(row().w_full().gap(6.0).items_center()
-                    .child(label(format!("{} · {}", c.node_label, ago(c.created_at)), ty::XS, if exists { t.accent } else { t.muted_fg }).truncate().grow(1.0).min_w(0.0)))
-                .child(label(c.body.clone(), ty::SM, t.ink).wrap().w_full())
-                .child(row().gap(4.0).items_center()
-                    .child(label(who, ty::XS, t.muted_fg).grow(1.0))
-                    .child(ghost(t, &format!("comment/resolve/{id}"), if resolved_now { "Reopen" } else { "Resolve" }).on_press(move |s: &mut App| s.with_editor(|e, db| e.resolve_comment(db, &res, !resolved_now))))
-                    .child(ghost(t, &format!("comment/delete/{id}"), "Delete").on_press(move |s: &mut App| s.with_editor(|e, db| e.delete_comment(db, &del)))))
-                .on_press(move |s: &mut App| {
-                    if let Some(e) = s.editor_mut()
-                        && e.doc.nodes.contains_key(&pick)
-                    {
-                        e.select(Some(pick.clone()));
-                    }
-                }),
-        );
-    }
-    col().key("comments").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body)
-}
-
 pub fn history(t: &Theme, ed: &Editor) -> El {
     let input = text_input(&ed.version_name, ty::SM)
         .key("version-name")
@@ -110,7 +55,7 @@ pub fn history(t: &Theme, ed: &Editor) -> El {
             .child(el().w(1.5).h(10.0).fill(if k == 0 { Color::TRANSPARENT } else { t.line }))
             .child(el().size(9.0, 9.0).radius(5.0).fill(if k == 0 { t.accent } else { t.surface }).border(1.5, if k == 0 { t.accent } else { t.muted_fg.alpha(0.6) }))
             .child(el().w(1.5).grow(1.0).fill(if k == last { Color::TRANSPARENT } else { t.line }));
-        let entry = col().grow(1.0).min_w(0.0).gap(4.0).py(6.0)
+        let mut entry = col().grow(1.0).min_w(0.0).gap(4.0).py(6.0)
             .child(row().w_full().items_center().gap(6.0)
                 .child(label(v.message.clone(), ty::SM, t.ink).truncate().grow(1.0).min_w(0.0))
                 .child(label(ago(v.created_at), ty::XS, t.muted_fg)))
@@ -123,6 +68,13 @@ pub fn history(t: &Theme, ed: &Editor) -> El {
                     .help("Put the design back as it was at this commit. Commit first to keep what is there now.")
                     .fill(if confirming { t.destructive.alpha(0.15) } else { Color::TRANSPARENT })
                     .on_press(move |s: &mut App| s.with_editor(|e, db| e.restore_version(db, &id)))));
+        for comment in ed.comments.iter().filter(|c| matches!(
+            &c.status, sheet_db::comments::Status::Resolved { version_id: Some(version), .. } if version == &v.id
+        )) {
+            let comment_id = comment.id.clone();
+            entry = entry.child(ghost(t, &format!("version/comment/{comment_id}"), format!("Resolved · {}", comment.node_label))
+                .on_press(move |s: &mut App| s.with_editor(|e, db| e.open_comment(db, &comment_id))));
+        }
         body = body.child(row().key(format!("version/{}", v.id)).w_full().gap(8.0).child(rail).child(entry));
     }
     col().key("history").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body)
@@ -172,10 +124,11 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
             body = body.child(label("A React module: components become function components with their props (typed in TSX). Open it again with ⌘V or an agent's writeCode.", ty::XS, t.muted_fg).wrap().w_full());
         }
     } else {
-        body = body.child(label(if ed.export_format == ExportFormat::Html { "One self-contained page: every node and all CSS in one file. Shaders keep their box but are not drawn." } else { "The authored web document, as agents and the TS app read it." }, ty::XS, t.muted_fg).wrap().w_full());
+        body = body.child(label(if ed.export_format == ExportFormat::Html { "Exports HTML and CSS. For interactive 3D, serve the HTML and its sheet-assets folder together over HTTP." } else { "The authored web document, as agents and the TS app read it." }, ty::XS, t.muted_fg).wrap().w_full());
     }
     let save = primary(t, "export/save", "Export…").on_press_tx(|s: &mut App, tx: &mut rune::Tx| {
         let Some(e) = s.editor_mut() else { return };
+        let web = matches!(e.export_format, ExportFormat::Html | ExportFormat::Jsx | ExportFormat::Tsx);
         let (bytes, name) = match e.export_file() {
             Ok(f) => f,
             Err(err) => {
@@ -186,7 +139,14 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
         let options = rune::FileDialogOptions { title: "Export".into(), file_name: Some(name), ..Default::default() };
         tx.save_file(options, move |s: &mut App, result, _| {
             let message = match result {
-                Ok(Some(path)) => std::fs::write(&path, &bytes).err().map(|err| format!("Could not write {} ({err}).", path.display())),
+                Ok(Some(path)) => (|| -> Result<(), String> {
+                    if web && let Ok(text) = std::str::from_utf8(&bytes) && text.contains("data-3d-src") {
+                        let db = s.db.as_ref().map_err(ToString::to_string)?;
+                        let text = sheet_render::web_assets::save_web_assets(db, &path, text)?;
+                        return std::fs::write(&path, text).map_err(|e| format!("Could not write {} ({e}).", path.display()));
+                    }
+                    std::fs::write(&path, &bytes).map_err(|e| format!("Could not write {} ({e}).", path.display()))
+                })().err(),
                 Ok(None) => None,
                 Err(err) => Some(format!("The save dialog could not open ({err}).")),
             };
@@ -217,7 +177,7 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
             }
         }));
     }
-    body = body.child(actions);
+    body = body.child(actions).child(crate::figma_import::controls(t, ed.figma_report.as_ref()));
     col().key("export").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body)
 }
 

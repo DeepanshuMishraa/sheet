@@ -5,9 +5,12 @@
 #![forbid(unsafe_code)]
 
 pub mod canvas_tools;
+mod comment_tools;
 pub mod handoff;
+pub mod play;
 pub mod presence;
 pub mod tools;
+mod surface_tools;
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -25,7 +28,7 @@ pub const DEFAULT_ADDR: &str = "127.0.0.1:4100";
 const TOOLS_JSON: &str = include_str!("tools.json");
 const MAX_BODY: usize = 8 * 1024 * 1024;
 
-pub const INSTRUCTIONS: &str = "Several agents can work in Sheet at once; Sheet knows which one you are from your MCP session.\n\nWhen another agent is in your design, each tool result for it ends with a note naming the agent and the node ids it is touching. Never edit, move, delete, restyle or undo those nodes. If your task needs them or could conflict, stop and ask the user how to split the work. Expect stale revisions near other agents: re-read, rebase your edit, retry once.\n\nEvery design has theme tokens. When you create or restyle a design, first define its variables with setVariables (colors, spacing, radii, font families and weights), then style with var(--name) instead of raw values; the person edits them in the Variables panel. Read existing ones with listVariables and reuse them.\n\nWhen the request says this, here or the selected, call getSelection first to see what the person has open.\n\nBuild with writeHtml: HTML plus <style> becomes editable layers and rules in one step; write a screen one section per call. Reuse components (listComponents): write them as tags like <PricingCard plan=\"pro\">children</PricingCard>. Fix copy with setText; check structure with getTreeSummary and styles with getComputedStyles. Already have React? writeCode takes JSX or TSX (Tailwind classes too) and makes its function components into Sheet components. exportCode turns a frame back into React (tsx or jsx, inline styles or Tailwind).\n\nFor a mobile request, call createFrame with preset \"iPhone 18 Pro\" once per screen. It creates a 402 × 874 logical screen with a native editor preview. Omit left/top for automatic spacing and pass that screen's returned frameId as parentId for all of its layers. Use device.safeArea for controls (62px top, 34px bottom on the default screen), and rootId = frameId for a design-only screenshot or raster export.\n\nFor icons use insertIcon (library) or insertSvg (your own SVG markup).\n\nKeep reads small: getTreeSummary for structure, getWebDocument with rootId for one frame, getWebHTML for markup, exportDesign with path to save files.\n\nWhen the task in a design is done, call finishWork { designId } once.";
+pub const INSTRUCTIONS: &str = "Several agents can work in Sheet at once; Sheet knows which one you are from your MCP session.\n\nWhen another agent is in your design, each tool result for it ends with a note naming the agent and the node ids it is touching. Never edit, move, delete, restyle or undo those nodes. If your task needs them or could conflict, stop and ask the user how to split the work. Expect stale revisions near other agents: re-read, rebase your edit, retry once.\n\nEvery design has theme tokens. When you create or restyle a design, first define its variables with setVariables (colors, spacing, radii, font families and weights), then style with var(--name) instead of raw values; the person edits them in the Variables panel. Read existing ones with listVariables and reuse them.\n\nWhen the request says this, here or the selected, call getSelection first to see what the person has open.\n\nBuild with writeHtml: HTML plus <style> becomes editable layers and rules in one step; write a screen one section per call. Reuse components (listComponents): write them as tags like <PricingCard plan=\"pro\">children</PricingCard>. Fix copy with setText; check structure with getTreeSummary and styles with getComputedStyles. Already have React? writeCode takes JSX or TSX (Tailwind classes too) and makes its function components into Sheet components. exportCode turns a frame back into React (tsx or jsx, inline styles or Tailwind).\n\nFor a mobile request, call createFrame with preset \"iPhone 18 Pro\" once per screen. It creates a 402 × 874 logical screen with a native editor preview. Omit left/top for automatic spacing and pass that screen's returned frameId as parentId for all of its layers. Use device.safeArea for controls (62px top, 34px bottom on the default screen), and rootId = frameId for a design-only screenshot or raster export.\n\nFor icons use insertIcon (library) or insertSvg (your own SVG markup).\n\nKeep reads small: getTreeSummary for structure, getWebDocument with rootId for one frame, getWebHTML for markup, exportDesign with path to save files.\n\nFor a requested comment review, use listComments or waitForComments, claimComment, and getCommentContext. Make fixes on a branch and call proposeFix with all the related comment IDs. The reviewer can apply the proposal in Sheet. If the thread has allowDirectFix set, you may edit Main and give resolveComment the transaction IDs.\n\nWhen the task in a design is done, call finishWork { designId } once.";
 
 #[derive(Debug)]
 pub enum ServeError {
@@ -129,10 +132,17 @@ fn respond(request: Request, status: u16, body: String, extra: Vec<Header>) {
 /// Only the window or a local process may call: reject browser pages on other origins.
 fn foreign_origin(request: &Request) -> bool {
     request.headers().iter().any(|h| {
-        h.field.equiv("Origin") && {
-            let o = h.value.as_str();
-            !(o.starts_with("http://127.0.0.1") || o.starts_with("http://localhost") || o == "null" || o.starts_with("sheet://"))
+        if !h.field.equiv("Origin") {
+            return false;
         }
+        let origin = h.value.as_str();
+        let loopback = ["http://127.0.0.1", "http://localhost", "http://[::1]"].into_iter().any(|base| {
+            origin == base || origin.strip_prefix(base).and_then(|suffix| suffix.strip_prefix(':'))
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok())
+        });
+        let isolated_read = origin == "null" && request.method() == &Method::Get &&
+            (request.url().starts_with("/api/play/") || request.url().starts_with("/api/asset/"));
+        !(loopback || isolated_read || origin.starts_with("sheet://"))
     })
 }
 
@@ -173,7 +183,10 @@ fn handle(shared: &Shared, db: &Db, bound: SocketAddr, mut request: Request) {
         (Method::Get, p) if p.starts_with("/api/handoff/") => {
             serve_handoff(request, shared, db, bound, &p["/api/handoff/".len()..]);
         }
-        _ => respond(request, 404, json!({ "error": "Not found. The server answers /ready, /mcp, /api/asset/:id and /api/handoff/:token." }).to_string(), Vec::new()),
+        (Method::Get, p) if p.starts_with("/api/play/") => {
+            play::serve(request, db, &shared.db_path, bound, &p["/api/play/".len()..]);
+        }
+        _ => respond(request, 404, json!({ "error": "Not found. The server answers /ready, /mcp, /api/asset/:id, /api/handoff/:token and /api/play/:token." }).to_string(), Vec::new()),
     }
 }
 
@@ -200,9 +213,9 @@ fn serve_handoff(request: Request, shared: &Shared, db: &Db, bound: SocketAddr, 
 }
 
 fn serve_asset(request: Request, db: &Db, id: &str, scoped: bool) {
-    match db.asset_bytes(id) {
-        Ok(Some((media, bytes))) => {
-            let mut response = Response::from_data(bytes).with_chunked_threshold(usize::MAX);
+    match db.asset_reader(id) {
+        Ok(Some((media, len, reader))) => {
+            let mut response = Response::new(tiny_http::StatusCode(200), Vec::new(), reader, Some(len), None).with_chunked_threshold(usize::MAX);
             for h in [
                 header("Content-Type", &media),
                 header("X-Content-Type-Options", "nosniff"),

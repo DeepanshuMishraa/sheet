@@ -7,4 +7,6 @@ version.workspace = true
 [dependencies]
 sheet-model = { workspace = true }
 rusqlite = { workspace = true }
+sha2 = "0.10"
+serde = { workspace = true }
 serde_json = { workspace = true }

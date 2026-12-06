@@ -6,7 +6,10 @@
 #![forbid(unsafe_code)]
 
 mod code_clipboard;
+mod figma_import;
 mod component_props;
+mod comments;
+mod review_cli;
 mod spacing;
 mod constraints;
 mod text_keys;
@@ -20,6 +23,7 @@ mod menu;
 mod onboarding;
 mod motion;
 mod playback;
+mod prototype;
 mod inspector;
 mod palette;
 mod tabs;
@@ -97,6 +101,7 @@ pub struct App {
     /// The HTML that copy also put on the system clipboard, so paste can tell its own copy
     /// (pasted as layers, losslessly) from markup copied elsewhere (imported).
     pub clipboard_html: String,
+    pub figma_import: figma_import::ImportState,
     /// The theme the last view was built with, for rows a virtual list builds later.
     pub view_theme: std::cell::Cell<Theme>,
     /// Designs open in tabs but not on screen. `tab_order` holds the strip's order.
@@ -114,7 +119,7 @@ pub struct App {
 /// Asset bytes read from the database at `path`; each read opens its own connection, since
 /// remote and asset images also load on worker threads.
 fn asset_source(path: std::path::PathBuf) -> sheet_render::AssetSource {
-    std::sync::Arc::new(move |id: &str| Db::open(&path).ok()?.asset_bytes(id).ok().flatten().map(|(_, b)| b))
+    std::sync::Arc::new(move |id: &str| Db::read_asset_at(&path, id).ok().flatten().map(|(_, b)| b))
 }
 
 impl App {
@@ -170,6 +175,7 @@ impl App {
             settings: None,
             clipboard: Vec::new(),
             clipboard_html: String::new(),
+            figma_import: figma_import::ImportState::default(),
             view_theme: std::cell::Cell::new(Theme::dark()),
             background: Vec::new(),
             tab_order: Vec::new(),
@@ -440,6 +446,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let now = sheet_db::now_ms();
     let presence = s.presence.clone();
     let mut changed = onboarding::poll(s, clock, tx);
+    changed |= s.poll_figma_import(tx);
     let due_home = clock - s.last_home_poll > 2.0;
     // An update check and the agent status answer from threads: look often while one is
     // pending, and redraw only when an answer lands.
@@ -449,6 +456,16 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
         changed |= st.arrived();
     }
+    presence.publish_play(s.editor().and_then(|e| {
+        let play = e.prototype.as_ref()?;
+        Some(sheet_server::presence::PlayState {
+            design_id: e.design.id.clone(),
+            draft_id: e.branch.as_ref().map(|draft| draft.id.clone()),
+            frame_id: play.current.clone(),
+            hovered_node_id: play.hovered.clone(),
+            focused_node_id: play.focused.clone(),
+        })
+    }));
     let App { db, screen, last_home_poll, .. } = s;
     let Ok(db) = db else { return false };
     match screen {
@@ -460,7 +477,9 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 changed |= e.reload(db);
             }
             changed |= e.images_arrived();
+            changed |= e.review_cli_arrived();
             changed |= e.step_motion(clock);
+            changed |= e.step_prototype(clock, tx);
             if let Some(play) = &e.playing {
                 tx.wake_after(play.next_wake(clock));
             }
@@ -546,6 +565,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if let Some(m) = &s.menu {
         root = root.child(menu::view(&s.theme(cx), m));
+    }
+    if let Some(dialog) = &s.figma_import.link_dialog {
+        root = root.child(figma_import::link_dialog(&s.theme(cx), dialog));
     }
     root
 }
@@ -822,7 +844,7 @@ fn dragging_the_components_rule_resizes_the_panel_and_remembers_it() {
 /// a field or the canvas alike, as in a browser. ⌃⇥ and ⌃⇧⇥, or ⌘⇧] and ⌘⇧[, step through
 /// the tabs; ⌘1 to ⌘9 jump to one. Dialogs and menus keep their keys.
 fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.settings.is_some() || s.palette.is_some() || s.menu.is_some() || s.paint_picker.is_some() {
+    if s.settings.is_some() || s.palette.is_some() || s.menu.is_some() || s.paint_picker.is_some() || s.figma_import.link_dialog.is_some() {
         return false;
     }
     let taken = match ev.key {
@@ -836,6 +858,9 @@ fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.figma_import.link_dialog.is_some() {
+        return false;
+    }
     if onboarding::on_key(s, ev, tx) {
         return true;
     }
@@ -857,7 +882,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
-    let in_field = tx.focused().is_some_and(|k| k.starts_with("prop/") || k.starts_with("page/") || (k.starts_with("component/") && k.ends_with("/name")) || k.starts_with("var/") || k.starts_with("svg/") || matches!(k, "search" | "design-name" | "canvas-text" | "icon-search" | "comment-draft" | "version-name"));
+    let in_field = tx.focused().is_some_and(|k| k.starts_with("prop/") || k.starts_with("page/") || (k.starts_with("component/") && k.ends_with("/name")) || k.starts_with("var/") || k.starts_with("svg/") || k.starts_with("comment-") || matches!(k, "search" | "design-name" | "canvas-text" | "icon-search" | "comment-draft" | "version-name"));
     if s.menu.is_some() {
         if ev.key == Key::Escape {
             s.menu = None;
@@ -878,6 +903,22 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.palette = None;
         }
         return ev.key == Key::Escape;
+    }
+    if s.settings.is_none() && s.editor().is_some_and(|e| e.prototype.is_some()) {
+        if ev.key != Key::Escape && tx.focused().is_some_and(|key| key.starts_with("prototype/")) {
+            return false;
+        }
+        return s.editor_mut().is_some_and(|e| e.prototype_key(ev, tx));
+    }
+    if ev.key == Key::Enter && ev.mods.cmd && !in_field
+        && let Some(frame) = s.editor().and_then(Editor::play_frame)
+    {
+        s.with_editor(|e, db| {
+            e.commit_canvas_text(db);
+            e.start_prototype(frame, tx.clock());
+        });
+        tx.wake_after(std::time::Duration::ZERO);
+        return true;
     }
     // Text commands work on a selected text layer, and while typing into one on the canvas.
     if let Some(command) = text_keys::command_for(&ev.key, ev.mods.shift, ev.mods.alt)
@@ -935,6 +976,24 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && e.committing
     {
         e.committing = false;
+        return true;
+    }
+    if ev.key == Key::Enter && (ev.mods.cmd || ev.mods.ctrl)
+        && tx.focused().is_some_and(|k| matches!(k, "comment-draft" | "comment-pin-draft"))
+    {
+        s.with_editor(|e, db| e.save_comment(db, ev.mods.shift));
+        return true;
+    }
+    if ev.key == Key::Escape
+        && let Some(e) = s.editor_mut()
+        && (e.tool == editor::Tool::Comment || e.comment_ui.pending.is_some())
+    {
+        e.comment_ui.clear_draft();
+        e.tool = editor::Tool::Select;
+        return true;
+    }
+    if matches!(&ev.key, Key::Text(t) if t == "c") && !in_field && !ev.mods.cmd && !ev.mods.ctrl && s.editor().is_some() {
+        s.with_editor(|e, db| e.begin_comment_mode(db));
         return true;
     }
     match (&ev.key, ev.mods) {
@@ -1291,8 +1350,69 @@ fn main() {
     #[cfg(target_os = "linux")]
     let app = app.app_id("design.sheet");
     // On macOS, chrome over Sheet's own content is liquid glass drawn in the window.
-    let app = if lens::ON { app.compositor(lens::GlassCompositor::default()) } else { app };
+    let app = app.compositor(lens::GlassCompositor::default());
+    #[cfg(target_os = "macos")]
+    let app = menu::install_file_menu(app);
     #[cfg(target_os = "macos")]
     let app = window_haptics::install(app);
     app.run();
 }
+
+#[cfg(test)]
+#[test]
+fn prototype_play_uses_live_css_and_restores_the_authored_document() {
+    use sheet_model::interactions::{Action, Interaction, Trigger};
+    use sheet_model::{Operation, Transaction};
+
+    let mut app = App::init_at(":memory:".into(), true);
+    let design = app.db.as_ref().expect("test database").create("Play test").expect("test design").id;
+    app.open(&design);
+    let mut frame = String::new();
+    let mut button = String::new();
+    app.with_editor(|ed, db| {
+        ed.add_frame(db, 400.0, 300.0, "Screen");
+        frame = ed.selected.clone().expect("selected frame");
+        assert!(ed.paste_html(db, "<style>.test:hover{opacity:.6}.test:focus-visible{background:#f00}</style><button class='test'>Continue</button>"));
+        button = ed.index.children(&frame)[0].clone();
+        ed.transact(db, Transaction::new("Wire button", vec![Operation::InteractionSet {
+            id: button.clone(),
+            interactions: vec![Interaction {
+                id: "pressed".into(),
+                trigger: Trigger::Click,
+                action: Action::SetAttribute { target: button.clone(), name: "aria-pressed".into(), value: Some("true".into()) },
+            }],
+        }]));
+        ed.select(Some(frame.clone()));
+    });
+    let saved = app.editor().expect("editor").doc.clone();
+    let revision = app.editor().expect("editor").revision();
+    let mut rt = rune::Runtime::new(app, view, (1100.0, 760.0), rune::Env::default());
+    rt.frame(0.0);
+    assert!(rt.find("prototype/play").is_some(), "a selected frame has a Play control");
+    rt.update(|app, tx| assert!(on_key(app, &KeyEvent { key: Key::Enter, mods: rune::Mods { cmd: true, ..Default::default() } }, tx)));
+    rt.frame(0.016);
+    rt.update(|app, tx| {
+        let ed = app.editor_mut().expect("editor");
+        let [x, y, w, h] = ed.displayed_rect(&button).expect("button bounds");
+        ed.prototype_hover(Some([x + w / 2.0, y + h / 2.0]), tx);
+        let play = ed.prototype.as_ref().expect("playing");
+        assert_eq!(play.current, frame);
+        let (_, styled, _) = play.render.as_ref().expect("live paint");
+        assert!((styled.nodes[styled.by_id[&button]].style.opacity - 0.6).abs() < 0.01);
+    });
+    for key in [Key::Tab, Key::Enter] {
+        rt.update(|app, tx| assert!(on_key(app, &KeyEvent { key, mods: Default::default() }, tx)));
+    }
+    let ed = rt.state.editor().expect("editor");
+    let (live, styled, _) = ed.prototype.as_ref().and_then(|play| play.render.as_ref()).expect("live paint");
+    assert_eq!(live.element(&button).expect("button").attributes["aria-pressed"], "true");
+    assert_eq!(styled.nodes[styled.by_id[&button]].style.background_color.to_hex(), "#ff0000");
+    rt.update(|app, tx| assert!(on_key(app, &KeyEvent { key: Key::Escape, mods: Default::default() }, tx)));
+    let ed = rt.state.editor().expect("editor");
+    assert!(ed.prototype.is_none());
+    assert_eq!(ed.revision(), revision);
+    assert_eq!(ed.doc, saved);
+}
+
+#[cfg(test)]
+mod glass_tests;

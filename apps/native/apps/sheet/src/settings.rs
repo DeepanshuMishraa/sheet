@@ -87,6 +87,7 @@ pub struct Prefs {
     pub components_h: f32,
     /// Whether the welcome overlay has been seen (or skipped), so it shows once.
     pub onboarded: bool,
+    pub review_agents: u8,
 }
 
 /// The Components panel's height before anyone drags it.
@@ -94,7 +95,7 @@ pub const COMPONENTS_H: f32 = 160.0;
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { theme: ThemeChoice::System, accent: Accent::Mono, vibrancy: 1.0, components_h: COMPONENTS_H, onboarded: false }
+        Prefs { theme: ThemeChoice::System, accent: Accent::Mono, vibrancy: 1.0, components_h: COMPONENTS_H, onboarded: false, review_agents: 0 }
     }
 }
 
@@ -120,6 +121,9 @@ impl Prefs {
             vibrancy: v["vibrancy"].as_f64().map(|x| (x as f32).clamp(0.0, 1.0)).unwrap_or(1.0),
             components_h: v["componentsHeight"].as_f64().map(|x| x as f32).filter(|x| x.is_finite() && *x > 0.0).unwrap_or(COMPONENTS_H),
             onboarded: v["onboarded"].as_bool().unwrap_or(false),
+            review_agents: crate::review_cli::SUPPORTED.into_iter()
+                .filter(|a| v["reviewAgents"].as_array().is_some_and(|names| names.iter().any(|name| name == a.id())))
+                .fold(0, |flags, agent| flags | crate::review_cli::bit(agent)),
         }
     }
 
@@ -130,7 +134,9 @@ impl Prefs {
             ThemeChoice::Light => "light",
             ThemeChoice::Dark => "dark",
         };
-        let text = serde_json::to_string_pretty(&json!({ "theme": theme, "accent": self.accent.id(), "vibrancy": self.vibrancy, "componentsHeight": self.components_h.round(), "onboarded": self.onboarded })).map_err(|e| e.to_string())?;
+        let review_agents: Vec<_> = crate::review_cli::SUPPORTED.into_iter()
+            .filter(|a| self.review_agents & crate::review_cli::bit(*a) != 0).map(sheet_setup::Agent::id).collect();
+        let text = serde_json::to_string_pretty(&json!({ "theme": theme, "accent": self.accent.id(), "vibrancy": self.vibrancy, "componentsHeight": self.components_h.round(), "onboarded": self.onboarded, "reviewAgents": review_agents })).map_err(|e| e.to_string())?;
         sheet_setup::write_atomic(path, &format!("{text}\n")).map_err(|e| format!("Settings could not be saved ({e}); they apply until Sheet quits."))
     }
 }
@@ -329,6 +335,13 @@ fn agents(t: &Theme, app: &App) -> El {
                 .child(button.on_press(move |s: &mut App| s.connect_agent(agent))),
         );
     }
+    let review = crate::review_cli::SUPPORTED.into_iter().map(|agent| {
+        let flag = crate::review_cli::bit(agent);
+        let allowed = app.prefs.review_agents & flag != 0;
+        setting(t, agent.label(), "Allow Sheet to start this CLI when you choose Run on a comment.",
+            secondary(t, &format!("settings/review/{}", agent.id()), if allowed { "On" } else { "Off" })
+                .on_press(move |s: &mut App| s.set_prefs(|prefs| prefs.review_agents ^= flag)))
+    }).collect();
     let server = match &app.server {
         Ok(addr) => format!("Agents reach Sheet at http://{addr}/mcp while Sheet is open. Connect writes that address into each agent's settings."),
         Err(e) => format!("Sheet's MCP server is not running here ({e}). Agents can still use one started with `sheet-mcp`."),
@@ -336,6 +349,8 @@ fn agents(t: &Theme, app: &App) -> El {
     col().w_full()
         .child(heading(t, "Agents", &server))
         .child(group(t, list))
+        .child(heading(t, "Comment review", "Start an agent on a review thread from Sheet."))
+        .child(group(t, review))
         .child(group(t, vec![setting(t, "Design skill", "Teaches agents how to build and check designs here. Installs into every agent's skills folder on this machine.", secondary(t, "settings/skill", "Install skill").on_press(|s: &mut App| s.install_skill()))]))
 }
 

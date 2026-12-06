@@ -132,6 +132,7 @@ struct Writer<'d> {
     index: crate::Index,
     /// Top-level frames being exported: their canvas placement is left out.
     frames: BTreeSet<NodeId>,
+    play_ids: bool,
 }
 
 impl Writer<'_> {
@@ -139,6 +140,12 @@ impl Writer<'_> {
         let svg = e.namespace == Namespace::Svg;
         let mut parts: Vec<String> = Vec::new();
         let mut class = e.attributes.get("class").cloned().unwrap_or_default();
+        if self.play_ids && !extra.iter().any(|(key, _)| key == crate::interactions::ID_ATTRIBUTE) {
+            parts.push(format!("{}={}", crate::interactions::ID_ATTRIBUTE, js_string(&e.id)));
+            if let Some(value) = e.attributes.get(crate::interactions::ATTRIBUTE) {
+                parts.push(format!("{}={{{}}}", crate::interactions::ATTRIBUTE, js_string(value)));
+            }
+        }
         for (k, v) in &e.attributes {
             if k == "class" || k == crate::NAME_ATTRIBUTE || k == crate::PAGE_ATTRIBUTE || k.starts_with("data-sheet") || extra.iter().any(|(x, _)| x == k) {
                 continue;
@@ -154,15 +161,15 @@ impl Writer<'_> {
         }
         match self.styling {
             Styling::Tailwind if !e.styles.is_empty() => {
-                let tw = crate::tailwind::classes(&e.styles);
+                let tw = crate::tailwind::classes(&crate::glass::web_styles(&e.styles));
                 class = if class.is_empty() { tw } else { format!("{class} {tw}") };
                 if let Some(s) = style_prop {
                     parts.push(format!("style={{{s}}}"));
                 }
             }
             Styling::Inline if !e.styles.is_empty() => parts.push(match style_prop {
-                Some(s) => format!("style={{{{ ...{}, ...{s} }}}}", style_object(&e.styles)),
-                None => format!("style={{{}}}", style_object(&e.styles)),
+                Some(s) => format!("style={{{{ ...{}, ...{s} }}}}", style_object(&crate::glass::web_styles(&e.styles))),
+                None => format!("style={{{}}}", style_object(&crate::glass::web_styles(&e.styles))),
             }),
             _ => {
                 if let Some(s) = style_prop {
@@ -194,6 +201,18 @@ impl Writer<'_> {
                 (_, Some(PropValue::Text(s))) => attrs.push(format!("{}={}", p.name, js_string(s))),
                 _ => {}
             }
+        }
+        if self.play_ids {
+            let map = inst.bindings.iter().filter_map(|(live, template)| {
+                let node = self.doc.element(live)?;
+                let interactions = node.attributes.get(crate::interactions::ATTRIBUTE);
+                let mut metadata = serde_json::json!({ "id": node.id });
+                if let Some(interactions) = interactions {
+                    metadata["interactions"] = serde_json::Value::String(interactions.clone());
+                }
+                Some((template.as_str(), metadata))
+            }).collect::<BTreeMap<_, _>>();
+            attrs.push(format!("$sheetPrototype={{{}}}", serde_json::to_string(&map).unwrap_or_else(|_| "{}".into())));
         }
         // The placement override on the root comes along as `style`.
         if let Some(crate::Override::CustomProperties { properties } | crate::Override::Attributes { properties, .. }) = inst.overrides.get(&inst.root_id) {
@@ -300,6 +319,11 @@ impl Writer<'_> {
                         _ => {}
                     }
                 }
+                if self.play_ids {
+                    let key = js_string(id);
+                    extra.push((crate::interactions::ID_ATTRIBUTE.into(), format!("$sheetPrototype?.[{key}]?.id")));
+                    extra.push((crate::interactions::ATTRIBUTE.into(), format!("$sheetPrototype?.[{key}]?.interactions")));
+                }
                 let a = self.attrs(&e, &extra, is_root.then_some("style"));
                 let slot = c.props.iter().find_map(|p| match &p.kind {
                     PropKind::Slot { target } if target == id => Some(p.name.clone()),
@@ -350,6 +374,10 @@ impl Writer<'_> {
         }
         fields.push("  style?: CSSProperties;".into());
         params.push("style".into());
+        if self.play_ids {
+            fields.push("  $sheetPrototype?: Record<string, { id: string; interactions?: string }>;".into());
+            params.push("$sheetPrototype".into());
+        }
         let mut body = String::new();
         if let Some(root) = c.template_root_ids.first().cloned() {
             self.template(&c, &root, 2, &mut body);
@@ -404,9 +432,18 @@ impl Document {
         };
         let main = if taken.contains(&main) { format!("{main}Page") } else { main };
         let frames = if root.is_some() { roots.iter().filter(|r| self.nodes.get(*r).and_then(Node::parent_id).is_none_or(|p| self.is_page_node(p))).cloned().collect() } else { BTreeSet::new() };
-        let mut w = Writer { doc: self, styling, lang, names, used: BTreeSet::new(), index: self.index(), frames };
+        let index = self.index();
+        let plays = roots.iter().any(|root| {
+            std::iter::once(root.clone()).chain(self.descendants(&index, root)).any(|id| !self.interactions(&id).is_empty())
+        });
+        let mut w = Writer { doc: self, styling, lang, names, used: BTreeSet::new(), index, frames, play_ids: plays };
         let mut page = String::new();
-        let wrap = roots.len() != 1;
+        let scenes = roots.iter().any(|root| {
+            std::iter::once(root.clone()).chain(self.descendants(&w.index, root))
+                .any(|id| self.element(&id).is_some_and(|e| e.attributes.contains_key("data-3d-src")))
+        });
+        let glass = self.has_glass();
+        let wrap = plays || scenes || glass || roots.len() != 1;
         for r in &roots {
             w.node(r, if wrap { 3 } else { 2 }, &mut page);
         }
@@ -417,13 +454,28 @@ impl Document {
             defined.insert(next.clone());
             defs.push(w.definition(&next));
         }
-        let css = match styling {
+        let mut css = match styling {
             Styling::Inline => self.to_css(),
             Styling::Tailwind => self.css_without_tailwind(),
         };
+        if glass {
+            css.push_str(crate::glass::WEB_RULE);
+        }
         let mut out = format!("// {} — exported from Sheet.\n", self.name);
         if lang == Lang::Tsx && !defs.is_empty() {
             out.push_str("import type { CSSProperties, ReactNode } from \"react\";\n");
+        }
+        if plays || scenes || glass {
+            out.push_str("import { useEffect as useSheetEffect, useRef as useSheetRef } from \"react\";\n");
+        }
+        if scenes {
+            out.push_str("import { mountSheetScenes } from \"./sheet-assets/render-scenes.mjs\";\n");
+        }
+        if plays {
+            out.push_str(crate::interactions::RUNTIME);
+        }
+        if glass {
+            out.push_str(crate::glass::WEB_RUNTIME);
         }
         out.push('\n');
         if !css.trim().is_empty() {
@@ -434,9 +486,26 @@ impl Document {
             out.push('\n');
         }
         let style_tag = if css.trim().is_empty() { String::new() } else { "      <style>{css}</style>\n".into() };
-        out.push_str(&format!("export default function {main}() {{\n  return (\n    <>\n{style_tag}"));
+        out.push_str(&format!("export default function {main}() {{\n"));
+        if plays || scenes || glass {
+            let target = if lang == Lang::Tsx { "<HTMLDivElement>" } else { "" };
+            out.push_str(&format!("  const prototype = useSheetRef{target}(null);\n"));
+            if plays {
+                out.push_str("  useSheetEffect(() => {\n    const node = prototype.current;\n    if (node) return mountSheetPrototype(selector => node.querySelectorAll(selector), node);\n  }, []);\n");
+            }
+            if scenes {
+                out.push_str("  useSheetEffect(() => {\n    const node = prototype.current;\n    if (node) return mountSheetScenes(node);\n  }, []);\n");
+            }
+            if glass {
+                out.push_str("  useSheetEffect(() => {\n    const node = prototype.current;\n    if (node) return mountSheetGlass(node);\n  }, []);\n");
+            }
+        }
+        out.push_str(&format!("  return (\n    <>\n{style_tag}"));
         if wrap {
-            out.push_str(&format!("      <div {CANVAS_ATTRIBUTE} style={{{{ position: \"relative\" }}}}>\n"));
+            let props = if (plays || scenes || glass) && roots.len() == 1 { "ref={prototype} style={{ display: \"contents\" }}" }
+                else if plays || scenes || glass { "ref={prototype} style={{ position: \"relative\" }}" }
+                else { "style={{ position: \"relative\" }}" };
+            out.push_str(&format!("      <div {CANVAS_ATTRIBUTE} {props}>\n"));
             out.push_str(&page);
             out.push_str("      </div>\n");
         } else {

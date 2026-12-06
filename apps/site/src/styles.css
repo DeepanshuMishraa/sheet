@@ -2471,3 +2471,88 @@ h3 {
 .card {
   overflow: hidden;
 }
+
+
+.feature-guide {
+  width: min(100% - 3rem, 46rem);
+  margin: 0 auto;
+  padding: clamp(3rem, 9vw, 7rem) 0;
+}
+
+.feature-guide h1 {
+  margin: 0;
+  max-width: 18ch;
+  font-size: clamp(2rem, 5.5vw, 4rem);
+  font-weight: 600;
+  line-height: 1.08;
+  letter-spacing: -0.05em;
+}
+
+.feature-guide .lede {
+  margin: 1.25rem 0 2.5rem;
+}
+
+.guide-steps {
+  padding-left: 1.5rem;
+  margin: 0 0 2rem;
+}
+
+.guide-steps li {
+  border-top: 1px solid var(--line);
+  padding: 1rem 0;
+}
+
+.guide-steps h2 {
+  margin: 0 0 0.35rem;
+  font-size: 1rem;
+}
+
+.guide-steps p {
+  margin: 0;
+}
+
+.feature-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.25rem;
+  margin-top: 1.25rem;
+}
+
+.feature-links a {
+  text-decoration: underline;
+  text-underline-offset: 0.22em;
+}
+
+.feature-guide .feature-links {
+  margin-top: 2rem;
+}
+
+.guide-nav nav {
+  display: flex;
+  position: static;
+  flex-direction: row;
+  align-items: center;
+  gap: clamp(0.5rem, 2vw, 1.5rem);
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.feature-demo {
+  margin: 0 0 2.5rem;
+}
+
+.feature-demo video {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: var(--frame);
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+}
+
+.feature-demo figcaption {
+  margin-top: 0.75rem;
+  color: var(--muted-foreground);
+  font-size: 0.8125rem;
+}

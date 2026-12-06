@@ -180,10 +180,12 @@ pub struct Editor {
     /// A version whose Restore was pressed once; the second press restores.
     pub confirm_restore: Option<String>,
     pub comments: Vec<sheet_db::Comment>,
+    pub comment_ui: crate::comments::ReviewUi,
     pub comment_draft: TextEdit,
     pub show_resolved: bool,
     pub export_format: ExportFormat,
     pub export_scale: f32,
+    pub figma_report: Option<crate::figma_import::Report>,
     /// Export the selection alone (else the page).
     pub export_selection: bool,
     /// HTML, TSX and JSX exports use Tailwind classes instead of inline styles.
@@ -192,7 +194,7 @@ pub struct Editor {
     pub canvas_text: Option<CanvasText>,
     /// What the shader player was last told (layout version, gallery open, each box's scale and
     /// stillness); `sync_shaders` skips repeats. `None` makes the next call send it again.
-    pub shader_plan: Option<(u64, bool, Vec<(f32, bool)>)>,
+    pub shader_plan: Option<(u64, bool, Vec<(f32, bool)>, Vec<(sheet_3d::Params, (f32, f32))>)>,
     /// Bumped on every full layout; the canvas memoizes each top-level frame on it.
     pub canvas_gen: u64,
     /// During a live resize or restyle: the press-time layout that previews splice one
@@ -202,6 +204,10 @@ pub struct Editor {
     pub live_gen: u64,
     /// The page's shader boxes (id, page rect, shader, params) for a layout version.
     pub shader_boxes: (u64, Vec<(NodeId, [f32; 4], &'static sheet_shaders::Shader, sheet_shaders::Params)>),
+    scene_boxes: Vec<(NodeId, [f32; 4], sheet_3d::Asset)>,
+    prototype_scene: Option<(NodeId, std::time::Instant)>,
+    play_scene_orbits: BTreeMap<NodeId, [f32; 2]>,
+    dragging_scene: Option<NodeId>,
     pub review: Option<Review>,
     /// Where a dragged layer would land: the row under the pointer and the zone, or `None` with
     /// the pointer past the last row (the page's top level).
@@ -272,6 +278,7 @@ pub struct Editor {
     pub scrub: Option<(String, f32)>,
     /// The selection's motion playing on the canvas, previewed each frame and never saved.
     pub playing: Option<crate::playback::Playback>,
+    pub(crate) prototype: Option<Box<crate::prototype::Prototype>>,
     pub(crate) motion_frame: Option<(Rc<Document>, Rc<StyledTree>, Rc<Layout>)>,
     motion_sample: Option<BTreeMap<String, Option<String>>>,
     pub(crate) motion_root: Option<NodeId>,
@@ -470,6 +477,7 @@ pub enum Tool {
     Pen,
     /// Click to place a text layer and type into it.
     Text,
+    Comment,
 }
 
 /// A gallery tile's size in px.
@@ -539,6 +547,7 @@ pub struct AssetItem {
     pub id: String,
     pub name: String,
     pub size: i64,
+    pub media_type: String,
 }
 
 impl AssetItem {
@@ -619,10 +628,12 @@ impl Editor {
             version_name: TextEdit::new(""),
             confirm_restore: None,
             comments: Vec::new(),
+            comment_ui: crate::comments::ReviewUi::default(),
             comment_draft: TextEdit::new(""),
             show_resolved: false,
             export_format: ExportFormat::Png,
             export_scale: 2.0,
+            figma_report: None,
             export_selection: false,
             export_tailwind: false,
             canvas_text: None,
@@ -632,6 +643,10 @@ impl Editor {
             live_root: None,
             live_gen: 0,
             shader_boxes: (0, Vec::new()),
+            scene_boxes: Vec::new(),
+            prototype_scene: None,
+            play_scene_orbits: BTreeMap::new(),
+            dragging_scene: None,
             review: None,
             layer_drop: None,
             page_edit: None,
@@ -668,6 +683,7 @@ impl Editor {
             css_open: false,
             scrub: None,
             playing: None,
+            prototype: None,
             motion_frame: None,
             motion_sample: None,
             motion_root: None,
@@ -708,24 +724,64 @@ impl Editor {
         // The shader boxes change only with the layout; the camera moves far more often.
         if self.shader_boxes.0 != self.version {
             let mut boxes = Vec::new();
+            self.scene_boxes.clear();
             for b in self.layout.boxes.iter().filter(|b| !b.anonymous) {
                 let Some(id) = self.styled.nodes[b.styled].node_id() else { continue };
                 if let Some((shader, params)) = sheet_shaders::info(self.doc.nodes.get(id)) {
                     boxes.push((id.to_owned(), b.rect, shader, params));
+                } else if let Some(asset) = sheet_3d::Asset::of(self.doc.nodes.get(id)) {
+                    self.scene_boxes.push((id.to_owned(), b.rect, asset));
                 }
             }
             self.shader_boxes = (self.version, boxes);
         }
+        let on_screen = |[x, y, w, h]: [f32; 4]| {
+            view.is_none_or(|[x0, y0, x1, y1]| x + w >= x0 && x <= x1 && y + h >= y0 && y <= y1)
+        };
+        let source = self.images.asset_source();
+        let preview = self.prototype.as_ref().and_then(|play| play.render.as_ref()).or(self.motion_frame.as_ref());
+        let (scene_styles, scene_layout) = preview.map_or((&*self.styled, &*self.layout), |(_, styled, layout)| (&**styled, &**layout));
+        let mut scenes: Vec<_> = self.scene_boxes.iter().filter_map(|(id, rect, asset)| {
+            let rect = scene_layout.by_node.get(id).map_or(*rect, |&i| scene_layout.boxes[i].rect);
+            if view.is_none() || !on_screen(rect) {
+                return None;
+            }
+            let mut asset = asset.clone();
+            if let Some(&i) = scene_styles.by_id.get(id) {
+                asset.apply_camera_css(scene_styles.nodes[i].style.scene_camera);
+            }
+            if let Some(&orbit) = self.play_scene_orbits.get(id) {
+                asset.params.camera.orbit = orbit;
+                asset.params.autorotate = 0.0;
+            }
+            if asset.kind == sheet_3d::Kind::Splat
+                && (self.dragging_scene.as_ref() == Some(id) || asset.params.autorotate != 0.0)
+            {
+                asset.params.point_budget = asset.params.point_budget.min(350_000);
+            }
+            let animation = self.prototype_scene.as_ref().and_then(|(frame, started)| {
+                (asset.kind == sheet_3d::Kind::Model && crate::prototype::frame_for(&self.doc, id).as_deref() == Some(frame.as_str())).then_some(*started)
+            });
+            Some(sheet_shaders::SceneJob {
+                key: id.clone(), asset, source: source.clone(), size: (rect[2], rect[3]),
+                scale: zoom_scale, still: false,
+                animation,
+            })
+        }).collect();
         let mut jobs = Vec::new();
         for (id, [x, y, w, h], shader, params) in &self.shader_boxes.1 {
-            let on_screen = view.is_none_or(|[x0, y0, x1, y1]| x + w >= x0 && *x <= x1 && y + h >= y0 && *y <= y1);
-            jobs.push(sheet_shaders::Job { key: id.clone(), shader, params: params.clone(), size: (*w, *h), scale: zoom_scale, still: !on_screen });
+            jobs.push(sheet_shaders::Job { key: id.clone(), shader, params: params.clone(), size: (*w, *h), scale: zoom_scale, still: !on_screen([*x, *y, *w, *h]) });
         }
-        let moving: f32 = jobs.iter().filter(|j| !j.still).map(|j| j.size.0 * j.size.1 * j.scale * j.scale).sum();
+        let moving: f32 = jobs.iter().map(|j| (j.size, j.scale, j.still))
+            .chain(scenes.iter().filter(|j| j.asset.params.autorotate != 0.0 || j.animation.is_some()).map(|j| (j.size, j.scale, j.still)))
+            .filter(|(_, _, still)| !still).map(|((w, h), scale, _)| w * h * scale * scale).sum();
         if moving > MOVING_BUDGET {
             // Snap the shared factor to eighths so small layout changes don't redraw everything.
             let factor = ((MOVING_BUDGET / moving).sqrt() * 8.0).floor().max(1.0) / 8.0;
             for j in jobs.iter_mut().filter(|j| !j.still) {
+                j.scale = (j.scale * factor).max(0.25);
+            }
+            for j in scenes.iter_mut().filter(|j| !j.still) {
                 j.scale = (j.scale * factor).max(0.25);
             }
         }
@@ -735,12 +791,48 @@ impl Editor {
             }
         }
         // Keys, sizes and params follow the layout version; the camera only moves scale and still.
-        let plan = (self.version, self.left == LeftTab::Shaders, jobs.iter().map(|j| (j.scale, j.still)).collect());
+        let plan = (self.version, self.left == LeftTab::Shaders,
+            jobs.iter().map(|j| (j.scale, j.still)).chain(scenes.iter().map(|j| (j.scale, j.still))).collect(),
+            scenes.iter().map(|j| (j.asset.params.clone(), j.size)).collect());
         if self.shader_plan.as_ref() == Some(&plan) {
             return;
         }
         self.shader_plan = Some(plan);
-        self.shader_frames = sheet_render::Frames(self.player.set_jobs(jobs));
+        self.shader_frames = sheet_render::Frames(self.player.set_live_jobs(jobs, scenes));
+    }
+
+    pub(crate) fn sync_preview_scenes(&mut self) {
+        if !self.scene_boxes.is_empty() {
+            self.sync_shaders();
+        }
+    }
+
+    pub(crate) fn set_play_scene_orbit(&mut self, id: &str, orbit: [f32; 2]) {
+        self.play_scene_orbits.insert(id.to_owned(), orbit);
+        self.dragging_scene = Some(id.to_owned());
+        self.shader_plan = None;
+        self.sync_shaders();
+    }
+
+    pub(crate) fn finish_play_scene_orbit(&mut self) {
+        if self.dragging_scene.take().is_some() {
+            self.sync_shaders();
+        }
+    }
+
+    pub(crate) fn play_scene_clips(&mut self, frame: Option<NodeId>) {
+        self.prototype_scene = frame.map(|id| (id, std::time::Instant::now()));
+        self.shader_plan = None;
+        self.sync_shaders();
+    }
+
+    pub(crate) fn reset_play_scene_orbits(&mut self) {
+        self.dragging_scene = None;
+        if !self.play_scene_orbits.is_empty() {
+            self.play_scene_orbits.clear();
+            self.shader_plan = None;
+            self.sync_shaders();
+        }
     }
 
     pub fn set_left(&mut self, tab: LeftTab) {
@@ -849,23 +941,16 @@ impl Editor {
 
     pub fn refresh_comments(&mut self, db: &Db) {
         match db.comments(&self.design.id) {
-            Ok(c) => self.comments = c,
+            Ok(c) => {
+                self.comments = c;
+                self.remember_comment_positions(db);
+            }
             Err(e) => self.status = Some(e.to_string()),
         }
     }
 
-    /// Pins the draft comment to the selected layer.
     pub fn add_comment(&mut self, db: &Db) {
-        let Some(id) = self.selected.clone() else {
-            self.status = Some("Select a layer to comment on it.".into());
-            return;
-        };
-        let label = self.doc.layer_name(&id);
-        match db.create_comment(&self.design.id, &id, &label, &self.comment_draft.text) {
-            Ok(_) => self.comment_draft = TextEdit::new(""),
-            Err(e) => self.status = Some(e.to_string()),
-        }
-        self.refresh_comments(db);
+        self.save_comment(db, false);
     }
 
     pub fn resolve_comment(&mut self, db: &Db, id: &str, resolved: bool) {
@@ -908,33 +993,57 @@ impl Editor {
 
     pub fn refresh_assets(&mut self, db: &Db) {
         match db.assets() {
-            Ok(list) => self.assets = list.into_iter().map(|(id, name, _, size)| AssetItem { id, name, size }).collect(),
+            Ok(list) => self.assets = list.into_iter().map(|(id, name, media_type, size)| AssetItem { id, name, size, media_type }).collect(),
             Err(e) => self.status = Some(e.to_string()),
         }
     }
 
-    /// Uploads image files as assets. A file that is not an image or is too large is skipped
-    /// and named in the status line; the others still upload.
+    /// Adds files to the asset library and places 3D files on the canvas.
     pub fn upload_assets(&mut self, db: &Db, paths: &[std::path::PathBuf]) {
         let mut problems = Vec::new();
         for path in paths {
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
-            let media = match path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).as_deref() {
-                Some("png") => "image/png",
-                Some("jpg" | "jpeg") => "image/jpeg",
-                Some("gif") => "image/gif",
-                Some("webp") => "image/webp",
-                _ => {
-                    problems.push(format!("{name} is not a PNG, JPG, GIF or WebP image"));
-                    continue;
-                }
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Asset".into());
+            let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            let media = match ext.as_str() {
+                "png" => "image/png",
+                "jpg" | "jpeg" => "image/jpeg",
+                "gif" => "image/gif",
+                "webp" => "image/webp",
+                ext => match sheet_3d::Kind::media_type(ext) {
+                    Some(media) => media,
+                    None => {
+                        problems.push(format!("{name} has an unsupported file type"));
+                        continue;
+                    }
+                },
             };
-            match std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| db.create_asset(&name, media, &bytes).map_err(|e| e.to_string())) {
+            let kind = sheet_3d::Kind::from_media(media);
+            let result = (|| -> Result<AssetItem, String> {
+                use std::io::Read;
+                let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+                if file.metadata().map_err(|e| e.to_string())?.len() > Db::MAX_ASSET_BYTES as u64 {
+                    return Err(format!("{name} exceeds the 1 GiB file limit"));
+                }
+                let mut bytes = Vec::new();
+                file.take(Db::MAX_ASSET_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                if bytes.len() > Db::MAX_ASSET_BYTES {
+                    return Err(format!("{name} exceeds the 1 GiB file limit"));
+                }
+                if let Some(kind) = kind {
+                    sheet_3d::Scene::read(kind, &bytes)?;
+                }
+                let id = db.create_asset(&name, media, &bytes).map_err(|e| e.to_string())?;
+                Ok(AssetItem { id, name: name.clone(), size: bytes.len() as i64, media_type: media.into() })
+            })();
+            match result {
+                Ok(item) if kind.is_some() => self.insert_asset(db, &item),
                 Ok(_) => {}
                 Err(e) => problems.push(e),
             }
         }
-        self.status = if problems.is_empty() { None } else { Some(format!("Some files were not uploaded: {}.", problems.join("; "))) };
+        if !problems.is_empty() {
+            self.status = Some(problems.join(" · "));
+        }
         self.refresh_assets(db);
     }
 
@@ -950,17 +1059,42 @@ impl Editor {
     pub fn insert_asset(&mut self, db: &Db, asset: &AssetItem) {
         let (parent, x, y) = self.place_insert(240.0, 160.0);
         let mut attributes = BTreeMap::new();
-        attributes.insert("src".to_owned(), asset.src());
-        attributes.insert("alt".to_owned(), asset.name.clone());
+        let kind = sheet_3d::Kind::from_media(&asset.media_type);
+        if kind.is_none() {
+            attributes.insert("src".to_owned(), asset.src());
+            attributes.insert("alt".to_owned(), asset.name.clone());
+        } else {
+            attributes.insert("data-name".into(), asset.name.clone());
+        }
         let mut styles = BTreeMap::new();
         for (k, v) in [("position", "absolute".to_owned()), ("left", fmt_px(x as f32)), ("top", fmt_px(y as f32)), ("width", "240px".to_owned()), ("height", "160px".to_owned()), ("object-fit", "cover".to_owned())] {
             styles.insert(k.to_owned(), v);
         }
         let id = sheet_model::new_id("element");
-        let node = Node::Element(sheet_model::ElementNode { id: id.clone(), parent_id: parent.clone(), order: self.doc.next_order(parent.as_deref()), namespace: sheet_model::Namespace::Html, tag: "img".into(), attributes, styles });
-        self.transact(db, Transaction::new("Insert image", vec![Operation::NodeInsert { node }]));
+        let mut element = sheet_model::ElementNode { id: id.clone(), parent_id: parent.clone(), order: self.doc.next_order(parent.as_deref()), namespace: sheet_model::Namespace::Html, tag: if kind.is_some() { "div" } else { "img" }.into(), attributes, styles };
+        if let Some(kind) = kind {
+            sheet_3d::Asset { id: asset.id.clone(), kind, params: Default::default() }.write(&mut element);
+        }
+        self.transact(db, Transaction::new(if kind.is_some() { "Insert 3D asset" } else { "Insert image" }, vec![Operation::NodeInsert { node: Node::Element(element) }]));
         self.select(Some(id));
         self.set_left(LeftTab::Layers);
+    }
+
+    pub fn edit_scene(&mut self, db: &Db, id: &str, edit: impl FnOnce(&mut sheet_3d::Params)) {
+        let Some(asset) = sheet_3d::Asset::of(self.doc.nodes.get(id)) else { return };
+        let mut params = asset.params.clone();
+        edit(&mut params);
+        let params = params.bound();
+        if params == asset.params {
+            return;
+        }
+        let Ok(value) = serde_json::to_string(&params) else { return };
+        let patch = NodePatch::Element {
+            tag: None,
+            attributes: BTreeMap::from([(sheet_3d::PARAMS.into(), Some(value))]),
+            styles: BTreeMap::new(),
+        };
+        self.transact(db, Transaction::new("Edit 3D scene", vec![Operation::NodePatch { id: id.into(), patch }]));
     }
 
     /// A shader from the gallery: top level and free-positioned, placed like a frame.
@@ -1099,6 +1233,7 @@ impl Editor {
     }
 
     pub fn set_page(&mut self, page: PageId) {
+        self.stop_prototype();
         self.page = page;
         self.selected = None;
         self.sync_stage_fields();
@@ -1133,7 +1268,12 @@ impl Editor {
         if vw <= 0.0 || vh <= 0.0 {
             return;
         }
-        let bounds = sheet_render::content_bounds(&self.layout).unwrap_or([0.0, 0.0, self.layout.size.0, self.layout.size.1]);
+        let open_page_content = self.page.as_ref()
+            .filter(|_| !self.doc.is_bounded_page(&self.page))
+            .and_then(|page| self.layout.by_node.get(page).copied())
+            .and_then(|root| sheet_render::paint::content_bounds_in(&self.layout, root));
+        let bounds = open_page_content.or_else(|| sheet_render::content_bounds(&self.layout))
+            .unwrap_or([0.0, 0.0, self.layout.size.0, self.layout.size.1]);
         let margin = 64.0;
         let zoom = ((vw - margin * 2.0) / bounds[2].max(1.0)).min((vh - margin * 2.0) / bounds[3].max(1.0)).clamp(MIN_ZOOM, 1.0);
         let pan = [(vw - bounds[2] * zoom) / 2.0 - bounds[0] * zoom, (vh - bounds[3] * zoom) / 2.0 - bounds[1] * zoom];
@@ -1142,7 +1282,8 @@ impl Editor {
     }
 
     pub fn displayed_rect(&self, id: &str) -> Option<[f32; 4]> {
-        let Some((_, styled, layout)) = &self.motion_frame else {
+        let preview = self.prototype.as_ref().and_then(|play| play.render.as_ref()).or(self.motion_frame.as_ref());
+        let Some((_, styled, layout)) = preview else {
             return self.layout.by_node.get(id).map(|&i| self.layout.boxes[i].rect);
         };
         let [x, y, w, h] = layout.boxes[*layout.by_node.get(id)?].rect;
@@ -1168,6 +1309,12 @@ impl Editor {
 
     /// The topmost document node drawn at page point `p`.
     pub fn hit(&self, p: [f32; 2]) -> Option<NodeId> {
+        let preview = self.motion_frame.as_ref();
+        let (styled, layout) = preview.map_or((&self.styled, &self.layout), |(_, styled, layout)| (styled, layout));
+        Self::hit_layout(styled, layout, 0, p, preview.is_some())
+    }
+
+    pub(crate) fn hit_layout(styled: &StyledTree, layout: &Layout, root: usize, p: [f32; 2], preview: bool) -> Option<NodeId> {
         fn walk(l: &Layout, st: &StyledTree, i: usize, p: [f32; 2], preview: bool) -> Option<usize> {
             let b = &l.boxes[i];
             let [x, y, w, h] = b.rect;
@@ -1190,9 +1337,7 @@ impl Editor {
                 .find_map(|child| walk(l, st, child, p, preview))
                 .or_else(|| (inside && !b.anonymous && i != 0).then_some(i))
         }
-        let preview = self.motion_frame.as_ref();
-        let (styled, layout) = preview.map_or((&self.styled, &self.layout), |(_, styled, layout)| (styled, layout));
-        let b = &layout.boxes[walk(layout, styled, 0, p, preview.is_some())?];
+        let b = &layout.boxes[walk(layout, styled, root, p, preview)?];
         styled.nodes[b.styled].node_id().map(str::to_owned)
     }
 
@@ -1710,8 +1855,11 @@ impl Editor {
 
     fn clear_motion_frame(&mut self) {
         self.motion_sample = None;
-        if self.motion_frame.take().is_some() && self.motion_root.is_none() {
-            self.canvas_gen += 1;
+        if self.motion_frame.take().is_some() {
+            if self.motion_root.is_none() {
+                self.canvas_gen += 1;
+            }
+            self.sync_preview_scenes();
         }
         self.motion_root = None;
     }
@@ -1767,6 +1915,7 @@ impl Editor {
         };
         self.motion_sample = Some(styles);
         self.motion_frame = Some((doc, Rc::new(styled), Rc::new(layout)));
+        self.sync_preview_scenes();
         true
     }
 
@@ -1844,13 +1993,7 @@ impl Editor {
             };
             match applied {
                 Ok(sheet_db::Applied::Applied { revision, document, inverse, .. }) => {
-                    match &mut self.branch {
-                        Some(b) => b.revision = revision,
-                        None => self.design.revision = revision,
-                    }
-                    self.doc = Rc::new(document);
-                    self.status = None;
-                    self.relayout();
+                    self.accept_commit(db, revision, document);
                     return Some(inverse);
                 }
                 Ok(sheet_db::Applied::Duplicate { .. }) => {
@@ -1872,12 +2015,27 @@ impl Editor {
 
     pub fn transact(&mut self, db: &Db, tx: Transaction) {
         if let Some(inverse) = self.commit(db, &tx) {
-            self.undo.push(inverse);
-            if self.undo.len() > 200 {
-                self.undo.remove(0);
-            }
-            self.redo.clear();
+            self.record_undo(inverse);
         }
+    }
+
+    pub(crate) fn accept_commit(&mut self, db: &Db, revision: i64, document: Document) {
+        match &mut self.branch {
+            Some(branch) => branch.revision = revision,
+            None => self.design.revision = revision,
+        }
+        self.doc = Rc::new(document);
+        self.status = None;
+        self.relayout();
+        self.remember_comment_positions(db);
+    }
+
+    pub(crate) fn record_undo(&mut self, inverse: Transaction) {
+        self.undo.push(inverse);
+        if self.undo.len() > 200 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
     }
 
     fn replay(&mut self, db: &Db, undo: bool) {
@@ -1933,6 +2091,7 @@ impl Editor {
 
     /// Opens Main (`None`) or a branch for editing. History restarts: undo is per target.
     pub fn switch_branch(&mut self, db: &Db, id: Option<&str>) {
+        self.stop_prototype();
         let loaded = match id {
             Some(id) => db.draft(&self.design.id, id).map(|(d, _, doc)| (Some(d), doc)),
             None => db.get(&self.design.id).map(|rec| {
@@ -2879,6 +3038,7 @@ impl Editor {
             match &mut n {
                 Node::Element(e) => {
                     e.id = fresh[e.id.as_str()].clone();
+                    sheet_model::interactions::remap_element(e, |target| fresh.get(target).cloned());
                     e.parent_id = new_parent;
                     if is_root {
                         e.order = order;
@@ -4761,6 +4921,29 @@ mod tests {
         ed.layout_document();
         assert_eq!(ed.playing.as_ref().map(|play| play.start), Some(0.0));
         assert!(ed.step_motion(0.5));
+    }
+
+    #[test]
+    fn motion_camera_keyframes_update_the_3d_player_without_saving() {
+        let (db, mut ed) = editor();
+        ed.viewport = [0.0, 0.0, 640.0, 480.0];
+        assert!(ed.paste_code(&db, r#"<style>
+          .view{--3d-base:10;--3d-orbit-x:var(--3d-base);animation:orbit 1s linear}
+          @keyframes orbit{to{--3d-orbit-x:90;--3d-distance:5.5}}
+        </style><div class="view" data-3d="model" data-3d-src="asset:fixture"
+          style="position:absolute;width:120px;height:100px"></div>"#, false));
+        let before = ed.revision();
+        let camera = |ed: &Editor| ed.shader_plan.as_ref().expect("surface jobs").3[0].0.camera;
+        assert_eq!(camera(&ed).orbit[0], 10.0);
+        ed.play_motion(0.0);
+        assert!(ed.step_motion(0.5));
+        assert_eq!(camera(&ed).orbit[0], 50.0);
+        assert_eq!(camera(&ed).distance, 4.5);
+        ed.stop_motion();
+        assert_eq!(camera(&ed).orbit[0], 10.0);
+        assert_eq!(ed.revision(), before);
+        ed.set_camera([-2000.0, -2000.0], 1.0);
+        assert!(ed.shader_plan.as_ref().expect("offscreen plan").3.is_empty());
     }
 
     #[test]

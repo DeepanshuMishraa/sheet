@@ -73,13 +73,33 @@ pub struct Activity {
     pub working: bool,
 }
 
+/// Transient playback state from the focused editor.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayState {
+    pub design_id: String,
+    pub draft_id: Option<String>,
+    pub frame_id: String,
+    pub hovered_node_id: Option<String>,
+    pub focused_node_id: Option<String>,
+}
+
 /// Shared between the server threads and the editor.
 #[derive(Clone, Default)]
 pub struct Presence {
     inner: Arc<Mutex<HashMap<String, Vec<Activity>>>>,
+    play: Arc<Mutex<Option<PlayState>>>,
 }
 
 impl Presence {
+    pub fn publish_play(&self, state: Option<PlayState>) {
+        *self.play.lock().unwrap_or_else(|poison| poison.into_inner()) = state;
+    }
+
+    pub fn play(&self) -> Option<PlayState> {
+        self.play.lock().unwrap_or_else(|poison| poison.into_inner()).clone()
+    }
+
     fn with<R>(&self, f: impl FnOnce(&mut HashMap<String, Vec<Activity>>) -> R) -> R {
         let mut guard = match self.inner.lock() {
             Ok(g) => g,

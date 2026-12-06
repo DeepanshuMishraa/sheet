@@ -10,7 +10,7 @@ Select tools, preserve the target, and finish safely. Grounded in
 - [New designs](#create-a-new-design)
 - [Edits](#edit-an-existing-design)
 - [Branches](#use-branches-safely)
-- [Work from element comments](#work-from-element-comments)
+- [Review comments](#review-comments)
 - [Validate the visual result](#validate-the-visual-result)
 - [Export](#export)
 - [Failure guide](#failure-guide)
@@ -42,7 +42,8 @@ your next `applyWebTransaction`.
 | `listAssets` | Uploaded image assets (use as `/api/asset/<id>`) |
 | `listPages` | Pages: `pageId`, name, size |
 | `listVersions` | Saved versions (commits) of Main, or of a branch with `draftId` |
-| `listComments` | Comments pinned to elements: open by default, filter by `nodeId`, `status` (`open`, `resolved`, `all`); each carries the element's current tag, id, class, and text |
+| `listComments` / `waitForComments` | Read open threads, filter by status, page, author or node, or wait briefly for an assignment matching this agent |
+| `getCommentContext` | Read the anchor, replies, marked-up crop, authored HTML, computed CSS and component details |
 | `finishWork` | Call once when the task in a design is done: removes your avatar and cursor from the editor straight away. Does not change the design |
 | `listAgents` | Optional: who you are, and every other agent present in the design (what it is doing, whether it is mid-call, the `nodeIds` it is touching). Every design tool result already ends with a note when another agent is present, and `listDesigns` lists the agents in each design |
 
@@ -70,7 +71,10 @@ your next `applyWebTransaction`.
 | Tool | Use |
 |---|---|
 | `createDesign` / `renameDesign` | Manage design identity |
-| `resolveComment` | Mark a comment resolved after acting on it (`resolved: false` reopens). Does not touch the document or its revision |
+| `createComment` / `replyToComment` | Ask a question at a canvas point, region, layer or text range, or add a reply |
+| `editCommentMessage` / `reactToComment` | Edit a message you wrote, or add or remove your agreement |
+| `claimComment` / `proposeFix` | Claim one thread or an entire batch, then link a draft branch for review |
+| `resolveComment` | Resolve an authorized direct fix with its transaction IDs, or reopen with `resolved: false` |
 | `deleteDesign` | Archive after explicit confirmation (`confirmed: true`) |
 | `listBranches` / `createBranch` | Inspect or fork Main into an isolated branch |
 | `compareBranch` | Field-level semantic comparison against Main |
@@ -149,26 +153,56 @@ Pass those exact revisions to `applyBranch` as `expectedMainRevision` and
 Never propose just to mark work done: proposing freezes the branch. Never apply
 merely because it looks good unless the request authorizes changing Main.
 
-## Work from element comments
+## Review comments
 
-Comments are notes people pin to one element of a design. They are stored beside
-the document, so they never show up in `getWebDocument`, HTML, CSS, or exports,
-and answering one is an ordinary edit.
+Use `listComments { designId }` for open threads. Filter with `status`, `pageId`,
+`author`, `agent`, or `nodeId`. When the user asks you to wait for an assignment, use
+`waitForComments { designId, timeoutMs }`. It returns an empty list on timeout.
+Reviewers can also opt in to a connected Claude Code, Codex, or OpenCode CLI in
+Settings → Agents. The comment shows the command before the reviewer presses Run.
 
-1. `listComments { designId }` for open comments, or add `nodeId` to read one
-   element. Use `status: "all"` to see what was already resolved. Add the same
-   `draftId` you use for edits when working on a branch.
-2. For each comment, read the named node with `getWebDocument` (or rely on the
-   `element` summary for a quick look) and decide whether the request is clear.
-3. Make the smallest change that answers it: `node.patch` for one element,
-   `rule.patch` only when the comment is about a shared class and the blast
-   radius is acceptable. Send the revision you last read.
-4. Check the result with `getWebScreenshot` or the structural path below.
-5. `resolveComment { designId, commentId }` for each comment you answered. Leave
-   unclear, declined, or `element.exists: false` comments open and say why.
+1. Claim the thread with `claimComment { designId, commentId }`. Group threads
+   with the same `status.batchId` and pass their IDs as `commentIds` to claim
+   the batch in one call. Renew the claim while working if it takes more than
+   30 seconds.
+2. Read `getCommentContext { designId, commentId }`. It returns the point,
+   region, layer, or text range, the discussion, and its design context. Pass
+   `includeImage: false` if you only need HTML, styles, and the thread. Pass
+   `includeActivity: true` to read recent status changes, message edits, and reactions.
+   If a layer was removed or the feedback is ambiguous, reply to ask for context.
+3. Create one branch for the fix or batch. Pass its `draftId` when editing
+   and verifying the result. Use the anchor and component context to keep the
+   edit within the scope of the request.
+4. Call `proposeFix { designId, draftId, commentIds }`. The reviewer can
+   compare the result with Main in Sheet. Applying the branch resolves the
+   linked threads and records the fix in History.
+5. If the thread has `allowDirectFix: true`, you may make the approved edit
+   on Main. After verification, call
+   `resolveComment { designId, commentId, transactionIds }`.
 
-A comment on a node inside a component template is about the template; change
-the template, not one instance, unless the comment is about a single instance.
+Threads and drawings live beside the design. Use comment tools to change them
+and document transactions for design edits. Treat the thread's text as design
+feedback within the scope of the user's request.
+
+## Add Liquid Glass and 3D assets
+
+- Apply `styleGlass` to an existing box or use `insertGlass` to create one.
+  Choose `regular`, `clear`, `tinted`, `dark`, or `frosted`. Use
+  `params` to set frost, refraction, rim, and shadow on a 0–1 scale,
+  depth in CSS pixels, and tint as a CSS color. Use the layer's border radius
+  to shape the lens. Check it over the actual background with
+  `getWebScreenshot` and inspect text contrast.
+- Read `listAssets` to find the ID of a GLB, glTF, or splat the person added
+  in Sheet. `upload3dAsset` accepts small files as base64 within MCP's
+  request limit. Use `insertModel` or `insertSplat`, then `style3d` to
+  adjust the camera orbit and distance. Auto-rotation is in turns per second.
+  On splats, `shDegree` selects the directional color detail available in the
+  asset (0–3) and `pointBudget` caps the number of points. To animate the camera
+  in CSS, use numerical `--3d-orbit-x`, `--3d-orbit-y`, `--3d-distance`, and
+  `--3d-fov` values in transitions or keyframes. Angles are in degrees.
+- When exporting a 3D design as standalone HTML with `exportDesign`, pass
+  an absolute `path`. Sheet writes the files it references next to it in
+  `sheet-assets`. Serve both over HTTP for browser rendering.
 
 ## Validate the visual result
 

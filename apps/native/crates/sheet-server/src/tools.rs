@@ -105,6 +105,16 @@ fn slug(name: &str) -> String {
 }
 
 pub(crate) fn design_images(db: &Db, doc: &Document) -> sheet_render::Images {
+    if let Some(path) = db.database_path().map(std::path::Path::to_path_buf) {
+        let ids: std::collections::HashSet<_> = sheet_render::asset_ids_in(doc).into_iter().collect();
+        return sheet_render::Images::new(std::sync::Arc::new(move |id| {
+            if ids.contains(id) {
+                Db::read_asset_at(&path, id).ok().flatten().map(|(_, bytes)| bytes)
+            } else {
+                None
+            }
+        }), false);
+    }
     // Snapshot the design's asset bytes while this connection is available.
     let assets: std::collections::HashMap<String, Vec<u8>> =
         sheet_render::asset_ids_in(doc).into_iter().filter_map(|id| db.asset_bytes(&id).ok().flatten().map(|(_, b)| (id, b))).collect();
@@ -447,6 +457,12 @@ impl Ctx<'_> {
                 Ok(json!({ "revision": revision, "css": document.to_css() }))
             }
             "applyWebTransaction" => self.apply_web_transaction(args),
+            "getPlayState" => {
+                let design = str_arg(args, "designId")?;
+                let state = self.presence.play().filter(|state| state.design_id == design);
+                Ok(json!({ "playing": state.is_some(), "state": state }))
+            }
+            "setInteractions" => self.set_interactions(args),
             "exportDesign" => {
                 let design = str_arg(args, "designId")?;
                 let format = str_arg(args, "format")?;
@@ -486,6 +502,12 @@ impl Ctx<'_> {
                     meta["height"] = json!(h);
                 }
                 if let Some(path) = target {
+                    let bytes = if matches!(format, "html" | "jsx" | "tsx") {
+                        sheet_render::web_assets::save_web_assets(db, &path, std::str::from_utf8(&bytes)?)?.into_bytes()
+                    } else {
+                        bytes
+                    };
+                    meta["bytes"] = json!(bytes.len());
                     std::fs::write(&path, &bytes).map_err(|e| ToolError(format!("Could not write the export to {} ({e}). The design is unchanged; pass a path in a folder you can write to.", path.display())))?;
                     meta["path"] = json!(path.display().to_string());
                     return Ok(meta);
@@ -609,39 +631,7 @@ impl Ctx<'_> {
                 }
                 Ok(result)
             }
-            "listComments" => {
-                let design = str_arg(args, "designId")?;
-                let status = opt_str(args, "status").unwrap_or("open");
-                let node = opt_str(args, "nodeId");
-                let rec = db.get(design)?;
-                let comments = db.comments(design)?;
-                Ok(Value::Array(
-                    comments
-                        .into_iter()
-                        .filter(|c| match status {
-                            "resolved" => c.resolved_at.is_some(),
-                            "all" => true,
-                            _ => c.resolved_at.is_none(),
-                        })
-                        .filter(|c| node.is_none_or(|n| n == c.node_id))
-                        .map(|c| {
-                            let exists = rec.document.nodes.contains_key(&c.node_id);
-                            json!({
-                                "id": c.id, "nodeId": c.node_id, "nodeLabel": c.node_label, "body": c.body, "author": c.author,
-                                "resolved": c.resolved_at.is_some(), "createdAt": iso(c.created_at), "nodeExists": exists,
-                                "html": if exists { Value::String(rec.document.node_html(&c.node_id)) } else { Value::Null },
-                            })
-                        })
-                        .collect(),
-                ))
-            }
-            "resolveComment" => {
-                let design = str_arg(args, "designId")?;
-                let comment = str_arg(args, "commentId")?;
-                let resolved = args.get("resolved").and_then(Value::as_bool).unwrap_or(true);
-                db.set_comment_resolved(design, comment, resolved)?;
-                Ok(json!({ "commentId": comment, "resolved": resolved }))
-            }
+            "listComments" | "waitForComments" | "getCommentContext" | "createComment" | "replyToComment" | "editCommentMessage" | "reactToComment" | "claimComment" | "proposeFix" | "resolveComment" => self.comments_tool(name, args),
             "listAgents" => {
                 let design = str_arg(args, "designId")?;
                 let now = now_ms();
@@ -740,6 +730,8 @@ impl Ctx<'_> {
                 let (revision, changed) = apply_ops(db, design, draft, read_at, "Style icon", vec![op], &self.agent.name)?;
                 Ok(json!({ "applied": true, "revision": revision, "changedNodeIds": changed }))
             }
+            "insertGlass" | "styleGlass" | "upload3dAsset" | "insertModel" | "insertSplat" | "style3d" =>
+                crate::surface_tools::run(self, name, args),
             "listShaders" => Ok(Value::Array(
                 sheet_shaders::all().iter().map(|s| json!({ "name": s.name, "label": s.label, "description": s.description, "params": s.param_specs_json() })).collect(),
             )),
@@ -768,6 +760,23 @@ impl Ctx<'_> {
             "exportCode" => self.export_code(args),
             _ => Err(ToolError(format!("There is no tool called `{name}`; tools/list names every tool."))),
         }
+    }
+
+    fn set_interactions(&self, args: &Value) -> Out {
+        let design = str_arg(args, "designId")?;
+        let draft = opt_str(args, "draftId");
+        let node = str_arg(args, "nodeId")?;
+        let (doc, revision) = load(self.db, design, draft)?;
+        let interactions: Vec<sheet_model::interactions::Interaction> = serde_json::from_value(
+            args.get("interactions").cloned().unwrap_or(Value::Null),
+        ).map_err(|error| ToolError(format!("Invalid interactions. {error}")))?;
+        if doc.element(node).is_some() && doc.interactions(node) == interactions {
+            return Ok(json!({ "applied": false, "revision": revision, "interactions": interactions }));
+        }
+        let expected = args.get("expectedRevision").and_then(Value::as_i64).unwrap_or(revision);
+        let operation = Operation::InteractionSet { id: node.into(), interactions: interactions.clone() };
+        let (revision, changed) = apply_ops(self.db, design, draft, expected, "Set interactions", vec![operation], &self.agent.name)?;
+        Ok(json!({ "applied": true, "revision": revision, "changedNodeIds": changed, "interactions": interactions }))
     }
 
     fn apply_web_transaction(&self, args: &Value) -> Out {

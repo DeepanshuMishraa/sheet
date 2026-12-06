@@ -429,6 +429,37 @@ fn squash(s: &str) -> String {
     s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
 }
 
+fn remap_imported_interactions(nodes: &mut [Node], warnings: &mut Vec<String>) {
+    let play_ids: HashMap<_, _> = nodes.iter().filter_map(|node| {
+        let e = node.as_element()?;
+        Some((e.attributes.get(crate::interactions::ID_ATTRIBUTE)?.clone(), e.id.clone()))
+    }).collect();
+    for node in nodes {
+        let Node::Element(e) = node else { continue };
+        e.attributes.remove(crate::interactions::ID_ATTRIBUTE);
+        let Some(raw) = e.attributes.remove(crate::interactions::ATTRIBUTE) else { continue };
+        let Some(mut interactions) = crate::interactions::decode(&raw) else {
+            warnings.push("Invalid prototype interactions were skipped.".into());
+            continue;
+        };
+        interactions.retain_mut(|item| {
+            let Some(target) = item.action.target_mut() else { return true };
+            if let Some(id) = play_ids.get(target) {
+                target.clone_from(id);
+                true
+            } else {
+                warnings.push(format!("Interaction `{}` targets a layer outside this import.", item.id));
+                false
+            }
+        });
+        if !interactions.is_empty()
+            && let Ok(json) = serde_json::to_string(&interactions)
+        {
+            e.attributes.insert(crate::interactions::ATTRIBUTE.into(), json);
+        }
+    }
+}
+
 fn px(v: Option<&String>) -> Option<f64> {
     v.and_then(|v| v.trim().strip_suffix("px")).and_then(|n| n.trim().parse().ok())
 }
@@ -510,6 +541,8 @@ impl Builder<'_> {
             } else if key.to_ascii_lowercase().starts_with("on") {
                 self.warnings.push(format!("The {key} handler was left out: designs hold no scripts."));
             } else if key == "data-sheet-node" {
+            } else if key == "layer-name" {
+                a.entry(crate::NAME_ATTRIBUTE.into()).or_insert_with(|| v.clone());
             } else {
                 a.insert(key, v.clone());
             }
@@ -722,6 +755,7 @@ impl Document {
             return Err(format!("The component has more than {MAX_IMPORT_NODES} nodes; split it up. Nothing was imported."));
         }
         let mut nodes = b.nodes;
+        remap_imported_interactions(&mut nodes, &mut warnings);
         if b.tailwind
             && let Some(Node::Element(e)) = nodes.iter_mut().find(|n| n.id() == root)
         {
@@ -804,6 +838,7 @@ impl Document {
         }
         let node_count = b.nodes.len();
         let mut nodes = b.nodes;
+        remap_imported_interactions(&mut nodes, &mut warnings);
 
         // Top-level elements on a page are frames: placed side by side unless the markup
         // places them. A replacement keeps the replaced node's place.

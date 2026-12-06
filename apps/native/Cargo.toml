@@ -18,8 +18,10 @@ members = [
   "crates/sheet-layout",
   "crates/sheet-db",
   "crates/sheet-icons",
+  "crates/sheet-figma",
   "crates/sheet-render",
   "crates/sheet-shaders",
+  "crates/sheet-3d",
   "crates/sheet-server",
   "crates/sheet-setup",
   "apps/sheet",
@@ -36,8 +38,10 @@ sheet-css = { path = "crates/sheet-css" }
 sheet-layout = { path = "crates/sheet-layout" }
 sheet-db = { path = "crates/sheet-db" }
 sheet-icons = { path = "crates/sheet-icons" }
+sheet-figma = { path = "crates/sheet-figma" }
 sheet-render = { path = "crates/sheet-render" }
 sheet-shaders = { path = "crates/sheet-shaders" }
+sheet-3d = { path = "crates/sheet-3d" }
 sheet-server = { path = "crates/sheet-server" }
 sheet-setup = { path = "crates/sheet-setup" }
 

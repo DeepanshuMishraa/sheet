@@ -1,6 +1,9 @@
 //! One-way serialization: the authored DOM to HTML, the authored rules to CSS.
 
 use crate::{Condition, Document, Namespace, Node, StyleSheet};
+use crate::interactions;
+
+pub const SCENE_RUNTIME: &str = include_str!("scene_export.js");
 
 fn escape_text(s: &str, out: &mut String) {
     for c in s.chars() {
@@ -34,7 +37,7 @@ fn declarations(map: &std::collections::BTreeMap<String, String>) -> String {
 }
 
 impl Document {
-    fn write_node(&self, index: &crate::Index, id: &str, out: &mut String, include_node_ids: bool, tailwind: bool) {
+    fn write_node(&self, index: &crate::Index, id: &str, out: &mut String, include_node_ids: bool, tailwind: bool, play_ids: bool) {
         match self.nodes.get(id) {
             Some(Node::Text(t)) => escape_text(&t.text, out),
             Some(Node::Element(e)) => {
@@ -46,10 +49,14 @@ impl Document {
                     out.push('"');
                 }
                 let mut attributes = e.attributes.clone();
+                attributes.remove(interactions::ID_ATTRIBUTE);
+                if play_ids {
+                    attributes.insert(interactions::ID_ATTRIBUTE.into(), e.id.clone());
+                }
                 // Tailwind: styles as utilities beside the classes kept for variants.
                 if tailwind {
                     attributes.remove(crate::tailwind::MARK);
-                    let tw = crate::tailwind::classes(&e.styles);
+                    let tw = crate::tailwind::classes(&crate::glass::web_styles(&e.styles));
                     let class = [attributes.remove("class").unwrap_or_default(), tw].into_iter().filter(|c| !c.is_empty()).collect::<Vec<_>>().join(" ");
                     if !class.is_empty() {
                         attributes.insert("class".into(), class);
@@ -67,7 +74,7 @@ impl Document {
                 }
                 if !tailwind && !e.styles.is_empty() {
                     out.push_str(" style=\"");
-                    escape_attr(&declarations(&e.styles), out);
+                    escape_attr(&declarations(&crate::glass::web_styles(&e.styles)), out);
                     out.push('"');
                 }
                 out.push('>');
@@ -75,7 +82,7 @@ impl Document {
                     return;
                 }
                 for c in index.children(id) {
-                    self.write_node(index, c, out, include_node_ids, tailwind);
+                    self.write_node(index, c, out, include_node_ids, tailwind, play_ids);
                 }
                 out.push_str("</");
                 out.push_str(&e.tag);
@@ -98,8 +105,9 @@ impl Document {
     fn document_html(&self, include_node_ids: bool) -> String {
         let index = self.index();
         let mut out = String::new();
+        let play_ids = self.has_interactions();
         for root in self.ordered_roots() {
-            self.write_node(&index, &root, &mut out, include_node_ids, false);
+            self.write_node(&index, &root, &mut out, include_node_ids, false, play_ids);
         }
         out
     }
@@ -107,14 +115,14 @@ impl Document {
     /// One subtree's authored DOM.
     pub fn node_html(&self, id: &str) -> String {
         let mut out = String::new();
-        self.write_node(&self.index(), id, &mut out, true, false);
+        self.write_node(&self.index(), id, &mut out, true, false, self.has_interactions());
         out
     }
 
     /// One subtree's DOM as code to paste elsewhere: no `data-sheet-node` ids.
     pub fn portable_node_html(&self, id: &str) -> String {
         let mut out = String::new();
-        self.write_node(&self.index(), id, &mut out, false, false);
+        self.write_node(&self.index(), id, &mut out, false, false, self.has_interactions());
         out
     }
 
@@ -145,7 +153,27 @@ impl Document {
         self.page(true)
     }
 
+    pub fn has_interactions(&self) -> bool {
+        self.nodes.values().any(|node| node.as_element().is_some_and(|e| e.attributes.contains_key(interactions::ATTRIBUTE)))
+    }
+
+    pub(crate) fn has_glass(&self) -> bool {
+        self.nodes.values().any(|node| node.as_element().is_some_and(|e| e.styles.contains_key("--glass")))
+            || self.stylesheets.values().any(|sheet| sheet.rules.values().any(|r| r.declarations.contains_key("--glass")))
+    }
+
     fn page(&self, tailwind: bool) -> String {
+        self.html_page(tailwind, None)
+    }
+
+    /// An isolated browser preview supplies a nonce for its generated script.
+    pub fn preview_page(&self, nonce: &str, react_script: Option<&str>) -> String {
+        self.html_page(false, Some((nonce, react_script)))
+    }
+
+    fn html_page(&self, tailwind: bool, preview: Option<(&str, Option<&str>)>) -> String {
+        let nonce = preview.map(|(nonce, _)| nonce);
+        let react = preview.and_then(|(_, react)| react);
         let mut page = String::from("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>");
         escape_text(&self.name, &mut page);
         page.push_str("</title>");
@@ -155,19 +183,80 @@ impl Document {
         }
         page.push_str("<style>body{margin:0;color:#000;font-family:Arial,sans-serif;background:");
         let stage = self.stage_color(&None)
-            .filter(|color| color.strip_prefix('#').is_some_and(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())))
+            .filter(|color| color.strip_prefix('#').is_some_and(|hex| matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())))
             .unwrap_or("#fff");
         page.push_str(stage);
         page.push('}');
         if tailwind {
             page.push_str(&self.css_without_tailwind());
         } else {
-            page.push_str(&self.to_css());
+            let css = self.to_css();
+            if nonce.is_some() {
+                // A stylesheet is raw text in HTML. Keep an authored closing tag inside it.
+                let mut last = 0;
+                for (at, _) in css.to_ascii_lowercase().match_indices("</style") {
+                    page.push_str(&css[last..at]);
+                    page.push_str("\\3c ");
+                    last = at + 1;
+                }
+                page.push_str(&css[last..]);
+            } else {
+                page.push_str(&css);
+            }
+        }
+        if self.has_glass() {
+            page.push_str(crate::glass::WEB_RULE);
         }
         page.push_str("</style></head><body>");
         let index = self.index();
+        let play_ids = self.has_interactions() || nonce.is_some();
+        if react.is_some() {
+            page.push_str("<div id=\"sheet-react-preview\" style=\"display:contents\">");
+        }
         for root in self.ordered_roots() {
-            self.write_node(&index, &root, &mut page, false, tailwind);
+            self.write_node(&index, &root, &mut page, false, tailwind, play_ids);
+        }
+        if let Some(src) = react {
+            page.push_str("</div><script src=\"");
+            escape_attr(src, &mut page);
+            page.push_str("\" nonce=\"");
+            escape_attr(nonce.unwrap_or_default(), &mut page);
+            page.push_str("\"></script>");
+        }
+        if play_ids {
+            page.push_str("<script");
+            if let Some(nonce) = nonce {
+                page.push_str(" nonce=\"");
+                escape_attr(nonce, &mut page);
+                page.push('"');
+            }
+            page.push('>');
+            page.push_str(interactions::RUNTIME);
+            page.push_str("mountSheetPrototype();");
+            page.push_str("</script>");
+        }
+        if self.has_glass() {
+            page.push_str("<script");
+            if let Some(nonce) = nonce {
+                page.push_str(" nonce=\"");
+                escape_attr(nonce, &mut page);
+                page.push('"');
+            }
+            page.push('>');
+            page.push_str(crate::glass::WEB_RUNTIME);
+            page.push_str("requestAnimationFrame(() => mountSheetGlass());</script>");
+        }
+        if nonce.is_none() && self.nodes.values().any(|node| node.as_element().is_some_and(|e| e.attributes.contains_key("data-3d"))) {
+            page.push_str(concat!(
+                "<script type=\"importmap\">{\"imports\":{",
+                "\"three\":\"https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js\",",
+                "\"@google/model-viewer\":\"https://cdn.jsdelivr.net/npm/@google/model-viewer@4.1.0/dist/model-viewer.min.js\",",
+                "\"@sparkjsdev/spark\":\"https://cdn.jsdelivr.net/npm/@sparkjsdev/spark@2.4.0/dist/spark.module.js\"",
+                "}}</script><script type=\"module\">",
+            ));
+            page.push_str(SCENE_RUNTIME);
+            page.push_str("mountSheetScenes();");
+            page.push_str("</script>");
         }
         page.push_str("</body></html>");
         page
@@ -195,7 +284,7 @@ fn rule_css(rules: &[&crate::StyleRule]) -> String {
         let mut j = i;
         let mut inner = String::new();
         while j < rules.len() && &rules[j].conditions == conditions {
-            inner.push_str(&format!("{}{{{}}}", rules[j].selector, declarations(&rules[j].declarations)));
+            inner.push_str(&format!("{}{{{}}}", rules[j].selector, declarations(&crate::glass::web_styles(&rules[j].declarations))));
             j += 1;
         }
         out.push_str(&conditions.iter().rev().fold(inner, |wrapped, c| format!("{}{{{wrapped}}}", prelude(c))));
