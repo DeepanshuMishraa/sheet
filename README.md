@@ -1,71 +1,65 @@
 <p align="center">
-  <img src="./readme-banner.png" alt="Sheet" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./readme-banner-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="./readme-banner.png" />
+    <img src="./readme-banner.png" alt="Sheet's design browser showing a grid of projects" />
+  </picture>
 </p>
 
 <h1 align="center">Sheet</h1>
 
 <p align="center">
-  A local-first infinite canvas for UI design — one your agent can edit.
+  Design interfaces on an infinite canvas you can edit by hand or with an AI agent.
 </p>
 
-Arrange structured UI nodes on a canvas. Connect Claude, Codex, Cursor, or
-opencode over MCP and they mutate the same document through typed transactions.
+<p align="center">
+  <a href="https://github.com/DeepanshuMishraa/sheet/releases/latest"><strong>Download Sheet</strong></a>
+  ·
+  <a href="https://sheet.dipxsy.app">Website</a>
+</p>
 
-- **Agent-native** — 34 MCP tools over the same engine the editor uses
-- **Local-first** — one SQLite file, one loopback server, no accounts
-- **Versioned** — history, plus isolated drafts you can merge back
-- **One-way export** — HTML, JSON, PNG, JPG
+Sheet is an open-source desktop app for macOS, Windows, and Linux. It saves
+your designs locally in SQLite and runs without a Sheet account.
+[Run from source](#run-from-source) to try the current native app described below.
 
-## Quick start
+## What you can do
 
-Needs Rust (the toolchain is pinned in `apps/native/rust-toolchain.toml`).
+- **Lay out screens with CSS.** Arrange frames and reusable components visually.
+  Layers are editable web elements, with flexbox and grid for layout.
+- **Pick up an existing design.** Bring in Figma layers or `.fig` files, or turn
+  HTML, JSX, and TSX into editable layers.
+- **Try the flow.** Use Play to test navigation between frames, hover states, and
+  animations on the canvas or in a live browser preview.
+- **Review changes on the canvas.** Pin feedback to a layer, assign it to an agent,
+  and compare the proposed edits before applying its draft. Version history keeps
+  earlier revisions available.
+- **Hand off the result.** Export HTML or React with CSS or Tailwind. Save PNG or
+  JPG for a quick share, or JSON for the document itself.
 
-```bash
+## Connect an agent
+
+Open **Settings → Agents** to connect Claude Code, Codex, Cursor, or OpenCode.
+For manual setup, use the local MCP endpoint at `http://127.0.0.1:4100/mcp`.
+
+Try asking your agent to create a second version of an open screen in a draft.
+You can watch its changes appear as it works, then review and apply the draft
+in Sheet. Use **Install skill** in Settings to give your agent the
+[Sheet Design Guide](./skills/sheet-design-guide/SKILL.md).
+
+## Run from source
+
+Install Rust with rustup. The repository pins the toolchain.
+
+```sh
 cd apps/native
-cargo run -p sheet                                  # the app; starts the MCP server on 127.0.0.1:4100
-cargo run -p sheet-server --bin sheet-mcp           # the MCP server alone
-cargo run -p sheet-server --bin sheet-mcp -- --stdio  # MCP over stdio
-cargo build --release -p sheet -p sheet-server      # release binaries
-cargo test --workspace                              # every crate's tests
+cargo run -p sheet
 ```
 
-Point an MCP client at `http://127.0.0.1:4100/mcp`. Settings › Agents in the
-app writes the config for Claude Code, Codex, Cursor, opencode and others.
-
-## Design guide skill
-
-Teaches an agent to use the canvas tools well. Add `-g` to install globally.
-
-```bash
-npx skills add https://github.com/DeepanshuMishraa/sheet/tree/main/skills/sheet-design-guide
-```
-
-## Layout
-
-| Path | Role |
-|------|------|
-| `apps/native/apps/sheet` | The Rune app: design browser, editor, settings |
-| `apps/native/crates/sheet-model` | Web document, typed transactions with inverses, merge, export |
-| `apps/native/crates/sheet-css` | CSS values, selectors, cascade, computed styles |
-| `apps/native/crates/sheet-layout` | CSS layout on Taffy, inline text |
-| `apps/native/crates/sheet-render` | Painting, thumbnails, offscreen PNG/JPG captures |
-| `apps/native/crates/sheet-db` | SQLite schema, designs, branches, versions, comments, assets |
-| `apps/native/crates/sheet-server` | MCP (HTTP and stdio), presence, assets, hand-off links |
-| `apps/native/crates/sheet-icons` | Hugeicons and Lucide |
-| `apps/native/crates/sheet-shaders` | Paper shaders on the GPU |
-| `apps/native/crates/sheet-setup` | Agent config installer |
-| `apps/site` | The website |
-
-See [AGENTS.md](./AGENTS.md) and [apps/native/README.md](./apps/native/README.md).
-
-**Stack:** Rust · [Rune](https://github.com/anomalyco/rune) · Taffy · wgpu · SQLite
-
-## Credits
-
-The original Tauri prototype began as a fork of [Loora](https://github.com/lassejlv/loora)
-by Lasse Vestergaard. The current desktop app is a Rust rewrite built on Rune.
+The desktop app starts the local MCP server. See the
+[native app guide](./apps/native/README.md) for standalone MCP, testing, and
+workspace details.
 
 ## License
 
-Sheet is available under the [MIT License](./LICENSE). Bundled third-party
-components and assets are covered by their own licenses.
+Sheet is released under the [MIT License](./LICENSE). Bundled third-party
+components and assets carry their own licenses.
