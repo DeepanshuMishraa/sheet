@@ -359,7 +359,7 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
     #[cfg(not(target_os = "macos"))]
     let bar = bar.child(crate::menu::file_button(t));
     let bar = bar
-        .child(row().grow(1.0).min_w(0.0).items_center().child(crate::tabs::strip(t, s)))
+        .child(row().grow(1.0).min_w(0.0).items_center().child(crate::tabs::strip(t, s, None)))
         .child(el().w(SEARCH_W + 20.0))
         .child(row().grow(1.0).min_w(0.0).items_center().justify_end().child(tools));
 

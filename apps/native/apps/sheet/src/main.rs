@@ -878,7 +878,7 @@ fn dragging_the_components_rule_resizes_the_panel_and_remembers_it() {
     app.prefs_file = Some(file.clone());
     let design = app.db.as_ref().expect("test database").create("Resize test").expect("test design").id;
     app.open(&design);
-    app.with_editor(|ed, db| {
+    app.with_editor(|ed, _| {
         ed.set_left(editor::LeftTab::Layers);
     });
     let mut rt = rune::Runtime::new(app, view, (1100.0, 760.0), rune::Env::default());

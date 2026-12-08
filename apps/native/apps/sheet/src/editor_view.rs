@@ -57,38 +57,44 @@ fn titlebar(t: &Theme, s: &App, ed: &Editor, leading: f32) -> El {
                 .child(logo),
         );
     }
-    // Where to go next: back to the files, or straight into a new design. One glass capsule,
-    // as the file browser groups its theme and settings buttons.
-    let go = crate::widgets::chrome_glass(t, row().h(32.0).px(2.0).radius(10.0).continuous_corners().items_center())
-        .child(icon_button(t, "titlebar/home", "home", "All files").on_press(|s: &mut App| s.go_home()))
-        .child(icon_button(t, "titlebar/new", "plus", "New design").on_press_tx(|s: &mut App, tx: &mut Tx| {
-            s.create();
-            crate::tabs::reveal_active(s, tx);
-        }));
+    // Flat chrome: plain icon buttons, flat tabs, and two 28pt actions on the right. Only
+    // Commit, when there is something to commit, takes colour.
     let bar = row()
         .w_full()
         .h(BAR)
         // Clear of the traffic lights by the same room Finder leaves before its first button.
-        .pl(leading.max(12.0) + 14.0)
-        .pr(12.0)
-        .gap(6.0)
+        .pl(leading.max(12.0) + 12.0)
+        .pr(10.0)
+        .gap(4.0)
         .items_center()
         .window_drag();
     #[cfg(not(target_os = "macos"))]
     let bar = bar.child(crate::menu::file_button(t));
     bar
-        .child(panel_toggle(t, "panel/left", "sidebar", ed.left_open, if ed.left_open { "Hide layers" } else { "Show layers" }).on_press(|s: &mut App| {
+        .child(bar_icon(t, "panel/left", "sidebar", ed.left_open, if ed.left_open { "Hide layers" } else { "Show layers" }).on_press(|s: &mut App| {
             if let Some(e) = s.editor_mut() {
                 e.left_open = !e.left_open;
             }
         }))
-        .child(crate::tabs::strip(t, s).ml(4.0))
-        .child(el().w(8.0))
-        .child(go)
-        .child(el().grow(1.0))
-        .child(agents)
+        .child(bar_icon(t, "titlebar/home", "home", false, "All files").on_press(|s: &mut App| s.go_home()))
+        .child(el().w(1.0).h(16.0).mx(6.0).fill(t.line))
+        .child(crate::tabs::strip(t, s, Some(bar_icon(t, "titlebar/new", "plus", false, "New design").on_press_tx(|s: &mut App, tx: &mut Tx| {
+            s.create();
+            crate::tabs::reveal_active(s, tx);
+        }))))
+        .child(el().w(12.0))
+        .child(agents.mr(6.0))
         .child(play_button(t, ed))
-        .child(commit_button(t, ed))
+        .child(commit_button(t, ed).ml(2.0))
+}
+
+/// A 28pt titlebar icon: muted at rest, ink on hover or while `on`.
+fn bar_icon(t: &Theme, key: &str, glyph: &'static str, on: bool, help: &str) -> El {
+    el().key(key.to_owned()).size(28.0, 28.0).radius(7.0).continuous_corners().center()
+        .hover(t.hover).press(t.hover).focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER)
+        .hover_group_pointer()
+        .help(help.to_owned())
+        .child(icon(glyph, 15.0, if on { t.ink } else { t.muted_fg }).group_color(t.ink))
 }
 
 /// The titlebar's one Play button: plays this page from the selected frame, else its first
@@ -96,32 +102,35 @@ fn titlebar(t: &Theme, s: &App, ed: &Editor, leading: f32) -> El {
 fn play_button(t: &Theme, ed: &Editor) -> El {
     let playing = ed.prototype.is_some();
     let start = ed.global_play_frame();
-    let button = crate::widgets::chrome_glass(t, row().key("titlebar/play").h(30.0).pl(10.0).pr(13.0).gap(6.0).radius(10.0).continuous_corners().items_center())
-        .focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER).hover(t.hover)
+    let tint = if playing { t.ink } else { t.muted_fg };
+    let button = row().key("titlebar/play").h(28.0).pl(8.0).pr(10.0).gap(5.0).radius(7.0).continuous_corners().items_center()
+        .hover(t.hover).press(t.hover).focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER)
+        .hover_group_pointer()
         .label(if playing { "Stop" } else { "Play" })
         .help(if playing { "Stop playing  Esc" } else { "Play this page  ⌘↩" })
-        .child(icon(if playing { "stop" } else { "play" }, 13.0, t.ink))
-        .child(label(if playing { "Stop" } else { "Play" }, ty::MEDIUM, t.ink));
+        .child(icon(if playing { "stop" } else { "play" }, 12.0, tint).group_color(t.ink))
+        .child(label(if playing { "Stop" } else { "Play" }, ty::SM, tint).group_color(t.ink));
+    let button = if playing { button.fill(t.hover) } else { button };
     if !playing && start.is_none() {
-        return button.opacity(0.45).help("Add a frame to play this page");
+        return button.opacity(0.4).help("Add a screen-sized frame to play this page");
     }
     button.on_press_tx(|s: &mut App, tx: &mut Tx| s.toggle_play(tx))
 }
 
 /// The titlebar's Commit button: records what is open (Main or the branch) in its history.
 fn commit_button(t: &Theme, ed: &Editor) -> El {
+    let shape = row().key("commit/open").h(28.0).px(12.0).gap(5.0).radius(7.0).continuous_corners().items_center();
     if !ed.dirty {
-        // Nothing to commit: a quiet, inert button.
-        return row().key("commit/open").h(30.0).pl(10.0).pr(14.0).gap(6.0).radius(10.0).continuous_corners().items_center().fill(t.well)
+        // Nothing to commit: quiet text, no slab.
+        return shape
             .help("No changes since the last commit")
-            .child(icon("check", 14.0, t.muted_fg.alpha(0.6)))
-            .child(label("Commit", ty::MEDIUM, t.muted_fg.alpha(0.6)));
+            .child(icon("check", 12.0, t.muted_fg.alpha(0.55)))
+            .child(label("Committed", ty::SM, t.muted_fg.alpha(0.55)));
     }
     // The same glossy accent slab as every other primary action.
-    crate::widgets::accent_shell(t, row().key("commit/open").h(30.0).pl(10.0).pr(14.0).gap(6.0).radius(10.0).continuous_corners().items_center())
+    crate::widgets::accent_shell(t, shape)
         .help("Commit the design  ⌘S")
-        .child(icon("check", 14.0, t.accent_fg))
-        .child(label("Commit", ty::MEDIUM, t.accent_fg))
+        .child(label("Commit", ty::SM, t.accent_fg))
         .on_press_tx(|s: &mut App, tx: &mut Tx| {
             s.with_editor(|e, db| e.toggle_commit(db));
             if s.editor().is_some_and(|e| e.committing) {
@@ -168,12 +177,6 @@ fn commit_dialog(t: &Theme, ed: &Editor) -> El {
                 crate::widgets::bump(tx);
                 s.with_editor(|e, db| e.save_version(db));
             })))
-}
-
-/// A titlebar button that opens or closes a side panel; lit while the panel is open.
-fn panel_toggle(t: &Theme, key: &str, glyph: &'static str, open: bool, help: &str) -> El {
-    let b = icon_button(t, key, glyph, help).continuous_corners();
-    if open { crate::widgets::chrome_glass(t, b) } else { b }
 }
 
 
