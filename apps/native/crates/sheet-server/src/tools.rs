@@ -649,7 +649,7 @@ impl Ctx<'_> {
                 Ok(json!({ "designId": design, "finished": true }))
             }
             "listAssets" => Ok(Value::Array(
-                db.assets()?.into_iter().map(|(id, name, media, size)| json!({ "id": id, "name": name, "mediaType": media, "size": size, "url": format!("/api/asset/{id}") })).collect(),
+                db.assets(opt_str(args, "designId").map_or(sheet_db::AssetScope::All, sheet_db::AssetScope::Design))?.into_iter().map(|(id, name, media, size)| json!({ "id": id, "name": name, "mediaType": media, "size": size, "url": format!("/api/asset/{id}") })).collect(),
             )),
             "listBranches" => Ok(Value::Array(db.drafts(str_arg(args, "designId")?)?.iter().map(draft_json).collect())),
             "createBranch" => Ok(draft_json(&db.create_draft(str_arg(args, "designId")?, str_arg(args, "name")?.trim())?)),

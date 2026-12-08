@@ -70,8 +70,8 @@ mod tests {
         let path = dir.join("sheet.db");
         let bytes = vec![42; INLINE_LIMIT + 1];
         let db = crate::Db::open(&path).expect("database opens");
-        let a = db.create_asset("one.glb", "model/gltf-binary", &bytes).expect("store bytes");
-        let b = db.create_asset("two.glb", "model/gltf-binary", &bytes).expect("store same bytes");
+        let a = db.create_asset(None, "one.glb", "model/gltf-binary", &bytes).expect("store bytes");
+        let b = db.create_asset(None, "two.glb", "model/gltf-binary", &bytes).expect("store same bytes");
         assert_eq!(fs::read_dir(dir.join("assets")).expect("asset dir").count(), 1);
         db.delete_asset(&a).expect("delete one reference");
         drop(db);

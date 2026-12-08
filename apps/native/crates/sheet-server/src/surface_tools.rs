@@ -137,7 +137,7 @@ pub(crate) fn run(ctx: &Ctx<'_>, name: &str, args: &Value) -> Out {
         let bytes = crate::base64_decode(str_arg(args, "data")?)
             .ok_or("Pass the file as base64 in data.")?;
         sheet_3d::Scene::read(kind, &bytes)?;
-        let id = ctx.db.create_asset(filename, media, &bytes)?;
+        let id = ctx.db.create_asset(opt_str(args, "designId"), filename, media, &bytes)?;
         return Ok(json!({ "id": id, "url": format!("/api/asset/{id}"), "mediaType": media }));
     }
     let design = str_arg(args, "designId")?;
@@ -192,7 +192,7 @@ pub(crate) fn run(ctx: &Ctx<'_>, name: &str, args: &Value) -> Out {
             };
             let item = ctx
                 .db
-                .assets()?
+                .assets(sheet_db::AssetScope::All)?
                 .into_iter()
                 .find(|(key, _, media, _)| {
                     key == id && sheet_3d::Kind::from_media(media) == Some(kind)

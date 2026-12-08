@@ -700,7 +700,7 @@ mod tests {
             })
             .count();
         let db = app.db.as_ref().unwrap();
-        let assets = db.assets().expect("list imported images");
+        let assets = db.assets(sheet_db::AssetScope::Design(&editor.design.id)).expect("list imported images");
         let bytes = assets.iter().map(|asset| asset.3).sum::<i64>();
         let persisted = db.get(&editor.design.id).expect("saved design");
         assert_eq!(persisted.document.nodes.len(), editor.doc.nodes.len());

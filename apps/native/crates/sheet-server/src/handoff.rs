@@ -125,7 +125,7 @@ pub fn payload(db: &Db, token: &str, claims: &Claims, origin: &str) -> Option<Va
     let (name, doc, revision, updated) = target(db, claims)?;
     let ids = sheet_render::asset_ids_in(&doc);
     let assets: Vec<Value> = db
-        .assets()
+        .assets(sheet_db::AssetScope::All)
         .ok()?
         .into_iter()
         .filter(|(id, ..)| ids.contains(id))

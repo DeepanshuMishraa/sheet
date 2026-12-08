@@ -103,6 +103,40 @@ pub enum Applied {
 
 /// A new asset with its ID allocated before the import writes its canvas transaction.
 /// The importer can reference it in layers, then save the rows and layers together.
+/// Which uploads an asset listing shows.
+#[derive(Clone, Copy, Debug)]
+pub enum AssetScope<'a> {
+    /// This design's uploads plus legacy uploads that no design claims.
+    Design(&'a str),
+    /// Every upload in the library.
+    All,
+}
+
+/// Adds `asset.design_id` once. Existing uploads move to the first design that references
+/// them; unreferenced ones keep a null design and stay visible everywhere.
+fn migrate_asset_scope(conn: &Connection) -> Result<(), DbError> {
+    let scoped: bool = conn
+        .query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('asset') WHERE name = 'design_id')", [], |r| r.get(0))
+        .map_err(sql("check asset schema"))?;
+    if scoped {
+        return Ok(());
+    }
+    conn.execute_batch(
+        r#"
+        BEGIN IMMEDIATE;
+        ALTER TABLE asset ADD COLUMN design_id text;
+        UPDATE asset SET design_id = (
+            SELECT d.id FROM design d
+            WHERE d.user_id = asset.user_id AND instr(d.canvas_document, '/api/asset/' || asset.id) > 0
+            ORDER BY d.created_at LIMIT 1
+        );
+        CREATE INDEX IF NOT EXISTS asset_design_idx ON asset (user_id, design_id, created_at);
+        COMMIT;
+    "#,
+    )
+    .map_err(sql("scope assets to designs"))
+}
+
 pub struct ImportAsset<'a> {
     id: String,
     name: String,
@@ -194,6 +228,7 @@ impl Db {
         conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(sql("set busy timeout"))?;
         conn.execute_batch(SCHEMA).map_err(sql("create schema"))?;
         comments::migrate(&conn)?;
+        migrate_asset_scope(&conn)?;
         let now = now_ms();
         conn.execute(
             "INSERT OR IGNORE INTO user (id, name, email, created_at, updated_at) VALUES (?1, 'Local', 'local@sheet.local', ?2, ?2)",
@@ -538,7 +573,7 @@ impl Db {
         }?;
         if matches!(applied, Applied::Applied { .. }) {
             for asset in assets {
-                self.save_asset(&asset.id, &asset.name, asset.media_type, asset.bytes)?;
+                self.save_asset(Some(design), &asset.id, &asset.name, asset.media_type, asset.bytes)?;
             }
         }
         write.commit().map_err(sql("commit import"))?;
@@ -577,12 +612,16 @@ impl Db {
         Ok(Applied::Applied { revision, changed, document: doc, inverse: result.inverse })
     }
 
-    pub fn assets(&self) -> Result<Vec<(String, String, String, i64)>, DbError> {
+    pub fn assets(&self, scope: AssetScope<'_>) -> Result<Vec<(String, String, String, i64)>, DbError> {
+        let design = match scope {
+            AssetScope::Design(design) => Some(design),
+            AssetScope::All => None,
+        };
         let mut stmt = self
             .conn
-            .prepare("SELECT id, name, media_type, size FROM asset WHERE user_id = ?1 ORDER BY created_at DESC")
+            .prepare("SELECT id, name, media_type, size FROM asset WHERE user_id = ?1 AND (?2 IS NULL OR design_id IS NULL OR design_id = ?2) ORDER BY created_at DESC")
             .map_err(sql("list assets"))?;
-        let rows = stmt.query_map(params![LOCAL_USER], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map_err(sql("list assets"))?;
+        let rows = stmt.query_map(params![LOCAL_USER, design], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map_err(sql("list assets"))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(sql("read assets"))
     }
 
@@ -596,14 +635,15 @@ impl Db {
 
     pub const MAX_ASSET_BYTES: usize = 1024 * 1024 * 1024;
 
-    /// Stores an image or 3D asset. Small assets keep the legacy inline representation.
-    pub fn create_asset(&self, name: &str, media_type: &str, bytes: &[u8]) -> Result<String, DbError> {
+    /// Stores an image or 3D asset, owned by `design` when given. Small assets keep the
+    /// legacy inline representation.
+    pub fn create_asset(&self, design: Option<&str>, name: &str, media_type: &str, bytes: &[u8]) -> Result<String, DbError> {
         let id = sheet_model::new_id("asset");
-        self.save_asset(&id, name, media_type, bytes)?;
+        self.save_asset(design, &id, name, media_type, bytes)?;
         Ok(id)
     }
 
-    fn save_asset(&self, id: &str, name: &str, media_type: &str, bytes: &[u8]) -> Result<(), DbError> {
+    fn save_asset(&self, design: Option<&str>, id: &str, name: &str, media_type: &str, bytes: &[u8]) -> Result<(), DbError> {
         if bytes.len() > Self::MAX_ASSET_BYTES {
             return Err(DbError::Invalid(format!("\"{name}\" exceeds the 1 GiB asset limit. Compress or resize the file and try again.")));
         }
@@ -615,8 +655,8 @@ impl Db {
         let data = key.is_none().then(|| b64::encode(bytes));
         self.conn
             .execute(
-                "INSERT INTO asset (id, user_id, name, media_type, size, storage_key, data, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![id, LOCAL_USER, name, media_type, bytes.len() as i64, key, data, now_ms()],
+                "INSERT INTO asset (id, user_id, name, media_type, size, storage_key, data, created_at, design_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![id, LOCAL_USER, name, media_type, bytes.len() as i64, key, data, now_ms(), design],
             )
             .map_err(sql("save asset"))?;
         Ok(())
@@ -695,7 +735,7 @@ mod tests {
                 ImportAsset::new("bad.zip".into(), "application/zip", b"sample bytes"),
             ];
             assert!(db.apply_import(&design.id, branch, 0, &tx, &assets).is_err());
-            assert!(db.assets().expect("asset library").iter().all(|entry| entry.0 != assets[0].id()));
+            assert!(db.assets(AssetScope::All).expect("asset library").iter().all(|entry| entry.0 != assets[0].id()));
             let (revision, doc) = match branch {
                 Some(id) => { let (draft, _, doc) = db.draft(&design.id, id).unwrap(); (draft.revision, doc) }
                 None => { let record = db.get(&design.id).unwrap(); (record.summary.revision, record.document) }
@@ -705,9 +745,43 @@ mod tests {
             assert!(matches!(db.apply_import(&design.id, branch, 0, &tx, &assets[..1]), Ok(Applied::Applied { revision: 1, .. })));
             let retry = ImportAsset::new("retry.png".into(), "image/png", b"sample bytes");
             assert!(matches!(db.apply_import(&design.id, branch, 0, &tx, &[retry]), Ok(Applied::Duplicate { revision: 1 })));
-            assert_eq!(db.assets().unwrap().iter().filter(|entry| entry.0 == assets[0].id()).count(), 1);
+            assert_eq!(db.assets(AssetScope::All).unwrap().iter().filter(|entry| entry.0 == assets[0].id()).count(), 1);
         }
-        assert_eq!(db.assets().unwrap().len(), 2);
+        assert_eq!(db.assets(AssetScope::All).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn assets_are_scoped_to_their_design() {
+        let db = Db::in_memory().expect("db opens");
+        let a = db.create("A").expect("design a");
+        let b = db.create("B").expect("design b");
+        let mine = db.create_asset(Some(&a.id), "mine.png", "image/png", b"a").expect("asset a");
+        let theirs = db.create_asset(Some(&b.id), "theirs.png", "image/png", b"b").expect("asset b");
+        let shared = db.create_asset(None, "legacy.png", "image/png", b"c").expect("legacy asset");
+        let ids = |scope| db.assets(scope).expect("list").into_iter().map(|row| row.0).collect::<Vec<_>>();
+        let in_a = ids(AssetScope::Design(&a.id));
+        assert!(in_a.contains(&mine) && in_a.contains(&shared) && !in_a.contains(&theirs));
+        assert_eq!(ids(AssetScope::All).len(), 3);
+    }
+
+    #[test]
+    fn migration_gives_legacy_assets_to_the_design_that_uses_them() {
+        let db = Db::in_memory().expect("db opens");
+        let design = db.create("Uses it").expect("design");
+        let used = db.create_asset(None, "used.png", "image/png", b"u").expect("used asset");
+        let loose = db.create_asset(None, "loose.png", "image/png", b"l").expect("loose asset");
+        db.conn
+            .execute(
+                "UPDATE design SET canvas_document = ?1 WHERE id = ?2",
+                params![format!("{{\"src\":\"/api/asset/{used}\"}}"), design.id],
+            )
+            .expect("reference asset");
+        db.conn.execute_batch("DROP INDEX asset_design_idx; ALTER TABLE asset DROP COLUMN design_id;").expect("old schema");
+        migrate_asset_scope(&db.conn).expect("migrate");
+        migrate_asset_scope(&db.conn).expect("migrate again");
+        let owner = |id: &str| db.conn.query_row("SELECT design_id FROM asset WHERE id = ?1", params![id], |r| r.get::<_, Option<String>>(0)).expect("owner");
+        assert_eq!(owner(&used), Some(design.id));
+        assert_eq!(owner(&loose), None);
     }
 
     #[test]

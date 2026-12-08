@@ -17,7 +17,7 @@ pub fn save_web_assets(db: &Db, output: &Path, content: &str) -> Result<String, 
         .unwrap_or_else(|| Path::new("."))
         .join("sheet-assets");
     let mut content = content.to_owned();
-    for (id, name, media, _) in db.assets().map_err(|e| e.to_string())? {
+    for (id, name, media, _) in db.assets(sheet_db::AssetScope::All).map_err(|e| e.to_string())? {
         let Some(kind) = sheet_3d::Kind::from_media(&media) else {
             continue;
         };

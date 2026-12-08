@@ -282,7 +282,8 @@ impl App {
             }),
         };
         match opened {
-            Ok(ed) => {
+            Ok(mut ed) => {
+                ed.global_assets = self.prefs.global_assets;
                 if !self.tab_order.iter().any(|t| t == id) {
                     self.tab_order.push(id.to_owned());
                 }

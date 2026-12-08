@@ -175,6 +175,8 @@ pub struct Editor {
     pub images: sheet_render::Images,
     pub images_seen: u64,
     pub assets: Vec<AssetItem>,
+    /// Lists every design's uploads instead of this design's (Settings → Shared assets).
+    pub global_assets: bool,
     pub right: RightTab,
     pub versions: Vec<sheet_db::VersionSummary>,
     pub version_name: TextEdit,
@@ -639,6 +641,7 @@ impl Editor {
             images_seen: images.generation(),
             images,
             assets: Vec::new(),
+            global_assets: false,
             right: RightTab::Design,
             versions: Vec::new(),
             version_name: TextEdit::new(""),
@@ -1079,7 +1082,8 @@ impl Editor {
     }
 
     pub fn refresh_assets(&mut self, db: &Db) {
-        match db.assets() {
+        let scope = if self.global_assets { sheet_db::AssetScope::All } else { sheet_db::AssetScope::Design(&self.design.id) };
+        match db.assets(scope) {
             Ok(list) => self.assets = list.into_iter().map(|(id, name, media_type, size)| AssetItem { id, name, size, media_type }).collect(),
             Err(e) => self.status = Some(e.to_string()),
         }
@@ -1119,7 +1123,7 @@ impl Editor {
                 if let Some(kind) = kind {
                     sheet_3d::Scene::read(kind, &bytes)?;
                 }
-                let id = db.create_asset(&name, media, &bytes).map_err(|e| e.to_string())?;
+                let id = db.create_asset(Some(&self.design.id), &name, media, &bytes).map_err(|e| e.to_string())?;
                 Ok(AssetItem { id, name: name.clone(), size: bytes.len() as i64, media_type: media.into() })
             })();
             match result {

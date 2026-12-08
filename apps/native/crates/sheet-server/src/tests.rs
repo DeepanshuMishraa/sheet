@@ -496,8 +496,8 @@ fn handoff_http_serves_only_assets_referenced_by_its_branch() {
     let db = sheet_db::Db::open(&path).expect("database");
     let addr = crate::spawn("127.0.0.1:0", path, crate::Presence::default()).expect("server");
     let design = db.create("Handed off").expect("design").id;
-    let asset = db.create_asset("Referenced", "image/png", b"asset bytes").expect("asset");
-    let other = db.create_asset("Unreferenced", "image/png", b"private bytes").expect("asset");
+    let asset = db.create_asset(None, "Referenced", "image/png", b"asset bytes").expect("asset");
+    let other = db.create_asset(None, "Unreferenced", "image/png", b"private bytes").expect("asset");
     let branch = db.create_draft(&design, "Branch").expect("branch");
     let tx: sheet_model::Transaction = serde_json::from_value(json!({
         "id": "branch-asset", "label": "Insert image", "operations": [{
@@ -632,7 +632,7 @@ fn computed_styles_measure_assets_before_matching_container_queries() {
     let db = sheet_db::Db::open(&path).unwrap();
     let mut png = Cursor::new(Vec::new());
     image::DynamicImage::new_rgba8(180, 60).write_to(&mut png, image::ImageFormat::Png).unwrap();
-    let asset = db.create_asset("Wide", "image/png", png.get_ref()).unwrap();
+    let asset = db.create_asset(None, "Wide", "image/png", png.get_ref()).unwrap();
     let design = db.create("Query images").unwrap().id;
     let addr = crate::spawn("127.0.0.1:0", path, crate::Presence::default()).unwrap();
     let (sid, _) = post(addr, None, &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": "cursor" }, "capabilities": {} } }));
