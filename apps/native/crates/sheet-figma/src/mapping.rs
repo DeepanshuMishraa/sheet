@@ -99,7 +99,19 @@ pub fn plan(
         Placement::Pages if !page_nodes.is_empty() => {
             let mut order = doc.next_order(None);
             let (width, height) = doc.page_box();
-            for page in page_nodes {
+            let mut pages = page_nodes.into_iter();
+            // An empty design takes the first Figma page as Page 1 instead of leaving it blank.
+            if doc.nodes.is_empty()
+                && let Some(first) = pages.next()
+            {
+                map.operations.push(Operation::PageSetName {
+                    name: Some(first.name.clone()),
+                });
+                let children: Vec<_> = graph.children(first.id).collect();
+                map.roots(&children, None, order, [0.0, 0.0], true)?;
+                order += children.len() as f64 * 1024.0;
+            }
+            for page in pages {
                 let id = map.push(page_node(PageSpec {
                     name: &page.name,
                     order,
@@ -192,11 +204,8 @@ impl Mapper<'_> {
                 .reduce(f32::min)
                 .unwrap_or(0.0),
         ];
-        let offset = if reveal_layers {
-            [origin[0] - min[0], origin[1] - min[1]]
-        } else {
-            origin
-        };
+        // Figma pages often sit far from the origin; move every set of roots to `origin`.
+        let offset = [origin[0] - min[0], origin[1] - min[1]];
         for (index, node) in nodes.iter().enumerate() {
             let id = self.layer(
                 node,

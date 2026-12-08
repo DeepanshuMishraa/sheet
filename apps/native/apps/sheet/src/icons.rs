@@ -116,6 +116,12 @@ pub fn icon(name: &'static str, size: f32, ink: Color) -> El {
     rune::icon(icon, size)
 }
 
+/// Figma's mark in its own colours.
+pub fn figma_logo(size: f32) -> El {
+    static FIGMA: Icon = Icon::svg("figma", include_str!("../icons/figma.svg"));
+    rune::icon(&FIGMA, size)
+}
+
 pub fn agent_logo(agent: sheet_setup::Agent, size: f32, ink: Color) -> El {
     use sheet_setup::Agent;
 

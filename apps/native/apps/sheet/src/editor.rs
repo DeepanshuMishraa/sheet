@@ -3625,10 +3625,35 @@ impl Editor {
         }
     }
 
+    /// Deletes `page` and its layers, undoably. The last page stays.
+    pub fn delete_page(&mut self, db: &Db, page: &PageId) {
+        let Some(ops) = self.doc.plan_page_delete(page) else {
+            self.status = Some("A design needs at least one page. Add another page before deleting this one.".into());
+            return;
+        };
+        if self.page_edit.as_ref().is_some_and(|(editing, _)| editing == page) {
+            self.page_edit = None;
+        }
+        self.transact(db, Transaction::new("Delete page", ops));
+        // Page 1 now holds the next page's layers; a deleted page node is gone. Either way,
+        // a view of it shows Page 1, fitted afresh.
+        let current = self.page.clone();
+        let shown_changed = match &current {
+            None => page.is_none(),
+            Some(id) => !self.doc.is_page_node(id),
+        };
+        if shown_changed {
+            self.page_cameras.remove(&current);
+            self.page_cameras.remove(&None);
+            self.set_play_page(None);
+        }
+    }
+
     pub fn rename_page(&mut self, db: &Db) {
         let Some((page, edit)) = self.page_edit.take() else { return };
         let name = edit.text.trim().to_owned();
-        if name.is_empty() {
+        let unchanged = self.doc.pages().iter().any(|p| p.id == page && p.name == name);
+        if name.is_empty() || unchanged {
             return;
         }
         let op = match &page {

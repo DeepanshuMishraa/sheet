@@ -421,15 +421,7 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
         .child(col().w_full().gap(6.0).pb(32.0)
             .child(row().w_full().items_center().gap(8.0)
                 .child(label(if home.archived { "Archived" } else { "Designs" }, ty::HEADING, t.ink).grow(1.0))
-                .child(crate::widgets::ghost(t, "home/archive", if home.archived { "Active designs" } else { "Archived" })
-                    .on_press(|s: &mut App| s.with_home(|h, db| { h.archived = !h.archived; h.refresh(db); })))
-                .child(crate::widgets::ghost(t, "home/sort", if home.by_name { "Sort: Name" } else { "Sort: Recent" })
-                    .on_press(|s: &mut App| s.with_home(|h, _| h.by_name = !h.by_name)))
-                .children((!home.archived).then(|| row().gap(6.0)
-                    .child(crate::widgets::ghost(t, "home/layout", if home.list_view { "Grid" } else { "List" })
-                        .on_press(|s: &mut App| s.with_home(|h, _| h.list_view = !h.list_view)))
-                    .child(crate::widgets::ghost(t, "home/new-button", "New design").on_press(|s: &mut App| s.create()))
-                    .child(crate::menu::import_button(t)))))
+                .children((!home.archived).then(|| crate::menu::import_button(t))))
             .child(label(summary(&home.designs), ty::SM, t.muted_fg).wrap()))
         .child(grid);
 

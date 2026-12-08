@@ -474,31 +474,41 @@ fn pages(t: &Theme, ed: &Editor) -> El {
                 t,
                 text_input(edit, ty::SM)
                     .key(format!("{key}/name"))
+                    .autofocus()
                     .label("Page name")
                     .w_full()
                     .color(t.ink)
                     .on_edit(|s: &mut App| s.editor_edit(|e| e.page_edit.as_mut().map(|(_, edit)| edit)))
-                    .on_submit(|s: &mut App, _tx| s.with_editor(|e, db| e.rename_page(db))),
+                    .on_submit(|s: &mut App, _tx| s.with_editor(|e, db| e.rename_page(db)))
+                    // Clicking away saves the name and closes the field, as Return does.
+                    .on_focus_lost(|s: &mut App, _tx| s.with_editor(|e, db| e.rename_page(db))),
                 &format!("{key}/name"),
             ));
             continue;
         }
         let rename_id = page.id.clone();
+        let menu_page = page.id.clone();
         let name = page.name.clone();
+        let deletable = ed.doc.pages().len() > 1;
         list = list.child(
             row().felt().key(key).w_full().h(LAYER_ROW).px(6.0).gap(7.0).items_center().radius(6.0)
                 .fill(if on { t.field } else { Color::TRANSPARENT })
                 .hover(t.hover)
-                .help("Double-click to rename")
+                .help("Double-click to rename. Right-click for more.")
                 .on_press(move |s: &mut App| {
-                    if let Some(e) = s.editor_mut() {
+                    s.with_editor(|e, db| {
+                        e.rename_page(db);
                         e.set_page(id.clone());
-                    }
+                    });
                 })
                 .on_double_press(move |s: &mut App| {
                     if let Some(e) = s.editor_mut() {
                         e.page_edit = Some((rename_id.clone(), rune::TextEdit::new(name.clone())));
                     }
+                })
+                .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut Tx| {
+                    s.with_editor(|e, db| e.rename_page(db));
+                    s.open_menu(page_menu(&menu_page, deletable, p.into()));
                 })
                 .child(el().size(14.0, 14.0).center().child(icon("file", 12.0, if on { t.ink } else { t.muted_fg.alpha(0.7) })))
                 .child(label(page.name.clone(), ty::SM, if on { t.ink } else { t.muted_fg }).truncate().grow(1.0).min_w(0.0)),
@@ -507,6 +517,24 @@ fn pages(t: &Theme, ed: &Editor) -> El {
     col().w_full().px(8.0).pb(6.0)
         .child(section(t, "Pages", Some(icon_button(t, "page/new", "plus", "Add a page").on_press(|s: &mut App| s.with_editor(|e, db| e.add_page(db))))).px(4.0))
         .child(col().key("pages").w_full().max_h(LAYER_ROW * 4.0 + 3.0).scroll(ScrollSpec::default()).child(list))
+}
+
+fn page_menu(page: &sheet_model::PageId, deletable: bool, at: crate::menu::Anchor) -> Menu {
+    let page = page.clone();
+    Menu::new(at, move |s: &mut App, picked, tx: &mut Tx| match picked {
+        "rename" => {
+            if let Some(e) = s.editor_mut() {
+                let name = e.doc.pages().into_iter().find(|p| p.id == page).map(|p| p.name).unwrap_or_default();
+                e.page_edit = Some((page.clone(), rune::TextEdit::new(name)));
+            }
+            tx.focus(&format!("page/{}/name", page.as_deref().unwrap_or("main")), false);
+        }
+        "delete" => s.with_editor(|e, db| e.delete_page(db, &page)),
+        _ => {}
+    })
+    .item(Item::new("rename", "Rename"))
+    .separator()
+    .item(Item::new("delete", "Delete page").icon("trash").enabled(deletable).destructive())
 }
 
 fn layers(t: &Theme, ed: &Editor) -> El {

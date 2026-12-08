@@ -139,18 +139,25 @@ const HTML: FileAction = ("file/import-html", "Import HTML…", |_, tx| {
 });
 const IMPORTS: [FileAction; 4] = [FIGMA_LINK, FIGMA_FILE, PAPER, HTML];
 
+const FIGMA_IMPORTS: [FileAction; 2] = [FIGMA_LINK, FIGMA_FILE];
+
+/// The home screen's one import: Figma, by link or `.fig` file.
 pub fn import_button(t: &Theme) -> El {
-    crate::widgets::ghost(t, "home/import", "Import…").on_press(|s: &mut App| {
-        let mut menu = Menu::new("home/import", |s, id, tx| {
-            if let Some((_, _, action)) = IMPORTS.into_iter().find(|(key, _, _)| *key == id) {
-                action(s, tx);
+    crate::widgets::chip_shell(t, row().key("home/import").h(28.0).px(11.0).gap(7.0).radius(9.0).continuous_corners().items_center().justify_center())
+        .focusable(true).label("Import from Figma")
+        .child(crate::icons::figma_logo(14.0))
+        .child(label("Import from Figma", ty::SM, t.ink))
+        .on_press(|s: &mut App| {
+            let mut menu = Menu::new("home/import", |s, id, tx| {
+                if let Some((_, _, action)) = FIGMA_IMPORTS.into_iter().find(|(key, _, _)| *key == id) {
+                    action(s, tx);
+                }
+            });
+            for (id, title, _) in FIGMA_IMPORTS {
+                menu = menu.item(Item::new(id, title));
             }
-        });
-        for (id, title, _) in IMPORTS {
-            menu = menu.item(Item::new(id, title));
-        }
-        s.open_menu(menu);
-    })
+            s.open_menu(menu);
+        })
 }
 
 #[cfg(target_os = "macos")]

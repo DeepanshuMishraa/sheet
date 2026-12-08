@@ -1456,8 +1456,14 @@ fn liquid_glass(t: &Theme, ed: &Editor, id: &str) -> El {
             .hover(t.hover).focusable(true).felt().press_scale(mo::PRESS).label(format!("{name} glass"))
             .child(tile)
             .child(label(name, ty::XS, if applied { t.ink } else { t.muted_fg }))
+            // Pressing the applied preset again removes the glass.
             .on_press(move |s: &mut App| {
-                s.with_editor(|e, db| e.set_styles(db, css.clone().into_iter().map(|(k, v)| (k, Some(v))).collect(), "Liquid Glass"));
+                let (styles, title) = if applied {
+                    (css.keys().map(|k| (k.clone(), None)).collect(), "Remove Liquid Glass")
+                } else {
+                    (css.clone().into_iter().map(|(k, v)| (k, Some(v))).collect(), "Liquid Glass")
+                };
+                s.with_editor(|e, db| e.set_styles(db, styles, title));
             }));
     }
     let mut body = col().gap(8.0).w_full().child(swatches);

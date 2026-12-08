@@ -217,7 +217,18 @@ fn scene(file: &Value) -> Result<(FigmaImport, Ids), String> {
     if graph.nodes.is_empty() {
         return Err("Figma returned no layers for this link.".into());
     }
-    Ok((FigmaImport { graph, warnings }, ids))
+    let name = string(&file["name"])
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    Ok((
+        FigmaImport {
+            graph,
+            warnings,
+            name,
+        },
+        ids,
+    ))
 }
 
 #[derive(Default)]

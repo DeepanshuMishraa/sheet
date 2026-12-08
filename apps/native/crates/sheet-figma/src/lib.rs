@@ -24,6 +24,8 @@ const MAX_IMAGE: u64 = 64 * 1024 * 1024;
 pub struct FigmaImport {
     graph: SceneGraph,
     warnings: Vec<String>,
+    /// The Figma file's name, when the source carries one.
+    name: Option<String>,
 }
 
 pub fn is_clipboard(html: &str) -> bool {
@@ -47,7 +49,14 @@ pub fn from_path(path: &Path) -> Result<FigmaImport, String> {
     let file = std::fs::File::open(path)
         .map_err(|err| format!("Couldn't open {} ({err}).", path.display()))?;
     let bytes = read_bounded(file, MAX_FILE, "The .fig file")?;
-    from_fig(&bytes)
+    let mut import = from_fig(&bytes)?;
+    import.name = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(str::trim)
+        .filter(|stem| !stem.is_empty())
+        .map(str::to_owned);
+    Ok(import)
 }
 
 pub fn from_fig(bytes: &[u8]) -> Result<FigmaImport, String> {
@@ -118,6 +127,7 @@ fn decode_canvas(bytes: &[u8], images: Vec<(String, Vec<u8>)>) -> Result<FigmaIm
     Ok(FigmaImport {
         graph,
         warnings: Vec::new(),
+        name: None,
     })
 }
 
@@ -148,6 +158,10 @@ pub fn image_media(bytes: &[u8]) -> Option<&'static str> {
 }
 
 impl FigmaImport {
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
     pub fn images(&self) -> impl Iterator<Item = (&str, &[u8])> {
         self.graph
             .images

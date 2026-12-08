@@ -1091,3 +1091,31 @@ fn prototype_actions_reject_handlers_and_nonweb_urls() {
         }
         assert!(!doc.to_html().contains(export_presets::ATTRIBUTE));
     }
+
+#[test]
+fn deleting_page_one_promotes_the_next_page_and_deleting_a_page_removes_its_layers() {
+    use crate::frames::{FrameSpec, PageSpec, frame_node, page_node};
+
+    let page = |name: &str, order: f64| page_node(PageSpec { name, order, width: 1440.0, height: 900.0, background: None, open: true });
+    let frame = |parent: Option<NodeId>, name: &str| frame_node(FrameSpec { parent, order: 1024.0, name, width: 100.0, height: 100.0, left: 0.0, top: 0.0 });
+    let (cover, art) = (page("Cover", 2048.0), page("Art", 3072.0));
+    let (cover_id, art_id) = (cover.id().to_owned(), art.id().to_owned());
+    let blank = frame(None, "Blank");
+    let hero = frame(Some(cover_id.clone()), "Hero");
+    let (blank_id, hero_id) = (blank.id().to_owned(), hero.id().to_owned());
+    let doc = Document::empty("p", "P", 1.0)
+        .apply(&Transaction::new("Pages", [cover, art, blank, hero].into_iter().map(|node| Operation::NodeInsert { node }).collect()))
+        .expect("insert pages").document;
+
+    let ops = doc.plan_page_delete(&None).expect("page 1 can go while other pages exist");
+    let doc = doc.apply(&Transaction::new("Delete page", ops)).expect("delete page 1").document;
+    let names: Vec<_> = doc.pages().into_iter().map(|p| p.name).collect();
+    assert_eq!(names, ["Cover", "Art"]);
+    assert!(!doc.nodes.contains_key(&blank_id) && !doc.nodes.contains_key(&cover_id));
+    assert_eq!(doc.visible_roots(&None), vec![hero_id]);
+
+    let ops = doc.plan_page_delete(&Some(art_id.clone())).expect("a page node can go");
+    let doc = doc.apply(&Transaction::new("Delete page", ops)).expect("delete art").document;
+    assert!(!doc.nodes.contains_key(&art_id));
+    assert_eq!(doc.plan_page_delete(&None), None, "the last page stays");
+}

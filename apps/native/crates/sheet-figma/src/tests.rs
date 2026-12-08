@@ -29,9 +29,30 @@ fn figma_file_and_clipboard_share_the_kiwi_mapper() {
     let result = doc
         .apply(&Transaction::new("Figma file", plan.operations))
         .expect("file transaction");
-    assert_eq!(result.document.pages()[1].name, "Screens");
-    let frame = result.document.ordered_children(Some(&root))[0];
-    assert_eq!(result.document.layer_name(frame.id()), "Landing");
+    // An empty design takes the first Figma page as Page 1, with its layers at the origin.
+    let pages = result.document.pages();
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0].name, "Screens");
+    assert_eq!(result.document.visible_roots(&None), vec![root.clone()]);
+    assert_eq!(result.document.layer_name(&root), "Landing");
+    let frame = result.document.element(&root).expect("landing frame");
+    assert_eq!(
+        (frame.styles["left"].as_str(), frame.styles["top"].as_str()),
+        ("0px", "0px")
+    );
+
+    // A design with layers keeps them and gets the Figma page as a new page.
+    let plan = file
+        .plan(&result.document, Placement::Pages, &BTreeMap::new())
+        .expect("second file plan");
+    let page = plan.roots[0].clone();
+    let again = result
+        .document
+        .apply(&Transaction::new("Figma file", plan.operations))
+        .expect("second file transaction");
+    assert_eq!(again.document.pages()[1].name, "Screens");
+    let frame = again.document.ordered_children(Some(&page))[0];
+    assert_eq!(again.document.layer_name(frame.id()), "Landing");
 
     let clipboard = format!(
         "<span><!--(figma){}(/figma)--></span>",
