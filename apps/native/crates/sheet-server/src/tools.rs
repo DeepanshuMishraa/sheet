@@ -479,7 +479,12 @@ impl Ctx<'_> {
                     Some(p) => Some(export_path(p)?),
                     None => None,
                 };
-                let (document, revision) = load(db, design, opt_str(args, "draftId"))?;
+                let (mut document, revision) = load(db, design, opt_str(args, "draftId"))?;
+                let assets = if target.is_some() && matches!(format, "html" | "jsx" | "tsx") {
+                    Some(sheet_render::web_assets::WebAssets::prepare(db, &mut document)?)
+                } else {
+                    None
+                };
                 let filename = format!("{}.{format}", slug(&document.name));
                 let (mime, bytes, size) = match format {
                     "html" if tailwind => ("text/html", document.to_tailwind_page().into_bytes(), None),
@@ -502,11 +507,9 @@ impl Ctx<'_> {
                     meta["height"] = json!(h);
                 }
                 if let Some(path) = target {
-                    let bytes = if matches!(format, "html" | "jsx" | "tsx") {
-                        sheet_render::web_assets::save_web_assets(db, &path, std::str::from_utf8(&bytes)?)?.into_bytes()
-                    } else {
-                        bytes
-                    };
+                    if let Some(assets) = assets {
+                        assets.save(db, &path, std::str::from_utf8(&bytes)?)?;
+                    }
                     meta["bytes"] = json!(bytes.len());
                     std::fs::write(&path, &bytes).map_err(|e| ToolError(format!("Could not write the export to {} ({e}). The design is unchanged; pass a path in a folder you can write to.", path.display())))?;
                     meta["path"] = json!(path.display().to_string());

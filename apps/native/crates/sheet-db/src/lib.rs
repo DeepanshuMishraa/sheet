@@ -584,13 +584,20 @@ impl Db {
             Some(branch) => self.apply_draft_locked(design, branch, expected, tx),
             None => self.apply_main_locked(design, expected, tx, "editor"),
         }?;
-        if matches!(applied, Applied::Applied { .. }) {
-            for asset in assets {
-                self.save_asset(Some(design), &asset.id, &asset.name, asset.media_type, asset.bytes)?;
+        let mut files = Vec::new();
+        let result = (|| {
+            if matches!(applied, Applied::Applied { .. }) {
+                for asset in assets {
+                    self.save_asset(Some(design), &asset.id, &asset.name, asset.media_type, asset.bytes, &mut files)?;
+                }
             }
+            write.commit().map_err(sql("commit import"))?;
+            Ok(applied)
+        })();
+        if result.is_err() && !files.is_empty() {
+            let _ = self.reclaim_asset_files(files.iter().map(String::as_str));
         }
-        write.commit().map_err(sql("commit import"))?;
-        Ok(applied)
+        result
     }
 
     fn apply_main_locked(&self, design: &str, expected: i64, tx: &sheet_model::Transaction, author: &str) -> Result<Applied, DbError> {
@@ -668,12 +675,19 @@ impl Db {
         if let Some(design) = design && self.revision(design)?.is_none() {
             return Err(DbError::NotFound { design: design.into() });
         }
-        self.save_asset(design, &id, name, media_type, bytes)?;
-        write.commit().map_err(sql("commit asset upload"))?;
-        Ok(id)
+        let mut files = Vec::new();
+        let result = (|| {
+            self.save_asset(design, &id, name, media_type, bytes, &mut files)?;
+            write.commit().map_err(sql("commit asset upload"))?;
+            Ok(id)
+        })();
+        if result.is_err() && !files.is_empty() {
+            let _ = self.reclaim_asset_files(files.iter().map(String::as_str));
+        }
+        result
     }
 
-    fn save_asset(&self, design: Option<&str>, id: &str, name: &str, media_type: &str, bytes: &[u8]) -> Result<(), DbError> {
+    fn save_asset(&self, design: Option<&str>, id: &str, name: &str, media_type: &str, bytes: &[u8], files: &mut Vec<String>) -> Result<(), DbError> {
         if bytes.len() > Self::MAX_ASSET_BYTES {
             return Err(DbError::Invalid(format!("\"{name}\" exceeds the 1 GiB asset limit. Compress or resize the file and try again.")));
         }
@@ -682,6 +696,9 @@ impl Db {
         }
         let key = self.asset_dir.as_ref().filter(|_| bytes.len() > asset_files::INLINE_LIMIT)
             .map(|dir| asset_files::write(dir, id, bytes)).transpose()?;
+        if let Some(key) = &key {
+            files.push(key.clone());
+        }
         let data = key.is_none().then(|| b64::encode(bytes));
         self.conn
             .execute(

@@ -745,6 +745,10 @@ mod tests {
             .count();
         let db = app.db.as_ref().unwrap();
         let assets = db.assets(sheet_db::AssetScope::Design(&editor.design.id)).expect("list imported images");
+        let persisted = db.get(&editor.design.id).expect("read imported document");
+        let references = sheet_model::assets::references(&persisted.document);
+        assert!(!references.is_empty(), "the fixture should contain imported asset references");
+        assert!(references.iter().all(|id| assets.iter().any(|asset| asset.0 == *id)));
         let bytes = assets.iter().map(|asset| asset.3).sum::<i64>();
         let persisted = db.get(&editor.design.id).expect("saved design");
         assert_eq!(persisted.document.nodes.len(), editor.doc.nodes.len());

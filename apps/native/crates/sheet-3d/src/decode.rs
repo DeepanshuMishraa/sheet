@@ -1028,6 +1028,26 @@ fn ply(bytes: &[u8]) -> Result<SplatCloud, String> {
     Ok(cloud)
 }
 
+pub fn check_web_spz(mut source: impl Read) -> Result<(), String> {
+    let mut magic = [0; 4];
+    source.read_exact(&mut magic).map_err(|_| "Truncated SPZ header.")?;
+    let mut header = [0; 16];
+    if &magic == b"NGSP" {
+        header[..4].copy_from_slice(&magic);
+        source.read_exact(&mut header[4..]).map_err(|_| "Truncated SPZ header.")?;
+    } else {
+        flate2::read::GzDecoder::new(std::io::Cursor::new(magic).chain(source))
+            .read_exact(&mut header).map_err(|_| "Truncated SPZ header.")?;
+    }
+    if &header[..4] != b"NGSP" {
+        return Err("The file does not have a valid SPZ header.".into());
+    }
+    if header[12] > 3 {
+        return Err("Browser export supports SPZ up to harmonic degree 3. Convert this splat or export a PNG.".into());
+    }
+    Ok(())
+}
+
 fn spz(bytes: &[u8]) -> Result<SplatCloud, String> {
     // Legacy SPZ versions 2 and 3 contain separate gzip-compressed attribute arrays.
     let mut input = flate2::read::GzDecoder::new(bytes);

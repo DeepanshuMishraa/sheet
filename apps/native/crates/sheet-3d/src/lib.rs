@@ -9,7 +9,7 @@ mod sort;
 use serde::{Deserialize, Serialize};
 use sheet_model::{ElementNode, Node};
 
-pub use decode::{Scene, SplatCloud};
+pub use decode::{Scene, SplatCloud, check_web_spz};
 pub use gpu::Renderer;
 
 pub const KIND: &str = "data-3d";

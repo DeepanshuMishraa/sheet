@@ -69,6 +69,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rolled_back_import_reclaims_staged_asset_files() {
+        let dir = std::env::temp_dir().join(sheet_model::new_id("sheet-import-asset-test"));
+        let db = crate::Db::open(&dir.join("sheet.db")).expect("database");
+        let design = db.create("Import").expect("design");
+        let bytes = vec![42; INLINE_LIMIT + 1];
+        let staged = crate::ImportAsset::new("model.glb".into(), "model/gltf-binary", &bytes);
+        let bad = crate::ImportAsset::new("rejected".into(), "application/octet-stream", &[0]);
+        let tx = sheet_model::Transaction::new("Import", Vec::new());
+        assert!(db.apply_import(&design.id, None, 0, &tx, &[staged, bad]).is_err());
+        assert_eq!(db.revision(&design.id).expect("revision"), Some(0));
+        assert_eq!(fs::read_dir(dir.join("assets")).expect("asset directory").count(), 0);
+        drop(db);
+        fs::remove_dir_all(dir).expect("remove fixture");
+    }
+
+    #[test]
     fn deduplicated_files_survive_reopening_and_deleting_one_asset() {
         let dir = std::env::temp_dir().join(sheet_model::new_id("sheet-asset-test"));
         let path = dir.join("sheet.db");

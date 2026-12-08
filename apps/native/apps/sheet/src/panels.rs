@@ -198,12 +198,26 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
         body = body.child(label(if ed.export_format == ExportFormat::Html { "Exports HTML and CSS. For interactive 3D, serve the HTML and its sheet-assets folder together over HTTP." } else { "The authored web document, as agents and the TS app read it." }, ty::XS, t.muted_fg).wrap().w_full());
     }
     let save = primary(t, "export/save", "Export…").on_press_tx(|s: &mut App, tx: &mut rune::Tx| {
-        let Some(e) = s.editor_mut() else { return };
+        let Some(e) = s.editor() else { return };
         let web = matches!(e.export_format, ExportFormat::Html | ExportFormat::Jsx | ExportFormat::Tsx);
-        let (bytes, name) = match e.export_file() {
-            Ok(f) => f,
+        let result = (|| {
+            if web {
+                let db = s.db.as_ref().map_err(ToString::to_string)?;
+                let mut doc = e.doc.as_ref().clone();
+                let assets = sheet_render::web_assets::WebAssets::prepare(db, &mut doc)?;
+                let (bytes, name) = e.export_file_with(&doc)?;
+                Ok((bytes, name, Some(assets)))
+            } else {
+                let (bytes, name) = e.export_file()?;
+                Ok::<_, String>((bytes, name, None))
+            }
+        })();
+        let (bytes, name, assets) = match result {
+            Ok(export) => export,
             Err(err) => {
-                e.status = Some(format!("The export could not be made ({err}). The design is unchanged."));
+                if let Some(e) = s.editor_mut() {
+                    e.status = Some(format!("The export could not be made ({err}). The design is unchanged."));
+                }
                 return;
             }
         };
@@ -211,10 +225,10 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
         tx.save_file(options, move |s: &mut App, result, _| {
             let message = match result {
                 Ok(Some(path)) => (|| -> Result<(), String> {
-                    if web && let Ok(text) = std::str::from_utf8(&bytes) && text.contains("data-3d-src") {
+                    if let Some(assets) = assets {
                         let db = s.db.as_ref().map_err(ToString::to_string)?;
-                        let text = sheet_render::web_assets::save_web_assets(db, &path, text)?;
-                        return std::fs::write(&path, text).map_err(|e| format!("Could not write {} ({e}).", path.display()));
+                        let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+                        assets.save(db, &path, text)?;
                     }
                     std::fs::write(&path, &bytes).map_err(|e| format!("Could not write {} ({e}).", path.display()))
                 })().err(),

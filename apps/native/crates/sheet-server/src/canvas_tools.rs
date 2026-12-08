@@ -315,7 +315,7 @@ impl Ctx<'_> {
 
     pub fn export_code(&self, args: &Value) -> Out {
         let design = str_arg(args, "designId")?;
-        let (doc, revision) = load(self.db, design, opt_str(args, "draftId"))?;
+        let (mut doc, revision) = load(self.db, design, opt_str(args, "draftId"))?;
         let styling = match opt_str(args, "format").unwrap_or("react") {
             "react" => Styling::Inline,
             "tailwind" => Styling::Tailwind,
@@ -326,16 +326,18 @@ impl Ctx<'_> {
             "jsx" => Lang::Jsx,
             other => return Err(ToolError(format!("`language` must be tsx or jsx, not \"{other}\". Nothing was exported."))),
         };
-        let code = doc.to_react(opt_str(args, "rootId"), styling, lang).map_err(ToolError)?;
         if let Some(raw) = opt_str(args, "path") {
             let path = std::path::PathBuf::from(raw);
             if !path.is_absolute() || !path.parent().is_some_and(std::path::Path::is_dir) {
                 return Err(ToolError(format!("`path` must be absolute, in a folder that exists, not \"{raw}\". Nothing was exported.")));
             }
-            let code = sheet_render::web_assets::save_web_assets(self.db, &path, &code)?;
+            let assets = sheet_render::web_assets::WebAssets::prepare(self.db, &mut doc)?;
+            let code = doc.to_react(opt_str(args, "rootId"), styling, lang).map_err(ToolError)?;
+            assets.save(self.db, &path, &code)?;
             std::fs::write(&path, &code).map_err(|e| ToolError(format!("Could not write {} ({e}). The design is unchanged; pass a path you can write to.", path.display())))?;
             return Ok(json!({ "revision": revision, "path": path.display().to_string(), "bytes": code.len() }));
         }
+        let code = doc.to_react(opt_str(args, "rootId"), styling, lang).map_err(ToolError)?;
         Ok(json!({ "revision": revision, "code": code }))
     }
 }

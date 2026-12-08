@@ -1004,17 +1004,21 @@ impl Editor {
 
     /// The file the Export tab makes: its bytes and a file name.
     pub fn export_file(&self) -> Result<(Vec<u8>, String), String> {
+        self.export_file_with(&self.doc)
+    }
+
+    pub(crate) fn export_file_with(&self, web_doc: &Document) -> Result<(Vec<u8>, String), String> {
         let base = slug(&self.design.name);
         let root = if self.export_selection { self.selected.clone().or_else(|| self.page.clone()) } else { self.page.clone() };
         let name = |ext: &str| format!("{base}.{ext}");
         match self.export_format {
-            ExportFormat::Html if self.export_tailwind => Ok((self.doc.to_tailwind_page().into_bytes(), name("html"))),
-            ExportFormat::Html => Ok((self.doc.to_page().into_bytes(), name("html"))),
+            ExportFormat::Html if self.export_tailwind => Ok((web_doc.to_tailwind_page().into_bytes(), name("html"))),
+            ExportFormat::Html => Ok((web_doc.to_page().into_bytes(), name("html"))),
             f @ (ExportFormat::Tsx | ExportFormat::Jsx) => {
                 use sheet_model::code::{Lang, Styling};
                 let styling = if self.export_tailwind { Styling::Tailwind } else { Styling::Inline };
                 let lang = if f == ExportFormat::Tsx { Lang::Tsx } else { Lang::Jsx };
-                let code = self.doc.to_react(root.as_deref(), styling, lang)?;
+                let code = web_doc.to_react(root.as_deref(), styling, lang)?;
                 Ok((code.into_bytes(), format!("{}.{}", sheet_model::code::pascal(&self.design.name), f.ext())))
             }
             ExportFormat::Json => serde_json::to_vec_pretty(&*self.doc).map(|b| (b, name("json"))).map_err(|e| e.to_string()),
