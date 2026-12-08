@@ -14,7 +14,7 @@ use crate::editor::{Editor, Gesture, IconFilter, LeftTab, RightTab, Tool};
 use crate::icons::{agent_logo, icon};
 use crate::menu::{Item, Menu};
 use crate::theme::{Theme, mo, ty};
-use crate::widgets::{Notice, Seg, card, chevron, inset_rule, empty, field_input, ghost, icon_button, label, modal, primary, section, segmented, toast, tool, vdivider, vibrant};
+use crate::widgets::{Notice, Seg, card, inset_rule, empty, field_input, ghost, icon_button, label, modal, primary, section, segmented, toast, tool, vdivider, vibrant};
 use sheet_render::Paint;
 
 const LEFT: f32 = 260.0;
@@ -34,23 +34,6 @@ const INDENT: f32 = 14.0;
 // Titlebar
 
 fn titlebar(t: &Theme, s: &App, ed: &Editor, leading: f32) -> El {
-    let branch = match &ed.branch {
-        Some(b) => b.name.clone(),
-        None => "Drafts".to_owned(),
-    };
-    let chip = row().key("branch-menu").h(28.0).pl(9.0).pr(7.0).gap(6.0).radius(8.0).continuous_corners().items_center();
-    // A branch tints the chip in the accent, so working off Main never goes unnoticed.
-    let branch_chip = if ed.branch.is_some() { chip.fill(t.accent.alpha(0.12)) } else { crate::widgets::chrome_glass(t, chip) }
-        .hover(t.hover).focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER)
-        .label("Drafts")
-        .child(icon("branch", 14.0, t.muted_fg))
-        .child(label(branch, ty::SM, t.ink))
-        .child(chevron(true, t.muted_fg))
-        .on_press(|s: &mut App| {
-            let Some(e) = s.editor() else { return };
-            let m = branch_menu(e);
-            s.open_menu(m);
-        });
     // One avatar per agent in this design.
     let mut agents = row().gap(-4.0).items_center();
     for a in &ed.agents {
@@ -102,9 +85,27 @@ fn titlebar(t: &Theme, s: &App, ed: &Editor, leading: f32) -> El {
         .child(crate::tabs::strip(t, s).ml(4.0))
         .child(el().w(8.0))
         .child(go)
-        .child(branch_chip)
+        .child(el().grow(1.0))
         .child(agents)
+        .child(play_button(t, ed))
         .child(commit_button(t, ed))
+}
+
+/// The titlebar's one Play button: plays this page from the selected frame, else its first
+/// screen (desktop first). While playing it stops.
+fn play_button(t: &Theme, ed: &Editor) -> El {
+    let playing = ed.prototype.is_some();
+    let start = ed.global_play_frame();
+    let button = crate::widgets::chrome_glass(t, row().key("titlebar/play").h(30.0).pl(10.0).pr(13.0).gap(6.0).radius(10.0).continuous_corners().items_center())
+        .focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER).hover(t.hover)
+        .label(if playing { "Stop" } else { "Play" })
+        .help(if playing { "Stop playing  Esc" } else { "Play this page  ⌘↩" })
+        .child(icon(if playing { "stop" } else { "play" }, 13.0, t.ink))
+        .child(label(if playing { "Stop" } else { "Play" }, ty::MEDIUM, t.ink));
+    if !playing && start.is_none() {
+        return button.opacity(0.45).help("Add a frame to play this page");
+    }
+    button.on_press_tx(|s: &mut App, tx: &mut Tx| s.toggle_play(tx))
 }
 
 /// The titlebar's Commit button: records what is open (Main or the branch) in its history.
@@ -112,15 +113,15 @@ fn commit_button(t: &Theme, ed: &Editor) -> El {
     if !ed.dirty {
         // Nothing to commit: a quiet, inert button.
         return row().key("commit/open").h(30.0).pl(10.0).pr(14.0).gap(6.0).radius(10.0).continuous_corners().items_center().fill(t.well)
-            .help(format!("No changes on {} since its last saved version", ed.target_name()))
+            .help("No changes since the last commit")
             .child(icon("check", 14.0, t.muted_fg.alpha(0.6)))
-            .child(label("Save version", ty::MEDIUM, t.muted_fg.alpha(0.6)));
+            .child(label("Commit", ty::MEDIUM, t.muted_fg.alpha(0.6)));
     }
     // The same glossy accent slab as every other primary action.
     crate::widgets::accent_shell(t, row().key("commit/open").h(30.0).pl(10.0).pr(14.0).gap(6.0).radius(10.0).continuous_corners().items_center())
-        .help(format!("Save a version of {}  ⌘S", ed.target_name()))
+        .help("Commit the design  ⌘S")
         .child(icon("check", 14.0, t.accent_fg))
-        .child(label("Save version", ty::MEDIUM, t.accent_fg))
+        .child(label("Commit", ty::MEDIUM, t.accent_fg))
         .on_press_tx(|s: &mut App, tx: &mut Tx| {
             s.with_editor(|e, db| e.toggle_commit(db));
             if s.editor().is_some_and(|e| e.committing) {
@@ -149,15 +150,11 @@ fn commit_dialog(t: &Theme, ed: &Editor) -> El {
         );
     }
     if ed.versions.is_empty() {
-        recent = recent.child(label(format!("No saved versions of {} yet.", ed.target_name()), ty::XS, t.muted_fg));
+        recent = recent.child(label("No commits yet.", ty::XS, t.muted_fg));
     }
     col().w(420.0).padding(18.0).gap(12.0)
-        .child(row().w_full().gap(8.0).items_center()
-            .child(label("Save version", ty::TITLE, t.ink).grow(1.0))
-            .child(row().h(24.0).pl(6.0).pr(8.0).gap(6.0).radius(7.0).items_center().fill(t.field).border(1.0, t.field_edge)
-                .child(icon("branch", 13.0, t.muted_fg))
-                .child(label(ed.target_name(), ty::SM, t.ink))))
-        .child(label("Saves the design as it is now. Go back to any saved version later from History.", ty::SM, t.muted_fg).wrap().w_full())
+        .child(label("Commit", ty::TITLE, t.ink))
+        .child(label("Records the design as it is now. Go back to any commit from History.", ty::SM, t.muted_fg).wrap().w_full())
         .child(field_input(t, input, "version-name").h(34.0))
         .child(col().w_full().gap(4.0).child(label("Recent", ty::LABEL, t.muted_fg)).child(recent))
         .child(row().w_full().gap(6.0).pt(4.0)
@@ -179,26 +176,6 @@ fn panel_toggle(t: &Theme, key: &str, glyph: &'static str, open: bool, help: &st
     if open { crate::widgets::chrome_glass(t, b) } else { b }
 }
 
-fn branch_menu(ed: &Editor) -> Menu {
-    let mut m = Menu::new("branch-menu", |s: &mut App, id, _| s.branch_action(id)).heading("Drafts").item(Item::new("branch:main", "Main design").checked(ed.branch.is_none()));
-    for b in &ed.branches {
-        let on = ed.branch.as_ref().is_some_and(|x| x.id == b.id);
-        let name = if b.status == sheet_db::branches::Status::Proposed { format!("{} · proposed", b.name) } else { b.name.clone() };
-        m = m.item(Item::new(format!("branch:{}", b.id), name).checked(on));
-    }
-    let from = match &ed.branch {
-        Some(b) => format!("New draft from {}", b.name),
-        None => "New draft from the main design".to_owned(),
-    };
-    m = m.separator().item(Item::new("branch-new", from).icon("plus")).item(Item::new("branch-commit", "Save version…").icon("check").keys("mod+s"));
-    if ed.branch.is_some() {
-        m = m
-            .separator()
-            .item(Item::new("branch-apply", "Apply to main design…").icon("branch"))
-            .item(Item::new("branch-close", "Close draft").icon("close").destructive());
-    }
-    m
-}
 
 // ---------------------------------------------------------------------------------------------
 // Left: pages, layers, components; assets, icons and shaders
@@ -728,7 +705,7 @@ fn left_panel(t: &Theme, ed: &Editor, components_h: f32) -> El {
 // ---------------------------------------------------------------------------------------------
 // Right: the inspector (`inspector.rs`), comments, history and export
 
-fn right_panel(t: &Theme, ed: &Editor, review_agents: u8) -> El {
+fn right_panel(t: &Theme, ed: &Editor) -> El {
     let open = ed.comments.iter().filter(|c| c.resolved_at.is_none()).count();
     let unanswered = ed.comments.iter().any(|c| c.author != "user" && c.resolved_at.is_none()
         && c.messages.last().is_some_and(|m| m.author != "user"));
@@ -752,11 +729,20 @@ fn right_panel(t: &Theme, ed: &Editor, review_agents: u8) -> El {
             "export" => RightTab::Export,
             _ => RightTab::Design,
         };
-        s.with_editor(|e, db| e.set_right(db, tab));
+        // The Comments tab is comment mode: click a layer to comment on it.
+        s.with_editor(|e, db| match tab {
+            RightTab::Comments => e.begin_comment_mode(db),
+            _ => {
+                if e.tool == crate::editor::Tool::Comment {
+                    e.set_tool(db, crate::editor::Tool::Select);
+                }
+                e.set_right(db, tab);
+            }
+        });
     });
     let content = match ed.right {
         RightTab::Design => col().key("inspector").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(crate::inspector::view(t, ed)),
-        RightTab::Comments => crate::comments::panel(t, ed, review_agents),
+        RightTab::Comments => crate::comments::panel(t, ed),
         RightTab::History => crate::panels::history(t, ed),
         RightTab::Export => crate::panels::export(t, ed),
     };
@@ -959,26 +945,6 @@ impl App {
             _ => {}
         }
     }
-
-    pub fn branch_action(&mut self, id: &str) {
-        match id {
-            "branch:main" => self.with_editor(|e, db| e.switch_branch(db, None)),
-            "branch-new" => self.with_editor(|e, db| e.create_branch(db)),
-            "branch-commit" => self.with_editor(|e, db| {
-                if !e.committing {
-                    e.toggle_commit(db);
-                }
-            }),
-            "branch-apply" => self.with_editor(|e, db| e.apply_branch(db)),
-            "branch-close" => self.with_editor(|e, db| e.close_branch(db)),
-            other => {
-                if let Some(b) = other.strip_prefix("branch:") {
-                    let b = b.to_owned();
-                    self.with_editor(|e, db| e.switch_branch(db, Some(&b)));
-                }
-            }
-        }
-    }
 }
 
 pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
@@ -1001,6 +967,8 @@ pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
             })
             .child(toolbar(t, ed)))
         .child(zoom_pill(t, ed).pin(None, None, Some(16.0), Some(20.0)));
+    } else {
+        center = center.child(crate::prototype::play_bar(t, ed));
     }
     center = card(t, center).key("canvas-island");
     // Three islands float on the window's vibrancy with one 10-point gutter between and
@@ -1014,7 +982,7 @@ pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
     let main = col().key("editor-main").grow(1.0).min_w(0.0).h_full().child(titlebar(t, s, ed, leading)).child(panels.key("editor-panels"));
     let mut root = row().w_full().h_full().child(main);
     if ed.right_open && !playing {
-        root = root.child(col().key("right-island").h_full().py(GUTTER).pr(GUTTER).child(crate::theme::island(t, right_panel(t, ed, s.prefs.review_agents)).grow(1.0).min_h(0.0)));
+        root = root.child(col().key("right-island").h_full().py(GUTTER).pr(GUTTER).child(crate::theme::island(t, right_panel(t, ed)).grow(1.0).min_h(0.0)));
     }
     if ed.committing {
         root = root.child(modal(t, "commit", commit_dialog(t, ed), |s: &mut App| {

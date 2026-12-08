@@ -83,13 +83,12 @@ pub struct Prefs {
     /// How much of the desktop shows through the window's material (macOS): 0 is solid,
     /// 1 is the system material alone.
     pub vibrancy: f32,
+    /// Liquid glass on panels and floating chrome; off draws them solid.
+    pub liquid_glass: bool,
     /// The editor's Components panel height, as last dragged.
     pub components_h: f32,
     /// Whether the welcome overlay has been seen (or skipped), so it shows once.
     pub onboarded: bool,
-    pub review_agents: u8,
-    /// Who `Send to …` assigns comments to, as last picked; `None` is any agent.
-    pub comment_agent: Option<&'static str>,
 }
 
 /// The Components panel's height before anyone drags it.
@@ -97,7 +96,7 @@ pub const COMPONENTS_H: f32 = 160.0;
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { theme: ThemeChoice::System, accent: Accent::Mono, vibrancy: 1.0, components_h: COMPONENTS_H, onboarded: false, review_agents: 0, comment_agent: None }
+        Prefs { theme: ThemeChoice::System, accent: Accent::Mono, vibrancy: 1.0, liquid_glass: true, components_h: COMPONENTS_H, onboarded: false }
     }
 }
 
@@ -121,12 +120,9 @@ impl Prefs {
             },
             accent: v["accent"].as_str().and_then(Accent::parse).unwrap_or_default(),
             vibrancy: v["vibrancy"].as_f64().map(|x| (x as f32).clamp(0.0, 1.0)).unwrap_or(1.0),
+            liquid_glass: v["liquidGlass"].as_bool().unwrap_or(true),
             components_h: v["componentsHeight"].as_f64().map(|x| x as f32).filter(|x| x.is_finite() && *x > 0.0).unwrap_or(COMPONENTS_H),
             onboarded: v["onboarded"].as_bool().unwrap_or(false),
-            review_agents: crate::review_cli::SUPPORTED.into_iter()
-                .filter(|a| v["reviewAgents"].as_array().is_some_and(|names| names.iter().any(|name| name == a.id())))
-                .fold(0, |flags, agent| flags | crate::review_cli::bit(agent)),
-            comment_agent: v["commentAgent"].as_str().and_then(|name| crate::comments::COMMENT_AGENTS.into_iter().find(|a| *a == name)),
         }
     }
 
@@ -137,9 +133,7 @@ impl Prefs {
             ThemeChoice::Light => "light",
             ThemeChoice::Dark => "dark",
         };
-        let review_agents: Vec<_> = crate::review_cli::SUPPORTED.into_iter()
-            .filter(|a| self.review_agents & crate::review_cli::bit(*a) != 0).map(sheet_setup::Agent::id).collect();
-        let text = serde_json::to_string_pretty(&json!({ "theme": theme, "accent": self.accent.id(), "vibrancy": self.vibrancy, "componentsHeight": self.components_h.round(), "onboarded": self.onboarded, "reviewAgents": review_agents, "commentAgent": self.comment_agent })).map_err(|e| e.to_string())?;
+        let text = serde_json::to_string_pretty(&json!({ "theme": theme, "accent": self.accent.id(), "vibrancy": self.vibrancy, "liquidGlass": self.liquid_glass, "componentsHeight": self.components_h.round(), "onboarded": self.onboarded })).map_err(|e| e.to_string())?;
         sheet_setup::write_atomic(path, &format!("{text}\n")).map_err(|e| format!("Settings could not be saved ({e}); they apply until Sheet quits."))
     }
 }
@@ -301,8 +295,11 @@ fn general(t: &Theme, app: &App) -> El {
         setting(t, "Appearance", "Light, dark, or follow the system.", themes),
         setting(t, "Accent", "Marks selection, focus and whatever is live.", accents),
     ];
+    let liquid = app.prefs.liquid_glass;
+    rows.push(setting(t, "Liquid Glass", "Glass panels, toolbars and controls. Turn off for solid ones.",
+        crate::widgets::switch(t, "settings/liquid-glass", liquid, |s: &mut App, on| s.set_prefs(|p| p.liquid_glass = on))));
     // Only macOS draws the material behind the panels; elsewhere they are solid.
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") && liquid {
         let v = app.prefs.vibrancy;
         let slider = crate::widgets::slider(t, "settings/vibrancy", "Amount", format!("{}%", (v * 100.0).round()), v, |s: &mut App, value, phase, _| {
             // Follow the knob live in 5% steps; write settings.json once, on release.
@@ -338,13 +335,6 @@ fn agents(t: &Theme, app: &App) -> El {
                 .child(button.on_press(move |s: &mut App| s.connect_agent(agent))),
         );
     }
-    let review = crate::review_cli::SUPPORTED.into_iter().map(|agent| {
-        let flag = crate::review_cli::bit(agent);
-        let allowed = app.prefs.review_agents & flag != 0;
-        setting(t, agent.label(), "Allow Sheet to start this CLI when you choose Run on a comment.",
-            secondary(t, &format!("settings/review/{}", agent.id()), if allowed { "On" } else { "Off" })
-                .on_press(move |s: &mut App| s.set_prefs(|prefs| prefs.review_agents ^= flag)))
-    }).collect();
     let server = match &app.server {
         Ok(addr) => format!("Agents reach Sheet at http://{addr}/mcp while Sheet is open. Connect writes that address into each agent's settings."),
         Err(e) => format!("Sheet's MCP server is not running here ({e}). Agents can still use one started with `sheet-mcp`."),
@@ -352,8 +342,6 @@ fn agents(t: &Theme, app: &App) -> El {
     col().w_full()
         .child(heading(t, "Agents", &server))
         .child(group(t, list))
-        .child(heading(t, "Comment review", "Start an agent on a review thread from Sheet."))
-        .child(group(t, review))
         .child(group(t, vec![setting(t, "Design skill", "Teaches agents how to build and check designs here. Installs into every agent's skills folder on this machine.", secondary(t, "settings/skill", "Install skill").on_press(|s: &mut App| s.install_skill()))]))
 }
 

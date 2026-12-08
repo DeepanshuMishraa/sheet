@@ -42,6 +42,8 @@ pub struct Theme {
     pub field_edge: Color,
     /// How much of the macOS material shows through `vibrant` panels (Settings › Vibrancy).
     pub glass: f32,
+    /// Liquid glass on floating chrome and panels (Settings › Liquid Glass); off is solid.
+    pub liquid: bool,
 }
 
 fn hex(s: &str) -> Color {
@@ -79,6 +81,7 @@ impl Theme {
             field: hex("#171717").alpha(0.045),
             field_edge: Color::TRANSPARENT,
             glass: 1.0,
+            liquid: true,
         }
     }
 
@@ -112,6 +115,7 @@ impl Theme {
             field: Color::WHITE.alpha(0.06),
             field_edge: Color::TRANSPARENT,
             glass: 1.0,
+            liquid: true,
         }
     }
 
@@ -134,6 +138,16 @@ impl Theme {
     pub fn with_glass(mut self, glass: f32) -> Theme {
         self.glass = glass.clamp(0.0, 1.0);
         self
+    }
+
+    pub fn with_liquid(mut self, liquid: bool) -> Theme {
+        self.liquid = liquid;
+        self
+    }
+
+    /// Whether floating chrome draws the refracting liquid-glass lens.
+    pub fn lens(&self) -> bool {
+        crate::lens::ON && self.liquid
     }
 }
 
@@ -170,11 +184,24 @@ pub fn elevation(t: &Theme) -> [rune::Shadow; 3] {
 /// lens, see `lens.rs`) added as `e`'s first child, so call this before adding `e`'s content;
 /// `radius` is `e`'s corner radius. Elsewhere it is the frosted slab below.
 pub fn glass(t: &Theme, e: rune::El, radius: f32, g: crate::lens::Glass) -> rune::El {
-    if crate::lens::ON {
+    if t.lens() {
         // Only the far, soft lift: a near shadow would refract into the rim as a grey ring.
         return e.box_shadow(elevation(t)[2]).child(crate::lens::glass_layer(g, radius));
     }
+    if !t.liquid {
+        return solid(t, e);
+    }
     frosted(t, e)
+}
+
+/// Floating chrome with liquid glass off: an opaque float slab, edged and lifted.
+pub fn solid(t: &Theme, e: rune::El) -> rune::El {
+    let [lit, contact, ambient] = elevation(t);
+    e.fill(t.float)
+        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: if t.dark { Color::WHITE.alpha(0.08) } else { Color::BLACK.alpha(0.07) }, inset: false })
+        .box_shadow(lit)
+        .box_shadow(contact)
+        .box_shadow(ambient)
 }
 
 /// The frosted slab other platforms use for floating chrome: the backdrop blurred through a
@@ -219,7 +246,13 @@ pub fn island(t: &Theme, e: rune::El) -> rune::El {
         .box_shadow(contact)
         .box_shadow(rune::Shadow { x: 0.0, y: 8.0, blur: 24.0, spread: -10.0, color: Color::BLACK.alpha(if t.dark { 0.5 } else { 0.14 }), inset: false });
     let tint = if t.dark { Color::WHITE.alpha(0.045) } else { Color::WHITE.alpha(0.72) };
-    if cfg!(target_os = "macos") { e.fill(tint).system_material(rune::SystemMaterial::Glass) } else { e.fill(tint) }
+    if !t.liquid {
+        e.fill(t.surface)
+    } else if cfg!(target_os = "macos") {
+        e.fill(tint).system_material(rune::SystemMaterial::Glass)
+    } else {
+        e.fill(tint)
+    }
 }
 
 /// The accent hues on offer, as `@sheet/shell/lib/accent` has them. Mono is the default.

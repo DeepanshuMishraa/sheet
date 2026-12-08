@@ -1,54 +1,17 @@
 //! Canvas review gestures, anchored threads and the proposed-fix preview.
 
-use std::rc::Rc;
-use std::sync::{Arc, Mutex};
-
 use rune::{Color, Drag, El, Phase, ScrollSpec, TextEdit, Tx, col, el, row, text_input};
 use sheet_db::{
     Comment, Db,
     comments::{Anchor, Markup, NewComment, Position, Status, mention},
 };
-use sheet_model::{Document, Node, PageId};
+use sheet_model::{Node, PageId};
 
 use crate::App;
 use crate::editor::{Editor, Gesture, RightTab, Tool};
 use crate::panels::ago;
-use crate::theme::{Theme, ty};
-use crate::widgets::{Seg, field_input, ghost, label, primary, segmented, slider};
-
-#[derive(Clone, Copy, Default, PartialEq)]
-enum Mark {
-    #[default]
-    Pin,
-    Text,
-    Arrow,
-    Box,
-    Highlight,
-    Freehand,
-}
-
-impl Mark {
-    fn shape(self, track: &[Point]) -> Option<Markup> {
-        let start = *track.first()?;
-        let end = *track.last()?;
-        if start == end && self != Self::Freehand {
-            return None;
-        }
-        let rect = between(start, end);
-        match self {
-            Self::Arrow => Some(Markup::Arrow {
-                from: start,
-                to: end,
-            }),
-            Self::Box if rect[2] > 0.0 && rect[3] > 0.0 => Some(Markup::Box { rect }),
-            Self::Highlight if rect[2] > 0.0 && rect[3] > 0.0 => Some(Markup::Highlight { rect }),
-            Self::Freehand if track.len() > 1 => Some(Markup::Freehand {
-                points: track.to_vec(),
-            }),
-            _ => None,
-        }
-    }
-}
+use crate::theme::{Theme, mo, ty};
+use crate::widgets::{Seg, field_input, ghost, label, primary, segmented};
 
 type Point = [f32; 2];
 
@@ -57,37 +20,14 @@ pub struct ReviewUi {
     pub active: Option<String>,
     pub pending: Option<Anchor>,
     hovered: Option<String>,
-    activity: Option<(String, Vec<sheet_db::comments::Activity>)>,
     pub reply: TextEdit,
-    editing: Option<String>,
-    pub shown_page_only: bool,
-    filter: TextEdit,
-    batch_target: Option<String>,
-    marked: Vec<String>,
-    mark: Mark,
-    markup: Vec<Markup>,
     track: Vec<Point>,
-    comparison: Option<Comparison>,
-    split: f32,
-    launch: Option<crate::review_cli::Launch>,
-    running: Option<ReviewResult>,
-}
-
-type ReviewResult = Arc<Mutex<Option<Result<(), String>>>>;
-
-struct Comparison {
-    before: rune::Pixels,
-    after: rune::Pixels,
-    main_revision: i64,
-    draft_revision: i64,
 }
 
 impl ReviewUi {
     pub fn clear_draft(&mut self) {
         self.pending = None;
-        self.markup.clear();
         self.track.clear();
-        self.mark = Mark::Pin;
     }
 }
 
@@ -109,99 +49,6 @@ fn union([x, y, w, h]: [f32; 4], [rx, ry, rw, rh]: [f32; 4]) -> [f32; 4] {
         (x + w).max(rx + rw) - left,
         (y + h).max(ry + rh) - top,
     ]
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct ReviewCrop {
-    page: PageId,
-    rect: [f32; 4],
-}
-
-fn crop(doc: &Document, anchor: &Anchor, images: &sheet_render::Images) -> Option<ReviewCrop> {
-    match anchor {
-        Anchor::Region { page_id, rect, .. } => {
-            return Some(ReviewCrop {
-                page: page_id.clone(),
-                rect: *rect,
-            });
-        }
-        Anchor::Node { node_id, .. } | Anchor::Text { node_id, .. }
-            if doc.nodes.contains_key(node_id) =>
-        {
-            let page = sheet_render::page_of(doc, node_id);
-            let (styled, layout) = sheet_render::lay_out(doc, &page, images);
-            if let Anchor::Text { start, end, .. } = anchor
-                && let Some(Node::Text(text)) = doc.nodes.get(node_id)
-                && let Some(owner) = text.parent_id.as_ref().and_then(|id| styled.by_id.get(id))
-                && let Some(rect) =
-                    layout
-                        .boxes
-                        .iter()
-                        .filter(|b| b.styled == *owner)
-                        .find_map(|b| {
-                            let sheet_layout::Content::Text(run) = &b.content else {
-                                return None;
-                            };
-                            let [x, y, width, _] = b.rect;
-                            (run.text == text.text)
-                                .then(|| {
-                                    sheet_render::text_host::review_text_boxes(
-                                        run, width, *start, *end,
-                                    )
-                                })?
-                                .into_iter()
-                                .map(|[left, top, w, h]| [x + left, y + top, w, h])
-                                .reduce(union)
-                        })
-            {
-                return Some(ReviewCrop { page, rect });
-            }
-            let element = match doc.nodes.get(node_id) {
-                Some(Node::Text(text)) => text.parent_id.as_ref().unwrap_or(node_id),
-                _ => node_id,
-            };
-            if let Some(&i) = layout.by_node.get(element) {
-                return Some(ReviewCrop {
-                    page,
-                    rect: layout.boxes[i].rect,
-                });
-            }
-        }
-        _ => {}
-    }
-    anchor.position().map(|p| ReviewCrop {
-        page: p.page_id,
-        rect: [p.at[0] - 100.0, p.at[1] - 75.0, 200.0, 150.0],
-    })
-}
-
-fn review_crops(
-    before: &Document,
-    after: &Document,
-    anchor: &Anchor,
-    images: &sheet_render::Images,
-) -> Option<[ReviewCrop; 2]> {
-    let first = crop(before, anchor, images);
-    let second = crop(after, anchor, images);
-    let a = first.clone().or_else(|| second.clone())?;
-    let b = second.unwrap_or_else(|| a.clone());
-    if a.page == b.page {
-        let [x, y, w, h] = union(a.rect, b.rect);
-        let shared = ReviewCrop {
-            page: a.page,
-            rect: [x - 20.0, y - 20.0, w + 40.0, h + 40.0],
-        };
-        return Some([shared.clone(), shared]);
-    }
-    let w = a.rect[2].max(b.rect[2]) + 40.0;
-    let h = a.rect[3].max(b.rect[3]) + 40.0;
-    Some([a, b].map(|c| {
-        let [x, y, ow, oh] = c.rect;
-        ReviewCrop {
-            page: c.page,
-            rect: [x + (ow - w) / 2.0, y + (oh - h) / 2.0, w, h],
-        }
-    }))
 }
 
 fn overlaps([x, y, w, h]: [f32; 4], [rx, ry, rw, rh]: [f32; 4]) -> bool {
@@ -385,12 +232,12 @@ impl Editor {
         self.set_tool(db, Tool::Comment);
         self.set_right(db, RightTab::Comments);
         self.comment_ui.active = None;
-        self.comment_ui.comparison = None;
-        self.comment_ui.launch = None;
         self.show_resolved = false;
     }
 
-    pub fn save_comment(&mut self, db: &Db, assign: bool) {
+    /// Posts the draft on the pending spot (or the selected layer). An @agent mention
+    /// assigns it to that agent.
+    pub fn save_comment(&mut self, db: &Db) {
         let anchor = self.comment_ui.pending.clone().or_else(|| {
             let id = self.selected.clone()?;
             let fallback = self.displayed_rect(&id).map(|[x, y, w, _]| Position {
@@ -414,8 +261,7 @@ impl Editor {
             Anchor::Region { .. } => "Region".into(),
             Anchor::Canvas { .. } => "Canvas".into(),
         };
-        let assignee = mention(&self.comment_draft.text)
-            .or_else(|| assign.then_some(self.comment_ui.batch_target.as_deref().unwrap_or("any")));
+        let assignee = mention(&self.comment_draft.text);
         let result = anchor.validate(&self.doc).and_then(|()| {
             db.create_comment_thread(
                 &self.design.id,
@@ -424,20 +270,17 @@ impl Editor {
                     label: &label,
                     body: &self.comment_draft.text,
                     author: "user",
-                    markup: self.comment_ui.markup.clone(),
+                    markup: Vec::new(),
                     assign: assignee,
                 },
             )
         });
         match result {
             Ok(comment) => {
-                if self.tool == Tool::Comment && assignee.is_none() {
-                    self.comment_ui.marked.push(comment.id.clone());
-                }
                 self.comment_draft = TextEdit::new("");
                 self.comment_ui.clear_draft();
                 self.comment_ui.active = Some(comment.id);
-                self.comment_ui.comparison = None;
+                self.status = Some("Comment added".into());
             }
             Err(error) => self.status = Some(error.to_string()),
         }
@@ -464,10 +307,6 @@ impl Editor {
         }
         if self.comment_ui.active.as_deref() != Some(id) {
             self.comment_ui.reply = TextEdit::new("");
-            self.comment_ui.editing = None;
-            self.comment_ui.activity = None;
-            self.comment_ui.comparison = None;
-            self.comment_ui.launch = None;
         }
         self.comment_ui.active = Some(id.to_owned());
         self.comment_ui.clear_draft();
@@ -476,131 +315,11 @@ impl Editor {
     }
 
     fn reply_comment(&mut self, db: &Db, id: &str) {
-        let text = &self.comment_ui.reply.text;
-        let result = if let Some(message) = &self.comment_ui.editing {
-            db.edit_comment_message(&self.design.id, id, message, "user", text)
-        } else {
-            db.reply_to_comment(&self.design.id, id, "user", text)
-                .map(|_| ())
-        };
-        match result {
-            Ok(()) => {
-                self.comment_ui.reply = TextEdit::new("");
-                self.comment_ui.editing = None;
-            }
+        match db.reply_to_comment(&self.design.id, id, "user", &self.comment_ui.reply.text) {
+            Ok(_) => self.comment_ui.reply = TextEdit::new(""),
             Err(error) => self.status = Some(error.to_string()),
         }
         self.refresh_comments(db);
-    }
-
-    fn assign_marked(&mut self, db: &Db, target: &str) {
-        let ids: Vec<_> = self.comment_ui.marked.iter().map(String::as_str).collect();
-        match db.assign_comments(&self.design.id, &ids, target) {
-            Ok(()) => self.comment_ui.marked.clear(),
-            Err(error) => self.status = Some(error.to_string()),
-        }
-        self.refresh_comments(db);
-    }
-
-    fn run_review_cli(&mut self, db: &Db, allowed: u8) {
-        let Some(launch) = self.comment_ui.launch.take() else {
-            return;
-        };
-        if allowed & crate::review_cli::bit(launch.agent) == 0 || self.comment_ui.running.is_some()
-        {
-            return;
-        }
-        let threads: Vec<_> = launch.threads.iter().map(String::as_str).collect();
-        if let Err(error) = db.assign_comments(
-            &self.design.id,
-            &threads,
-            crate::review_cli::target(launch.agent),
-        ) {
-            self.status = Some(error.to_string());
-            return;
-        }
-        let result: ReviewResult = Arc::new(Mutex::new(None));
-        let reply = result.clone();
-        let name = launch.agent.label();
-        let started = std::thread::Builder::new().name("sheet-comment-review".into()).spawn(move || {
-            let outcome = launch.start().and_then(|mut child| {
-                let status = child.wait().map_err(|e| format!("Could not wait for {name} ({e})."))?;
-                if status.success() { Ok(()) } else {
-                    Err(format!("{name} stopped ({status}). Check that the CLI is signed in and connected to Sheet."))
-                }
-            });
-            if let Ok(mut slot) = reply.lock() { *slot = Some(outcome); }
-        });
-        match started {
-            Ok(_) => {
-                self.comment_ui.running = Some(result);
-                self.status = Some(format!("Started {name} for this review."));
-            }
-            Err(error) => {
-                self.status = Some(format!("Could not start the comment review ({error})."))
-            }
-        }
-        self.refresh_comments(db);
-    }
-
-    pub fn review_cli_arrived(&mut self) -> bool {
-        let Some(result) = self
-            .comment_ui
-            .running
-            .as_ref()
-            .and_then(|job| job.lock().ok()?.take())
-        else {
-            return false;
-        };
-        self.comment_ui.running = None;
-        if let Err(error) = result {
-            self.status = Some(error);
-        }
-        true
-    }
-
-    fn compare_comment_fix(&mut self, db: &Db, id: &str, branch: &str) -> Result<(), String> {
-        let c = db.comment(&self.design.id, id).map_err(|e| e.to_string())?;
-        let main = db.get(&self.design.id).map_err(|e| e.to_string())?;
-        let (draft, base, proposed) = db
-            .draft(&self.design.id, branch)
-            .map_err(|e| e.to_string())?;
-        let merged =
-            sheet_model::merge::merge(&base, &main.document, &proposed, &Default::default())
-                .map_err(|e| e.to_string())?;
-        let after = if merged.unresolved.is_empty() {
-            merged.document
-        } else {
-            proposed
-        };
-        let [before, after_crop] = review_crops(&main.document, &after, &c.anchor, &self.images)
-            .ok_or_else(|| "This comment has no area to preview.".to_owned())?;
-        let capture = |doc, crop: ReviewCrop| {
-            let cap = sheet_render::capture::capture_region(
-                Rc::new(doc),
-                &crop.page,
-                crop.rect,
-                &[],
-                &self.images,
-            )
-            .map_err(|e| e.to_string())?;
-            let rgba = image::load_from_memory(&cap.bytes)
-                .map_err(|e| e.to_string())?
-                .into_rgba8();
-            Ok::<_, String>(rune::Pixels::from_rgba(
-                cap.width,
-                cap.height,
-                rgba.into_raw(),
-            ))
-        };
-        self.comment_ui.comparison = Some(Comparison {
-            before: capture(main.document, before)?,
-            after: capture(after, after_crop)?,
-            main_revision: main.summary.revision,
-            draft_revision: draft.revision,
-        });
-        self.comment_ui.split = 0.5;
-        Ok(())
     }
 
     fn apply_comment_fix(&mut self, db: &Db, branch: &str) {
@@ -613,14 +332,6 @@ impl Editor {
                 return;
             }
         };
-        if let Some(preview) = &self.comment_ui.comparison
-            && (comparison.main_revision != preview.main_revision
-                || comparison.draft.revision != preview.draft_revision)
-        {
-            self.comment_ui.comparison = None;
-            self.status = Some("The main design or the draft changed. Compare the fix again.".into());
-            return;
-        }
         if !comparison.unresolved.is_empty() {
             self.switch_branch(db, Some(branch));
             if self.branch.as_ref().is_some_and(|b| b.id == branch) {
@@ -650,7 +361,6 @@ impl Editor {
             }
             Err(error) => self.status = Some(error.to_string()),
         }
-        self.comment_ui.comparison = None;
     }
 
     fn discard_comment_fix(&mut self, db: &Db, branch: &str) {
@@ -668,7 +378,6 @@ impl Editor {
                 }
                 self.refresh_comments(db);
                 self.refresh_branches(db);
-                self.comment_ui.comparison = None;
             }
             Err(error) => self.status = Some(error.to_string()),
         }
@@ -680,7 +389,6 @@ pub fn drag(ed: &mut Editor, db: &Db, d: &Drag, tx: &mut Tx, at: Point) -> bool 
     if ed.tool != Tool::Comment || matches!(ed.gesture, Gesture::Panning { .. }) {
         return false;
     }
-    let mark = ed.comment_ui.mark;
     match d.phase {
         Phase::Down => {
             if ed.right != RightTab::Comments || !ed.right_open {
@@ -691,45 +399,23 @@ pub fn drag(ed: &mut Editor, db: &Db, d: &Drag, tx: &mut Tx, at: Point) -> bool 
             ed.comment_ui.track.push(at);
         }
         Phase::Move if !ed.comment_ui.track.is_empty() => {
-            if mark == Mark::Freehand {
-                if ed.comment_ui.track.len() < 511 && ed.comment_ui.track.last() != Some(&at) {
-                    ed.comment_ui.track.push(at);
-                }
-            } else {
-                ed.comment_ui.track.truncate(1);
-                ed.comment_ui.track.push(at);
-            }
+            ed.comment_ui.track.truncate(1);
+            ed.comment_ui.track.push(at);
         }
         Phase::Up => {
-            let mut track = std::mem::take(&mut ed.comment_ui.track);
+            let track = std::mem::take(&mut ed.comment_ui.track);
             let Some(&start) = track.first() else {
                 return true;
             };
             if d.cancelled() {
                 return true;
             }
-            if mark == Mark::Freehand {
-                track.push(at);
-            } else {
-                track.truncate(1);
-                track.push(at);
-            }
             let rect = between(start, at);
             let is_region = rect[2] * ed.zoom > 4.0 && rect[3] * ed.zoom > 4.0;
-            if let Some(shape) = mark.shape(&track) {
-                if ed.comment_ui.markup.len() == 64 {
-                    ed.status = Some("A comment can contain up to 64 markup shapes.".into());
-                    return true;
-                }
-                ed.comment_ui.markup.push(shape);
-                ed.comment_ui.pending.get_or_insert(Anchor::Canvas {
-                    page_id: ed.page.clone(),
-                    at: start,
-                });
-            } else if mark == Mark::Text || (mark == Mark::Pin && tx.mods().shift) {
-                ed.comment_ui.pending =
-                    Some(text_anchor(ed, start, at).unwrap_or_else(|| point_anchor(ed, start)));
-            } else if mark == Mark::Pin && is_region {
+            // A click pins a layer, a drag marks an area, and Shift-drag picks words.
+            ed.comment_ui.pending = Some(if tx.mods().shift {
+                text_anchor(ed, start, at).unwrap_or_else(|| point_anchor(ed, start))
+            } else if is_region {
                 let mut ids: Vec<_> = ed
                     .layout
                     .by_node
@@ -739,16 +425,15 @@ pub fn drag(ed: &mut Editor, db: &Db, d: &Drag, tx: &mut Tx, at: Point) -> bool 
                     .collect();
                 ids.sort();
                 ids.truncate(100);
-                ed.comment_ui.pending = Some(Anchor::Region {
+                Anchor::Region {
                     page_id: ed.page.clone(),
                     rect,
                     node_ids: ids,
-                });
-            } else if mark == Mark::Pin {
-                ed.comment_ui.pending = Some(point_anchor(ed, at));
-            }
+                }
+            } else {
+                point_anchor(ed, at)
+            });
             ed.comment_ui.active = None;
-            ed.comment_ui.comparison = None;
             if ed.comment_ui.pending.is_some() {
                 tx.focus("comment-pin-draft", false);
             }
@@ -792,71 +477,6 @@ fn input(t: &Theme, ed: &Editor, key: &str) -> El {
         .on_edit(|s: &mut App| s.editor_edit(|e| Some(&mut e.comment_draft)))
         .on_submit(|s: &mut App, _| s.with_editor(|e, db| e.add_comment(db)));
     field_input(t, input, key)
-}
-
-/// Agents a comment can be sent to by name; anything else means any agent.
-pub const COMMENT_AGENTS: [&str; 3] = ["claude", "codex", "cursor"];
-
-/// Sets who `Send to …` assigns to, and remembers it for the next launch.
-fn pick_agent(s: &mut App, id: &str) {
-    let agent = COMMENT_AGENTS.into_iter().find(|a| *a == id);
-    if let Some(ed) = s.editor_mut() {
-        ed.remember_agent(agent);
-    }
-    s.set_prefs(|p| p.comment_agent = agent);
-}
-
-impl Editor {
-    /// The agent `Send to …` assigns to, as chosen last time (`None` is any agent).
-    pub fn remember_agent(&mut self, agent: Option<&str>) {
-        self.comment_ui.batch_target = agent.map(str::to_owned);
-    }
-}
-
-fn composer_buttons(t: &Theme, ed: &Editor) -> El {
-    use crate::menu::{Item, Menu};
-    use sheet_server::AgentKind;
-    let mut targets = vec![("any", "Any agent")];
-    for activity in &ed.agents {
-        let kind = activity.agent.kind;
-        let id = match kind {
-            AgentKind::Claude => "claude",
-            AgentKind::Codex => "codex",
-            AgentKind::Cursor => "cursor",
-            _ => continue,
-        };
-        if !targets.iter().any(|(key, _)| *key == id) {
-            targets.push((id, kind.label()));
-        }
-    }
-    let target = ed.comment_ui.batch_target.as_deref().unwrap_or("any");
-    let name = match target {
-        "claude" => "Claude",
-        "codex" => "Codex",
-        "cursor" => "Cursor",
-        _ => "Any agent",
-    };
-    row()
-        .items_center()
-        .gap(6.0)
-        .child(
-            primary(t, "comment/add", "Post")
-                .on_press(|s: &mut App| s.with_editor(|e, db| e.save_comment(db, false))),
-        )
-        .child(
-            ghost(t, "comment/post-assign", format!("Send to {name}"))
-                .on_press(|s: &mut App| s.with_editor(|e, db| e.save_comment(db, true))),
-        )
-        .child(ghost(t, "comment/assign-target", "▾").label("Choose an agent")
-            .on_press(move |s: &mut App| {
-                let mut menu = Menu::new("comment/assign-target", |s, id, _| {
-                    pick_agent(s, id);
-                });
-                for &(id, name) in &targets {
-                    menu = menu.item(Item::new(id, name));
-                }
-                s.open_menu(menu);
-            }))
 }
 
 pub fn overlay(t: &Theme, ed: &Editor, mut layer: El) -> El {
@@ -1001,44 +621,15 @@ pub fn overlay(t: &Theme, ed: &Editor, mut layer: El) -> El {
                 .on_press(move |s: &mut App| s.with_editor(|e, db| e.open_comment(db, &id))),
         );
     }
-    for mark in &ed.comment_ui.markup {
-        layer = layer.child(sheet_render::annotations::paint(
-            mark,
-            [0.0, 0.0],
-            z,
-            t.selection,
-        ));
-    }
-    let track = &ed.comment_ui.track;
-    if let Some(mark) = ed.comment_ui.mark.shape(track).or_else(|| {
-        (ed.comment_ui.mark == Mark::Pin && track.len() == 2).then(|| Markup::Box {
-            rect: between(track[0], track[1]),
-        })
-    }) {
-        layer = layer.child(sheet_render::annotations::paint(
-            &mark,
-            [0.0, 0.0],
-            z,
-            t.selection,
-        ));
-    }
-    if ed.comment_ui.mark == Mark::Text
-        && let [from, to] = track.as_slice()
-        && let Some(Anchor::Text {
-            node_id,
-            start,
-            end,
-            ..
-        }) = text_anchor(ed, *from, *to)
+    if let [from, to] = ed.comment_ui.track.as_slice()
+        && from != to
     {
-        for rect in text_rects(ed, &node_id, start, end) {
-            layer = layer.child(sheet_render::annotations::paint(
-                &Markup::Highlight { rect },
-                [0.0, 0.0],
-                z,
-                t.selection,
-            ));
-        }
+        layer = layer.child(sheet_render::annotations::paint(
+            &Markup::Box { rect: between(*from, *to) },
+            [0.0, 0.0],
+            z,
+            t.selection,
+        ));
     }
     if let Some(anchor) = &ed.comment_ui.pending
         && let Some([x, y]) = position(ed, anchor)
@@ -1088,65 +679,32 @@ pub fn overlay(t: &Theme, ed: &Editor, mut layer: El) -> El {
             col()
                 .key("comment-composer")
                 .absolute(x * z + dx, y * z + dy)
-                .w(250.0)
-                .padding(10.0)
-                .gap(6.0)
-                .radius(10.0)
+                .w(260.0)
+                .padding(6.0)
+                .radius(12.0)
+                .continuous_corners()
                 .fill(t.float)
                 .border(1.0, t.border)
-                .child(input(t, ed, "comment-pin-draft"))
-                .child(composer_buttons(t, ed)),
+                .transition(rune::Transition::offset(0.0, 4.0).combined(rune::Transition::opacity()))
+                .transition_motion(mo::ENTER, mo::EXIT)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .items_center()
+                        .child(input(t, ed, "comment-pin-draft").grow(1.0).min_w(0.0))
+                        .child(
+                            primary(t, "comment/add", "Post")
+                                .on_press(|s: &mut App| s.with_editor(|e, db| e.add_comment(db))),
+                        ),
+                ),
         );
     }
     layer
 }
 
-pub fn panel(t: &Theme, ed: &Editor, review_agents: u8) -> El {
+pub fn panel(t: &Theme, ed: &Editor) -> El {
     let mut body = col().w_full().gap(8.0).px(12.0).py(10.0);
-    if ed.tool == Tool::Comment {
-        let mark_button = |key, title, mark| {
-            let button = if ed.comment_ui.mark == mark {
-                primary(t, key, title)
-            } else {
-                ghost(t, key, title)
-            };
-            button.on_press(move |s: &mut App| {
-                if let Some(ed) = s.editor_mut() {
-                    ed.comment_ui.mark = mark;
-                }
-            })
-        };
-        body = body
-            .child(
-                row()
-                    .gap(4.0)
-                    .child(mark_button("comment/point", "Pin", Mark::Pin))
-                    .child(mark_button("comment/text-anchor", "Text", Mark::Text))
-                    .child(mark_button("comment/arrow", "Arrow", Mark::Arrow))
-                    .child(mark_button("comment/box", "Box", Mark::Box)),
-            )
-            .child(
-                row()
-                    .gap(4.0)
-                    .child(mark_button(
-                        "comment/highlight",
-                        "Highlight",
-                        Mark::Highlight,
-                    ))
-                    .child(mark_button("comment/freehand", "Freehand", Mark::Freehand)),
-            );
-        if ed.comment_ui.pending.is_none() && ed.comment_ui.active.is_none() {
-            body = body.child(
-                label(
-                    "Click to pin feedback. Drag an area or use Text to select words.",
-                    ty::XS,
-                    t.muted_fg,
-                )
-                .wrap()
-                .w_full(),
-            );
-        }
-    }
     let resolved = ed.comments.iter().filter(|c| c.resolved_at.is_some()).count();
     let open = ed.comments.len() - resolved;
     body = body.child(segmented(t, "comments/status", vec![
@@ -1156,95 +714,21 @@ pub fn panel(t: &Theme, ed: &Editor, review_agents: u8) -> El {
         if let Some(ed) = s.editor_mut() {
             ed.show_resolved = id == "resolved";
         }
-    })).child(ghost(t, "comments/page-filter", if ed.comment_ui.shown_page_only {
-        "This page ▾"
-    } else {
-        "All pages ▾"
-    }).on_press(|s: &mut App| {
-        use crate::menu::{Item, Menu};
-        s.open_menu(Menu::new("comments/page-filter", |s, id, _| {
-            if let Some(ed) = s.editor_mut() {
-                ed.comment_ui.shown_page_only = id == "page";
-            }
-        })
-        .item(Item::new("all", "All pages"))
-        .item(Item::new("page", "This page")));
     }));
-    if ed.comments.len() > 1 {
-        body = body.child(field_input(
-            t,
-            text_input(&ed.comment_ui.filter, ty::SM)
-                .key("comment-filter")
-                .label("Filter comments")
-                .w_full()
-                .color(t.ink)
-                .placeholder("Filter by author, agent, or status", t.muted_fg)
-                .on_edit(|s: &mut App| s.editor_edit(|e| Some(&mut e.comment_ui.filter))),
-            "comment-filter",
-        ));
-    }
-    if !ed.comment_ui.marked.is_empty() {
-        let options = [
-            ("any", "Any"),
-            ("claude", "Claude"),
-            ("codex", "Codex"),
-            ("cursor", "Cursor"),
-        ]
-        .map(|(id, label)| Seg {
-            id: id.into(),
-            icon: None,
-            label: label.into(),
-            help: None,
-        });
-        let agent = ed.comment_ui.batch_target.as_deref().unwrap_or("any");
-        body = body.child(segmented(
-            t,
-            "comments/agent",
-            Vec::from(options),
-            agent,
-            |s, id, _| {
-                pick_agent(s, id);
-            },
-        ));
-        let agent = agent.to_owned();
-        body = body.child(
-            primary(
-                t,
-                "comments/send",
-                format!("Send {} to agent", ed.comment_ui.marked.len()),
-            )
-            .on_press(move |s: &mut App| s.with_editor(|e, db| e.assign_marked(db, &agent))),
-        );
-    }
     let mut any = false;
-    let filter = ed.comment_ui.filter.text.trim().to_ascii_lowercase();
     for (number, c) in ed.comments.iter().enumerate().rev() {
-        if c.resolved_at.is_some() != ed.show_resolved
-            || (ed.comment_ui.shown_page_only && page_at(ed, &c.anchor) != ed.page)
-            || (!filter.is_empty()
-                && !author(&c.author).to_ascii_lowercase().contains(&filter)
-                && !c.status.kind().contains(&filter)
-                && !c
-                    .status
-                    .agent()
-                    .is_some_and(|agent| agent.to_ascii_lowercase().contains(&filter))
-                && !state_text(&c.status).to_ascii_lowercase().contains(&filter))
-        {
+        if c.resolved_at.is_some() != ed.show_resolved {
             continue;
         }
         any = true;
-        body = body.child(thread(t, ed, c, number + 1, review_agents));
+        body = body.child(thread(t, ed, c, number + 1));
     }
     if !any {
-        body = body.child(label(
-            if ed.show_resolved {
-                "No resolved comments."
-            } else {
-                "Press C and click anywhere to leave feedback. Assign it to an agent and review the fix before it lands."
-            },
-            ty::XS,
-            t.muted_fg,
-        ).wrap().w_full());
+        body = body.child(
+            col().w_full().py(24.0).gap(4.0).items_center()
+                .child(label(if ed.show_resolved { "No resolved comments" } else { "No comments yet" }, ty::SM, t.ink))
+                .children((!ed.show_resolved).then(|| label("Click any layer to leave a comment.", ty::XS, t.muted_fg))),
+        );
     }
     col()
         .key("comments")
@@ -1255,485 +739,82 @@ pub fn panel(t: &Theme, ed: &Editor, review_agents: u8) -> El {
         .child(body)
 }
 
-fn thread(t: &Theme, ed: &Editor, c: &Comment, number: usize, review_agents: u8) -> El {
+/// One comment: its layer, what was said and the replies, then Resolve. The open one also
+/// takes a reply.
+fn thread(t: &Theme, ed: &Editor, c: &Comment, number: usize) -> El {
     let id = c.id.clone();
     let pick = id.clone();
     let focused = ed.comment_ui.active.as_deref() == Some(&id);
     let removed = matches!(c.anchor, Anchor::Node { .. } | Anchor::Text { .. })
         && !ed.doc.nodes.contains_key(&c.node_id);
-    let title = if removed {
-        format!("{number} · {} · Layer removed", c.node_label)
+    let layer = if removed {
+        format!("{} · removed", c.node_label)
     } else {
-        format!("{number} · {}", c.node_label)
+        c.node_label.clone()
     };
+    let badge = el().size(18.0, 18.0).radius(9.0).center().fill(tint(t, &c.status))
+        .child(label(number.to_string(), ty::XS, t.accent_fg));
     let mut card = col()
         .key(format!("comment/{id}"))
         .w_full()
-        .gap(6.0)
+        .gap(8.0)
         .padding(10.0)
-        .radius(8.0)
-        .fill(t.well)
-        .border(if focused { 1.0 } else { 0.0 }, t.line)
+        .radius(10.0)
+        .continuous_corners()
+        .fill(if focused { t.hover } else { t.well })
+        .hover(t.hover)
+        .motion(crate::theme::mo::HOVER)
+        .on_press(move |s: &mut App| s.with_editor(|e, db| e.open_comment(db, &pick)))
         .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .items_center()
-                .child(
-                    ghost(t, &format!("comment/open/{id}"), title)
-                        .min_w(0.0)
-                        .grow(1.0)
-                        .on_press(move |s: &mut App| {
-                            s.with_editor(|e, db| e.open_comment(db, &pick))
-                        }),
-                )
-                .child(label(state_text(&c.status), ty::XS, tint(t, &c.status)).truncate()),
+            row().w_full().gap(8.0).items_center()
+                .child(badge)
+                .child(label(layer, ty::XS, t.muted_fg).truncate().grow(1.0).min_w(0.0))
+                .child(label(ago(c.created_at), ty::XS, t.muted_fg)),
         );
-    if !focused {
-        return card
-            .child(label(c.body.clone(), ty::SM, t.ink).wrap().w_full())
-            .child(label(
-                format!("{} · {}", author(&c.author), ago(c.created_at)),
-                ty::XS,
-                t.muted_fg,
-            ));
-    }
     for message in &c.messages {
-        card = card.child(message_view(t, &c.id, message));
+        card = card.child(message_view(t, message));
     }
-    let editing = ed.comment_ui.editing.is_some();
-    let reply_id = id.clone();
-    let input = text_input(&ed.comment_ui.reply, ty::SM)
-        .key("comment-reply")
-        .label(if editing { "Edit message" } else { "Reply" })
-        .w_full()
-        .color(t.ink)
-        .placeholder(if editing { "Edit message" } else { "Reply" }, t.muted_fg)
-        .on_edit(|s: &mut App| s.editor_edit(|e| Some(&mut e.comment_ui.reply)))
-        .on_submit(move |s: &mut App, _| s.with_editor(|e, db| e.reply_comment(db, &reply_id)));
-    card = card.child(field_input(t, input, "comment-reply"));
-    let reply = id.clone();
-    let mut compose_actions = row().gap(6.0).child(
-        ghost(
-            t,
-            "comment/reply",
-            if editing { "Save edit" } else { "Reply" },
-        )
-        .on_press(move |s: &mut App| s.with_editor(|e, db| e.reply_comment(db, &reply))),
-    );
-    if editing {
-        compose_actions = compose_actions.child(
-            ghost(t, "comment/edit-cancel", "Cancel edit").on_press(|s: &mut App| {
-                if let Some(ed) = s.editor_mut() {
-                    ed.comment_ui.reply = TextEdit::new("");
-                    ed.comment_ui.editing = None;
-                }
-            }),
-        );
-    }
-    card = card.child(compose_actions);
-    card = card.child(activity(t, ed, c));
     if let Status::Proposed { branch_id, .. } = &c.status {
-        card = card.child(proposal_navigation(t, ed, c, branch_id));
-        let (compare, apply, discard, context_id) = (
-            branch_id.clone(),
-            branch_id.clone(),
-            branch_id.clone(),
-            id.clone(),
-        );
+        let (apply, discard) = (branch_id.clone(), branch_id.clone());
         card = card.child(
-            row()
-                .gap(4.0)
-                .child(
-                    ghost(t, "comment/compare", "Compare").on_press(move |s: &mut App| {
-                        s.with_editor(|e, db| {
-                            if let Err(error) = e.compare_comment_fix(db, &context_id, &compare) {
-                                e.status = Some(error);
-                            }
-                        })
-                    }),
-                )
-                .child(
-                    primary(t, "comment/apply", "Apply").on_press(move |s: &mut App| {
-                        s.with_editor(|e, db| e.apply_comment_fix(db, &apply))
-                    }),
-                )
-                .child(
-                    ghost(t, "comment/discard", "Discard").on_press(move |s: &mut App| {
-                        s.with_editor(|e, db| e.discard_comment_fix(db, &discard))
-                    }),
-                ),
+            row().gap(6.0)
+                .child(primary(t, "comment/apply", "Apply fix").on_press(move |s: &mut App| {
+                    s.with_editor(|e, db| e.apply_comment_fix(db, &apply))
+                }))
+                .child(ghost(t, "comment/discard", "Discard").on_press(move |s: &mut App| {
+                    s.with_editor(|e, db| e.discard_comment_fix(db, &discard))
+                })),
         );
-        if let Some(c) = &ed.comment_ui.comparison {
-            let split = ed.comment_ui.split;
-            // Both captures cover the same page rectangle. Clip one over the other at the split.
-            let width = 230.0;
-            let (w, h) = c.before.size();
-            let height = (width * h as f32 / w.max(1) as f32).min(320.0);
-            let revealed = width * split;
-            card = card
-                .child(
-                    el().w(width)
-                        .h(height)
-                        .clip_rounded(6.0)
-                        .child(
-                            el().absolute(0.0, 0.0)
-                                .size(width, height)
-                                .pixels(&c.before),
-                        )
-                        .child(
-                            el().absolute(0.0, 0.0)
-                                .size(revealed, height)
-                                .clip_rounded(0.0)
-                                .child(
-                                    el().absolute(0.0, 0.0).size(width, height).pixels(&c.after),
-                                ),
-                        ),
-                )
-                .child(slider(
-                    t,
-                    "comment/split",
-                    "Before and after",
-                    format!("{}% after", (split * 100.0).round()),
-                    split,
-                    |s, v, _, _| {
-                        if let Some(ed) = s.editor_mut() {
-                            ed.comment_ui.split = v;
-                        }
-                    },
-                ));
-        }
-    } else {
-        let resolved = c.resolved_at.is_some();
-        let resolve = id.clone();
-        let delete = id.clone();
-        let mut actions = row()
-            .gap(4.0)
-            .child(
-                ghost(
-                    t,
-                    "comment/resolve",
-                    if resolved { "Reopen" } else { "Resolve" },
-                )
-                .on_press(move |s: &mut App| {
-                    s.with_editor(|e, db| e.resolve_comment(db, &resolve, !resolved))
-                }),
-            )
-            .child(
-                ghost(
-                    t,
-                    "comment/delete",
-                    if resolved { "Delete" } else { "Dismiss" },
-                )
-                .on_press(move |s: &mut App| {
-                    s.with_editor(|e, db| {
-                        if resolved {
-                            e.delete_comment(db, &delete);
-                        } else {
-                            match db.dismiss_comment(&e.design.id, &delete) {
-                                Ok(()) => e.show_resolved = true,
-                                Err(error) => e.status = Some(error.to_string()),
-                            }
-                            e.refresh_comments(db);
-                        }
-                    })
-                }),
-            );
-        if matches!(c.status, Status::Open | Status::Assigned { .. }) {
-            if review_agents != 0 && ed.comment_ui.running.is_none() {
-                card = card.child(launch_controls(t, ed, &id, review_agents));
-            }
-            let direct = c.allow_direct;
-            let direct_id = id.clone();
-            card = card.child(
-                ghost(
-                    t,
-                    "comment/direct",
-                    if direct {
-                        "Require branch review"
-                    } else {
-                        "Allow direct fix"
-                    },
-                )
-                .help("Allow an agent to fix this comment on the main design")
-                .on_press(move |s: &mut App| {
-                    s.with_editor(|e, db| {
-                        if let Err(error) =
-                            db.set_comment_direct_fix(&e.design.id, &direct_id, !direct)
-                        {
-                            e.status = Some(error.to_string());
-                        }
-                        e.refresh_comments(db);
-                    })
-                }),
-            );
-            let picked = ed.comment_ui.marked.contains(&id);
-            actions = actions.child(
-                ghost(
-                    t,
-                    "comment/mark",
-                    if picked { "Unselect" } else { "Select" },
-                )
-                .help("Select this thread for batch assignment")
-                .on_press(move |s: &mut App| {
-                    if let Some(e) = s.editor_mut() {
-                        if picked {
-                            e.comment_ui.marked.retain(|other| other != &id);
-                        } else {
-                            e.comment_ui.marked.push(id.clone());
-                        }
-                    }
-                }),
-            );
-        }
-        card = card.child(actions);
+        return card;
     }
-    card
-}
-
-fn proposal_navigation(t: &Theme, ed: &Editor, c: &Comment, branch: &str) -> El {
-    let list: Vec<_> = ed
-        .comments
-        .iter()
-        .filter(
-            |other| matches!(&other.status, Status::Proposed { branch_id, .. } if branch_id == branch),
-        )
-        .collect();
-    let Some(i) = list.iter().position(|other| other.id == c.id) else {
-        return el();
-    };
-    if list.len() < 2 {
-        return el();
-    }
-    let step = |key: &str, title, id: String| {
-        let branch = branch.to_owned();
-        ghost(t, key, title).on_press(move |s: &mut App| {
-            s.with_editor(|e, db| {
-                e.open_comment(db, &id);
-                if let Err(error) = e.compare_comment_fix(db, &id, &branch) {
-                    e.status = Some(error);
-                }
-            })
-        })
-    };
-    let mut controls = row().items_center().gap(5.0).child(label(
-        format!("Fix {} of {}", i + 1, list.len()),
-        ty::XS,
-        t.muted_fg,
-    ));
-    if i > 0 {
-        controls = controls.child(step(
-            "comment/previous-fix",
-            "Previous",
-            list[i - 1].id.clone(),
-        ));
-    }
-    if i + 1 < list.len() {
-        controls = controls.child(step("comment/next-fix", "Next", list[i + 1].id.clone()));
-    }
-    controls
-}
-
-fn activity(t: &Theme, ed: &Editor, c: &Comment) -> El {
-    let shown = ed
-        .comment_ui
-        .activity
-        .as_ref()
-        .filter(|(id, _)| id == &c.id);
-    let id = c.id.clone();
-    let open = shown.is_some();
-    let mut view = col().w_full().gap(5.0).child(
-        ghost(
-            t,
-            "comment/activity",
-            if open { "Hide activity" } else { "Activity" },
-        )
-        .on_press(move |s: &mut App| {
-            s.with_editor(|e, db| {
-                if open {
-                    e.comment_ui.activity = None;
-                } else {
-                    match db.comment_activity(&e.design.id, &id) {
-                        Ok(rows) => e.comment_ui.activity = Some((id.clone(), rows)),
-                        Err(error) => e.status = Some(error.to_string()),
-                    }
-                }
-            })
-        }),
-    );
-    if let Some((_, events)) = shown {
-        for event in events {
-            let kind = event.event["kind"].as_str().unwrap_or_default();
-            let label_text = match kind {
-                "posted" => "Posted a message".into(),
-                "edited" => "Edited a message".into(),
-                "status" => format!(
-                    "Status changed to {}",
-                    event.event["current"]["kind"].as_str().unwrap_or("open")
-                ),
-                "reaction" if event.event["agrees"] == true => "Agreed".into(),
-                "reaction" => "Removed agreement".into(),
-                "directFix" if event.event["allowed"] == true => "Allowed a direct fix".into(),
-                "directFix" => "Required branch review".into(),
-                _ => continue,
-            };
-            let mut entry = col()
-                .w_full()
-                .gap(3.0)
-                .child(
-                    label(
-                        format!("{} · {}", author(&event.author), label_text),
-                        ty::XS,
-                        t.ink,
-                    )
-                    .wrap()
-                    .w_full(),
-                )
-                .child(label(ago(event.created_at), ty::XS, t.muted_fg));
-            if kind == "edited"
-                && let Some(previous) = event.event["previous"].as_str()
-            {
-                entry = entry
-                    .child(label("Previous text", ty::XS, t.muted_fg))
-                    .child(label(previous.to_owned(), ty::XS, t.ink).wrap().w_full());
-            }
-            view = view.child(entry);
-        }
-    }
-    view
-}
-
-fn launch_controls(t: &Theme, ed: &Editor, id: &str, allowed: u8) -> El {
-    if let Some(pending) = ed.comment_ui.launch.as_ref().filter(|p| p.thread == id) {
-        return col()
+    if focused && c.resolved_at.is_none() {
+        let reply_id = id.clone();
+        let input = text_input(&ed.comment_ui.reply, ty::SM)
+            .key("comment-reply")
+            .label("Reply")
             .w_full()
-            .gap(6.0)
-            .child(
-                label(pending.invocation(), ty::MONO_XS, t.muted_fg)
-                    .wrap()
-                    .w_full(),
-            )
-            .child(
-                row()
-                    .gap(6.0)
-                    .child(
-                        primary(
-                            t,
-                            "comment/run-cli",
-                            format!("Run {}", pending.agent.label()),
-                        )
-                        .on_press(|s: &mut App| {
-                            let allowed = s.prefs.review_agents;
-                            s.with_editor(|e, db| e.run_review_cli(db, allowed));
-                        }),
-                    )
-                    .child(
-                        ghost(t, "comment/cancel-cli", "Cancel").on_press(|s: &mut App| {
-                            if let Some(e) = s.editor_mut() {
-                                e.comment_ui.launch = None;
-                            }
-                        }),
-                    ),
-            );
+            .color(t.ink)
+            .placeholder("Reply", t.muted_fg)
+            .on_edit(|s: &mut App| s.editor_edit(|e| Some(&mut e.comment_ui.reply)))
+            .on_submit(move |s: &mut App, _| s.with_editor(|e, db| e.reply_comment(db, &reply_id)));
+        card = card.child(field_input(t, input, "comment-reply"));
     }
-    let mut line = row()
-        .gap(4.0)
-        .items_center()
-        .child(label("Fix with", ty::XS, t.muted_fg));
-    for agent in crate::review_cli::SUPPORTED
-        .into_iter()
-        .filter(|a| allowed & crate::review_cli::bit(*a) != 0)
-    {
-        let id = id.to_owned();
-        let name = if agent == sheet_setup::Agent::ClaudeCode {
-            "Claude"
-        } else {
-            agent.label()
-        };
-        line = line.child(
-            ghost(t, &format!("comment/fix-with/{}", agent.id()), name).on_press(
-                move |s: &mut App| {
-                    s.with_editor(|e, db| {
-                        let ready = db
-                            .comment(&e.design.id, &id)
-                            .map_err(|error| error.to_string())
-                            .and_then(|comment| {
-                                let ids = match comment.status.batch_id() {
-                                    Some(batch) => db
-                                        .comment_batch(&e.design.id, batch)
-                                        .map_err(|error| error.to_string())?,
-                                    None => vec![id.clone()],
-                                };
-                                crate::review_cli::Launch::prepare(agent, &e.design.id, &id, ids)
-                            });
-                        match ready {
-                            Ok(launch) => e.comment_ui.launch = Some(launch),
-                            Err(error) => e.status = Some(error),
-                        }
-                    });
-                },
-            ),
-        );
-    }
-    line
+    let resolved = c.resolved_at.is_some();
+    card.child(
+        row().w_full().justify_end().child(
+            ghost(t, &format!("comment/resolve/{id}"), if resolved { "Reopen" } else { "Resolve" })
+                .on_press(move |s: &mut App| s.with_editor(|e, db| e.resolve_comment(db, &id, !resolved))),
+        ),
+    )
 }
 
-fn message_view(t: &Theme, thread: &str, message: &sheet_db::comments::Message) -> El {
-    let thread = thread.to_owned();
-    let who = format!(
-        "{} · {}{}",
-        author(&message.author),
-        ago(message.created_at),
-        if message.edited_at.is_some() {
-            " · Edited"
-        } else {
-            ""
-        }
-    );
-    let agrees = message.agreements.iter().any(|author| author == "user");
-    let reaction = if message.agreements.is_empty() {
-        "Agree".into()
-    } else {
-        format!("Agree · {}", message.agreements.len())
-    };
-    let id = message.id.clone();
-    let mut footer = row().gap(3.0).child(
-        ghost(t, &format!("comment/agree/{id}"), reaction)
-            .fill(if agrees { t.hover } else { Color::TRANSPARENT })
-            .on_press(move |s: &mut App| {
-                s.with_editor(|e, db| {
-                    if let Err(error) =
-                        db.set_comment_agreement(&e.design.id, &thread, &id, "user", !agrees)
-                    {
-                        e.status = Some(error.to_string());
-                    }
-                    e.refresh_comments(db);
-                })
-            }),
-    );
-    if message.author == "user" {
-        let id = message.id.clone();
-        let text = message.body.clone();
-        footer = footer.child(ghost(t, &format!("comment/edit/{id}"), "Edit").on_press_tx(
-            move |s: &mut App, tx: &mut Tx| {
-                if let Some(ed) = s.editor_mut() {
-                    ed.comment_ui.editing = Some(id.clone());
-                    ed.comment_ui.reply = TextEdit::new(&text);
-                    tx.focus("comment-reply", false);
-                }
-            },
-        ));
-    }
+fn message_view(t: &Theme, message: &sheet_db::comments::Message) -> El {
     col()
         .key(format!("comment/message/{}", message.id))
         .w_full()
-        .padding(6.0)
-        .gap(3.0)
-        .radius(5.0)
-        .fill(t.card)
-        .child(label(who, ty::XS, t.muted_fg))
+        .gap(2.0)
+        .child(label(author(&message.author), ty::XS, if message.author == "user" { t.muted_fg } else { t.accent }))
         .child(label(message.body.clone(), ty::SM, t.ink).wrap().w_full())
-        .child(footer)
 }
 
 fn author(author: &str) -> &str {
@@ -1806,7 +887,7 @@ mod tests {
     }
 
     #[test]
-    fn comment_batch_five_pins_have_distinct_before_and_after_views_in_one_proposal() {
+    fn five_comments_fixed_on_one_agent_branch_all_resolve_when_applied() {
         use sheet_model::{Operation, Transaction, ops::NodePatch};
         let db = Db::in_memory().expect("reviews database");
         let design = db.create("Five pins").expect("design");
@@ -1823,15 +904,15 @@ mod tests {
             frames.push(ed.selected.clone().expect("frame selected"));
         }
         ed.begin_comment_mode(&db);
+        let mut threads = Vec::new();
         for frame in &frames {
             let [x, y, w, h] = ed.displayed_rect(frame).expect("frame rectangle");
             ed.comment_ui.pending = Some(point_anchor(&ed, [x + w / 2.0, y + h / 2.0]));
-            ed.comment_draft = TextEdit::new("Change the frame background");
-            ed.save_comment(&db, false);
+            ed.comment_draft = TextEdit::new("@claude Change the frame background");
+            ed.save_comment(&db);
+            assert_eq!(ed.status.as_deref(), Some("Comment added"));
+            threads.push(ed.comment_ui.active.clone().expect("posted thread is open"));
         }
-        let threads = ed.comment_ui.marked.clone();
-        assert_eq!(threads.len(), 5);
-        ed.assign_marked(&db, "claude");
         let ids: Vec<_> = threads.iter().map(String::as_str).collect();
         db.claim_comments(&design.id, &ids, "Claude", "fixture", "Claude", 30_000)
             .expect("claim all five");
@@ -1860,46 +941,6 @@ mod tests {
         db.propose_comment_fix(&design.id, &ids, &branch.id, "fixture")
             .expect("link all pins");
         ed.refresh_comments(&db);
-        let before = db.get(&design.id).expect("main before apply");
-        let (_, _, after) = db
-            .draft(&design.id, &branch.id)
-            .expect("branch before apply");
-        let mut x_origins = Vec::new();
-        let mut rendered_colors = Vec::new();
-        for id in &threads {
-            let thread = db.comment(&design.id, id).expect("batch member");
-            let [old, new] = review_crops(&before.document, &after, &thread.anchor, &ed.images)
-                .expect("per-thread crop");
-            assert_eq!(old, new);
-            x_origins.push(old.rect[0].round() as i32);
-            match ed.compare_comment_fix(&db, id, &branch.id) {
-                Ok(()) => {
-                    let compare = ed.comment_ui.comparison.as_ref().expect("rendered preview");
-                    let sample = |p: &rune::Pixels| {
-                        p.with_rgba(|w, h, data| {
-                            let i = ((h / 2 * w + w / 2) * 4) as usize;
-                            data[i..i + 4].to_vec()
-                        })
-                        .expect("preview pixels")
-                    };
-                    let after = sample(&compare.after);
-                    assert_ne!(sample(&compare.before), after);
-                    rendered_colors.push(after);
-                }
-                Err(error)
-                    if std::env::var_os("RUNE_ALLOW_NO_GPU").is_some()
-                        && error.contains("No GPU") => {}
-                Err(error) => panic!("preview: {error}"),
-            }
-        }
-        x_origins.sort_unstable();
-        x_origins.dedup();
-        assert_eq!(x_origins.len(), 5);
-        if !rendered_colors.is_empty() {
-            rendered_colors.sort_unstable();
-            rendered_colors.dedup();
-            assert_eq!(rendered_colors.len(), 5);
-        }
         ed.apply_comment_fix(&db, &branch.id);
         let resolved = db.comments(&design.id).expect("resolved batch");
         assert!(resolved.iter().all(|c| matches!(&c.status, Status::Resolved { transaction_ids, version_id: Some(_), .. } if transaction_ids == &[tx.id.clone()])));
@@ -1923,7 +964,7 @@ mod tests {
         let at = [x + w / 4.0, y + h / 2.0];
         ed.comment_ui.pending = Some(point_anchor(&ed, at));
         ed.comment_draft = TextEdit::new("Pin the detail here");
-        ed.save_comment(&db, false);
+        ed.save_comment(&db);
         let thread = ed.comments[0].id.clone();
         assert_eq!(position(&ed, &ed.comments[0].anchor), Some(at));
         ed.commit_move(&db, &id, x + 70.0, y + 19.0);

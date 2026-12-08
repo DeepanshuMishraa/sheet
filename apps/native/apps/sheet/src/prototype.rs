@@ -7,7 +7,7 @@ use std::time::Duration;
 use rune::{Drag, Key, KeyEvent, Phase, Tx};
 use sheet_css::cascade::DynamicState;
 use sheet_css::style::Overflow;
-use sheet_model::interactions::{Action, PreviewDevice, Transition, Trigger, web_url};
+use sheet_model::interactions::{Action, Transition, Trigger, web_url};
 use sheet_model::{Document, Node, NodeId, PageId};
 
 use crate::{App, editor::Editor, playback::Playback};
@@ -20,14 +20,11 @@ type Frame = (
 type Declarations = HashMap<NodeId, BTreeMap<String, String>>;
 
 pub(crate) struct Prototype {
-    entry: NodeId,
     pub current: NodeId,
     pub hovered: Option<NodeId>,
     pub focused: Option<NodeId>,
     active: Option<NodeId>,
     key_focus: bool,
-    device: PreviewDevice,
-    device_picker: bool,
     hotspots_until: Option<f64>,
     pub render: Option<Frame>,
     basis: Option<Frame>,
@@ -55,6 +52,52 @@ struct Camera {
     from: [f32; 2],
     to: [f32; 2],
     start: f64,
+}
+
+/// The kind of screen a frame is, from its width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Device {
+    Desktop,
+    Tablet,
+    Phone,
+}
+
+impl Device {
+    /// `None` for boxes too small to be a screen, such as a label beside the frames.
+    fn of(width: f32, height: f32) -> Option<Self> {
+        if width < 240.0 || height < 300.0 {
+            return None;
+        }
+        Some(if width <= 600.0 {
+            Self::Phone
+        } else if width <= 1100.0 {
+            Self::Tablet
+        } else {
+            Self::Desktop
+        })
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Desktop => "Desktop",
+            Self::Tablet => "Tablet",
+            Self::Phone => "Phone",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Tablet => "tablet",
+            Self::Phone => "phone",
+        }
+    }
+}
+
+/// The screen height a phone mockup gives a frame `width` wide, at the iPhone's aspect.
+fn phone_height(width: f32) -> f32 {
+    let phone = sheet_model::frames::IPHONE_18_PRO;
+    (width as f64 * phone.height / phone.width).round() as f32
 }
 
 pub(crate) fn frame_for(doc: &Document, id: &str) -> Option<NodeId> {
@@ -111,14 +154,11 @@ fn parent_chain(doc: &Document, from: Option<&str>, frame: &str) -> Vec<NodeId> 
 impl Prototype {
     fn new(ed: &Editor, frame: NodeId) -> Self {
         Self {
-            entry: frame.clone(),
             current: frame,
             hovered: None,
             focused: None,
             active: None,
             key_focus: false,
-            device: PreviewDevice::Frame,
-            device_picker: false,
             hotspots_until: None,
             render: None,
             basis: None,
@@ -173,8 +213,35 @@ impl Prototype {
             .collect();
     }
 
-    fn runtime_doc(&self, doc: &Document) -> Document {
+    /// The authored width of the playing frame when it is a phone screen, which Play shows
+    /// in the phone mockup.
+    fn phone_width(&self, ed: &Editor) -> Option<f32> {
+        let [_, _, w, h] = ed.layout.boxes[*ed.layout.by_node.get(&self.current)?].rect;
+        (Device::of(w, h) == Some(Device::Phone)).then_some(w)
+    }
+
+    fn runtime_doc(&self, ed: &Editor) -> Document {
+        let doc: &Document = &ed.doc;
         let mut live = doc.clone();
+        // A phone screen plays inside the phone mockup, at the phone's shape, scrolling.
+        if let Some(width) = self.phone_width(ed)
+            && let Some(device) = sheet_model::frames::IPHONE_18_PRO.device()
+            && let Some(Node::Element(root)) = live.nodes.get_mut(&self.current)
+        {
+            let height = phone_height(width);
+            root.attributes
+                .entry(sheet_model::frames::DEVICE_ATTRIBUTE.into())
+                .or_insert_with(|| device.id.into());
+            for (key, value) in [
+                ("height", format!("{height}px")),
+                ("min-height", "0".into()),
+                ("max-height", "none".into()),
+                ("overflow-x", "hidden".into()),
+                ("overflow-y", "scroll".into()),
+            ] {
+                root.styles.insert(key.into(), format!("{value} !important"));
+            }
+        }
         for (id, attrs) in &self.attrs {
             let Some(Node::Element(node)) = live.nodes.get_mut(id) else {
                 continue;
@@ -205,26 +272,24 @@ impl Prototype {
                 }
             }
         }
-        if let Some(Node::Element(root)) = live.nodes.get_mut(&self.current) {
-            self.device.apply(root);
-        }
         live
     }
 
     fn viewport(&self, ed: &Editor) -> (f32, f32) {
-        self.device
-            .size()
-            .or_else(|| {
-                let layout = &ed.layout;
-                let [_, _, w, h] = layout.boxes[*layout.by_node.get(&self.current)?].rect;
-                (w > 0.0 && h > 0.0).then_some((w, h))
-            })
-            .unwrap_or_else(|| sheet_render::page_box(&ed.doc, &ed.page))
+        if let Some(width) = self.phone_width(ed) {
+            return (width, phone_height(width));
+        }
+        (|| {
+            let layout = &ed.layout;
+            let [_, _, w, h] = layout.boxes[*layout.by_node.get(&self.current)?].rect;
+            (w > 0.0 && h > 0.0).then_some((w, h))
+        })()
+        .unwrap_or_else(|| sheet_render::page_box(&ed.doc, &ed.page))
     }
 
     /// Refresh the authored cascade and layout after input or a saved design update.
     fn refresh(&mut self, ed: &Editor, clock: f64) {
-        let doc = self.runtime_doc(&ed.doc);
+        let doc = self.runtime_doc(ed);
         let state = self.state();
         let viewport = self.viewport(ed);
         let partial = sheet_render::relayout_root_live(
@@ -562,33 +627,65 @@ impl Editor {
         }
     }
 
-    pub(crate) fn restart_prototype(&mut self, clock: f64) {
-        if let Some((entry, device)) = self
-            .prototype
-            .as_ref()
-            .map(|play| (play.entry.clone(), play.device))
-        {
-            self.stop_prototype();
-            self.start_prototype(entry, clock);
-            if device != PreviewDevice::Frame {
-                self.set_prototype_device(device, clock);
+    /// The devices Play can switch between: one per kind of screen built on this page, each
+    /// with the first frame of that kind, desktop first.
+    pub(crate) fn play_devices(&self) -> Vec<(Device, NodeId)> {
+        let roots = match &self.page {
+            Some(page) => self.index.children(page).to_vec(),
+            None => self.doc.visible_roots(&None),
+        };
+        let mut found: Vec<(Device, NodeId)> = Vec::new();
+        for id in roots {
+            let Some(device) = self.playable(&id) else { continue };
+            if !found.iter().any(|(d, _)| *d == device) {
+                found.push((device, id));
             }
         }
+        found.sort_by_key(|(device, _)| *device);
+        found
     }
 
-    fn set_prototype_device(&mut self, device: PreviewDevice, clock: f64) {
-        let Some(mut play) = self.prototype.take() else {
-            return;
-        };
-        if play.device != device {
-            play.device = device;
-            play.scroll.clear();
-            play.refresh(self, clock);
-            self.canvas_gen += 1;
+    /// The screen `id` plays as, or `None` when it is not worth playing: anything smaller
+    /// than a screen, an icon, SVG, shader, image or canvas (each already shows in full on
+    /// the canvas), or a box with no text or controls in it.
+    pub(crate) fn playable(&self, id: &str) -> Option<Device> {
+        let node = self.doc.nodes.get(id);
+        let element = self.doc.element(id)?;
+        if matches!(element.tag.as_str(), "svg" | "canvas" | "img" | "video" | "picture" | "iframe")
+            || sheet_icons::is_icon(node)
+            || sheet_shaders::is_shader(node)
+            || element.attributes.contains_key(sheet_model::code::CANVAS_ATTRIBUTE)
+        {
+            return None;
         }
-        play.device_picker = false;
-        self.show_prototype(play);
-        self.fit_prototype();
+        let [_, _, w, h] = self.displayed_rect(id)?;
+        let device = Device::of(w, h)?;
+        let has_content = tree_ids(&self.doc, id).iter().any(|id| match self.doc.nodes.get(id) {
+            Some(Node::Text(t)) => !t.text.trim().is_empty(),
+            Some(Node::Element(e)) => {
+                matches!(e.tag.as_str(), "input" | "textarea" | "button" | "select" | "a")
+                    || !self.doc.interactions(id).is_empty()
+            }
+            None => false,
+        });
+        has_content.then_some(device)
+    }
+
+    /// What the titlebar's Play starts on: the playable frame holding the selection, else
+    /// this page's first playable screen, desktop first.
+    pub(crate) fn global_play_frame(&self) -> Option<NodeId> {
+        self.play_frame()
+            .filter(|frame| self.playable(frame).is_some())
+            .or_else(|| self.play_devices().into_iter().next().map(|(_, id)| id))
+    }
+
+    /// Plays `frame` in place of the current one, keeping where Play returns to on exit.
+    pub(crate) fn switch_play_frame(&mut self, frame: NodeId, clock: f64) {
+        if self.prototype.as_ref().is_none_or(|play| play.current == frame) {
+            return;
+        }
+        self.stop_prototype();
+        self.start_prototype(frame, clock);
     }
 
     pub(crate) fn fit_prototype(&mut self) {
@@ -598,8 +695,18 @@ impl Editor {
         if vw <= 0.0 || vh <= 0.0 {
             return;
         }
-        let zoom = ((vw - 48.0) / w.max(1.0)).min((vh - 112.0) / h.max(1.0)).clamp(crate::editor::MIN_ZOOM, 1.0);
-        self.set_camera([(vw - w * zoom) * 0.5 - x * zoom, (vh - h * zoom) * 0.5 - y * zoom], zoom);
+        // Clear of the top bar (Exit and the device switcher) and, for a phone, of its bezel.
+        let (top, bottom, side) = (68.0, 28.0, 32.0);
+        let bezel = if self.doc.nodes.get(&play.current).and_then(sheet_model::frames::DeviceFrame::of).is_some()
+            || play.phone_width(self).is_some()
+        {
+            0.06 * w
+        } else {
+            0.0
+        };
+        let (aw, ah) = (vw - side * 2.0, vh - top - bottom);
+        let zoom = ((aw / (w + bezel * 2.0).max(1.0)).min(ah / (h + bezel * 2.0).max(1.0))).clamp(crate::editor::MIN_ZOOM, 1.0);
+        self.set_camera([(vw - w * zoom) * 0.5 - x * zoom, top + (ah - h * zoom) * 0.5 - y * zoom], zoom);
     }
 
     fn play_hit(&self, play: &Prototype, point: [f32; 2]) -> Option<NodeId> {
@@ -705,7 +812,6 @@ impl Editor {
         let Some([x, y, w, h]) = self.displayed_rect(to) else {
             return false;
         };
-        let (w, h) = play.device.size().unwrap_or((w, h));
         let dest = [
             (self.viewport[2] - w * self.zoom) * 0.5 - x * self.zoom,
             (self.viewport[3] - h * self.zoom) * 0.5 - y * self.zoom,
@@ -1091,54 +1197,6 @@ impl Editor {
     }
 }
 
-#[derive(Clone, Copy)]
-enum BrowserPlay {
-    Html,
-    React,
-    Compare,
-}
-
-impl App {
-    fn prototype_browser(&mut self, frame: &str, mode: BrowserPlay, tx: &mut Tx) {
-        let result = (|| {
-            let ed = self
-                .editor()
-                .ok_or_else(|| "Open a design to play it.".to_owned())?;
-            let addr = self
-                .server
-                .as_ref()
-                .map_err(|e| format!("The preview server is unavailable. {e}"))?;
-            let dir = self
-                .prefs_file
-                .as_deref()
-                .and_then(std::path::Path::parent)
-                .ok_or_else(|| "Save the design to open its browser preview.".to_owned())?;
-            let mut url = sheet_server::play::url(
-                *addr,
-                dir,
-                &ed.design.id,
-                ed.branch.as_ref().map(|draft| draft.id.as_str()),
-                frame,
-            )?;
-            url.push_str(match mode {
-                BrowserPlay::Html => "",
-                BrowserPlay::React => "/react",
-                BrowserPlay::Compare => "/compare",
-            });
-            if let Some(play) = &ed.prototype {
-                url.push_str("?device=");
-                url.push_str(play.device.key());
-            }
-            tx.open_url(&url).map_err(|error| error.to_string())
-        })();
-        if let Err(error) = result
-            && let Some(ed) = self.editor_mut()
-        {
-            ed.status = Some(error);
-        }
-    }
-}
-
 fn clipped_rect(rect: [f32; 4], clip: [f32; 4]) -> Option<[f32; 4]> {
     let left = rect[0].max(clip[0]);
     let top = rect[1].max(clip[1]);
@@ -1147,191 +1205,107 @@ fn clipped_rect(rect: [f32; 4], clip: [f32; 4]) -> Option<[f32; 4]> {
     (left < right && top < bottom).then_some([left, top, right - left, bottom - top])
 }
 
+
+/// While playing, the brief outline of what can be clicked after a click that hit nothing.
 pub(crate) fn outline(t: &crate::theme::Theme, ed: &Editor, mut layer: rune::El) -> rune::El {
-    use crate::theme::ty;
-    use crate::widgets::label;
-    use rune::{el, row};
-    let Some(id) = ed
-        .prototype
-        .as_ref()
-        .map(|play| play.current.clone())
-        .or_else(|| ed.play_frame())
-    else {
+    use rune::el;
+    let Some(play) = &ed.prototype else {
         return layer;
     };
-    let Some(frame @ [x, y, w, h]) = ed.displayed_rect(&id) else {
+    if play.hotspots_until.is_none() {
+        return layer;
+    }
+    let id = &play.current;
+    let Some(frame) = ed.displayed_rect(id) else {
         return layer;
     };
-    let [x, y, w, h] = [x * ed.zoom, y * ed.zoom, w * ed.zoom, h * ed.zoom];
-    let outset = ed
-        .doc
-        .nodes
-        .get(&id)
-        .and_then(sheet_model::frames::DeviceFrame::of)
-        .map_or(0.0, |device| device.outset as f32 * ed.zoom);
-    let top = y - 54.0 - outset;
-    // Each control is its own named button, so a screen reader (and accessibility-driven
-    // tools) can press Exit without landing on the window's close button.
-    let control = |caption: &str, key: &str| {
-        row()
-            .key(key.to_owned())
-            .h(23.0)
-            .px(6.0)
-            .radius(6.0)
-            .items_center()
-            .hover(t.hover)
-            .focusable(true)
-            .label(caption.to_owned())
-            .child(label(caption, ty::XS, t.ink))
-    };
-    let dock = row()
-        .key("play-controls")
-        .absolute(x, top)
-        .h(29.0)
-        .gap(2.0)
-        .px(4.0)
-        .items_center()
-        .radius(8.0)
-        .fill(t.float)
-        .border(1.0, t.line);
-    if let Some(play) = &ed.prototype {
-        layer = layer.child(
-            el().key("playing-outline")
-                .absolute(x, y)
-                .size(w, h)
-                .border(1.5, t.selection),
-        );
-        if play.hotspots_until.is_some() {
-            for hotspot in tree_ids(&ed.doc, &id)
-                .into_iter()
-                .filter(|id| focusable(&ed.doc, id))
-            {
-                if let Some([x, y, w, h]) = ed
-                    .displayed_rect(&hotspot)
-                    .and_then(|rect| clipped_rect(rect, frame))
-                {
-                    layer = layer.child(
-                        el().absolute(x * ed.zoom, y * ed.zoom)
-                            .size(w * ed.zoom, h * ed.zoom)
-                            .border(2.0, t.selection),
-                    );
-                }
-            }
+    for hotspot in tree_ids(&ed.doc, id)
+        .into_iter()
+        .filter(|id| focusable(&ed.doc, id))
+    {
+        if let Some([x, y, w, h]) = ed
+            .displayed_rect(&hotspot)
+            .and_then(|rect| clipped_rect(rect, frame))
+        {
+            layer = layer.child(
+                el().absolute(x * ed.zoom, y * ed.zoom)
+                    .size(w * ed.zoom, h * ed.zoom)
+                    .radius(4.0)
+                    .border(2.0, t.selection),
+            );
         }
-        layer = layer.child(
-            dock.child(
-                control("Restart", "prototype/restart").on_press_tx(|s: &mut App, tx| {
-                    if let Some(ed) = s.editor_mut() {
-                        ed.restart_prototype(tx.clock());
-                    }
-                }),
-            )
-            .child(
-                control("Hotspots", "prototype/hotspots")
-                    .on_press_tx(|s: &mut App, tx: &mut Tx| {
-                        if let Some(play) = s.editor_mut().and_then(|ed| ed.prototype.as_mut()) {
-                            let timeout = Duration::from_millis(580);
-                            play.hotspots_until = Some(tx.clock() + timeout.as_secs_f64());
-                            tx.wake_after(timeout);
-                        }
-                    }),
-            )
-            .child(control("Exit", "prototype/stop").help("Exit Play · Esc").on_press(|s: &mut App| {
+    }
+    layer
+}
+
+impl App {
+    /// The titlebar's Play: starts this page's playable frame, or stops playing.
+    pub(crate) fn toggle_play(&mut self, tx: &mut Tx) {
+        let clock = tx.clock();
+        self.with_editor(|ed, db| {
+            if ed.prototype.is_some() {
+                ed.stop_prototype();
+                return;
+            }
+            let Some(frame) = ed.global_play_frame() else {
+                ed.status = Some("Nothing on this page can play. Add a frame with text or controls, then press Play.".into());
+                return;
+            };
+            ed.commit_canvas_text(db);
+            ed.start_prototype(frame, clock);
+        });
+    }
+}
+
+/// Play's only chrome, over the canvas: Exit at the top left and, centred, the kinds of
+/// screen this page has a frame for, as one small glass capsule.
+pub(crate) fn play_bar(t: &crate::theme::Theme, ed: &Editor) -> rune::El {
+    use crate::theme::{mo, ty};
+    use crate::widgets::{Felt, chrome_glass, icon_button, label};
+    use rune::{Color, El, col, el, row};
+    let Some(play) = &ed.prototype else {
+        return el();
+    };
+    let enter = |e: El| {
+        e.transition(rune::Transition::offset(0.0, -6.0).combined(rune::Transition::opacity()))
+            .transition_motion(mo::ENTER, mo::EXIT)
+    };
+    let exit = enter(
+        chrome_glass(t, icon_button(t, "prototype/stop", "close", "Exit Play · Esc").size(32.0, 32.0).radius(10.0).continuous_corners())
+            .label("Exit Play")
+            .on_press(|s: &mut App| {
                 if let Some(ed) = s.editor_mut() {
                     ed.stop_prototype();
                 }
-            }))
-            .child(
-                control(play.device.label(), "prototype/device")
-                    .help("Choose a preview viewport")
-                    .on_press_tx(|s: &mut App, tx| {
-                        if let Some(play) = s.editor_mut().and_then(|ed| ed.prototype.as_mut()) {
-                            play.device_picker = !play.device_picker;
-                            if play.device_picker {
-                                tx.focus(format!("prototype/device/{}", play.device.key()), true);
-                            }
-                        }
-                    }),
-            ),
-        );
-        if play.device_picker {
-            let mut picker = row()
-                .key("prototype/device-picker")
-                .absolute(x, top - 34.0)
-                .h(29.0)
-                .gap(2.0)
-                .px(4.0)
-                .items_center()
-                .radius(8.0)
-                .fill(t.float)
-                .border(1.0, t.line);
-            for device in PreviewDevice::OPTIONS {
-                picker = picker.child(
-                    control(
-                        device.label(),
-                        &format!("prototype/device/{}", device.key()),
-                    )
-                    .color(if device == play.device {
-                        t.selection
-                    } else {
-                        t.ink
-                    })
+            }),
+    )
+    .pin(Some(16.0), Some(16.0), None, None);
+    let devices = ed.play_devices();
+    let current = ed.playable(&play.current);
+    let mut bar = el().w_full().h_full().child(exit);
+    if devices.len() > 1 {
+        let mut capsule = chrome_glass(t, row().key("prototype/device").h(32.0).padding(3.0).gap(2.0).radius(10.0).continuous_corners().items_center())
+            .animated_changes();
+        for (device, frame) in devices {
+            let on = Some(device) == current;
+            capsule = capsule.child(
+                row().key(format!("prototype/device/{}", device.key())).h(26.0).px(12.0).radius(7.0).continuous_corners().items_center()
+                    .fill(if on { t.card } else { Color::TRANSPARENT })
+                    .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: Color::BLACK.alpha(if on { 0.12 } else { 0.0 }), inset: false })
+                    .hover(if on { t.card } else { t.hover })
+                    .focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER)
+                    .label(device.label())
+                    .child(label(device.label(), ty::SM, if on { t.ink } else { t.muted_fg }))
                     .on_press_tx(move |s: &mut App, tx| {
                         if let Some(ed) = s.editor_mut() {
-                            ed.set_prototype_device(device, tx.clock());
+                            ed.switch_play_frame(frame.clone(), tx.clock());
                         }
                     }),
-                );
-            }
-            layer = layer.child(picker);
+            );
         }
-        layer
-    } else if ed.gesture.is_idle() && ed.canvas_text.is_none() {
-        use crate::menu::{Item, Menu};
-        use crate::widgets::{icon_button, primary_icon};
-        let menu_frame = id.clone();
-        layer.child(
-            dock.child(
-                primary_icon(t, "prototype/play", "play", "Play")
-                    .h(24.0)
-                    .help("Play frame · ⌘↩")
-                    .on_press_tx(move |s: &mut App, tx| {
-                        s.with_editor(|ed, db| {
-                            ed.commit_canvas_text(db);
-                            ed.start_prototype(id.clone(), tx.clock());
-                        });
-                    }),
-            )
-            .child(icon_button(t, "prototype/options", "more", "Play options")
-                .on_press(move |s: &mut App| {
-                    let frame = menu_frame.clone();
-                    s.open_menu(Menu::new("prototype/options", move |s, item, tx| {
-                        match item {
-                            "browser" => s.prototype_browser(&frame, BrowserPlay::Html, tx),
-                            "react" => s.prototype_browser(&frame, BrowserPlay::React, tx),
-                            "compare" => s.prototype_browser(&frame, BrowserPlay::Compare, tx),
-                            "device" => {
-                                s.with_editor(|ed, db| {
-                                    ed.commit_canvas_text(db);
-                                    ed.start_prototype(frame.clone(), tx.clock());
-                                    if let Some(play) = &mut ed.prototype {
-                                        play.device_picker = true;
-                                    }
-                                });
-                                tx.focus("prototype/device/frame", true);
-                            }
-                            _ => {}
-                        }
-                    })
-                    .item(Item::new("browser", "Open in browser"))
-                    .item(Item::new("react", "Run as React"))
-                    .item(Item::new("compare", "Compare"))
-                    .item(Item::new("device", "Device")));
-                })),
-        )
-    } else {
-        layer
+        bar = bar.child(col().pin(Some(0.0), Some(16.0), Some(0.0), None).items_center().child(enter(capsule)));
     }
+    bar.pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
 }
 
 #[cfg(test)]
@@ -1339,7 +1313,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn device_size_changes_the_live_frame_and_media_queries_without_saving() {
+    fn play_switches_between_the_screens_built_on_the_page_without_saving() {
         let mut app = App::init_at(":memory:".into(), true);
         let design = app
             .db
@@ -1351,26 +1325,34 @@ mod tests {
         app.open(&design);
         app.with_editor(|ed, db| {
             ed.viewport = [0.0, 0.0, 1100.0, 800.0];
-            ed.add_frame(db, 960.0, 600.0, "Responsive frame");
-            let frame = ed.selected.clone().expect("frame selection");
-            assert!(ed.paste_html(db, "<style>.probe{opacity:.8}@media(max-width: 500px){.probe{opacity:.4}}</style><button class='probe'>Continue</button>"));
-            let button = ed.index.children(&frame)[0].clone();
+            ed.add_frame(db, 1440.0, 900.0, "Desktop");
+            let desktop = ed.selected.clone().expect("desktop frame");
+            assert!(ed.paste_html(db, "<h1>Welcome</h1>"));
+            ed.add_frame(db, 1440.0, 900.0, "Empty backdrop");
+            ed.add_frame(db, 402.0, 2000.0, "Phone");
+            let phone = ed.selected.clone().expect("phone frame");
+            assert!(ed.paste_html(db, "<div style='height:1800px;background:#eee'>Feed</div>"));
+            ed.add_frame(db, 120.0, 40.0, "Label");
             let saved = ed.doc.clone();
             let revision = ed.revision();
-            ed.select(Some(frame.clone()));
-            ed.start_prototype(frame.clone(), 0.0);
-            let sample = |ed: &Editor| {
-                let (_, styled, layout) = ed.prototype.as_ref().and_then(|play| play.render.as_ref()).expect("preview layout");
-                (layout.boxes[layout.by_node[&frame]].rect[2], styled.nodes[styled.by_id[&button]].style.opacity)
-            };
-            assert_eq!(sample(ed), (960.0, 0.8));
-            ed.set_prototype_device(PreviewDevice::Phone, 0.1);
-            assert_eq!(sample(ed), (402.0, 0.4));
-            ed.restart_prototype(0.2);
-            assert_eq!(sample(ed), (402.0, 0.4), "restart keeps the selected device");
-            ed.set_prototype_device(PreviewDevice::Desktop, 0.3);
-            assert_eq!(sample(ed), (1440.0, 0.8));
+
+            ed.select(Some(desktop.clone()));
+            assert_eq!(ed.global_play_frame(), Some(desktop.clone()), "Play starts on the selected screen");
+            ed.start_prototype(desktop.clone(), 0.0);
+            assert_eq!(
+                ed.play_devices(),
+                vec![(Device::Desktop, desktop.clone()), (Device::Phone, phone.clone())],
+                "only screens built on the page, desktop first"
+            );
+            ed.switch_play_frame(phone.clone(), 0.1);
+            assert_eq!(ed.prototype.as_ref().map(|play| play.current.clone()), Some(phone.clone()));
+            let (live, _, layout) = ed.prototype.as_ref().and_then(|play| play.render.clone()).expect("live paint");
+            assert!(live.nodes.get(&phone).and_then(sheet_model::frames::DeviceFrame::of).is_some(), "a phone plays in the phone mockup");
+            assert_eq!(layout.boxes[layout.by_node[&phone]].rect[3], 874.0, "at the phone's screen height");
+            let [x, y, w, _] = ed.displayed_rect(&phone).expect("phone on screen");
+            assert!(ed.prototype_wheel([x + w / 2.0, y + 400.0], [0.0, 300.0], 0.2), "its content scrolls");
             ed.stop_prototype();
+            assert_eq!(ed.selected, Some(desktop), "exit returns to what was selected");
             assert_eq!(ed.revision(), revision);
             assert_eq!(ed.doc, saved);
         });

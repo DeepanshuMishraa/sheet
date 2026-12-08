@@ -970,7 +970,7 @@ impl Editor {
     }
 
     pub fn add_comment(&mut self, db: &Db) {
-        self.save_comment(db, false);
+        self.save_comment(db);
     }
 
     pub fn resolve_comment(&mut self, db: &Db, id: &str, resolved: bool) {

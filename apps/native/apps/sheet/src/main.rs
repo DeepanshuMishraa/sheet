@@ -9,7 +9,6 @@ mod code_clipboard;
 mod figma_import;
 mod component_props;
 mod comments;
-mod review_cli;
 mod spacing;
 mod constraints;
 mod text_keys;
@@ -193,7 +192,7 @@ impl App {
             ThemeChoice::Light => Theme::light(),
             ThemeChoice::Dark => Theme::dark(),
         };
-        base.with_accent(self.prefs.accent).with_glass(self.prefs.vibrancy)
+        base.with_accent(self.prefs.accent).with_glass(self.prefs.vibrancy).with_liquid(self.prefs.liquid_glass)
     }
 
     pub fn open_settings(&mut self) {
@@ -279,7 +278,6 @@ impl App {
                 ed.refresh_versions(db);
                 ed.load_collapsed(db);
                 ed.load_cameras(db);
-                ed.remember_agent(self.prefs.comment_agent);
                 Box::new(ed)
             }),
         };
@@ -479,7 +477,6 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 changed |= e.reload(db);
             }
             changed |= e.images_arrived();
-            changed |= e.review_cli_arrived();
             changed |= e.step_motion(clock);
             changed |= e.step_prototype(clock, tx);
             if let Some(play) = &e.playing {
@@ -589,8 +586,6 @@ fn navigation_haptics_fire_on_pointer_down() {
         "settings/nav/Agents",
         "settings/close",
         &format!("tab/{design}"),
-        "branch-menu",
-        "menu/item/1/branch:main",
         "titlebar/home",
         &format!("tab/close/{design}"),
     ];
@@ -874,22 +869,6 @@ fn mobile_screen_respects_overflow_and_canvas_pointer_selection() {
 
 #[cfg(test)]
 #[test]
-fn the_comment_agent_is_remembered_and_unknown_names_mean_any() {
-    let dir = std::env::temp_dir().join(format!("sheet-comment-agent-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let file = dir.join("settings.json");
-    let prefs = settings::Prefs { comment_agent: Some("codex"), ..settings::Prefs::default() };
-    prefs.save_at(&file).expect("save");
-    let loaded = settings::Prefs::load_at(&file).comment_agent;
-    std::fs::write(&file, r#"{"commentAgent":"skynet"}"#).expect("write");
-    let unknown = settings::Prefs::load_at(&file).comment_agent;
-    let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(loaded, Some("codex"));
-    assert_eq!(unknown, None, "an agent Sheet does not know falls back to any agent");
-}
-
-#[cfg(test)]
-#[test]
 fn dragging_the_components_rule_resizes_the_panel_and_remembers_it() {
     let dir = std::env::temp_dir().join(format!("sheet-components-h-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
@@ -1007,13 +986,8 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return s.editor_mut().is_some_and(|e| e.prototype_key(ev, tx));
     }
-    if ev.key == Key::Enter && ev.mods.cmd && !in_field
-        && let Some(frame) = s.editor().and_then(Editor::play_frame)
-    {
-        s.with_editor(|e, db| {
-            e.commit_canvas_text(db);
-            e.start_prototype(frame, tx.clock());
-        });
+    if ev.key == Key::Enter && ev.mods.cmd && !in_field && s.editor().is_some() {
+        s.toggle_play(tx);
         tx.wake_after(std::time::Duration::ZERO);
         return true;
     }
@@ -1078,7 +1052,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == Key::Enter && (ev.mods.cmd || ev.mods.ctrl)
         && tx.focused().is_some_and(|k| matches!(k, "comment-draft" | "comment-pin-draft"))
     {
-        s.with_editor(|e, db| e.save_comment(db, ev.mods.shift));
+        s.with_editor(|e, db| e.add_comment(db));
         return true;
     }
     if ev.key == Key::Escape
@@ -1511,7 +1485,7 @@ fn prototype_play_uses_live_css_and_restores_the_authored_document() {
     let revision = app.editor().expect("editor").revision();
     let mut rt = rune::Runtime::new(app, view, (1100.0, 760.0), rune::Env::default());
     rt.frame(0.0);
-    assert!(rt.find("prototype/play").is_some(), "a selected frame has a Play control");
+    assert!(rt.find("titlebar/play").is_some(), "the titlebar has the one Play control");
     rt.update(|app, tx| assert!(on_key(app, &KeyEvent { key: Key::Enter, mods: rune::Mods { cmd: true, ..Default::default() } }, tx)));
     rt.frame(0.016);
     rt.update(|app, tx| {
