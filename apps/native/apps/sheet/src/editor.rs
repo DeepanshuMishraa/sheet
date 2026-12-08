@@ -149,7 +149,6 @@ pub struct Editor {
     /// The dragged box's offset in page points, and the same in screen points for its outline.
     pub drag_live: Live<[f32; 2]>,
     pub drag_screen: Live<[f32; 2]>,
-    pub space_held: bool,
     pub viewport: [f32; 4],
     pub fitted: bool,
     pub collapsed: HashSet<NodeId>,
@@ -621,7 +620,6 @@ impl Editor {
             gesture: Gesture::Idle,
             drag_live: Live::new([0.0, 0.0]),
             drag_screen: Live::new([0.0, 0.0]),
-            space_held: false,
             viewport: [0.0, 0.0, 0.0, 0.0],
             fitted: false,
             collapsed: HashSet::new(),

@@ -76,6 +76,7 @@ pub struct App {
     pub server: Result<std::net::SocketAddr, String>,
     last_home_poll: f64,
     last_press_haptic: Option<f64>,
+    space_held: bool,
     pub screen: Screen,
     /// The file browser while a design is open, kept with its laid-out thumbnails so going
     /// back is instant and only changed files lay out again.
@@ -161,6 +162,7 @@ impl App {
             server,
             last_home_poll: 0.0,
             last_press_haptic: None,
+            space_held: false,
             screen: Screen::Home(home),
             parked_home: None,
             menu: None,
@@ -421,7 +423,8 @@ impl App {
     }
 
     pub fn canvas_drag(&mut self, d: &mut Drag, tx: &mut Tx) {
-        self.with_editor(|e, db| editor_view::canvas_drag(e, db, d, tx));
+        let space_held = self.space_held;
+        self.with_editor(|e, db| editor_view::canvas_drag(e, db, d, tx, space_held));
     }
 
     /// A selection handle: the box follows live; release saves one transaction.
@@ -639,6 +642,64 @@ fn control_tab_steps_through_design_tabs_and_wraps() {
     assert_eq!(on_screen(&rt).as_ref(), Some(&ids[1]), "⌘2 shows the second tab");
     assert!(rt.find("folder").is_none() && rt.find("tab/home").is_none(), "no Files tab in the strip");
     assert!(rt.find("titlebar/home").is_some() && rt.find("titlebar/new").is_some(), "Home and New sit in the titlebar");
+}
+
+#[cfg(test)]
+#[test]
+fn space_pans_only_until_release_or_window_blur() {
+    fn init_editor() -> App {
+        let mut app = App::init_at(":memory:".into(), true);
+        app.create();
+        app
+    }
+
+    let size = (1100.0, 760.0);
+    let mut spec = AppSpec::new("Sheet", size, init_editor, view);
+    spec.on_key = Some(on_key);
+    let mut rt = with_window_input(rune::App::new(spec)).headless_runtime(size, rune::Env::default());
+    let space = || KeyEvent { key: Key::Text(" ".into()), mods: rune::Mods::default() };
+    let is_panning = |rt: &rune::Runtime<App>| {
+        rt.state.editor().is_some_and(|e| matches!(e.gesture, editor::Gesture::Panning { .. }))
+    };
+    rt.window_focus(true);
+    rt.frame(0.0);
+
+    rt.key(space());
+    rt.frame(0.02);
+    let (x, y) = rt.find("canvas").expect("canvas");
+    rt.pointer_down(x, y);
+    rt.frame(0.04);
+    assert!(is_panning(&rt));
+
+    rt.key_up(space());
+    rt.frame(0.06);
+    assert!(!rt.state.space_held);
+    assert!(is_panning(&rt), "the drag already in progress continues");
+    rt.pointer_up(x, y);
+    rt.frame(0.08);
+    rt.pointer_down(x, y);
+    rt.frame(0.10);
+    assert!(!is_panning(&rt), "the next drag uses the selected tool");
+    rt.pointer_up(x, y);
+    rt.frame(0.12);
+
+    rt.key(space());
+    rt.frame(0.14);
+    assert!(rt.state.space_held);
+    rt.update(|s, _| s.open_settings());
+    rt.frame(0.16);
+    rt.key_up(space());
+    rt.frame(0.18);
+    assert!(!rt.state.space_held, "Settings cannot swallow the release");
+
+    rt.update(|s, _| s.settings = None);
+    rt.frame(0.20);
+    rt.key(space());
+    rt.frame(0.22);
+    assert!(rt.state.space_held);
+    rt.window_focus(false);
+    rt.frame(0.24);
+    assert!(!rt.state.space_held, "losing window focus clears the hold");
 }
 
 #[cfg(test)]
@@ -874,6 +935,23 @@ fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     };
     crate::tabs::reveal_active(s, tx);
     taken
+}
+
+fn with_window_input(app: rune::App<App>) -> rune::App<App> {
+    app.on_key_capture(on_key_capture)
+        .on_key_up_capture(|s, ev, tx| {
+            if tx.physical_key() == Some(rune::PhysicalKeyCode::Space)
+                || matches!(&ev.key, Key::Text(t) if t == " ")
+            {
+                s.space_held = false;
+            }
+            false
+        })
+        .on_focus(|s, focused, _| {
+            if !focused {
+                s.space_held = false;
+            }
+        })
 }
 
 fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -1129,10 +1207,8 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.open_frame_menu();
             true
         }
-        (Key::Text(t), _) if t == " " && !in_field => {
-            if let Some(e) = s.editor_mut() {
-                e.space_held = true;
-            }
+        (Key::Text(t), m) if t == " " && !in_field && !m.cmd && !m.ctrl && !m.alt && s.editor().is_some() => {
+            s.space_held = true;
             true
         }
         _ => false,
@@ -1370,12 +1446,11 @@ fn main() {
         rune::WindowBackdrop::None
     };
     let options = rune::WindowOptions { transparent: cfg!(target_os = "macos"), ..Default::default() };
-    let app = rune::App::new(spec)
+    let app = with_window_input(rune::App::new(spec))
         .window_options(options)
         .color_scheme(settings::Prefs::load().theme.scheme())
         .titlebar(rune::Titlebar::new(48.0).traffic_lights(18.0, 17.0))
         .window_backdrop(backdrop)
-        .on_key_capture(on_key_capture)
         .on_quit(save_cameras_on_quit)
         // The window's vibrancy, the Liquid Glass islands and the titlebar capsules.
         .max_native_materials(12);

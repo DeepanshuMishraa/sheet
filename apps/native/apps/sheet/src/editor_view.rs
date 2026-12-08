@@ -1663,7 +1663,7 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
 }
 
 /// What a canvas drag does, by phase.
-pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx) {
+pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx, space_held: bool) {
     let at = ed.to_page([d.x, d.y]);
     if ed.prototype.is_some() {
         if tx.button() == PointerButton::Primary {
@@ -1673,15 +1673,15 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx) {
         }
         return;
     }
+    if d.phase == Phase::Down && (tx.button() == PointerButton::Middle || space_held || ed.tool == Tool::Hand) {
+        ed.gesture = Gesture::Panning { pan_at_press: ed.pan };
+        return;
+    }
     if crate::comments::drag(ed, db, d, tx, at) {
         return;
     }
     match d.phase {
         Phase::Down => {
-            if tx.button() == PointerButton::Middle || ed.space_held || ed.tool == Tool::Hand {
-                ed.gesture = Gesture::Panning { pan_at_press: ed.pan };
-                return;
-            }
             let p = ed.to_page([d.x, d.y]);
             ed.commit_canvas_text(db);
             match ed.tool {

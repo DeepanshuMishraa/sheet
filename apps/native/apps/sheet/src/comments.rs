@@ -680,9 +680,6 @@ pub fn drag(ed: &mut Editor, db: &Db, d: &Drag, tx: &mut Tx, at: Point) -> bool 
     if ed.tool != Tool::Comment || matches!(ed.gesture, Gesture::Panning { .. }) {
         return false;
     }
-    if d.phase == Phase::Down && (ed.space_held || tx.button() == rune::PointerButton::Middle) {
-        return false;
-    }
     let mark = ed.comment_ui.mark;
     match d.phase {
         Phase::Down => {

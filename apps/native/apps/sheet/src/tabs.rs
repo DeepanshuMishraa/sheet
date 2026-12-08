@@ -76,7 +76,9 @@ pub fn strip(t: &Theme, app: &App) -> El {
             .transition(rune::Transition::scale(0.94).combined(rune::Transition::opacity()))
             .transition_motion(mo::ENTER, mo::EXIT));
     }
-    el().key("tabs/scroll").grow(1.0).min_w(0.0).scroll_x().scroll_edge_fade(16.0).child(strip)
+    el().key("tabs/scroll").grow(1.0).min_w(0.0)
+        .scroll_x().scroll_x_wheel(true).scroll_edge_fade(16.0).scroll_margin(16.0)
+        .child(strip)
 }
 
 /// Where a step of `step` tabs from `at` lands among `len` tabs, wrapping at the ends. From the
@@ -123,6 +125,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::step_from;
+    use crate::{App, view};
 
     #[test]
     fn stepping_wraps_at_both_ends_and_enters_from_the_file_browser() {
@@ -132,5 +135,25 @@ mod tests {
         assert_eq!(step_from(3, None, 1), Some(0));
         assert_eq!(step_from(3, None, -1), Some(2));
         assert_eq!(step_from(0, None, 1), None);
+    }
+
+    #[test]
+    fn vertical_mouse_wheel_scrolls_overflowing_tabs() {
+        let mut app = App::init_at(":memory:".into(), true);
+        for _ in 0..16 {
+            app.create();
+        }
+        app.go_home();
+        let first = format!("tab/{}", app.tab_order[0]);
+        let mut rt = rune::Runtime::new(app, view, (960.0, 620.0), rune::Env::default());
+        rt.frame(0.0);
+        let (x, y) = rt.find(&first).expect("first tab");
+
+        rt.wheel_event(rune::WheelEvent::new(0.0, -24.0).at(x, y).notch(true));
+        for frame in 1..=30 {
+            rt.frame(f64::from(frame) / 60.0);
+        }
+        let (after, _) = rt.find(&first).expect("partly visible first tab");
+        assert!(after < x - 12.0, "wheel should move the tab left, from {x} to {after}");
     }
 }
