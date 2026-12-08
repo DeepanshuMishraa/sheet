@@ -694,8 +694,8 @@ fn left_panel(t: &Theme, ed: &Editor, components_h: f32) -> El {
         });
     });
     let body = match ed.left {
-        LeftTab::Layers => layers(t, ed),
-        LeftTab::Assets => col().w_full().grow(1.0).min_h(0.0).child(assets(t, ed)).child(components(t, ed, components_h)),
+        LeftTab::Layers => col().w_full().grow(1.0).min_h(0.0).child(layers(t, ed)).child(components(t, ed, components_h)),
+        LeftTab::Assets => assets(t, ed),
         LeftTab::Icons => icons(t, ed),
         LeftTab::Shaders => shaders(t, ed),
     };
