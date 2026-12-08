@@ -9,11 +9,13 @@ name = "sheet"
 path = "src/main.rs"
 
 [dependencies]
+sheet-3d.workspace = true
 sheet-model = { workspace = true }
 sheet-css = { workspace = true }
 sheet-layout = { workspace = true }
 sheet-db = { workspace = true }
 sheet-icons = { workspace = true }
+sheet-figma = { workspace = true }
 sheet-render = { workspace = true }
 sheet-shaders = { workspace = true }
 sheet-setup = { workspace = true }

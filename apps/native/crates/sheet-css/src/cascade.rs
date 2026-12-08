@@ -10,6 +10,10 @@ use crate::selector::{Element, Selector, Specificity, matches, parse_list};
 use crate::shorthand::expand;
 use crate::style::{ComputedStyle, compute};
 
+pub const SCENE_CAMERA_PROPERTIES: [&str; 4] = [
+    "--3d-orbit-x", "--3d-orbit-y", "--3d-distance", "--3d-fov",
+];
+
 /// What a styled box comes from.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {
@@ -277,6 +281,10 @@ struct Shape<'a> {
     has_children: Vec<bool>,
     /// The hovered node and its ancestors, for `:hover`.
     hovered: Vec<bool>,
+    active: Vec<bool>,
+    focus_path: Vec<bool>,
+    focus: Option<usize>,
+    focus_visible: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -313,9 +321,11 @@ impl Element for El<'_, '_> {
     fn has_children(&self) -> bool {
         self.shape.has_children[self.i]
     }
-    fn hovered(&self) -> bool {
-        self.shape.hovered[self.i]
-    }
+    fn hovered(&self) -> bool { self.shape.hovered[self.i] }
+    fn active(&self) -> bool { self.shape.active[self.i] }
+    fn focused(&self) -> bool { self.shape.focus == Some(self.i) }
+    fn focus_visible(&self) -> bool { self.focused() && self.shape.focus_visible }
+    fn focus_within(&self) -> bool { self.shape.focus_path[self.i] }
 }
 
 /// Inputs that change what the cascade yields.
@@ -324,17 +334,36 @@ pub struct Env {
     pub viewport: (f32, f32),
 }
 
+/// Pointer and keyboard state for a live frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DynamicState<'a> {
+    pub hovered: Option<&'a str>,
+    pub active: Option<&'a str>,
+    pub focus: Option<&'a str>,
+    pub focus_visible: bool,
+}
+
 impl StyledTree {
+    pub fn build_live(doc: &Document, roots: &[NodeId], env: Env, sizes: &ContainerSizes, state: DynamicState<'_>) -> StyledTree {
+        Self::build_inner(doc, roots, env, sizes, state, None)
+    }
+
+    pub fn live_declarations(doc: &Document, roots: &[NodeId], env: Env, sizes: &ContainerSizes, state: DynamicState<'_>, ids: &HashSet<NodeId>) -> HashMap<NodeId, BTreeMap<String, String>> {
+        let mut declarations = HashMap::new();
+        Self::build_inner(doc, roots, env, sizes, state, Some(("", ids, &mut declarations)));
+        declarations
+    }
+
     /// Styles `roots` (one page's top-level nodes) under the document scope.
     /// No `@container` rule applies here; see [`StyledTree::build_in`].
     pub fn build(doc: &Document, roots: &[NodeId], env: Env) -> StyledTree {
-        Self::build_inner(doc, roots, env, &ContainerSizes::new(), None, None)
+        Self::build_inner(doc, roots, env, &ContainerSizes::new(), DynamicState::default(), None)
     }
 
     /// [`StyledTree::build`] with the containers measured by a layout of an earlier pass, so
     /// `@container` rules apply where their container's size matches.
     pub fn build_in(doc: &Document, roots: &[NodeId], env: Env, sizes: &ContainerSizes) -> StyledTree {
-        Self::build_inner(doc, roots, env, sizes, None, None)
+        Self::build_inner(doc, roots, env, sizes, DynamicState::default(), None)
     }
 
     /// CSS overrides for declarations that change when a subtree is reparented.
@@ -374,7 +403,7 @@ impl StyledTree {
     /// before units are resolved).
     pub fn matched_declarations(doc: &Document, page: &sheet_model::PageId, env: Env, ids: &HashSet<NodeId>, sizes: &ContainerSizes) -> HashMap<NodeId, BTreeMap<String, String>> {
         let mut declarations = HashMap::new();
-        Self::build_inner(doc, &doc.visible_roots(page), env, sizes, None, Some(("", ids, &mut declarations)));
+        Self::build_inner(doc, &doc.visible_roots(page), env, sizes, DynamicState::default(), Some(("", ids, &mut declarations)));
         declarations
     }
 
@@ -385,8 +414,8 @@ impl StyledTree {
         let roots = doc.visible_roots(page);
         let mut rest = HashMap::new();
         let mut hovered = HashMap::new();
-        let rest_tree = Self::build_inner(doc, &roots, env, sizes, None, Some(("", &ids, &mut rest)));
-        let hover_tree = Self::build_inner(doc, &roots, env, sizes, Some(id), Some(("", &ids, &mut hovered)));
+        let rest_tree = Self::build_inner(doc, &roots, env, sizes, DynamicState::default(), Some(("", &ids, &mut rest)));
+        let hover_tree = Self::build_inner(doc, &roots, env, sizes, DynamicState { hovered: Some(id), ..DynamicState::default() }, Some(("", &ids, &mut hovered)));
         let colors = |tree: &StyledTree, mut values: BTreeMap<String, String>| {
             if let Some(&i) = tree.by_id.get(id) {
                 let (value, important) = values.get("color").map_or_else(|| (String::new(), false), |v| split_important(v));
@@ -402,7 +431,7 @@ impl StyledTree {
 
     fn subtree_declarations(doc: &Document, page: &sheet_model::PageId, env: Env, root: &str, ids: &HashSet<NodeId>, sizes: &ContainerSizes) -> HashMap<NodeId, BTreeMap<String, String>> {
         let mut declarations = HashMap::new();
-        Self::build_inner(doc, &doc.visible_roots(page), env, sizes, None, Some((root, ids, &mut declarations)));
+        Self::build_inner(doc, &doc.visible_roots(page), env, sizes, DynamicState::default(), Some((root, ids, &mut declarations)));
         declarations
     }
 
@@ -411,7 +440,7 @@ impl StyledTree {
         roots: &[NodeId],
         env: Env,
         sizes: &ContainerSizes,
-        hover: Option<&str>,
+        state: DynamicState<'_>,
         mut capture: Option<(&str, &HashSet<NodeId>, &mut HashMap<NodeId, BTreeMap<String, String>>)>,
     ) -> StyledTree {
         let sheets = Sheets::compile(doc, env.viewport);
@@ -447,6 +476,10 @@ impl StyledTree {
             next: vec![None; n],
             has_children: vec![false; n],
             hovered: vec![false; n],
+            active: vec![false; n],
+            focus_path: vec![false; n],
+            focus: None,
+            focus_visible: state.focus_visible,
         };
         for (node, parent) in &order {
             match node {
@@ -461,11 +494,19 @@ impl StyledTree {
             }
             shape.parent.push(*parent);
         }
-        // `:hover` holds for the hovered node and every box it sits in.
-        let mut at = hover.and_then(|h| order.iter().position(|(node, _)| node.is_some_and(|n| n.id() == h)));
-        while let Some(i) = at {
-            shape.hovered[i] = true;
-            at = shape.parent[i];
+        let find_id = |id: Option<&str>| id.and_then(|id| {
+            order.iter().position(|(node, _)| node.is_some_and(|n| n.id() == id))
+        });
+        shape.focus = find_id(state.focus);
+        for (mut at, states) in [
+            (find_id(state.hovered), &mut shape.hovered),
+            (find_id(state.active), &mut shape.active),
+            (shape.focus, &mut shape.focus_path),
+        ] {
+            while let Some(i) = at {
+                states[i] = true;
+                at = shape.parent[i];
+            }
         }
         for (i, kids) in children_of.iter().enumerate() {
             shape.has_children[i] = !kids.is_empty();
@@ -592,10 +633,35 @@ impl StyledTree {
                         container_values[slot] = declared.get(key).cloned();
                     }
                     let mut style = compute(&declared, &parent_style, rem, env.viewport);
+                    if node.and_then(Node::as_element).is_some_and(|element| element.attributes.contains_key("data-3d")) {
+                        for (index, key) in SCENE_CAMERA_PROPERTIES.into_iter().enumerate() {
+                            let value = own_vars.get(key).and_then(|raw| substitute(raw, &own_vars, 0));
+                            style.scene_camera[index] = value.as_deref().and_then(|text| text.trim().parse::<f32>().ok()).filter(|v| v.is_finite());
+                            if let (Some(captured), Some(value)) = (&mut captured, value) {
+                                let important = decls.iter().rev().find(|(_, k, _)| *k == key)
+                                    .is_some_and(|((important, ..), _, _)| *important);
+                                captured.insert(key.to_owned(), if important { format!("{value} !important") } else { value });
+                            }
+                        }
+                    }
+                    if let Some(mode) = decls.iter().rev().find(|(_, k, _)| *k == "--glass")
+                        .and_then(|(_, _, value)| substitute(value, &own_vars, 0))
+                    {
+                        style.glass = crate::glass::Material::from_css(&mode, style.color, |key| {
+                            own_vars.get(key).and_then(|value| substitute(value, &own_vars, 0))
+                        });
+                        if shape.active[i] && let Some(glass) = &mut style.glass {
+                            glass.rim = (glass.rim + 0.2).min(1.0);
+                            glass.refraction = (glass.refraction * 1.2).min(1.0);
+                        }
+                    }
+                    style.glass_group = decls.iter().rev().find(|(_, k, _)| *k == "--glass-group")
+                        .and_then(|(_, _, value)| substitute(value, &own_vars, 0))
+                        .is_some_and(|value| value.trim() == "merge");
                     let container = node.and_then(|_| Container::from_declared(&declared));
                     let (source, attributes) = match node {
                         Some(Node::Element(e)) => {
-                            ua_defaults(&e.tag, &declared, &mut style);
+                            ua_defaults(e, &declared, &mut style);
                             if let (Some(mut values), Some((root, _, snapshots))) = (captured, capture.as_mut()) {
                                 if e.id == *root {
                                     capture_inherited_text(&style, &mut values);
@@ -683,11 +749,11 @@ fn capture_inherited_text(style: &ComputedStyle, values: &mut BTreeMap<String, S
 }
 
 /// The user-agent sheet, as far as designs lean on it: block tags, headings, buttons.
-fn ua_defaults(tag: &str, declared: &BTreeMap<String, String>, s: &mut ComputedStyle) {
+fn ua_defaults(element: &sheet_model::ElementNode, declared: &BTreeMap<String, String>, s: &mut ComputedStyle) {
     use crate::length::Length;
     use crate::style::Display;
     let set = |k: &str| declared.contains_key(k);
-    let tag = tag.to_ascii_lowercase();
+    let tag = element.tag.to_ascii_lowercase();
     let block = matches!(
         tag.as_str(),
         "div" | "section" | "article" | "main" | "header" | "footer" | "nav" | "aside" | "form" | "ul" | "ol" | "li"
@@ -696,7 +762,11 @@ fn ua_defaults(tag: &str, declared: &BTreeMap<String, String>, s: &mut ComputedS
             | "thead" | "tbody" | "tfoot" | "caption"
     );
     if !set("display") {
-        if block {
+        if element.attributes.contains_key("hidden")
+            || (tag == "input" && element.attributes.get("type").is_some_and(|kind| kind == "hidden"))
+        {
+            s.display = Display::None;
+        } else if block {
             s.display = Display::Block;
         } else if matches!(tag.as_str(), "button" | "input" | "select" | "textarea" | "img" | "svg" | "canvas" | "video" | "iframe" | "progress" | "meter") {
             s.display = Display::InlineBlock;

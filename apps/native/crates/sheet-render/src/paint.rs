@@ -13,10 +13,10 @@ use crate::text_host::{color, span_boxes, spans, style};
 
 /// The transform the canvas painter applies to a laid-out box and its subtree.
 pub struct BoxTransform {
-    pivot: [f32; 2],
-    offset: [f32; 2],
-    scale: f32,
-    rotation: f32,
+    pub(crate) pivot: [f32; 2],
+    pub(crate) offset: [f32; 2],
+    pub(crate) scale: f32,
+    pub(crate) rotation: f32,
 }
 
 impl BoxTransform {
@@ -70,23 +70,23 @@ pub struct Paint<'a> {
     pub layout: &'a Layout,
     pub styled: &'a StyledTree,
     pub doc: &'a Document,
-    /// Pixels for boxes whose content is drawn elsewhere (shaders), by node id.
+    /// Pixels for shaders and 3D scenes, by node ID.
     pub media: &'a dyn Media,
     pub images: &'a crate::Images,
     /// A subtree drawn separately by the editor during a drag.
     pub skip: Option<&'a str>,
 }
 
-/// What a box draws that is not CSS: a shader's current frame.
+/// The current frame of a box with dedicated rendering.
 pub trait Media {
-    fn shader(&self, node: &str) -> Option<rune::Pixels>;
+    fn frame(&self, node: &str) -> Option<rune::Pixels>;
 }
 
 /// No media: shader boxes draw as their CSS alone.
 pub struct NoMedia;
 
 impl Media for NoMedia {
-    fn shader(&self, _: &str) -> Option<rune::Pixels> {
+    fn frame(&self, _: &str) -> Option<rune::Pixels> {
         None
     }
 }
@@ -95,12 +95,12 @@ fn radius(l: Length, w: f32, h: f32) -> f32 {
     l.resolve(w.min(h)).unwrap_or(0.0).max(0.0).min(w.min(h) / 2.0)
 }
 
-fn corners(s: &ComputedStyle, w: f32, h: f32) -> [f32; 4] {
+pub(crate) fn corners(s: &ComputedStyle, w: f32, h: f32) -> [f32; 4] {
     s.radius.map(|r| radius(r, w, h))
 }
 
 /// Stops resolved to 0..=1 along a gradient line `line` points long.
-fn stops(list: &[Stop], current: sheet_css::Rgba, line: f32) -> Vec<(f32, Color)> {
+pub(crate) fn gradient_stops(list: &[Stop], current: sheet_css::Rgba, line: f32) -> Vec<(f32, sheet_css::Rgba)> {
     let n = list.len();
     if n == 0 {
         return Vec::new();
@@ -137,9 +137,13 @@ fn stops(list: &[Stop], current: sheet_css::Rgba, line: f32) -> Vec<(f32, Color)
         .map(|(s, t)| {
             let t = t.unwrap_or(0.0).clamp(0.0, 1.0).max(last);
             last = t;
-            (t, color(s.color.resolve(current)))
+            (t, s.color.resolve(current))
         })
         .collect()
+}
+
+fn stops(list: &[Stop], current: sheet_css::Rgba, line: f32) -> Vec<(f32, Color)> {
+    gradient_stops(list, current, line).into_iter().map(|(at, rgba)| (at, color(rgba))).collect()
 }
 
 fn background_layer(img: &Image, s: &ComputedStyle, w: f32, h: f32, size: Option<&String>, images: &crate::Images) -> Option<El> {
@@ -216,7 +220,7 @@ fn background_layer(img: &Image, s: &ComputedStyle, w: f32, h: f32, size: Option
 }
 
 /// Where an image of `natural` size lands in a `w`×`h` box under `object-fit`.
-fn fitted(fit: sheet_css::style::ObjectFit, natural: (f32, f32), w: f32, h: f32) -> [f32; 4] {
+pub(crate) fn fitted(fit: sheet_css::style::ObjectFit, natural: (f32, f32), w: f32, h: f32) -> [f32; 4] {
     use sheet_css::style::ObjectFit;
     let (nw, nh) = (natural.0.max(1.0), natural.1.max(1.0));
     let k = match fit {
@@ -568,11 +572,19 @@ impl Paint<'_> {
                 if (s.brightness - 1.0).abs() > 0.001 {
                     e = e.brightness(s.brightness);
                 }
-                if s.backdrop_blur > 0.0 {
+                if s.glass.is_none() && s.backdrop_blur > 0.0 {
                     e = e.backdrop_blur(s.backdrop_blur);
                 }
                 if clips {
                     e = e.clip_corners(radii);
+                }
+                if let Some(glass) = s.glass {
+                    let group = node.parent.filter(|&parent| {
+                        self.styled.nodes[parent].style.glass_group
+                            && !clips && s.opacity >= 0.999 && s.transforms.is_empty() && s.filter_blur == 0.0
+                            && !s.background_color.is_visible() && s.background_images.is_empty()
+                    });
+                    e = e.child(crate::glass::layer(glass, radii, group));
                 }
                 for (k, img) in s.background_images.iter().enumerate().rev() {
                     if let Some(layer) = background_layer(img, s, w, h, s.background_size.get(k), self.images) {
@@ -583,7 +595,7 @@ impl Paint<'_> {
         }
         if !b.anonymous
             && let Some(id) = node.node_id()
-            && let Some(px) = self.media.shader(id)
+            && let Some(px) = self.media.frame(id)
         {
             e = e.child(el().absolute(0.0, 0.0).size(w, h).clip_corners(corners(s, w, h)).child(el().size(w, h).pixels_fit(&px, rune::SurfaceFit::Fill)));
         }
@@ -660,7 +672,12 @@ impl Paint<'_> {
 
 /// The bounds of everything drawn, for fitting the view and for thumbnails.
 pub fn content_bounds(layout: &Layout) -> Option<[f32; 4]> {
-    let root = layout.boxes.first()?;
+    content_bounds_in(layout, 0)
+}
+
+/// The union of this box's laid-out children, in page coordinates.
+pub fn content_bounds_in(layout: &Layout, root: usize) -> Option<[f32; 4]> {
+    let root = layout.boxes.get(root)?;
     let mut out: Option<[f32; 4]> = None;
     for &c in &root.children {
         let r = layout.boxes[c].rect;

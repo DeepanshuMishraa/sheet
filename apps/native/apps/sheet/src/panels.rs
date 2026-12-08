@@ -22,67 +22,13 @@ fn card(t: &Theme) -> El {
     col().w_full().gap(6.0).padding(10.0).radius(8.0).fill(t.well)
 }
 
-pub fn comments(t: &Theme, ed: &Editor) -> El {
-    let mut body = col().w_full().gap(8.0).px(12.0).py(10.0);
-    match &ed.selected {
-        Some(id) => {
-            let input = text_input(&ed.comment_draft, ty::SM)
-                .key("comment-draft")
-                .w_full()
-                .color(t.ink)
-                .placeholder(format!("Comment on {}", ed.doc.layer_name(id)), t.muted_fg)
-                .on_edit(|s: &mut App| s.editor_edit(|e| Some(&mut e.comment_draft)))
-                .on_submit(|s: &mut App, _| s.with_editor(|e, db| e.add_comment(db)));
-            body = body.child(field_input(t, input, "comment-draft")).child(primary(t, "comment/add", "Comment").on_press(|s: &mut App| s.with_editor(|e, db| e.add_comment(db))));
-        }
-        None => body = body.child(label("Select a layer to comment on it. Agents read open comments with listComments.", ty::XS, t.muted_fg).wrap().w_full()),
-    }
-    let resolved = ed.comments.iter().filter(|c| c.resolved_at.is_some()).count();
-    body = body.child(
-        row().w_full().items_center().pt(4.0)
-            .child(label(if ed.show_resolved { "Resolved" } else { "Open" }, ty::LABEL, t.muted_fg).grow(1.0))
-            .child(ghost(t, "comments/toggle", if ed.show_resolved { "Show open".to_owned() } else { format!("Resolved {resolved}") }).on_press(|s: &mut App| {
-                if let Some(e) = s.editor_mut() {
-                    e.show_resolved = !e.show_resolved;
-                }
-            })),
-    );
-    let shown: Vec<&sheet_db::Comment> = ed.comments.iter().filter(|c| c.resolved_at.is_some() == ed.show_resolved).collect();
-    if shown.is_empty() {
-        body = body.child(label(if ed.show_resolved { "Nothing resolved yet." } else { "No open comments." }, ty::XS, t.muted_fg));
-    }
-    for c in shown.into_iter().rev() {
-        let exists = ed.doc.nodes.contains_key(&c.node_id);
-        let (pick, res, del, id) = (c.node_id.clone(), c.id.clone(), c.id.clone(), c.id.clone());
-        let resolved_now = c.resolved_at.is_some();
-        let who = if c.author == "user" { "You".to_owned() } else { c.author.clone() };
-        body = body.child(
-            card(t).key(format!("comment/{id}"))
-                .child(row().w_full().gap(6.0).items_center()
-                    .child(label(format!("{} · {}", c.node_label, ago(c.created_at)), ty::XS, if exists { t.accent } else { t.muted_fg }).truncate().grow(1.0).min_w(0.0)))
-                .child(label(c.body.clone(), ty::SM, t.ink).wrap().w_full())
-                .child(row().gap(4.0).items_center()
-                    .child(label(who, ty::XS, t.muted_fg).grow(1.0))
-                    .child(ghost(t, &format!("comment/resolve/{id}"), if resolved_now { "Reopen" } else { "Resolve" }).on_press(move |s: &mut App| s.with_editor(|e, db| e.resolve_comment(db, &res, !resolved_now))))
-                    .child(ghost(t, &format!("comment/delete/{id}"), "Delete").on_press(move |s: &mut App| s.with_editor(|e, db| e.delete_comment(db, &del)))))
-                .on_press(move |s: &mut App| {
-                    if let Some(e) = s.editor_mut()
-                        && e.doc.nodes.contains_key(&pick)
-                    {
-                        e.select(Some(pick.clone()));
-                    }
-                }),
-        );
-    }
-    col().key("comments").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body)
-}
-
 pub fn history(t: &Theme, ed: &Editor) -> El {
     let input = text_input(&ed.version_name, ty::SM)
         .key("version-name")
+        .label("Version name")
         .w_full()
         .color(t.ink)
-        .placeholder("Commit message", t.muted_fg)
+        .placeholder("Version name", t.muted_fg)
         .on_edit(|s: &mut App| s.editor_edit(|e| Some(&mut e.version_name)))
         .on_submit(|s: &mut App, _| s.with_editor(|e, db| e.save_version(db)));
     let target = ed.target_name();
@@ -90,15 +36,15 @@ pub fn history(t: &Theme, ed: &Editor) -> El {
         .child(row().w_full().gap(6.0).items_center()
             .child(icon("branch", 13.0, t.muted_fg))
             .child(label(target.clone(), ty::MEDIUM, t.ink).truncate().grow(1.0).min_w(0.0))
-            .child(label(format!("{} commits", ed.versions.len()), ty::XS, t.muted_fg)))
+            .child(label(format!("{} versions", ed.versions.len()), ty::XS, t.muted_fg)))
         .child(field_input(t, input, "version-name"))
         .child(if ed.dirty {
-            primary(t, "version/save", format!("Commit to {target}")).on_press(|s: &mut App| s.with_editor(|e, db| e.save_version(db)))
+            primary(t, "version/save", format!("Save version of {target}")).on_press(|s: &mut App| s.with_editor(|e, db| e.save_version(db)))
         } else {
             row().key("version/save").h(28.0).px(12.0).radius(8.0).items_center().justify_center().fill(t.well).child(label("No changes to commit", ty::MEDIUM, t.muted_fg.alpha(0.7)))
         });
     if ed.versions.is_empty() {
-        let hint = if ed.branch.is_some() { "No commits on this branch yet. Commit to keep a point you can check out again." } else { "No commits yet. Commit to keep a point you can check out again; applying a branch commits too." };
+        let hint = if ed.branch.is_some() { "No saved versions in this draft yet. Save one to keep a point you can go back to." } else { "No saved versions yet. Save one to keep a point you can go back to; applying a draft saves one too." };
         body = body.child(label(hint, ty::XS, t.muted_fg).wrap().w_full());
     }
     // A timeline: a dot per commit on a rail, newest at the top.
@@ -110,7 +56,7 @@ pub fn history(t: &Theme, ed: &Editor) -> El {
             .child(el().w(1.5).h(10.0).fill(if k == 0 { Color::TRANSPARENT } else { t.line }))
             .child(el().size(9.0, 9.0).radius(5.0).fill(if k == 0 { t.accent } else { t.surface }).border(1.5, if k == 0 { t.accent } else { t.muted_fg.alpha(0.6) }))
             .child(el().w(1.5).grow(1.0).fill(if k == last { Color::TRANSPARENT } else { t.line }));
-        let entry = col().grow(1.0).min_w(0.0).gap(4.0).py(6.0)
+        let mut entry = col().grow(1.0).min_w(0.0).gap(4.0).py(6.0)
             .child(row().w_full().items_center().gap(6.0)
                 .child(label(v.message.clone(), ty::SM, t.ink).truncate().grow(1.0).min_w(0.0))
                 .child(label(ago(v.created_at), ty::XS, t.muted_fg)))
@@ -120,9 +66,16 @@ pub fn history(t: &Theme, ed: &Editor) -> El {
                 .child(label(format!("~{}", v.changed), ty::MONO_XS, t.muted_fg))
                 .child(el().grow(1.0))
                 .child(ghost(t, &format!("version/restore/{}", v.id), if confirming { "Check out now?" } else { "Check out" })
-                    .help("Put the design back as it was at this commit. Commit first to keep what is there now.")
+                    .help("Put the design back as it was in this version. Save a version first to keep what is there now.")
                     .fill(if confirming { t.destructive.alpha(0.15) } else { Color::TRANSPARENT })
                     .on_press(move |s: &mut App| s.with_editor(|e, db| e.restore_version(db, &id)))));
+        for comment in ed.comments.iter().filter(|c| matches!(
+            &c.status, sheet_db::comments::Status::Resolved { version_id: Some(version), .. } if version == &v.id
+        )) {
+            let comment_id = comment.id.clone();
+            entry = entry.child(ghost(t, &format!("version/comment/{comment_id}"), format!("Resolved · {}", comment.node_label))
+                .on_press(move |s: &mut App| s.with_editor(|e, db| e.open_comment(db, &comment_id))));
+        }
         body = body.child(row().key(format!("version/{}", v.id)).w_full().gap(8.0).child(rail).child(entry));
     }
     col().key("history").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body)
@@ -133,17 +86,83 @@ fn segs(options: &[(&str, &str)]) -> Vec<Seg> {
     options.iter().map(|(id, text)| Seg { id: (*id).to_owned(), icon: None, label: (*text).to_owned(), help: None }).collect()
 }
 
+pub struct ExportPreview {
+    doc: std::rc::Weak<sheet_model::Document>,
+    root: Option<String>,
+    pixels: rune::Pixels,
+}
+
+/// The start of the code the Export tab would write, for the settings it was made with.
+pub struct CodePreview {
+    doc: std::rc::Weak<sheet_model::Document>,
+    root: Option<String>,
+    format: ExportFormat,
+    tailwind: bool,
+    text: String,
+}
+
+/// Lines of code the preview shows; the file holds all of it.
+const CODE_PREVIEW_LINES: usize = 60;
+
+impl CodePreview {
+    fn of(ed: &Editor) -> Result<CodePreview, String> {
+        let (bytes, _) = ed.export_file()?;
+        let text = String::from_utf8_lossy(&bytes);
+        let total = text.lines().count();
+        let mut shown: String = text.lines().take(CODE_PREVIEW_LINES).collect::<Vec<_>>().join("\n");
+        if total > CODE_PREVIEW_LINES {
+            shown.push_str(&format!("\n… {} more lines in the file", total - CODE_PREVIEW_LINES));
+        }
+        Ok(CodePreview { doc: std::rc::Rc::downgrade(&ed.doc), root: export_root(ed), format: ed.export_format, tailwind: ed.export_tailwind, text: shown })
+    }
+
+    fn current(&self, ed: &Editor) -> bool {
+        self.format == ed.export_format
+            && self.tailwind == ed.export_tailwind
+            && self.root == export_root(ed)
+            && std::rc::Weak::ptr_eq(&self.doc, &std::rc::Rc::downgrade(&ed.doc))
+    }
+}
+
+fn export_root(ed: &Editor) -> Option<String> {
+    if ed.export_selection { ed.selected.clone().or_else(|| ed.page.clone()) } else { ed.page.clone() }
+}
+
+fn image_preview(ed: &Editor, root: Option<&str>) -> Result<rune::Pixels, String> {
+    let opts = sheet_render::CaptureOptions {
+        root,
+        width: 1440.0,
+        pixel_ratio: 1.0,
+        format: sheet_render::ImageFormat::Png,
+        images: &ed.images,
+    };
+    let capture = sheet_render::capture(ed.doc.clone(), &opts).map_err(|e| e.to_string())?;
+    let rgba = image::load_from_memory(&capture.bytes).map_err(|e| e.to_string())?.into_rgba8();
+    Ok(rune::Pixels::from_rgba(rgba.width(), rgba.height(), rgba.into_raw()))
+}
+
 pub fn export(t: &Theme, ed: &Editor) -> El {
-    // Every choice here is one segmented control: press an option, or hold and drag across.
-    let format_segs: Vec<Seg> = ExportFormat::ALL.iter().map(|f| Seg { id: f.ext().to_owned(), icon: None, label: f.ext().to_uppercase(), help: None }).collect();
-    let formats = segmented(t, "export/format", format_segs, ed.export_format.ext(), |s: &mut App, id, _| {
+    let image = ed.export_format.is_image();
+    let code = matches!(ed.export_format, ExportFormat::Tsx | ExportFormat::Jsx);
+    let group = segmented(t, "export/group", segs(&[("image", "Image"), ("code", "Code")]),
+        if image { "image" } else { "code" }, |s: &mut App, id, _| {
+            if let Some(e) = s.editor_mut() {
+                let was_image = e.export_format.is_image();
+                if (id == "image") != was_image {
+                    e.export_format = if id == "image" { ExportFormat::Png } else { ExportFormat::Html };
+                }
+            }
+        });
+    let formats: Vec<_> = ExportFormat::ALL.into_iter()
+        .filter(|f| f.is_image() == image)
+        .map(|f| Seg { id: f.ext().to_owned(), icon: None, label: f.ext().to_uppercase(), help: None })
+        .collect();
+    let formats = segmented(t, "export/format", formats, ed.export_format.ext(), |s: &mut App, id, _| {
         if let (Some(e), Some(f)) = (s.editor_mut(), ExportFormat::ALL.into_iter().find(|f| f.ext() == id)) {
             e.export_format = f;
         }
     });
-    let image = matches!(ed.export_format, ExportFormat::Png | ExportFormat::Jpg);
-    let code = matches!(ed.export_format, ExportFormat::Tsx | ExportFormat::Jsx);
-    let mut body = col().w_full().gap(10.0).px(12.0).py(10.0).child(label("Format", ty::LABEL, t.muted_fg)).child(formats);
+    let mut body = col().w_full().gap(10.0).px(12.0).py(10.0).child(group).child(formats);
     if matches!(ed.export_format, ExportFormat::Html | ExportFormat::Tsx | ExportFormat::Jsx) {
         let styling = segmented(t, "export/styling", segs(&[("css", "CSS"), ("tailwind", "Tailwind")]), if ed.export_tailwind { "tailwind" } else { "css" }, |s: &mut App, id, _| {
             if let Some(e) = s.editor_mut() {
@@ -167,26 +186,52 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
             });
             body = body.child(label("Scale", ty::LABEL, t.muted_fg)).child(scales);
         }
-        body = body.child(label("What", ty::LABEL, t.muted_fg)).child(what);
+        body = if ed.selected.is_some() {
+            body.child(label("What", ty::LABEL, t.muted_fg)).child(what)
+        } else {
+            body.child(label("Current page", ty::SM, t.ink))
+        };
         if code {
             body = body.child(label("A React module: components become function components with their props (typed in TSX). Open it again with ⌘V or an agent's writeCode.", ty::XS, t.muted_fg).wrap().w_full());
         }
     } else {
-        body = body.child(label(if ed.export_format == ExportFormat::Html { "One self-contained page: every node and all CSS in one file. Shaders keep their box but are not drawn." } else { "The authored web document, as agents and the TS app read it." }, ty::XS, t.muted_fg).wrap().w_full());
+        body = body.child(label(if ed.export_format == ExportFormat::Html { "Exports HTML and CSS. For interactive 3D, serve the HTML and its sheet-assets folder together over HTTP." } else { "The authored web document, as agents and the TS app read it." }, ty::XS, t.muted_fg).wrap().w_full());
     }
     let save = primary(t, "export/save", "Export…").on_press_tx(|s: &mut App, tx: &mut rune::Tx| {
-        let Some(e) = s.editor_mut() else { return };
-        let (bytes, name) = match e.export_file() {
-            Ok(f) => f,
+        let Some(e) = s.editor() else { return };
+        let web = matches!(e.export_format, ExportFormat::Html | ExportFormat::Jsx | ExportFormat::Tsx);
+        let result = (|| {
+            if web {
+                let db = s.db.as_ref().map_err(ToString::to_string)?;
+                let mut doc = e.doc.as_ref().clone();
+                let assets = sheet_render::web_assets::WebAssets::prepare(db, &mut doc)?;
+                let (bytes, name) = e.export_file_with(&doc)?;
+                Ok((bytes, name, Some(assets)))
+            } else {
+                let (bytes, name) = e.export_file()?;
+                Ok::<_, String>((bytes, name, None))
+            }
+        })();
+        let (bytes, name, assets) = match result {
+            Ok(export) => export,
             Err(err) => {
-                e.status = Some(format!("The export could not be made ({err}). The design is unchanged."));
+                if let Some(e) = s.editor_mut() {
+                    e.status = Some(format!("The export could not be made ({err}). The design is unchanged."));
+                }
                 return;
             }
         };
         let options = rune::FileDialogOptions { title: "Export".into(), file_name: Some(name), ..Default::default() };
         tx.save_file(options, move |s: &mut App, result, _| {
             let message = match result {
-                Ok(Some(path)) => std::fs::write(&path, &bytes).err().map(|err| format!("Could not write {} ({err}).", path.display())),
+                Ok(Some(path)) => (|| -> Result<(), String> {
+                    if let Some(assets) = assets {
+                        let db = s.db.as_ref().map_err(ToString::to_string)?;
+                        let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+                        assets.save(db, &path, text)?;
+                    }
+                    std::fs::write(&path, &bytes).map_err(|e| format!("Could not write {} ({e}).", path.display()))
+                })().err(),
                 Ok(None) => None,
                 Err(err) => Some(format!("The save dialog could not open ({err}).")),
             };
@@ -217,7 +262,45 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
             }
         }));
     }
-    body = body.child(actions);
+    if image {
+        let root = if ed.export_selection { ed.selected.as_ref().or(ed.page.as_ref()) } else { ed.page.as_ref() };
+        actions = actions.child(ghost(t, "export/preview", "Canvas preview").on_press(|s: &mut App| {
+            let Some(ed) = s.editor_mut() else { return };
+            let root = if ed.export_selection { ed.selected.clone().or_else(|| ed.page.clone()) } else { ed.page.clone() };
+            match image_preview(ed, root.as_deref()) {
+                Ok(pixels) => ed.export_preview = Some(ExportPreview { doc: std::rc::Rc::downgrade(&ed.doc), root, pixels }),
+                Err(err) => ed.status = Some(format!("Could not preview the image ({err}).")),
+            }
+        }));
+        if let Some(preview) = ed.export_preview.as_ref().filter(|preview| {
+            preview.root.as_ref() == root && std::rc::Weak::ptr_eq(&preview.doc, &std::rc::Rc::downgrade(&ed.doc))
+        }) {
+            body = body.child(label("Canvas preview", ty::XS, t.muted_fg)).child(el().key("export/image-preview").w_full().h(144.0)
+                .fill(t.well).pixels_fit(&preview.pixels, rune::SurfaceFit::Fit));
+        }
+        match ed.export_format {
+            ExportFormat::Svg => body = body.child(label("Vector SVG: boxes, borders, gradients, icons, images and text stay editable. Shaders, 3D, blur and glass refraction need PNG.", ty::XS, t.muted_fg).wrap().w_full()),
+            ExportFormat::Pdf => body = body.child(label("One PDF page at the chosen scale, as a flattened image. Use SVG for editable vectors.", ty::XS, t.muted_fg).wrap().w_full()),
+            _ => {}
+        }
+    } else {
+        actions = actions.child(ghost(t, "export/code-preview", "Preview").on_press(|s: &mut App| {
+            let Some(ed) = s.editor_mut() else { return };
+            match CodePreview::of(ed) {
+                Ok(preview) => ed.export_code_preview = Some(preview),
+                Err(err) => ed.status = Some(format!("Could not preview the code ({err}). The design is unchanged.")),
+            }
+        }));
+        if let Some(preview) = ed.export_code_preview.as_ref().filter(|p| p.current(ed)) {
+            body = body.child(
+                col().key("export/code-preview-box").w_full().h(220.0).padding(8.0).radius(8.0).fill(t.well)
+                    .scroll(ScrollSpec::default())
+                    .label("Code preview")
+                    .child(label(preview.text.clone(), ty::MONO_XS, t.ink).wrap().w_full()),
+            );
+        }
+    }
+    body = body.child(actions).child(crate::figma_import::controls(t, ed.figma_report.as_ref()));
     col().key("export").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body)
 }
 
@@ -258,12 +341,12 @@ pub fn review(t: &Theme, ed: &Editor) -> Option<El> {
             card(t)
                 .child(label(format!("{what} · {}", c.path), ty::XS, t.muted_fg).truncate().w_full())
                 .child(row().w_full().gap(6.0)
-                    .child(side("main", "Main", short_value(c.main.as_ref()), Side::Main))
-                    .child(side("branch", "This branch", short_value(c.draft.as_ref()), Side::Branch))),
+                    .child(side("main", "Main design", short_value(c.main.as_ref()), Side::Main))
+                    .child(side("branch", "This draft", short_value(c.draft.as_ref()), Side::Branch))),
         );
     }
     let apply = if open == 0 {
-        primary(t, "review/apply", "Apply to Main").on_press(|a: &mut App| a.with_editor(|e, db| e.apply_branch(db)))
+        primary(t, "review/apply", "Apply to main design").on_press(|a: &mut App| a.with_editor(|e, db| e.apply_branch(db)))
     } else {
         ghost(t, "review/apply", format!("{open} left to pick"))
     };
@@ -271,15 +354,15 @@ pub fn review(t: &Theme, ed: &Editor) -> Option<El> {
     Some(
         el().key("review").absolute(0.0, 0.0).w_full().h_full().fill(Color::BLACK.alpha(0.3)).center().child(
             col().w(640.0).max_h(620.0).radius(12.0).fill(t.background).border(1.0, t.line).padding(20.0).gap(12.0)
-                .child(label(format!("Apply \"{}\" to Main", r.comparison.draft.name), ty::TITLE, t.ink))
-                .child(label(format!("+{} −{} ~{}. Main and this branch both changed the same things in {} places; pick which to keep.", summary.added, summary.removed, summary.changed, r.comparison.unresolved.len()), ty::SM, t.muted_fg).wrap().w_full())
+                .child(label(format!("Apply \"{}\" to the main design", r.comparison.draft.name), ty::TITLE, t.ink))
+                .child(label(format!("+{} −{} ~{}. The main design and this draft both changed the same things in {} places; pick which to keep.", summary.added, summary.removed, summary.changed, r.comparison.unresolved.len()), ty::SM, t.muted_fg).wrap().w_full())
                 .child(row().gap(6.0)
-                    .child(ghost(t, "review/all-main", "Keep all of Main").on_press(|a: &mut App| {
+                    .child(ghost(t, "review/all-main", "Keep all of main design").on_press(|a: &mut App| {
                         if let Some(e) = a.editor_mut() {
                             e.pick_side(None, Side::Main);
                         }
                     }))
-                    .child(ghost(t, "review/all-branch", "Take all of the branch").on_press(|a: &mut App| {
+                    .child(ghost(t, "review/all-branch", "Take all of the draft").on_press(|a: &mut App| {
                         if let Some(e) = a.editor_mut() {
                             e.pick_side(None, Side::Branch);
                         }

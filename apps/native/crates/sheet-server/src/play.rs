@@ -1,0 +1,724 @@
+//! Read-only, expiring browser previews of frames on the loopback server.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::io::{self, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use sheet_db::{Db, b64, now_ms};
+use sheet_model::interactions::{Action, PreviewDevice};
+use sheet_model::{Document, Node};
+use tiny_http::{Request, Response};
+
+const TTL: i64 = 8 * 60 * 60;
+const MAX_FRAMES: usize = 128;
+const MAX_STREAMS: usize = 8;
+static STREAMS: AtomicUsize = AtomicUsize::new(0);
+const FRAME_ATTR: &str = "data-sheet-play-frame";
+const SIZE_ATTR: &str = "data-sheet-play-size";
+const STILL_ATTR: &str = "data-sheet-play-still";
+const HIT_ATTR: &str = "data-sheet-play-hit";
+const ORBIT_ATTR: &str = "data-sheet-play-orbit";
+static CAPTURE: Mutex<()> = Mutex::new(());
+
+#[derive(Deserialize, Serialize)]
+struct Claims {
+    design: String,
+    draft: Option<String>,
+    root: String,
+    expires: i64,
+}
+
+fn sign(secret: &str, claims: &Claims) -> Result<String, String> {
+    let payload = b64::encode_url(&serde_json::to_vec(claims).map_err(|e| e.to_string())?);
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).map_err(|e| e.to_string())?;
+    mac.update(b"sheet-play:");
+    mac.update(payload.as_bytes());
+    Ok(format!(
+        "{payload}.{}",
+        b64::encode_url(&mac.finalize().into_bytes())
+    ))
+}
+
+fn read(secret: &str, token: &str) -> Option<Claims> {
+    if token.len() > 1800 {
+        return None;
+    }
+    let (payload, signature) = token.split_once('.')?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).ok()?;
+    mac.update(b"sheet-play:");
+    mac.update(payload.as_bytes());
+    mac.verify_slice(&b64::decode(signature)?).ok()?;
+    let claims: Claims = serde_json::from_slice(&b64::decode(payload)?).ok()?;
+    (claims.expires > now_ms() / 1000).then_some(claims)
+}
+
+pub fn url(
+    addr: SocketAddr,
+    data_dir: &Path,
+    design: &str,
+    draft: Option<&str>,
+    root: &str,
+) -> Result<String, String> {
+    if !addr.ip().is_loopback() {
+        return Err(
+            "Play in browser requires Sheet's loopback server. Use 127.0.0.1 for SHEET_MCP_ADDR."
+                .into(),
+        );
+    }
+    let claims = Claims {
+        design: design.into(),
+        draft: draft.map(str::to_owned),
+        root: root.into(),
+        expires: now_ms() / 1000 + TTL,
+    };
+    let token = sign(&crate::handoff::secret(data_dir)?, &claims)?;
+    Ok(format!("http://{addr}/api/play/{token}"))
+}
+
+fn document(db: &Db, claims: &Claims) -> Option<Document> {
+    let main = db.get(&claims.design).ok()?;
+    if main.summary.archived_at.is_some() {
+        return None;
+    }
+    if let Some(draft) = &claims.draft {
+        return db.draft(&claims.design, draft).ok().map(|(_, _, doc)| doc);
+    }
+    Some(main.document)
+}
+
+fn is_frame(doc: &Document, id: &str) -> bool {
+    doc.element(id).is_some_and(|element| {
+        !doc.is_page_node(id)
+            && element
+                .parent_id
+                .as_ref()
+                .is_none_or(|p| doc.is_page_node(p))
+    })
+}
+
+fn scope(mut doc: Document, root: &str, asset_root: &str) -> Option<Document> {
+    if !is_frame(&doc, root) {
+        return None;
+    }
+    let page = sheet_render::page_of(&doc, root);
+    let stage = doc.stage_color(&page).map(str::to_owned);
+    if let Some(stage) = stage {
+        doc.metadata
+            .stage_colors
+            .get_or_insert_with(Default::default)
+            .insert(sheet_model::STAGE_MAIN_KEY.into(), stage);
+    }
+    let index = doc.index();
+    let mut frames = BTreeSet::new();
+    let mut nodes = BTreeSet::new();
+    let mut pending = VecDeque::from([root.to_owned()]);
+    while let Some(frame) = pending.pop_front() {
+        if frames.len() == MAX_FRAMES {
+            break;
+        }
+        if !frames.insert(frame.clone()) {
+            continue;
+        }
+        for id in std::iter::once(frame.clone()).chain(doc.descendants(&index, &frame)) {
+            for interaction in doc.interactions(&id) {
+                if let Action::Navigate { frame, .. } = interaction.action
+                    && is_frame(&doc, &frame)
+                    && !frames.contains(&frame)
+                {
+                    pending.push_back(frame);
+                }
+            }
+            nodes.insert(id);
+        }
+    }
+    doc.nodes.retain(|id, _| nodes.contains(id));
+    let unsafe_nodes: BTreeSet<_> = doc
+        .nodes
+        .values()
+        .filter_map(|node| {
+            let e = node.as_element()?;
+            let tag = e.tag.to_ascii_lowercase();
+            let allowed = !tag.is_empty()
+                && tag
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                && !matches!(
+                    tag.as_str(),
+                    "base"
+                        | "embed"
+                        | "frame"
+                        | "iframe"
+                        | "link"
+                        | "meta"
+                        | "object"
+                        | "script"
+                        | "style"
+                );
+            (!allowed).then_some(e.id.clone())
+        })
+        .flat_map(|id| {
+            doc.descendants(&index, &id)
+                .into_iter()
+                .chain(std::iter::once(id))
+        })
+        .collect();
+    doc.nodes.retain(|id, _| !unsafe_nodes.contains(id));
+    if !doc.nodes.contains_key(root) {
+        return None;
+    }
+    doc.roots = std::iter::once(root.to_owned())
+        .chain(frames.iter().filter(|id| id.as_str() != root).cloned())
+        .collect();
+    let rewrite = |value: &mut String| {
+        *value = value
+            .replace("/api/asset/", asset_root)
+            .replace("asset:", asset_root);
+    };
+    for (id, node) in &mut doc.nodes {
+        let Node::Element(element) = node else {
+            continue;
+        };
+        element.attributes.retain(|name, _| {
+            let lower = name.to_ascii_lowercase();
+            !lower.starts_with("on")
+                && !matches!(
+                    lower.as_str(),
+                    "srcdoc"
+                        | "nonce"
+                        | FRAME_ATTR
+                        | SIZE_ATTR
+                        | STILL_ATTR
+                        | HIT_ATTR
+                        | ORBIT_ATTR
+                )
+                && name.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'.')
+                })
+        });
+        for value in element
+            .attributes
+            .values_mut()
+            .chain(element.styles.values_mut())
+        {
+            if value.contains("asset:") || value.contains("/api/asset/") {
+                rewrite(value);
+            }
+        }
+        if frames.contains(id) {
+            element.parent_id = None;
+            element.attributes.insert(FRAME_ATTR.into(), String::new());
+            for key in ["position", "inset", "left", "top", "right", "bottom"] {
+                element.styles.remove(key);
+            }
+            element.styles.insert("position".into(), "relative".into());
+            if id != root {
+                element.attributes.insert("hidden".into(), String::new());
+            }
+        }
+    }
+    let index = doc.index();
+    let unscoped = doc.stylesheets.iter().flat_map(|(sheet, style)| {
+        let doc = &doc;
+        let index = &index;
+        style.rules.iter().filter_map(move |(id, rule)| {
+            let has_assets = rule.declarations.values().any(|v| sheet_model::assets::css_references(v).next().is_some());
+            (has_assets && !sheet_css::rules::preview_selector_matches(doc, index, &rule.selector))
+                .then_some((sheet.clone(), id.clone()))
+        })
+    }).collect::<BTreeSet<_>>();
+    for (sheet_id, sheet) in &mut doc.stylesheets {
+        for (rule_id, rule) in &mut sheet.rules {
+            if unscoped.contains(&(sheet_id.clone(), rule_id.clone())) {
+                rule.declarations.retain(|_, value| sheet_model::assets::css_references(value).next().is_none());
+            }
+            for value in rule.declarations.values_mut() {
+                rewrite(value);
+            }
+        }
+    }
+    Some(doc)
+}
+
+fn html(request: Request, body: String, policy: &str) {
+    let mut response = Response::from_string(body).with_chunked_threshold(usize::MAX);
+    for (key, value) in [
+        ("Content-Type", "text/html; charset=utf-8"),
+        ("Cache-Control", "no-store"),
+        ("Content-Security-Policy", policy),
+        ("X-Content-Type-Options", "nosniff"),
+        ("Referrer-Policy", "no-referrer"),
+    ] {
+        if let Some(header) = crate::header(key, value) {
+            response.add_header(header);
+        }
+    }
+    let _ = request.respond(response);
+}
+
+fn viewport(doc: &Document, root: &str, device: PreviewDevice) -> (f32, f32) {
+    if let Some(size) = device.size() {
+        return size;
+    }
+    let length = |name, fallback| {
+        doc.element(root)
+            .and_then(|element| element.styles.get(name))
+            .and_then(|value| value.split("!important").next()?.trim().strip_suffix("px"))
+            .and_then(|value| value.parse::<f32>().ok())
+            .filter(|value| value.is_finite() && *value >= 1.0)
+            .map_or(fallback, |value| value.min(4096.0).round())
+    };
+    (length("width", 1440.0), length("height", 900.0))
+}
+
+fn query<'a>(url: &'a str, key: &str) -> Option<&'a str> {
+    url.split_once('?')?
+        .1
+        .split('&')
+        .filter_map(|entry| entry.split_once('='))
+        .find_map(|(name, value)| (name == key).then_some(value))
+}
+
+fn decode_id(encoded: &str) -> Option<String> {
+    (encoded.len() <= 700)
+        .then(|| String::from_utf8(b64::decode(encoded)?).ok())
+        .flatten()
+}
+
+fn configure_frames(doc: &mut Document, device: PreviewDevice, still_root: &str) {
+    let frames: Vec<_> = doc
+        .roots
+        .iter()
+        .map(|id| (id.clone(), viewport(doc, id, device)))
+        .collect();
+    for (id, (w, h)) in frames {
+        if let Some(Node::Element(root)) = doc.nodes.get_mut(&id) {
+            device.apply(root);
+            root.attributes.insert(SIZE_ATTR.into(), format!("{w},{h}"));
+        }
+    }
+    let hotspots: Vec<_> = doc
+        .nodes
+        .keys()
+        .filter(|id| {
+            doc.interactions(id)
+                .iter()
+                .any(|interaction| interaction.trigger == sheet_model::interactions::Trigger::Click)
+        })
+        .cloned()
+        .collect();
+    for id in hotspots {
+        if let Some(Node::Element(element)) = doc.nodes.get_mut(&id) {
+            element.attributes.insert(HIT_ATTR.into(), String::new());
+            element
+                .attributes
+                .entry("tabindex".into())
+                .or_insert_with(|| "0".into());
+        }
+    }
+    for (id, node) in &mut doc.nodes {
+        let model = sheet_3d::Asset::of(Some(node));
+        if (model.is_some() || sheet_shaders::info(Some(node)).is_some())
+            && let Node::Element(element) = node
+        {
+            if let Some(model) = model {
+                let [yaw, pitch] = model.params.camera.orbit;
+                element
+                    .attributes
+                    .insert(ORBIT_ATTR.into(), format!("{yaw},{pitch}"));
+            }
+            let key = b64::encode_url(id.as_bytes());
+            element.attributes.insert(
+                STILL_ATTR.into(),
+                format!("{still_root}{key}?device={}", device.key()),
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CaptureKind {
+    Reference,
+    Material,
+}
+
+fn capture_preview(
+    request: Request,
+    mut doc: Document,
+    root: &str,
+    material: Option<&str>,
+    db: &Db,
+    device: PreviewDevice,
+) {
+    let Some(element) = doc.nodes.get(root).and_then(Node::as_element) else {
+        return crate::respond(request, 404, "null".into(), Vec::new());
+    };
+    if !element.attributes.contains_key(FRAME_ATTR) {
+        return crate::respond(request, 404, "null".into(), Vec::new());
+    }
+    let size = viewport(&doc, root, device);
+    let mut nodes = doc
+        .descendants(&doc.index(), root)
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    nodes.insert(root.to_owned());
+    doc.nodes.retain(|id, _| nodes.contains(id));
+    doc.roots = vec![root.to_owned()];
+    if let Some(Node::Element(element)) = doc.nodes.get_mut(root) {
+        device.apply(element);
+        element.attributes.remove("hidden");
+    }
+    if let Some(id) = material
+        && sheet_3d::Asset::of(doc.nodes.get(id)).is_some()
+        && let (Some(yaw), Some(pitch)) =
+            (query(request.url(), "yaw"), query(request.url(), "pitch"))
+        && let (Ok(yaw), Ok(pitch)) = (yaw.parse::<f32>(), pitch.parse::<f32>())
+        && yaw.is_finite()
+        && pitch.is_finite()
+        && let Some(Node::Element(element)) = doc.nodes.get_mut(id)
+    {
+        element.styles.insert(
+            "--3d-orbit-x".into(),
+            format!("{} !important", yaw.clamp(-360.0, 360.0)),
+        );
+        element.styles.insert(
+            "--3d-orbit-y".into(),
+            format!("{} !important", pitch.clamp(-89.0, 89.0)),
+        );
+    }
+    let kind = match material {
+        Some(id)
+            if sheet_3d::Asset::of(doc.nodes.get(id)).is_some()
+                || sheet_shaders::info(doc.nodes.get(id)).is_some() =>
+        {
+            CaptureKind::Material
+        }
+        Some(_) => return crate::respond(request, 404, "null".into(), Vec::new()),
+        None => CaptureKind::Reference,
+    };
+    let Ok(_capture) = CAPTURE.try_lock() else {
+        return crate::respond(request, 503, "null".into(), Vec::new());
+    };
+    // Resolve only the authorized design's stored assets. Preview screenshots never read file
+    // paths or fetch URLs on the server's behalf.
+    let assets =
+        sheet_render::Images::embedded(crate::tools::design_images(db, &doc).asset_source());
+    let captured = match (kind, material) {
+        (CaptureKind::Material, Some(id)) => {
+            sheet_render::capture::capture_surface(&doc, id, size, &assets)
+        }
+        _ => sheet_render::capture::capture_play(Rc::new(doc), root, size, &assets),
+    };
+    drop(_capture);
+    let Ok(captured) = captured else {
+        return crate::respond(request, 422, "null".into(), Vec::new());
+    };
+    let mut response = Response::from_data(captured.bytes).with_chunked_threshold(usize::MAX);
+    for (key, value) in [
+        ("Content-Type", "image/png"),
+        ("Cache-Control", "private, no-store"),
+        ("X-Content-Type-Options", "nosniff"),
+    ] {
+        if let Some(header) = crate::header(key, value) {
+            response.add_header(header);
+        }
+    }
+    let _ = request.respond(response);
+}
+
+struct StreamSlot;
+
+impl StreamSlot {
+    fn claim() -> Option<Self> {
+        STREAMS
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < MAX_STREAMS).then_some(count + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        STREAMS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn chunk(stream: &mut dyn Write, body: &str) -> io::Result<()> {
+    write!(stream, "{:x}\r\n{body}\r\n", body.len())?;
+    stream.flush()
+}
+
+fn events(request: Request, db_path: PathBuf, claims: Claims) {
+    let Some(slot) = StreamSlot::claim() else {
+        return crate::respond(request, 503, "null".into(), Vec::new());
+    };
+    // Streaming responses run outside the four request workers, which stay available for
+    // MCP calls and assets even when several prototypes are open.
+    std::thread::spawn(move || {
+        let _slot = slot;
+        let Ok(db) = Db::open(&db_path) else {
+            return crate::respond(request, 503, "null".into(), Vec::new());
+        };
+        let mut stream = request.into_writer();
+        let headers = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/event-stream; charset=utf-8\r\n",
+            "Cache-Control: no-store\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "X-Content-Type-Options: nosniff\r\n\r\n",
+        );
+        if stream.write_all(headers.as_bytes()).is_err() {
+            return;
+        }
+        let mut last = None;
+        let mut heartbeat = Instant::now();
+        loop {
+            let next = if claims.expires <= now_ms() / 1000 {
+                Ok(None)
+            } else {
+                db.live_design_revision(&claims.design, claims.draft.as_deref())
+            };
+            let sent = match next {
+                Ok(None) => {
+                    let _ = chunk(&mut stream, "event: expired\ndata: null\n\n");
+                    let _ = stream.write_all(b"0\r\n\r\n").and_then(|_| stream.flush());
+                    break;
+                }
+                Ok(Some(next)) if last != Some(next) => {
+                    last = Some(next);
+                    chunk(&mut stream, &format!("event: revision\ndata: {next}\n\n"))
+                }
+                _ if heartbeat.elapsed() >= Duration::from_secs(3) => {
+                    heartbeat = Instant::now();
+                    chunk(&mut stream, ": keepalive\n\n")
+                }
+                _ => Ok(()),
+            };
+            if sent.is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+}
+
+pub(super) fn serve(request: Request, db: &Db, db_path: &Path, bound: SocketAddr, path: &str) {
+    let (token, route) = path.split_once('/').unwrap_or((path, ""));
+    let missing = |request| {
+        crate::respond(
+            request,
+            404,
+            serde_json::json!({
+                "error": "This preview is unavailable. Open Play in browser again from Sheet."
+            })
+            .to_string(),
+            Vec::new(),
+        )
+    };
+    let dir = db_path.parent().unwrap_or(Path::new("."));
+    let Some(claims) = bound
+        .ip()
+        .is_loopback()
+        .then(|| crate::handoff::existing_secret(dir))
+        .flatten()
+        .and_then(|key| read(&key, token))
+    else {
+        return missing(request);
+    };
+    let revision = match db.live_design_revision(&claims.design, claims.draft.as_deref()) {
+        Ok(Some(revision)) => revision,
+        Ok(None) => return missing(request),
+        Err(_) => return crate::respond(request, 503, "null".into(), Vec::new()),
+    };
+    if route == "revision" {
+        return crate::respond(
+            request,
+            200,
+            revision.to_string(),
+            crate::header("Cache-Control", "no-store")
+                .into_iter()
+                .collect(),
+        );
+    }
+    if route == "events" {
+        return events(request, db_path.to_owned(), claims);
+    }
+    let asset_path = format!("/api/play/{token}/asset/");
+    let Some(doc) = document(db, &claims) else {
+        return missing(request);
+    };
+    if let Some(asset) = route.strip_prefix("asset/") {
+        if scope(doc, &claims.root, "/api/asset/").is_some_and(|doc| {
+            sheet_render::asset_ids_in(&doc)
+                .iter()
+                .any(|id| id == asset)
+        }) {
+            return crate::serve_asset(request, db, asset, true);
+        }
+        return missing(request);
+    }
+    let device = query(request.url(), "device")
+        .and_then(PreviewDevice::from_key)
+        .unwrap_or_default();
+    if route == "native" || route.starts_with("still/") {
+        let selected = match route.strip_prefix("still/") {
+            Some(ref id) => {
+                let Some(material) = decode_id(id) else {
+                    return missing(request);
+                };
+                Some(material)
+            }
+            None => None,
+        };
+        let Some(doc) = scope(doc, &claims.root, "/api/asset/") else {
+            return missing(request);
+        };
+        let frame = if let Some(material) = selected.as_deref() {
+            let mut at = material;
+            loop {
+                let Some(node) = doc.nodes.get(at) else {
+                    return missing(request);
+                };
+                if let Some(parent) = node.parent_id() {
+                    at = parent;
+                } else {
+                    break at.to_owned();
+                }
+            }
+        } else {
+            query(request.url(), "frame")
+                .and_then(decode_id)
+                .unwrap_or_else(|| claims.root.clone())
+        };
+        return capture_preview(request, doc, &frame, selected.as_deref(), db, device);
+    }
+    let mut bytes = [0; 24];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        return missing(request);
+    }
+    let nonce = b64::encode_url(&bytes);
+    match route {
+        "react-runtime.js" => {
+            let mut response =
+                Response::from_string(include_str!("../vendor/play-react.production.js"))
+                    .with_chunked_threshold(usize::MAX);
+            for (key, value) in [
+                ("Content-Type", "text/javascript; charset=utf-8"),
+                ("Cache-Control", "private, max-age=3600"),
+                ("X-Content-Type-Options", "nosniff"),
+            ] {
+                if let Some(header) = crate::header(key, value) {
+                    response.add_header(header);
+                }
+            }
+            let _ = request.respond(response);
+        }
+        "" | "react" | "compare" if is_frame(&doc, &claims.root) => {
+            let base = format!("/api/play/{token}");
+            let (width, height) = viewport(&doc, &claims.root, device);
+            let page = include_str!("play_shell.html")
+                .replace("@NONCE@", &nonce)
+                .replace("@WIDTH@", &width.to_string())
+                .replace("@HEIGHT@", &height.to_string())
+                .replace("@DEVICE@", device.key())
+                .replace(
+                    "@COMPARE@",
+                    if route == "compare" { "true" } else { "false" },
+                )
+                .replace("@BASE@", &base)
+                .replace(
+                    "@FRAME@",
+                    if route == "react" {
+                        "frame/react"
+                    } else {
+                        "frame"
+                    },
+                )
+                .replace("@REVISION@", &revision.to_string());
+            html(
+                request,
+                page,
+                &format!(
+                    "default-src 'none'; frame-src 'self'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+                ),
+            );
+        }
+        "frame" | "frame/react" => {
+            let Some(mut doc) = scope(doc, &claims.root, &asset_path) else {
+                return missing(request);
+            };
+            let still_root = format!("/api/play/{token}/still/");
+            configure_frames(&mut doc, device, &still_root);
+            let react =
+                (route == "frame/react").then(|| format!("/api/play/{token}/react-runtime.js"));
+            let mut page = doc.preview_page(&nonce, react.as_deref());
+            let script = include_str!("play_frame.js");
+            let end = page.len() - "</body></html>".len();
+            page.insert_str(end, &format!(
+                "<style nonce=\"{nonce}\">[{FRAME_ATTR}][hidden]{{display:none!important}}                .sheet-play-still{{position:absolute;inset:0;width:100%;height:100%;border-radius:inherit;pointer-events:none}}                [data-sheet-play-hotspots] :is(a[href],button,input,textarea,select,summary,[{HIT_ATTR}]){{outline:2px solid #467cff!important;outline-offset:2px}}</style>                <script nonce=\"{nonce}\">{script}</script>"
+            ));
+            html(
+                request,
+                page,
+                &format!(
+                    "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox; default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; img-src http://{bound}{asset_path} http://{bound}{still_root} data: https:; media-src http://{bound}{asset_path} data: https:; font-src http://{bound}{asset_path} data: https:; base-uri 'none'; form-action 'none'; frame-ancestors http://{bound}"
+                ),
+            );
+        }
+        _ => missing(request),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_asset_references_follow_reachable_frame_selectors() {
+        let empty = Document::empty("design", "Preview", 1.0);
+        let html = r#"<style>.shared:hover{background-image:url(asset:visible)}.hidden{background-image:url(/api/asset/private)}</style>
+            <div class="shared" title="asset:note"></div><div class="hidden"></div>"#;
+        let import = empty.import_html(html, sheet_model::html::Target::Append { parent: None }).expect("import");
+        let frame = import.roots[0].clone();
+        let doc = empty.apply(&sheet_model::Transaction::new("Import", import.operations)).expect("document").document;
+        let preview = scope(doc, &frame, "/api/asset/").expect("scope");
+        assert_eq!(sheet_render::asset_ids_in(&preview), ["visible"]);
+        assert!(!preview.to_css().contains("/api/asset/private"));
+    }
+
+    #[test]
+    fn refuses_expired_and_cross_purpose_preview_tokens() {
+        let secret = "a-test-signing-secret-long-enough";
+        let claims = Claims {
+            design: "d".into(),
+            draft: None,
+            root: "f".into(),
+            expires: now_ms() / 1000 - 1,
+        };
+        let expired = sign(secret, &claims).expect("sign old claim");
+        assert!(read(secret, &expired).is_none());
+        let handoff = crate::handoff::create(secret, "d", None)
+            .expect("handoff token")
+            .0;
+        assert!(read(secret, &handoff).is_none());
+        let preview = sign(
+            secret,
+            &Claims {
+                expires: now_ms() / 1000 + TTL,
+                ..claims
+            },
+        )
+        .expect("preview token");
+        assert!(crate::handoff::read(secret, &preview).is_none());
+        assert!(read(secret, &preview).is_some());
+    }
+}

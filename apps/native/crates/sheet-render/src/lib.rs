@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod annotations;
 pub mod capture;
 pub mod fonts;
 pub mod images;
@@ -13,7 +14,10 @@ use sheet_css::{Env, StyledTree};
 use sheet_layout::Layout;
 use sheet_model::{Document, PageId};
 
-pub use capture::{CaptureError, CaptureOptions, Captured, Frames, ImageFormat, capture, shader_stills, thumbnail};
+pub use capture::{CaptureError, CaptureOptions, Captured, Frames, ImageFormat, capture, thumbnail};
+pub mod glass;
+pub mod web_assets;
+pub mod vector;
 pub use images::{AssetSource, Images, asset_ids_in};
 pub use paint::{Media, NoMedia, Paint, SvgPaintKind, content_bounds, icon_el, icon_el_in, shape_d, svg_paints};
 pub use text_host::{RuneHost, color};
@@ -29,7 +33,7 @@ pub fn lay_out_in(doc: &Document, page: &PageId, size: (f32, f32), images: &Imag
     let roots = doc.visible_roots(page);
     let natural = |src: &str| images.get(src).map(|(_, s)| s);
     let mut host = RuneHost { images: &natural };
-    style_and_lay_out(doc, &roots, size, &mut host)
+    style_and_lay_out(doc, &roots, size, &mut host, Default::default())
 }
 
 /// Resolve container queries against the same content boxes that layout produced.
@@ -40,9 +44,19 @@ pub fn container_sizes(styled: &StyledTree, layout: &Layout) -> sheet_css::Conta
     })
 }
 
-fn style_and_lay_out(doc: &Document, roots: &[String], size: (f32, f32), host: &mut dyn sheet_layout::Host) -> (StyledTree, Layout) {
-    let env = Env { viewport: size };
-    let mut styled = StyledTree::build(doc, roots, env);
+pub fn lay_out_live_in(doc: &Document, page: &PageId, viewport: (f32, f32), images: &Images, state: sheet_css::cascade::DynamicState<'_>) -> (StyledTree, Layout) {
+    let natural = |src: &str| images.get(src).map(|(_, s)| s);
+    let mut host = RuneHost { images: &natural };
+    style_and_lay_out_in(doc, &doc.visible_roots(page), page_box(doc, page), viewport, &mut host, state)
+}
+
+fn style_and_lay_out(doc: &Document, roots: &[String], size: (f32, f32), host: &mut dyn sheet_layout::Host, state: sheet_css::cascade::DynamicState<'_>) -> (StyledTree, Layout) {
+    style_and_lay_out_in(doc, roots, size, size, host, state)
+}
+
+fn style_and_lay_out_in(doc: &Document, roots: &[String], size: (f32, f32), viewport: (f32, f32), host: &mut dyn sheet_layout::Host, state: sheet_css::cascade::DynamicState<'_>) -> (StyledTree, Layout) {
+    let env = Env { viewport };
+    let mut styled = StyledTree::build_live(doc, roots, env, &Default::default(), state);
     let mut layout = sheet_layout::layout(&styled, size, host);
     if styled.container_queries {
         let mut sizes = sheet_css::ContainerSizes::new();
@@ -54,7 +68,7 @@ fn style_and_lay_out(doc: &Document, roots: &[String], size: (f32, f32), host: &
                 break;
             }
             sizes = next;
-            styled = StyledTree::build_in(doc, roots, env, &sizes);
+            styled = StyledTree::build_live(doc, roots, env, &sizes, state);
             layout = sheet_layout::layout(&styled, size, host);
         }
     }
@@ -69,6 +83,10 @@ fn style_and_lay_out(doc: &Document, roots: &[String], size: (f32, f32), host: &
 /// styled indices; the replaced root's old entries stay unreferenced until the next full
 /// layout. Container queries and selectors that need sibling context use full layout.
 pub fn relayout_root(doc: &Document, page: &PageId, images: &Images, styled: &StyledTree, layout: &Layout, root: &str) -> Option<(StyledTree, Layout)> {
+    relayout_root_live(doc, page, images, styled, layout, root, page_box(doc, page), Default::default())
+}
+
+pub fn relayout_root_live(doc: &Document, page: &PageId, images: &Images, styled: &StyledTree, layout: &Layout, root: &str, viewport: (f32, f32), state: sheet_css::cascade::DynamicState<'_>) -> Option<(StyledTree, Layout)> {
     if styled.container_queries || styled.sibling_selectors {
         return None;
     }
@@ -85,7 +103,7 @@ pub fn relayout_root(doc: &Document, page: &PageId, images: &Images, styled: &St
     let size = page_box(doc, page);
     let natural = |src: &str| images.get(src).map(|(_, s)| s);
     let mut host = RuneHost { images: &natural };
-    let (one_styled, one) = style_and_lay_out(doc, &[root.to_owned()], size, &mut host);
+    let (one_styled, one) = style_and_lay_out_in(doc, &[root.to_owned()], size, viewport, &mut host, state);
     let new_box = *one.by_node.get(root)?;
 
     // Styled nodes 1.. of the new tree go after the old ones; its scope (0) is the old scope.

@@ -998,3 +998,163 @@ fn composed_tailwind_motion_keeps_generated_keyframes_and_distinct_authored_bloc
     assert_eq!(css.matches("@keyframes fade{").count(), 2);
     assert!(css.contains("@keyframes spin{"));
 }
+
+#[test]
+fn prototype_interactions_follow_transactions_and_html_id_remapping() {
+    use crate::interactions::{Action, Interaction, Trigger};
+
+    let doc = sample();
+    let item = Interaction {
+        id: "highlight".into(),
+        trigger: Trigger::Click,
+        action: Action::ToggleClass { target: "a".into(), class: "highlighted".into() },
+    };
+    let added = doc.apply(&Transaction::new("Wire prototype", vec![Operation::InteractionAdd {
+        id: "b".into(), interaction: item.clone(),
+    }])).expect("valid interaction");
+    assert_eq!(added.document.interactions("b"), [item.clone()]);
+    assert_eq!(added.document.apply(&added.inverse).expect("undo").document.interactions("b"), []);
+    assert!(added.document.apply(&Transaction::new("Duplicate", vec![Operation::InteractionAdd {
+        id: "b".into(), interaction: item.clone(),
+    }])).is_err());
+    let mut changed = item.clone();
+    changed.trigger = Trigger::Focus;
+    let updated = added.document.apply(&Transaction::new("Change trigger", vec![Operation::InteractionUpdate {
+        id: "b".into(), interaction: changed.clone(),
+    }])).expect("update trigger");
+    assert_eq!(updated.document.interactions("b"), [changed]);
+    let removed = updated.document.apply(&Transaction::new("Remove interaction", vec![Operation::InteractionRemove {
+        id: "b".into(), interaction_id: item.id.clone(),
+    }])).expect("remove trigger");
+    assert!(removed.document.interactions("b").is_empty());
+    assert_eq!(removed.document.apply(&removed.inverse).expect("undo delete").document.interactions("b"), updated.document.interactions("b"));
+
+    let html = added.document.to_page();
+    assert!(html.contains("data-sheet-play-id=\"a\"") && html.contains("IntersectionObserver"));
+    for lang in [crate::code::Lang::Jsx, crate::code::Lang::Tsx] {
+        let react = added.document.to_react(None, crate::code::Styling::Inline, lang).expect("export React");
+        assert!(react.contains("mountSheetPrototype") && react.contains("data-sheet-play-id=\"b\""));
+        assert!(react.contains("useSheetEffect") && react.contains("toggleClass"));
+    }
+    let empty = Document::empty("imported", "Imported", 0.0);
+    let imported = empty.import_html(&html, crate::html::Target::Append { parent: None }).expect("import exported prototype");
+    let imported = empty.apply(&Transaction::new("Import prototype", imported.operations)).expect("apply imported prototype").document;
+    let root = imported.ordered_roots().remove(0);
+    let index = imported.index();
+    let child = &index.children(&root)[0];
+    assert_eq!(imported.interactions(child), [Interaction {
+        action: Action::ToggleClass { target: root, class: "highlighted".into() }, ..item
+    }]);
+}
+
+#[test]
+fn prototype_actions_reject_handlers_and_nonweb_urls() {
+    use crate::interactions::{Action, Interaction, Trigger};
+
+    for action in [
+        Action::SetAttribute { target: "b".into(), name: "onfocus".into(), value: Some("alert(1)".into()) },
+        Action::OpenUrl { url: "javascript:alert(1)".into() },
+        Action::Navigate { frame: "b".into(), transition: Default::default() },
+    ] {
+        let doc = sample();
+        let interaction = Interaction { id: "unsafe".into(), trigger: Trigger::Click, action };
+        assert!(doc.apply(&Transaction::new("Invalid prototype", vec![Operation::InteractionAdd {
+            id: "a".into(), interaction,
+        }])).is_err());
+        assert!(doc.interactions("a").is_empty());
+    }
+}
+
+    #[test]
+    fn export_presets_round_trip_and_stay_out_of_html() {
+        use crate::export_presets::{self, ExportPreset, PresetFormat, Scale};
+        let first = ExportPreset::after(None);
+        let second = ExportPreset::after(Some(&first));
+        assert_eq!(second.label(), "2× PNG");
+        assert_eq!(second.file_name("card"), "card@2x.png");
+        let value = export_presets::serialize(&[first.clone(), second.clone()]);
+        assert_eq!(export_presets::parse(value.as_deref()), Ok(vec![first.clone(), second]));
+        assert_eq!(export_presets::serialize(&[]), None);
+        assert!(export_presets::parse(Some(r#"[{"scale":9,"format":"png"}]"#)).is_err(), "9× is out of range");
+        assert!(export_presets::parse(Some("not json")).is_err());
+        assert_eq!(Scale::new(3).map(Scale::next), Scale::new(1));
+        assert_eq!(Scale::new(4), None, "capture stops at 3×");
+        assert_eq!(PresetFormat::Pdf.next(), PresetFormat::Png);
+        assert_eq!(export_presets::duplicate_names(&[first.clone(), first], "a"), vec!["a.png".to_owned()]);
+
+        let doc = Document::empty("d", "D", 0.0);
+        let import = doc.import_html(r#"<div id="x">Hi</div>"#, crate::html::Target::Append { parent: None }).unwrap();
+        let mut doc = doc.apply(&Transaction::new("Fixture", import.operations)).unwrap().document;
+        let id = doc.nodes.keys().find(|id| doc.element(id).is_some()).cloned().unwrap();
+        if let Some(Node::Element(e)) = doc.nodes.get_mut(&id) {
+            e.attributes.insert(export_presets::ATTRIBUTE.into(), "[]".into());
+        }
+        assert!(!doc.to_html().contains(export_presets::ATTRIBUTE));
+    }
+
+#[test]
+fn deleting_page_one_promotes_the_next_page_and_deleting_a_page_removes_its_layers() {
+    use crate::frames::{FrameSpec, PageSpec, frame_node, page_node};
+
+    let page = |name: &str, order: f64| page_node(PageSpec { name, order, width: 1440.0, height: 900.0, background: None, open: true });
+    let frame = |parent: Option<NodeId>, name: &str| frame_node(FrameSpec { parent, order: 1024.0, name, width: 100.0, height: 100.0, left: 0.0, top: 0.0 });
+    let (cover, art) = (page("Cover", 2048.0), page("Art", 3072.0));
+    let (cover_id, art_id) = (cover.id().to_owned(), art.id().to_owned());
+    let blank = frame(None, "Blank");
+    let hero = frame(Some(cover_id.clone()), "Hero");
+    let (blank_id, hero_id) = (blank.id().to_owned(), hero.id().to_owned());
+    let doc = Document::empty("p", "P", 1.0)
+        .apply(&Transaction::new("Pages", [cover, art, blank, hero].into_iter().map(|node| Operation::NodeInsert { node }).collect()))
+        .expect("insert pages").document;
+
+    let ops = doc.plan_page_delete(&None).expect("page 1 can go while other pages exist");
+    let doc = doc.apply(&Transaction::new("Delete page", ops)).expect("delete page 1").document;
+    let names: Vec<_> = doc.pages().into_iter().map(|p| p.name).collect();
+    assert_eq!(names, ["Cover", "Art"]);
+    assert!(!doc.nodes.contains_key(&blank_id) && !doc.nodes.contains_key(&cover_id));
+    assert_eq!(doc.visible_roots(&None), vec![hero_id]);
+
+    let ops = doc.plan_page_delete(&Some(art_id.clone())).expect("a page node can go");
+    let doc = doc.apply(&Transaction::new("Delete page", ops)).expect("delete art").document;
+    assert!(!doc.nodes.contains_key(&art_id));
+    assert_eq!(doc.plan_page_delete(&None), None, "the last page stays");
+}
+
+#[test]
+fn bounded_page_promotion_keeps_its_box_and_undo_restores_the_page() {
+    use crate::frames::{PageSpec, page_node};
+    let page = page_node(PageSpec { name: "Art", order: 1024.0, width: 800.0, height: 600.0, background: Some("#123456"), open: false });
+    let id = page.id().to_owned();
+    let doc = Document::empty("p", "P", 1.0)
+        .apply(&Transaction::new("Page", vec![
+            Operation::NodeInsert { node: page },
+            Operation::PageSetStage { page_id: Some(id.clone()), color: Some("#777".into()) },
+        ])).expect("page").document;
+    let ops = doc.plan_page_delete(&None).expect("promotion");
+    let out = doc.apply(&Transaction::new("Delete page", ops)).expect("promote");
+    assert_eq!(out.document.visible_roots(&None), [id.clone()]);
+    assert_eq!(out.document.element(&id).expect("retained box").styles, doc.element(&id).expect("page").styles);
+    assert_eq!(out.document.stage_color(&None), Some("#777"));
+    let undone = out.document.apply(&out.inverse).expect("undo").document;
+    assert!(undone.is_page_node(&id));
+    assert_eq!(undone.stage_color(&Some(id)), Some("#777"));
+}
+
+#[test]
+fn invalid_export_suffixes_are_rejected_from_stored_presets() {
+    for suffix in ["sub/folder", "sub\\folder", ":stream", "\0", "x?y"] {
+        let raw = serde_json::json!([{ "scale": 1, "format": "png", "suffix": suffix }]).to_string();
+        assert!(crate::export_presets::parse(Some(&raw)).is_err());
+    }
+    assert!(crate::export_presets::parse(Some(r#"[{"scale":1,"format":"png","suffix":"@2x"}]"#)).is_ok());
+}
+
+
+#[test]
+fn comment_markup_caps_freehand_points_and_rejects_invalid_geometry() {
+    use crate::annotations::Markup;
+    assert!(Markup::Freehand { points: vec![[1.0, 1.0]; 512] }.valid());
+    assert!(!Markup::Freehand { points: vec![[1.0, 1.0]; 513] }.valid());
+    assert!(!Markup::Box { rect: [0.0, 0.0, 0.0, 1.0] }.valid());
+    assert!(!Markup::Arrow { from: [f32::NAN, 1.0], to: [2.0, 3.0] }.valid());
+}

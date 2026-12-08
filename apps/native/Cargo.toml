@@ -18,8 +18,10 @@ members = [
   "crates/sheet-layout",
   "crates/sheet-db",
   "crates/sheet-icons",
+  "crates/sheet-figma",
   "crates/sheet-render",
   "crates/sheet-shaders",
+  "crates/sheet-3d",
   "crates/sheet-server",
   "crates/sheet-setup",
   "apps/sheet",
@@ -36,14 +38,16 @@ sheet-css = { path = "crates/sheet-css" }
 sheet-layout = { path = "crates/sheet-layout" }
 sheet-db = { path = "crates/sheet-db" }
 sheet-icons = { path = "crates/sheet-icons" }
+sheet-figma = { path = "crates/sheet-figma" }
 sheet-render = { path = "crates/sheet-render" }
 sheet-shaders = { path = "crates/sheet-shaders" }
+sheet-3d = { path = "crates/sheet-3d" }
 sheet-server = { path = "crates/sheet-server" }
 sheet-setup = { path = "crates/sheet-setup" }
 
-rune = { git = "https://github.com/anomalyco/rune", rev = "9e142df3d93a4c37df15a0b42393498d928f0f01", features = ["native-file-dialog"] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "9e142df3d93a4c37df15a0b42393498d928f0f01" }
-rune-fx = { git = "https://github.com/anomalyco/rune", rev = "9e142df3d93a4c37df15a0b42393498d928f0f01" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "bc410883b311725b9f8eb5444b3ae57d7d619daa", features = ["native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "bc410883b311725b9f8eb5444b3ae57d7d619daa" }
+rune-fx = { git = "https://github.com/anomalyco/rune", rev = "bc410883b311725b9f8eb5444b3ae57d7d619daa" }
 taffy = { version = "0.15", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -52,15 +56,17 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 # Rune patches crates it builds on. Cargo does not inherit these from a dependency, so they
 # sit here at the same rev as `rune`.
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "9e142df3d93a4c37df15a0b42393498d928f0f01" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "9e142df3d93a4c37df15a0b42393498d928f0f01" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "9e142df3d93a4c37df15a0b42393498d928f0f01" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "9e142df3d93a4c37df15a0b42393498d928f0f01" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "9e142df3d93a4c37df15a0b42393498d928f0f01" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "9e142df3d93a4c37df15a0b42393498d928f0f01" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "9e142df3d93a4c37df15a0b42393498d928f0f01" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "9e142df3d93a4c37df15a0b42393498d928f0f01" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "9e142df3d93a4c37df15a0b42393498d928f0f01" }
+# Grafta 0.7.1 pins the affected decoder. Use the fixed decoder for Figma imports.
+grafta-figfile = { path = "vendor/grafta-figfile" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "bc410883b311725b9f8eb5444b3ae57d7d619daa" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "bc410883b311725b9f8eb5444b3ae57d7d619daa" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "bc410883b311725b9f8eb5444b3ae57d7d619daa" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "bc410883b311725b9f8eb5444b3ae57d7d619daa" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "bc410883b311725b9f8eb5444b3ae57d7d619daa" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "bc410883b311725b9f8eb5444b3ae57d7d619daa" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "bc410883b311725b9f8eb5444b3ae57d7d619daa" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "bc410883b311725b9f8eb5444b3ae57d7d619daa" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "bc410883b311725b9f8eb5444b3ae57d7d619daa" }
 
 [profile.dev]
 debug = "line-tables-only"

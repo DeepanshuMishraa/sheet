@@ -176,6 +176,16 @@ impl Db {
 
     /// Moves a branch between statuses; refused from any status not in `from`.
     pub fn transition_draft(&self, design: &str, id: &str, from: &[Status], to: Status, description: Option<&str>) -> Result<Draft, DbError> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate).map_err(sql("begin branch status change"))?;
+        let draft = self.set_draft_status(design, id, from, to, description)?;
+        if matches!(to, Status::Active | Status::Closed) {
+            self.finish_branch_comments(design, id, None)?;
+        }
+        tx.commit().map_err(sql("commit branch status change"))?;
+        Ok(draft)
+    }
+
+    pub(crate) fn set_draft_status(&self, design: &str, id: &str, from: &[Status], to: Status, description: Option<&str>) -> Result<Draft, DbError> {
         let (draft, _, _) = self.draft(design, id)?;
         if !from.contains(&draft.status) {
             return Err(conflict(design, format!("branch `{}` is {} and cannot become {}", draft.name, draft.status.as_str(), to.as_str())));
@@ -203,6 +213,20 @@ impl Db {
 
     /// Applies `tx` to an active branch at `expected` (the branch's own revision).
     pub fn apply_draft_tx(&self, design: &str, id: &str, expected: i64, tx: &Transaction) -> Result<Applied, DbError> {
+        let write = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate).map_err(sql("begin branch edit"))?;
+        let applied = self.apply_draft_locked(design, id, expected, tx)?;
+        write.commit().map_err(sql("commit branch edit"))?;
+        Ok(applied)
+    }
+
+    pub(super) fn apply_draft_locked(&self, design: &str, id: &str, expected: i64, tx: &Transaction) -> Result<Applied, DbError> {
+        let target = format!("draft:{id}");
+        if let Some(revision) = self.conn.query_row(
+            "SELECT revision FROM canvas_transaction WHERE user_id = ?1 AND design_id = ?2 AND target_key = ?3 AND transaction_id = ?4",
+            params![LOCAL_USER, design, target, tx.id], |r| r.get(0),
+        ).optional().map_err(sql("read branch transaction"))? {
+            return Ok(Applied::Duplicate { revision });
+        }
         let (draft, _, doc) = self.draft(design, id)?;
         if draft.status != Status::Active {
             return Err(conflict(design, format!("branch `{}` is {}; only an active branch takes edits (reopen it first)", draft.name, draft.status.as_str())));
@@ -221,6 +245,10 @@ impl Db {
         if changed_rows != 1 {
             return Ok(Applied::Stale { revision: expected + 1 });
         }
+        self.conn.execute(
+            "INSERT INTO canvas_transaction (design_id, user_id, target_key, transaction_id, base_revision, revision, \"transaction\", created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![design, LOCAL_USER, target, tx.id, expected, expected + 1, serde_json::to_string(tx).map_err(|e| DbError::Invalid(e.to_string()))?, now_ms()],
+        ).map_err(sql("log branch transaction"))?;
         let mut changed: Vec<String> = result.changed.into_iter().collect();
         changed.sort();
         Ok(Applied::Applied { revision: expected + 1, changed, document: result.document, inverse: result.inverse })
@@ -236,6 +264,7 @@ impl Db {
     /// Merges the branch into Main when both are still at the reviewed revisions and every
     /// conflict has a resolution; records a version before and after.
     pub fn apply_draft(&self, design: &str, id: &str, expected_main: i64, expected_draft: i64, resolutions: &BTreeMap<String, Side>) -> Result<BranchApply, DbError> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate).map_err(sql("begin branch apply"))?;
         let main = self.get(design)?;
         let (draft, base, doc) = self.draft(design, id)?;
         if main.summary.revision != expected_main || draft.revision != expected_draft {
@@ -259,6 +288,8 @@ impl Db {
                 params![now, version_id, id, design, LOCAL_USER],
             )
             .map_err(sql("mark branch applied"))?;
+        self.finish_branch_comments(design, id, Some(&version_id))?;
+        tx.commit().map_err(sql("commit branch apply"))?;
         Ok(BranchApply::Applied { revision, version_id, document: merged.document })
     }
 }
@@ -285,7 +316,9 @@ mod tests {
         // Main is untouched until the branch is applied.
         assert_eq!(db.get(&d.id).map(|r| r.document.node_count()).ok(), Some(0));
         assert!(db.transition_draft(&d.id, &b.id, &[Status::Active], Status::Proposed, Some("ready")).is_ok());
-        assert!(db.apply_draft_tx(&d.id, &b.id, 1, &tx).is_err(), "a proposed branch is frozen");
+        assert!(matches!(db.apply_draft_tx(&d.id, &b.id, 0, &tx), Ok(Applied::Duplicate { revision: 1 })));
+        let fresh = Transaction::new("Unrecorded edit", Vec::new());
+        assert!(db.apply_draft_tx(&d.id, &b.id, 1, &fresh).is_err(), "a proposed branch is frozen");
         let Ok(cmp) = db.compare_draft(&d.id, &b.id) else { panic!("compare") };
         assert_eq!((cmp.summary.added, cmp.unresolved.len()), (1, 0));
         let Ok(BranchApply::Applied { revision, .. }) = db.apply_draft(&d.id, &b.id, cmp.main_revision, 1, &BTreeMap::new()) else { panic!("apply") };

@@ -1,0 +1,71 @@
+//! References to assets stored in the local library.
+
+use crate::{Document, Node};
+use std::collections::BTreeSet;
+
+pub fn id(url: &str) -> Option<&str> {
+    let id = url.strip_prefix("/api/asset/").or_else(|| url.strip_prefix("asset:"))?
+        .split(['?', '#']).next()?;
+    (!id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))).then_some(id)
+}
+
+pub fn css_references(value: &str) -> impl Iterator<Item = &str> {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut previous = None;
+    value.char_indices().filter_map(move |(at, ch)| {
+        let boundary = previous.is_none_or(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '_'));
+        previous = Some(ch);
+        if escaped {
+            escaped = false;
+            return None;
+        }
+        if ch == '\\' {
+            escaped = true;
+            return None;
+        }
+        if let Some(end) = quote {
+            if ch == end { quote = None; }
+            return None;
+        }
+        if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+            return None;
+        }
+        if !boundary || !value.get(at..at + 4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("url(")) {
+            return None;
+        }
+        let tail = value[at + 4..].trim_start();
+        let url = match tail.as_bytes().first()? {
+            b'\'' => tail[1..].split_once('\'')?.0,
+            b'"' => tail[1..].split_once('"')?.0,
+            _ => tail.split_once(')')?.0.trim_end(),
+        };
+        id(url)
+    })
+}
+
+pub fn references(doc: &Document) -> BTreeSet<&str> {
+    let mut ids = std::collections::BTreeSet::new();
+    for node in doc.nodes.values() {
+        let Node::Element(element) = node else { continue };
+        for (key, value) in &element.attributes {
+            match key.as_str() {
+                "src" | "href" | "xlink:href" | "poster" | "data-3d-src" => ids.extend(id(value)),
+                "srcset" => ids.extend(value.split(',').filter_map(|item| id(item.split_ascii_whitespace().next()?))),
+                _ => {}
+            }
+        }
+        for value in element.styles.values() {
+            ids.extend(css_references(value));
+        }
+    }
+    for sheet in doc.stylesheets.values() {
+        for rule in sheet.rules.values() {
+            for value in rule.declarations.values() {
+                ids.extend(css_references(value));
+            }
+        }
+    }
+    ids
+}

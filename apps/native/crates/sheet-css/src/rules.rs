@@ -40,6 +40,7 @@ struct DocEl<'a> {
     roots: &'a [String],
     /// The hovered element, when asking for hover looks.
     hovered: Option<&'a str>,
+    assume_interaction: bool,
 }
 
 impl<'a> DocEl<'a> {
@@ -94,7 +95,12 @@ impl<'a> Element for DocEl<'a> {
     fn has_children(&self) -> bool {
         self.id.map_or(!self.roots.is_empty(), |id| !self.index.children(id).is_empty())
     }
+    fn active(&self) -> bool { self.assume_interaction }
+    fn focused(&self) -> bool { self.assume_interaction }
+    fn focus_visible(&self) -> bool { self.assume_interaction }
+    fn focus_within(&self) -> bool { self.assume_interaction }
     fn hovered(&self) -> bool {
+        if self.assume_interaction { return true; }
         let Some(h) = self.hovered else { return false };
         if self.id.is_none() { return true; }
         let mut at = Some(h);
@@ -119,7 +125,7 @@ pub fn rules_for(doc: &Document, viewport: (f32, f32), id: &str) -> Vec<Matched>
     }
     let page = doc.is_page_node(top).then(|| top.to_owned());
     let roots = doc.visible_roots(&page);
-    let rest = DocEl { doc, index: &index, id: Some(id), roots: &roots, hovered: None };
+    let rest = DocEl { doc, index: &index, id: Some(id), roots: &roots, hovered: None, assume_interaction: false };
     let hover = DocEl { hovered: Some(id), ..rest };
     let mut out = Vec::new();
     for sheet in doc.ordered_stylesheets() {
@@ -151,4 +157,15 @@ pub fn rules_for(doc: &Document, viewport: (f32, f32), id: &str) -> Vec<Matched>
     }
     out.sort_by_key(|m| m.state == State::Hover);
     out
+}
+
+/// Tests selectors against the reachable preview tree, including interaction states.
+pub fn preview_selector_matches(doc: &Document, index: &Index, selector: &str) -> bool {
+    let Some(list) = parse_list(selector) else { return false };
+    let scope = DocEl { doc, index, id: None, roots: &doc.roots, hovered: None, assume_interaction: false };
+    list.iter().any(|selector| matches(selector, scope)
+        || doc.nodes.values().filter_map(|node| node.as_element()).any(|element| {
+            let rest = scope.at(&element.id);
+            matches(selector, rest) || matches(selector, DocEl { assume_interaction: true, ..rest })
+        }))
 }

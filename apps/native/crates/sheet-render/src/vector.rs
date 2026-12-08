@@ -1,0 +1,598 @@
+//! Vector exports: SVG drawn from the same layout the canvas paints, and PDF.
+//!
+//! The SVG keeps boxes, borders, radii, shadows, gradients, inline SVG, images and text as
+//! vector elements, with text broken into the lines Rune shapes, so the file opens in browsers
+//! and design tools. Live surfaces (shaders, 3D, glass) and blur filters have no SVG
+//! equivalent; they are drawn as their still frame or skipped, and [`VectorExport::notes`]
+//! says which.
+//!
+//! The PDF is one page holding the capture as a JPEG at the chosen scale: exact pixels, no
+//! editable vectors.
+
+use std::fmt::Write as _;
+use std::rc::Rc;
+
+use sheet_css::Rgba;
+use sheet_css::paint::Image;
+use sheet_css::style::{BorderStyle, ComputedStyle};
+use sheet_layout::{Content, TextRun};
+use sheet_model::Document;
+
+use crate::capture::{CaptureError, CaptureOptions, ImageFormat, Scene, encode, scene};
+use crate::paint::{BoxTransform, corners, fitted, gradient_stops, in_paint_order};
+
+/// An SVG document, with what it could not draw as vectors.
+#[derive(Clone, Debug)]
+pub struct VectorExport {
+    pub svg: String,
+    pub width: f32,
+    pub height: f32,
+    /// One line per kind of thing left out or flattened, for the export panel to show.
+    pub notes: Vec<String>,
+}
+
+/// `opts.root` (or Page 1) as an SVG. `opts.format` and `opts.pixel_ratio` only affect the
+/// images embedded in it.
+pub fn svg(doc: Rc<Document>, opts: &CaptureOptions<'_>) -> Result<VectorExport, CaptureError> {
+    let scene = scene(doc, opts)?;
+    let [rx, ry, w, h] = scene.region;
+    if w <= 0.0 || h <= 0.0 {
+        return Err(CaptureError::NotDrawn(opts.root.unwrap_or("Page 1").to_owned()));
+    }
+    let mut out = Writer { scene: &scene, images: opts.images, defs: String::new(), body: String::new(), next_id: 0, notes: Vec::new() };
+    let bg = scene.background;
+    if bg.a > 0.001 {
+        let encode = |linear: f32| {
+            if linear <= 0.0031308 { linear * 12.92 } else { 1.055 * linear.powf(1.0 / 2.4) - 0.055 }
+        };
+        let _ = write!(out.body, r#"<rect width="{}" height="{}" fill="{}"/>"#, num(w), num(h), rgb(encode(bg.r), encode(bg.g), encode(bg.b), bg.a));
+    }
+    let roots: Vec<usize> = match opts.root.and_then(|id| scene.layout.by_node.get(id).copied()) {
+        Some(i) => vec![i],
+        None => top_boxes(&scene),
+    };
+    let _ = write!(out.body, r#"<g transform="translate({} {})">"#, num(-rx), num(-ry));
+    for i in in_paint_order(&scene.layout, &scene.styled, &roots) {
+        out.boxed(i);
+    }
+    out.body.push_str("</g>");
+    let mut svg = String::new();
+    let _ = write!(
+        svg,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="{w}" height="{h}" viewBox="0 0 {w} {h}">"#,
+        w = num(w),
+        h = num(h)
+    );
+    if !out.defs.is_empty() {
+        let _ = write!(svg, "<defs>{}</defs>", out.defs);
+    }
+    svg.push_str(&out.body);
+    svg.push_str("</svg>");
+    let mut notes = out.notes;
+    notes.sort();
+    notes.dedup();
+    Ok(VectorExport { svg, width: w, height: h, notes })
+}
+
+/// `opts.root` (or Page 1) as a one-page PDF holding the capture as a JPEG. The page is the
+/// region's size in points (1 CSS px = 0.75 pt).
+pub fn pdf(doc: Rc<Document>, opts: &CaptureOptions<'_>) -> Result<Vec<u8>, CaptureError> {
+    let shot = crate::capture::capture(doc, &CaptureOptions { format: ImageFormat::Jpeg, ..opts.clone() })?;
+    let ratio = opts.pixel_ratio.clamp(1.0, 3.0);
+    let (pw, ph) = (shot.width as f32 / ratio * 0.75, shot.height as f32 / ratio * 0.75);
+    Ok(jpeg_pdf(&shot.bytes, shot.width, shot.height, pw, ph))
+}
+
+/// A minimal PDF 1.4 file: one page of `pw`×`ph` points showing a `w`×`h` JPEG.
+fn jpeg_pdf(jpeg: &[u8], w: u32, h: u32, pw: f32, ph: f32) -> Vec<u8> {
+    let content = format!("q {} 0 0 {} 0 0 cm /Im0 Do Q", num(pw), num(ph));
+    let mut out: Vec<u8> = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
+    let mut offsets = Vec::new();
+    let mut object = |out: &mut Vec<u8>, head: String, stream: Option<&[u8]>| {
+        offsets.push(out.len());
+        out.extend_from_slice(head.as_bytes());
+        if let Some(bytes) = stream {
+            out.extend_from_slice(b"stream\n");
+            out.extend_from_slice(bytes);
+            out.extend_from_slice(b"\nendstream");
+        }
+        out.extend_from_slice(b"\nendobj\n");
+    };
+    object(&mut out, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\n".into(), None);
+    object(&mut out, "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\n".into(), None);
+    object(
+        &mut out,
+        format!("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\n", num(pw), num(ph)),
+        None,
+    );
+    object(
+        &mut out,
+        format!("4 0 obj\n<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\n", jpeg.len()),
+        Some(jpeg),
+    );
+    object(&mut out, format!("5 0 obj\n<< /Length {} >>\n", content.len()), Some(content.as_bytes()));
+    let xref = out.len();
+    let mut table = format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1);
+    for o in &offsets {
+        let _ = writeln!(table, "{o:010} 00000 n ");
+    }
+    let _ = write!(table, "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", offsets.len() + 1);
+    out.extend_from_slice(table.as_bytes());
+    out
+}
+
+/// Boxes with no parent box: the page's top level.
+fn top_boxes(scene: &Scene) -> Vec<usize> {
+    let mut child = vec![false; scene.layout.boxes.len()];
+    for b in &scene.layout.boxes {
+        for &c in &b.children {
+            if let Some(slot) = child.get_mut(c) {
+                *slot = true;
+            }
+        }
+    }
+    (0..scene.layout.boxes.len()).filter(|&i| !child[i]).collect()
+}
+
+struct Writer<'a> {
+    scene: &'a Scene,
+    images: &'a crate::Images,
+    defs: String,
+    body: String,
+    next_id: usize,
+    notes: Vec<String>,
+}
+
+impl Writer<'_> {
+    fn id(&mut self, kind: &str) -> String {
+        self.next_id += 1;
+        format!("{kind}{}", self.next_id)
+    }
+
+    fn boxed(&mut self, i: usize) {
+        let scene = self.scene;
+        let b = &scene.layout.boxes[i];
+        let node = &scene.styled.nodes[b.styled];
+        let s = &node.style;
+        let [x, y, w, h] = b.rect;
+        if let Content::Text(run) = &b.content {
+            self.text(run, s, [x, y, w, h]);
+            return;
+        }
+        if !b.anonymous && (!s.visible || s.opacity <= 0.001) {
+            return;
+        }
+        let mut group = String::from("<g");
+        if !b.anonymous {
+            if s.opacity < 0.999 {
+                let _ = write!(group, r#" opacity="{}""#, num(s.opacity));
+            }
+            if !s.transforms.is_empty() {
+                let t = BoxTransform::new(b.rect, s);
+                let [px, py] = t.pivot;
+                let _ = write!(
+                    group,
+                    r#" transform="translate({} {}) translate({} {}) rotate({}) scale({}) translate({} {})""#,
+                    num(t.offset[0]), num(t.offset[1]), num(px), num(py), num(t.rotation.to_degrees()), num(t.scale), num(-px), num(-py)
+                );
+            }
+            if s.filter_blur > 0.0 || s.backdrop_blur > 0.0 || (s.brightness - 1.0).abs() > 0.001 {
+                self.notes.push("Blur and brightness filters were left out (SVG viewers draw them differently).".into());
+            }
+            if s.glass.is_some() {
+                self.notes.push("Liquid Glass is drawn as its tint only; export PNG for the refraction.".into());
+            }
+        }
+        group.push('>');
+        self.body.push_str(&group);
+        let radii = if b.anonymous { [0.0; 4] } else { corners(s, w, h) };
+        if !b.anonymous {
+            self.decorate(s, [x, y, w, h], radii);
+        }
+        let clips = s.overflow_x != sheet_css::style::Overflow::Visible || s.overflow_y != sheet_css::style::Overflow::Visible;
+        let clip = (!b.anonymous && clips).then(|| {
+            let id = self.id("clip");
+            let _ = write!(self.defs, r#"<clipPath id="{id}"><path d="{}"/></clipPath>"#, rounded_path([x, y, w, h], radii));
+            id
+        });
+        if let Some(id) = &clip {
+            let _ = write!(self.body, r#"<g clip-path="url(#{id})">"#);
+        }
+        if !b.anonymous && let Some(id) = node.node_id() {
+            self.content(id, &b.content, s, [x, y, w, h], radii);
+        }
+        for c in in_paint_order(&scene.layout, &scene.styled, &b.children) {
+            self.boxed(c);
+        }
+        if clip.is_some() {
+            self.body.push_str("</g>");
+        }
+        self.body.push_str("</g>");
+    }
+
+    /// Shadows, background colour and images, and borders.
+    fn decorate(&mut self, s: &ComputedStyle, rect: [f32; 4], radii: [f32; 4]) {
+        let shape = rounded_path(rect, radii);
+        for sh in s.shadows.iter().filter(|sh| !sh.inset).rev() {
+            let c = sh.color.resolve(s.color);
+            if !c.is_visible() {
+                continue;
+            }
+            let id = self.id("shadow");
+            let _ = write!(
+                self.defs,
+                r#"<filter id="{id}" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="{}"/></filter>"#,
+                num(sh.blur / 2.0)
+            );
+            let [x, y, w, h] = rect;
+            let grown = [x + sh.x - sh.spread, y + sh.y - sh.spread, w + sh.spread * 2.0, h + sh.spread * 2.0];
+            let grown_radii = radii.map(|r| if r > 0.0 { (r + sh.spread).max(0.0) } else { 0.0 });
+            let _ = write!(self.body, r#"<path d="{}" fill="{}" filter="url(#{id})"/>"#, rounded_path(grown, grown_radii), paint(c));
+        }
+        if s.background_color.is_visible() {
+            let _ = write!(self.body, r#"<path d="{shape}" fill="{}"/>"#, paint(s.background_color));
+        }
+        if let Some(glass) = s.glass && glass.tint.is_visible() {
+            let _ = write!(self.body, r#"<path d="{shape}" fill="{}"/>"#, paint(glass.tint));
+        }
+        for img in s.background_images.iter().rev() {
+            match self.gradient(img, s, rect) {
+                Some(fill) => {
+                    let _ = write!(self.body, r#"<path d="{shape}" fill="{fill}"/>"#);
+                }
+                None => {
+                    if let Image::Url(src) = img {
+                        self.image(src, rect, &shape, sheet_css::style::ObjectFit::Cover);
+                    }
+                }
+            }
+        }
+        let sides = [s.border.top, s.border.right, s.border.bottom, s.border.left];
+        let widths = sides.map(|b| b.used_width());
+        let Some(side) = sides.iter().find(|b| b.used_width() > 0.0 && b.color.is_visible()) else { return };
+        let dash = match side.style {
+            BorderStyle::Dashed => format!(r#" stroke-dasharray="{} {}""#, num(side.width * 3.0), num(side.width * 3.0)),
+            BorderStyle::Dotted => format!(r#" stroke-dasharray="{} {}""#, num(side.width), num(side.width)),
+            _ => String::new(),
+        };
+        let [x, y, w, h] = rect;
+        if widths.iter().all(|w| (*w - widths[0]).abs() < 0.01) {
+            let bw = widths[0];
+            let inset = [x + bw / 2.0, y + bw / 2.0, (w - bw).max(0.0), (h - bw).max(0.0)];
+            let inner = radii.map(|r| (r - bw / 2.0).max(0.0));
+            let _ = write!(self.body, r#"<path d="{}" fill="none" stroke="{}" stroke-width="{}"{dash}/>"#, rounded_path(inset, inner), paint(side.color), num(bw));
+        } else {
+            // Uneven sides: one straight stroke per side, as most borders of this kind are square.
+            let ink = paint(side.color);
+            let [t, r, bo, l] = widths;
+            for (on, x1, y1, x2, y2, sw) in [
+                (t, x, y + t / 2.0, x + w, y + t / 2.0, t),
+                (r, x + w - r / 2.0, y, x + w - r / 2.0, y + h, r),
+                (bo, x, y + h - bo / 2.0, x + w, y + h - bo / 2.0, bo),
+                (l, x + l / 2.0, y, x + l / 2.0, y + h, l),
+            ] {
+                if on > 0.0 {
+                    let _ = write!(self.body, r#"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{ink}" stroke-width="{}"{dash}/>"#, num(x1), num(y1), num(x2), num(y2), num(sw));
+                }
+            }
+        }
+    }
+
+    /// A gradient fill reference, or `None` for a `url()` image.
+    fn gradient(&mut self, img: &Image, s: &ComputedStyle, [x, y, w, h]: [f32; 4]) -> Option<String> {
+        let stops = |stops: &[sheet_css::paint::Stop], len: f32| {
+            let mut out = String::new();
+            for (at, c) in gradient_stops(stops, s.color, len) {
+                let _ = write!(out, r#"<stop offset="{}" stop-color="{}" stop-opacity="{}"/>"#, num(at), rgb_hex(c), num(c.a));
+            }
+            out
+        };
+        match img {
+            Image::Linear { angle, stops: list, repeating } => {
+                let id = self.id("grad");
+                // CSS: 0 points up, clockwise; the line runs through the centre and reaches the corners.
+                let (dx, dy) = (angle.sin(), -angle.cos());
+                let half = (w * dx.abs() + h * dy.abs()) / 2.0;
+                let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+                let spread = if *repeating { r#" spreadMethod="repeat""# } else { "" };
+                let _ = write!(
+                    self.defs,
+                    r#"<linearGradient id="{id}" gradientUnits="userSpaceOnUse" x1="{}" y1="{}" x2="{}" y2="{}"{spread}>{}</linearGradient>"#,
+                    num(cx - dx * half), num(cy - dy * half), num(cx + dx * half), num(cy + dy * half), stops(list, half * 2.0)
+                );
+                Some(format!("url(#{id})"))
+            }
+            Image::Radial { center, circle, stops: list } => {
+                let id = self.id("grad");
+                let (cx, cy) = (x + w * center[0], y + h * center[1]);
+                // farthest-corner, as CSS does by default.
+                let fx = (w * center[0]).max(w * (1.0 - center[0]));
+                let fy = (h * center[1]).max(h * (1.0 - center[1]));
+                let r = if *circle { (fx * fx + fy * fy).sqrt() } else { fx * std::f32::consts::SQRT_2 };
+                let scale_y = if *circle || fx <= 0.0 { 1.0 } else { fy / fx };
+                let _ = write!(
+                    self.defs,
+                    r#"<radialGradient id="{id}" gradientUnits="userSpaceOnUse" cx="{}" cy="{}" r="{}" gradientTransform="translate({} {}) scale(1 {}) translate({} {})">{}</radialGradient>"#,
+                    num(cx), num(cy), num(r), num(cx), num(cy), num(scale_y), num(-cx), num(-cy), stops(list, r)
+                );
+                Some(format!("url(#{id})"))
+            }
+            Image::Conic { stops: list, .. } => {
+                // SVG has no conic gradient: the first stop's colour stands in.
+                self.notes.push("Conic gradients were replaced by their first colour.".into());
+                list.first().map(|stop| paint(stop.color.resolve(s.color)))
+            }
+            Image::Url(_) => None,
+        }
+    }
+
+    fn content(&mut self, id: &str, content: &Content, s: &ComputedStyle, rect: [f32; 4], radii: [f32; 4]) {
+        let [x, y, w, h] = rect;
+        match content {
+            Content::Svg => {
+                let inner = self.scene.doc.portable_node_html(id);
+                let _ = write!(self.body, r#"<svg x="{}" y="{}" width="{}" height="{}" overflow="visible">{}</svg>"#, num(x), num(y), num(w), num(h), strip_outer_svg(&inner));
+            }
+            Content::Image { src } => {
+                self.image(src, rect, &rounded_path(rect, radii), s.object_fit);
+            }
+            Content::Field(run) => {
+                let pl = s.padding.left.fixed().unwrap_or(0.0) + s.border.left.used_width();
+                let pt = s.padding.top.fixed().unwrap_or(0.0) + s.border.top.used_width();
+                let pr = s.padding.right.fixed().unwrap_or(0.0) + s.border.right.used_width();
+                let line = run.base.line_height;
+                let top = if run.wrap { pt } else { ((h - line) / 2.0).max(0.0) };
+                self.text(run, s, [x + pl, y + top, (w - pl - pr).max(0.0), line]);
+            }
+            Content::Box | Content::Text(_) => {}
+        }
+        if self.scene.doc.element(id).is_some_and(|e| e.attributes.contains_key(sheet_shaders::NAME_ATTRIBUTE)) {
+            self.notes.push("Shaders were left out; export PNG to see them.".into());
+        }
+        if sheet_3d::Asset::of(self.scene.doc.nodes.get(id)).is_some() {
+            self.notes.push("3D scenes were left out; export PNG to see them.".into());
+        }
+    }
+
+    /// An `<image>` with the decoded pixels inlined as PNG, clipped to `shape`.
+    fn image(&mut self, src: &str, [x, y, w, h]: [f32; 4], shape: &str, fit: sheet_css::style::ObjectFit) {
+        let Some((px, natural)) = self.images.get(src) else {
+            self.notes.push("Images that were still loading or broken were left out.".into());
+            return;
+        };
+        let (pw, ph) = px.size();
+        let Ok(png) = encode(&px.rgba(), pw, ph, ImageFormat::Png) else {
+            self.notes.push("An image could not be encoded and was left out.".into());
+            return;
+        };
+        let clip = self.id("clip");
+        let [dx, dy, w, h] = fitted(fit, natural, w, h);
+        let (x, y) = (x + dx, y + dy);
+        let _ = write!(self.defs, r#"<clipPath id="{clip}"><path d="{shape}"/></clipPath>"#);
+        let _ = write!(
+            self.body,
+            r#"<image x="{}" y="{}" width="{}" height="{}" preserveAspectRatio="none" clip-path="url(#{clip})" href="data:image/png;base64,{}"/>"#,
+            num(x), num(y), num(w), num(h), sheet_db::b64::encode(&png)
+        );
+    }
+
+    /// A text run broken into the lines Rune shapes, one `<text>` per line with a `<tspan>` per
+    /// styled span.
+    fn text(&mut self, run: &TextRun, s: &ComputedStyle, [x, y, w, _]: [f32; 4]) {
+        if run.is_blank() {
+            return;
+        }
+        let lines: Vec<(std::ops::Range<usize>, f32, f32)> = crate::text_host::with_review_text(run, w, |layout, visible| {
+            (0..visible)
+                .filter_map(|i| layout.get(i))
+                .map(|line| {
+                    let m = line.metrics();
+                    (line.text_range(), m.offset + m.indent, m.baseline)
+                })
+                .collect()
+        });
+        let base = &run.base;
+        let family = xml(&base.family);
+        let mut shadow = String::new();
+        if let Some(sh) = s.text_shadows.first() {
+            let c = sh.color.resolve(base.color);
+            let id = self.id("tshadow");
+            let _ = write!(
+                self.defs,
+                r#"<filter id="{id}" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="{}" dy="{}" stdDeviation="{}" flood-color="{}" flood-opacity="{}"/></filter>"#,
+                num(sh.x), num(sh.y), num(sh.blur / 2.0), rgb_hex(c), num(c.a)
+            );
+            shadow = format!(r#" filter="url(#{id})""#);
+        }
+        for (range, left, baseline) in lines {
+            let Some(line_text) = run.text.get(range.clone()) else { continue };
+            let line_text = line_text.trim_end_matches(['\n', '\r']);
+            if line_text.trim().is_empty() {
+                continue;
+            }
+            let _ = write!(
+                self.body,
+                r#"<text x="{}" y="{}" font-family="{family}" font-size="{}" font-weight="{}"{}{} fill="{}" xml:space="preserve"{shadow}{}>"#,
+                num(x + left),
+                num(y + baseline),
+                num(base.size),
+                num(base.weight),
+                if base.italic { r#" font-style="italic""# } else { "" },
+                if base.letter_spacing.abs() > 0.001 { format!(r#" letter-spacing="{}""#, num(base.letter_spacing)) } else { String::new() },
+                paint(base.color),
+                decoration(run),
+            );
+            let mut at = range.start;
+            let end = range.start + line_text.len();
+            while at < end {
+                let span = run.spans.iter().find(|sp| sp.start <= at && sp.end > at);
+                let next = span.map_or_else(
+                    || run.spans.iter().filter(|sp| sp.start > at).map(|sp| sp.start).min().unwrap_or(end),
+                    |sp| sp.end,
+                ).min(end);
+                let next = if next <= at { end } else { next };
+                let piece = run.text.get(at..next).unwrap_or("");
+                match span {
+                    Some(sp) => {
+                        let mut attrs = String::new();
+                        if let Some(c) = sp.color {
+                            let _ = write!(attrs, r#" fill="{}""#, paint(c));
+                        }
+                        if let Some(size) = sp.size {
+                            let _ = write!(attrs, r#" font-size="{}""#, num(size));
+                        }
+                        if let Some(weight) = sp.weight {
+                            let _ = write!(attrs, r#" font-weight="{}""#, num(weight));
+                        }
+                        if sp.italic {
+                            attrs.push_str(r#" font-style="italic""#);
+                        }
+                        if sp.mono {
+                            attrs.push_str(r#" font-family="ui-monospace, SFMono-Regular, Menlo, monospace""#);
+                        }
+                        if sp.underline.is_some() {
+                            attrs.push_str(r#" text-decoration="underline""#);
+                        }
+                        let _ = write!(self.body, "<tspan{attrs}>{}</tspan>", xml(piece));
+                    }
+                    None => self.body.push_str(&xml(piece)),
+                }
+                at = next;
+            }
+            self.body.push_str("</text>");
+        }
+    }
+}
+
+fn decoration(run: &TextRun) -> &'static str {
+    match (run.underline, run.line_through) {
+        (true, true) => r#" text-decoration="underline line-through""#,
+        (true, false) => r#" text-decoration="underline""#,
+        (false, true) => r#" text-decoration="line-through""#,
+        (false, false) => "",
+    }
+}
+
+/// Places a serialized SVG inside the layout box while preserving its root presentation.
+fn strip_outer_svg(html: &str) -> String {
+    let Some(mut rest) = html.strip_prefix("<svg") else { return String::new() };
+    let mut svg = String::from(r#"<svg width="100%" height="100%""#);
+    loop {
+        rest = rest.trim_start();
+        if rest.starts_with('>') || rest.starts_with("/>") {
+            svg.push_str(rest);
+            return svg;
+        }
+        // The document serializer double-quotes and escapes each attribute value.
+        let Some((name, value)) = rest.split_once("=\"") else { return String::new() };
+        let Some(end) = value.find('"') else { return String::new() };
+        if !matches!(name, "x" | "y" | "width" | "height") {
+            let _ = write!(svg, r#" {name}="{}""#, &value[..end]);
+        }
+        rest = &value[end + 1..];
+    }
+}
+
+/// A rectangle with per-corner radii (top-left, top-right, bottom-right, bottom-left) as path data.
+fn rounded_path([x, y, w, h]: [f32; 4], r: [f32; 4]) -> String {
+    let max = (w.min(h) / 2.0).max(0.0);
+    let [tl, tr, br, bl] = r.map(|r| r.clamp(0.0, max));
+    if tl + tr + br + bl <= 0.0 {
+        return format!("M{} {}h{}v{}h{}Z", num(x), num(y), num(w), num(h), num(-w));
+    }
+    format!(
+        "M{} {}H{}A{tr} {tr} 0 0 1 {} {}V{}A{br} {br} 0 0 1 {} {}H{}A{bl} {bl} 0 0 1 {} {}V{}A{tl} {tl} 0 0 1 {} {}Z",
+        num(x + tl), num(y), num(x + w - tr), num(x + w), num(y + tr), num(y + h - br), num(x + w - br), num(y + h),
+        num(x + bl), num(x), num(y + h - bl), num(y + tl), num(x + tl), num(y),
+        tl = num(tl), tr = num(tr), br = num(br), bl = num(bl)
+    )
+}
+
+fn paint(c: Rgba) -> String {
+    rgb(c.r, c.g, c.b, c.a)
+}
+
+fn rgb(r: f32, g: f32, b: f32, a: f32) -> String {
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if a >= 0.999 {
+        format!("#{:02x}{:02x}{:02x}", byte(r), byte(g), byte(b))
+    } else {
+        format!("rgba({},{},{},{})", byte(r), byte(g), byte(b), num(a.clamp(0.0, 1.0)))
+    }
+}
+
+fn rgb_hex(c: Rgba) -> String {
+    rgb(c.r, c.g, c.b, 1.0)
+}
+
+/// A number with at most two decimals and no trailing zeros.
+fn num(v: f32) -> String {
+    if !v.is_finite() {
+        return "0".into();
+    }
+    let s = format!("{:.2}", v);
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".into() } else { s.to_owned() }
+}
+
+fn xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_and_paths_stay_compact() {
+        assert_eq!(num(1.0), "1");
+        assert_eq!(num(-0.001), "0");
+        assert_eq!(num(2.456), "2.46");
+        assert_eq!(rounded_path([0.0, 0.0, 10.0, 20.0], [0.0; 4]), "M0 0h10v20h-10Z");
+        assert!(rounded_path([0.0, 0.0, 10.0, 10.0], [20.0; 4]).contains("A5 5"), "radii clamp to half the side");
+    }
+
+    #[test]
+    fn a_pdf_has_one_page_sized_in_points() {
+        let pdf = jpeg_pdf(&[0xFF, 0xD8, 0xFF, 0xD9], 2, 2, 75.0, 30.0);
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.starts_with("%PDF-1.4"));
+        assert!(text.contains("/MediaBox [0 0 75 30]"));
+        assert!(text.contains("/Filter /DCTDecode"));
+        assert!(text.trim_end().ends_with("%%EOF"));
+    }
+
+    #[test]
+    fn svg_stage_tint_and_implicit_stops_match_canvas_colours() {
+        let doc = Document::empty("svg", "SVG", 1.0);
+        let import = doc.import_html(
+            r#"<div style="width:100px;height:50px;background:linear-gradient(90deg,red 0%,green,blue 20%,white 100%)"></div><div style="width:100px;height:50px;--glass:regular;--glass-tint:#00ff00"></div>"#,
+            sheet_model::html::Target::Append { parent: None },
+        ).expect("layers");
+        let mut operations = import.operations;
+        operations.push(sheet_model::Operation::PageSetStage { page_id: None, color: Some("#808080".into()) });
+        let doc = Rc::new(doc.apply(&sheet_model::Transaction::new("Create", operations)).expect("design").document);
+        let images = crate::Images::default();
+        let export = svg(doc, &CaptureOptions { root: None, width: 1440.0, pixel_ratio: 1.0, format: ImageFormat::Png, images: &images })
+            .expect("SVG");
+        assert!(export.svg.contains("fill=\"#808080\""));
+        assert!(export.svg.contains("fill=\"#00ff00\""));
+        assert!(export.svg.contains("offset=\"0.1\" stop-color=\"#008000\""));
+    }
+
+    #[test]
+    fn outer_svg_keeps_its_view_box() {
+        let inner = strip_outer_svg(r#"<svg viewBox="0 0 24 24" width="1em" stroke-width="4" style="color:red" aria-label="A &amp; B"><path d="M0 0"/></svg>"#);
+        assert_eq!(inner, r#"<svg width="100%" height="100%" viewBox="0 0 24 24" stroke-width="4" style="color:red" aria-label="A &amp; B"><path d="M0 0"/></svg>"#);
+    }
+}

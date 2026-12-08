@@ -1,8 +1,6 @@
 //! Selectors: parsing, specificity and matching against the styled tree.
 //!
-//! The document is static in the canvas, so dynamic pseudo-classes (`:focus`, …) never match
-//! here. `:hover` matches only when the cascade is asked for one node's hover look (the
-//! inspector's transition preview). `:root`, `html` and `body` mean
+//! Dynamic pseudo-classes match the state supplied by the caller. `:root`, `html` and `body` mean
 //! the document scope, as the TS renderer rewrites them to `:scope`.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -34,6 +32,11 @@ pub enum Pseudo {
     Where(Vec<Selector>),
     /// `:hover`: the hovered element and its ancestors, when the cascade names one.
     Hover,
+    Active,
+    Focus,
+    FocusVisible,
+    FocusWithin,
+    Checked,
     Never,
 }
 
@@ -88,9 +91,11 @@ pub trait Element: Copy {
     fn is_scope(&self) -> bool;
     fn has_children(&self) -> bool;
     /// Whether the pointer is over this element (or a descendant). A still canvas has none.
-    fn hovered(&self) -> bool {
-        false
-    }
+    fn hovered(&self) -> bool { false }
+    fn active(&self) -> bool { false }
+    fn focused(&self) -> bool { false }
+    fn focus_visible(&self) -> bool { false }
+    fn focus_within(&self) -> bool { false }
 }
 
 pub fn parse_list(s: &str) -> Option<Vec<Selector>> {
@@ -356,11 +361,16 @@ fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<Pseudo> {
         ("where", Some(a)) => Pseudo::Where(parse_list(a)?),
         // Dynamic and form states: false in a still document.
         (
-            "active" | "focus" | "focus-visible" | "focus-within" | "visited" | "target" | "checked"
+            "visited" | "target"
             | "disabled" | "invalid" | "placeholder-shown" | "has",
             _,
         ) => Pseudo::Never,
         ("hover", None) => Pseudo::Hover,
+        ("active", None) => Pseudo::Active,
+        ("focus", None) => Pseudo::Focus,
+        ("focus-visible", None) => Pseudo::FocusVisible,
+        ("focus-within", None) => Pseudo::FocusWithin,
+        ("checked", None) => Pseudo::Checked,
         ("link" | "any-link", None) => Pseudo::Is(parse_list("a[href]")?),
         // An empty list matches everything (see `pseudo_matches`).
         ("enabled" | "valid", None) => Pseudo::Where(Vec::new()),
@@ -443,6 +453,15 @@ fn pseudo_matches<E: Element>(p: &Pseudo, e: E) -> bool {
         Pseudo::Not(list) => !list.iter().any(|s| matches(s, e)),
         Pseudo::Is(list) | Pseudo::Where(list) => list.is_empty() || list.iter().any(|s| matches(s, e)),
         Pseudo::Hover => e.hovered(),
+        Pseudo::Active => e.active(),
+        Pseudo::Focus => e.focused(),
+        Pseudo::FocusVisible => e.focus_visible(),
+        Pseudo::FocusWithin => e.focus_within(),
+        Pseudo::Checked => match e.tag() {
+            "input" => matches!(e.attr("type"), Some("checkbox" | "radio")) && e.attr("checked").is_some(),
+            "option" => e.attr("selected").is_some(),
+            _ => false,
+        },
         Pseudo::Never => false,
     }
 }

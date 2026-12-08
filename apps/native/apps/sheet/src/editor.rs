@@ -10,6 +10,7 @@ use sheet_db::branches::{Draft, Status};
 use sheet_db::{Db, DesignSummary};
 use sheet_layout::Layout;
 use sheet_model::ops::NodePatch;
+use sheet_model::export_presets::{self, ExportPreset, PresetFormat};
 use sheet_model::{Document, Node, NodeId, Operation, PageId, Transaction};
 
 use sheet_render::lay_out;
@@ -140,6 +141,7 @@ pub struct Editor {
     pub undo: Vec<Transaction>,
     pub redo: Vec<Transaction>,
     pub pan: [f32; 2],
+    page_cameras: std::collections::HashMap<PageId, ([f32; 2], f32)>,
     pub zoom: f32,
     pub live_pan: Live<[f32; 2]>,
     pub live_zoom: Live<f32>,
@@ -147,7 +149,6 @@ pub struct Editor {
     /// The dragged box's offset in page points, and the same in screen points for its outline.
     pub drag_live: Live<[f32; 2]>,
     pub drag_screen: Live<[f32; 2]>,
-    pub space_held: bool,
     pub viewport: [f32; 4],
     pub fitted: bool,
     pub collapsed: HashSet<NodeId>,
@@ -174,16 +175,22 @@ pub struct Editor {
     pub images: sheet_render::Images,
     pub images_seen: u64,
     pub assets: Vec<AssetItem>,
+    /// Lists every design's uploads instead of this design's (Settings → Shared assets).
+    pub global_assets: bool,
     pub right: RightTab,
     pub versions: Vec<sheet_db::VersionSummary>,
     pub version_name: TextEdit,
     /// A version whose Restore was pressed once; the second press restores.
     pub confirm_restore: Option<String>,
     pub comments: Vec<sheet_db::Comment>,
+    pub comment_ui: crate::comments::ReviewUi,
     pub comment_draft: TextEdit,
     pub show_resolved: bool,
     pub export_format: ExportFormat,
     pub export_scale: f32,
+    pub export_preview: Option<crate::panels::ExportPreview>,
+    pub export_code_preview: Option<crate::panels::CodePreview>,
+    pub figma_report: Option<crate::figma_import::Report>,
     /// Export the selection alone (else the page).
     pub export_selection: bool,
     /// HTML, TSX and JSX exports use Tailwind classes instead of inline styles.
@@ -192,7 +199,7 @@ pub struct Editor {
     pub canvas_text: Option<CanvasText>,
     /// What the shader player was last told (layout version, gallery open, each box's scale and
     /// stillness); `sync_shaders` skips repeats. `None` makes the next call send it again.
-    pub shader_plan: Option<(u64, bool, Vec<(f32, bool)>)>,
+    pub shader_plan: Option<(u64, bool, Vec<(f32, bool)>, Vec<(sheet_3d::Params, (f32, f32), NodeId, sheet_3d::Kind, String)>)>,
     /// Bumped on every full layout; the canvas memoizes each top-level frame on it.
     pub canvas_gen: u64,
     /// During a live resize or restyle: the press-time layout that previews splice one
@@ -202,6 +209,10 @@ pub struct Editor {
     pub live_gen: u64,
     /// The page's shader boxes (id, page rect, shader, params) for a layout version.
     pub shader_boxes: (u64, Vec<(NodeId, [f32; 4], &'static sheet_shaders::Shader, sheet_shaders::Params)>),
+    scene_boxes: Vec<(NodeId, [f32; 4], sheet_3d::Asset)>,
+    prototype_scene: Option<(NodeId, std::time::Instant)>,
+    play_scene_orbits: BTreeMap<NodeId, [f32; 2]>,
+    dragging_scene: Option<NodeId>,
     pub review: Option<Review>,
     /// Where a dragged layer would land: the row under the pointer and the zone, or `None` with
     /// the pointer past the last row (the page's top level).
@@ -263,6 +274,10 @@ pub struct Editor {
     /// selection and closes without one; its button opens or closes it by hand.
     pub left_open: bool,
     pub right_open: bool,
+    /// View > Rulers: pixel rulers along the canvas top and left edges.
+    pub rulers: bool,
+    /// View > Pixel Grid: a one-pixel grid drawn once zoomed in far enough to see pixels.
+    pub pixel_grid: bool,
     /// The Components panel's height at the press while the rule above it is dragged; the
     /// height itself is a preference (`Prefs::components_h`), kept across launches.
     pub components_resize: Option<f32>,
@@ -272,6 +287,7 @@ pub struct Editor {
     pub scrub: Option<(String, f32)>,
     /// The selection's motion playing on the canvas, previewed each frame and never saved.
     pub playing: Option<crate::playback::Playback>,
+    pub(crate) prototype: Option<Box<crate::prototype::Prototype>>,
     pub(crate) motion_frame: Option<(Rc<Document>, Rc<StyledTree>, Rc<Layout>)>,
     motion_sample: Option<BTreeMap<String, Option<String>>>,
     pub(crate) motion_root: Option<NodeId>,
@@ -470,6 +486,7 @@ pub enum Tool {
     Pen,
     /// Click to place a text layer and type into it.
     Text,
+    Comment,
 }
 
 /// A gallery tile's size in px.
@@ -497,6 +514,8 @@ pub enum RightTab {
 pub enum ExportFormat {
     Png,
     Jpg,
+    Svg,
+    Pdf,
     Html,
     Tsx,
     Jsx,
@@ -504,17 +523,24 @@ pub enum ExportFormat {
 }
 
 impl ExportFormat {
-    pub const ALL: [ExportFormat; 6] = [ExportFormat::Png, ExportFormat::Jpg, ExportFormat::Html, ExportFormat::Tsx, ExportFormat::Jsx, ExportFormat::Json];
+    pub const ALL: [ExportFormat; 8] = [ExportFormat::Png, ExportFormat::Jpg, ExportFormat::Svg, ExportFormat::Pdf, ExportFormat::Html, ExportFormat::Tsx, ExportFormat::Jsx, ExportFormat::Json];
 
     pub fn ext(self) -> &'static str {
         match self {
             ExportFormat::Png => "png",
             ExportFormat::Jpg => "jpg",
+            ExportFormat::Svg => "svg",
+            ExportFormat::Pdf => "pdf",
             ExportFormat::Html => "html",
             ExportFormat::Tsx => "tsx",
             ExportFormat::Jsx => "jsx",
             ExportFormat::Json => "json",
         }
+    }
+
+    /// A picture of the design (with a scale), rather than code.
+    pub fn is_image(self) -> bool {
+        matches!(self, ExportFormat::Png | ExportFormat::Jpg | ExportFormat::Svg | ExportFormat::Pdf)
     }
 }
 
@@ -539,6 +565,7 @@ pub struct AssetItem {
     pub id: String,
     pub name: String,
     pub size: i64,
+    pub media_type: String,
 }
 
 impl AssetItem {
@@ -588,13 +615,13 @@ impl Editor {
             undo: Vec::new(),
             redo: Vec::new(),
             pan: [0.0, 0.0],
+            page_cameras: Default::default(),
             zoom: 1.0,
             live_pan: Live::new([0.0, 0.0]),
             live_zoom: Live::new(1.0),
             gesture: Gesture::Idle,
             drag_live: Live::new([0.0, 0.0]),
             drag_screen: Live::new([0.0, 0.0]),
-            space_held: false,
             viewport: [0.0, 0.0, 0.0, 0.0],
             fitted: false,
             collapsed: HashSet::new(),
@@ -614,15 +641,20 @@ impl Editor {
             images_seen: images.generation(),
             images,
             assets: Vec::new(),
+            global_assets: false,
             right: RightTab::Design,
             versions: Vec::new(),
             version_name: TextEdit::new(""),
             confirm_restore: None,
             comments: Vec::new(),
+            comment_ui: crate::comments::ReviewUi::default(),
             comment_draft: TextEdit::new(""),
             show_resolved: false,
             export_format: ExportFormat::Png,
             export_scale: 2.0,
+            export_preview: None,
+            export_code_preview: None,
+            figma_report: None,
             export_selection: false,
             export_tailwind: false,
             canvas_text: None,
@@ -632,6 +664,10 @@ impl Editor {
             live_root: None,
             live_gen: 0,
             shader_boxes: (0, Vec::new()),
+            scene_boxes: Vec::new(),
+            prototype_scene: None,
+            play_scene_orbits: BTreeMap::new(),
+            dragging_scene: None,
             review: None,
             layer_drop: None,
             page_edit: None,
@@ -663,11 +699,14 @@ impl Editor {
             pen: Vec::new(),
             pen_hover: None,
             left_open: true,
-            right_open: false,
+            right_open: true,
+            rulers: false,
+            pixel_grid: true,
             components_resize: None,
             css_open: false,
             scrub: None,
             playing: None,
+            prototype: None,
             motion_frame: None,
             motion_sample: None,
             motion_root: None,
@@ -708,24 +747,73 @@ impl Editor {
         // The shader boxes change only with the layout; the camera moves far more often.
         if self.shader_boxes.0 != self.version {
             let mut boxes = Vec::new();
+            self.scene_boxes.clear();
             for b in self.layout.boxes.iter().filter(|b| !b.anonymous) {
                 let Some(id) = self.styled.nodes[b.styled].node_id() else { continue };
                 if let Some((shader, params)) = sheet_shaders::info(self.doc.nodes.get(id)) {
                     boxes.push((id.to_owned(), b.rect, shader, params));
+                } else if let Some(asset) = sheet_3d::Asset::of(self.doc.nodes.get(id)) {
+                    self.scene_boxes.push((id.to_owned(), b.rect, asset));
                 }
             }
             self.shader_boxes = (self.version, boxes);
         }
+        let on_screen = |[x, y, w, h]: [f32; 4]| {
+            view.is_none_or(|[x0, y0, x1, y1]| x + w >= x0 && x <= x1 && y + h >= y0 && y <= y1)
+        };
+        let source = self.images.asset_source();
+        let preview = self.prototype.as_ref().and_then(|play| play.render.as_ref()).or(self.motion_frame.as_ref());
+        let (scene_styles, preview_boxes) = if let Some((doc, styled, layout)) = preview {
+            let boxes = layout.boxes.iter().filter(|b| !b.anonymous).filter_map(|b| {
+                let id = styled.nodes[b.styled].node_id()?;
+                let asset = sheet_3d::Asset::of(doc.nodes.get(id))?;
+                Some((id.to_owned(), b.rect, asset))
+            }).collect::<Vec<_>>();
+            (&**styled, Some(boxes))
+        } else {
+            (&*self.styled, None)
+        };
+        let mut scenes: Vec<_> = preview_boxes.as_ref().unwrap_or(&self.scene_boxes).iter().filter_map(|(id, rect, asset)| {
+            let rect = *rect;
+            if view.is_none() || !on_screen(rect) {
+                return None;
+            }
+            let mut asset = asset.clone();
+            if let Some(&i) = scene_styles.by_id.get(id) {
+                asset.apply_camera_css(scene_styles.nodes[i].style.scene_camera);
+            }
+            if let Some(&orbit) = self.play_scene_orbits.get(id) {
+                asset.params.camera.orbit = orbit;
+                asset.params.autorotate = 0.0;
+            }
+            if asset.kind == sheet_3d::Kind::Splat
+                && (self.dragging_scene.as_ref() == Some(id) || asset.params.autorotate != 0.0)
+            {
+                asset.params.point_budget = asset.params.point_budget.min(350_000);
+            }
+            let animation = self.prototype_scene.as_ref().and_then(|(frame, started)| {
+                (asset.kind == sheet_3d::Kind::Model && crate::prototype::frame_for(&self.doc, id).as_deref() == Some(frame.as_str())).then_some(*started)
+            });
+            Some(sheet_shaders::SceneJob {
+                key: id.clone(), asset, source: source.clone(), size: (rect[2], rect[3]),
+                scale: zoom_scale, still: false,
+                animation,
+            })
+        }).collect();
         let mut jobs = Vec::new();
         for (id, [x, y, w, h], shader, params) in &self.shader_boxes.1 {
-            let on_screen = view.is_none_or(|[x0, y0, x1, y1]| x + w >= x0 && *x <= x1 && y + h >= y0 && *y <= y1);
-            jobs.push(sheet_shaders::Job { key: id.clone(), shader, params: params.clone(), size: (*w, *h), scale: zoom_scale, still: !on_screen });
+            jobs.push(sheet_shaders::Job { key: id.clone(), shader, params: params.clone(), size: (*w, *h), scale: zoom_scale, still: !on_screen([*x, *y, *w, *h]) });
         }
-        let moving: f32 = jobs.iter().filter(|j| !j.still).map(|j| j.size.0 * j.size.1 * j.scale * j.scale).sum();
+        let moving: f32 = jobs.iter().map(|j| (j.size, j.scale, j.still))
+            .chain(scenes.iter().filter(|j| j.asset.params.autorotate != 0.0 || j.animation.is_some()).map(|j| (j.size, j.scale, j.still)))
+            .filter(|(_, _, still)| !still).map(|((w, h), scale, _)| w * h * scale * scale).sum();
         if moving > MOVING_BUDGET {
             // Snap the shared factor to eighths so small layout changes don't redraw everything.
             let factor = ((MOVING_BUDGET / moving).sqrt() * 8.0).floor().max(1.0) / 8.0;
             for j in jobs.iter_mut().filter(|j| !j.still) {
+                j.scale = (j.scale * factor).max(0.25);
+            }
+            for j in scenes.iter_mut().filter(|j| !j.still) {
                 j.scale = (j.scale * factor).max(0.25);
             }
         }
@@ -735,12 +823,50 @@ impl Editor {
             }
         }
         // Keys, sizes and params follow the layout version; the camera only moves scale and still.
-        let plan = (self.version, self.left == LeftTab::Shaders, jobs.iter().map(|j| (j.scale, j.still)).collect());
+        let plan = (self.version, self.left == LeftTab::Shaders,
+            jobs.iter().map(|j| (j.scale, j.still)).chain(scenes.iter().map(|j| (j.scale, j.still))).collect(),
+            scenes.iter().map(|j| (j.asset.params.clone(), j.size, j.key.clone(), j.asset.kind, j.asset.id.clone())).collect());
         if self.shader_plan.as_ref() == Some(&plan) {
             return;
         }
         self.shader_plan = Some(plan);
-        self.shader_frames = sheet_render::Frames(self.player.set_jobs(jobs));
+        self.shader_frames = sheet_render::Frames(self.player.set_live_jobs(jobs, scenes));
+    }
+
+    pub(crate) fn sync_preview_scenes(&mut self) {
+        if !self.scene_boxes.is_empty()
+            || self.doc.nodes.values().any(|node| sheet_3d::Asset::of(Some(node)).is_some())
+        {
+            self.sync_shaders();
+        }
+    }
+
+    pub(crate) fn set_play_scene_orbit(&mut self, id: &str, orbit: [f32; 2]) {
+        self.play_scene_orbits.insert(id.to_owned(), orbit);
+        self.dragging_scene = Some(id.to_owned());
+        self.shader_plan = None;
+        self.sync_shaders();
+    }
+
+    pub(crate) fn finish_play_scene_orbit(&mut self) {
+        if self.dragging_scene.take().is_some() {
+            self.sync_shaders();
+        }
+    }
+
+    pub(crate) fn play_scene_clips(&mut self, frame: Option<NodeId>) {
+        self.prototype_scene = frame.map(|id| (id, std::time::Instant::now()));
+        self.shader_plan = None;
+        self.sync_shaders();
+    }
+
+    pub(crate) fn reset_play_scene_orbits(&mut self) {
+        self.dragging_scene = None;
+        if !self.play_scene_orbits.is_empty() {
+            self.play_scene_orbits.clear();
+            self.shader_plan = None;
+            self.sync_shaders();
+        }
     }
 
     pub fn set_left(&mut self, tab: LeftTab) {
@@ -782,16 +908,16 @@ impl Editor {
     pub fn save_version(&mut self, db: &Db) {
         self.refresh_versions(db);
         let name = self.version_name.text.trim().to_owned();
-        let name = if name.is_empty() { format!("Commit {}", self.versions.len() + 1) } else { name };
+        let name = if name.is_empty() { format!("Version {}", self.versions.len() + 1) } else { name };
         let target = self.branch.as_ref().map(|b| b.id.clone());
         let notice = match db.commit(&self.design.id, target.as_deref(), &name, &self.doc, true) {
             Ok(Some(v)) => {
                 self.status_seen = None;
                 self.version_name = TextEdit::new("");
                 self.committing = false;
-                format!("Committed \u{201c}{}\u{201d} to {} (+{} \u{2212}{} ~{}).", v.message, self.target_name(), v.added, v.removed, v.changed)
+                format!("Saved \u{201c}{}\u{201d} as a version of {} (+{} \u{2212}{} ~{}).", v.message, self.target_name(), v.added, v.removed, v.changed)
             }
-            Ok(None) => format!("Nothing changed on {} since its last commit, so nothing was committed.", self.target_name()),
+            Ok(None) => format!("Nothing changed on {} since its last saved version, so no version was saved.", self.target_name()),
             Err(e) => e.to_string(),
         };
         self.refresh_versions(db);
@@ -800,7 +926,7 @@ impl Editor {
 
     /// What is open, as people read it: "Main" or the branch's name.
     pub fn target_name(&self) -> String {
-        self.branch.as_ref().map_or_else(|| "Main".to_owned(), |b| b.name.clone())
+        self.branch.as_ref().map_or_else(|| "Main design".to_owned(), |b| b.name.clone())
     }
 
     /// Opens or closes the commit dialog.
@@ -813,7 +939,7 @@ impl Editor {
         if self.dirty {
             self.committing = true;
         } else {
-            self.status = Some(format!("Nothing changed on {} since its last commit.", self.target_name()));
+            self.status = Some(format!("Nothing changed on {} since its last saved version.", self.target_name()));
         }
     }
 
@@ -843,29 +969,23 @@ impl Editor {
                 self.relayout();
                 self.status = None;
             }
-            Err(e) => self.status = Some(format!("{e}. The commit was not checked out; {} is as it was.", self.target_name())),
+            Err(e) => self.status = Some(format!("{e}. The version was not restored; {} is as it was.", self.target_name())),
         }
     }
 
     pub fn refresh_comments(&mut self, db: &Db) {
         match db.comments(&self.design.id) {
-            Ok(c) => self.comments = c,
+            Ok(c) => {
+                self.comments = c;
+                self.comment_ui.reconcile(&self.comments);
+                self.remember_comment_positions(db);
+            }
             Err(e) => self.status = Some(e.to_string()),
         }
     }
 
-    /// Pins the draft comment to the selected layer.
     pub fn add_comment(&mut self, db: &Db) {
-        let Some(id) = self.selected.clone() else {
-            self.status = Some("Select a layer to comment on it.".into());
-            return;
-        };
-        let label = self.doc.layer_name(&id);
-        match db.create_comment(&self.design.id, &id, &label, &self.comment_draft.text) {
-            Ok(_) => self.comment_draft = TextEdit::new(""),
-            Err(e) => self.status = Some(e.to_string()),
-        }
-        self.refresh_comments(db);
+        self.save_comment(db);
     }
 
     pub fn resolve_comment(&mut self, db: &Db, id: &str, resolved: bool) {
@@ -884,20 +1004,32 @@ impl Editor {
 
     /// The file the Export tab makes: its bytes and a file name.
     pub fn export_file(&self) -> Result<(Vec<u8>, String), String> {
+        self.export_file_with(&self.doc)
+    }
+
+    pub(crate) fn export_file_with(&self, web_doc: &Document) -> Result<(Vec<u8>, String), String> {
         let base = slug(&self.design.name);
         let root = if self.export_selection { self.selected.clone().or_else(|| self.page.clone()) } else { self.page.clone() };
         let name = |ext: &str| format!("{base}.{ext}");
         match self.export_format {
-            ExportFormat::Html if self.export_tailwind => Ok((self.doc.to_tailwind_page().into_bytes(), name("html"))),
-            ExportFormat::Html => Ok((self.doc.to_page().into_bytes(), name("html"))),
+            ExportFormat::Html if self.export_tailwind => Ok((web_doc.to_tailwind_page().into_bytes(), name("html"))),
+            ExportFormat::Html => Ok((web_doc.to_page().into_bytes(), name("html"))),
             f @ (ExportFormat::Tsx | ExportFormat::Jsx) => {
                 use sheet_model::code::{Lang, Styling};
                 let styling = if self.export_tailwind { Styling::Tailwind } else { Styling::Inline };
                 let lang = if f == ExportFormat::Tsx { Lang::Tsx } else { Lang::Jsx };
-                let code = self.doc.to_react(root.as_deref(), styling, lang)?;
+                let code = web_doc.to_react(root.as_deref(), styling, lang)?;
                 Ok((code.into_bytes(), format!("{}.{}", sheet_model::code::pascal(&self.design.name), f.ext())))
             }
             ExportFormat::Json => serde_json::to_vec_pretty(&*self.doc).map(|b| (b, name("json"))).map_err(|e| e.to_string()),
+            ExportFormat::Svg => {
+                let opts = sheet_render::CaptureOptions { root: root.as_deref(), width: 1440.0, pixel_ratio: self.export_scale, format: sheet_render::ImageFormat::Png, images: &self.images };
+                sheet_render::vector::svg(self.doc.clone(), &opts).map(|v| (v.svg.into_bytes(), name("svg"))).map_err(|e| e.to_string())
+            }
+            ExportFormat::Pdf => {
+                let opts = sheet_render::CaptureOptions { root: root.as_deref(), width: 1440.0, pixel_ratio: self.export_scale, format: sheet_render::ImageFormat::Jpeg, images: &self.images };
+                sheet_render::vector::pdf(self.doc.clone(), &opts).map(|bytes| (bytes, name("pdf"))).map_err(|e| e.to_string())
+            }
             f @ (ExportFormat::Png | ExportFormat::Jpg) => {
                 let format = if f == ExportFormat::Png { sheet_render::ImageFormat::Png } else { sheet_render::ImageFormat::Jpeg };
                 let opts = sheet_render::CaptureOptions { root: root.as_deref(), width: 1440.0, pixel_ratio: self.export_scale, format, images: &self.images };
@@ -906,35 +1038,123 @@ impl Editor {
         }
     }
 
+    /// The selected layer's export presets, or why they could not be read.
+    pub fn export_presets(&self) -> Result<Vec<ExportPreset>, String> {
+        let Some(id) = self.selected.as_deref() else { return Ok(Vec::new()) };
+        let value = self.doc.element(id).and_then(|e| e.attributes.get(export_presets::ATTRIBUTE));
+        export_presets::parse(value.map(String::as_str))
+    }
+
+    /// Replaces the selected layer's export presets as one undoable edit.
+    pub fn set_export_presets(&mut self, db: &Db, presets: &[ExportPreset], label: &str) {
+        let Some(id) = self.selected.clone() else { return };
+        if self.doc.element(&id).is_none() {
+            self.status = Some("Only elements can carry export settings. Select the text's parent box instead.".into());
+            return;
+        }
+        if let Err(error) = export_presets::validate(presets) {
+            self.status = Some(error);
+            return;
+        }
+        let attributes = BTreeMap::from([(export_presets::ATTRIBUTE.to_owned(), export_presets::serialize(presets))]);
+        let op = Operation::NodePatch { id, patch: NodePatch::Element { tag: None, attributes, styles: BTreeMap::new() } };
+        self.transact(db, Transaction::new(label, vec![op]));
+    }
+
+    /// Changes one preset of the selected layer; `edit` gets a copy to change.
+    pub fn edit_export_preset(&mut self, db: &Db, index: Option<usize>, label: &str, edit: impl FnOnce(&mut Vec<ExportPreset>, Option<usize>)) {
+        match self.export_presets() {
+            Ok(mut presets) => {
+                edit(&mut presets, index);
+                self.set_export_presets(db, &presets, label);
+            }
+            Err(e) => self.status = Some(e),
+        }
+    }
+
+    /// The file name a layer's presets start from: its layer name as a slug.
+    pub fn layer_file_base(&self, id: &str) -> String {
+        slug(&self.doc.layer_name(id))
+    }
+
+    /// Every file the selected layer's presets make, as (file name, bytes).
+    pub fn export_layer_files(&self) -> Result<Vec<(String, Vec<u8>)>, String> {
+        let Some(id) = self.selected.as_deref() else { return Err("Select a layer to export.".into()) };
+        let presets = self.export_presets()?;
+        if presets.is_empty() {
+            return Err("This layer has no export presets. Add one with + in the Export section.".into());
+        }
+        let base = self.layer_file_base(id);
+        let dupes = export_presets::duplicate_names(&presets, &base);
+        if !dupes.is_empty() {
+            return Err(format!("Two presets would both write {}. Give one a different suffix.", dupes.join(", ")));
+        }
+        presets.iter().map(|p| {
+            let format = if p.format == PresetFormat::Png || p.format == PresetFormat::Svg { sheet_render::ImageFormat::Png } else { sheet_render::ImageFormat::Jpeg };
+            let opts = sheet_render::CaptureOptions { root: Some(id), width: 1440.0, pixel_ratio: f32::from(p.scale.get()), format, images: &self.images };
+            let bytes = match p.format {
+                PresetFormat::Png | PresetFormat::Jpg => sheet_render::capture(self.doc.clone(), &opts).map(|c| c.bytes),
+                PresetFormat::Svg => sheet_render::vector::svg(self.doc.clone(), &opts).map(|v| v.svg.into_bytes()),
+                PresetFormat::Pdf => sheet_render::vector::pdf(self.doc.clone(), &opts),
+            };
+            bytes.map(|b| (p.file_name(&base), b)).map_err(|e| format!("{} failed ({e})", p.file_name(&base)))
+        }).collect()
+    }
+
     pub fn refresh_assets(&mut self, db: &Db) {
-        match db.assets() {
-            Ok(list) => self.assets = list.into_iter().map(|(id, name, _, size)| AssetItem { id, name, size }).collect(),
+        let scope = if self.global_assets { sheet_db::AssetScope::All } else { sheet_db::AssetScope::Design(&self.design.id) };
+        match db.assets(scope) {
+            Ok(list) => self.assets = list.into_iter().map(|(id, name, media_type, size)| AssetItem { id, name, size, media_type }).collect(),
             Err(e) => self.status = Some(e.to_string()),
         }
     }
 
-    /// Uploads image files as assets. A file that is not an image or is too large is skipped
-    /// and named in the status line; the others still upload.
+    /// Adds files to the asset library and places 3D files on the canvas.
     pub fn upload_assets(&mut self, db: &Db, paths: &[std::path::PathBuf]) {
         let mut problems = Vec::new();
         for path in paths {
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
-            let media = match path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).as_deref() {
-                Some("png") => "image/png",
-                Some("jpg" | "jpeg") => "image/jpeg",
-                Some("gif") => "image/gif",
-                Some("webp") => "image/webp",
-                _ => {
-                    problems.push(format!("{name} is not a PNG, JPG, GIF or WebP image"));
-                    continue;
-                }
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Asset".into());
+            let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            let media = match ext.as_str() {
+                "png" => "image/png",
+                "jpg" | "jpeg" => "image/jpeg",
+                "gif" => "image/gif",
+                "webp" => "image/webp",
+                ext => match sheet_3d::Kind::media_type(ext) {
+                    Some(media) => media,
+                    None => {
+                        problems.push(format!("{name} has an unsupported file type"));
+                        continue;
+                    }
+                },
             };
-            match std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| db.create_asset(&name, media, &bytes).map_err(|e| e.to_string())) {
+            let kind = sheet_3d::Kind::from_media(media);
+            let result = (|| -> Result<AssetItem, String> {
+                use std::io::Read;
+                let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+                if file.metadata().map_err(|e| e.to_string())?.len() > Db::MAX_ASSET_BYTES as u64 {
+                    return Err(format!("{name} exceeds the 1 GiB file limit"));
+                }
+                let mut bytes = Vec::new();
+                file.take(Db::MAX_ASSET_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                if bytes.len() > Db::MAX_ASSET_BYTES {
+                    return Err(format!("{name} exceeds the 1 GiB file limit"));
+                }
+                if let Some(kind) = kind {
+                    sheet_3d::Scene::read(kind, &bytes)?;
+                }
+                let id = db.create_asset(Some(&self.design.id), &name, media, &bytes).map_err(|e| e.to_string())?;
+                Ok(AssetItem { id, name: name.clone(), size: bytes.len() as i64, media_type: media.into() })
+            })();
+            match result {
+                Ok(item) if kind.is_some() => self.insert_asset(db, &item),
                 Ok(_) => {}
                 Err(e) => problems.push(e),
             }
         }
-        self.status = if problems.is_empty() { None } else { Some(format!("Some files were not uploaded: {}.", problems.join("; "))) };
+        if !problems.is_empty() {
+            self.status = Some(problems.join(" · "));
+        }
         self.refresh_assets(db);
     }
 
@@ -950,17 +1170,62 @@ impl Editor {
     pub fn insert_asset(&mut self, db: &Db, asset: &AssetItem) {
         let (parent, x, y) = self.place_insert(240.0, 160.0);
         let mut attributes = BTreeMap::new();
-        attributes.insert("src".to_owned(), asset.src());
-        attributes.insert("alt".to_owned(), asset.name.clone());
+        let kind = sheet_3d::Kind::from_media(&asset.media_type);
+        if kind.is_none() {
+            attributes.insert("src".to_owned(), asset.src());
+            attributes.insert("alt".to_owned(), asset.name.clone());
+        } else {
+            attributes.insert("data-name".into(), asset.name.clone());
+        }
         let mut styles = BTreeMap::new();
         for (k, v) in [("position", "absolute".to_owned()), ("left", fmt_px(x as f32)), ("top", fmt_px(y as f32)), ("width", "240px".to_owned()), ("height", "160px".to_owned()), ("object-fit", "cover".to_owned())] {
             styles.insert(k.to_owned(), v);
         }
         let id = sheet_model::new_id("element");
-        let node = Node::Element(sheet_model::ElementNode { id: id.clone(), parent_id: parent.clone(), order: self.doc.next_order(parent.as_deref()), namespace: sheet_model::Namespace::Html, tag: "img".into(), attributes, styles });
-        self.transact(db, Transaction::new("Insert image", vec![Operation::NodeInsert { node }]));
+        let mut element = sheet_model::ElementNode { id: id.clone(), parent_id: parent.clone(), order: self.doc.next_order(parent.as_deref()), namespace: sheet_model::Namespace::Html, tag: if kind.is_some() { "div" } else { "img" }.into(), attributes, styles };
+        if let Some(kind) = kind {
+            sheet_3d::Asset { id: asset.id.clone(), kind, params: Default::default() }.write(&mut element);
+        }
+        self.transact(db, Transaction::new(if kind.is_some() { "Insert 3D asset" } else { "Insert image" }, vec![Operation::NodeInsert { node: Node::Element(element) }]));
         self.select(Some(id));
         self.set_left(LeftTab::Layers);
+    }
+
+    pub fn edit_scene(&mut self, db: &Db, id: &str, edit: impl FnOnce(&mut sheet_3d::Params)) {
+        let Some(asset) = sheet_3d::Asset::of(self.doc.nodes.get(id)) else { return };
+        let mut params = asset.params.clone();
+        edit(&mut params);
+        let params = params.bound();
+        if params == asset.params {
+            return;
+        }
+        let Ok(value) = serde_json::to_string(&params) else { return };
+        let mut attributes = BTreeMap::from([(sheet_3d::PARAMS.into(), Some(value))]);
+        let operation = if let Some(binding) = self.doc.bound_index().remove(id) {
+            use sheet_model::Override;
+            let Some(instance) = self.doc.instances.get(&binding.instance) else { return };
+            let properties = match instance.overrides.get(id) {
+                Some(Override::Attributes { attributes: existing, properties }) => {
+                    attributes.extend(existing.iter().filter(|(key, _)| key.as_str() != sheet_3d::PARAMS)
+                        .map(|(key, value)| (key.clone(), value.clone())));
+                    properties.clone()
+                }
+                Some(Override::CustomProperties { properties }) => properties.clone(),
+                None => BTreeMap::new(),
+                Some(_) => {
+                    self.status = Some("This component layer has an incompatible override. Detach the instance to edit the scene.".into());
+                    return;
+                }
+            };
+            Operation::InstanceSetOverride {
+                instance_id: binding.instance,
+                id: id.into(),
+                value: Override::Attributes { attributes, properties },
+            }
+        } else {
+            Operation::NodePatch { id: id.into(), patch: NodePatch::Element { tag: None, attributes, styles: BTreeMap::new() } }
+        };
+        self.transact(db, Transaction::new("Edit 3D scene", vec![operation]));
     }
 
     /// A shader from the gallery: top level and free-positioned, placed like a frame.
@@ -1029,9 +1294,21 @@ impl Editor {
     }
 
     /// Folds or unfolds a layer in the layers panel, and remembers it for the next open.
-    pub fn toggle_collapsed(&mut self, db: &Db, id: &str) {
-        if !self.collapsed.remove(id) {
+    pub fn toggle_collapsed(&mut self, db: &Db, id: &str, recursive: bool) {
+        let opening = self.collapsed.remove(id);
+        if !opening {
             self.collapsed.insert(id.to_owned());
+        } else if recursive {
+            let mut descendants = self.index.children(id).to_vec();
+            while let Some(child) = descendants.pop() {
+                self.collapsed.remove(&child);
+                descendants.extend_from_slice(self.index.children(&child));
+            }
+        } else {
+            self.collapsed.extend(self.index.children(id).iter().filter(|child| {
+                self.index.children(child).iter().any(|id| self.doc.element(id).is_some())
+                    || self.index.children(child).len() > 1
+            }).cloned());
         }
         self.rows = Rc::new(self.layer_rows());
         self.rows_gen += 1;
@@ -1051,6 +1328,46 @@ impl Editor {
                 self.rows_gen += 1;
             }
             Err(e) => self.status = Some(format!("The folded layers could not be read ({e}); every layer starts open.")),
+        }
+    }
+
+    /// Restores the camera each page had when this design was last open, so it reopens where
+    /// the person left it instead of zoomed to fit.
+    pub fn load_cameras(&mut self, db: &Db) {
+        match db.page_cameras(&self.design.id) {
+            Ok(cams) => {
+                for (page, pan, zoom) in cams {
+                    if page.as_ref().is_none_or(|id| self.doc.nodes.contains_key(id)) {
+                        self.page_cameras.insert(page, (pan, zoom.clamp(MIN_ZOOM, MAX_ZOOM)));
+                    }
+                }
+            }
+            Err(e) => self.status = Some(format!("The saved camera could not be read ({e}); the canvas zooms to fit instead.")),
+        }
+    }
+
+    /// Writes every page's camera (the one on screen included), so the design reopens where
+    /// the person left it next launch.
+    pub fn save_cameras(&mut self, db: &Db) {
+        if let Some((page, pan, zoom)) = self.editing_camera() {
+            self.page_cameras.insert(page, (pan, zoom));
+        }
+        for (page, (pan, zoom)) in &self.page_cameras {
+            if let Err(e) = db.set_page_camera(&self.design.id, page.as_deref(), *pan, *zoom) {
+                self.status = Some(format!("The camera could not be remembered ({e}); the design opens zoomed to fit next time."));
+                return;
+            }
+        }
+    }
+
+    /// The first camera for the page on screen: the one saved for it, else zoom to fit.
+    pub fn fit_or_restore(&mut self) {
+        match self.page_cameras.get(&self.page).copied() {
+            Some((pan, zoom)) => {
+                self.set_camera(pan, zoom);
+                self.fitted = true;
+            }
+            None => self.fit(),
         }
     }
 
@@ -1099,6 +1416,25 @@ impl Editor {
     }
 
     pub fn set_page(&mut self, page: PageId) {
+        self.stop_prototype();
+        if self.page == page {
+            return;
+        }
+        if self.fitted {
+            self.page_cameras.insert(self.page.clone(), (self.pan, self.zoom));
+        }
+        self.set_play_page(page);
+        if let Some(&(pan, zoom)) = self.page_cameras.get(&self.page) {
+            self.set_camera(pan, zoom);
+            self.fitted = true;
+        }
+    }
+
+    pub(crate) fn set_play_page(&mut self, page: PageId) {
+        if self.page != page {
+            self.comment_ui.clear_draft();
+            self.comment_draft = TextEdit::new("");
+        }
         self.page = page;
         self.selected = None;
         self.sync_stage_fields();
@@ -1133,7 +1469,12 @@ impl Editor {
         if vw <= 0.0 || vh <= 0.0 {
             return;
         }
-        let bounds = sheet_render::content_bounds(&self.layout).unwrap_or([0.0, 0.0, self.layout.size.0, self.layout.size.1]);
+        let open_page_content = self.page.as_ref()
+            .filter(|_| !self.doc.is_bounded_page(&self.page))
+            .and_then(|page| self.layout.by_node.get(page).copied())
+            .and_then(|root| sheet_render::paint::content_bounds_in(&self.layout, root));
+        let bounds = open_page_content.or_else(|| sheet_render::content_bounds(&self.layout))
+            .unwrap_or([0.0, 0.0, self.layout.size.0, self.layout.size.1]);
         let margin = 64.0;
         let zoom = ((vw - margin * 2.0) / bounds[2].max(1.0)).min((vh - margin * 2.0) / bounds[3].max(1.0)).clamp(MIN_ZOOM, 1.0);
         let pan = [(vw - bounds[2] * zoom) / 2.0 - bounds[0] * zoom, (vh - bounds[3] * zoom) / 2.0 - bounds[1] * zoom];
@@ -1142,7 +1483,8 @@ impl Editor {
     }
 
     pub fn displayed_rect(&self, id: &str) -> Option<[f32; 4]> {
-        let Some((_, styled, layout)) = &self.motion_frame else {
+        let preview = self.prototype.as_ref().and_then(|play| play.render.as_ref()).or(self.motion_frame.as_ref());
+        let Some((_, styled, layout)) = preview else {
             return self.layout.by_node.get(id).map(|&i| self.layout.boxes[i].rect);
         };
         let [x, y, w, h] = layout.boxes[*layout.by_node.get(id)?].rect;
@@ -1168,6 +1510,12 @@ impl Editor {
 
     /// The topmost document node drawn at page point `p`.
     pub fn hit(&self, p: [f32; 2]) -> Option<NodeId> {
+        let preview = self.motion_frame.as_ref();
+        let (styled, layout) = preview.map_or((&self.styled, &self.layout), |(_, styled, layout)| (styled, layout));
+        Self::hit_layout(styled, layout, 0, p, preview.is_some())
+    }
+
+    pub(crate) fn hit_layout(styled: &StyledTree, layout: &Layout, root: usize, p: [f32; 2], preview: bool) -> Option<NodeId> {
         fn walk(l: &Layout, st: &StyledTree, i: usize, p: [f32; 2], preview: bool) -> Option<usize> {
             let b = &l.boxes[i];
             let [x, y, w, h] = b.rect;
@@ -1190,9 +1538,7 @@ impl Editor {
                 .find_map(|child| walk(l, st, child, p, preview))
                 .or_else(|| (inside && !b.anonymous && i != 0).then_some(i))
         }
-        let preview = self.motion_frame.as_ref();
-        let (styled, layout) = preview.map_or((&self.styled, &self.layout), |(_, styled, layout)| (styled, layout));
-        let b = &layout.boxes[walk(layout, styled, 0, p, preview.is_some())?];
+        let b = &layout.boxes[walk(layout, styled, root, p, preview)?];
         styled.nodes[b.styled].node_id().map(str::to_owned)
     }
 
@@ -1385,10 +1731,6 @@ impl Editor {
     pub fn select(&mut self, id: Option<NodeId>) {
         let id = id.map(|id| self.selection_target(&id).to_owned());
         if self.selected != id {
-            // The inspector follows the selection; Comments, History and Export stay put.
-            if self.right == RightTab::Design {
-                self.right_open = id.is_some();
-            }
             self.selected = id;
             self.sync_fields();
             self.sync_selection_vars();
@@ -1710,8 +2052,11 @@ impl Editor {
 
     fn clear_motion_frame(&mut self) {
         self.motion_sample = None;
-        if self.motion_frame.take().is_some() && self.motion_root.is_none() {
-            self.canvas_gen += 1;
+        if self.motion_frame.take().is_some() {
+            if self.motion_root.is_none() {
+                self.canvas_gen += 1;
+            }
+            self.sync_preview_scenes();
         }
         self.motion_root = None;
     }
@@ -1767,6 +2112,7 @@ impl Editor {
         };
         self.motion_sample = Some(styles);
         self.motion_frame = Some((doc, Rc::new(styled), Rc::new(layout)));
+        self.sync_preview_scenes();
         true
     }
 
@@ -1844,13 +2190,7 @@ impl Editor {
             };
             match applied {
                 Ok(sheet_db::Applied::Applied { revision, document, inverse, .. }) => {
-                    match &mut self.branch {
-                        Some(b) => b.revision = revision,
-                        None => self.design.revision = revision,
-                    }
-                    self.doc = Rc::new(document);
-                    self.status = None;
-                    self.relayout();
+                    self.accept_commit(db, revision, document);
                     return Some(inverse);
                 }
                 Ok(sheet_db::Applied::Duplicate { .. }) => {
@@ -1859,6 +2199,11 @@ impl Editor {
                 }
                 Ok(sheet_db::Applied::Stale { .. }) => {
                     self.reload(db);
+                    // Deletion plans depend on the old tree, and undo can generate one too.
+                    if tx.operations.iter().any(|op| matches!(op, Operation::NodeDelete { .. })) {
+                        self.status = Some("The design changed before this deletion was saved. Review the updated layers and try again.".into());
+                        return None;
+                    }
                 }
                 Err(e) => {
                     self.status = Some(say(&e));
@@ -1872,12 +2217,35 @@ impl Editor {
 
     pub fn transact(&mut self, db: &Db, tx: Transaction) {
         if let Some(inverse) = self.commit(db, &tx) {
-            self.undo.push(inverse);
-            if self.undo.len() > 200 {
-                self.undo.remove(0);
-            }
-            self.redo.clear();
+            self.record_undo(inverse);
         }
+    }
+
+    pub(crate) fn accept_commit(&mut self, db: &Db, revision: i64, document: Document) {
+        match &mut self.branch {
+            Some(branch) => branch.revision = revision,
+            None => self.design.revision = revision,
+        }
+        self.status = None;
+        self.accept_document(document);
+        self.remember_comment_positions(db);
+    }
+
+    fn accept_document(&mut self, document: Document) {
+        self.doc = Rc::new(document);
+        if self.page.as_ref().is_some_and(|id| !self.doc.is_page_node(id)) {
+            self.set_play_page(None);
+        } else {
+            self.relayout();
+        }
+    }
+
+    pub(crate) fn record_undo(&mut self, inverse: Transaction) {
+        self.undo.push(inverse);
+        if self.undo.len() > 200 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
     }
 
     fn replay(&mut self, db: &Db, undo: bool) {
@@ -1909,13 +2277,7 @@ impl Editor {
                 if let Some(s) = summary {
                     self.design = s;
                 }
-                self.doc = Rc::new(doc);
-                if let Some(p) = &self.page
-                    && !self.doc.nodes.contains_key(p)
-                {
-                    self.page = None;
-                }
-                self.relayout();
+                self.accept_document(doc);
                 true
             }
             Ok(None) => false,
@@ -1933,6 +2295,7 @@ impl Editor {
 
     /// Opens Main (`None`) or a branch for editing. History restarts: undo is per target.
     pub fn switch_branch(&mut self, db: &Db, id: Option<&str>) {
+        self.stop_prototype();
         let loaded = match id {
             Some(id) => db.draft(&self.design.id, id).map(|(d, _, doc)| (Some(d), doc)),
             None => db.get(&self.design.id).map(|rec| {
@@ -1965,7 +2328,7 @@ impl Editor {
 
     /// A new branch of what is open: of Main, or of the open branch (with its work so far).
     pub fn create_branch(&mut self, db: &Db) {
-        let name = format!("Branch {}", self.branches.len() + 1);
+        let name = format!("Draft {}", self.branches.len() + 1);
         let from = self.branch.as_ref().map(|b| b.id.clone());
         match db.create_draft_from(&self.design.id, &name, from.as_deref()) {
             Ok(d) => self.switch_branch(db, Some(&d.id)),
@@ -2097,6 +2460,7 @@ impl Editor {
                     Node::Element(e) => {
                         e.id = new_id;
                         e.parent_id = parent;
+                        sheet_model::interactions::remap_element(e, |target| fresh.get(target).cloned());
                         if e.id == fresh[&id] {
                             // The template root sits off the page; a position belongs to instances.
                             for k in ["position", "left", "top"] {
@@ -2194,6 +2558,7 @@ impl Editor {
             match &mut node {
                 Node::Element(e) => {
                     e.id = fresh[n].clone();
+                    sheet_model::interactions::remap_element(e, |target| fresh.get(target).cloned());
                     if !is_root {
                         e.parent_id = e.parent_id.as_ref().map(|p| fresh.get(p).cloned().unwrap_or_else(|| p.clone()));
                     }
@@ -2879,6 +3244,7 @@ impl Editor {
             match &mut n {
                 Node::Element(e) => {
                     e.id = fresh[e.id.as_str()].clone();
+                    sheet_model::interactions::remap_element(e, |target| fresh.get(target).cloned());
                     e.parent_id = new_parent;
                     if is_root {
                         e.order = order;
@@ -2952,6 +3318,16 @@ impl Editor {
 
     /// Wraps the selection in a group: a plain box in its place, keeping where it sits.
     pub fn group(&mut self, db: &Db) {
+        self.wrap_selection(db, "Group", &[]);
+    }
+
+    /// Object > Frame Selection: like Group, but the wrapper is named Frame and clips its content.
+    pub fn frame_selection(&mut self, db: &Db) {
+        self.wrap_selection(db, "Frame", &[("overflow", "hidden")]);
+    }
+
+    /// Wraps the selection in a new box that takes its place, named `name`, with `extra` styles.
+    fn wrap_selection(&mut self, db: &Db, name: &str, extra: &[(&str, &str)]) {
         let Some(id) = self.selected.clone() else { return };
         if !self.editable(&id) {
             return;
@@ -2960,27 +3336,52 @@ impl Editor {
         let gid = sheet_model::new_id("element");
         let mut gstyles = BTreeMap::new();
         let mut ops = Vec::new();
-        if let Node::Element(e) = &node
-            && matches!(e.styles.get("position").map(String::as_str), Some("absolute"))
+        if let Some(&i) = self.styled.by_id.get(&id)
+            && let Some(&b) = self.layout.by_node.get(&id)
+            && matches!(self.styled.nodes[i].style.position, sheet_css::style::Position::Absolute | sheet_css::style::Position::Fixed)
         {
-            // The group takes the box's place on the page; the box sits at its origin.
-            for k in ["position", "left", "top", "width", "height"] {
-                if let Some(v) = e.styles.get(k) {
-                    gstyles.insert(k.to_owned(), v.clone());
-                }
-            }
-            let mut zero = BTreeMap::new();
-            zero.insert("left".to_owned(), Some("0px".to_owned()));
-            zero.insert("top".to_owned(), Some("0px".to_owned()));
-            ops.push(Operation::NodePatch { id: id.clone(), patch: NodePatch::Element { tag: None, attributes: BTreeMap::new(), styles: zero } });
+            let [x, y, width, height] = self.layout.boxes[b].rect;
+            let fixed = self.styled.nodes[i].style.position == sheet_css::style::Position::Fixed;
+            let [left, top, ..] = if fixed {
+                [0.0; 4]
+            } else {
+                self.containing_box(&id).or_else(|| self.page.as_ref()
+                    .and_then(|page| self.layout.by_node.get(page).map(|&i| self.layout.boxes[i].rect)))
+                    .unwrap_or([0.0; 4])
+            };
+            gstyles.extend([
+                ("position".into(), if fixed { "fixed" } else { "absolute" }.into()),
+                ("left".into(), fmt_px(x - left)),
+                ("top".into(), fmt_px(y - top)),
+                ("width".into(), fmt_px(width)),
+                ("height".into(), fmt_px(height)),
+                ("box-sizing".into(), "border-box".into()),
+            ]);
+            let child = [
+                ("position", "absolute".into()), ("left", "0px".into()), ("top", "0px".into()),
+                ("right", "auto".into()), ("bottom", "auto".into()), ("margin", "0px".into()),
+                ("box-sizing", "border-box".into()), ("width", fmt_px(width)), ("height", fmt_px(height)),
+            ];
+            let styles = child.into_iter().map(|(key, value)| (key.to_owned(), Some(value))).collect();
+            ops.push(Operation::NodePatch { id: id.clone(), patch: NodePatch::Element { tag: None, attributes: BTreeMap::new(), styles } });
+        }
+        for (k, v) in extra {
+            gstyles.insert((*k).to_owned(), (*v).to_owned());
         }
         let mut attrs = BTreeMap::new();
-        attrs.insert(sheet_model::NAME_ATTRIBUTE.to_owned(), "Group".to_owned());
+        attrs.insert(sheet_model::NAME_ATTRIBUTE.to_owned(), name.to_owned());
         let group = Node::Element(sheet_model::ElementNode { id: gid.clone(), parent_id: node.parent_id().map(str::to_owned), order: node.order(), namespace: sheet_model::Namespace::Html, tag: "div".into(), attributes: attrs, styles: gstyles });
         ops.insert(0, Operation::NodeInsert { node: group });
         ops.push(Operation::NodeMove { id: id.clone(), parent_id: Some(gid.clone()), order: 1024.0 });
-        self.transact(db, Transaction::new("Group", ops));
+        self.transact(db, Transaction::new(name, ops));
         self.select(Some(gid));
+    }
+
+    /// View > Hide UI: closes both side panels, or opens both when either is closed.
+    pub fn toggle_ui(&mut self) {
+        let show = !(self.left_open && self.right_open);
+        self.left_open = show;
+        self.right_open = show;
     }
 
     /// Moves a group's children into its place and removes the group.
@@ -3296,10 +3697,31 @@ impl Editor {
         }
     }
 
+    /// Deletes `page` and its layers, undoably. The last page stays.
+    pub fn delete_page(&mut self, db: &Db, page: &PageId) {
+        let Some(ops) = self.doc.plan_page_delete(page) else {
+            self.status = Some("A design needs at least one page. Add another page before deleting this one.".into());
+            return;
+        };
+        let current = self.page.clone();
+        let tx = Transaction::new("Delete page", ops);
+        let Some(inverse) = self.commit(db, &tx) else { return };
+        self.record_undo(inverse);
+        if self.page_edit.as_ref().is_some_and(|(editing, _)| editing == page) {
+            self.page_edit = None;
+        }
+        if current != self.page || (current.is_none() && page.is_none()) {
+            self.page_cameras.remove(&current);
+            self.page_cameras.remove(&None);
+            self.fitted = false;
+        }
+    }
+
     pub fn rename_page(&mut self, db: &Db) {
         let Some((page, edit)) = self.page_edit.take() else { return };
         let name = edit.text.trim().to_owned();
-        if name.is_empty() {
+        let unchanged = self.doc.pages().iter().any(|p| p.id == page && p.name == name);
+        if name.is_empty() || unchanged {
             return;
         }
         let op = match &page {
@@ -3419,6 +3841,14 @@ impl Editor {
         }
         self.select(Some(id.clone()));
         Some(id)
+    }
+
+    pub fn add_glass(&mut self, db: &Db) {
+        let Some(css) = sheet_model::glass::preset("regular") else { return };
+        let extra: Vec<_> = css.iter().map(|(key, value)| (key.as_str(), value.clone())).collect();
+        let [x, y] = self.to_page([self.viewport[2] * 0.5, self.viewport[3] * 0.5]);
+        self.insert_drawn(db, Drawn::html([x - 80.0, y - 50.0, 160.0, 100.0], "Glass", &extra, "Add glass"));
+        self.tool = Tool::Select;
     }
 
     /// The rectangle tool: a grey box over `rect` in page points; a click (a box under 2
@@ -4432,13 +4862,71 @@ mod tests {
         let (db, mut ed) = editor();
         ed.add_frame(&db, 200.0, 100.0, "Card");
         let frame = ed.selected.clone().unwrap_or_default();
-        ed.toggle_collapsed(&db, &frame);
+        ed.toggle_collapsed(&db, &frame, false);
         let Ok(rec) = db.get(&ed.design.id) else { panic!("get") };
         let mut again = Editor::open(rec.summary, rec.document, sheet_shaders::Player::spawn(), sheet_render::Images::default());
         again.load_collapsed(&db);
         assert!(again.collapsed.contains(&frame));
-        again.toggle_collapsed(&db, &frame);
+        again.toggle_collapsed(&db, &frame, false);
         assert_eq!(db.collapsed_layers(&ed.design.id).ok(), Some(Vec::new()));
+    }
+
+    #[test]
+    fn the_camera_reopens_where_it_was_left() {
+        let (db, mut ed) = editor();
+        ed.viewport = [0.0, 0.0, 800.0, 600.0];
+        ed.add_frame(&db, 200.0, 100.0, "Card");
+        ed.fit();
+        ed.set_camera([120.0, -40.0], 2.0);
+        ed.save_cameras(&db);
+        let Ok(rec) = db.get(&ed.design.id) else { panic!("get") };
+        let mut again = Editor::open(rec.summary, rec.document, sheet_shaders::Player::spawn(), sheet_render::Images::default());
+        again.viewport = [0.0, 0.0, 800.0, 600.0];
+        again.load_cameras(&db);
+        again.fit_or_restore();
+        assert_eq!((again.pan, again.zoom), ([120.0, -40.0], 2.0), "{:?}", again.status);
+        assert!(again.fitted);
+    }
+
+    #[test]
+    fn frame_selection_wraps_and_clips_and_ui_toggles() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 40.0, 20.0, "Card");
+        let card = ed.selected.clone().unwrap_or_default();
+        ed.frame_selection(&db);
+        let frame = ed.selected.clone().unwrap_or_default();
+        assert_ne!(frame, card);
+        assert_eq!(ed.doc.nodes.get(&card).and_then(Node::parent_id), Some(frame.as_str()));
+        assert_eq!(ed.doc.layer_name(&frame), "Frame");
+        assert_eq!(ed.doc.element(&frame).and_then(|e| e.styles.get("overflow")).map(String::as_str), Some("hidden"));
+        ed.toggle_ui();
+        assert!(!ed.left_open && !ed.right_open);
+        ed.left_open = true;
+        ed.toggle_ui();
+        assert!(ed.left_open && ed.right_open, "a half-hidden UI shows in full");
+        assert_eq!(crate::editor_view::ruler_step(1.0), 50.0);
+        assert_eq!(crate::editor_view::ruler_step(16.0), 5.0);
+    }
+
+    #[test]
+    fn layer_export_presets_save_undo_and_make_files() {
+        use sheet_model::export_presets::{ExportPreset, PresetFormat};
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 40.0, 20.0, "Card");
+        assert!(ed.export_layer_files().is_err(), "no presets yet");
+        ed.edit_export_preset(&db, None, "Add", |p, _| p.push(ExportPreset::after(None)));
+        ed.edit_export_preset(&db, None, "Add", |p, _| { let last = p.last().cloned(); p.push(ExportPreset::after(last.as_ref())) });
+        ed.edit_export_preset(&db, Some(1), "Format", |p, i| if let Some(p) = i.and_then(|i| p.get_mut(i)) { p.format = PresetFormat::Svg });
+        let Ok(presets) = ed.export_presets() else { panic!("{:?}", ed.status) };
+        assert_eq!(presets.iter().map(ExportPreset::label).collect::<Vec<_>>(), ["1× PNG", "2× SVG"]);
+        let Ok(files) = ed.export_layer_files() else { panic!("export") };
+        let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["card.png", "card@2x.svg"]);
+        assert!(files[0].1.starts_with(b"\x89PNG"));
+        assert!(std::str::from_utf8(&files[1].1).is_ok_and(|s| s.contains("<svg")));
+        ed.undo(&db);
+        assert_eq!(ed.export_presets().map(|p| p.len()), Ok(2));
+        assert_eq!(ed.export_presets().map(|p| p[1].format), Ok(PresetFormat::Png), "undo restores the format");
     }
 
     #[test]
@@ -4764,6 +5252,29 @@ mod tests {
     }
 
     #[test]
+    fn motion_camera_keyframes_update_the_3d_player_without_saving() {
+        let (db, mut ed) = editor();
+        ed.viewport = [0.0, 0.0, 640.0, 480.0];
+        assert!(ed.paste_code(&db, r#"<style>
+          .view{--3d-base:10;--3d-orbit-x:var(--3d-base);animation:orbit 1s linear}
+          @keyframes orbit{to{--3d-orbit-x:90;--3d-distance:5.5}}
+        </style><div class="view" data-3d="model" data-3d-src="asset:fixture"
+          style="position:absolute;width:120px;height:100px"></div>"#, false));
+        let before = ed.revision();
+        let camera = |ed: &Editor| ed.shader_plan.as_ref().expect("surface jobs").3[0].0.camera;
+        assert_eq!(camera(&ed).orbit[0], 10.0);
+        ed.play_motion(0.0);
+        assert!(ed.step_motion(0.5));
+        assert_eq!(camera(&ed).orbit[0], 50.0);
+        assert_eq!(camera(&ed).distance, 4.5);
+        ed.stop_motion();
+        assert_eq!(camera(&ed).orbit[0], 10.0);
+        assert_eq!(ed.revision(), before);
+        ed.set_camera([-2000.0, -2000.0], 1.0);
+        assert!(ed.shader_plan.as_ref().expect("offscreen plan").3.is_empty());
+    }
+
+    #[test]
     fn a_preset_skips_unrelated_suffixes_and_reuses_its_own_keyframes() {
         let (db, mut ed) = editor();
         assert!(ed.paste_code(&db, r#"<style>@media(min-width:2000px){@keyframes fade-in{from{opacity:.7}to{opacity:.8}}}@keyframes fade-in-2{from{width:20px}to{width:80px}}</style><div></div>"#, false));
@@ -4921,13 +5432,13 @@ mod tests {
     }
 
     #[test]
-    fn the_inspector_follows_the_selection() {
+    fn the_inspector_stays_open_without_a_selection() {
         let (db, mut ed) = editor();
-        assert!(!ed.right_open);
+        assert!(ed.right_open);
         ed.add_frame(&db, 100.0, 100.0, "F");
         assert!(ed.right_open);
         ed.select(None);
-        assert!(!ed.right_open);
+        assert!(ed.right_open);
         ed.set_right(&db, RightTab::Comments);
         assert!(ed.right_open, "Comments opens the panel");
     }

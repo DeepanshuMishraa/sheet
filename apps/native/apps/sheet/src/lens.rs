@@ -8,10 +8,10 @@
 //! which grey that shade is. Other platforms never mount a slot and keep their flat chrome.
 
 use rune::compose::{Compositor, DeviceKey, Frame};
-use rune::render::{EffectPhase, EffectSite, KIND_EFFECT};
 use rune::wgpu;
 use rune::{El, effect};
-use rune_fx::{Fx, FxFrame, FxLayer, FxOptions, FxRenderer, FxSlot, LensParams, Shape, rgb};
+use rune_fx::{LensParams, rgb};
+use sheet_render::glass::{Compositing, GlassPass};
 
 use crate::App;
 
@@ -68,11 +68,11 @@ pub fn glass_layer(g: Glass, radius: f32) -> El {
 /// dirty glass. The body leans toward its shade through `veil` only, and the bevel bends
 /// shallowly so it never drags the shadow around the element into the rim. Smoked glass gets
 /// a quieter rim: a bright one on a dark body reads as a white outline, not light on glass.
-fn lens(d: [f32; 4], shape: Shape) -> FxLayer {
+fn lens(d: [f32; 4]) -> LensParams {
     let shade = d[2].clamp(0.0, 1.0);
     let g = (shade * 255.0).round() as u32;
     let rim = if shade > 0.5 { 1.4 } else { 0.55 };
-    Fx::lens(LensParams {
+    LensParams {
         bevel: d[3].max(2.0),
         depth: d[3].max(2.0) * 0.5,
         dispersion: 0.06,
@@ -84,20 +84,14 @@ fn lens(d: [f32; 4], shape: Shape) -> FxLayer {
         tint_amount: 0.0,
         veil: d[1].clamp(0.0, 1.0),
         ..Default::default()
-    })
-    .on(shape)
+    }
 }
 
-struct Cache {
-    device_key: DeviceKey,
-    format: wgpu::TextureFormat,
-    fx: FxRenderer,
-}
-
-/// Draws the frame as Rune would, then a lens at each glass slot.
+/// Draws design glass on every platform and mounts chrome lenses on macOS.
 #[derive(Default)]
 pub struct GlassCompositor {
-    cache: Option<Cache>,
+    key: Option<(DeviceKey, wgpu::TextureFormat)>,
+    pass: GlassPass,
 }
 
 impl Compositor<App> for GlassCompositor {
@@ -106,53 +100,27 @@ impl Compositor<App> for GlassCompositor {
     }
 
     fn release_gpu(&mut self) {
-        self.cache = None;
+        *self = Self::default();
     }
 
-    fn render(&mut self, f: &mut Frame<'_, App>) {
-        let (device, queue, size) = (f.device, f.queue, f.size);
-        let mut at: Vec<u32> = Vec::new();
-        let mut layers: Vec<FxLayer> = Vec::new();
-        let mut placements: Vec<FxSlot> = Vec::new();
-        for (n, i) in f.rt.instances.iter().enumerate() {
-            if i.params[1] != KIND_EFFECT || f.rt.marks.get(n).copied() != Some(LENS) {
-                continue;
-            }
-            let k = i.params[3];
-            if k <= 0.0 {
-                continue;
-            }
-            let [x, y, w, h] = i.rect.map(|v| v / k);
-            let r = i.radii.iter().fold(0.0f32, |a, v| a.max(v.abs())) / k;
-            at.push(n as u32);
-            layers.push(lens(i.uv, Shape::rounded(x, y, w, h, r)));
-            placements.push(FxSlot::default().scale(k).clip(i.clip, i.fade));
+    fn render(&mut self, frame: &mut Frame<'_, App>) {
+        let key = (frame.device_key(), frame.format);
+        if self.key != Some(key) {
+            self.pass = GlassPass::default();
+            self.key = Some(key);
         }
-        let device_key = f.device_key();
-        if self.cache.as_ref().is_none_or(|c| c.device_key != device_key || c.format != f.format) {
-            let mut fx = FxRenderer::new(device, f.format, FxOptions { dither: true });
-            fx.add_format(device, wgpu::TextureFormat::Rgba16Float);
-            self.cache = Some(Cache { device_key, format: f.format, fx });
-        }
-        let clear = f.rt.clear_color();
-        f.ui.prepare(device, queue, &mut f.rt.text.atlas, &f.rt.instances, size);
-        let Some(cache) = self.cache.as_mut() else {
-            f.ui.draw_with(f.encoder, f.target, clear, &mut |_, _| {});
-            return;
-        };
-        let fx = &mut cache.fx;
-        fx.set_srgb_blend(f.srgb_blend());
-        fx.prepare_with_encoder(device, queue, f.encoder, &FxFrame { viewport: [size.0, size.1], scale: 1.0, layers: &layers, backdrop: None, sources: &[] }, &placements);
-        f.ui.draw_with_backdrop(f.encoder, f.target, clear, &mut |phase, s: &EffectSite<'_>| {
-            let Some(k) = at.iter().position(|n| *n == s.index) else { return };
-            match phase {
-                EffectPhase::Backdrop(enc) => {
-                    if let Some(bd) = s.backdrop {
-                        fx.blur_backdrop(device, queue, enc, bd, k);
-                    }
-                }
-                EffectPhase::Draw(pass) => fx.draw_layer_in(pass, s.format, s.origin, k),
-            }
-        });
+        self.pass.draw(
+            Compositing {
+                device: frame.device,
+                queue: frame.queue,
+                encoder: frame.encoder,
+                target: frame.target,
+                size: frame.size,
+                format: frame.format,
+            },
+            frame.ui,
+            frame.rt,
+            |mark, data| (ON && mark == LENS).then(|| lens(data)),
+        );
     }
 }

@@ -42,6 +42,7 @@ pub struct Images {
     /// Moves at each [`Images::sweep`]; a slot not used since is dropped.
     epoch: Arc<AtomicU64>,
     background: bool,
+    embedded_only: bool,
 }
 
 impl Default for Images {
@@ -53,7 +54,16 @@ impl Default for Images {
 impl Images {
     /// `background`: load remote images on a thread instead of inline.
     pub fn new(assets: AssetSource, background: bool) -> Images {
-        Images { slots: Arc::default(), assets, generation: Arc::default(), epoch: Arc::default(), background }
+        Images { slots: Arc::default(), assets, generation: Arc::default(), epoch: Arc::default(), background, embedded_only: false }
+    }
+
+    /// Browser preview captures can read embedded and stored assets through their resolver.
+    pub fn embedded(assets: AssetSource) -> Images {
+        Images { embedded_only: true, ..Images::new(assets, false) }
+    }
+
+    pub fn asset_source(&self) -> AssetSource {
+        self.assets.clone()
     }
 
     /// Runs `f` (laying out what the screen now shows) and then drops every decoded image
@@ -94,7 +104,9 @@ impl Images {
     /// The image `src` names and its natural size in px, starting a load when it is new.
     pub fn get(&self, src: &str) -> Option<(Pixels, (f32, f32))> {
         let src = src.trim();
-        if src.is_empty() {
+        if src.is_empty()
+            || (self.embedded_only && asset_id(src).is_none() && !src.starts_with("data:"))
+        {
             return None;
         }
         {
@@ -214,27 +226,5 @@ fn short(src: &str) -> String {
 
 /// Every local asset id `doc` refers to in attributes, styles and rules.
 pub fn asset_ids_in(doc: &sheet_model::Document) -> Vec<String> {
-    let mut out = std::collections::BTreeSet::new();
-    let mut scan = |v: &str| {
-        for prefix in ["/api/asset/", "asset:"] {
-            for (index, _) in v.match_indices(prefix) {
-                let tail = &v[index + prefix.len()..];
-                let end = tail.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).unwrap_or(tail.len());
-                if end > 0 {
-                    out.insert(tail[..end].to_owned());
-                }
-            }
-        }
-    };
-    for node in doc.nodes.values() {
-        if let sheet_model::Node::Element(e) = node {
-            e.attributes.values().chain(e.styles.values()).for_each(|v| scan(v));
-        }
-    }
-    for sheet in doc.stylesheets.values() {
-        for rule in sheet.rules.values() {
-            rule.declarations.values().for_each(|v| scan(v));
-        }
-    }
-    out.into_iter().collect()
+    sheet_model::assets::references(doc).into_iter().map(str::to_owned).collect()
 }

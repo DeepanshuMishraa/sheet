@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::components::{self, Component, Instance, Override, PropDef, PropValue};
+use crate::interactions::{self, Interaction};
 use crate::{Document, Node, NodeId, PageSize, STAGE_MAIN_KEY, StyleRule, StyleSheet};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -59,6 +60,14 @@ pub enum Operation {
     NodeInsert { node: Node },
     #[serde(rename = "node.patch")]
     NodePatch { id: NodeId, patch: NodePatch },
+    #[serde(rename = "interaction.set")]
+    InteractionSet { id: NodeId, interactions: Vec<Interaction> },
+    #[serde(rename = "interaction.add")]
+    InteractionAdd { id: NodeId, interaction: Interaction },
+    #[serde(rename = "interaction.update")]
+    InteractionUpdate { id: NodeId, interaction: Interaction },
+    #[serde(rename = "interaction.remove", rename_all = "camelCase")]
+    InteractionRemove { id: NodeId, interaction_id: String },
     #[serde(rename = "node.move", rename_all = "camelCase")]
     NodeMove { id: NodeId, parent_id: Option<NodeId>, order: f64 },
     #[serde(rename = "node.delete")]
@@ -155,6 +164,7 @@ pub enum ApplyError {
     MissingPage { id: NodeId },
     BoundToComponent { id: NodeId },
     TooManyNodes,
+    Interaction { reason: String },
     /// A component or instance operation that does not hold (the reason says which).
     Component { reason: String },
 }
@@ -174,7 +184,7 @@ impl std::fmt::Display for ApplyError {
             RuleExists { stylesheet, id } => write!(f, "rule `{id}` already exists in `{stylesheet}`; {kept}"),
             MissingPage { id } => write!(f, "page `{id}` does not exist; {kept}"),
             BoundToComponent { id } => write!(f, "node `{id}` belongs to a component instance; use instance.setOverride, or edit the component's template. {kept}"),
-            Component { reason } => write!(f, "{reason}; {kept}"),
+            Interaction { reason } | Component { reason } => write!(f, "{reason}; {kept}"),
             TooManyNodes => write!(f, "the document would pass {} nodes; {kept}", crate::MAX_NODES),
         }
     }
@@ -329,6 +339,76 @@ impl Document {
                         }
                         _ => return Err(ApplyError::PatchKindMismatch { id: id.clone() }),
                     }
+                    changed.insert(id.clone());
+                    if doc.template_owner(id).is_some() {
+                        components::propagate_patch(&mut doc, id, &mut changed).map_err(comp)?;
+                    }
+                }
+                Operation::InteractionSet { id, .. }
+                | Operation::InteractionAdd { id, .. }
+                | Operation::InteractionUpdate { id, .. }
+                | Operation::InteractionRemove { id, .. } => {
+                    if doc.bound_index().contains_key(id) {
+                        return Err(ApplyError::BoundToComponent { id: id.clone() });
+                    }
+                    let failure = |reason| ApplyError::Interaction { reason };
+                    let mut next = doc.interactions(id);
+                    match op {
+                        Operation::InteractionSet { interactions, .. } => next.clone_from(interactions),
+                        Operation::InteractionAdd { interaction, .. } => next.push(interaction.clone()),
+                        Operation::InteractionUpdate { interaction, .. } => {
+                            let item = next.iter_mut().find(|item| item.id == interaction.id)
+                                .ok_or_else(|| failure(format!("Interaction `{}` was removed. Read the node again.", interaction.id)))?;
+                            *item = interaction.clone();
+                        }
+                        Operation::InteractionRemove { interaction_id, .. } => {
+                            let at = next.iter().position(|item| &item.id == interaction_id)
+                                .ok_or_else(|| failure(format!("Interaction `{interaction_id}` was removed. Read the node again.")))?;
+                            next.remove(at);
+                        }
+                        _ => unreachable!("interaction operation"),
+                    }
+                    interactions::validate(&next).map_err(failure)?;
+                    for item in &next {
+                        if let interactions::Action::SetVariant { instance, prop, value } = &item.action {
+                            let found = doc.instance_rooted_at(instance)
+                                .and_then(|record| doc.components.get(&record.component_id))
+                                .and_then(|component| component.props.iter().find(|item| &item.name == prop));
+                            if !found.is_some_and(|prop| matches!(&prop.kind, components::PropKind::Variant { options, .. } if options.contains(value))) {
+                                return Err(failure(format!("Interaction `{}` needs a component instance root and an existing variant option.", item.id)));
+                            }
+                        }
+                        let mut action = item.action.clone();
+                        let navigation = matches!(action, interactions::Action::Navigate { .. });
+                        if let Some(target) = action.target_mut() {
+                            let target = doc.element(target).ok_or_else(|| failure(format!("Interaction `{}` needs an element target that exists.", item.id)))?;
+                            if navigation && (doc.is_page_node(&target.id)
+                                || target.parent_id.as_ref().is_some_and(|parent| !doc.is_page_node(parent)))
+                            {
+                                return Err(failure(format!("Interaction `{}` needs a top-level frame to navigate to.", item.id)));
+                            }
+                        }
+                    }
+                    let node = doc.nodes.get_mut(id).ok_or_else(|| ApplyError::MissingNode { id: id.clone(), op: "interaction" })?;
+                    let Node::Element(element) = node else {
+                        return Err(ApplyError::PatchKindMismatch { id: id.clone() });
+                    };
+                    let old = element.attributes.remove(interactions::ATTRIBUTE);
+                    if !next.is_empty() {
+                        let raw = serde_json::to_string(&next).map_err(|e| failure(e.to_string()))?;
+                        if raw.len() > interactions::MAX_ENCODED_BYTES {
+                            return Err(failure("This layer has too much interaction data. Shorten the actions and try again.".into()));
+                        }
+                        element.attributes.insert(interactions::ATTRIBUTE.into(), raw);
+                    }
+                    inverse.push(Operation::NodePatch {
+                        id: id.clone(),
+                        patch: NodePatch::Element {
+                            tag: None,
+                            attributes: BTreeMap::from([(interactions::ATTRIBUTE.into(), old)]),
+                            styles: BTreeMap::new(),
+                        },
+                    });
                     changed.insert(id.clone());
                     if doc.template_owner(id).is_some() {
                         components::propagate_patch(&mut doc, id, &mut changed).map_err(comp)?;

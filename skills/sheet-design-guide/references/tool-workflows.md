@@ -1,7 +1,7 @@
 # Sheet MCP tool workflows
 
 Select tools, preserve the target, and finish safely. Grounded in
-`native/crates/sheet-server/src/tools.rs` and `native/crates/sheet-server/src/tools.json`.
+`apps/native/crates/sheet-server/src/tools.rs` and `apps/native/crates/sheet-server/src/tools.json`.
 
 ## Contents
 
@@ -10,7 +10,7 @@ Select tools, preserve the target, and finish safely. Grounded in
 - [New designs](#create-a-new-design)
 - [Edits](#edit-an-existing-design)
 - [Branches](#use-branches-safely)
-- [Work from element comments](#work-from-element-comments)
+- [Review comments](#review-comments)
 - [Validate the visual result](#validate-the-visual-result)
 - [Export](#export)
 - [Failure guide](#failure-guide)
@@ -24,10 +24,15 @@ infer the target from an editor URL mid-run.
 An active branch is writable. Proposed, applied, and closed branches are
 read-only.
 
-Every edit is guarded by `expectedRevision`. The revision advances on every
-successful write, including `insertIcon`, `styleIcon`, `insertShader`, and
-`styleShader`. After any of those, re-read (or use the returned revision) before
-your next `applyWebTransaction`.
+Pass `expectedRevision` for a typed transaction. Convenience tools usually
+choose the revision themselves, so use the returned revision or re-read
+before the next transaction. Comment and asset-library writes live outside
+canvas revisions. See the [MCP catalog](mcp-tools.md) for each tool's fields.
+
+Use the collaboration note at the end of tool results to avoid an agent's
+in-progress nodes. If your task touches those nodes, or their shared rules or
+templates, ask how to split the work. If a result reports an overlap after
+applying an edit, re-read the affected nodes and check what changed.
 
 ## Tool map
 
@@ -39,10 +44,11 @@ your next `applyWebTransaction`.
 | `getWebDocument` | Document plus `revision`; the authored source of truth. Pass `rootId` (a pageId or frame id) to read one subtree and save tokens |
 | `getWebHTML` | Serialized DOM only; cheap for reviewing markup |
 | `getWebCSS` | Serialized stylesheets in cascade order |
-| `listAssets` | Uploaded image assets (use as `/api/asset/<id>`) |
+| `listAssets` | Design-owned or shared image and 3D assets (use as `/api/asset/<id>`) |
 | `listPages` | Pages: `pageId`, name, size |
 | `listVersions` | Saved versions (commits) of Main, or of a branch with `draftId` |
-| `listComments` | Comments pinned to elements: open by default, filter by `nodeId`, `status` (`open`, `resolved`, `all`); each carries the element's current tag, id, class, and text |
+| `listComments` / `waitForComments` | Read open threads, filter by status, page, author or node, or wait briefly for an assignment matching this agent |
+| `getCommentContext` | Read the anchor, replies, marked-up crop, authored HTML, computed CSS and component details |
 | `finishWork` | Call once when the task in a design is done: removes your avatar and cursor from the editor straight away. Does not change the design |
 | `listAgents` | Optional: who you are, and every other agent present in the design (what it is doing, whether it is mid-call, the `nodeIds` it is touching). Every design tool result already ends with a note when another agent is present, and `listDesigns` lists the agents in each design |
 
@@ -63,14 +69,17 @@ your next `applyWebTransaction`.
 | Tool | Use |
 |---|---|
 | `getWebScreenshot` | Real PNG of the document, or one page via `rootId = pageId`, at a width and pixel ratio |
-| `exportDesign` | `html`, `png`, `jpg`, or `json`; pass an absolute `path` to write the file and get only metadata back |
+| `exportDesign` | `html`, `tsx`, `jsx`, `png`, `jpg`, or `json`; pass an absolute `path` for a file |
 
 ### Design and branch lifecycle
 
 | Tool | Use |
 |---|---|
 | `createDesign` / `renameDesign` | Manage design identity |
-| `resolveComment` | Mark a comment resolved after acting on it (`resolved: false` reopens). Does not touch the document or its revision |
+| `createComment` / `replyToComment` | Ask a question at a canvas point, region, layer or text range, or add a reply |
+| `editCommentMessage` / `reactToComment` | Edit a message you wrote, or add or remove your agreement |
+| `claimComment` / `proposeFix` | Claim one thread or an entire batch, then link a draft branch for review |
+| `resolveComment` | Resolve an authorized direct fix with its transaction IDs, or reopen with `resolved: false` |
 | `deleteDesign` | Archive after explicit confirmation (`confirmed: true`) |
 | `listBranches` / `createBranch` | Inspect or fork Main into an isolated branch |
 | `compareBranch` | Field-level semantic comparison against Main |
@@ -149,31 +158,80 @@ Pass those exact revisions to `applyBranch` as `expectedMainRevision` and
 Never propose just to mark work done: proposing freezes the branch. Never apply
 merely because it looks good unless the request authorizes changing Main.
 
-## Work from element comments
+## Review comments
 
-Comments are notes people pin to one element of a design. They are stored beside
-the document, so they never show up in `getWebDocument`, HTML, CSS, or exports,
-and answering one is an ordinary edit.
+Use `listComments { designId }` for open threads. Filter by `status`,
+`pageId`, `author`, `agent`, or `nodeId`. Use `status: "all"` to see both
+open and resolved work, or filter for an exact status. The thread's status is a
+discriminated object whose `kind` is `open`, `assigned`, `working`, `proposed`,
+`resolved`, or `dismissed`. Pass `pageId: null` to filter Page 1.
 
-1. `listComments { designId }` for open comments, or add `nodeId` to read one
-   element. Use `status: "all"` to see what was already resolved. Add the same
-   `draftId` you use for edits when working on a branch.
-2. For each comment, read the named node with `getWebDocument` (or rely on the
-   `element` summary for a quick look) and decide whether the request is clear.
-3. Make the smallest change that answers it: `node.patch` for one element,
-   `rule.patch` only when the comment is about a shared class and the blast
-   radius is acceptable. Send the revision you last read.
-4. Check the result with `getWebScreenshot` or the structural path below.
-5. `resolveComment { designId, commentId }` for each comment you answered. Leave
-   unclear, declined, or `element.exists: false` comments open and say why.
+1. When asked to wait for work, use `waitForComments { designId, timeoutMs }`.
+   It looks for assignments available to this agent. Timeout is 100–20,000 ms
+   (15,000 ms by default); an empty list means nothing arrived in that window.
+2. Claim with `claimComment { designId, commentId }`. When threads share
+   `status.batchId`, supply all IDs as `commentIds` in one call. The claim is
+   tied to the MCP session and lasts 30 seconds. Renew it from the same
+   session before it expires. A batch can have up to 100 thread IDs.
+3. Read `getCommentContext { designId, commentId }` for the anchor, discussion,
+   HTML, computed style and optional PNG crop. `threadId` is an accepted
+   alias for `commentId`. Use `includeImage: false` for text-only context and
+   `includeActivity: true` for up to 100 recent activity events. Reply when the
+   anchor no longer identifies the issue.
+4. Make one draft for the claim or batch, verify it, then call
+   `proposeFix { designId, draftId, commentIds }`. It freezes the draft and
+   links it to the threads. The reviewer can inspect each crop, reply, and
+   apply it in Sheet. Applying the branch resolves the linked threads and
+   records the fix in History. Leave the proposed draft for the reviewer.
+5. Direct fixes require `allowDirectFix: true` and a live claim. Keep the
+   transaction IDs from the authorized Main edits, verify them, and send
+   `resolveComment { designId, commentId, transactionIds }`. Pass
+   `resolved: false` to reopen a resolved thread. A proposed thread must go
+   through the branch workflow.
 
-A comment on a node inside a component template is about the template; change
-the template, not one instance, unless the comment is about a single instance.
+### Anchor and markup payloads
+
+`createComment` takes `designId`, `body`, optional `draftId`, and either
+`nodeId` or `anchor`. An optional `markup` array stores drawing data. Anchor
+and markup objects use `kind`.
+
+| Anchor kind | Fields |
+|---|---|
+| `node` | `nodeId`, optional normalized `at: [x,y]` in 0–1, optional `fallback` |
+| `text` | `nodeId` of an authored text node, `start` and exclusive `end` on valid UTF-8 byte boundaries, optional `fallback` |
+| `region` | `pageId`, `rect: [x,y,width,height]` with positive size, optional `nodeIds` (up to 100) |
+| `canvas` | `pageId`, `at: [x,y]` |
+
+`pageId: null` means Page 1. A fallback is `{ pageId, at: [x,y] }` in page
+coordinates. It helps preserve the position when a referenced layer goes away.
+Regions and drawings use page coordinates. Coordinates must be finite and
+within ±1,000,000. A comment can hold up to 64 shapes.
+
+| Markup kind | Fields |
+|---|---|
+| `arrow` | `from: [x,y]`, `to: [x,y]` |
+| `box`, `highlight` | `rect: [x,y,width,height]`, positive width and height |
+| `freehand` | `points: [[x,y], ...]`, 2–512 points |
+
+This `createComment` call marks a region on Page 1.
+
+```json
+{
+  "designId": "design_demo",
+  "body": "Align the button with the text above it.",
+  "anchor": { "kind": "region", "pageId": null, "rect": [24, 132, 200, 90] },
+  "markup": [{ "kind": "arrow", "from": [24, 132], "to": [24, 208] }]
+}
+```
+
+Use `replyToComment` for replies, `editCommentMessage` for your own messages,
+and `reactToComment` for agreement. Comment threads are stored at design
+level; `draftId` scopes a design read used for context where supported.
 
 ## Validate the visual result
 
-`getWebScreenshot { designId, rootId?, width?, pixelRatio? }` renders the same
-serialized HTML/CSS the editor materializes. It is read-only.
+`getWebScreenshot { designId, draftId?, rootId?, width?, pixelRatio? }` uses
+Sheet's native renderer on the authored document. It is read-only.
 
 Render after the first complete composition, each material style or layout
 pass, responsive rules, component changes, and the final refinement.
@@ -183,10 +241,12 @@ Limits to keep in mind:
 - It renders the default state. Hover, focus, and active states, and media or
   container rules that do not match the chosen `width`, are not visible; check
   them structurally in `getWebCSS`.
-- Paper shaders appear in screenshots and PNG/JPG exports as one still frame,
-  drawn by the open editor window. They do not draw in HTML or JSON export,
-  where the box is present but empty.
-- Use `width` to test the desktop and a narrow layout.
+- PNG and JPG include a native still of each drawn Paper shader and 3D
+  layer. HTML carries shader boxes and their fallback styles. JSON preserves
+  the authored data.
+- `width` sets the capture viewport for responsive checks. A frame with
+  fixed authored dimensions keeps them, so verify actual narrow frames or
+  use a preview size when you need to exercise a different layout.
 
 ### With image vision
 
@@ -209,18 +269,11 @@ Capture the edited frame again after correcting a visible issue.
 
 ## Export
 
-`exportDesign { designId, format, path?, rootId?, width?, pixelRatio? }`:
-
-- `html`: one self-contained page (all DOM and CSS)
-- `png` / `jpg`: a rendered image
-- `json`: the authored web document
-
-To save a file, pass an absolute `path` (its folder must exist): the server
-writes it and returns only `filename`, `mimeType`, `bytes`, and `path`. This is
-the cheapest export. Without `path`, `html` and `json` come back as text in
-`data` (`encoding: "utf8"`), and `png` / `jpg` come back as an image block plus
-the metadata. Exports are one-way: they never round-trip into the editor. Shader nodes
-export as empty boxes in HTML and JSON, and as one still frame in PNG and JPG.
+Choose the delivery format and test the output using
+[materials and exports](materials-and-exports.md#pick-an-export). The native
+inspector provides per-layer presets, SVG and PDF. MCP supports HTML, React
+or Tailwind, JSON, PNG, and JPG. Use native or browser
+[Play](prototypes.md#try-the-result) to test prototype behavior.
 
 ## Failure guide
 

@@ -66,6 +66,37 @@ fn the_skill_goes_where_agents_are() {
 }
 
 #[test]
+fn installed_tool_catalog_matches_the_server_schema() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let h = home();
+    assert!(install_skill(&h).iter().any(|result| result.status == SkillStatus::Installed));
+    let references = h.join(".agents/skills/sheet-design-guide/references");
+    let catalog = std::fs::read_to_string(references.join("mcp-tools.md")).expect("tool catalog");
+    let schema = std::fs::read_to_string(references.join("mcp-tools.json")).expect("tool schemas");
+    assert_eq!(schema, include_str!("../../sheet-server/src/tools.json"));
+    let tools: Vec<serde_json::Value> = serde_json::from_str(&schema).expect("parse server schema");
+    let names = |fields: &str| {
+        fields.split('`').skip(1).step_by(2).map(str::to_owned).collect::<BTreeSet<_>>()
+    };
+    let documented: BTreeMap<_, _> = catalog.lines().filter_map(|line| {
+        let mut cols = line.strip_prefix("| `")?.split('|');
+        let tool = cols.next()?.trim().strip_suffix('`')?;
+        Some((tool, (names(cols.next()?), names(cols.next()?))))
+    }).collect();
+    assert_eq!(documented.len(), tools.len());
+    for tool in tools {
+        let name = tool["name"].as_str().expect("tool name");
+        let schema = &tool["inputSchema"];
+        let required: BTreeSet<_> = schema["required"].as_array().into_iter().flatten()
+            .map(|key| key.as_str().expect("required argument").to_owned()).collect();
+        let optional = schema["properties"].as_object().into_iter().flat_map(|fields| fields.keys())
+            .filter(|key| !required.contains(*key)).cloned().collect();
+        assert_eq!(documented.get(name), Some(&(required, optional)), "{name}");
+    }
+}
+
+#[test]
 fn json_round_trips_escapes() {
     let text = r#"{"a":"q\"\né","b":{},"c":[]}"#;
     let Ok(v) = Json::parse(text) else { panic!("parses") };

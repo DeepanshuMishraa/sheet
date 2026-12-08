@@ -1,0 +1,1512 @@
+//! Live canvas playback. Session state and sampled styles never reach the transaction log.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
+use std::time::Duration;
+
+use rune::{Drag, Key, KeyEvent, Phase, Tx};
+use sheet_css::cascade::DynamicState;
+use sheet_css::style::Overflow;
+use sheet_model::interactions::{Action, Transition, Trigger, web_url};
+use sheet_model::{Document, Node, NodeId, PageId};
+
+use crate::{App, editor::Editor, playback::Playback};
+
+type Frame = (
+    Rc<Document>,
+    Rc<sheet_css::StyledTree>,
+    Rc<sheet_layout::Layout>,
+);
+type Declarations = HashMap<NodeId, BTreeMap<String, String>>;
+
+pub(crate) struct Prototype {
+    pub current: NodeId,
+    pub hovered: Option<NodeId>,
+    pub focused: Option<NodeId>,
+    active: Option<NodeId>,
+    key_focus: bool,
+    hotspots_until: Option<f64>,
+    pub render: Option<Frame>,
+    basis: Option<Frame>,
+    declarations: Declarations,
+    animations: HashMap<NodeId, Playback>,
+    transitions: HashMap<NodeId, crate::playback::LiveTransition>,
+    attrs: HashMap<NodeId, BTreeMap<String, Option<String>>>,
+    animation_names: HashMap<NodeId, String>,
+    fields: HashMap<NodeId, rune::TextEdit>,
+    animating: bool,
+    scroll: HashMap<NodeId, [f32; 2]>,
+    timers: Vec<(f64, NodeId, String, u32)>,
+    visible: HashSet<NodeId>,
+    revision: i64,
+    canvas_version: u64,
+    mode: Option<String>,
+    trail: Vec<NodeId>,
+    original: (PageId, Option<NodeId>, [f32; 2], f32),
+    original_fitted: bool,
+    camera: Option<Camera>,
+    scene_orbits: HashMap<NodeId, [f32; 2]>,
+    orbit_drag: Option<(NodeId, [f32; 2])>,
+}
+
+struct Camera {
+    from: [f32; 2],
+    to: [f32; 2],
+    start: f64,
+}
+
+/// The kind of screen a frame is, from its width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Device {
+    Desktop,
+    Tablet,
+    Phone,
+}
+
+impl Device {
+    /// `None` for boxes too small to be a screen, such as a label beside the frames.
+    fn of(width: f32, height: f32) -> Option<Self> {
+        if width < 240.0 || height < 300.0 {
+            return None;
+        }
+        Some(if width <= 600.0 {
+            Self::Phone
+        } else if width <= 1100.0 {
+            Self::Tablet
+        } else {
+            Self::Desktop
+        })
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Desktop => "Desktop",
+            Self::Tablet => "Tablet",
+            Self::Phone => "Phone",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Tablet => "tablet",
+            Self::Phone => "phone",
+        }
+    }
+}
+
+/// The screen height a phone mockup gives a frame `width` wide, at the iPhone's aspect.
+fn phone_height(width: f32) -> f32 {
+    let phone = sheet_model::frames::IPHONE_18_PRO;
+    (width as f64 * phone.height / phone.width).round() as f32
+}
+
+pub(crate) fn frame_for(doc: &Document, id: &str) -> Option<NodeId> {
+    let mut at = doc.nodes.get(id)?;
+    while let Some(parent) = at.parent_id().filter(|id| !doc.is_page_node(id)) {
+        at = doc.nodes.get(parent)?;
+    }
+    (at.as_element().is_some() && !doc.is_page_node(at.id())).then(|| at.id().to_owned())
+}
+
+fn tree_ids(doc: &Document, root: &str) -> Vec<NodeId> {
+    std::iter::once(root.to_owned())
+        .chain(doc.descendants(&doc.index(), root))
+        .collect()
+}
+
+fn focusable(doc: &Document, id: &str) -> bool {
+    doc.element(id).is_some_and(|e| {
+        !e.attributes.contains_key("disabled")
+            && !e
+                .attributes
+                .get("tabindex")
+                .is_some_and(|value| value == "-1")
+            && (e.attributes.contains_key("tabindex")
+                || matches!(
+                    e.tag.as_str(),
+                    "input" | "textarea" | "button" | "select" | "summary"
+                )
+                || (e.tag == "a" && e.attributes.contains_key("href"))
+                || doc
+                    .interactions(id)
+                    .iter()
+                    .any(|item| item.trigger == Trigger::Click))
+    })
+}
+
+fn parent_chain(doc: &Document, from: Option<&str>, frame: &str) -> Vec<NodeId> {
+    let mut ids = Vec::new();
+    let mut at = from;
+    while let Some(id) = at {
+        ids.push(id.to_owned());
+        if id == frame {
+            return ids;
+        }
+        at = doc.nodes.get(id).and_then(Node::parent_id);
+    }
+    Vec::new()
+}
+
+impl Prototype {
+    fn new(ed: &Editor, frame: NodeId) -> Self {
+        Self {
+            current: frame,
+            hovered: None,
+            focused: None,
+            active: None,
+            key_focus: false,
+            hotspots_until: None,
+            render: None,
+            basis: None,
+            declarations: HashMap::new(),
+            animations: HashMap::new(),
+            transitions: HashMap::new(),
+            attrs: HashMap::new(),
+            animation_names: HashMap::new(),
+            fields: HashMap::new(),
+            animating: false,
+            scroll: HashMap::new(),
+            timers: Vec::new(),
+            visible: HashSet::new(),
+            revision: ed.revision(),
+            canvas_version: ed.version,
+            mode: None,
+            trail: Vec::new(),
+            original: (ed.page.clone(), ed.selected.clone(), ed.pan, ed.zoom),
+            original_fitted: ed.fitted,
+            camera: None,
+            scene_orbits: HashMap::new(),
+            orbit_drag: None,
+        }
+    }
+
+    fn state(&self) -> DynamicState<'_> {
+        DynamicState {
+            hovered: self.hovered.as_deref(),
+            active: self.active.as_deref(),
+            focus: self.focused.as_deref(),
+            focus_visible: self.key_focus,
+        }
+    }
+
+    fn reset_frame(&mut self, doc: &Document, clock: f64) {
+        self.hovered = None;
+        self.focused = None;
+        self.active = None;
+        self.orbit_drag = None;
+        self.scroll.clear();
+        self.visible.clear();
+        self.animations.clear();
+        self.animating = false;
+        self.transitions.clear();
+        self.declarations.clear();
+        self.timers = tree_ids(doc, &self.current)
+            .iter()
+            .flat_map(|id| doc.interactions(id).into_iter().filter_map(move |item| match item.trigger {
+                Trigger::AfterDelay { ms } => Some((clock + f64::from(ms) / 1000.0, id.clone(), item.id, ms)),
+                _ => None,
+            }))
+            .collect();
+    }
+
+    /// The authored width of the playing frame when it is a phone screen, which Play shows
+    /// in the phone mockup.
+    fn phone_width(&self, ed: &Editor) -> Option<f32> {
+        let [_, _, w, h] = ed.layout.boxes[*ed.layout.by_node.get(&self.current)?].rect;
+        (Device::of(w, h) == Some(Device::Phone)).then_some(w)
+    }
+
+    fn runtime_doc(&self, ed: &Editor) -> Document {
+        let doc: &Document = &ed.doc;
+        let mut live = doc.clone();
+        // A phone screen plays inside the phone mockup, at the phone's shape, scrolling.
+        if let Some(width) = self.phone_width(ed)
+            && let Some(device) = sheet_model::frames::IPHONE_18_PRO.device()
+            && let Some(Node::Element(root)) = live.nodes.get_mut(&self.current)
+        {
+            let height = phone_height(width);
+            root.attributes
+                .entry(sheet_model::frames::DEVICE_ATTRIBUTE.into())
+                .or_insert_with(|| device.id.into());
+            for (key, value) in [
+                ("height", format!("{height}px")),
+                ("min-height", "0".into()),
+                ("max-height", "none".into()),
+                ("overflow-x", "hidden".into()),
+                ("overflow-y", "scroll".into()),
+            ] {
+                root.styles.insert(key.into(), format!("{value} !important"));
+            }
+        }
+        for (id, attrs) in &self.attrs {
+            let Some(Node::Element(node)) = live.nodes.get_mut(id) else {
+                continue;
+            };
+            for (name, value) in attrs {
+                if let Some(value) = value {
+                    node.attributes.insert(name.clone(), value.clone());
+                } else {
+                    node.attributes.remove(name);
+                }
+            }
+        }
+        for (id, name) in &self.animation_names {
+            if let Some(Node::Element(node)) = live.nodes.get_mut(id) {
+                node.styles.insert("animation-name".into(), name.clone());
+            }
+        }
+        if let Some(mode) = &self.mode {
+            for id in [
+                Some(self.current.as_str()),
+                doc.nodes.get(&self.current).and_then(Node::parent_id),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(Node::Element(node)) = live.nodes.get_mut(id) {
+                    node.attributes.insert("data-theme".into(), mode.clone());
+                }
+            }
+        }
+        live
+    }
+
+    fn viewport(&self, ed: &Editor) -> (f32, f32) {
+        if let Some(width) = self.phone_width(ed) {
+            return (width, phone_height(width));
+        }
+        (|| {
+            let layout = &ed.layout;
+            let [_, _, w, h] = layout.boxes[*layout.by_node.get(&self.current)?].rect;
+            (w > 0.0 && h > 0.0).then_some((w, h))
+        })()
+        .unwrap_or_else(|| sheet_render::page_box(&ed.doc, &ed.page))
+    }
+
+    /// Refresh the authored cascade and layout after input or a saved design update.
+    fn refresh(&mut self, ed: &Editor, clock: f64) {
+        let doc = self.runtime_doc(ed);
+        let state = self.state();
+        let viewport = self.viewport(ed);
+        let partial = sheet_render::relayout_root_live(
+            &doc,
+            &ed.page,
+            &ed.images,
+            &ed.styled,
+            &ed.layout,
+            &self.current,
+            viewport,
+            state,
+        );
+        let local = partial.is_some();
+        let (styled, layout) = partial.unwrap_or_else(|| {
+            sheet_render::lay_out_live_in(&doc, &ed.page, viewport, &ed.images, state)
+        });
+        let env = sheet_css::Env { viewport };
+        let sizes = sheet_render::container_sizes(&styled, &layout);
+        let ids = tree_ids(&doc, &self.current)
+            .into_iter()
+            .filter(|id| doc.element(id).is_some())
+            .collect();
+        let roots = if local {
+            vec![self.current.clone()]
+        } else {
+            doc.visible_roots(&ed.page)
+        };
+        let declarations =
+            sheet_css::StyledTree::live_declarations(&doc, &roots, env, &sizes, state, &ids);
+        for (id, values) in &declarations {
+            let previous = self.declarations.get(id);
+            let animation_changed = previous.is_none_or(|old| {
+                old.iter()
+                    .filter(|(key, _)| key.starts_with("animation"))
+                    .ne(values
+                        .iter()
+                        .filter(|(key, _)| key.starts_with("animation")))
+            });
+            if animation_changed {
+                self.animations.remove(id);
+                if values.keys().any(|key| key.starts_with("animation"))
+                    && let Ok(track) = Playback::new_in(
+                        &doc,
+                        id,
+                        values.clone(),
+                        values.clone(),
+                        clock,
+                        env.viewport,
+                    )
+                {
+                    self.animations.insert(id.clone(), track);
+                }
+            }
+            if let Some(old) = previous
+                && old != values
+            {
+                self.transitions.entry(id.clone()).or_default().retarget(old, values, clock);
+            }
+        }
+        self.animations
+            .retain(|id, _| declarations.contains_key(id));
+        self.transitions
+            .retain(|id, _| declarations.contains_key(id));
+        self.declarations = declarations;
+        self.basis = Some((Rc::new(doc), Rc::new(styled), Rc::new(layout)));
+        self.revision = ed.revision();
+        self.canvas_version = ed.version;
+        self.sample(ed, clock);
+    }
+
+    fn sample(&mut self, ed: &Editor, clock: f64) {
+        let Some((doc, styled, layout)) = &self.basis else {
+            return;
+        };
+        let mut render = (doc.clone(), styled.clone(), layout.clone());
+        self.animating = false;
+        if !self.animations.is_empty() || !self.transitions.is_empty() {
+            let mut next = doc.as_ref().clone();
+            let mut changed = false;
+            let ids = self
+                .animations
+                .keys()
+                .chain(self.transitions.keys())
+                .collect::<HashSet<_>>();
+            for id in ids {
+                let Some(Node::Element(node)) = next.nodes.get_mut(id) else {
+                    continue;
+                };
+                if let Some(track) = self.animations.get(id) {
+                    let (styles, running) = track.sample(clock);
+                    self.animating |= running;
+                    changed |= !styles.is_empty();
+                    node.styles
+                        .extend(styles.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))));
+                }
+                if let Some(track) = self.transitions.get(id) {
+                    let values = track.values_at(clock);
+                    changed |= !values.is_empty();
+                    node.styles.extend(
+                        values
+                            .into_iter()
+                            .map(|(key, value)| (key, format!("{value} !important"))),
+                    );
+                }
+            }
+            if changed {
+                let viewport = self.viewport(ed);
+                let state = self.state();
+                let (styled, layout) = sheet_render::relayout_root_live(
+                    &next,
+                    &ed.page,
+                    &ed.images,
+                    &ed.styled,
+                    &ed.layout,
+                    &self.current,
+                    viewport,
+                    state,
+                )
+                .unwrap_or_else(|| {
+                    sheet_render::lay_out_live_in(&next, &ed.page, viewport, &ed.images, state)
+                });
+                render = (Rc::new(next), Rc::new(styled), Rc::new(layout));
+            }
+            self.transitions.retain(|_, track| track.running(clock));
+        }
+        if !self.scroll.is_empty() {
+            fn offset(
+                layout: &mut sheet_layout::Layout,
+                styled: &sheet_css::StyledTree,
+                scroll: &HashMap<NodeId, [f32; 2]>,
+                i: usize,
+                delta: [f32; 2],
+            ) {
+                let b = &mut layout.boxes[i];
+                b.rect[0] += delta[0];
+                b.rect[1] += delta[1];
+                let own = (!b.anonymous)
+                    .then(|| styled.nodes[b.styled].node_id())
+                    .flatten()
+                    .and_then(|id| scroll.get(id))
+                    .copied()
+                    .unwrap_or([0.0; 2]);
+                for child in b.children.clone() {
+                    offset(
+                        layout,
+                        styled,
+                        scroll,
+                        child,
+                        [delta[0] - own[0], delta[1] - own[1]],
+                    );
+                }
+            }
+            offset(
+                Rc::make_mut(&mut render.2),
+                &render.1,
+                &self.scroll,
+                0,
+                [0.0, 0.0],
+            );
+        }
+        self.render = Some(render);
+    }
+
+    fn actions(
+        &self,
+        doc: &Document,
+        id: Option<&str>,
+        trigger: &Trigger,
+        bubble: bool,
+    ) -> Vec<Action> {
+        let ids = if bubble {
+            parent_chain(doc, id, &self.current)
+        } else {
+            id.into_iter().map(str::to_owned).collect()
+        };
+        ids.iter()
+            .flat_map(|id| doc.interactions(id))
+            .filter(|item| &item.trigger == trigger)
+            .map(|item| item.action)
+            .collect()
+    }
+
+    fn field(&self, doc: &Document, id: &str) -> Option<String> {
+        let e = doc.element(id)?;
+        if e.attributes.contains_key("readonly") || e.attributes.contains_key("disabled") {
+            return None;
+        }
+        let text_field = e.tag == "textarea"
+            || (e.tag == "input"
+                && matches!(
+                    e.attributes
+                        .get("type")
+                        .map(String::as_str)
+                        .unwrap_or("text"),
+                    "text" | "search" | "email" | "tel" | "url" | "number"
+                ));
+        if !text_field {
+            return None;
+        }
+        Some(self.attribute(doc, id, "value").unwrap_or_else(|| {
+            if e.tag != "textarea" {
+                return String::new();
+            }
+            doc.index()
+                .children(id)
+                .iter()
+                .filter_map(|id| {
+                    let Node::Text(node) = doc.nodes.get(id)? else {
+                        return None;
+                    };
+                    Some(node.text.as_str())
+                })
+                .collect()
+        }))
+    }
+
+    fn attribute(&self, doc: &Document, id: &str, name: &str) -> Option<String> {
+        if let Some(value) = self.attrs.get(id).and_then(|attrs| attrs.get(name)) {
+            return value.clone();
+        }
+        doc.element(id)
+            .and_then(|node| node.attributes.get(name))
+            .cloned()
+    }
+
+    fn set(&mut self, id: NodeId, key: impl Into<String>, value: Option<String>) {
+        self.attrs.entry(id).or_default().insert(key.into(), value);
+    }
+
+    fn can_activate(&self, doc: &Document, id: &str) -> bool {
+        parent_chain(doc, Some(id), &self.current).iter().all(|id| {
+            self.attribute(doc, id, "disabled").is_none()
+                && self.attribute(doc, id, "inert").is_none()
+                && self.attribute(doc, id, "hidden").is_none()
+        })
+    }
+
+    fn can_focus(&self, doc: &Document, id: &str) -> bool {
+        self.can_activate(doc, id)
+            && self.render.as_ref().is_some_and(|(runtime, _, layout)| {
+                layout.by_node.contains_key(id) && focusable(runtime, id)
+            })
+    }
+
+    fn visible_actions(&mut self) -> Vec<Action> {
+        let Some((doc, styled, layout)) = &self.render else {
+            return Vec::new();
+        };
+        let Some(&frame) = layout.by_node.get(&self.current) else {
+            return Vec::new();
+        };
+        let mut visible = HashSet::new();
+        let mut actions = Vec::new();
+        let viewport = layout.boxes[frame].rect;
+        for id in tree_ids(doc, &self.current) {
+            let visible_rect = layout.by_node.get(&id).and_then(|&index| {
+                let mut rect = clipped_rect(layout.boxes[index].rect, viewport)?;
+                for parent in parent_chain(doc, Some(&id), &self.current).into_iter().skip(1) {
+                    let Some(&index) = layout.by_node.get(&parent) else { continue };
+                    let box_ = &layout.boxes[index];
+                    let style = &styled.nodes[box_.styled].style;
+                    let [mut x, mut y, mut w, mut h] = box_.rect;
+                    if style.overflow_x == Overflow::Visible {
+                        [x, w] = [rect[0], rect[2]];
+                    }
+                    if style.overflow_y == Overflow::Visible {
+                        [y, h] = [rect[1], rect[3]];
+                    }
+                    rect = clipped_rect(rect, [x, y, w, h])?;
+                }
+                Some(rect)
+            });
+            if visible_rect.is_some() {
+                if !self.visible.contains(&id) {
+                    actions.extend(self.actions(doc, Some(&id), &Trigger::ScrollInto, false));
+                }
+                visible.insert(id);
+            }
+        }
+        self.visible = visible;
+        actions
+    }
+
+    fn scroll_container(&mut self, at: &str, movement: [f32; 2]) -> bool {
+        let Some((doc, styled, layout)) = &self.basis else {
+            return false;
+        };
+        for id in parent_chain(doc, Some(at), &self.current) {
+            let Some(&index) = layout.by_node.get(&id) else {
+                continue;
+            };
+            let container = &layout.boxes[index];
+            let style = &styled.nodes[container.styled].style;
+            let [x, y, w, h] = container.rect;
+            let mut extent = [w, h];
+            for child in &container.children {
+                let [cx, cy, cw, ch] = layout.boxes[*child].rect;
+                extent[0] = extent[0].max(cx + cw - x);
+                extent[1] = extent[1].max(cy + ch - y);
+            }
+            let before = self.scroll.get(&id).copied().unwrap_or([0.0; 2]);
+            let mut after = before;
+            for (axis, overflow) in [style.overflow_x, style.overflow_y].into_iter().enumerate() {
+                if matches!(overflow, Overflow::Scroll) {
+                    after[axis] = (before[axis] + movement[axis])
+                        .clamp(0.0, (extent[axis] - [w, h][axis]).max(0.0));
+                }
+            }
+            if after != before {
+                self.scroll.insert(id, after);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl Editor {
+    fn show_prototype(&mut self, play: Box<Prototype>) {
+        self.prototype = Some(play);
+        self.sync_preview_scenes();
+    }
+
+    pub(crate) fn play_frame(&self) -> Option<NodeId> {
+        self.selected
+            .as_deref()
+            .and_then(|id| frame_for(&self.doc, id))
+    }
+
+    pub(crate) fn editing_camera(&self) -> Option<(PageId, [f32; 2], f32)> {
+        if let Some(play) = &self.prototype {
+            let (page, _, pan, zoom) = &play.original;
+            return play.original_fitted.then(|| (page.clone(), *pan, *zoom));
+        }
+        self.fitted.then(|| (self.page.clone(), self.pan, self.zoom))
+    }
+
+    pub(crate) fn start_prototype(&mut self, frame: NodeId, clock: f64) {
+        if self.prototype.is_some() || !self.gesture.is_idle() || self.scrub.is_some()
+            || frame_for(&self.doc, &frame).as_deref() != Some(frame.as_str())
+        {
+            return;
+        }
+        self.stop_motion();
+        let mut play = Prototype::new(self, frame);
+        let page = sheet_render::page_of(&self.doc, &play.current);
+        if page != self.page {
+            self.set_play_page(page);
+        }
+        play.reset_frame(&self.doc, clock);
+        play.refresh(self, clock);
+        let current = play.current.clone();
+        self.prototype = Some(Box::new(play));
+        if self.displayed_rect(&current).is_none() {
+            self.stop_prototype();
+            return;
+        }
+        self.play_scene_clips(Some(current));
+        self.fit_prototype();
+        self.canvas_gen += 1;
+    }
+
+    pub(crate) fn stop_prototype(&mut self) {
+        if let Some(play) = self.prototype.take() {
+            self.play_scene_clips(None);
+            self.reset_play_scene_orbits();
+            let (page, selection, pan, zoom) = play.original;
+            let page = page.filter(|id| self.doc.is_page_node(id));
+            if page != self.page {
+                self.set_play_page(page);
+            }
+            self.select(selection.filter(|id| self.doc.nodes.contains_key(id)));
+            self.set_camera(pan, zoom);
+            self.fitted = play.original_fitted;
+            self.canvas_gen += 1;
+        }
+    }
+
+    /// The devices Play can switch between: one per kind of screen built on this page, each
+    /// with the first frame of that kind, desktop first.
+    pub(crate) fn play_devices(&self) -> Vec<(Device, NodeId)> {
+        let roots = match &self.page {
+            Some(page) => self.index.children(page).to_vec(),
+            None => self.doc.visible_roots(&None),
+        };
+        let mut found: Vec<(Device, NodeId)> = Vec::new();
+        for id in roots {
+            let Some(device) = self.playable(&id) else { continue };
+            if !found.iter().any(|(d, _)| *d == device) {
+                found.push((device, id));
+            }
+        }
+        found.sort_by_key(|(device, _)| *device);
+        found
+    }
+
+    /// The screen `id` plays as, or `None` when it is not worth playing: anything smaller
+    /// than a screen, an icon, SVG, shader, image or canvas (each already shows in full on
+    /// the canvas), or a box with no text or controls in it.
+    pub(crate) fn playable(&self, id: &str) -> Option<Device> {
+        let node = self.doc.nodes.get(id);
+        let element = self.doc.element(id)?;
+        if matches!(element.tag.as_str(), "svg" | "canvas" | "img" | "video" | "picture" | "iframe")
+            || sheet_icons::is_icon(node)
+            || sheet_shaders::is_shader(node)
+            || element.attributes.contains_key(sheet_model::code::CANVAS_ATTRIBUTE)
+        {
+            return None;
+        }
+        let [_, _, w, h] = self.displayed_rect(id)?;
+        let device = Device::of(w, h)?;
+        let has_content = tree_ids(&self.doc, id).iter().any(|id| match self.doc.nodes.get(id) {
+            Some(Node::Text(t)) => !t.text.trim().is_empty(),
+            Some(Node::Element(e)) => {
+                matches!(e.tag.as_str(), "input" | "textarea" | "button" | "select" | "a")
+                    || !self.doc.interactions(id).is_empty()
+            }
+            None => false,
+        });
+        has_content.then_some(device)
+    }
+
+    /// What the titlebar's Play starts on: the playable frame holding the selection, else
+    /// this page's first playable screen, desktop first.
+    pub(crate) fn global_play_frame(&self) -> Option<NodeId> {
+        self.play_frame()
+            .filter(|frame| self.playable(frame).is_some())
+            .or_else(|| self.play_devices().into_iter().next().map(|(_, id)| id))
+    }
+
+    /// Plays `frame` in place of the current one, keeping where Play returns to on exit.
+    pub(crate) fn switch_play_frame(&mut self, frame: NodeId, clock: f64) {
+        if self.prototype.as_ref().is_none_or(|play| play.current == frame) {
+            return;
+        }
+        self.stop_prototype();
+        self.start_prototype(frame, clock);
+    }
+
+    pub(crate) fn fit_prototype(&mut self) {
+        let Some(play) = &self.prototype else { return };
+        let Some([x, y, w, h]) = self.displayed_rect(&play.current) else { return };
+        let [_, _, vw, vh] = self.viewport;
+        if vw <= 0.0 || vh <= 0.0 {
+            return;
+        }
+        // Clear of the top bar (Exit and the device switcher) and, for a phone, of its bezel.
+        let (top, bottom, side) = (68.0, 28.0, 32.0);
+        let bezel = if self.doc.nodes.get(&play.current).and_then(sheet_model::frames::DeviceFrame::of).is_some()
+            || play.phone_width(self).is_some()
+        {
+            0.06 * w
+        } else {
+            0.0
+        };
+        let (aw, ah) = (vw - side * 2.0, vh - top - bottom);
+        let zoom = ((aw / (w + bezel * 2.0).max(1.0)).min(ah / (h + bezel * 2.0).max(1.0))).clamp(crate::editor::MIN_ZOOM, 1.0);
+        if let Some(play) = &mut self.prototype {
+            play.camera = None;
+        }
+        self.set_camera([(vw - w * zoom) * 0.5 - x * zoom, top + (ah - h * zoom) * 0.5 - y * zoom], zoom);
+    }
+
+    fn play_hit(&self, play: &Prototype, point: [f32; 2]) -> Option<NodeId> {
+        let (_, styled, layout) = play.render.as_ref()?;
+        let index = *layout.by_node.get(&play.current)?;
+        Self::hit_layout(styled, layout, index, point, true)
+    }
+
+    fn play_actions(
+        &mut self,
+        play: &mut Prototype,
+        actions: Vec<Action>,
+        clock: f64,
+        mut tx: Option<&mut Tx>,
+    ) {
+        for action in actions.into_iter().take(256) {
+            match action {
+                Action::Navigate { frame, transition } => {
+                    if frame != play.current {
+                        self.navigate_prototype(play, &frame, transition, clock);
+                    }
+                }
+                Action::Back => {
+                    if let Some(frame) = play.trail.pop() {
+                        let count = play.trail.len();
+                        self.navigate_prototype(play, &frame, Transition::Instant, clock);
+                        play.trail.truncate(count);
+                    }
+                }
+                Action::SetAttribute {
+                    target,
+                    name,
+                    value,
+                } => play.set(target, name.to_ascii_lowercase(), value),
+                Action::SetVariant {
+                    instance,
+                    prop,
+                    value,
+                } => {
+                    play.set(
+                        instance,
+                        sheet_model::components::data_attribute(&prop),
+                        Some(value),
+                    );
+                }
+                Action::ToggleClass { target, class } => {
+                    let old = play
+                        .attribute(&self.doc, &target, "class")
+                        .unwrap_or_default();
+                    let mut names = old.split_ascii_whitespace().collect::<Vec<_>>();
+                    if names.contains(&class.as_str()) {
+                        names.retain(|name| *name != class);
+                    } else {
+                        names.push(&class);
+                    }
+                    play.set(target, "class", Some(names.join(" ")));
+                }
+                Action::SetVariableMode { mode } => play.mode = Some(mode),
+                Action::PlayAnimation { target, name } => {
+                    play.declarations.remove(&target);
+                    play.animation_names.insert(target, name);
+                }
+                Action::OpenUrl { url } if web_url(&url) => {
+                    if let Some(tx) = tx.as_deref_mut()
+                        && let Err(error) = tx.open_url(&url)
+                    {
+                        self.status = Some(error.to_string());
+                    }
+                }
+                Action::OpenUrl { .. } => {}
+                Action::ScrollTo { target } => {
+                    if let Some((doc, styled, layout)) = play.render.as_ref()
+                        && let Some(&index) = layout.by_node.get(&target)
+                    {
+                        let [x, y, ..] = layout.boxes[index].rect;
+                        let movement = parent_chain(doc, Some(&target), &play.current).into_iter().skip(1)
+                            .find_map(|id| {
+                                let box_ = &layout.boxes[*layout.by_node.get(&id)?];
+                                let style = &styled.nodes[box_.styled].style;
+                                (style.overflow_x == Overflow::Scroll || style.overflow_y == Overflow::Scroll)
+                                    .then_some((id, [x - box_.rect[0], y - box_.rect[1]]))
+                            });
+                        if let Some((container, movement)) = movement {
+                            play.scroll_container(&container, movement);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn navigate_prototype(
+        &mut self,
+        play: &mut Prototype,
+        to: &str,
+        transition: Transition,
+        clock: f64,
+    ) -> bool {
+        if frame_for(&self.doc, to).as_deref() != Some(to) {
+            return false;
+        }
+        let previous_page = self.page.clone();
+        let previous_selection = self.selected.clone();
+        let fitted = self.fitted;
+        let page = sheet_render::page_of(&self.doc, to);
+        let same_page = page == previous_page;
+        if !same_page {
+            self.set_play_page(page);
+        }
+        if !self.layout.by_node.contains_key(to) {
+            if !same_page {
+                self.set_play_page(previous_page);
+                self.select(previous_selection);
+                self.fitted = fitted;
+            }
+            return false;
+        }
+        play.trail.push(std::mem::replace(&mut play.current, to.into()));
+        play.reset_frame(&self.doc, clock);
+        play.refresh(self, clock);
+        let [x, y, w, h] = play.render.as_ref()
+            .and_then(|(_, _, layout)| layout.by_node.get(to).map(|&i| layout.boxes[i].rect))
+            .unwrap_or_else(|| self.layout.boxes[self.layout.by_node[to]].rect);
+        let dest = [
+            (self.viewport[2] - w * self.zoom) * 0.5 - x * self.zoom,
+            (self.viewport[3] - h * self.zoom) * 0.5 - y * self.zoom,
+        ];
+        self.play_scene_clips(Some(play.current.clone()));
+        if same_page && matches!(transition, Transition::Slide | Transition::Push) {
+            play.camera = Some(Camera {
+                from: self.pan,
+                to: dest,
+                start: clock,
+            });
+        } else {
+            self.set_camera(dest, self.zoom);
+            play.camera = None;
+        }
+        true
+    }
+
+    fn play_focus(
+        &mut self,
+        play: &mut Prototype,
+        id: Option<NodeId>,
+        keyboard: bool,
+        tx: &mut Tx,
+    ) {
+        if play.focused == id && play.key_focus == keyboard {
+            return;
+        }
+        let mut actions = play.actions(&self.doc, play.focused.as_deref(), &Trigger::Blur, false);
+        actions.extend(play.actions(&self.doc, id.as_deref(), &Trigger::Focus, false));
+        play.focused = id;
+        play.key_focus = keyboard;
+        self.play_actions(play, actions, tx.clock(), Some(tx));
+    }
+
+    pub(crate) fn prototype_hover(&mut self, point: Option<[f32; 2]>, tx: &mut Tx) {
+        let Some(mut play) = self.prototype.take() else {
+            return;
+        };
+        let hit = point.and_then(|point| self.play_hit(&play, point));
+        if hit != play.hovered {
+            let previous = parent_chain(&self.doc, play.hovered.as_deref(), &play.current);
+            let next = parent_chain(&self.doc, hit.as_deref(), &play.current);
+            let mut actions = Vec::new();
+            for id in previous.iter().filter(|id| !next.contains(id)) {
+                actions.extend(play.actions(&self.doc, Some(id), &Trigger::HoverOut, false));
+            }
+            for id in next.iter().rev().filter(|id| !previous.contains(id)) {
+                actions.extend(play.actions(&self.doc, Some(id), &Trigger::HoverIn, false));
+            }
+            play.hovered = hit;
+            self.play_actions(&mut play, actions, tx.clock(), Some(tx));
+            play.refresh(self, tx.clock());
+            self.canvas_gen += 1;
+        } else {
+            tx.live_only();
+        }
+        self.show_prototype(play);
+    }
+
+    pub(crate) fn prototype_drag(&mut self, point: [f32; 2], drag: &Drag, tx: &mut Tx) {
+        if drag.phase == Phase::Move {
+            if let Some(play) = &mut self.prototype
+                && let Some((id, [yaw, pitch])) = &play.orbit_drag
+                && drag.dx.hypot(drag.dy) > 4.0
+            {
+                let orbit = [
+                    (yaw - drag.dx * 0.35 + 180.0).rem_euclid(360.0) - 180.0,
+                    (pitch - drag.dy * 0.35).clamp(-89.0, 89.0),
+                ];
+                let id = id.clone();
+                play.scene_orbits.insert(id.clone(), orbit);
+                self.set_play_scene_orbit(&id, orbit);
+                tx.live_only();
+                return;
+            }
+            self.prototype_hover(Some(point), tx);
+            return;
+        }
+        let Some(mut play) = self.prototype.take() else {
+            return;
+        };
+        let mut hit = self.play_hit(&play, point);
+        if matches!(
+            hit.as_deref().and_then(|id| self.doc.nodes.get(id)),
+            Some(Node::Text(_))
+        ) {
+            hit = hit
+                .as_deref()
+                .and_then(|id| self.doc.nodes.get(id))
+                .and_then(Node::parent_id)
+                .map(str::to_owned);
+        }
+        if drag.cancelled() {
+            play.active = None;
+            play.orbit_drag = None;
+            play.refresh(self, tx.clock());
+            self.show_prototype(play);
+            self.finish_play_scene_orbit();
+            self.canvas_gen += 1;
+            return;
+        }
+        let kind = if drag.phase == Phase::Down {
+            Trigger::Press
+        } else {
+            Trigger::Release
+        };
+        let mut actions = play.actions(&self.doc, hit.as_deref(), &kind, true);
+        if drag.phase == Phase::Down {
+            tx.blur();
+            play.active = hit.clone();
+            play.orbit_drag = parent_chain(&self.doc, hit.as_deref(), &play.current)
+                .into_iter()
+                .find_map(|id| {
+                    let mut scene = sheet_3d::Asset::of(self.doc.nodes.get(&id))?;
+                    if let Some((_, styled, _)) = &play.render
+                        && let Some(&index) = styled.by_id.get(&id)
+                    {
+                        scene.apply_camera_css(styled.nodes[index].style.scene_camera);
+                    }
+                    let orbit = play
+                        .scene_orbits
+                        .get(&id)
+                        .copied()
+                        .unwrap_or(scene.params.camera.orbit);
+                    Some((id, orbit))
+                });
+            let focus = parent_chain(&self.doc, hit.as_deref(), &play.current)
+                .into_iter()
+                .find(|id| play.can_focus(&self.doc, id));
+            self.play_focus(&mut play, focus, false, tx);
+        } else {
+            let same = hit.is_some() && play.active == hit;
+            play.active = None;
+            play.orbit_drag = None;
+            if same && drag.dx.hypot(drag.dy) <= 6.0
+                && hit.as_deref().is_some_and(|id| play.can_activate(&self.doc, id))
+            {
+                let click = play.actions(&self.doc, hit.as_deref(), &Trigger::Click, true);
+                if click.is_empty() {
+                    if let Some(id) = hit.as_deref() {
+                        self.activate_control(&mut play, id, tx);
+                        if !parent_chain(&self.doc, Some(id), &play.current)
+                            .iter()
+                            .any(|id| play.can_focus(&self.doc, id))
+                        {
+                            let timeout = Duration::from_millis(580);
+                            play.hotspots_until = Some(tx.clock() + timeout.as_secs_f64());
+                            tx.wake_after(timeout);
+                        }
+                    }
+                }
+                actions.extend(click);
+            }
+        }
+        self.play_actions(&mut play, actions, tx.clock(), Some(tx));
+        play.refresh(self, tx.clock());
+        self.show_prototype(play);
+        if drag.phase == Phase::Up {
+            self.finish_play_scene_orbit();
+        }
+        self.canvas_gen += 1;
+    }
+
+    fn activate_control(&self, play: &mut Prototype, hit: &str, tx: &mut Tx) {
+        for id in parent_chain(&self.doc, Some(hit), &play.current) {
+            let Some(node) = self.doc.element(&id) else {
+                continue;
+            };
+            if !play.can_activate(&self.doc, &id) {
+                return;
+            }
+            if node.tag == "input"
+                && matches!(
+                    node.attributes.get("type").map(String::as_str),
+                    Some("checkbox" | "radio")
+                )
+            {
+                let checked = play.attribute(&self.doc, &id, "checked").is_some();
+                if node
+                    .attributes
+                    .get("type")
+                    .is_some_and(|kind| kind == "radio")
+                {
+                    if let Some(name) = node.attributes.get("name") {
+                        for other in tree_ids(&self.doc, &play.current) {
+                            if self.doc.element(&other).is_some_and(|e| {
+                                e.tag == "input"
+                                    && e.attributes.get("type").is_some_and(|t| t == "radio")
+                                    && e.attributes.get("name") == Some(name)
+                            }) {
+                                play.set(other, "checked", None);
+                            }
+                        }
+                    }
+                    play.set(id, "checked", Some(String::new()));
+                } else {
+                    play.set(id, "checked", (!checked).then(String::new));
+                }
+                return;
+            }
+            if node.tag == "a"
+                && let Some(url) = node.attributes.get("href").filter(|url| web_url(url))
+            {
+                let _ = tx.open_url(url);
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn prototype_wheel(&mut self, at: [f32; 2], movement: [f32; 2], clock: f64) -> bool {
+        let Some(mut play) = self.prototype.take() else {
+            return false;
+        };
+        let changed = self
+            .play_hit(&play, at)
+            .is_some_and(|hit| play.scroll_container(&hit, movement));
+        if changed {
+            play.sample(self, clock);
+            let actions = play.visible_actions();
+            if !actions.is_empty() {
+                self.play_actions(&mut play, actions, clock, None);
+                play.refresh(self, clock);
+            }
+            self.canvas_gen += 1;
+        }
+        self.show_prototype(play);
+        changed
+    }
+
+    pub(crate) fn prototype_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        let Some(mut play) = self.prototype.take() else {
+            return false;
+        };
+        if event.key == Key::Escape {
+            self.prototype = Some(play);
+            self.stop_prototype();
+            return true;
+        }
+        if event.key == Key::Tab {
+            let frame = play.current.clone();
+            let actions = play.actions(&self.doc, play.focused.as_deref(), &Trigger::KeyDown { key: "Tab".into() }, true);
+            self.play_actions(&mut play, actions, tx.clock(), Some(tx));
+            play.refresh(self, tx.clock());
+            let ids = tree_ids(&self.doc, &play.current)
+                .into_iter()
+                .filter(|id| play.can_focus(&self.doc, id))
+                .collect::<Vec<_>>();
+            let current = play
+                .focused
+                .as_ref()
+                .and_then(|id| ids.iter().position(|item| item == id));
+            let next = if ids.is_empty() {
+                None
+            } else if event.mods.shift {
+                Some(current.map_or(ids.len() - 1, |i| (i + ids.len() - 1) % ids.len()))
+            } else {
+                Some(current.map_or(0, |i| (i + 1) % ids.len()))
+            };
+            if frame == play.current {
+                self.play_focus(&mut play, next.and_then(|i| ids.get(i)).cloned(), true, tx);
+            }
+        } else if let Some(id) = play.focused.clone().filter(|id| play.can_activate(&self.doc, id)) {
+            let named = match &event.key {
+                Key::Text(text) => text.as_str(),
+                Key::Enter => "Enter",
+                Key::Backspace => "Backspace",
+                Key::Delete => "Delete",
+                Key::Left => "ArrowLeft",
+                Key::Right => "ArrowRight",
+                Key::Up => "ArrowUp",
+                Key::Down => "ArrowDown",
+                Key::Home => "Home",
+                Key::End => "End",
+                _ => "",
+            };
+            let mut actions = play.actions(
+                &self.doc,
+                Some(&id),
+                &Trigger::KeyDown { key: named.into() },
+                true,
+            );
+            if let Some(value) = play.field(&self.doc, &id) {
+                let multiline = self.doc.element(&id).is_some_and(|e| e.tag == "textarea");
+                let edit = play.fields.entry(id.clone()).or_insert_with(|| {
+                    let mut edit = rune::TextEdit::new(&value);
+                    edit.set_single_line(!multiline);
+                    edit.set_return_inserts_newline(multiline);
+                    edit
+                });
+                if edit.text != value {
+                    edit.replace_text(&value);
+                }
+                if edit.text.len() < 64 * 1024 || !matches!(event.key, Key::Text(_)) {
+                    edit.key(event, None);
+                }
+                let text = edit.text.clone();
+                play.set(id, "value", Some(text));
+            } else if named == "Enter" || named == " " {
+                let click = play.actions(&self.doc, Some(&id), &Trigger::Click, true);
+                if click.is_empty() {
+                    self.activate_control(&mut play, &id, tx);
+                }
+                actions.extend(click);
+            }
+            self.play_actions(&mut play, actions, tx.clock(), Some(tx));
+        }
+        play.refresh(self, tx.clock());
+        self.show_prototype(play);
+        self.canvas_gen += 1;
+        true
+    }
+
+    pub(crate) fn step_prototype(&mut self, clock: f64, tx: &mut Tx) -> bool {
+        let Some(mut play) = self.prototype.take() else {
+            return false;
+        };
+        if frame_for(&self.doc, &play.current).as_deref() != Some(play.current.as_str()) {
+            self.prototype = Some(play);
+            self.stop_prototype();
+            return true;
+        }
+        let mut changed = false;
+        if let Some(until) = play.hotspots_until {
+            if until <= clock {
+                play.hotspots_until = None;
+                changed = true;
+            } else {
+                tx.wake_after(Duration::from_secs_f64(until - clock));
+            }
+        }
+        if let Some(camera) = &play.camera {
+            let p = ((clock - camera.start) / 0.22).clamp(0.0, 1.0) as f32;
+            let t = 1.0 - (1.0 - p).powi(3);
+            self.set_camera(
+                [
+                    camera.from[0] + (camera.to[0] - camera.from[0]) * t,
+                    camera.from[1] + (camera.to[1] - camera.from[1]) * t,
+                ],
+                self.zoom,
+            );
+            if p == 1.0 {
+                play.camera = None;
+            } else {
+                tx.wake_after(Duration::ZERO);
+            }
+            changed = true;
+        }
+        let mut rebuild = play.revision != self.revision() || play.canvas_version != self.version;
+        if rebuild {
+            play.refresh(self, clock);
+        }
+        let previous_frame = play.current.clone();
+        for action in play.visible_actions() {
+            self.play_actions(&mut play, vec![action], clock, Some(tx));
+            rebuild = true;
+            if play.current != previous_frame {
+                break;
+            }
+        }
+        if play.current == previous_frame {
+            let mut queued = Vec::new();
+            play.timers.retain(|(at, node, id, delay)| {
+                let Some(item) = self.doc.interactions(node).into_iter().find(|item| {
+                    &item.id == id && matches!(item.trigger, Trigger::AfterDelay { ms } if ms == *delay)
+                }) else { return false };
+                if *at <= clock {
+                    queued.push((*at, item.action));
+                    false
+                } else {
+                    tx.wake_after(Duration::from_secs_f64(*at - clock));
+                    true
+                }
+            });
+            queued.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+            for (_, action) in queued {
+                self.play_actions(&mut play, vec![action], clock, Some(tx));
+                rebuild = true;
+                if play.current != previous_frame {
+                    break;
+                }
+            }
+        }
+        if rebuild {
+            play.refresh(self, clock);
+            changed = true;
+        } else if !play.transitions.is_empty() || play.animating {
+            play.sample(self, clock);
+            changed = true;
+        }
+        if let Some(delay) = play.transitions.values().filter_map(|track| track.next_wake(clock)).min() {
+            tx.wake_after(delay);
+        }
+        if play.animating {
+            for track in play.animations.values() {
+                let (_, running) = track.sample(clock);
+                if running {
+                    tx.wake_after(track.next_wake(clock));
+                }
+            }
+        }
+        if changed {
+            self.canvas_gen += 1;
+            self.show_prototype(play);
+        } else {
+            self.prototype = Some(play);
+        }
+        changed
+    }
+}
+
+fn clipped_rect(rect: [f32; 4], clip: [f32; 4]) -> Option<[f32; 4]> {
+    let left = rect[0].max(clip[0]);
+    let top = rect[1].max(clip[1]);
+    let right = (rect[0] + rect[2]).min(clip[0] + clip[2]);
+    let bottom = (rect[1] + rect[3]).min(clip[1] + clip[3]);
+    (left < right && top < bottom).then_some([left, top, right - left, bottom - top])
+}
+
+
+/// While playing, the brief outline of what can be clicked after a click that hit nothing.
+pub(crate) fn outline(t: &crate::theme::Theme, ed: &Editor, mut layer: rune::El) -> rune::El {
+    use rune::el;
+    let Some(play) = &ed.prototype else {
+        return layer;
+    };
+    if play.hotspots_until.is_none() {
+        return layer;
+    }
+    let id = &play.current;
+    let Some(frame) = ed.displayed_rect(id) else {
+        return layer;
+    };
+    for hotspot in tree_ids(&ed.doc, id)
+        .into_iter()
+        .filter(|id| focusable(&ed.doc, id))
+    {
+        if let Some([x, y, w, h]) = ed
+            .displayed_rect(&hotspot)
+            .and_then(|rect| clipped_rect(rect, frame))
+        {
+            layer = layer.child(
+                el().absolute(x * ed.zoom, y * ed.zoom)
+                    .size(w * ed.zoom, h * ed.zoom)
+                    .radius(4.0)
+                    .border(2.0, t.selection),
+            );
+        }
+    }
+    layer
+}
+
+#[derive(Clone, Copy)]
+enum BrowserPlay {
+    Html,
+    React,
+    Compare,
+}
+
+impl App {
+    fn prototype_browser(&mut self, frame: &str, mode: BrowserPlay, tx: &mut Tx) {
+        let result = (|| {
+            let ed = self
+                .editor()
+                .ok_or_else(|| "Open a design to play it.".to_owned())?;
+            let addr = self
+                .server
+                .as_ref()
+                .map_err(|e| format!("The preview server is unavailable. {e}"))?;
+            let dir = self
+                .prefs_file
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .ok_or_else(|| "Save the design to open its browser preview.".to_owned())?;
+            let mut url = sheet_server::play::url(
+                *addr,
+                dir,
+                &ed.design.id,
+                ed.branch.as_ref().map(|draft| draft.id.as_str()),
+                frame,
+            )?;
+            url.push_str(match mode {
+                BrowserPlay::Html => "",
+                BrowserPlay::React => "/react",
+                BrowserPlay::Compare => "/compare",
+            });
+            if let Some(device) = ed.playable(frame) {
+                url.push_str("?device=");
+                url.push_str(device.key());
+            }
+            tx.open_url(&url).map_err(|error| error.to_string())
+        })();
+        if let Err(error) = result
+            && let Some(ed) = self.editor_mut()
+        {
+            ed.status = Some(error);
+        }
+    }
+}
+
+impl App {
+    /// The titlebar's Play: starts this page's playable frame, or stops playing.
+    pub(crate) fn toggle_play(&mut self, tx: &mut Tx) {
+        let clock = tx.clock();
+        self.with_editor(|ed, db| {
+            if ed.prototype.is_some() {
+                ed.stop_prototype();
+                return;
+            }
+            let Some(frame) = ed.global_play_frame() else {
+                ed.status = Some("Nothing on this page can play. Add a frame with text or controls, then press Play.".into());
+                return;
+            };
+            ed.commit_canvas_text(db);
+            ed.start_prototype(frame, clock);
+        });
+    }
+}
+
+/// Play's only chrome, over the canvas: Exit at the top left and, centred, the kinds of
+/// screen this page has a frame for, as one small glass capsule.
+pub(crate) fn play_bar(t: &crate::theme::Theme, ed: &Editor) -> rune::El {
+    use crate::theme::{mo, ty};
+    use crate::widgets::{Felt, chrome_glass, icon_button, label};
+    use rune::{Color, El, col, el, row};
+    let Some(play) = &ed.prototype else {
+        return el();
+    };
+    let enter = |e: El| {
+        e.transition(rune::Transition::offset(0.0, -6.0).combined(rune::Transition::opacity()))
+            .transition_motion(mo::ENTER, mo::EXIT)
+    };
+    let exit = enter(
+        chrome_glass(t, icon_button(t, "prototype/stop", "close", "Exit Play · Esc").size(32.0, 32.0).radius(10.0).continuous_corners())
+            .label("Exit Play")
+            .on_press(|s: &mut App| {
+                if let Some(ed) = s.editor_mut() {
+                    ed.stop_prototype();
+                }
+            }),
+    )
+    .pin(Some(16.0), Some(16.0), None, None);
+    let devices = ed.play_devices();
+    let current = ed.playable(&play.current);
+    let frame = play.current.clone();
+    let previews = enter(chrome_glass(t, icon_button(t, "prototype/options", "more", "Browser previews")
+        .size(32.0, 32.0).radius(10.0).continuous_corners())
+        .on_press(move |s: &mut App| {
+            let frame = frame.clone();
+            s.open_menu(crate::menu::Menu::new("prototype/options", move |s, item, tx| {
+                let mode = match item {
+                    "browser" => BrowserPlay::Html,
+                    "react" => BrowserPlay::React,
+                    "compare" => BrowserPlay::Compare,
+                    _ => return,
+                };
+                s.prototype_browser(&frame, mode, tx);
+            })
+            .item(crate::menu::Item::new("browser", "Open in browser"))
+            .item(crate::menu::Item::new("react", "Run as React"))
+            .item(crate::menu::Item::new("compare", "Compare")));
+        }))
+        .pin(None, Some(16.0), Some(16.0), None);
+    let mut bar = el().w_full().h_full().child(exit).child(previews);
+    if devices.len() > 1 {
+        let mut capsule = chrome_glass(t, row().key("prototype/device").h(32.0).padding(3.0).gap(2.0).radius(10.0).continuous_corners().items_center())
+            .animated_changes();
+        for (device, frame) in devices {
+            let on = Some(device) == current;
+            capsule = capsule.child(
+                row().key(format!("prototype/device/{}", device.key())).h(26.0).px(12.0).radius(7.0).continuous_corners().items_center()
+                    .fill(if on { t.card } else { Color::TRANSPARENT })
+                    .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: Color::BLACK.alpha(if on { 0.12 } else { 0.0 }), inset: false })
+                    .hover(if on { t.card } else { t.hover })
+                    .focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER)
+                    .label(device.label())
+                    .child(label(device.label(), ty::SM, if on { t.ink } else { t.muted_fg }))
+                    .on_press_tx(move |s: &mut App, tx| {
+                        if let Some(ed) = s.editor_mut() {
+                            ed.switch_play_frame(frame.clone(), tx.clock());
+                        }
+                    }),
+            );
+        }
+        bar = bar.child(col().pin(Some(0.0), Some(16.0), Some(0.0), None).items_center().child(enter(capsule)));
+    }
+    bar.pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn play_switches_between_the_screens_built_on_the_page_without_saving() {
+        let mut app = App::init_at(":memory:".into(), true);
+        let design = app
+            .db
+            .as_ref()
+            .expect("database")
+            .create("Responsive Play")
+            .expect("design")
+            .id;
+        app.open(&design);
+        app.with_editor(|ed, db| {
+            ed.viewport = [0.0, 0.0, 1100.0, 800.0];
+            ed.add_frame(db, 1440.0, 900.0, "Desktop");
+            let desktop = ed.selected.clone().expect("desktop frame");
+            assert!(ed.paste_html(db, "<h1>Welcome</h1>"));
+            ed.add_frame(db, 1440.0, 900.0, "Empty backdrop");
+            ed.add_frame(db, 402.0, 2000.0, "Phone");
+            let phone = ed.selected.clone().expect("phone frame");
+            assert!(ed.paste_html(db, "<div style='height:1800px;background:#eee'>Feed</div>"));
+            ed.add_frame(db, 120.0, 40.0, "Label");
+            let saved = ed.doc.clone();
+            let revision = ed.revision();
+
+            ed.select(Some(desktop.clone()));
+            assert_eq!(ed.global_play_frame(), Some(desktop.clone()), "Play starts on the selected screen");
+            ed.start_prototype(desktop.clone(), 0.0);
+            assert_eq!(
+                ed.play_devices(),
+                vec![(Device::Desktop, desktop.clone()), (Device::Phone, phone.clone())],
+                "only screens built on the page, desktop first"
+            );
+            ed.switch_play_frame(phone.clone(), 0.1);
+            assert_eq!(ed.prototype.as_ref().map(|play| play.current.clone()), Some(phone.clone()));
+            let (live, _, layout) = ed.prototype.as_ref().and_then(|play| play.render.clone()).expect("live paint");
+            assert!(live.nodes.get(&phone).and_then(sheet_model::frames::DeviceFrame::of).is_some(), "a phone plays in the phone mockup");
+            assert_eq!(layout.boxes[layout.by_node[&phone]].rect[3], 874.0, "at the phone's screen height");
+            let [x, y, w, _] = ed.displayed_rect(&phone).expect("phone on screen");
+            assert!(ed.prototype_wheel([x + w / 2.0, y + 400.0], [0.0, 300.0], 0.2), "its content scrolls");
+            ed.stop_prototype();
+            assert_eq!(ed.selected, Some(desktop), "exit returns to what was selected");
+            assert_eq!(ed.revision(), revision);
+            assert_eq!(ed.doc, saved);
+        });
+    }
+}

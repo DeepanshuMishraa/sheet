@@ -5,11 +5,13 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+sheet-3d.workspace = true
 sheet-model = { workspace = true }
 sheet-css = { workspace = true }
 sheet-layout = { workspace = true }
 sheet-shaders = { workspace = true }
 rune = { workspace = true }
+rune-fx = { workspace = true }
 sheet-db = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 ureq = "2.12"

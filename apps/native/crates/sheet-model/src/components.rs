@@ -447,7 +447,23 @@ impl Document {
         let (Some(t), Some(l)) = (self.nodes.get(template_id), self.nodes.get(live)) else { return Ok(None) };
         let effects = self.components.get(&inst.component_id).map(|c| c.effects(&inst.props)).unwrap_or_default();
         let fx = effects.get(template_id).map(Vec::as_slice).unwrap_or(&[]);
-        live_from_template(t, l, fx, inst.overrides.get(live)).map(Some)
+        let mut node = live_from_template(t, l, fx, inst.overrides.get(live))?;
+        if let Node::Element(e) = &mut node {
+            crate::interactions::remap_element(e, |target| {
+                inst.bindings.iter().find(|(_, template)| template.as_str() == target).map(|(live, _)| live.clone())
+                    .or_else(|| {
+                        let copy = format!("{}-{target}", inst.root_id);
+                        let parent = self.nodes.get(target)?.parent_id()?;
+                        let expected_parent = if inst.bindings.get(&inst.root_id).is_some_and(|root| root == parent) {
+                            inst.root_id.clone()
+                        } else {
+                            format!("{}-{parent}", inst.root_id)
+                        };
+                        (self.nodes.get(&copy)?.parent_id() == Some(&expected_parent)).then_some(copy)
+                    })
+            });
+        }
+        Ok(Some(node))
     }
 
     /// Recomputes every bound node of instance `id`.
@@ -603,6 +619,11 @@ pub(crate) fn fill_instance(doc: &mut Document, component: &Component, live_root
             if matches!(child, Node::Element(_)) {
                 stack.push((child.id().to_owned(), new_id, unbound));
             }
+        }
+    }
+    for live in clone_map.values() {
+        if let Some(Node::Element(element)) = doc.nodes.get_mut(live) {
+            crate::interactions::remap_element(element, |target| clone_map.get(target).cloned());
         }
     }
     for nested in doc.nested_records_of(&component.id) {

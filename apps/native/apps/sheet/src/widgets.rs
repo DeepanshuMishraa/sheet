@@ -65,6 +65,9 @@ pub fn accent_shell(t: &Theme, e: El) -> El {
 /// by a hairline, with no grey cast. Native `NSGlassEffectView` here came out faint in light
 /// and murky in dark.
 pub fn chrome_glass(t: &Theme, e: El) -> El {
+    if !t.liquid {
+        return chip_shell(t, e);
+    }
     let (top, bottom, edge, lit) = if t.dark {
         (Color::WHITE.alpha(0.13), Color::WHITE.alpha(0.07), Color::WHITE.alpha(0.12), Color::WHITE.alpha(0.18))
     } else {
@@ -157,17 +160,13 @@ pub fn tool(t: &Theme, key: &str, name: &'static str, on: bool) -> El {
 }
 
 /// A text field in a well.
-pub fn field(t: &Theme, key: &str, edit: &TextEdit, style: TextStyle, bind: impl for<'a> Fn(&'a mut App) -> &'a mut TextEdit + 'static) -> El {
-    field_input(t, text_input(edit, style).key(key.to_owned()).w_full().color(t.ink).on_edit(bind), key)
+pub fn field(t: &Theme, key: &str, name: &str, edit: &TextEdit, style: TextStyle, bind: impl for<'a> Fn(&'a mut App) -> &'a mut TextEdit + 'static) -> El {
+    field_input(t, text_input(edit, style).key(key.to_owned()).label(name.to_owned()).w_full().color(t.ink).on_edit(bind), key)
 }
 
 /// The well around an input built by the caller (to add `on_submit` and the like).
 pub fn field_input(t: &Theme, input: El, key: &str) -> El {
     row().key(format!("{key}/well")).h(28.0).w_full().px(8.0).radius(6.0).items_center().fill(t.field).border(1.0, t.field_edge).child(input)
-}
-
-pub fn chevron(open: bool, c: Color) -> El {
-    icon(if open { "chevron-down" } else { "chevron-right" }, 12.0, c)
 }
 
 /// A section's title, with an optional control at its right.
@@ -223,7 +222,7 @@ pub fn switch(t: &Theme, key: &str, on: bool, set: impl Fn(&mut App, bool) + 'st
     let knob = el().key(knob_id.clone()).matched(knob_id).matched_in_place().matched_motion(rune::Spring::new(0.28, 0.12))
         .size(KNOB, KNOB).radius(KNOB / 2.0)
         .scale(if grabbed { 1.45 } else { 1.0 }).scale_motion(mo::GROW);
-    let knob = match (grabbed, crate::lens::ON) {
+    let knob = match (grabbed, t.lens()) {
         (true, true) => knob.box_shadow(drop_shadow(t)).child(crate::lens::glass_layer(crate::lens::Glass::drop(t.dark), KNOB / 2.0)),
         (true, false) => knob.fill(Color::WHITE.alpha(0.55)).box_shadow(drop_shadow(t)),
         (false, _) => knob.fill(Color::WHITE)
@@ -332,12 +331,12 @@ pub fn segmented(t: &Theme, key: &str, segs: Vec<Seg>, chosen: &str, pick: impl 
             let knob = el().key(pill_id.clone()).matched(pill_id.clone()).matched_in_place().matched_motion(rune::Spring::new(0.32, 0.18))
                 .absolute(0.0, 0.0).w_full().h_full().radius(8.0).continuous_corners()
                 .scale(if grabbed { 1.22 } else { 1.0 }).scale_motion(mo::GROW)
-                .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: if crate::lens::ON { Color::TRANSPARENT } else if t.dark { Color::WHITE.alpha(0.12) } else { Color::BLACK.alpha(0.1) }, inset: false });
+                .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: if t.lens() { Color::TRANSPARENT } else if t.dark { Color::WHITE.alpha(0.12) } else { Color::BLACK.alpha(0.1) }, inset: false });
             // On macOS the knob is a drop of lens glass; elsewhere a lit white chip.
             cell = cell.child(if grabbed {
                 let knob = knob.box_shadow(drop_shadow(t));
-                if crate::lens::ON { knob.child(crate::lens::glass_layer(crate::lens::Glass::drop(t.dark), 8.0)) } else { knob.fill(top.alpha(0.5)) }
-            } else if crate::lens::ON {
+                if t.lens() { knob.child(crate::lens::glass_layer(crate::lens::Glass::drop(t.dark), 8.0)) } else { knob.fill(top.alpha(0.5)) }
+            } else if t.lens() {
                 knob.child(crate::lens::glass_layer(crate::lens::Glass::knob(t.dark), 8.0))
             } else {
                 knob.fill(bottom).gradient(top, bottom)
@@ -440,7 +439,7 @@ impl Notice {
     /// message that says what went wrong is never shown as a success), then completions,
     /// else a plain note.
     pub fn of(message: &str) -> Notice {
-        if message.starts_with("Committed “") {
+        if message.starts_with("Saved “") && message.contains("” as a version of ") {
             return Notice::Success;
         }
         let m = format!(" {} ", message.to_ascii_lowercase());
@@ -499,7 +498,7 @@ pub fn toast_with(t: &Theme, key: &str, message: &str, notice: Notice, action: O
         .items_center();
     // Lens glass on macOS (first, under the content); a frosted card elsewhere.
     // Glass keeps only far shadows: near ones would refract into its rim as a grey ring.
-    let shell = if crate::lens::ON {
+    let shell = if t.lens() {
         shell.box_shadow(ambient).child(crate::lens::glass_layer(crate::lens::Glass::panel(t.dark), 14.0))
     } else {
         shell.fill(if t.dark { t.float.alpha(0.8) } else { Color::WHITE.alpha(0.82) }).backdrop_blur(18.0)
@@ -546,14 +545,14 @@ pub fn slider(t: &Theme, key: &str, name: &str, readout: String, value: f32, cha
     let base = 12.0;
     // The pill hangs from the end of the value's share of the track back to the left edge.
     let pill = el().pin(Some(-base), Some(0.0), Some(0.0), Some(0.0)).radius(R - INSET).continuous_corners();
-    let pill = if crate::lens::ON {
+    let pill = if t.lens() {
         pill.child(crate::lens::glass_layer(crate::lens::Glass::knob(t.dark), R - INSET))
     } else {
         let (top, bottom) = if t.dark { (Color::WHITE.alpha(0.16), Color::WHITE.alpha(0.08)) } else { (Color::WHITE, rune::color::hex("#f6f6f4").unwrap_or(Color::WHITE)) };
         pill.fill(bottom).gradient(top, bottom)
             .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: Color::BLACK.alpha(if t.dark { 0.25 } else { 0.06 }), inset: false })
     }
-    .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: if crate::lens::ON { Color::TRANSPARENT } else if t.dark { Color::WHITE.alpha(0.12) } else { Color::BLACK.alpha(0.1) }, inset: false })
+    .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: if t.lens() { Color::TRANSPARENT } else if t.dark { Color::WHITE.alpha(0.12) } else { Color::BLACK.alpha(0.1) }, inset: false })
     .child(handle);
     // While held, a drop of clear glass swells over the handle and rides with it, so the pill's
     // end and the field bend through it. It lands at its place at once (only its size springs),
@@ -566,7 +565,7 @@ pub fn slider(t: &Theme, key: &str, name: &str, readout: String, value: f32, cha
         .motion(Spring::NONE).animated_changes()
         .scale(if grabbed { 1.0 } else { 0.0 }).scale_motion(mo::GROW)
         .box_shadow(drop_shadow(t));
-    let drop = if crate::lens::ON {
+    let drop = if t.lens() {
         drop.child(crate::lens::glass_layer(crate::lens::Glass::drop(t.dark), drop_h / 2.0))
     } else {
         drop.fill(Color::WHITE.alpha(if t.dark { 0.18 } else { 0.5 }))

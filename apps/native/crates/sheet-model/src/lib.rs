@@ -6,13 +6,19 @@
 
 #![forbid(unsafe_code)]
 
+pub mod annotations;
+pub mod assets;
 pub mod code;
 pub mod components;
 pub mod diff;
 mod export;
+pub mod export_presets;
+pub use export::SCENE_RUNTIME;
 pub mod html;
+pub mod interactions;
 pub mod jsx;
 pub mod merge;
+pub mod glass;
 pub mod frames;
 pub mod ops;
 pub mod pages;

@@ -93,12 +93,17 @@ impl crate::App {
     pub fn paste_layers(&mut self, tx: &mut rune::Tx) {
         tx.read_clipboard::<crate::App>(|s, content, _tx| {
             let text = content.text().trim();
-            let ours = !s.clipboard.is_empty() && (text.is_empty() || text == s.clipboard_html.trim() || !looks_like_html(text));
+            if let Some(figma) = content.html().into_iter().chain([text]).find(|markup| sheet_figma::is_clipboard(markup)) {
+                s.paste_figma(figma.to_owned());
+                return;
+            }
+            let markup = if looks_like_html(text) { Some(text) } else { content.html().filter(|html| looks_like_html(html)) };
+            let ours = !s.clipboard.is_empty() && (markup.is_none() || markup == Some(s.clipboard_html.trim()));
             if ours {
                 let clip = s.clipboard.clone();
                 s.with_editor(|e, db| e.paste(db, &clip));
-            } else if looks_like_html(text) {
-                let html = text.to_owned();
+            } else if let Some(markup) = markup {
+                let html = markup.to_owned();
                 s.with_editor(|e, db| {
                     e.paste_html(db, &html);
                 });

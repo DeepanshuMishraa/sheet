@@ -241,6 +241,46 @@ fn with_box_layout<T>(
     })
 }
 
+/// Hit tests and highlights use the same shaping and alignment as the canvas renderer.
+pub(crate) fn with_review_text<T>(run: &TextRun, width: f32, read: impl FnOnce(&rune::text::parley::Layout<rune::text::Ink>, usize) -> T) -> T {
+    let boxes: Vec<_> = span_boxes(run, false).into_iter().map(|(range, style)| SpanBoxRun {
+        start: range.start as u32, end: range.end as u32, style,
+    }).collect();
+    let align = match run.align {
+        sheet_css::style::TextAlign::Start => Alignment::Start,
+        sheet_css::style::TextAlign::Center => Alignment::Center,
+        sheet_css::style::TextAlign::End => Alignment::End,
+        sheet_css::style::TextAlign::Justify => Alignment::Justify,
+    };
+    with_box_layout(run, &spans(run), style(run), &boxes, Some(width + 0.5), align, |layout| {
+        let visible = if run.wrap { run.line_clamp.map_or(layout.len(), |n| n as usize) } else { 1 };
+        read(layout, visible.min(layout.len()))
+    })
+}
+
+/// UTF-8 cursor offsets in one shaped text run. Dragging can cross wrapped lines in that run.
+pub fn review_text_hits(run: &TextRun, width: f32, from: [f32; 2], to: [f32; 2]) -> Option<[usize; 2]> {
+    with_review_text(run, width, |layout, visible| {
+        let last_line = layout.get(visible.checked_sub(1)?)?;
+        let end = last_line.text_range().end;
+        let at = |[x, y]: [f32; 2]| rune::text::cursor_from_point(layout, x, y).index().min(end);
+        Some([at(from), at(to)])
+    })
+}
+
+pub fn review_text_boxes(run: &TextRun, width: f32, start: usize, end: usize) -> Vec<[f32; 4]> {
+    if run.text.get(start..end).is_none_or(str::is_empty) {
+        return Vec::new();
+    }
+    with_review_text(run, width, |layout, visible| {
+        rune::text::range_boxes(layout, start, end, false).into_iter().filter_map(|(b, line)| {
+            let left = b.x0.max(0.0) as f32;
+            let right = (b.x1 as f32).min(width + 0.5);
+            (line < visible && right > left).then_some([left, b.y0 as f32, right - left, (b.y1 - b.y0) as f32])
+        }).collect()
+    })
+}
+
 /// Rune's measurement with no window: the same shaping the frame will draw with.
 pub struct RuneHost<'a> {
     pub images: &'a dyn Fn(&str) -> Option<(f32, f32)>,

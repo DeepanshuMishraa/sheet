@@ -103,23 +103,3 @@ Conventional Commits with scopes: `feat(native): …`, `fix(server): …`, `chor
 | MCP tools | `apps/native/crates/sheet-server/src/tools.rs` (+ `tools.json`) |
 | Hand-off links | `apps/native/crates/sheet-server/src/handoff.rs` |
 | Schema | `apps/native/crates/sheet-db/src/lib.rs` |
-
-## Git worktrees and terminal testing
-
-- Use Clove when you need to create or manage a Git worktree. Read `clove guide`
-  for the installed version. Initialize an unconfigured repo with `clove init`
-  from its primary checkout when you first need a worktree. Review the setup it
-  proposes. Use `clove new <branch>` and pass `--base <ref>` when the task
-  specifies a starting point. Work in the directory Clove returns.
-- Reuse an existing task worktree when one is already assigned. Use Clove to
-  list and remove its own worktrees with `clove ls` and `clove rm <name>`. If
-  Clove is unavailable or the agent host provisions its own checkout, use the
-  host's worktree workflow.
-- Use Rex Terminal and the `rex` skill for CLI and TUI testing, test suites,
-  build checks, dev servers, and terminal actions such as opening tabs,
-  splitting panes, or reading output. Load the skill before running tests.
-  If the agent cannot discover it, run `rex __internal skill`.
-- Run tests with `rex run -c <checkout> --wait -- <command>` so you get the
-  command's exit status. Keep long-running programs in a Rex pane and read
-  output with `rex capture` when needed. Use the shell directly when Rex is
-  unavailable and report that fallback.

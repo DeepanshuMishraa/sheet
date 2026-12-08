@@ -9,20 +9,18 @@ use rune::{El, el, row, text_input};
 use crate::widgets::Felt;
 use crate::App;
 use crate::icons::icon;
-use crate::theme::{Theme, elevation, mo, ty};
+use crate::theme::{Theme, mo, ty};
 use crate::widgets::{field_input, label};
 
-/// The raised look of the tab on screen.
+/// The tab on screen: a soft tint and hairline that read on glass and solid chrome alike.
 fn raised(t: &Theme, e: El) -> El {
-    let [highlight, contact, _] = elevation(t);
-    e.fill(t.float)
-        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: t.edge, inset: false })
-        .box_shadow(highlight)
-        .box_shadow(contact)
+    e.fill(t.ink.alpha(if t.dark { 0.09 } else { 0.06 }))
+        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: t.ink.alpha(if t.dark { 0.1 } else { 0.08 }), inset: false })
 }
 
 fn tab_shell(t: &Theme, key: String, on: bool) -> El {
-    let e = row().key(key).h(30.0).gap(6.0).radius(8.0).items_center().focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER);
+    let e = row().key(key).h(28.0).gap(4.0).radius(7.0).continuous_corners().items_center()
+        .focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER).hover_group_pointer();
     if on { raised(t, e) } else { e.hover(t.hover) }
 }
 
@@ -32,16 +30,16 @@ fn design_tab(t: &Theme, app: &App, id: &str, name: &str, on: bool) -> El {
     let close_id = id.to_owned();
     let name_el = match app.editor().filter(|_| on).and_then(|e| e.name_edit.as_ref()) {
         Some(edit) => el_name_field(t, edit),
-        None => label(name.to_owned(), ty::SM, if on { t.ink } else { t.muted_fg }).truncate().shrink().min_w(0.0),
+        None => label(name.to_owned(), ty::SM, if on { t.ink } else { t.muted_fg }).truncate().shrink().min_w(0.0).group_color(t.ink),
     };
+    // The close button shows on the tab on screen, and on others while hovered.
     let close = row().key(format!("tab/close/{id}")).size(18.0, 18.0).radius(5.0).center().hover(t.hover).focusable(true).felt().label("Close tab")
-        .child(icon("close", 10.0, if on { t.muted_fg } else { t.muted_fg.alpha(0.55) }))
+        .group_opacity(if on { 1.0 } else { 0.0 }, 1.0)
+        .child(icon("close", 10.0, t.muted_fg))
         .on_press(move |s: &mut App| s.close_tab(&close_id));
-    tab_shell(t, format!("tab/{id}"), on).pl(10.0).pr(5.0).min_w(72.0).max_w(196.0).shrink()
+    tab_shell(t, format!("tab/{id}"), on).pl(10.0).pr(5.0).min_w(64.0).max_w(180.0).shrink()
         .help(if on { "Double-click to rename".to_owned() } else { name.to_owned() })
-        .child(icon("file", 13.0, if on { t.ink } else { t.muted_fg }))
-        .child(name_el)
-        .child(el().grow(1.0))
+        .child(name_el.grow(1.0))
         .child(close)
         .on_press(move |s: &mut App| s.open(&open_id))
         .on_double_press(move |s: &mut App| {
@@ -56,6 +54,7 @@ fn el_name_field(t: &Theme, edit: &rune::TextEdit) -> El {
         t,
         text_input(edit, ty::SM)
             .key("design-name")
+            .label("Design name")
             .w_full()
             .color(t.ink)
             .on_edit(|s: &mut App| s.editor_edit(|e| Some(e.name_edit.get_or_insert_with(|| rune::TextEdit::new("")))))
@@ -65,8 +64,9 @@ fn el_name_field(t: &Theme, edit: &rune::TextEdit) -> El {
 }
 
 /// The open designs in strip order, in a row that scrolls sideways once they outgrow the bar.
-pub fn strip(t: &Theme, app: &App) -> El {
-    let mut strip = row().key("tabs").gap(4.0).py(2.0).items_center().animated_changes();
+/// `new`, when given, closes the row right after the last tab.
+pub fn strip(t: &Theme, app: &App, new: Option<El>) -> El {
+    let mut strip = row().key("tabs").gap(2.0).py(2.0).items_center().animated_changes();
     for id in &app.tab_order {
         let active = app.editor().filter(|e| &e.design.id == id);
         let name = active.or_else(|| app.background.iter().map(|b| b.as_ref()).find(|e| &e.design.id == id)).map(|e| e.design.name.clone());
@@ -75,7 +75,9 @@ pub fn strip(t: &Theme, app: &App) -> El {
             .transition(rune::Transition::scale(0.94).combined(rune::Transition::opacity()))
             .transition_motion(mo::ENTER, mo::EXIT));
     }
-    el().key("tabs/scroll").grow(1.0).min_w(0.0).scroll_x().scroll_edge_fade(16.0).child(strip)
+    el().key("tabs/scroll").grow(1.0).min_w(0.0)
+        .scroll_x().scroll_x_wheel(true).scroll_edge_fade(16.0).scroll_margin(16.0)
+        .child(match new { Some(new) => strip.child(new.ml(2.0)), None => strip })
 }
 
 /// Where a step of `step` tabs from `at` lands among `len` tabs, wrapping at the ends. From the
@@ -122,6 +124,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::step_from;
+    use crate::{App, view};
 
     #[test]
     fn stepping_wraps_at_both_ends_and_enters_from_the_file_browser() {
@@ -131,5 +134,25 @@ mod tests {
         assert_eq!(step_from(3, None, 1), Some(0));
         assert_eq!(step_from(3, None, -1), Some(2));
         assert_eq!(step_from(0, None, 1), None);
+    }
+
+    #[test]
+    fn vertical_mouse_wheel_scrolls_overflowing_tabs() {
+        let mut app = App::init_at(":memory:".into(), true);
+        for _ in 0..16 {
+            app.create();
+        }
+        app.go_home();
+        let first = format!("tab/{}", app.tab_order[0]);
+        let mut rt = rune::Runtime::new(app, view, (960.0, 620.0), rune::Env::default());
+        rt.frame(0.0);
+        let (x, y) = rt.find(&first).expect("first tab");
+
+        rt.wheel_event(rune::WheelEvent::new(0.0, -24.0).at(x, y).notch(true));
+        for frame in 1..=30 {
+            rt.frame(f64::from(frame) / 60.0);
+        }
+        let (after, _) = rt.find(&first).expect("partly visible first tab");
+        assert!(after < x - 12.0, "wheel should move the tab left, from {x} to {after}");
     }
 }

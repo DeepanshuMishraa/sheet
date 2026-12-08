@@ -12,6 +12,7 @@ import { DownloadDialog } from './download-dialog'
 import { downloadLabel, downloadTarget, downloadUrl, REPO, type DownloadTarget } from './download'
 import { NavGithubStars } from './github-stars'
 import { HeroDemo } from './hero-demo'
+import { FeatureLinks } from './feature-guides'
 import { ClaudeMark, CodexMark, CursorMark, PlatformMark } from './marks'
 import { chooseTheme, currentTheme, followSystem } from './theme'
 import { WindowControls } from './window-controls'
@@ -396,6 +397,10 @@ export function App() {
               {downloadLabel(target)}
             </a>
           </Reveal>
+        </section>
+        <section className="section">
+          <h2>Feature guides</h2>
+          <FeatureLinks />
         </section>
       </main>
 

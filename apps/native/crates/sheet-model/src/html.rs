@@ -429,6 +429,49 @@ fn squash(s: &str) -> String {
     s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
 }
 
+fn remap_imported_interactions(nodes: &mut [Node], operations: &mut [Operation], doc: &Document, warnings: &mut Vec<String>) {
+    let slot_nodes = operations.iter_mut().filter_map(|op| match op {
+        Operation::InstanceCreate { slots, .. } => Some(slots.values_mut().flatten()),
+        _ => None,
+    }).flatten();
+    let mut nodes: Vec<_> = nodes.iter_mut().map(|node| (node, false))
+        .chain(slot_nodes.map(|node| (node, true))).collect();
+    let play_ids: HashMap<_, _> = nodes.iter().filter_map(|(node, slot)| {
+        let e = node.as_element()?;
+        let can_navigate = !slot && e.parent_id.as_deref().is_none_or(|parent| doc.is_page_node(parent));
+        Some((e.attributes.get(crate::interactions::ID_ATTRIBUTE)?.clone(), (e.id.clone(), can_navigate)))
+    }).collect();
+    for (node, _) in &mut nodes {
+        let Node::Element(e) = node else { continue };
+        e.attributes.remove(crate::interactions::ID_ATTRIBUTE);
+        let Some(raw) = e.attributes.remove(crate::interactions::ATTRIBUTE) else { continue };
+        let Some(mut interactions) = crate::interactions::decode(&raw) else {
+            warnings.push("Invalid prototype interactions were skipped.".into());
+            continue;
+        };
+        interactions.retain_mut(|item| {
+            let navigate = matches!(item.action, crate::interactions::Action::Navigate { .. });
+            let Some(target) = item.action.target_mut() else { return true };
+            if let Some((id, frame)) = play_ids.get(target) {
+                if navigate && !frame {
+                    warnings.push(format!("Interaction `{}` needs a top-level frame to navigate to.", item.id));
+                    return false;
+                }
+                target.clone_from(id);
+                true
+            } else {
+                warnings.push(format!("Interaction `{}` targets a layer outside this import.", item.id));
+                false
+            }
+        });
+        if !interactions.is_empty()
+            && let Ok(json) = serde_json::to_string(&interactions)
+        {
+            e.attributes.insert(crate::interactions::ATTRIBUTE.into(), json);
+        }
+    }
+}
+
 fn px(v: Option<&String>) -> Option<f64> {
     v.and_then(|v| v.trim().strip_suffix("px")).and_then(|n| n.trim().parse().ok())
 }
@@ -510,6 +553,8 @@ impl Builder<'_> {
             } else if key.to_ascii_lowercase().starts_with("on") {
                 self.warnings.push(format!("The {key} handler was left out: designs hold no scripts."));
             } else if key == "data-sheet-node" {
+            } else if key == "layer-name" {
+                a.entry(crate::NAME_ATTRIBUTE.into()).or_insert_with(|| v.clone());
             } else {
                 a.insert(key, v.clone());
             }
@@ -722,6 +767,7 @@ impl Document {
             return Err(format!("The component has more than {MAX_IMPORT_NODES} nodes; split it up. Nothing was imported."));
         }
         let mut nodes = b.nodes;
+        remap_imported_interactions(&mut nodes, &mut b.later, self, &mut warnings);
         if b.tailwind
             && let Some(Node::Element(e)) = nodes.iter_mut().find(|n| n.id() == root)
         {
@@ -804,6 +850,7 @@ impl Document {
         }
         let node_count = b.nodes.len();
         let mut nodes = b.nodes;
+        remap_imported_interactions(&mut nodes, &mut b.later, self, &mut warnings);
 
         // Top-level elements on a page are frames: placed side by side unless the markup
         // places them. A replacement keeps the replaced node's place.

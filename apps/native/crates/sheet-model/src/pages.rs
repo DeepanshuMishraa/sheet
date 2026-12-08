@@ -1,6 +1,7 @@
 //! Pages: Page 1 is every root that is not a page node; each `data-sheet-page` root is its own.
 
-use crate::{Document, Node, NodeId, PAGE_ATTRIBUTE, STAGE_MAIN_KEY};
+use crate::ops::NodePatch;
+use crate::{Document, NAME_ATTRIBUTE, Node, NodeId, Operation, PAGE_ATTRIBUTE, STAGE_MAIN_KEY};
 
 pub const IMPLICIT_PAGE_NAME: &str = "Page 1";
 pub const DEFAULT_PAGE_WIDTH: f64 = 1_440.0;
@@ -40,7 +41,7 @@ impl Document {
     pub fn visible_roots(&self, page: &PageId) -> Vec<NodeId> {
         match page {
             None => self.ordered_roots().into_iter().filter(|id| !self.is_page_node(id)).collect(),
-            Some(id) if self.nodes.contains_key(id) => vec![id.clone()],
+            Some(id) if self.is_page_node(id) => vec![id.clone()],
             Some(_) => Vec::new(),
         }
     }
@@ -118,5 +119,46 @@ impl Document {
             },
         };
         Some((parent, order))
+    }
+
+    /// The operations that delete `page` and everything on it. Page 1 has no node, so deleting
+    /// it clears its layers and promotes the next page into its place. Refuses (returns `None`)
+    /// the last remaining page or a page that no longer exists.
+    pub fn plan_page_delete(&self, page: &PageId) -> Option<Vec<Operation>> {
+        let pages = self.pages();
+        if pages.len() < 2 {
+            return None;
+        }
+        let Some(id) = page else {
+            let next = pages.get(1)?.id.clone()?;
+            let mut ops: Vec<Operation> = self.visible_roots(&None).into_iter().map(|id| Operation::NodeDelete { id }).collect();
+            let promoted = Some(next.clone());
+            let name = pages.get(1).map(|p| p.name.clone());
+            let color = self.stage_color(&promoted).map(str::to_owned);
+            if color.is_some() {
+                ops.push(Operation::PageSetStage { page_id: promoted.clone(), color: None });
+            }
+            if self.is_bounded_page(&promoted) {
+                ops.push(Operation::NodePatch {
+                    id: next,
+                    patch: NodePatch::Element {
+                        tag: None,
+                        attributes: [(PAGE_ATTRIBUTE.into(), None), (NAME_ATTRIBUTE.into(), name.clone())].into(),
+                        styles: Default::default(),
+                    },
+                });
+            } else {
+                for child in self.ordered_children(Some(&next)) {
+                    ops.push(Operation::NodeMove { id: child.id().to_owned(), parent_id: None, order: child.order() });
+                }
+                ops.push(Operation::NodeDelete { id: next });
+            }
+            ops.push(Operation::PageSetName { name });
+            if color.as_deref() != self.stage_color(&None) {
+                ops.push(Operation::PageSetStage { page_id: None, color });
+            }
+            return Some(ops);
+        };
+        self.is_page_node(id).then(|| vec![Operation::NodeDelete { id: id.clone() }])
     }
 }
