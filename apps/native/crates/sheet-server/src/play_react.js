@@ -9,7 +9,7 @@ const renamed = {
   autofocus: "autoFocus", autocomplete: "autoComplete", colspan: "colSpan",
   rowspan: "rowSpan", maxlength: "maxLength", minlength: "minLength", srcset: "srcSet",
 };
-const flags = new Set(["autofocus", "checked", "controls", "disabled", "hidden", "loop",
+const flags = new Set(["autofocus", "checked", "controls", "disabled", "hidden", "inert", "loop",
   "multiple", "muted", "open", "readonly", "required", "reversed", "selected"]);
 const voidTags = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input",
   "link", "meta", "param", "source", "track", "wbr"]);
@@ -23,7 +23,7 @@ function compile(node, key) {
   if (style !== null) props.ref = element => { element?.setAttribute("style", style); };
   for (const { name, value } of node.attributes) {
     const lower = name.toLowerCase();
-    if (lower.startsWith("on") || lower === "ref" || lower === "key" || lower === "style"
+    if (lower.startsWith("on") || lower === "ref" || lower === "key" || lower === "style" || lower === "children"
       || lower === "srcdoc" || lower === "dangerouslysetinnerhtml" || lower === "innerhtml") continue;
     if (lower === "checked" && tag === "input") props.defaultChecked = true;
     else if (lower === "value" && (tag === "input" || tag === "select")) props.defaultValue = value;

@@ -9,7 +9,7 @@ use wgpu::util::DeviceExt;
 use crate::decode::{Mesh, Motion, Scene, Vertex};
 use crate::deform::Deform;
 use crate::sort::{Points, Sort};
-use crate::{Asset, Light};
+use crate::{Asset, Kind, Light};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -62,6 +62,8 @@ struct Batch {
     range: std::ops::Range<u32>,
     material: wgpu::BindGroup,
     node: u32,
+    blended: bool,
+    center: Vec3,
 }
 
 struct AnimatedVertices {
@@ -75,9 +77,10 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     mesh: wgpu::RenderPipeline,
+    mesh_blended: wgpu::RenderPipeline,
     splats: wgpu::RenderPipeline,
-    sort: Sort,
-    cached: HashMap<String, Result<Geometry, String>>,
+    sort: Option<Sort>,
+    cached: HashMap<(String, Kind), Geometry>,
 }
 
 impl Renderer {
@@ -88,7 +91,49 @@ impl Renderer {
             source: wgpu::ShaderSource::Wgsl(include_str!("draw.wgsl").into()),
         });
         let mesh_attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x2];
-        let pipeline = |splat: bool, buffers: &[Option<wgpu::VertexBufferLayout<'_>>]| {
+        let buffer_layout = |binding, visibility, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
+        let uniform = wgpu::BufferBindingType::Uniform;
+        let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("glTF camera"),
+            entries: &[buffer_layout(0, wgpu::ShaderStages::VERTEX_FRAGMENT, uniform)],
+        });
+        let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("glTF materials"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                buffer_layout(2, wgpu::ShaderStages::FRAGMENT, uniform),
+            ],
+        });
+        let pose_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("glTF transforms"),
+            entries: &[buffer_layout(0, wgpu::ShaderStages::VERTEX, wgpu::BufferBindingType::Storage { read_only: true })],
+        });
+        let mesh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("glTF pipelines"),
+            bind_group_layouts: &[Some(&camera_layout), Some(&material_layout), Some(&pose_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = |splat: bool, depth_write: bool, buffers: &[Option<wgpu::VertexBufferLayout<'_>>]| {
             let (vs, fs) = if splat {
                 ("splat_vertex", "splat_fragment")
             } else {
@@ -96,7 +141,7 @@ impl Renderer {
             };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(vs),
-                layout: None,
+                layout: (!splat).then_some(&mesh_layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some(vs),
@@ -106,7 +151,7 @@ impl Renderer {
                 primitive: Default::default(),
                 depth_stencil: (!splat).then_some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(true),
+                    depth_write_enabled: Some(depth_write),
                     depth_compare: Some(wgpu::CompareFunction::Less),
                     stencil: Default::default(),
                     bias: Default::default(),
@@ -126,32 +171,32 @@ impl Renderer {
                 cache: None,
             })
         };
-        let mesh = pipeline(
-            false,
-            &[Some(wgpu::VertexBufferLayout {
-                array_stride: size_of::<Vertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &mesh_attributes,
-            })],
-        );
-        let splats = pipeline(true, &[]);
+        let mesh_buffers = [Some(wgpu::VertexBufferLayout {
+            array_stride: size_of::<Vertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &mesh_attributes,
+        })];
+        let mesh = pipeline(false, true, &mesh_buffers);
+        let mesh_blended = pipeline(false, false, &mesh_buffers);
+        let splats = pipeline(true, false, &[]);
         Self {
             device: device.clone(),
             queue: gpu.queue.clone(),
             mesh,
+            mesh_blended,
             splats,
-            sort: Sort::new(device),
+            sort: (device.limits().max_storage_buffers_per_shader_stage >= 6).then(|| Sort::new(device)),
             cached: HashMap::new(),
         }
     }
 
     pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
-        self.cached.retain(|id, _| keep(id));
+        self.cached.retain(|(id, _), _| keep(id));
     }
 
     /// After the first render the player can skip pumping static models during Play.
     pub fn is_animated(&self, id: &str) -> bool {
-        matches!(self.cached.get(id), Some(Ok(Geometry::Mesh { motion, .. })) if motion.animated())
+        matches!(self.cached.get(&(id.to_owned(), Kind::Model)), Some(Geometry::Mesh { motion, .. }) if motion.animated())
     }
 
     pub fn render(
@@ -175,18 +220,19 @@ impl Renderer {
         load: &dyn Fn(&str) -> Option<Vec<u8>>,
     ) -> Result<Pixels, String> {
         let device = &self.device;
-        let geometry = self
-            .cached
-            .entry(asset.id.clone())
-            .or_insert_with(|| {
+        if asset.kind == Kind::Splat && self.sort.is_none() {
+            return Err("This GPU cannot sort Gaussian splats. Use a mesh or a GPU with six compute storage bindings.".into());
+        }
+        let geometry = match self.cached.entry((asset.id.clone(), asset.kind)) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
                 let bytes = load(&asset.id).ok_or("The 3D asset is missing from the library.")?;
-                Ok(match Scene::read(asset.kind, &bytes)? {
+                entry.insert(match Scene::read(asset.kind, &bytes)? {
                     Scene::Mesh(mesh) => upload_mesh(device, &self.queue, &self.mesh, mesh),
                     Scene::Splats(points) => Geometry::Splats(Points::upload(device, &points)),
                 })
-            })
-            .as_mut()
-            .map_err(|error| error.clone())?;
+            }
+        };
         let scale = scale.min(2048.0 / size.0.max(size.1).max(1.0));
         let width = (size.0 * scale).ceil().clamp(1.0, 2048.0) as u32;
         let height = (size.1 * scale).ceil().clamp(1.0, 2048.0) as u32;
@@ -257,8 +303,9 @@ impl Renderer {
                 motion,
                 deformations,
             } => {
-                if motion.animated() {
-                    let pose = motion.pose(clip_time);
+                let pose = (motion.animated() || batches.iter().any(|batch| batch.blended))
+                    .then(|| motion.pose(clip_time));
+                if motion.animated() && let Some(pose) = &pose {
                     self.queue.write_buffer(
                         transforms,
                         0,
@@ -297,6 +344,13 @@ impl Renderer {
                     0,
                     1,
                     batches,
+                    pose.as_ref().map(|pose| {
+                        let mut ordered: Vec<_> = batches.iter().filter(|batch| batch.blended).collect();
+                        let depth = |batch: &Batch| pose.worlds.get(batch.node as usize)
+                            .map_or(batch.center, |world| world.transform_point3(batch.center)).dot(back);
+                        ordered.sort_by(|a, b| depth(a).total_cmp(&depth(b)));
+                        (&self.mesh_blended, ordered)
+                    }),
                     Some(pose_group),
                     None,
                 );
@@ -307,9 +361,8 @@ impl Renderer {
                 } else {
                     params.point_budget
                 };
-                let count = self
-                    .sort
-                    .encode(device, &mut encoder, points, back.into(), budget);
+                let sort = self.sort.as_ref().ok_or("This GPU cannot sort Gaussian splats.")?;
+                let count = sort.encode(device, &mut encoder, points, back.into(), budget);
                 let splat_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("Sorted Gaussian geometry"),
                     layout: &self.splats.get_bind_group_layout(1),
@@ -339,6 +392,7 @@ impl Renderer {
                     6,
                     count,
                     &[],
+                    None,
                     None,
                     Some(&splat_group),
                 );
@@ -441,7 +495,11 @@ fn upload_mesh(
                     primitive.roughness,
                     primitive.metallic,
                     primitive.cutoff,
-                    0.0,
+                    match primitive.alpha {
+                        gltf::material::AlphaMode::Opaque => 0.0,
+                        gltf::material::AlphaMode::Mask => 1.0,
+                        gltf::material::AlphaMode::Blend => 2.0,
+                    },
                 ]],
                 wgpu::BufferUsages::UNIFORM,
             );
@@ -463,10 +521,19 @@ fn upload_mesh(
                     },
                 ],
             });
+            let mut min = Vec3::splat(f32::INFINITY);
+            let mut max = Vec3::splat(f32::NEG_INFINITY);
+            for vertex in &mesh.vertices[primitive.range.start as usize..primitive.range.end as usize] {
+                let point = Vec3::from_array(vertex.position);
+                min = min.min(point);
+                max = max.max(point);
+            }
             Batch {
                 range: primitive.range,
                 material,
                 node,
+                blended: primitive.alpha == gltf::material::AlphaMode::Blend,
+                center: min + (max - min) * 0.5,
             }
         })
         .collect();
@@ -524,6 +591,7 @@ fn draw(
     vertices: u32,
     instances: u32,
     batches: &[Batch],
+    blended: Option<(&wgpu::RenderPipeline, Vec<&Batch>)>,
     poses: Option<&wgpu::BindGroup>,
     splats: Option<&wgpu::BindGroup>,
 ) {
@@ -572,9 +640,16 @@ fn draw(
     if batches.is_empty() {
         pass.draw(0..vertices, 0..instances);
     } else {
-        for batch in batches {
+        for batch in batches.iter().filter(|batch| !batch.blended) {
             pass.set_bind_group(1, &batch.material, &[]);
             pass.draw(batch.range.clone(), batch.node..batch.node + 1);
+        }
+        if let Some((pipeline, ordered)) = blended && !ordered.is_empty() {
+            pass.set_pipeline(pipeline);
+            for batch in ordered {
+                pass.set_bind_group(1, &batch.material, &[]);
+                pass.draw(batch.range.clone(), batch.node..batch.node + 1);
+            }
         }
     }
 }

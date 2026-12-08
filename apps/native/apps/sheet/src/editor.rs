@@ -834,7 +834,9 @@ impl Editor {
     }
 
     pub(crate) fn sync_preview_scenes(&mut self) {
-        if !self.scene_boxes.is_empty() {
+        if !self.scene_boxes.is_empty()
+            || self.doc.nodes.values().any(|node| sheet_3d::Asset::of(Some(node)).is_some())
+        {
             self.sync_shaders();
         }
     }
@@ -1194,12 +1196,32 @@ impl Editor {
             return;
         }
         let Ok(value) = serde_json::to_string(&params) else { return };
-        let patch = NodePatch::Element {
-            tag: None,
-            attributes: BTreeMap::from([(sheet_3d::PARAMS.into(), Some(value))]),
-            styles: BTreeMap::new(),
+        let mut attributes = BTreeMap::from([(sheet_3d::PARAMS.into(), Some(value))]);
+        let operation = if let Some(binding) = self.doc.bound_index().remove(id) {
+            use sheet_model::Override;
+            let Some(instance) = self.doc.instances.get(&binding.instance) else { return };
+            let properties = match instance.overrides.get(id) {
+                Some(Override::Attributes { attributes: existing, properties }) => {
+                    attributes.extend(existing.iter().filter(|(key, _)| key.as_str() != sheet_3d::PARAMS)
+                        .map(|(key, value)| (key.clone(), value.clone())));
+                    properties.clone()
+                }
+                Some(Override::CustomProperties { properties }) => properties.clone(),
+                None => BTreeMap::new(),
+                Some(_) => {
+                    self.status = Some("This component layer has an incompatible override. Detach the instance to edit the scene.".into());
+                    return;
+                }
+            };
+            Operation::InstanceSetOverride {
+                instance_id: binding.instance,
+                id: id.into(),
+                value: Override::Attributes { attributes, properties },
+            }
+        } else {
+            Operation::NodePatch { id: id.into(), patch: NodePatch::Element { tag: None, attributes, styles: BTreeMap::new() } }
         };
-        self.transact(db, Transaction::new("Edit 3D scene", vec![Operation::NodePatch { id: id.into(), patch }]));
+        self.transact(db, Transaction::new("Edit 3D scene", vec![operation]));
     }
 
     /// A shader from the gallery: top level and free-positioned, placed like a frame.

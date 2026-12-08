@@ -119,6 +119,7 @@ impl GlassPass {
             if canvas
                 && slot.mark & GROUP_MASK != 0
                 && let Some(other) = slots.peek()
+                && other.index == slot.index + 1
                 && slot.mark == other.mark
                 && slot.data == other.data
                 && slot.scale == other.scale

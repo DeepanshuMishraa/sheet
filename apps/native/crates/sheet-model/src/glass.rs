@@ -49,6 +49,7 @@ pub(crate) fn web_styles(
     let Some(mode) = authored.get("--glass") else {
         return std::borrow::Cow::Borrowed(authored);
     };
+    let priority = if mode.trim_end().ends_with("!important") { " !important" } else { "" };
     let mode = mode.trim().trim_end_matches("!important").trim();
     let (frost, tint) = match mode {
         "clear" => ("0", "#ffffff0f"),
@@ -57,7 +58,8 @@ pub(crate) fn web_styles(
         _ => return std::borrow::Cow::Borrowed(authored),
     };
     let mut style = authored.clone();
-    style.insert("--sheet-glass-lens".into(), if mode == "none" { "0" } else { "1" }.into());
+    let lens = if mode == "none" { "0" } else { "1" };
+    style.insert("--sheet-glass-lens".into(), format!("{lens}{priority}"));
     let filter = if mode == "none" {
         "none".into()
     } else {
@@ -66,19 +68,20 @@ pub(crate) fn web_styles(
     for property in ["backdrop-filter", "-webkit-backdrop-filter"] {
         style
             .entry(property.into())
-            .or_insert_with(|| filter.clone());
+            .or_insert_with(|| format!("{filter}{priority}"));
     }
     if !style.contains_key("background") {
         style
             .entry("background-color".into())
-            .or_insert_with(|| format!("var(--glass-tint, {tint})"));
+            .or_insert_with(|| if mode == "none" {
+                format!("transparent{priority}")
+            } else {
+                format!("var(--glass-tint, {tint}){priority}")
+            });
     }
     style.entry("box-shadow".into()).or_insert_with(|| {
-        if mode == "none" {
-            "none".into()
-        } else {
-            "inset 0 1px 1px #ffffff65, inset 0 -1px 1px #ffffff28".into()
-        }
+        let shadow = if mode == "none" { "none" } else { "inset 0 1px 1px #ffffff65, inset 0 -1px 1px #ffffff28" };
+        format!("{shadow}{priority}")
     });
     std::borrow::Cow::Owned(style)
 }

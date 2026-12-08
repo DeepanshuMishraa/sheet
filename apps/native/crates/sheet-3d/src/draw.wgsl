@@ -43,7 +43,7 @@ fn mesh_vertex(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>,
 @fragment
 fn mesh_fragment(input: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let albedo = input.color * textureSample(base_color, base_sampler, input.uv);
-    if albedo.a <= max(0.001, material.z) {
+    if material.w == 1.0 && albedo.a < material.z {
         discard;
     }
     let world_normal = normalize(input.normal + vec3(0.00001, 0.0, 0.0));
@@ -56,7 +56,7 @@ fn mesh_fragment(input: Surface, @builtin(front_facing) front: bool) -> @locatio
     let fresnel = mix(vec3(0.04), albedo.rgb, material.y);
     let specular = fresnel * pow(max(dot(normal, half_dir), 0.0), sharpness) * directional;
     let srgb = pow(max(diffuse + specular, vec3(0.0)), vec3(1.0 / 2.2));
-    return vec4(srgb, albedo.a);
+    return vec4(srgb, select(1.0, albedo.a, material.w == 2.0));
 }
 
 struct Gaussian {

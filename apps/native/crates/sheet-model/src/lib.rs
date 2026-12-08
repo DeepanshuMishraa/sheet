@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod annotations;
+pub mod assets;
 pub mod code;
 pub mod components;
 pub mod diff;

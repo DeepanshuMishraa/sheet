@@ -89,7 +89,7 @@ pub fn save_web_assets(db: &Db, output: &Path, content: &str) -> Result<String, 
         fs::write(folder.join("render-scenes.mjs"), runtime).map_err(|e| e.to_string())?;
         fs::write(
             folder.join("render-scenes.d.mts"),
-            "export function mountSheetScenes(root: ParentNode): () => void;\n",
+            "export function mountSheetScenes(root: ParentNode, base?: string): () => void;\n",
         ).map_err(|e| e.to_string())?;
     }
     Ok(content)

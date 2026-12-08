@@ -109,10 +109,6 @@ pub(crate) fn frame_for(doc: &Document, id: &str) -> Option<NodeId> {
     (at.as_element().is_some() && !doc.is_page_node(at.id())).then(|| at.id().to_owned())
 }
 
-fn intersects(a: [f32; 4], b: [f32; 4]) -> bool {
-    a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1]
-}
-
 fn tree_ids(doc: &Document, root: &str) -> Vec<NodeId> {
     std::iter::once(root.to_owned())
         .chain(doc.descendants(&doc.index(), root))
@@ -347,13 +343,7 @@ impl Prototype {
             if let Some(old) = previous
                 && old != values
             {
-                let mut from = old.clone();
-                if let Some(track) = self.transitions.remove(id) {
-                    from.extend(track.values_at(clock));
-                }
-                if let Some(track) = crate::playback::LiveTransition::new(&from, values, clock) {
-                    self.transitions.insert(id.clone(), track);
-                }
+                self.transitions.entry(id.clone()).or_default().retarget(old, values, clock);
             }
         }
         self.animations
@@ -542,7 +532,7 @@ impl Prototype {
     }
 
     fn visible_actions(&mut self) -> Vec<Action> {
-        let Some((doc, _, layout)) = &self.render else {
+        let Some((doc, styled, layout)) = &self.render else {
             return Vec::new();
         };
         let Some(&frame) = layout.by_node.get(&self.current) else {
@@ -552,11 +542,24 @@ impl Prototype {
         let mut actions = Vec::new();
         let viewport = layout.boxes[frame].rect;
         for id in tree_ids(doc, &self.current) {
-            if layout
-                .by_node
-                .get(&id)
-                .is_some_and(|index| intersects(viewport, layout.boxes[*index].rect))
-            {
+            let visible_rect = layout.by_node.get(&id).and_then(|&index| {
+                let mut rect = clipped_rect(layout.boxes[index].rect, viewport)?;
+                for parent in parent_chain(doc, Some(&id), &self.current).into_iter().skip(1) {
+                    let Some(&index) = layout.by_node.get(&parent) else { continue };
+                    let box_ = &layout.boxes[index];
+                    let style = &styled.nodes[box_.styled].style;
+                    let [mut x, mut y, mut w, mut h] = box_.rect;
+                    if style.overflow_x == Overflow::Visible {
+                        [x, w] = [rect[0], rect[2]];
+                    }
+                    if style.overflow_y == Overflow::Visible {
+                        [y, h] = [rect[1], rect[3]];
+                    }
+                    rect = clipped_rect(rect, [x, y, w, h])?;
+                }
+                Some(rect)
+            });
+            if visible_rect.is_some() {
                 if !self.visible.contains(&id) {
                     actions.extend(self.actions(doc, Some(&id), &Trigger::ScrollInto, false));
                 }
@@ -816,15 +819,20 @@ impl Editor {
                 }
                 Action::OpenUrl { .. } => {}
                 Action::ScrollTo { target } => {
-                    if let Some((_, _, layout)) = play.render.as_ref()
-                        && let (Some(&at), Some(&frame)) = (
-                            layout.by_node.get(&target),
-                            layout.by_node.get(&play.current),
-                        )
+                    if let Some((doc, styled, layout)) = play.render.as_ref()
+                        && let Some(&index) = layout.by_node.get(&target)
                     {
-                        let [x, y, ..] = layout.boxes[at].rect;
-                        let [fx, fy, ..] = layout.boxes[frame].rect;
-                        play.scroll_container(&target, [x - fx, y - fy]);
+                        let [x, y, ..] = layout.boxes[index].rect;
+                        let movement = parent_chain(doc, Some(&target), &play.current).into_iter().skip(1)
+                            .find_map(|id| {
+                                let box_ = &layout.boxes[*layout.by_node.get(&id)?];
+                                let style = &styled.nodes[box_.styled].style;
+                                (style.overflow_x == Overflow::Scroll || style.overflow_y == Overflow::Scroll)
+                                    .then_some((id, [x - box_.rect[0], y - box_.rect[1]]))
+                            });
+                        if let Some((container, movement)) = movement {
+                            play.scroll_container(&container, movement);
+                        }
                     }
                 }
             }
@@ -1103,8 +1111,10 @@ impl Editor {
             return true;
         }
         if event.key == Key::Tab {
+            let frame = play.current.clone();
             let actions = play.actions(&self.doc, play.focused.as_deref(), &Trigger::KeyDown { key: "Tab".into() }, true);
             self.play_actions(&mut play, actions, tx.clock(), Some(tx));
+            play.refresh(self, tx.clock());
             let ids = tree_ids(&self.doc, &play.current)
                 .into_iter()
                 .filter(|id| play.can_focus(&self.doc, id))
@@ -1120,7 +1130,9 @@ impl Editor {
             } else {
                 Some(current.map_or(0, |i| (i + 1) % ids.len()))
             };
-            self.play_focus(&mut play, next.and_then(|i| ids.get(i)).cloned(), true, tx);
+            if frame == play.current {
+                self.play_focus(&mut play, next.and_then(|i| ids.get(i)).cloned(), true, tx);
+            }
         } else if let Some(id) = play.focused.clone().filter(|id| play.can_activate(&self.doc, id)) {
             let named = match &event.key {
                 Key::Text(text) => text.as_str(),
@@ -1249,8 +1261,16 @@ impl Editor {
             play.sample(self, clock);
             changed = true;
         }
-        if !play.transitions.is_empty() || play.animating {
-            tx.wake_after(Duration::ZERO);
+        if let Some(delay) = play.transitions.values().filter_map(|track| track.next_wake(clock)).min() {
+            tx.wake_after(delay);
+        }
+        if play.animating {
+            for track in play.animations.values() {
+                let (_, running) = track.sample(clock);
+                if running {
+                    tx.wake_after(track.next_wake(clock));
+                }
+            }
         }
         if changed {
             self.canvas_gen += 1;

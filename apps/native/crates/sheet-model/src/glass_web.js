@@ -50,7 +50,12 @@ function mountSheetGlass(root = document.documentElement) {
     const radius = css.borderTopLeftRadius.endsWith("%")
       ? Math.min(width, height) * parseFloat(css.borderTopLeftRadius) / 100
       : parseFloat(css.borderTopLeftRadius) || 0;
-    const depth = Math.min(40, Math.max(1, parseFloat(css.getPropertyValue("--glass-depth")) || 12));
+    const authoredDepth = parseFloat(css.getPropertyValue("--glass-depth"));
+    const depth = Number.isFinite(authoredDepth) ? Math.min(40, Math.max(0, authoredDepth)) : 12;
+    if (depth === 0) {
+      removeFilter(layer);
+      return;
+    }
     const refraction = Number.parseFloat(css.getPropertyValue("--glass-refraction"));
     const strength = Number.isFinite(refraction) ? Math.max(0, Math.min(1, refraction)) : 0.6;
     const key = [width, height, radius, depth, strength].map(n => Math.round(n * 64)).join("/");
@@ -154,6 +159,7 @@ function mountSheetGlass(root = document.documentElement) {
   });
   changes.observe(root, { attributes: true, childList: true, subtree: true });
   const lifecycle = new AbortController();
+  view.addEventListener("resize", requestRefresh, { signal: lifecycle.signal });
   for (const event of ["pointerover", "pointerout", "pointerdown", "pointerup", "focusin", "focusout", "transitionend", "animationend"]) {
     root.addEventListener(event, requestRefresh, { signal: lifecycle.signal });
   }

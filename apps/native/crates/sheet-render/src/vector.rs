@@ -573,8 +573,26 @@ mod tests {
     }
 
     #[test]
+    fn svg_stage_tint_and_implicit_stops_match_canvas_colours() {
+        let doc = Document::empty("svg", "SVG", 1.0);
+        let import = doc.import_html(
+            r#"<div style="width:100px;height:50px;background:linear-gradient(90deg,red 0%,green,blue 20%,white 100%)"></div><div style="width:100px;height:50px;--glass:regular;--glass-tint:#00ff00"></div>"#,
+            sheet_model::html::Target::Append { parent: None },
+        ).expect("layers");
+        let mut operations = import.operations;
+        operations.push(sheet_model::Operation::PageSetStage { page_id: None, color: Some("#808080".into()) });
+        let doc = Rc::new(doc.apply(&sheet_model::Transaction::new("Create", operations)).expect("design").document);
+        let images = crate::Images::default();
+        let export = svg(doc, &CaptureOptions { root: None, width: 1440.0, pixel_ratio: 1.0, format: ImageFormat::Png, images: &images })
+            .expect("SVG");
+        assert!(export.svg.contains("fill=\"#808080\""));
+        assert!(export.svg.contains("fill=\"#00ff00\""));
+        assert!(export.svg.contains("offset=\"0.1\" stop-color=\"#008000\""));
+    }
+
+    #[test]
     fn outer_svg_keeps_its_view_box() {
-        let inner = strip_outer_svg(r#"<svg viewBox="0 0 24 24" width="1em"><path d="M0 0"/></svg>"#);
-        assert_eq!(inner, r#"<svg width="100%" height="100%" viewBox="0 0 24 24"><path d="M0 0"/></svg>"#);
+        let inner = strip_outer_svg(r#"<svg viewBox="0 0 24 24" width="1em" stroke-width="4" style="color:red" aria-label="A &amp; B"><path d="M0 0"/></svg>"#);
+        assert_eq!(inner, r#"<svg width="100%" height="100%" viewBox="0 0 24 24" stroke-width="4" style="color:red" aria-label="A &amp; B"><path d="M0 0"/></svg>"#);
     }
 }

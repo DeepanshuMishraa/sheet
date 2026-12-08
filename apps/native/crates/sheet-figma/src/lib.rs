@@ -29,13 +29,16 @@ pub struct FigmaImport {
 }
 
 pub fn is_clipboard(html: &str) -> bool {
-    html.contains("<!--(figma)")
+    clipboard_payload(html).is_some()
+}
+
+fn clipboard_payload(html: &str) -> Option<&str> {
+    [("<!--(figma)", "(/figma)-->"), ("&lt;!--(figma)", "(/figma)--&gt;")].into_iter()
+        .find_map(|(open, close)| html.split_once(open)?.1.split_once(close).map(|(payload, _)| payload))
 }
 
 pub fn from_clipboard(html: &str) -> Result<FigmaImport, String> {
-    let payload = html.split_once("<!--(figma)")
-        .and_then(|(_, tail)| tail.split_once("(/figma)-->"))
-        .map(|(data, _)| data)
+    let payload = clipboard_payload(html)
         .ok_or("Sheet couldn't read the Figma clipboard. Copy the layers again or import a saved .fig file.")?;
     if payload.len() > MAX_CLIPBOARD {
         return Err("The Figma selection is too large to paste. Import a saved .fig file.".into());

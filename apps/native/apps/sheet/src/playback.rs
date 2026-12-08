@@ -582,45 +582,82 @@ impl Playback {
 
 /// A property's value when nothing sets it, for the ones motion commonly moves.
 /// Only the forward half of a transition, from the last visible values to the new cascade.
+#[derive(Default)]
 pub(crate) struct LiveTransition {
+    properties: BTreeMap<String, LiveProperty>,
+}
+
+struct LiveProperty {
     start: f64,
-    track: TransitionTrack,
+    from: String,
+    to: String,
+    timing: Timing,
 }
 
 impl LiveTransition {
-    pub(crate) fn new(from: &BTreeMap<String, String>, to: &BTreeMap<String, String>, start: f64) -> Option<Self> {
+    pub(crate) fn retarget(&mut self, previous: &BTreeMap<String, String>, to: &BTreeMap<String, String>, clock: f64) {
         use crate::motion::priority;
         let layers = Motion::Transition.effective_layers(to);
-        if layers.is_empty() { return None; }
-        let keys = from.keys().chain(to.keys()).collect::<std::collections::BTreeSet<_>>();
-        let props = keys.into_iter().filter_map(|key| {
+        self.properties.retain(|key, property| property.running(clock) && Self::timing(&layers, key).is_some());
+        for key in previous.keys().chain(to.keys()).collect::<std::collections::BTreeSet<_>>() {
             if key.starts_with("transition") || key.starts_with("animation") || key.starts_with("--") {
-                return None;
+                continue;
             }
             let fallback = initial(key);
-            let before = from.get(key).map_or(fallback.as_str(), |v| priority(v).0);
+            let before = previous.get(key).map_or(fallback.as_str(), |v| priority(v).0);
             let after = to.get(key).map_or(fallback.as_str(), |v| priority(v).0);
-            if before == after || before.is_empty() || after.is_empty() { return None; }
-            let layer = layers.iter().rev().find(|layer| {
-                let prop = layer.parts[0].trim();
-                prop.is_empty() || prop == "all" || key == prop || key.strip_prefix(prop).is_some_and(|rest| rest.starts_with('-'))
-            })?;
-            let timing = Timing::of(Motion::Transition, layer);
-            (timing.duration > 0.0).then(|| (key.clone(), (before.to_owned(), after.to_owned(), timing)))
-        }).collect::<BTreeMap<_, _>>();
-        (!props.is_empty()).then_some(Self { start, track: TransitionTrack { props } })
+            if before == after {
+                continue;
+            }
+            let from = self.properties.remove(key)
+                .map_or_else(|| before.to_owned(), |property| property.value(clock));
+            let Some(timing) = Self::timing(&layers, key) else { continue };
+            if !from.is_empty() && !after.is_empty() && from != after {
+                self.properties.insert(key.clone(), LiveProperty { start: clock, from, to: after.into(), timing });
+            }
+        }
+    }
+
+    fn timing(layers: &[crate::motion::Layer], key: &str) -> Option<Timing> {
+        let layer = layers.iter().rev().find(|layer| {
+            let prop = layer.parts[0].trim();
+            prop.is_empty() || prop == "all" || key == prop || key.strip_prefix(prop).is_some_and(|rest| rest.starts_with('-'))
+        })?;
+        let timing = Timing::of(Motion::Transition, layer);
+        (timing.delay + timing.duration > 0.0).then_some(timing)
     }
 
     pub(crate) fn running(&self, clock: f64) -> bool {
-        (clock - self.start) < f64::from(self.track.forward())
+        self.properties.values().any(|property| property.running(clock))
     }
 
     pub(crate) fn values_at(&self, clock: f64) -> BTreeMap<String, String> {
-        let elapsed = (clock - self.start) as f32;
-        self.track.props.iter().filter_map(|(name, (from, to, timing))| {
-            let p = ((elapsed - timing.delay) / timing.duration).clamp(0.0, 1.0);
-            (p < 1.0).then(|| (name.clone(), mix(from, to, timing.easing.at(p))))
-        }).collect()
+        self.properties.iter().filter(|(_, property)| property.running(clock))
+            .map(|(key, property)| (key.clone(), property.value(clock))).collect()
+    }
+
+    pub(crate) fn next_wake(&self, clock: f64) -> Option<std::time::Duration> {
+        self.properties.values().filter(|property| property.running(clock))
+            .map(|property| std::time::Duration::from_secs_f64(
+                (property.start + f64::from(property.timing.delay) - clock).max(0.0),
+            )).min()
+    }
+}
+
+impl LiveProperty {
+    fn running(&self, clock: f64) -> bool {
+        clock - self.start < f64::from(self.timing.delay + self.timing.duration)
+    }
+
+    fn value(&self, clock: f64) -> String {
+        let elapsed = (clock - self.start) as f32 - self.timing.delay;
+        if elapsed < 0.0 {
+            self.from.clone()
+        } else if self.timing.duration == 0.0 {
+            self.to.clone()
+        } else {
+            mix(&self.from, &self.to, self.timing.easing.at((elapsed / self.timing.duration).clamp(0.0, 1.0)))
+        }
     }
 }
 
@@ -637,6 +674,27 @@ fn initial(prop: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_transitions_keep_existing_tracks_and_honor_delayed_instant_changes() {
+        let before = BTreeMap::from([
+            ("opacity".into(), "1".into()),
+            ("color".into(), "red".into()),
+            ("transition".into(), "opacity 1s linear, color 0s 1s".into()),
+        ]);
+        let mut after = before.clone();
+        after.insert("opacity".into(), "0".into());
+        let mut track = LiveTransition::default();
+        track.retarget(&before, &after, 0.0);
+        let mut focused = after.clone();
+        focused.insert("color".into(), "blue".into());
+        track.retarget(&after, &focused, 0.75);
+        let opacity: f32 = track.values_at(0.9)["opacity"].parse().expect("sampled opacity");
+        assert!((opacity - 0.1).abs() < 0.001);
+        assert!(!track.values_at(1.1).contains_key("opacity"));
+        assert_eq!(track.values_at(1.1)["color"], "red");
+        assert!(!track.values_at(1.8).contains_key("color"));
+    }
 
     #[test]
     fn easing_curves_start_at_zero_end_at_one_and_ease_out_leads_ease_in() {

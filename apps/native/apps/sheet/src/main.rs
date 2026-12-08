@@ -238,6 +238,20 @@ impl App {
         if let (Ok(db), Screen::Editor(e)) = (db, screen) {
             f(e, db);
         }
+        self.publish_play();
+    }
+
+    fn publish_play(&self) {
+        self.presence.publish_play(self.editor().and_then(|ed| {
+            let play = ed.prototype.as_ref()?;
+            Some(sheet_server::presence::PlayState {
+                design_id: ed.design.id.clone(),
+                draft_id: ed.branch.as_ref().map(|draft| draft.id.clone()),
+                frame_id: play.current.clone(),
+                hovered_node_id: play.hovered.clone(),
+                focused_node_id: play.focused.clone(),
+            })
+        }));
     }
 
     pub(crate) fn with_home(&mut self, f: impl FnOnce(&mut Home, &Db)) {
@@ -297,6 +311,7 @@ impl App {
                 Screen::Editor(ed) => ed.status = Some(format!("That design could not be opened ({e}). This one is unchanged.")),
             },
         }
+        self.publish_play();
     }
 
     /// Goes to the file browser; the open design stays in its tab.
@@ -313,6 +328,7 @@ impl App {
         if let Screen::Editor(ed) = std::mem::replace(&mut self.screen, Screen::Home(home)) {
             self.background.push(ed);
         }
+        self.publish_play();
     }
 
     /// The Home tab: the file browser. A new design left empty is discarded on the way.
@@ -461,16 +477,6 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
         changed |= st.arrived();
     }
-    presence.publish_play(s.editor().and_then(|e| {
-        let play = e.prototype.as_ref()?;
-        Some(sheet_server::presence::PlayState {
-            design_id: e.design.id.clone(),
-            draft_id: e.branch.as_ref().map(|draft| draft.id.clone()),
-            frame_id: play.current.clone(),
-            hovered_node_id: play.hovered.clone(),
-            focused_node_id: play.focused.clone(),
-        })
-    }));
     let App { db, screen, last_home_poll, .. } = s;
     let Ok(db) = db else { return false };
     match screen {
@@ -540,6 +546,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             }
         }
     }
+    s.publish_play();
     changed
 }
 

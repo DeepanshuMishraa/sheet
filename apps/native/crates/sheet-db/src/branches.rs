@@ -220,16 +220,16 @@ impl Db {
     }
 
     pub(super) fn apply_draft_locked(&self, design: &str, id: &str, expected: i64, tx: &Transaction) -> Result<Applied, DbError> {
-        let (draft, _, doc) = self.draft(design, id)?;
-        if draft.status != Status::Active {
-            return Err(conflict(design, format!("branch `{}` is {}; only an active branch takes edits (reopen it first)", draft.name, draft.status.as_str())));
-        }
         let target = format!("draft:{id}");
         if let Some(revision) = self.conn.query_row(
             "SELECT revision FROM canvas_transaction WHERE user_id = ?1 AND design_id = ?2 AND target_key = ?3 AND transaction_id = ?4",
             params![LOCAL_USER, design, target, tx.id], |r| r.get(0),
         ).optional().map_err(sql("read branch transaction"))? {
             return Ok(Applied::Duplicate { revision });
+        }
+        let (draft, _, doc) = self.draft(design, id)?;
+        if draft.status != Status::Active {
+            return Err(conflict(design, format!("branch `{}` is {}; only an active branch takes edits (reopen it first)", draft.name, draft.status.as_str())));
         }
         if draft.revision != expected {
             return Ok(Applied::Stale { revision: draft.revision });
@@ -316,7 +316,9 @@ mod tests {
         // Main is untouched until the branch is applied.
         assert_eq!(db.get(&d.id).map(|r| r.document.node_count()).ok(), Some(0));
         assert!(db.transition_draft(&d.id, &b.id, &[Status::Active], Status::Proposed, Some("ready")).is_ok());
-        assert!(db.apply_draft_tx(&d.id, &b.id, 1, &tx).is_err(), "a proposed branch is frozen");
+        assert!(matches!(db.apply_draft_tx(&d.id, &b.id, 0, &tx), Ok(Applied::Duplicate { revision: 1 })));
+        let fresh = Transaction::new("Unrecorded edit", Vec::new());
+        assert!(db.apply_draft_tx(&d.id, &b.id, 1, &fresh).is_err(), "a proposed branch is frozen");
         let Ok(cmp) = db.compare_draft(&d.id, &b.id) else { panic!("compare") };
         assert_eq!((cmp.summary.added, cmp.unresolved.len()), (1, 0));
         let Ok(BranchApply::Applied { revision, .. }) = db.apply_draft(&d.id, &b.id, cmp.main_revision, 1, &BTreeMap::new()) else { panic!("apply") };

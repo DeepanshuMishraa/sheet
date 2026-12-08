@@ -54,14 +54,19 @@ function trackCamera(layer, read, update) {
   return () => { cancelAnimationFrame(frame); observer.disconnect(); };
 }
 
-function mountSheetScenes(root = document) {
+function mountSheetScenes(root = document, base = location.href) {
   const layers = root.querySelectorAll("[data-3d][data-3d-src]");
   const cleanup = [];
   let mounted = true;
   for (const layer of layers) {
     const src = layer.dataset["3dSrc"];
     if (!src) continue;
-    const url = new URL(src, location.href);
+    let url;
+    try {
+      url = new URL(src, base);
+    } catch {
+      continue;
+    }
     if (url.protocol !== "https:" && url.protocol !== "http:" && url.protocol !== "file:") continue;
 
     let params;

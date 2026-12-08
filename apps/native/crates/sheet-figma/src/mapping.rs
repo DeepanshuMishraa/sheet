@@ -148,10 +148,15 @@ pub fn plan(
     if map.layer_count == 0 {
         return Err("No editable Figma layers were found. Select visible design layers or import a .fig file that contains layers.".into());
     }
-    let visible_layers = map.stage_clipboard_components()?;
+    let component_limit = sheet_model::components::MAX_COMPONENTS.saturating_sub(doc.components.len());
+    let visible_layers = if component_limit > map.masters.len() {
+        map.stage_clipboard_components()
+    } else {
+        map.operations.len()
+    };
     map.link_components(
         visible_layers,
-        sheet_model::components::MAX_COMPONENTS.saturating_sub(doc.components.len()),
+        component_limit,
         sheet_model::components::MAX_INSTANCES.saturating_sub(doc.instances.len()),
     );
     if let Some(stylesheet) = rules {
@@ -333,7 +338,7 @@ impl Mapper<'_> {
         Ok(id)
     }
 
-    fn stage_clipboard_components(&mut self) -> Result<usize, String> {
+    fn stage_clipboard_components(&mut self) -> usize {
         let visible_layers = self.operations.len();
         let visible_counts = (self.node_count, self.layer_count, self.flex_count);
         let mut defined: HashSet<_> = self.masters.iter().map(|(id, _, _)| *id).collect();
@@ -350,11 +355,21 @@ impl Mapper<'_> {
                 continue;
             };
             let first = self.instances.len();
-            self.layer(source, None, 0.0, None, [0.0, 0.0], 0, None)?;
+            let (operations, masters, warnings) = (self.operations.len(), self.masters.len(), self.warnings.len());
+            let counts = (self.node_count, self.layer_count, self.flex_count);
+            if self.layer(source, None, 0.0, None, [0.0, 0.0], 0, None).is_err() {
+                self.operations.truncate(operations);
+                self.masters.truncate(masters);
+                self.instances.truncate(first);
+                self.warnings.truncate(warnings);
+                (self.node_count, self.layer_count, self.flex_count) = counts;
+                self.warn(source, "component master could not fit; imported its instances as editable layers");
+                continue;
+            }
             needed.extend(self.instances[first..].iter().map(|(id, _, _)| *id));
         }
         (self.node_count, self.layer_count, self.flex_count) = visible_counts;
-        Ok(visible_layers)
+        visible_layers
     }
 
     fn link_components(
@@ -964,9 +979,11 @@ impl Mapper<'_> {
     fn text(&mut self, node: &SceneNode, id: &str, text: &str) -> Result<(), String> {
         let mut from = 0;
         let mut order = 1.0;
+        let offsets = (!node.text_runs.is_empty()).then(|| utf16_offsets(text)).unwrap_or_default();
+        let byte_at = |offset| offsets.get(offset).copied().unwrap_or(text.len());
         for run in &node.text_runs {
-            let start = utf8_offset(text, run.start).max(from);
-            let end = utf8_offset(text, run.end).max(start);
+            let start = byte_at(run.start).max(from);
+            let end = byte_at(run.end).max(start);
             if start > from {
                 self.push(text_node(id, order, &text[from..start]))?;
                 order += 1.0;
@@ -1197,15 +1214,16 @@ fn text_options(styles: &mut Styles, decoration: &str, case: &str) {
     }
 }
 
-fn utf8_offset(text: &str, utf16: usize) -> usize {
-    let mut units = 0;
+fn utf16_offsets(text: &str) -> Vec<usize> {
+    let mut offsets = Vec::with_capacity(text.len() + 1);
     for (index, ch) in text.char_indices() {
-        if units >= utf16 {
-            return index;
+        offsets.push(index);
+        if ch.len_utf16() == 2 {
+            offsets.push(index + ch.len_utf8());
         }
-        units += ch.len_utf16();
     }
-    text.len()
+    offsets.push(text.len());
+    offsets
 }
 
 fn tokens(doc: &Document, graph: &SceneGraph) -> (HashMap<Guid, String>, Option<StyleSheet>) {
@@ -1222,29 +1240,23 @@ fn tokens(doc: &Document, graph: &SceneGraph) -> (HashMap<Guid, String>, Option<
         names.insert(id, name);
     }
     let mut declarations = BTreeMap::<String, Styles>::new();
+    let mut occupied = HashSet::new();
+    let mut selectors = HashMap::new();
+    for (&collection_id, collection) in &graph.collections {
+        for mode in collection.modes.iter().skip(1) {
+            let Some(id) = mode.id.declared() else { continue };
+            let base = format!("figma-{}", slug(&mode.name));
+            let mut name = base.clone();
+            let mut suffix = 1;
+            while !occupied.insert(name.clone()) {
+                suffix += 1;
+                name = format!("{base}-{suffix}");
+            }
+            selectors.insert((collection_id, id), sheet_model::variables::mode_selector(&name));
+        }
+    }
     for (&id, variable) in &graph.variables {
-        let selector = |mode| {
-            graph
-                .collections
-                .get(&variable.collection_id)
-                .and_then(|collection| {
-                    collection
-                        .modes
-                        .iter()
-                        .enumerate()
-                        .find(|(_, v)| v.id.declared() == Some(mode))
-                })
-                .filter(|(index, _)| *index > 0)
-                .map_or_else(
-                    || ":root".into(),
-                    |(_, mode)| {
-                        sheet_model::variables::mode_selector(&format!(
-                            "figma-{}",
-                            slug(&mode.name)
-                        ))
-                    },
-                )
-        };
+        let selector = |mode| selectors.get(&(variable.collection_id, mode)).cloned().unwrap_or_else(|| ":root".into());
         for (&mode, value) in &variable.values_by_mode {
             let css = match value {
                 VariableValue::Color { value } => value.to_css(1.0),
@@ -1346,7 +1358,9 @@ fn instance_from_layers(
                 let prop = component.props.iter().find(
                     |prop| matches!(&prop.kind, PropKind::Text { target } if *target == b.id),
                 )?;
-                props.insert(prop.name.clone(), PropValue::Text(a.text.clone()));
+                let value = PropValue::Text(a.text.clone());
+                component.check_value(&prop.name, &value).ok()?;
+                props.insert(prop.name.clone(), value);
                 true
             }
             _ => false,

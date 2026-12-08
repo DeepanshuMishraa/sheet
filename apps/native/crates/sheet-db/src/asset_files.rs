@@ -41,13 +41,17 @@ pub(crate) fn write(dir: &Path, id: &str, bytes: &[u8]) -> Result<String, DbErro
     Ok(key)
 }
 
+pub(crate) fn is_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub(crate) fn read(
     dir: &Path,
     key: &str,
     media: String,
 ) -> Result<Option<(String, usize, Box<dyn Read + Send>)>, DbError> {
     // Legacy databases may hold other kinds of storage keys.
-    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_key(key) {
         return Ok(None);
     }
     let f = File::open(dir.join(key)).map_err(io)?;
@@ -78,6 +82,8 @@ mod tests {
         let db = crate::Db::open(&path).expect("reopen");
         assert!(db.asset_reader(&a).expect("query").is_none());
         assert_eq!(db.asset_bytes(&b).expect("read").expect("asset").1, bytes);
+        db.delete_asset(&b).expect("delete last reference");
+        assert_eq!(fs::read_dir(dir.join("assets")).expect("asset dir").count(), 0);
         drop(db);
         fs::remove_dir_all(dir).expect("remove fixture folder");
     }

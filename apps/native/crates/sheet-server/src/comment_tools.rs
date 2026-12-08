@@ -96,6 +96,15 @@ fn element_id<'a>(doc: &'a Document, id: &'a str) -> Option<&'a str> {
     }
 }
 
+fn drawn_ancestor<'a>(doc: &'a Document, layout: &sheet_layout::Layout, mut id: &'a str) -> Option<usize> {
+    loop {
+        if let Some(&index) = layout.by_node.get(id) {
+            return Some(index);
+        }
+        id = doc.nodes.get(id)?.parent_id()?;
+    }
+}
+
 fn fixed_position(
     doc: &Document,
     id: &str,
@@ -105,7 +114,7 @@ fn fixed_position(
     let element = element_id(doc, id)?;
     let page_id = sheet_render::page_of(doc, element);
     let (_, layout) = sheet_render::lay_out(doc, &page_id, images);
-    let [x, y, w, h] = layout.boxes[*layout.by_node.get(element)?].rect;
+    let [x, y, w, h] = layout.boxes[drawn_ancestor(doc, &layout, element)?].rect;
     Some(Position {
         page_id,
         at: [x + w * at[0], y + h * at[1]],
@@ -141,8 +150,8 @@ fn crop_area(
                     return Some((padded([left, top, right - left, bottom - top]), ink));
                 }
             }
-            if let Some(box_id) = element_id(doc, node_id).and_then(|id| layout.by_node.get(id)) {
-                return Some((padded(layout.boxes[*box_id].rect), Vec::new()));
+            if let Some(box_id) = drawn_ancestor(doc, &layout, node_id) {
+                return Some((padded(layout.boxes[box_id].rect), Vec::new()));
             }
         }
         _ => {}
@@ -251,7 +260,8 @@ impl Ctx<'_> {
     fn comments_list(&self, name: &str, design: &str, args: &Value) -> Out {
         let wait = name == "waitForComments";
         let _slot = wait.then(WaitSlot::take).transpose()?;
-        let (doc, _) = load(self.db, design, opt_str(args, "draftId"))?;
+        let draft = opt_str(args, "draftId");
+        let (mut doc, mut revision) = load(self.db, design, draft)?;
         let timeout = args
             .get("timeoutMs")
             .and_then(Value::as_u64)
@@ -265,6 +275,15 @@ impl Ctx<'_> {
         let agent = opt_str(args, "agent");
         let kind = self.agent.kind.label();
         loop {
+            if wait && page_id.is_some() {
+                let stored = match draft {
+                    Some(id) => self.db.draft_revision(design, id)?,
+                    None => self.db.revision(design)?,
+                };
+                if stored != Some(revision) {
+                    (doc, revision) = load(self.db, design, draft)?;
+                }
+            }
             let threads: Vec<_> = self
                 .db
                 .comments(design)?

@@ -770,7 +770,12 @@ impl Ctx<'_> {
         let interactions: Vec<sheet_model::interactions::Interaction> = serde_json::from_value(
             args.get("interactions").cloned().unwrap_or(Value::Null),
         ).map_err(|error| ToolError(format!("Invalid interactions. {error}")))?;
-        if doc.element(node).is_some() && doc.interactions(node) == interactions {
+        if doc.element(node).is_some_and(|element| {
+            match element.attributes.get(sheet_model::interactions::ATTRIBUTE) {
+                Some(raw) => sheet_model::interactions::decode(raw).as_ref() == Some(&interactions),
+                None => interactions.is_empty(),
+            }
+        }) {
             return Ok(json!({ "applied": false, "revision": revision, "interactions": interactions }));
         }
         let expected = args.get("expectedRevision").and_then(Value::as_i64).unwrap_or(revision);

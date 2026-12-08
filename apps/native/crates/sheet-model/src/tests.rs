@@ -1148,3 +1148,13 @@ fn invalid_export_suffixes_are_rejected_from_stored_presets() {
     }
     assert!(crate::export_presets::parse(Some(r#"[{"scale":1,"format":"png","suffix":"@2x"}]"#)).is_ok());
 }
+
+
+#[test]
+fn comment_markup_caps_freehand_points_and_rejects_invalid_geometry() {
+    use crate::annotations::Markup;
+    assert!(Markup::Freehand { points: vec![[1.0, 1.0]; 512] }.valid());
+    assert!(!Markup::Freehand { points: vec![[1.0, 1.0]; 513] }.valid());
+    assert!(!Markup::Box { rect: [0.0, 0.0, 0.0, 1.0] }.valid());
+    assert!(!Markup::Arrow { from: [f32::NAN, 1.0], to: [2.0, 3.0] }.valid());
+}

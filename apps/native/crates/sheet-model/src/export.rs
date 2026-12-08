@@ -128,17 +128,25 @@ impl Document {
 
     /// Every stylesheet in cascade order; rules sharing conditions share one at-rule block.
     pub fn to_css(&self) -> String {
-        self.ordered_stylesheets().into_iter().map(sheet_css).collect()
+        self.ordered_stylesheets().into_iter().map(|sheet| sheet_css(sheet, false)).collect()
     }
 
     /// Every stylesheet but Sheet's Tailwind ones, which real Tailwind replaces.
     pub fn css_without_tailwind(&self) -> String {
-        self.ordered_stylesheets().into_iter().filter(|s| s.name != crate::tailwind::BASE_STYLESHEET).map(|sheet| {
-            if sheet.name != crate::tailwind::STYLESHEET {
-                return sheet_css(sheet);
+        self.stylesheet_css(false, true)
+    }
+
+    pub(crate) fn browser_css(&self, tailwind: bool) -> String {
+        self.stylesheet_css(true, tailwind)
+    }
+
+    fn stylesheet_css(&self, browser: bool, tailwind: bool) -> String {
+        self.ordered_stylesheets().into_iter().filter(|s| !tailwind || s.name != crate::tailwind::BASE_STYLESHEET).map(|sheet| {
+            if !tailwind || sheet.name != crate::tailwind::STYLESHEET {
+                return sheet_css(sheet, browser);
             }
             let rules: Vec<_> = sheet.ordered_rules().into_iter().filter(|r| r.conditions.iter().any(|c| matches!(c, Condition::Keyframes { .. }))).collect();
-            rule_css(&rules)
+            rule_css(&rules, browser)
         }).collect()
     }
 
@@ -188,9 +196,9 @@ impl Document {
         page.push_str(stage);
         page.push('}');
         if tailwind {
-            page.push_str(&self.css_without_tailwind());
+            page.push_str(&self.browser_css(true));
         } else {
-            let css = self.to_css();
+            let css = self.browser_css(false);
             if nonce.is_some() {
                 // A stylesheet is raw text in HTML. Keep an authored closing tag inside it.
                 let mut last = 0;
@@ -272,11 +280,11 @@ fn prelude(c: &Condition) -> String {
     }
 }
 
-fn sheet_css(sheet: &StyleSheet) -> String {
-    rule_css(&sheet.ordered_rules())
+fn sheet_css(sheet: &StyleSheet, browser: bool) -> String {
+    rule_css(&sheet.ordered_rules(), browser)
 }
 
-fn rule_css(rules: &[&crate::StyleRule]) -> String {
+fn rule_css(rules: &[&crate::StyleRule], browser: bool) -> String {
     let mut out = String::new();
     let mut i = 0;
     while i < rules.len() {
@@ -284,7 +292,9 @@ fn rule_css(rules: &[&crate::StyleRule]) -> String {
         let mut j = i;
         let mut inner = String::new();
         while j < rules.len() && &rules[j].conditions == conditions {
-            inner.push_str(&format!("{}{{{}}}", rules[j].selector, declarations(&crate::glass::web_styles(&rules[j].declarations))));
+            let styles = &rules[j].declarations;
+            let css = if browser { declarations(&crate::glass::web_styles(styles)) } else { declarations(styles) };
+            inner.push_str(&format!("{}{{{css}}}", rules[j].selector));
             j += 1;
         }
         out.push_str(&conditions.iter().rev().fold(inner, |wrapped, c| format!("{}{{{wrapped}}}", prelude(c))));

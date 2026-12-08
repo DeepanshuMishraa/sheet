@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use grafta_model::{
     AxisSizing, Color, CornerRadii, Dimension, Effect, EffectType, Fill, FillType, GradientStop,
@@ -13,6 +13,7 @@ use url::Url;
 use crate::{FigmaImport, MAX_IMAGE, read_bounded};
 
 const MAX_JSON: u64 = 64 * 1024 * 1024;
+const IMAGE_PHASE_LIMIT: Duration = Duration::from_secs(20);
 const MAX_MEDIA_TOTAL: u64 = 256 * 1024 * 1024;
 
 pub struct FileLink {
@@ -77,8 +78,8 @@ pub fn fetch(link: &FileLink, token: &str) -> Result<FigmaImport, String> {
     fetch_with(
         link,
         |path| request_json(&agent, &format!("https://api.figma.com{path}"), token),
-        |src, limit| {
-            let response = agent.get(src).call().ok()?;
+        |src, limit, remaining| {
+            let response = agent.get(src).timeout(remaining).call().ok()?;
             (200..300).contains(&response.status()).then_some(())?;
             read_bounded(response.into_reader(), limit, "the Figma image").ok()
         },
@@ -88,7 +89,7 @@ pub fn fetch(link: &FileLink, token: &str) -> Result<FigmaImport, String> {
 fn fetch_with(
     link: &FileLink,
     mut api: impl FnMut(&str) -> Result<Value, String>,
-    mut image: impl FnMut(&str, u64) -> Option<Vec<u8>>,
+    mut image: impl FnMut(&str, u64, Duration) -> Option<Vec<u8>>,
 ) -> Result<FigmaImport, String> {
     let endpoint = match &link.node {
         Some(node) => format!("/v1/files/{}/nodes?geometry=paths&ids={node}", link.key),
@@ -120,13 +121,18 @@ fn fetch_with(
         let images = api(&path);
         if let Ok(images) = images {
             let mut remaining = MAX_MEDIA_TOTAL;
+            let deadline = Instant::now() + IMAGE_PHASE_LIMIT;
             for reference in requested {
                 let Some(src) =
                     string(&images["meta"]["images"][&reference]).filter(|src| valid_asset(src))
                 else {
                     continue;
                 };
-                let Some(bytes) = image(src, remaining.min(MAX_IMAGE)) else {
+                let budget = deadline.saturating_duration_since(Instant::now());
+                if budget.is_zero() {
+                    break;
+                }
+                let Some(bytes) = image(src, remaining.min(MAX_IMAGE), budget) else {
                     continue;
                 };
                 if crate::image_media(&bytes).is_some() {
@@ -136,6 +142,9 @@ fn fetch_with(
                 if remaining == 0 {
                     break;
                 }
+            }
+            if Instant::now() >= deadline {
+                import.warnings.push("Some image fills were skipped because the image download timed out.".into());
             }
         } else {
             import
@@ -638,6 +647,10 @@ fn runs(value: &Value) -> Vec<TextRun> {
         }
         start = end;
     }
+    let end = string(&value["characters"]).unwrap_or("").encode_utf16().count();
+    if start < end && let Some(url) = base_link {
+        runs.push(TextRun { start, end, hyperlink: Some(url.into()), ..TextRun::default() });
+    }
     runs
 }
 
@@ -782,7 +795,7 @@ mod tests {
                 "/v1/files/Ab01/images" => Ok(json!({"meta":{"images":{"hero":"https://figma-alpha-api.s3.amazonaws.com/image.png","untrusted":"https://untrusted.invalid/image.png"}}})),
                 _ => panic!("unexpected Figma route {path}"),
             }
-        }, |url, limit| {
+        }, |url, limit, _| {
             downloads.push(url.to_owned());
             assert_eq!(limit, MAX_IMAGE);
             Some(b"\x89PNG\r\n\x1a\n".to_vec())

@@ -16,7 +16,7 @@ pub const KIND: &str = "data-3d";
 pub const SOURCE: &str = "data-3d-src";
 pub const PARAMS: &str = "data-3d-params";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Kind {
     Model,
     Splat,
@@ -181,7 +181,7 @@ impl Asset {
         node.attributes.insert(KIND.into(), self.kind.name().into());
         node.attributes
             .insert(SOURCE.into(), format!("/api/asset/{}", self.id));
-        if let Ok(params) = serde_json::to_string(&self.params) {
+        if let Ok(params) = serde_json::to_string(&self.params.clone().bound()) {
             node.attributes.insert(PARAMS.into(), params);
         }
     }

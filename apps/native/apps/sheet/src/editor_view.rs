@@ -855,7 +855,7 @@ fn toolbar(t: &Theme, ed: &Editor) -> El {
         .child(el().w(4.0))
         .child(vdivider(t))
         .child(el().w(4.0))
-        .child(tool(t, "tool/comment", "comment", ed.right == RightTab::Comments).help("Comment  C").on_press(|s: &mut App| s.with_editor(|e, db| e.begin_comment_mode(db))))
+        .child(tool(t, "tool/comment", "comment", ed.tool == Tool::Comment).help("Comment  C").on_press(|s: &mut App| s.with_editor(|e, db| e.begin_comment_mode(db))))
 }
 
 fn zoom_pill(t: &Theme, ed: &Editor) -> El {

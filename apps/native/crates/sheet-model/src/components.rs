@@ -451,6 +451,16 @@ impl Document {
         if let Node::Element(e) = &mut node {
             crate::interactions::remap_element(e, |target| {
                 inst.bindings.iter().find(|(_, template)| template.as_str() == target).map(|(live, _)| live.clone())
+                    .or_else(|| {
+                        let copy = format!("{}-{target}", inst.root_id);
+                        let parent = self.nodes.get(target)?.parent_id()?;
+                        let expected_parent = if inst.bindings.get(&inst.root_id).is_some_and(|root| root == parent) {
+                            inst.root_id.clone()
+                        } else {
+                            format!("{}-{parent}", inst.root_id)
+                        };
+                        (self.nodes.get(&copy)?.parent_id() == Some(&expected_parent)).then_some(copy)
+                    })
             });
         }
         Ok(Some(node))

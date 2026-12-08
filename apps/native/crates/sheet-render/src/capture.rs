@@ -242,16 +242,15 @@ pub fn capture_play(doc: Rc<Document>, root: &str, viewport: (f32, f32), images:
 
 /// Captures a shader or a 3D node's pixels without baking the authored CSS box or its backdrop.
 pub fn capture_surface(doc: &Document, id: &str, viewport: (f32, f32), images: &crate::Images) -> Result<Captured, CaptureError> {
-    let (styled, layout) = lay_out_in(doc, &None, viewport, images);
-    let mut laid = layout.by_node.get(id).and_then(|&index| layout.boxes.get(index)).cloned()
+    let page = crate::page_of(doc, id);
+    let (styled, layout) = lay_out_in(doc, &page, viewport, images);
+    let laid = layout.by_node.get(id).and_then(|&index| layout.boxes.get(index)).cloned()
         .filter(|b| b.rect[2] > 0.0 && b.rect[3] > 0.0)
         .ok_or_else(|| CaptureError::NotDrawn(id.into()))?;
     let scale = (1_200.0 / laid.rect[2].max(laid.rect[3])).min(1.0);
-    laid.rect[2] *= scale;
-    laid.rect[3] *= scale;
     let single = Layout { boxes: vec![laid], by_node: HashMap::new(), size: layout.size };
     let device = gpu()?;
-    let pixels = surface_stills(&device, doc, &styled, &single, 1.0, images)
+    let pixels = surface_stills(&device, doc, &styled, &single, scale, images)
         .0.remove(id).ok_or_else(|| CaptureError::NotDrawn(id.into()))?;
     let (width, height) = pixels.size();
     let format = ImageFormat::Png;

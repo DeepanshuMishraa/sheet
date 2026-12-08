@@ -224,8 +224,21 @@ fn scope(mut doc: Document, root: &str, asset_root: &str) -> Option<Document> {
             }
         }
     }
-    for sheet in doc.stylesheets.values_mut() {
-        for rule in sheet.rules.values_mut() {
+    let index = doc.index();
+    let unscoped = doc.stylesheets.iter().flat_map(|(sheet, style)| {
+        let doc = &doc;
+        let index = &index;
+        style.rules.iter().filter_map(move |(id, rule)| {
+            let has_assets = rule.declarations.values().any(|v| sheet_model::assets::css_references(v).next().is_some());
+            (has_assets && !sheet_css::rules::preview_selector_matches(doc, index, &rule.selector))
+                .then_some((sheet.clone(), id.clone()))
+        })
+    }).collect::<BTreeSet<_>>();
+    for (sheet_id, sheet) in &mut doc.stylesheets {
+        for (rule_id, rule) in &mut sheet.rules {
+            if unscoped.contains(&(sheet_id.clone(), rule_id.clone())) {
+                rule.declarations.retain(|_, value| sheet_model::assets::css_references(value).next().is_none());
+            }
             for value in rule.declarations.values_mut() {
                 rewrite(value);
             }
@@ -668,6 +681,19 @@ pub(super) fn serve(request: Request, db: &Db, db_path: &Path, bound: SocketAddr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_asset_references_follow_reachable_frame_selectors() {
+        let empty = Document::empty("design", "Preview", 1.0);
+        let html = r#"<style>.shared:hover{background-image:url(asset:visible)}.hidden{background-image:url(/api/asset/private)}</style>
+            <div class="shared" title="asset:note"></div><div class="hidden"></div>"#;
+        let import = empty.import_html(html, sheet_model::html::Target::Append { parent: None }).expect("import");
+        let frame = import.roots[0].clone();
+        let doc = empty.apply(&sheet_model::Transaction::new("Import", import.operations)).expect("document").document;
+        let preview = scope(doc, &frame, "/api/asset/").expect("scope");
+        assert_eq!(sheet_render::asset_ids_in(&preview), ["visible"]);
+        assert!(!preview.to_css().contains("/api/asset/private"));
+    }
 
     #[test]
     fn refuses_expired_and_cross_purpose_preview_tokens() {

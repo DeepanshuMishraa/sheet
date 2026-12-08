@@ -429,12 +429,19 @@ fn squash(s: &str) -> String {
     s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
 }
 
-fn remap_imported_interactions(nodes: &mut [Node], warnings: &mut Vec<String>) {
-    let play_ids: HashMap<_, _> = nodes.iter().filter_map(|node| {
+fn remap_imported_interactions(nodes: &mut [Node], operations: &mut [Operation], doc: &Document, warnings: &mut Vec<String>) {
+    let slot_nodes = operations.iter_mut().filter_map(|op| match op {
+        Operation::InstanceCreate { slots, .. } => Some(slots.values_mut().flatten()),
+        _ => None,
+    }).flatten();
+    let mut nodes: Vec<_> = nodes.iter_mut().map(|node| (node, false))
+        .chain(slot_nodes.map(|node| (node, true))).collect();
+    let play_ids: HashMap<_, _> = nodes.iter().filter_map(|(node, slot)| {
         let e = node.as_element()?;
-        Some((e.attributes.get(crate::interactions::ID_ATTRIBUTE)?.clone(), e.id.clone()))
+        let can_navigate = !slot && e.parent_id.as_deref().is_none_or(|parent| doc.is_page_node(parent));
+        Some((e.attributes.get(crate::interactions::ID_ATTRIBUTE)?.clone(), (e.id.clone(), can_navigate)))
     }).collect();
-    for node in nodes {
+    for (node, _) in &mut nodes {
         let Node::Element(e) = node else { continue };
         e.attributes.remove(crate::interactions::ID_ATTRIBUTE);
         let Some(raw) = e.attributes.remove(crate::interactions::ATTRIBUTE) else { continue };
@@ -443,8 +450,13 @@ fn remap_imported_interactions(nodes: &mut [Node], warnings: &mut Vec<String>) {
             continue;
         };
         interactions.retain_mut(|item| {
+            let navigate = matches!(item.action, crate::interactions::Action::Navigate { .. });
             let Some(target) = item.action.target_mut() else { return true };
-            if let Some(id) = play_ids.get(target) {
+            if let Some((id, frame)) = play_ids.get(target) {
+                if navigate && !frame {
+                    warnings.push(format!("Interaction `{}` needs a top-level frame to navigate to.", item.id));
+                    return false;
+                }
                 target.clone_from(id);
                 true
             } else {
@@ -755,7 +767,7 @@ impl Document {
             return Err(format!("The component has more than {MAX_IMPORT_NODES} nodes; split it up. Nothing was imported."));
         }
         let mut nodes = b.nodes;
-        remap_imported_interactions(&mut nodes, &mut warnings);
+        remap_imported_interactions(&mut nodes, &mut b.later, self, &mut warnings);
         if b.tailwind
             && let Some(Node::Element(e)) = nodes.iter_mut().find(|n| n.id() == root)
         {
@@ -838,7 +850,7 @@ impl Document {
         }
         let node_count = b.nodes.len();
         let mut nodes = b.nodes;
-        remap_imported_interactions(&mut nodes, &mut warnings);
+        remap_imported_interactions(&mut nodes, &mut b.later, self, &mut warnings);
 
         // Top-level elements on a page are frames: placed side by side unless the markup
         // places them. A replacement keeps the replaced node's place.

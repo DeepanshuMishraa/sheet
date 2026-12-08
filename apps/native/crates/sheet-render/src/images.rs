@@ -226,27 +226,5 @@ fn short(src: &str) -> String {
 
 /// Every local asset id `doc` refers to in attributes, styles and rules.
 pub fn asset_ids_in(doc: &sheet_model::Document) -> Vec<String> {
-    let mut out = std::collections::BTreeSet::new();
-    let mut scan = |v: &str| {
-        for prefix in ["/api/asset/", "asset:"] {
-            for (index, _) in v.match_indices(prefix) {
-                let tail = &v[index + prefix.len()..];
-                let end = tail.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).unwrap_or(tail.len());
-                if end > 0 {
-                    out.insert(tail[..end].to_owned());
-                }
-            }
-        }
-    };
-    for node in doc.nodes.values() {
-        if let sheet_model::Node::Element(e) = node {
-            e.attributes.values().chain(e.styles.values()).for_each(|v| scan(v));
-        }
-    }
-    for sheet in doc.stylesheets.values() {
-        for rule in sheet.rules.values() {
-            rule.declarations.values().for_each(|v| scan(v));
-        }
-    }
-    out.into_iter().collect()
+    sheet_model::assets::references(doc).into_iter().map(str::to_owned).collect()
 }

@@ -46,6 +46,7 @@ pub struct LinkDialog {
     error: Option<String>,
 }
 
+#[derive(Clone)]
 struct Target {
     design: String,
     branch: Option<String>,
@@ -69,8 +70,11 @@ impl ImportState {
 struct Job {
     target: Option<Target>,
     into: Destination,
-    receiver: Receiver<Result<FigmaImport, String>>,
+    receiver: Receiver<(Option<String>, Result<FigmaImport, String>)>,
     received: bool,
+    imported: usize,
+    failures: usize,
+    reports: Vec<String>,
 }
 
 impl App {
@@ -84,8 +88,12 @@ impl App {
             ..Default::default()
         }
         .filter("Figma Design", &["fig"]);
-        tx.open_files(options, |s: &mut App, result, _| match result {
-            Ok(Some(paths)) => s.open_figma_files(paths),
+        let target = self.editor().map(Target::of);
+        tx.open_files(options, move |s: &mut App, result, _| match result {
+            Ok(Some(paths)) if !paths.is_empty() => {
+                s.start_figma_import_at(Source::Files(paths), Destination::Pages, target)
+            }
+            Ok(Some(_)) => {}
             Ok(None) => {}
             Err(err) => s.figma_error(format!("Couldn't open the file dialog ({err}).")),
         });
@@ -154,24 +162,28 @@ impl App {
     }
 
     fn start_figma_import(&mut self, source: Source, into: Destination) {
+        self.start_figma_import_at(source, into, self.editor().map(Target::of));
+    }
+
+    fn start_figma_import_at(&mut self, source: Source, into: Destination, target: Option<Target>) {
         if self.figma_import.job.is_some() {
             self.figma_error("A Figma import is already running.".into());
             return;
         }
-        let target = self.editor().map(Target::of);
         let (sender, receiver) = mpsc::sync_channel(1);
         let worker = std::thread::Builder::new()
             .name("sheet-figma-import".into())
             .spawn(move || match source {
                 Source::Clipboard(html) => {
-                    let _ = sender.send(sheet_figma::from_clipboard(&html));
+                    let _ = sender.send((None, sheet_figma::from_clipboard(&html)));
                 }
                 Source::Link(link, token) => {
-                    let _ = sender.send(sheet_figma::fetch(&link, &token));
+                    let _ = sender.send((None, sheet_figma::fetch(&link, &token)));
                 }
                 Source::Files(paths) => {
                     for path in paths {
-                        if sender.send(sheet_figma::from_path(&path)).is_err() {
+                        let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
+                        if sender.send((name, sheet_figma::from_path(&path))).is_err() {
                             break;
                         }
                     }
@@ -184,6 +196,9 @@ impl App {
                     into,
                     receiver,
                     received: false,
+                    imported: 0,
+                    failures: 0,
+                    reports: Vec::new(),
                 });
                 if let Some(editor) = self.editor_mut() {
                     editor.status = Some("Reading Figma layers…".into());
@@ -229,10 +244,12 @@ impl App {
                 return false;
             }
             Err(TryRecvError::Disconnected) => {
-                let received = job.received;
-                self.figma_import.job = None;
-                if !received {
-                    self.figma_error("The Figma import stopped before it could read any layers. Try importing a saved .fig file.".into());
+                if let Some(job) = self.figma_import.job.take() {
+                    if !job.received {
+                        self.figma_error("The Figma import stopped before it could read any layers. Try importing a saved .fig file.".into());
+                    } else if job.imported + job.failures > 1 {
+                        self.finish_figma_batch(job);
+                    }
                 }
                 return true;
             }
@@ -240,7 +257,7 @@ impl App {
         let Some(mut job) = self.figma_import.job.take() else {
             return false;
         };
-        self.finish_figma_file(&mut job, result, tx);
+        self.finish_figma_file(&mut job, result.0.as_deref(), result.1, tx);
         self.figma_import.job = Some(job);
         tx.wake_after(std::time::Duration::from_millis(80));
         true
@@ -249,12 +266,15 @@ impl App {
     fn finish_figma_file(
         &mut self,
         job: &mut Job,
+        name: Option<&str>,
         result: Result<FigmaImport, String>,
         tx: &mut Tx,
     ) {
         let new_design = job.target.is_none();
         if new_design {
             if let Err(error) = &result {
+                job.failures += 1;
+                job.reports.push(format!("{}: {error}", name.unwrap_or("Figma")));
                 self.figma_error(error.clone());
                 return;
             }
@@ -266,6 +286,8 @@ impl App {
                 .editor()
                 .filter(|editor| Some(&editor.design.id) != previous.as_ref())
             else {
+                job.failures += 1;
+                job.reports.push(format!("{name}: Couldn't create a design for the Figma import."));
                 self.figma_error("Couldn't create a design for the Figma import.".into());
                 return;
             };
@@ -286,27 +308,52 @@ impl App {
                 if editor.branch.as_ref().map(|branch| &branch.id) == target.branch.as_ref() =>
             {
                 match result.and_then(|import| editor.apply_figma(db, &import, &job.into)) {
-                    Ok(report) => editor.figma_report = Some(report),
-                    Err(reason) if new_design => {
-                        let id = target.design.clone();
-                        job.target = None;
-                        self.close_tab(&id);
-                        self.figma_error(reason);
+                    Ok(report) => {
+                        job.imported += 1;
+                        job.reports.push(format!("{}: {}", name.unwrap_or("Figma"), report.summary));
+                        job.reports.extend(report.details.iter().cloned());
+                        editor.figma_report = Some(report);
                     }
                     Err(reason) => {
-                        editor.status = Some(reason.clone());
-                        editor.figma_report = Some(Report {
-                            summary: reason,
-                            details: Vec::new(),
-                        });
+                        job.failures += 1;
+                        job.reports.push(format!("{}: {reason}", name.unwrap_or("Figma")));
+                        if new_design {
+                            let id = target.design.clone();
+                            job.target = None;
+                            self.close_tab(&id);
+                            self.figma_error(reason);
+                        } else {
+                            editor.status = Some(reason.clone());
+                            editor.figma_report = Some(Report { summary: reason, details: Vec::new() });
+                        }
                     }
                 }
             }
-            _ => self.figma_error(
-                "The import's design or branch was closed. Reopen it and import again.".into(),
-            ),
+            _ => {
+                let reason = "The import's design or branch was closed. Reopen it and import again.";
+                job.failures += 1;
+                job.reports.push(format!("{}: {reason}", name.unwrap_or("Figma")));
+                self.figma_error(reason.into());
+            }
         }
     }
+
+    fn finish_figma_batch(&mut self, job: Job) {
+        let summary = format!("Imported {} Figma files. {} failed.", job.imported, job.failures);
+        let editor = job.target.as_ref().and_then(|target| {
+            match &mut self.screen {
+                Screen::Editor(ed) if ed.design.id == target.design => Some(ed.as_mut()),
+                _ => self.background.iter_mut().find(|ed| ed.design.id == target.design).map(Box::as_mut),
+            }
+        });
+        if let Some(ed) = editor {
+            ed.status = Some(format!("{summary} See the import report in Export."));
+            ed.figma_report = Some(Report { summary, details: job.reports });
+        } else {
+            self.figma_error(format!("{summary} {}", job.reports.join(" ")));
+        }
+    }
+
 }
 
 impl Editor {
@@ -593,9 +640,12 @@ mod tests {
             into: Destination::Pages,
             receiver,
             received: false,
+            imported: 0,
+            failures: 0,
+            reports: Vec::new(),
         });
         sender
-            .send(Err("Couldn't read the Figma file.".into()))
+            .send((Some("broken.fig".into()), Err("Couldn't read the Figma file.".into())))
             .unwrap();
         rt.update(|app, tx| assert!(app.poll_figma_import(tx)));
         assert!(rt.state.editor().is_none());
@@ -614,10 +664,16 @@ mod tests {
             "size":{"x":320,"y":240}, "children":[]
         }}}}))
         .expect("Figma layer response");
-        sender.send(Ok(imported)).unwrap();
+        sender.send((Some("good.fig".into()), Ok(imported))).unwrap();
         drop(sender);
         rt.update(|app, tx| assert!(app.poll_figma_import(tx)));
+        rt.update(|app, tx| {
+            app.poll_figma_import(tx);
+        });
         let editor = rt.state.editor().expect("import opens a new design");
+        let report = editor.figma_report.as_ref().expect("combined report");
+        assert!(report.details.iter().any(|outcome| outcome.starts_with("broken.fig")));
+        assert!(report.details.iter().any(|outcome| outcome.starts_with("good.fig")));
         assert!(
             editor
                 .doc
@@ -635,7 +691,6 @@ mod tests {
                 .len(),
             1
         );
-        rt.update(|app, tx| assert!(app.poll_figma_import(tx)));
         assert!(rt.state.figma_import.job.is_none());
     }
 

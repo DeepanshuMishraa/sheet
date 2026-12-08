@@ -63,6 +63,7 @@ pub struct Primitive {
     pub roughness: f32,
     pub metallic: f32,
     pub cutoff: f32,
+    pub alpha: gltf::material::AlphaMode,
     pub(crate) deform: Option<Deform>,
 }
 
@@ -149,8 +150,8 @@ fn mesh(bytes: &[u8]) -> Result<Mesh, String> {
         }
     }
     for accessor in gltf.accessors() {
-        if accessor.count() > MAX_VERTICES {
-            return Err("A glTF accessor exceeds Sheet's 3 million value limit.".into());
+        if !(1..=MAX_VERTICES).contains(&accessor.count()) {
+            return Err("A glTF accessor must contain between 1 and 3 million values.".into());
         }
         if let Some(view) = accessor.view() {
             let stride = view.stride().unwrap_or(accessor.size());
@@ -162,6 +163,21 @@ fn mesh(bytes: &[u8]) -> Result<Mesh, String> {
                 .and_then(|n| n.checked_add(accessor.size()));
             if end.is_none_or(|end| end > view.length()) {
                 return Err("A glTF accessor extends beyond its buffer view.".into());
+            }
+        }
+        if let Some(sparse) = accessor.sparse() {
+            let count = sparse.count();
+            let indices = sparse.indices();
+            let values = sparse.values();
+            let fits = |offset: usize, width: usize, len: usize| {
+                count.checked_mul(width).and_then(|size| offset.checked_add(size))
+                    .is_some_and(|end| end <= len)
+            };
+            if count == 0 || count > accessor.count()
+                || !fits(indices.offset(), indices.index_type().size(), indices.view().length())
+                || !fits(values.offset(), accessor.size(), values.view().length())
+            {
+                return Err("A glTF sparse accessor extends beyond its buffer view or value count.".into());
             }
         }
     }
@@ -279,7 +295,8 @@ fn mesh(bytes: &[u8]) -> Result<Mesh, String> {
                     .clone();
                 uvs = uv.into_f32().take(p.len()).collect();
             }
-            let cutoff = if material.alpha_mode() == gltf::material::AlphaMode::Mask {
+            let alpha = material.alpha_mode();
+            let cutoff = if alpha == gltf::material::AlphaMode::Mask {
                 material.alpha_cutoff().unwrap_or(0.5)
             } else {
                 0.0
@@ -340,6 +357,7 @@ fn mesh(bytes: &[u8]) -> Result<Mesh, String> {
                     roughness: pbr.roughness_factor(),
                     metallic: pbr.metallic_factor(),
                     cutoff,
+                    alpha,
                     deform,
                 });
             }
@@ -857,6 +875,7 @@ fn ply(bytes: &[u8]) -> Result<SplatCloud, String> {
     let mut binary = false;
     let mut ascii = false;
     let mut vertices = false;
+    let mut preceding_data = false;
     let mut end = false;
     for line in &mut lines {
         at += line.len();
@@ -869,10 +888,17 @@ fn ply(bytes: &[u8]) -> Result<SplatCloud, String> {
             ["format", "binary_little_endian", _] => binary = true,
             ["format", "ascii", _] => ascii = true,
             ["element", "vertex", n] => {
+                if preceding_data || count > 0 {
+                    return Err("Export the PLY with vertices as its first nonempty element.".into());
+                }
                 count = n.parse().map_err(|_| "Invalid PLY vertex count.")?;
                 vertices = true;
             }
-            ["element", ..] => vertices = false,
+            ["element", _, n] => {
+                let entries = n.parse::<usize>().map_err(|_| "Invalid PLY element count.")?;
+                preceding_data |= count == 0 && entries > 0;
+                vertices = false;
+            }
             ["property", kind, name] if vertices => {
                 let width = match *kind {
                     "float" | "float32" => 4,

@@ -137,7 +137,7 @@ impl Renderer {
     /// Draws `shader` with `params` into a box of `size` CSS px at `scale` device pixels per px
     /// (lowered to stay within [`MAX_PIXELS`]), `seconds` into its animation.
     pub fn render(&mut self, shader: &Shader, params: &Params, size: (f32, f32), scale: f32, seconds: f32) -> Result<Frame, RenderError> {
-        let mut scale = scale.max(0.25);
+        let mut scale = if scale.is_finite() && scale > 0.0 { scale } else { 0.25 };
         let (w, h) = (size.0.max(1.0), size.1.max(1.0));
         if w * h * scale * scale > MAX_PIXELS {
             scale = (MAX_PIXELS / (w * h)).sqrt();

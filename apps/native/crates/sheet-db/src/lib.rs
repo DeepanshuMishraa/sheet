@@ -141,7 +141,7 @@ fn migrate_asset_scope(conn: &Connection) -> Result<(), DbError> {
             let Ok(doc) = Document::parse(&raw) else { continue };
             let design: String = row.get(0).map_err(sql("read design ID"))?;
             let user: String = row.get(1).map_err(sql("read design owner"))?;
-            for id in document_asset_references(&doc) {
+            for id in sheet_model::assets::references(&doc) {
                 owners.execute(params![design, user, id]).map_err(sql("assign asset to design"))?;
             }
         }
@@ -149,47 +149,6 @@ fn migrate_asset_scope(conn: &Connection) -> Result<(), DbError> {
     write.commit().map_err(sql("commit asset migration"))
 }
 
-fn document_asset_references(doc: &Document) -> std::collections::BTreeSet<&str> {
-    fn local_id(url: &str) -> Option<&str> {
-        let id = url.strip_prefix("/api/asset/").or_else(|| url.strip_prefix("asset:"))?
-            .split(['?', '#']).next()?;
-        (!id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))).then_some(id)
-    }
-    fn style_urls(value: &str) -> impl Iterator<Item = &str> {
-        value.match_indices("url(").filter_map(|(i, _)| {
-            let tail = value[i + 4..].trim_start();
-            let url = match tail.as_bytes().first()? {
-                b'\'' => tail[1..].split_once('\'')?.0,
-                b'"' => tail[1..].split_once('"')?.0,
-                _ => tail.split_once(')')?.0.trim_end(),
-            };
-            local_id(url)
-        })
-    }
-
-    let mut ids = std::collections::BTreeSet::new();
-    for node in doc.nodes.values() {
-        let sheet_model::Node::Element(element) = node else { continue };
-        for (key, value) in &element.attributes {
-            match key.as_str() {
-                "src" | "href" | "xlink:href" | "poster" | "data-3d-src" => ids.extend(local_id(value)),
-                "srcset" => ids.extend(value.split(',').filter_map(|item| local_id(item.split_ascii_whitespace().next()?))),
-                _ => {}
-            }
-        }
-        for value in element.styles.values() {
-            ids.extend(style_urls(value));
-        }
-    }
-    for sheet in doc.stylesheets.values() {
-        for rule in sheet.rules.values() {
-            for value in rule.declarations.values() {
-                ids.extend(style_urls(value));
-            }
-        }
-    }
-    ids
-}
 
 pub struct ImportAsset<'a> {
     id: String,
@@ -734,8 +693,37 @@ impl Db {
     }
 
     pub fn delete_asset(&self, id: &str) -> Result<(), DbError> {
-        self.conn.execute("DELETE FROM asset WHERE id = ?1 AND user_id = ?2", params![id, LOCAL_USER]).map_err(sql("delete asset"))?;
+        let key: Option<Option<String>> = self.conn.query_row(
+            "DELETE FROM asset WHERE id = ?1 AND user_id = ?2 RETURNING storage_key",
+            params![id, LOCAL_USER],
+            |row| row.get(0),
+        ).optional().map_err(sql("delete asset"))?;
+        if let Some(Some(key)) = key {
+            self.reclaim_asset_files(std::iter::once(key.as_str()))?;
+        }
         Ok(())
+    }
+
+    fn reclaim_asset_files<'a>(&self, keys: impl IntoIterator<Item = &'a str>) -> Result<(), DbError> {
+        let Some(dir) = &self.asset_dir else { return Ok(()) };
+        let write = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
+            .map_err(sql("lock asset storage for cleanup"))?;
+        for key in keys {
+            if !asset_files::is_key(key) {
+                continue;
+            }
+            let referenced: bool = write.query_row(
+                "SELECT EXISTS(SELECT 1 FROM asset WHERE storage_key = ?1)", [key], |row| row.get(0),
+            ).map_err(sql("check shared asset file"))?;
+            if !referenced {
+                match std::fs::remove_file(dir.join(key)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(asset_files::io(error)),
+                }
+            }
+        }
+        write.commit().map_err(sql("finish asset cleanup"))
     }
 
     /// An asset's media type and decoded bytes.

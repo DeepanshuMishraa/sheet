@@ -454,10 +454,7 @@ impl Document {
             defined.insert(next.clone());
             defs.push(w.definition(&next));
         }
-        let mut css = match styling {
-            Styling::Inline => self.to_css(),
-            Styling::Tailwind => self.css_without_tailwind(),
-        };
+        let mut css = self.browser_css(styling == Styling::Tailwind);
         if glass {
             css.push_str(crate::glass::WEB_RULE);
         }
@@ -475,7 +472,11 @@ impl Document {
             out.push_str(crate::interactions::RUNTIME);
         }
         if glass {
-            out.push_str(crate::glass::WEB_RUNTIME);
+            if lang == Lang::Tsx {
+                out.push_str(&crate::glass::WEB_RUNTIME.replace("const observed = new Set()", "const observed = new Set<Element>()"));
+            } else {
+                out.push_str(crate::glass::WEB_RUNTIME);
+            }
         }
         out.push('\n');
         if !css.trim().is_empty() {
@@ -494,7 +495,7 @@ impl Document {
                 out.push_str("  useSheetEffect(() => {\n    const node = prototype.current;\n    if (node) return mountSheetPrototype(selector => node.querySelectorAll(selector), node);\n  }, []);\n");
             }
             if scenes {
-                out.push_str("  useSheetEffect(() => {\n    const node = prototype.current;\n    if (node) return mountSheetScenes(node);\n  }, []);\n");
+                out.push_str("  useSheetEffect(() => {\n    const node = prototype.current;\n    if (node) return mountSheetScenes(node, import.meta.url);\n  }, []);\n");
             }
             if glass {
                 out.push_str("  useSheetEffect(() => {\n    const node = prototype.current;\n    if (node) return mountSheetGlass(node);\n  }, []);\n");
