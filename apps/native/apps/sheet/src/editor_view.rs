@@ -708,7 +708,31 @@ fn left_panel(t: &Theme, ed: &Editor, components_h: f32) -> El {
 // ---------------------------------------------------------------------------------------------
 // Right: the inspector (`inspector.rs`), comments, history and export
 
+/// Whether the right panel has something to show: a selection to inspect, or another tab.
+/// With nothing selected on Design it folds to its tabs, floating over the canvas.
+fn right_has_content(ed: &Editor) -> bool {
+    ed.right != RightTab::Design || ed.selected.is_some()
+}
+
+/// The folded right panel: its tabs alone, in a glass capsule at the canvas's top right.
+fn right_tabs_capsule(t: &Theme, ed: &Editor) -> El {
+    crate::widgets::chrome_glass(t, row().key("right-tabs/folded").w(RIGHT - 2.0 * GUTTER).padding(3.0).radius(12.0).continuous_corners().items_center())
+        .child(right_tabs(t, ed))
+        .transition(rune::Transition::scale(0.96).combined(rune::Transition::opacity()))
+        .transition_motion(mo::ENTER, mo::EXIT)
+}
+
 fn right_panel(t: &Theme, ed: &Editor) -> El {
+    let content = match ed.right {
+        RightTab::Design => col().key("inspector").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(crate::inspector::view(t, ed)),
+        RightTab::Comments => crate::comments::panel(t, ed),
+        RightTab::History => crate::panels::history(t, ed),
+        RightTab::Export => crate::panels::export(t, ed),
+    };
+    col().w(RIGHT).h_full().min_h(0.0).child(row().w_full().px(8.0).pt(8.0).pb(6.0).items_center().child(right_tabs(t, ed))).child(content)
+}
+
+fn right_tabs(t: &Theme, ed: &Editor) -> El {
     let open = ed.comments.iter().filter(|c| c.resolved_at.is_none()).count();
     let unanswered = ed.comments.iter().any(|c| c.author != "user" && c.resolved_at.is_none()
         && c.messages.last().is_some_and(|m| m.author != "user"));
@@ -725,7 +749,7 @@ fn right_panel(t: &Theme, ed: &Editor) -> El {
         RightTab::History => "history",
         RightTab::Export => "export",
     };
-    let tabs = segmented(t, "right-tabs", segs, chosen, |s: &mut App, id, _| {
+    segmented(t, "right-tabs", segs, chosen, |s: &mut App, id, _| {
         let tab = match id {
             "comments" => RightTab::Comments,
             "history" => RightTab::History,
@@ -742,14 +766,7 @@ fn right_panel(t: &Theme, ed: &Editor) -> El {
                 e.set_right(db, tab);
             }
         });
-    });
-    let content = match ed.right {
-        RightTab::Design => col().key("inspector").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(crate::inspector::view(t, ed)),
-        RightTab::Comments => crate::comments::panel(t, ed),
-        RightTab::History => crate::panels::history(t, ed),
-        RightTab::Export => crate::panels::export(t, ed),
-    };
-    col().w(RIGHT).h_full().min_h(0.0).child(row().w_full().px(8.0).pt(8.0).pb(6.0).items_center().child(tabs)).child(content)
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -970,6 +987,9 @@ pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
             })
             .child(toolbar(t, ed)))
         .child(zoom_pill(t, ed).pin(None, None, Some(16.0), Some(20.0)));
+        if ed.right_open && !right_has_content(ed) {
+            center = center.child(right_tabs_capsule(t, ed).pin(None, Some(GUTTER), Some(GUTTER), None));
+        }
     } else {
         center = center.child(crate::prototype::play_bar(t, ed));
     }
@@ -984,7 +1004,7 @@ pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
     panels = panels.child(center);
     let main = col().key("editor-main").grow(1.0).min_w(0.0).h_full().child(titlebar(t, s, ed, leading)).child(panels.key("editor-panels"));
     let mut root = row().w_full().h_full().child(main);
-    if ed.right_open && !playing {
+    if ed.right_open && !playing && right_has_content(ed) {
         root = root.child(col().key("right-island").h_full().py(GUTTER).pr(GUTTER).child(crate::theme::island(t, right_panel(t, ed)).grow(1.0).min_h(0.0)));
     }
     if ed.committing {

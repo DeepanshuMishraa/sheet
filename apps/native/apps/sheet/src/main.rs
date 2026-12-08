@@ -1513,3 +1513,26 @@ fn prototype_play_uses_live_css_and_restores_the_authored_document() {
 
 #[cfg(test)]
 mod glass_tests;
+
+#[cfg(test)]
+#[test]
+fn the_inspector_folds_to_its_tabs_with_nothing_selected() {
+    let mut app = App::init_at(":memory:".into(), true);
+    let design = app.db.as_ref().expect("test database").create("Fold test").expect("test design").id;
+    app.open(&design);
+    app.with_editor(|ed, db| {
+        ed.add_frame(db, 1440.0, 900.0, "Desktop");
+        ed.select(None);
+    });
+    let mut rt = rune::Runtime::new(app, view, (1200.0, 800.0), rune::Env::default());
+    rt.frame(0.0);
+    assert!(rt.find("right-island").is_none(), "no selection hides the inspector");
+    assert!(rt.find("right-tabs/folded").is_some(), "its tabs stay reachable over the canvas");
+    rt.update(|app, _| app.with_editor(|ed, _| {
+        let frame = ed.rows.first().map(|(id, _)| id.clone());
+        ed.select(frame);
+    }));
+    rt.frame(0.5);
+    assert!(rt.find("right-island").is_some(), "a selection brings the inspector back");
+    assert!(rt.find("right-tabs/folded").is_none());
+}
