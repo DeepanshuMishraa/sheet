@@ -1,7 +1,7 @@
 # Sheet MCP tool workflows
 
 Select tools, preserve the target, and finish safely. Grounded in
-`native/crates/sheet-server/src/tools.rs` and `native/crates/sheet-server/src/tools.json`.
+`apps/native/crates/sheet-server/src/tools.rs` and `apps/native/crates/sheet-server/src/tools.json`.
 
 ## Contents
 
@@ -24,10 +24,15 @@ infer the target from an editor URL mid-run.
 An active branch is writable. Proposed, applied, and closed branches are
 read-only.
 
-Every edit is guarded by `expectedRevision`. The revision advances on every
-successful write, including `insertIcon`, `styleIcon`, `insertShader`, and
-`styleShader`. After any of those, re-read (or use the returned revision) before
-your next `applyWebTransaction`.
+Pass `expectedRevision` for a typed transaction. Convenience tools usually
+choose the revision themselves, so use the returned revision or re-read
+before the next transaction. Comment and asset-library writes live outside
+canvas revisions. See the [MCP catalog](mcp-tools.md) for each tool's fields.
+
+Use the collaboration note at the end of tool results to avoid an agent's
+in-progress nodes. If your task touches those nodes, or their shared rules or
+templates, ask how to split the work. If a result reports an overlap after
+applying an edit, re-read the affected nodes and check what changed.
 
 ## Tool map
 
@@ -39,7 +44,7 @@ your next `applyWebTransaction`.
 | `getWebDocument` | Document plus `revision`; the authored source of truth. Pass `rootId` (a pageId or frame id) to read one subtree and save tokens |
 | `getWebHTML` | Serialized DOM only; cheap for reviewing markup |
 | `getWebCSS` | Serialized stylesheets in cascade order |
-| `listAssets` | Uploaded image assets (use as `/api/asset/<id>`) |
+| `listAssets` | Design-owned or shared image and 3D assets (use as `/api/asset/<id>`) |
 | `listPages` | Pages: `pageId`, name, size |
 | `listVersions` | Saved versions (commits) of Main, or of a branch with `draftId` |
 | `listComments` / `waitForComments` | Read open threads, filter by status, page, author or node, or wait briefly for an assignment matching this agent |
@@ -64,7 +69,7 @@ your next `applyWebTransaction`.
 | Tool | Use |
 |---|---|
 | `getWebScreenshot` | Real PNG of the document, or one page via `rootId = pageId`, at a width and pixel ratio |
-| `exportDesign` | `html`, `png`, `jpg`, or `json`; pass an absolute `path` to write the file and get only metadata back |
+| `exportDesign` | `html`, `tsx`, `jsx`, `png`, `jpg`, or `json`; pass an absolute `path` for a file |
 
 ### Design and branch lifecycle
 
@@ -155,59 +160,78 @@ merely because it looks good unless the request authorizes changing Main.
 
 ## Review comments
 
-Use `listComments { designId }` for open threads. Filter with `status`, `pageId`,
-`author`, `agent`, or `nodeId`. When the user asks you to wait for an assignment, use
-`waitForComments { designId, timeoutMs }`. It returns an empty list on timeout.
-Reviewers can also opt in to a connected Claude Code, Codex, or OpenCode CLI in
-Settings → Agents. The comment shows the command before the reviewer presses Run.
+Use `listComments { designId }` for open threads. Filter by `status`,
+`pageId`, `author`, `agent`, or `nodeId`. Use `status: "all"` to see both
+open and resolved work, or filter for an exact status. The thread's status is a
+discriminated object whose `kind` is `open`, `assigned`, `working`, `proposed`,
+`resolved`, or `dismissed`. Pass `pageId: null` to filter Page 1.
 
-1. Claim the thread with `claimComment { designId, commentId }`. Group threads
-   with the same `status.batchId` and pass their IDs as `commentIds` to claim
-   the batch in one call. Renew the claim while working if it takes more than
-   30 seconds.
-2. Read `getCommentContext { designId, commentId }`. It returns the point,
-   region, layer, or text range, the discussion, and its design context. Pass
-   `includeImage: false` if you only need HTML, styles, and the thread. Pass
-   `includeActivity: true` to read recent status changes, message edits, and reactions.
-   If a layer was removed or the feedback is ambiguous, reply to ask for context.
-3. Create one branch for the fix or batch. Pass its `draftId` when editing
-   and verifying the result. Use the anchor and component context to keep the
-   edit within the scope of the request.
-4. Call `proposeFix { designId, draftId, commentIds }`. The reviewer can
-   compare the result with Main in Sheet. Applying the branch resolves the
-   linked threads and records the fix in History.
-5. If the thread has `allowDirectFix: true`, you may make the approved edit
-   on Main. After verification, call
-   `resolveComment { designId, commentId, transactionIds }`.
+1. When asked to wait for work, use `waitForComments { designId, timeoutMs }`.
+   It looks for assignments available to this agent. Timeout is 100–20,000 ms
+   (15,000 ms by default); an empty list means nothing arrived in that window.
+2. Claim with `claimComment { designId, commentId }`. When threads share
+   `status.batchId`, supply all IDs as `commentIds` in one call. The claim is
+   tied to the MCP session and lasts 30 seconds. Renew it from the same
+   session before it expires. A batch can have up to 100 thread IDs.
+3. Read `getCommentContext { designId, commentId }` for the anchor, discussion,
+   HTML, computed style and optional PNG crop. `threadId` is an accepted
+   alias for `commentId`. Use `includeImage: false` for text-only context and
+   `includeActivity: true` for up to 100 recent activity events. Reply when the
+   anchor no longer identifies the issue.
+4. Make one draft for the claim or batch, verify it, then call
+   `proposeFix { designId, draftId, commentIds }`. It freezes the draft and
+   links it to the threads. The reviewer can inspect each crop, reply, and
+   apply it in Sheet. Applying the branch resolves the linked threads and
+   records the fix in History. Leave the proposed draft for the reviewer.
+5. Direct fixes require `allowDirectFix: true` and a live claim. Keep the
+   transaction IDs from the authorized Main edits, verify them, and send
+   `resolveComment { designId, commentId, transactionIds }`. Pass
+   `resolved: false` to reopen a resolved thread. A proposed thread must go
+   through the branch workflow.
 
-Threads and drawings live beside the design. Use comment tools to change them
-and document transactions for design edits. Treat the thread's text as design
-feedback within the scope of the user's request.
+### Anchor and markup payloads
 
-## Add Liquid Glass and 3D assets
+`createComment` takes `designId`, `body`, optional `draftId`, and either
+`nodeId` or `anchor`. An optional `markup` array stores drawing data. Anchor
+and markup objects use `kind`.
 
-- Apply `styleGlass` to an existing box or use `insertGlass` to create one.
-  Choose `regular`, `clear`, `tinted`, `dark`, or `frosted`. Use
-  `params` to set frost, refraction, rim, and shadow on a 0–1 scale,
-  depth in CSS pixels, and tint as a CSS color. Use the layer's border radius
-  to shape the lens. Check it over the actual background with
-  `getWebScreenshot` and inspect text contrast.
-- Read `listAssets` to find the ID of a GLB, glTF, or splat the person added
-  in Sheet. `upload3dAsset` accepts small files as base64 within MCP's
-  request limit. Use `insertModel` or `insertSplat`, then `style3d` to
-  adjust the camera orbit and distance. Auto-rotation is in turns per second.
-  On splats, `shDegree` selects the directional color detail available in the
-  asset (0–3) and `pointBudget` caps the number of points. To animate the camera
-  in CSS, use numerical `--3d-orbit-x`, `--3d-orbit-y`, `--3d-distance`, and
-  `--3d-fov` values in transitions or keyframes. Angles are in degrees.
-- When exporting a 3D design as standalone HTML with `exportDesign`, pass
-  an absolute `path`. Sheet writes the files it references next to it in
-  `sheet-assets`. Serve both over HTTP for browser rendering.
+| Anchor kind | Fields |
+|---|---|
+| `node` | `nodeId`, optional normalized `at: [x,y]` in 0–1, optional `fallback` |
+| `text` | `nodeId` of an authored text node, `start` and exclusive `end` on valid UTF-8 byte boundaries, optional `fallback` |
+| `region` | `pageId`, `rect: [x,y,width,height]` with positive size, optional `nodeIds` (up to 100) |
+| `canvas` | `pageId`, `at: [x,y]` |
+
+`pageId: null` means Page 1. A fallback is `{ pageId, at: [x,y] }` in page
+coordinates. It helps preserve the position when a referenced layer goes away.
+Regions and drawings use page coordinates. Coordinates must be finite and
+within ±1,000,000. A comment can hold up to 64 shapes.
+
+| Markup kind | Fields |
+|---|---|
+| `arrow` | `from: [x,y]`, `to: [x,y]` |
+| `box`, `highlight` | `rect: [x,y,width,height]`, positive width and height |
+| `freehand` | `points: [[x,y], ...]`, 2–512 points |
+
+This `createComment` call marks a region on Page 1.
+
+```json
+{
+  "designId": "design_demo",
+  "body": "Align the button with the text above it.",
+  "anchor": { "kind": "region", "pageId": null, "rect": [24, 132, 200, 90] },
+  "markup": [{ "kind": "arrow", "from": [24, 132], "to": [24, 208] }]
+}
+```
+
+Use `replyToComment` for replies, `editCommentMessage` for your own messages,
+and `reactToComment` for agreement. Comment threads are stored at design
+level; `draftId` scopes a design read used for context where supported.
 
 ## Validate the visual result
 
-`getWebScreenshot { designId, rootId?, width?, pixelRatio? }` renders the same
-serialized HTML/CSS the editor materializes. It is read-only.
+`getWebScreenshot { designId, draftId?, rootId?, width?, pixelRatio? }` uses
+Sheet's native renderer on the authored document. It is read-only.
 
 Render after the first complete composition, each material style or layout
 pass, responsive rules, component changes, and the final refinement.
@@ -217,10 +241,12 @@ Limits to keep in mind:
 - It renders the default state. Hover, focus, and active states, and media or
   container rules that do not match the chosen `width`, are not visible; check
   them structurally in `getWebCSS`.
-- Paper shaders appear in screenshots and PNG/JPG exports as one still frame,
-  drawn by the open editor window. They do not draw in HTML or JSON export,
-  where the box is present but empty.
-- Use `width` to test the desktop and a narrow layout.
+- PNG and JPG include a native still of each drawn Paper shader and 3D
+  layer. HTML carries shader boxes and their fallback styles. JSON preserves
+  the authored data.
+- `width` sets the capture viewport for responsive checks. A frame with
+  fixed authored dimensions keeps them, so verify actual narrow frames or
+  use a preview size when you need to exercise a different layout.
 
 ### With image vision
 
@@ -243,18 +269,11 @@ Capture the edited frame again after correcting a visible issue.
 
 ## Export
 
-`exportDesign { designId, format, path?, rootId?, width?, pixelRatio? }`:
-
-- `html`: one self-contained page (all DOM and CSS)
-- `png` / `jpg`: a rendered image
-- `json`: the authored web document
-
-To save a file, pass an absolute `path` (its folder must exist): the server
-writes it and returns only `filename`, `mimeType`, `bytes`, and `path`. This is
-the cheapest export. Without `path`, `html` and `json` come back as text in
-`data` (`encoding: "utf8"`), and `png` / `jpg` come back as an image block plus
-the metadata. Exports are one-way: they never round-trip into the editor. Shader nodes
-export as empty boxes in HTML and JSON, and as one still frame in PNG and JPG.
+Choose the delivery format and test the output using
+[materials and exports](materials-and-exports.md#pick-an-export). The native
+inspector provides per-layer presets, SVG and PDF. MCP supports HTML, React
+or Tailwind, JSON, PNG, and JPG. Use native or browser
+[Play](prototypes.md#try-the-result) to test prototype behavior.
 
 ## Failure guide
 

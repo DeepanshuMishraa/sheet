@@ -215,3 +215,20 @@ Guidance:
 - Provide `alt` on images and `aria-label` on icon-only controls.
 - Keep body text at a readable size and contrast, and visible `:focus-visible`
   styles.
+
+## Use imported code and preview materials
+
+Use `writeCode` for HTML, JSX, or TSX that should become editable nodes and
+components. Set `language` to `html`, `jsx`, `tsx`, or leave it as `auto`.
+Pass `parentId` to append inside a frame, `pageId` to append to a named page,
+or `replaceId` to replace a subtree in place. Use one placement field.
+`writeHtml` takes `html` and the same placement fields. Both return
+`rootIds`, the new `revision`, and `warnings`. Function components and recognized text, boolean, variant,
+attribute, and slot props become Sheet definitions. Inspect `warnings` for
+unsupported logic, hooks, and dynamic expressions. Put the rendered HTML in
+`writeHtml` when the task only needs the editable design.
+
+Use [prototypes](prototypes.md) for interaction records and screen flows.
+Use [materials and exports](materials-and-exports.md) for Liquid Glass,
+3D, and delivery formats. These authoring paths can share the same variables,
+classes and layout as ordinary layers.

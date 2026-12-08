@@ -1,7 +1,7 @@
 # Web document and transaction schema
 
 Exact shapes for `getWebDocument` and `applyWebTransaction`. Grounded in
-`native/crates/sheet-model/src/` (`lib.rs`, `ops.rs`, `components.rs`).
+`apps/native/crates/sheet-model/src/` (`lib.rs`, `ops.rs`, `components.rs`).
 
 ## Contents
 
@@ -39,7 +39,16 @@ Exact shapes for `getWebDocument` and `applyWebTransaction`. Grounded in
   1–2000 operations.
 - Omit `draftId` for Main. A branch write needs an active branch.
 
-Success returns `{ applied: true, revision, document }`.
+A committed write returns `{ applied: true, revision, changedNodeIds }`.
+Pass top-level `verbose: true` to include the full document on a new write.
+An identical retry already recorded returns `duplicate: true` and an empty
+`changedNodeIds`. A stale write returns `{ applied: false, reason: "stale",
+revision }`. Re-read and replan before sending a new transaction.
+
+Use top-level `dryRun: true` to validate against the current stored document
+without saving, advancing the revision, or recording the transaction ID.
+Check for `dryRun: true, valid: true` in the result. Compare the returned
+revision with your read if the plan assumed a particular document snapshot.
 
 ## Document shape
 
@@ -54,7 +63,7 @@ document = {
   stylesheetOrder: id[],           // cascade order
   components: Record<id, WebComponent>,
   instances: Record<id, WebInstance>,
-  metadata: { page?: { width, height }, ... }
+  metadata: { page?: { width, height }, pageOneName?, stageColors?, ... }
 }
 ```
 
@@ -94,7 +103,10 @@ type WebNode =
 ```ts
 stylesheet = { id, name, order, rules: Record<id, Rule>, ruleOrder: id[] }
 rule = { id, selector, declarations: Record<string,string>,
-         conditions: Array<{ kind: 'media' | 'container' | 'supports', query: string }>,
+         conditions: Array<
+           { kind: 'media' | 'container' | 'supports', query: string }
+           | { kind: 'keyframes', name: string, definition?: string }
+         >,
          order }
 ```
 
@@ -106,7 +118,9 @@ rule = { id, selector, declarations: Record<string,string>,
   strings under 10,000 characters with no `<style>`, `<script>`, comments,
   `expression()` or `javascript:` URLs.
 - Conditions hold the prelude without `@` or braces:
-  `{ "kind": "media", "query": "(max-width: 720px)" }`.
+  `{ "kind": "media", "query": "(max-width: 720px)" }`. For
+  `@keyframes reveal`, use `{ "kind": "keyframes", "name": "reveal" }`
+  with an offset selector such as `from`, `50%`, or `to` on each rule.
 - Selectors are ordinary CSS. Rejected: empty or padded selectors, `{ } ; \``,
   `<`, `javascript:`, `expression(`, and `data-sheet-node`. `:root`, `html`, and
   `body` are re-scoped to the design root, so put custom properties on `:root`.
@@ -126,7 +140,10 @@ has `parentId: null`, every other node's parent is inside the template), and an
 optional scoped `stylesheet`. Template node ids must be new and unique. Exactly
 one template root.
 
-`instance.create` places a live copy: `{ componentId, parentId, order, id?, props?, slots? }`.
+`instance.create` places a live copy with
+`{ componentId, parentId, order, id?, rootId?, props?, slots? }`.
+`id` identifies the instance record. Use `rootId` when a later operation in
+the same transaction needs the root element's ID.
 The server clones the template into live nodes and records `bindings`
 (live id → template id). Live ids are `<instance root id>-<template id>`, so a
 later operation in the same transaction can address them.
@@ -156,7 +173,8 @@ Overrides diverge one bound node from its template:
 ```
 
 `override.kind` is `text` (`text`), `attributes` (`attributes`, `null` removes
-one), or `custom-properties` (`properties`, `null` removes one).
+one, plus optional `properties`), or `custom-properties` (`properties`,
+`null` removes one). Preserve existing override keys when adding a field.
 
 ## Operations
 
@@ -164,10 +182,15 @@ one), or `custom-properties` (`properties`, `null` removes one).
 |---|---|
 | `page.resize` | `width`, `height` (1–100000 px) |
 | `page.reset` | none |
+| `page.setName` | `name`, string or `null` to restore the Page 1 default |
+| `page.setStage` | `pageId` (named page root or `null` for Page 1), `color` (CSS color string or `null` to clear) |
 | `node.insert` | `node` (full `WebNode`; id must be new) |
 | `node.patch` | `id`, `patch`: element `{ kind:'element', tag?, attributes?, styles? }` or text `{ kind:'text', text }`. A `null` value deletes that key |
 | `node.move` | `id`, `parentId`, `order` |
 | `node.delete` | `id` (removes the subtree) |
+| `interaction.set` | `id` of source element, `interactions` (full list; `[]` clears it) |
+| `interaction.add` / `interaction.update` | `id` of source element, `interaction` (update matches its existing interaction ID) |
+| `interaction.remove` | `id` of source element, `interactionId` |
 | `stylesheet.insert` | `stylesheet` |
 | `stylesheet.patch` | `id`, `patch: { name?, order? }` |
 | `stylesheet.delete` | `id` |
@@ -176,14 +199,18 @@ one), or `custom-properties` (`properties`, `null` removes one).
 | `rule.move` | `stylesheetId`, `id`, `order` |
 | `rule.delete` | `stylesheetId`, `id` |
 | `component.define` | `component`, `template`, `stylesheet?` |
+| `component.rename` | `id`, `name` |
 | `component.setProps` | `id`, `props` (the full list; see above) |
 | `component.delete` | `id`. Rejected while any instance exists; `instance.delete` them first |
-| `instance.create` | `componentId`, `parentId`, `order`, `id?`, `props?`, `slots?` |
+| `instance.create` | `componentId`, `parentId`, `order`, `id?`, `rootId?`, `props?`, `slots?` |
 | `instance.setProps` | `instanceId`, `props` (`null` resets one) |
 | `instance.delete` | `id` |
 | `instance.setOverride` / `instance.clearOverride` | `instanceId`, `id` (+ `override`) |
 
-Each operation also has an undo inverse recorded in history.
+The model provides undo inverses. `instance.restore` is used for replaying
+an inverse; author `instance.create` for new instances. See the
+[prototype schema](prototypes.md#interaction-schema) for trigger and action
+fields.
 
 Ordering matters inside one transaction: insert a parent before its children,
 and a stylesheet before its rules.
@@ -231,7 +258,8 @@ are bounded, painted artboards.
   you capture it by `rootId`. A screenshot of one frame shows the frame alone.
 - Rename: `node.patch` the root's `data-sheet-page`. Resize: `node.patch` its
   `width`/`height` styles (`page.resize` is only for the original page). Resize to correct one design's size, never to fit several variants side by side; variants are separate top-level frames on Page 1.
-  Delete: `node.delete` the `pageId`.
+  Delete a named page with an authorized `node.delete` of its `pageId`.
+  Use the desktop page menu for Page 1 promotion.
 
 Layer names come from `data-name`. Without it the editor shows: the icon or
 shader label, a text element's own text, otherwise the kind: Frame, Image, SVG,
