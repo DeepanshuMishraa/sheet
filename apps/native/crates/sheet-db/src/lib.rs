@@ -115,26 +115,80 @@ pub enum AssetScope<'a> {
 /// Adds `asset.design_id` once. Existing uploads move to the first design that references
 /// them; unreferenced ones keep a null design and stay visible everywhere.
 fn migrate_asset_scope(conn: &Connection) -> Result<(), DbError> {
-    let scoped: bool = conn
-        .query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('asset') WHERE name = 'design_id')", [], |r| r.get(0))
-        .map_err(sql("check asset schema"))?;
-    if scoped {
+    let has_scope = || conn
+        .query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('asset') WHERE name = 'design_id')", [], |r| r.get::<_, bool>(0))
+        .map_err(sql("check asset schema"));
+    if has_scope()? {
         return Ok(());
     }
-    conn.execute_batch(
-        r#"
-        BEGIN IMMEDIATE;
-        ALTER TABLE asset ADD COLUMN design_id text;
-        UPDATE asset SET design_id = (
-            SELECT d.id FROM design d
-            WHERE d.user_id = asset.user_id AND instr(d.canvas_document, '/api/asset/' || asset.id) > 0
-            ORDER BY d.created_at LIMIT 1
-        );
-        CREATE INDEX IF NOT EXISTS asset_design_idx ON asset (user_id, design_id, created_at);
-        COMMIT;
-    "#,
-    )
-    .map_err(sql("scope assets to designs"))
+    let write = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(sql("begin asset migration"))?;
+    if !has_scope()? {
+        conn.execute_batch(
+            "ALTER TABLE asset ADD COLUMN design_id text;
+             CREATE INDEX asset_design_idx ON asset (user_id, design_id, created_at);",
+        ).map_err(sql("scope assets to designs"))?;
+        let mut designs = conn.prepare(
+            "SELECT id, user_id, canvas_document FROM design
+             WHERE canvas_document IS NOT NULL ORDER BY created_at, id",
+        ).map_err(sql("read designs for asset migration"))?;
+        let mut owners = conn.prepare(
+            "UPDATE asset SET design_id = ?1 WHERE user_id = ?2 AND id = ?3 AND design_id IS NULL",
+        ).map_err(sql("prepare asset ownership"))?;
+        let mut rows = designs.query([]).map_err(sql("read designs for asset migration"))?;
+        while let Some(row) = rows.next().map_err(sql("read design for asset migration"))? {
+            let raw: String = row.get(2).map_err(sql("read canvas document"))?;
+            let Ok(doc) = Document::parse(&raw) else { continue };
+            let design: String = row.get(0).map_err(sql("read design ID"))?;
+            let user: String = row.get(1).map_err(sql("read design owner"))?;
+            for id in document_asset_references(&doc) {
+                owners.execute(params![design, user, id]).map_err(sql("assign asset to design"))?;
+            }
+        }
+    }
+    write.commit().map_err(sql("commit asset migration"))
+}
+
+fn document_asset_references(doc: &Document) -> std::collections::BTreeSet<&str> {
+    fn local_id(url: &str) -> Option<&str> {
+        let id = url.strip_prefix("/api/asset/").or_else(|| url.strip_prefix("asset:"))?
+            .split(['?', '#']).next()?;
+        (!id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))).then_some(id)
+    }
+    fn style_urls(value: &str) -> impl Iterator<Item = &str> {
+        value.match_indices("url(").filter_map(|(i, _)| {
+            let tail = value[i + 4..].trim_start();
+            let url = match tail.as_bytes().first()? {
+                b'\'' => tail[1..].split_once('\'')?.0,
+                b'"' => tail[1..].split_once('"')?.0,
+                _ => tail.split_once(')')?.0.trim_end(),
+            };
+            local_id(url)
+        })
+    }
+
+    let mut ids = std::collections::BTreeSet::new();
+    for node in doc.nodes.values() {
+        let sheet_model::Node::Element(element) = node else { continue };
+        for (key, value) in &element.attributes {
+            match key.as_str() {
+                "src" | "href" | "xlink:href" | "poster" | "data-3d-src" => ids.extend(local_id(value)),
+                "srcset" => ids.extend(value.split(',').filter_map(|item| local_id(item.split_ascii_whitespace().next()?))),
+                _ => {}
+            }
+        }
+        for value in element.styles.values() {
+            ids.extend(style_urls(value));
+        }
+    }
+    for sheet in doc.stylesheets.values() {
+        for rule in sheet.rules.values() {
+            for value in rule.declarations.values() {
+                ids.extend(style_urls(value));
+            }
+        }
+    }
+    ids
 }
 
 pub struct ImportAsset<'a> {
@@ -633,13 +687,30 @@ impl Db {
             .map_err(sql("read revision"))
     }
 
+    pub fn live_design_revision(&self, design: &str, draft: Option<&str>) -> Result<Option<i64>, DbError> {
+        self.conn.query_row(
+            "SELECT CASE WHEN ?3 IS NULL THEN d.revision ELSE b.revision END
+             FROM design d LEFT JOIN design_draft b ON b.design_id = d.id AND b.user_id = d.user_id AND b.id = ?3
+             WHERE d.id = ?1 AND d.user_id = ?2 AND d.archived_at IS NULL
+             AND (?3 IS NULL OR b.status IN ('active', 'proposed'))",
+            params![design, LOCAL_USER, draft],
+            |row| row.get(0),
+        ).optional().map_err(sql("read live design revision"))
+    }
+
     pub const MAX_ASSET_BYTES: usize = 1024 * 1024 * 1024;
 
     /// Stores an image or 3D asset, owned by `design` when given. Small assets keep the
     /// legacy inline representation.
     pub fn create_asset(&self, design: Option<&str>, name: &str, media_type: &str, bytes: &[u8]) -> Result<String, DbError> {
         let id = sheet_model::new_id("asset");
+        let write = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
+            .map_err(sql("begin asset upload"))?;
+        if let Some(design) = design && self.revision(design)?.is_none() {
+            return Err(DbError::NotFound { design: design.into() });
+        }
         self.save_asset(design, &id, name, media_type, bytes)?;
+        write.commit().map_err(sql("commit asset upload"))?;
         Ok(id)
     }
 
@@ -767,21 +838,35 @@ mod tests {
     #[test]
     fn migration_gives_legacy_assets_to_the_design_that_uses_them() {
         let db = Db::in_memory().expect("db opens");
+        let note = db.create("Only a note").expect("design");
         let design = db.create("Uses it").expect("design");
         let used = db.create_asset(None, "used.png", "image/png", b"u").expect("used asset");
+        let linked = db.create_asset(None, "linked.png", "image/png", b"u").expect("linked asset");
         let loose = db.create_asset(None, "loose.png", "image/png", b"l").expect("loose asset");
-        db.conn
-            .execute(
-                "UPDATE design SET canvas_document = ?1 WHERE id = ?2",
-                params![format!("{{\"src\":\"/api/asset/{used}\"}}"), design.id],
-            )
-            .expect("reference asset");
+        let save = |design: &DesignSummary, tag: &str, attributes: std::collections::BTreeMap<String, String>, styles| {
+            let mut doc = db.get(&design.id).expect("record").document;
+            let id = "layer".to_owned();
+            doc.roots.push(id.clone());
+            doc.nodes.insert(id.clone(), sheet_model::Node::Element(sheet_model::ElementNode {
+                id, parent_id: None, order: 0.0, namespace: sheet_model::Namespace::Html,
+                tag: tag.into(), attributes, styles,
+            }));
+            db.save(&design.id, &doc, design.revision).expect("save legacy document");
+        };
+        save(&note, "div", [("title".into(), format!("/api/asset/{used}"))].into(), Default::default());
+        save(&design, "img", [("src".into(), format!("asset:{used}?v=1"))].into(),
+            [("background-image".into(), format!("url('/api/asset/{linked}#sample')"))].into());
         db.conn.execute_batch("DROP INDEX asset_design_idx; ALTER TABLE asset DROP COLUMN design_id;").expect("old schema");
         migrate_asset_scope(&db.conn).expect("migrate");
         migrate_asset_scope(&db.conn).expect("migrate again");
         let owner = |id: &str| db.conn.query_row("SELECT design_id FROM asset WHERE id = ?1", params![id], |r| r.get::<_, Option<String>>(0)).expect("owner");
-        assert_eq!(owner(&used), Some(design.id));
+        assert_eq!(owner(&used), Some(design.id.clone()));
+        assert_eq!(owner(&linked), Some(design.id));
         assert_eq!(owner(&loose), None);
+        assert!(matches!(
+            db.create_asset(Some("missing"), "scoped.png", "image/png", b"i"),
+            Err(DbError::NotFound { .. }),
+        ));
     }
 
     #[test]

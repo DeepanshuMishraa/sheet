@@ -403,6 +403,7 @@ fn capture_preview(
         }
         _ => sheet_render::capture::capture_play(Rc::new(doc), root, size, &assets),
     };
+    drop(_capture);
     let Ok(captured) = captured else {
         return crate::respond(request, 422, "null".into(), Vec::new());
     };
@@ -417,15 +418,6 @@ fn capture_preview(
         }
     }
     let _ = request.respond(response);
-}
-
-fn revision(db: &Db, claims: &Claims) -> Option<i64> {
-    match &claims.draft {
-        Some(draft) => db.draft_revision(&claims.design, draft),
-        None => db.revision(&claims.design),
-    }
-    .ok()
-    .flatten()
 }
 
 struct StreamSlot;
@@ -477,24 +469,26 @@ fn events(request: Request, db_path: PathBuf, claims: Claims) {
         let mut last = None;
         let mut heartbeat = Instant::now();
         loop {
-            let next = (claims.expires > now_ms() / 1000)
-                .then(|| revision(&db, &claims))
-                .flatten();
+            let next = if claims.expires <= now_ms() / 1000 {
+                Ok(None)
+            } else {
+                db.live_design_revision(&claims.design, claims.draft.as_deref())
+            };
             let sent = match next {
-                None => {
+                Ok(None) => {
                     let _ = chunk(&mut stream, "event: expired\ndata: null\n\n");
                     let _ = stream.write_all(b"0\r\n\r\n").and_then(|_| stream.flush());
                     break;
                 }
-                Some(next) if last != Some(next) => {
+                Ok(Some(next)) if last != Some(next) => {
                     last = Some(next);
                     chunk(&mut stream, &format!("event: revision\ndata: {next}\n\n"))
                 }
-                Some(_) if heartbeat.elapsed() >= Duration::from_secs(3) => {
+                _ if heartbeat.elapsed() >= Duration::from_secs(3) => {
                     heartbeat = Instant::now();
                     chunk(&mut stream, ": keepalive\n\n")
                 }
-                Some(_) => Ok(()),
+                _ => Ok(()),
             };
             if sent.is_err() {
                 break;
@@ -527,8 +521,10 @@ pub(super) fn serve(request: Request, db: &Db, db_path: &Path, bound: SocketAddr
     else {
         return missing(request);
     };
-    let Some(revision) = revision(db, &claims) else {
-        return missing(request);
+    let revision = match db.live_design_revision(&claims.design, claims.draft.as_deref()) {
+        Ok(Some(revision)) => revision,
+        Ok(None) => return missing(request),
+        Err(_) => return crate::respond(request, 503, "null".into(), Vec::new()),
     };
     if route == "revision" {
         return crate::respond(

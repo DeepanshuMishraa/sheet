@@ -100,7 +100,7 @@ pub(crate) fn corners(s: &ComputedStyle, w: f32, h: f32) -> [f32; 4] {
 }
 
 /// Stops resolved to 0..=1 along a gradient line `line` points long.
-fn stops(list: &[Stop], current: sheet_css::Rgba, line: f32) -> Vec<(f32, Color)> {
+pub(crate) fn gradient_stops(list: &[Stop], current: sheet_css::Rgba, line: f32) -> Vec<(f32, sheet_css::Rgba)> {
     let n = list.len();
     if n == 0 {
         return Vec::new();
@@ -137,9 +137,13 @@ fn stops(list: &[Stop], current: sheet_css::Rgba, line: f32) -> Vec<(f32, Color)
         .map(|(s, t)| {
             let t = t.unwrap_or(0.0).clamp(0.0, 1.0).max(last);
             last = t;
-            (t, color(s.color.resolve(current)))
+            (t, s.color.resolve(current))
         })
         .collect()
+}
+
+fn stops(list: &[Stop], current: sheet_css::Rgba, line: f32) -> Vec<(f32, Color)> {
+    gradient_stops(list, current, line).into_iter().map(|(at, rgba)| (at, color(rgba))).collect()
 }
 
 fn background_layer(img: &Image, s: &ComputedStyle, w: f32, h: f32, size: Option<&String>, images: &crate::Images) -> Option<El> {
@@ -216,7 +220,7 @@ fn background_layer(img: &Image, s: &ComputedStyle, w: f32, h: f32, size: Option
 }
 
 /// Where an image of `natural` size lands in a `w`×`h` box under `object-fit`.
-fn fitted(fit: sheet_css::style::ObjectFit, natural: (f32, f32), w: f32, h: f32) -> [f32; 4] {
+pub(crate) fn fitted(fit: sheet_css::style::ObjectFit, natural: (f32, f32), w: f32, h: f32) -> [f32; 4] {
     use sheet_css::style::ObjectFit;
     let (nw, nh) = (natural.0.max(1.0), natural.1.max(1.0));
     let k = match fit {

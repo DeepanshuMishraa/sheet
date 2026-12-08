@@ -235,8 +235,10 @@ pub fn validate(interactions: &[Interaction]) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) const MAX_ENCODED_BYTES: usize = 320_000;
+
 pub fn decode(raw: &str) -> Option<Vec<Interaction>> {
-    if raw.len() > 320_000 {
+    if raw.len() > MAX_ENCODED_BYTES {
         return None;
     }
     let interactions = serde_json::from_str::<Vec<Interaction>>(raw).ok()?;

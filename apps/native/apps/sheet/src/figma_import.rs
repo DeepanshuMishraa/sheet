@@ -259,7 +259,9 @@ impl App {
                 return;
             }
             let previous = self.editor().map(|editor| editor.design.id.clone());
-            self.create();
+            let name = result.as_ref().ok().and_then(FigmaImport::name)
+                .map(str::trim).filter(|name| !name.is_empty()).unwrap_or("Untitled");
+            self.create_named(name);
             let Some(editor) = self
                 .editor()
                 .filter(|editor| Some(&editor.design.id) != previous.as_ref())
@@ -283,21 +285,8 @@ impl App {
             (Ok(db), Some(editor))
                 if editor.branch.as_ref().map(|branch| &branch.id) == target.branch.as_ref() =>
             {
-                let name = result
-                    .as_ref()
-                    .ok()
-                    .and_then(FigmaImport::name)
-                    .map(str::to_owned);
                 match result.and_then(|import| editor.apply_figma(db, &import, &job.into)) {
-                    Ok(report) => {
-                        editor.figma_report = Some(report);
-                        if new_design && let Some(name) = name {
-                            match db.rename(&editor.design.id, &name) {
-                                Ok(()) => editor.design.name = name,
-                                Err(err) => editor.status = Some(format!("Imported the layers, but couldn't name the design \"{name}\" ({err}). Rename it from the tab.")),
-                            }
-                        }
-                    }
+                    Ok(report) => editor.figma_report = Some(report),
                     Err(reason) if new_design => {
                         let id = target.design.clone();
                         job.target = None;

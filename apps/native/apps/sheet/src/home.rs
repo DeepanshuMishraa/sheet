@@ -72,10 +72,14 @@ impl Home {
         Home { designs: Vec::new(), archived: false, by_name: false, list_view: false, previews: HashMap::new(), error: None, images, player, hovered: None, pending_delete: None }
     }
 
+    pub fn listing(&self) -> Listing {
+        if self.archived { Listing::Archived } else { Listing::Active }
+    }
+
     /// Lists the files again and drops previews that are out of date. The previews themselves
     /// are built by [`Home::build_previews`] a few per frame, so the window shows at once.
     pub fn refresh(&mut self, db: &sheet_db::Db) {
-        match db.list(if self.archived { Listing::Archived } else { Listing::Active }) {
+        match db.list(self.listing()) {
             Ok(list) => {
                 self.designs = list;
                 self.error = None;
@@ -421,6 +425,11 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
         .child(col().w_full().gap(6.0).pb(32.0)
             .child(row().w_full().items_center().gap(8.0)
                 .child(label(if home.archived { "Archived" } else { "Designs" }, ty::HEADING, t.ink).grow(1.0))
+                .child(crate::widgets::ghost(t, "home/archive", if home.archived { "Designs" } else { "Archived" })
+                    .on_press(|s: &mut App| s.with_home(|home, db| {
+                        home.archived = !home.archived;
+                        home.refresh(db);
+                    })))
                 .children((!home.archived).then(|| crate::menu::import_button(t))))
             .child(label(summary(&home.designs), ty::SM, t.muted_fg).wrap()))
         .child(grid);

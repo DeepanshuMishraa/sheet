@@ -1119,3 +1119,32 @@ fn deleting_page_one_promotes_the_next_page_and_deleting_a_page_removes_its_laye
     assert!(!doc.nodes.contains_key(&art_id));
     assert_eq!(doc.plan_page_delete(&None), None, "the last page stays");
 }
+
+#[test]
+fn bounded_page_promotion_keeps_its_box_and_undo_restores_the_page() {
+    use crate::frames::{PageSpec, page_node};
+    let page = page_node(PageSpec { name: "Art", order: 1024.0, width: 800.0, height: 600.0, background: Some("#123456"), open: false });
+    let id = page.id().to_owned();
+    let doc = Document::empty("p", "P", 1.0)
+        .apply(&Transaction::new("Page", vec![
+            Operation::NodeInsert { node: page },
+            Operation::PageSetStage { page_id: Some(id.clone()), color: Some("#777".into()) },
+        ])).expect("page").document;
+    let ops = doc.plan_page_delete(&None).expect("promotion");
+    let out = doc.apply(&Transaction::new("Delete page", ops)).expect("promote");
+    assert_eq!(out.document.visible_roots(&None), [id.clone()]);
+    assert_eq!(out.document.element(&id).expect("retained box").styles, doc.element(&id).expect("page").styles);
+    assert_eq!(out.document.stage_color(&None), Some("#777"));
+    let undone = out.document.apply(&out.inverse).expect("undo").document;
+    assert!(undone.is_page_node(&id));
+    assert_eq!(undone.stage_color(&Some(id)), Some("#777"));
+}
+
+#[test]
+fn invalid_export_suffixes_are_rejected_from_stored_presets() {
+    for suffix in ["sub/folder", "sub\\folder", ":stream", "\0", "x?y"] {
+        let raw = serde_json::json!([{ "scale": 1, "format": "png", "suffix": suffix }]).to_string();
+        assert!(crate::export_presets::parse(Some(&raw)).is_err());
+    }
+    assert!(crate::export_presets::parse(Some(r#"[{"scale":1,"format":"png","suffix":"@2x"}]"#)).is_ok());
+}

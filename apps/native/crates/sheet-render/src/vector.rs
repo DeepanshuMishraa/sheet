@@ -19,7 +19,7 @@ use sheet_layout::{Content, TextRun};
 use sheet_model::Document;
 
 use crate::capture::{CaptureError, CaptureOptions, ImageFormat, Scene, encode, scene};
-use crate::paint::{BoxTransform, corners, in_paint_order};
+use crate::paint::{BoxTransform, corners, fitted, gradient_stops, in_paint_order};
 
 /// An SVG document, with what it could not draw as vectors.
 #[derive(Clone, Debug)]
@@ -42,7 +42,10 @@ pub fn svg(doc: Rc<Document>, opts: &CaptureOptions<'_>) -> Result<VectorExport,
     let mut out = Writer { scene: &scene, images: opts.images, defs: String::new(), body: String::new(), next_id: 0, notes: Vec::new() };
     let bg = scene.background;
     if bg.a > 0.001 {
-        let _ = write!(out.body, r#"<rect width="{}" height="{}" fill="{}"/>"#, num(w), num(h), rgb(bg.r, bg.g, bg.b, bg.a));
+        let encode = |linear: f32| {
+            if linear <= 0.0031308 { linear * 12.92 } else { 1.055 * linear.powf(1.0 / 2.4) - 0.055 }
+        };
+        let _ = write!(out.body, r#"<rect width="{}" height="{}" fill="{}"/>"#, num(w), num(h), rgb(encode(bg.r), encode(bg.g), encode(bg.b), bg.a));
     }
     let roots: Vec<usize> = match opts.root.and_then(|id| scene.layout.by_node.get(id).copied()) {
         Some(i) => vec![i],
@@ -229,6 +232,9 @@ impl Writer<'_> {
         if s.background_color.is_visible() {
             let _ = write!(self.body, r#"<path d="{shape}" fill="{}"/>"#, paint(s.background_color));
         }
+        if let Some(glass) = s.glass && glass.tint.is_visible() {
+            let _ = write!(self.body, r#"<path d="{shape}" fill="{}"/>"#, paint(glass.tint));
+        }
         for img in s.background_images.iter().rev() {
             match self.gradient(img, s, rect) {
                 Some(fill) => {
@@ -236,7 +242,7 @@ impl Writer<'_> {
                 }
                 None => {
                     if let Image::Url(src) = img {
-                        self.image(src, rect, &shape, "xMidYMid slice");
+                        self.image(src, rect, &shape, sheet_css::style::ObjectFit::Cover);
                     }
                 }
             }
@@ -275,12 +281,9 @@ impl Writer<'_> {
     /// A gradient fill reference, or `None` for a `url()` image.
     fn gradient(&mut self, img: &Image, s: &ComputedStyle, [x, y, w, h]: [f32; 4]) -> Option<String> {
         let stops = |stops: &[sheet_css::paint::Stop], len: f32| {
-            let n = stops.len().max(2) - 1;
             let mut out = String::new();
-            for (k, stop) in stops.iter().enumerate() {
-                let at = stop.at.map_or(k as f32 / n as f32, |a| a.fraction + if len > 0.0 { a.px / len } else { 0.0 });
-                let c = stop.color.resolve(s.color);
-                let _ = write!(out, r#"<stop offset="{}" stop-color="{}" stop-opacity="{}"/>"#, num(at.clamp(0.0, 1.0)), rgb_hex(c), num(c.a));
+            for (at, c) in gradient_stops(stops, s.color, len) {
+                let _ = write!(out, r#"<stop offset="{}" stop-color="{}" stop-opacity="{}"/>"#, num(at), rgb_hex(c), num(c.a));
             }
             out
         };
@@ -331,12 +334,7 @@ impl Writer<'_> {
                 let _ = write!(self.body, r#"<svg x="{}" y="{}" width="{}" height="{}" overflow="visible">{}</svg>"#, num(x), num(y), num(w), num(h), strip_outer_svg(&inner));
             }
             Content::Image { src } => {
-                let fit = match s.object_fit {
-                    sheet_css::style::ObjectFit::Contain | sheet_css::style::ObjectFit::ScaleDown => "xMidYMid meet",
-                    sheet_css::style::ObjectFit::Fill => "none",
-                    _ => "xMidYMid slice",
-                };
-                self.image(src, rect, &rounded_path(rect, radii), fit);
+                self.image(src, rect, &rounded_path(rect, radii), s.object_fit);
             }
             Content::Field(run) => {
                 let pl = s.padding.left.fixed().unwrap_or(0.0) + s.border.left.used_width();
@@ -348,15 +346,17 @@ impl Writer<'_> {
             }
             Content::Box | Content::Text(_) => {}
         }
-        // A live surface (shader, 3D) shows its still frame where the box is.
         if self.scene.doc.element(id).is_some_and(|e| e.attributes.contains_key(sheet_shaders::NAME_ATTRIBUTE)) {
-            self.notes.push("Shaders and 3D are not vectors; export PNG to see them.".into());
+            self.notes.push("Shaders were left out; export PNG to see them.".into());
+        }
+        if sheet_3d::Asset::of(self.scene.doc.nodes.get(id)).is_some() {
+            self.notes.push("3D scenes were left out; export PNG to see them.".into());
         }
     }
 
     /// An `<image>` with the decoded pixels inlined as PNG, clipped to `shape`.
-    fn image(&mut self, src: &str, [x, y, w, h]: [f32; 4], shape: &str, fit: &str) {
-        let Some((px, _)) = self.images.get(src) else {
+    fn image(&mut self, src: &str, [x, y, w, h]: [f32; 4], shape: &str, fit: sheet_css::style::ObjectFit) {
+        let Some((px, natural)) = self.images.get(src) else {
             self.notes.push("Images that were still loading or broken were left out.".into());
             return;
         };
@@ -366,10 +366,12 @@ impl Writer<'_> {
             return;
         };
         let clip = self.id("clip");
+        let [dx, dy, w, h] = fitted(fit, natural, w, h);
+        let (x, y) = (x + dx, y + dy);
         let _ = write!(self.defs, r#"<clipPath id="{clip}"><path d="{shape}"/></clipPath>"#);
         let _ = write!(
             self.body,
-            r#"<image x="{}" y="{}" width="{}" height="{}" preserveAspectRatio="{fit}" clip-path="url(#{clip})" href="data:image/png;base64,{}"/>"#,
+            r#"<image x="{}" y="{}" width="{}" height="{}" preserveAspectRatio="none" clip-path="url(#{clip})" href="data:image/png;base64,{}"/>"#,
             num(x), num(y), num(w), num(h), sheet_db::b64::encode(&png)
         );
     }
@@ -471,22 +473,24 @@ fn decoration(run: &TextRun) -> &'static str {
     }
 }
 
-/// The children of a serialized `<svg>` element, so they can sit in an `<svg>` placed at the
-/// box. Keeps the original `viewBox` by moving it onto a nested element.
+/// Places a serialized SVG inside the layout box while preserving its root presentation.
 fn strip_outer_svg(html: &str) -> String {
-    let Some(open_end) = html.find('>') else { return String::new() };
-    let open = &html[..open_end];
-    let view_box = attr(open, "viewBox").map(|v| format!(r#" viewBox="{}""#, xml(&v))).unwrap_or_default();
-    let fill = attr(open, "fill").map(|v| format!(r#" fill="{}""#, xml(&v))).unwrap_or_default();
-    let stroke = attr(open, "stroke").map(|v| format!(r#" stroke="{}""#, xml(&v))).unwrap_or_default();
-    let inner = html[open_end + 1..].trim_end().strip_suffix("</svg>").unwrap_or(&html[open_end + 1..]);
-    format!(r#"<svg width="100%" height="100%"{view_box}{fill}{stroke}>{inner}</svg>"#)
-}
-
-fn attr(tag: &str, name: &str) -> Option<String> {
-    let at = tag.find(&format!(" {name}=\""))? + name.len() + 3;
-    let end = tag[at..].find('"')?;
-    Some(tag[at..at + end].to_owned())
+    let Some(mut rest) = html.strip_prefix("<svg") else { return String::new() };
+    let mut svg = String::from(r#"<svg width="100%" height="100%""#);
+    loop {
+        rest = rest.trim_start();
+        if rest.starts_with('>') || rest.starts_with("/>") {
+            svg.push_str(rest);
+            return svg;
+        }
+        // The document serializer double-quotes and escapes each attribute value.
+        let Some((name, value)) = rest.split_once("=\"") else { return String::new() };
+        let Some(end) = value.find('"') else { return String::new() };
+        if !matches!(name, "x" | "y" | "width" | "height") {
+            let _ = write!(svg, r#" {name}="{}""#, &value[..end]);
+        }
+        rest = &value[end + 1..];
+    }
 }
 
 /// A rectangle with per-corner radii (top-left, top-right, bottom-right, bottom-left) as path data.

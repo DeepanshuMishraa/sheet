@@ -11,6 +11,7 @@ function mountSheetPrototype(
   const actions = new Map();
   let current = frames.find(node => !node.hasAttribute("hidden"));
   let scheduleDelayed = () => {};
+  let mode = "";
   const observer = new IntersectionObserver(entries => {
     for (const entry of entries) if (entry.isIntersecting) fire(entry.target, "scrollInto");
   });
@@ -23,6 +24,7 @@ function mountSheetPrototype(
     }
     for (const item of frames) item.toggleAttribute("hidden", item !== frame);
     current = frame;
+    if (mode) current.setAttribute("data-theme", mode);
     window.scrollTo(0, 0);
     scheduleDelayed();
     document.dispatchEvent(new CustomEvent("sheet-play:navigate", {
@@ -64,7 +66,10 @@ function mountSheetPrototype(
         break;
       }
       case "toggleClass": if (/^\S+$/.test(action.class)) node?.classList.toggle(action.class); break;
-      case "setVariableMode": (current ?? theme).setAttribute("data-theme", action.mode); break;
+      case "setVariableMode":
+        mode = action.mode;
+        (current ?? theme).setAttribute("data-theme", mode);
+        break;
       case "playAnimation":
         if (node instanceof HTMLElement || node instanceof SVGElement) {
           node.style.animationName = "none";
@@ -120,7 +125,7 @@ function mountSheetPrototype(
       if (!node.hasAttribute("tabindex")) node.setAttribute("tabindex", "0");
       if (!node.hasAttribute("role")) node.setAttribute("role", "button");
       node.addEventListener("keydown", event => {
-        if (event instanceof KeyboardEvent && !event.repeat && (event.key === "Enter" || event.key === " ")) {
+        if (event.target === node && event instanceof KeyboardEvent && !event.repeat && (event.key === "Enter" || event.key === " ")) {
           event.preventDefault();
           fire(node, "click", event);
         }

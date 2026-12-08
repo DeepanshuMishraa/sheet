@@ -250,7 +250,7 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
     }
     if image {
         let root = if ed.export_selection { ed.selected.as_ref().or(ed.page.as_ref()) } else { ed.page.as_ref() };
-        actions = actions.child(ghost(t, "export/preview", "Preview").on_press(|s: &mut App| {
+        actions = actions.child(ghost(t, "export/preview", "Canvas preview").on_press(|s: &mut App| {
             let Some(ed) = s.editor_mut() else { return };
             let root = if ed.export_selection { ed.selected.clone().or_else(|| ed.page.clone()) } else { ed.page.clone() };
             match image_preview(ed, root.as_deref()) {
@@ -261,7 +261,7 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
         if let Some(preview) = ed.export_preview.as_ref().filter(|preview| {
             preview.root.as_ref() == root && std::rc::Weak::ptr_eq(&preview.doc, &std::rc::Rc::downgrade(&ed.doc))
         }) {
-            body = body.child(el().key("export/image-preview").w_full().h(144.0)
+            body = body.child(label("Canvas preview", ty::XS, t.muted_fg)).child(el().key("export/image-preview").w_full().h(144.0)
                 .fill(t.well).pixels_fit(&preview.pixels, rune::SurfaceFit::Fit));
         }
         match ed.export_format {

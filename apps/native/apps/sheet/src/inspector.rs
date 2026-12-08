@@ -214,7 +214,7 @@ fn export_section(t: &Theme, ed: &Editor, id: &str) -> El {
                 let message = match result {
                     Ok(Some(dir)) => {
                         let failed: Vec<String> = files.iter()
-                            .filter_map(|(name, bytes)| std::fs::write(dir.join(name), bytes).err().map(|e| format!("{name} ({e})")))
+                            .filter_map(|(name, bytes)| write_layer_export(&dir, name, bytes).err().map(|e| format!("{name} ({e})")))
                             .collect();
                         Some(if failed.is_empty() {
                             format!("Exported {} to {}.", files.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "), dir.display())
@@ -233,13 +233,28 @@ fn export_section(t: &Theme, ed: &Editor, id: &str) -> El {
     section(t, "Export", true, Some(add), Some(body.child(export)))
 }
 
+fn write_layer_export(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let target = dir.join(name);
+    let temporary = dir.join(format!(".{}.tmp", sheet_model::new_id("export")));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+    let result = file.write_all(bytes);
+    drop(file);
+    let result = result.and_then(|()| std::fs::rename(&temporary, target));
+    if result.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    result
+}
+
 fn styles(pairs: &[(&str, &str)]) -> BTreeMap<String, Option<String>> {
     pairs.iter().map(|(k, v)| ((*k).to_owned(), Some((*v).to_owned()))).collect()
 }
 
 pub fn view(t: &Theme, ed: &Editor) -> El {
     match ed.selected.clone() {
-        Some(id) => selection(t, ed, id).key("selection-settings"),
+        Some(id) => col().key("selection-settings").w_full().child(selection(t, ed, id)).child(variables(t, ed)),
         None => col().key("page-settings").w_full().child(page(t, ed)).child(variables(t, ed)),
     }
 }
@@ -1459,7 +1474,9 @@ fn liquid_glass(t: &Theme, ed: &Editor, id: &str) -> El {
             // Pressing the applied preset again removes the glass.
             .on_press(move |s: &mut App| {
                 let (styles, title) = if applied {
-                    (css.keys().map(|k| (k.clone(), None)).collect(), "Remove Liquid Glass")
+                    let mut styles: BTreeMap<_, _> = css.keys().map(|k| (k.clone(), None)).collect();
+                    styles.insert("--glass".into(), Some("none".into()));
+                    (styles, "Remove Liquid Glass")
                 } else {
                     (css.clone().into_iter().map(|(k, v)| (k, Some(v))).collect(), "Liquid Glass")
                 };

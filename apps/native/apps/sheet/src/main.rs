@@ -358,8 +358,12 @@ impl App {
 
     /// A new, empty design in a new tab. It is kept only once something is added to it.
     pub fn create(&mut self) {
+        self.create_named("Untitled");
+    }
+
+    fn create_named(&mut self, name: &str) {
         let created = match &self.db {
-            Ok(db) => db.create("Untitled").map_err(|e| e.to_string()),
+            Ok(db) => db.create(name).map_err(|e| e.to_string()),
             Err(e) => Err(e.clone()),
         };
         match created {
@@ -512,7 +516,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         Screen::Home(h) => {
             if due_home {
                 *last_home_poll = clock;
-                if let Ok(list) = db.list(sheet_db::Listing::Active) {
+                if let Ok(list) = db.list(h.listing()) {
                     let same = list.len() == h.designs.len()
                         && list.iter().zip(&h.designs).all(|(a, b)| a.id == b.id && a.revision == b.revision && a.name == b.name);
                     if !same {
@@ -1060,6 +1064,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && (e.tool == editor::Tool::Comment || e.comment_ui.pending.is_some())
     {
         e.comment_ui.clear_draft();
+        e.comment_draft = rune::TextEdit::new("");
         e.tool = editor::Tool::Select;
         return true;
     }

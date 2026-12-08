@@ -56,6 +56,8 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 # Rune patches crates it builds on. Cargo does not inherit these from a dependency, so they
 # sit here at the same rev as `rune`.
 [patch.crates-io]
+# Grafta 0.7.1 pins the affected decoder. Use the fixed decoder for Figma imports.
+grafta-figfile = { path = "vendor/grafta-figfile" }
 winit = { git = "https://github.com/anomalyco/rune", rev = "bc410883b311725b9f8eb5444b3ae57d7d619daa" }
 sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "bc410883b311725b9f8eb5444b3ae57d7d619daa" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "bc410883b311725b9f8eb5444b3ae57d7d619daa" }

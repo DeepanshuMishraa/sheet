@@ -1,17 +1,52 @@
 //! Canvas review gestures, anchored threads and the proposed-fix preview.
 
+use std::rc::Rc;
+
 use rune::{Color, Drag, El, Phase, ScrollSpec, TextEdit, Tx, col, el, row, text_input};
 use sheet_db::{
     Comment, Db,
     comments::{Anchor, Markup, NewComment, Position, Status, mention},
 };
-use sheet_model::{Node, PageId};
+use sheet_model::{Document, Node, PageId};
 
 use crate::App;
 use crate::editor::{Editor, Gesture, RightTab, Tool};
 use crate::panels::ago;
 use crate::theme::{Theme, mo, ty};
 use crate::widgets::{Seg, field_input, ghost, label, primary, segmented};
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Mark {
+    #[default]
+    Pin,
+    Arrow,
+    Box,
+    Highlight,
+    Freehand,
+}
+
+impl Mark {
+    fn shape(self, track: &[Point]) -> Option<Markup> {
+        let start = *track.first()?;
+        let end = *track.last()?;
+        if start == end && self != Self::Freehand {
+            return None;
+        }
+        let rect = between(start, end);
+        match self {
+            Self::Arrow => Some(Markup::Arrow {
+                from: start,
+                to: end,
+            }),
+            Self::Box if rect[2] > 0.0 && rect[3] > 0.0 => Some(Markup::Box { rect }),
+            Self::Highlight if rect[2] > 0.0 && rect[3] > 0.0 => Some(Markup::Highlight { rect }),
+            Self::Freehand if track.len() > 1 => Some(Markup::Freehand {
+                points: track.to_vec(),
+            }),
+            _ => None,
+        }
+    }
+}
 
 type Point = [f32; 2];
 
@@ -22,12 +57,44 @@ pub struct ReviewUi {
     hovered: Option<String>,
     pub reply: TextEdit,
     track: Vec<Point>,
+    mark: Mark,
+    markup: Vec<Markup>,
+    marked: Vec<String>,
+    comparison: Option<Comparison>,
+}
+
+struct Comparison {
+    thread: String,
+    branch: String,
+    before: rune::Pixels,
+    after: rune::Pixels,
+    main_revision: i64,
+    draft_revision: i64,
+    conflicted: bool,
 }
 
 impl ReviewUi {
+    fn focus(&mut self, thread: Option<String>) {
+        if self.active != thread {
+            self.reply = TextEdit::new("");
+            self.active = thread;
+        }
+    }
+
+    pub fn reconcile(&mut self, comments: &[Comment]) {
+        self.marked.retain(|id| comments.iter().any(|c| c.id == *id && batch_eligible(c)));
+        if self.comparison.as_ref().is_some_and(|preview| !comments.iter().any(|c| {
+            c.id == preview.thread && matches!(&c.status, Status::Proposed { branch_id, .. } if branch_id == &preview.branch)
+        })) {
+            self.comparison = None;
+        }
+    }
+
     pub fn clear_draft(&mut self) {
         self.pending = None;
         self.track.clear();
+        self.markup.clear();
+        self.mark = Mark::Pin;
     }
 }
 
@@ -49,6 +116,99 @@ fn union([x, y, w, h]: [f32; 4], [rx, ry, rw, rh]: [f32; 4]) -> [f32; 4] {
         (x + w).max(rx + rw) - left,
         (y + h).max(ry + rh) - top,
     ]
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ReviewCrop {
+    page: PageId,
+    rect: [f32; 4],
+}
+
+fn crop(doc: &Document, anchor: &Anchor, images: &sheet_render::Images) -> Option<ReviewCrop> {
+    match anchor {
+        Anchor::Region { page_id, rect, .. } => {
+            return Some(ReviewCrop {
+                page: page_id.clone(),
+                rect: *rect,
+            });
+        }
+        Anchor::Node { node_id, .. } | Anchor::Text { node_id, .. }
+            if doc.nodes.contains_key(node_id) =>
+        {
+            let page = sheet_render::page_of(doc, node_id);
+            let (styled, layout) = sheet_render::lay_out(doc, &page, images);
+            if let Anchor::Text { start, end, .. } = anchor
+                && let Some(Node::Text(text)) = doc.nodes.get(node_id)
+                && let Some(owner) = text.parent_id.as_ref().and_then(|id| styled.by_id.get(id))
+                && let Some(rect) =
+                    layout
+                        .boxes
+                        .iter()
+                        .filter(|b| b.styled == *owner)
+                        .find_map(|b| {
+                            let sheet_layout::Content::Text(run) = &b.content else {
+                                return None;
+                            };
+                            let [x, y, width, _] = b.rect;
+                            (run.text == text.text)
+                                .then(|| {
+                                    sheet_render::text_host::review_text_boxes(
+                                        run, width, *start, *end,
+                                    )
+                                })?
+                                .into_iter()
+                                .map(|[left, top, w, h]| [x + left, y + top, w, h])
+                                .reduce(union)
+                        })
+            {
+                return Some(ReviewCrop { page, rect });
+            }
+            let element = match doc.nodes.get(node_id) {
+                Some(Node::Text(text)) => text.parent_id.as_ref().unwrap_or(node_id),
+                _ => node_id,
+            };
+            if let Some(&i) = layout.by_node.get(element) {
+                return Some(ReviewCrop {
+                    page,
+                    rect: layout.boxes[i].rect,
+                });
+            }
+        }
+        _ => {}
+    }
+    anchor.position().map(|p| ReviewCrop {
+        page: p.page_id,
+        rect: [p.at[0] - 100.0, p.at[1] - 75.0, 200.0, 150.0],
+    })
+}
+
+fn review_crops(
+    before: &Document,
+    after: &Document,
+    anchor: &Anchor,
+    images: &sheet_render::Images,
+) -> Option<[ReviewCrop; 2]> {
+    let first = crop(before, anchor, images);
+    let second = crop(after, anchor, images);
+    let a = first.clone().or_else(|| second.clone())?;
+    let b = second.unwrap_or_else(|| a.clone());
+    if a.page == b.page {
+        let [x, y, w, h] = union(a.rect, b.rect);
+        let shared = ReviewCrop {
+            page: a.page,
+            rect: [x - 20.0, y - 20.0, w + 40.0, h + 40.0],
+        };
+        return Some([shared.clone(), shared]);
+    }
+    let w = a.rect[2].max(b.rect[2]) + 40.0;
+    let h = a.rect[3].max(b.rect[3]) + 40.0;
+    Some([a, b].map(|c| {
+        let [x, y, ow, oh] = c.rect;
+        ReviewCrop {
+            page: c.page,
+            rect: [x + (ow - w) / 2.0, y + (oh - h) / 2.0, w, h],
+        }
+    }))
 }
 
 fn overlaps([x, y, w, h]: [f32; 4], [rx, ry, rw, rh]: [f32; 4]) -> bool {
@@ -231,25 +391,34 @@ impl Editor {
         self.stop_prototype();
         self.set_tool(db, Tool::Comment);
         self.set_right(db, RightTab::Comments);
-        self.comment_ui.active = None;
+        self.comment_ui.focus(None);
         self.show_resolved = false;
+    }
+
+    pub fn comment_on_selection(&mut self, db: &Db, tx: &mut Tx) {
+        let Some(node_id) = self.selected.clone() else { return };
+        self.begin_comment_mode(db);
+        self.comment_ui.clear_draft();
+        self.comment_ui.pending = self.selection_anchor(node_id);
+        if self.comment_ui.pending.is_some() {
+            tx.focus("comment-pin-draft", false);
+        }
+    }
+
+    fn selection_anchor(&self, node_id: String) -> Option<Anchor> {
+        let [x, y, w, _] = self.displayed_rect(&node_id)?;
+        Some(Anchor::Node {
+            node_id,
+            at: None,
+            fallback: Some(Position { page_id: self.page.clone(), at: [x + w, y] }),
+        })
     }
 
     /// Posts the draft on the pending spot (or the selected layer). An @agent mention
     /// assigns it to that agent.
     pub fn save_comment(&mut self, db: &Db) {
-        let anchor = self.comment_ui.pending.clone().or_else(|| {
-            let id = self.selected.clone()?;
-            let fallback = self.displayed_rect(&id).map(|[x, y, w, _]| Position {
-                page_id: self.page.clone(),
-                at: [x + w, y],
-            });
-            Some(Anchor::Node {
-                node_id: id,
-                at: None,
-                fallback,
-            })
-        });
+        let anchor = self.comment_ui.pending.clone()
+            .or_else(|| self.selected.clone().and_then(|id| self.selection_anchor(id)));
         let Some(anchor) = anchor else {
             self.status = Some("Pick a layer or a spot on the canvas first.".into());
             return;
@@ -270,7 +439,7 @@ impl Editor {
                     label: &label,
                     body: &self.comment_draft.text,
                     author: "user",
-                    markup: Vec::new(),
+                    markup: self.comment_ui.markup.clone(),
                     assign: assignee,
                 },
             )
@@ -279,7 +448,8 @@ impl Editor {
             Ok(comment) => {
                 self.comment_draft = TextEdit::new("");
                 self.comment_ui.clear_draft();
-                self.comment_ui.active = Some(comment.id);
+                self.comment_ui.focus(Some(comment.id));
+                self.show_resolved = false;
                 self.status = Some("Comment added".into());
             }
             Err(error) => self.status = Some(error.to_string()),
@@ -305,10 +475,7 @@ impl Editor {
             );
             self.fitted = true;
         }
-        if self.comment_ui.active.as_deref() != Some(id) {
-            self.comment_ui.reply = TextEdit::new("");
-        }
-        self.comment_ui.active = Some(id.to_owned());
+        self.comment_ui.focus(Some(id.to_owned()));
         self.comment_ui.clear_draft();
         self.show_resolved = comment.resolved_at.is_some();
         self.set_right(db, RightTab::Comments);
@@ -322,7 +489,57 @@ impl Editor {
         self.refresh_comments(db);
     }
 
-    fn apply_comment_fix(&mut self, db: &Db, branch: &str) {
+    fn compare_comment_fix(&mut self, db: &Db, id: &str, branch: &str) -> Result<(), String> {
+        let c = db.comment(&self.design.id, id).map_err(|e| e.to_string())?;
+        if !matches!(&c.status, Status::Proposed { branch_id, .. } if branch_id == branch) {
+            return Err("The proposal changed. Open the updated comment and compare it again.".into());
+        }
+        let main = db.get(&self.design.id).map_err(|e| e.to_string())?;
+        let (draft, base, proposed) = db
+            .draft(&self.design.id, branch)
+            .map_err(|e| e.to_string())?;
+        let merged =
+            sheet_model::merge::merge(&base, &main.document, &proposed, &Default::default())
+                .map_err(|e| e.to_string())?;
+        let conflicted = !merged.unresolved.is_empty();
+        let after = if !conflicted {
+            merged.document
+        } else {
+            proposed
+        };
+        let [before, after_crop] = review_crops(&main.document, &after, &c.anchor, &self.images)
+            .ok_or_else(|| "This comment has no area to preview.".to_owned())?;
+        let capture = |doc, crop: ReviewCrop| {
+            let cap = sheet_render::capture::capture_region(
+                Rc::new(doc),
+                &crop.page,
+                crop.rect,
+                &[],
+                &self.images,
+            )
+            .map_err(|e| e.to_string())?;
+            let rgba = image::load_from_memory(&cap.bytes)
+                .map_err(|e| e.to_string())?
+                .into_rgba8();
+            Ok::<_, String>(rune::Pixels::from_rgba(
+                cap.width,
+                cap.height,
+                rgba.into_raw(),
+            ))
+        };
+        self.comment_ui.comparison = Some(Comparison {
+            thread: id.into(),
+            branch: branch.into(),
+            conflicted,
+            before: capture(main.document, before)?,
+            after: capture(after, after_crop)?,
+            main_revision: main.summary.revision,
+            draft_revision: draft.revision,
+        });
+        Ok(())
+    }
+
+    fn apply_comment_fix(&mut self, db: &Db, id: &str, branch: &str) {
         use sheet_db::branches::BranchApply;
 
         let comparison = match db.compare_draft(&self.design.id, branch) {
@@ -332,6 +549,17 @@ impl Editor {
                 return;
             }
         };
+        if !self.current_proposal(db, id, branch) {
+            return;
+        }
+        if self.comment_ui.comparison.as_ref().is_some_and(|preview| {
+            preview.thread == id && (preview.branch != branch
+                || preview.main_revision != comparison.main_revision
+                || preview.draft_revision != comparison.draft.revision)
+        }) {
+            self.status = Some("Main or the proposed fix changed. Compare it again before applying.".into());
+            return;
+        }
         if !comparison.unresolved.is_empty() {
             self.switch_branch(db, Some(branch));
             if self.branch.as_ref().is_some_and(|b| b.id == branch) {
@@ -363,8 +591,26 @@ impl Editor {
         }
     }
 
-    fn discard_comment_fix(&mut self, db: &Db, branch: &str) {
+    fn current_proposal(&mut self, db: &Db, id: &str, branch: &str) -> bool {
+        match db.comment(&self.design.id, id) {
+            Ok(c) if matches!(&c.status, Status::Proposed { branch_id, .. } if branch_id == branch) => true,
+            Ok(_) => {
+                self.refresh_comments(db);
+                self.status = Some("That proposal changed. Open the updated comment and try again.".into());
+                false
+            }
+            Err(error) => {
+                self.status = Some(error.to_string());
+                false
+            }
+        }
+    }
+
+    fn discard_comment_fix(&mut self, db: &Db, id: &str, branch: &str) {
         use sheet_db::branches::Status as BranchStatus;
+        if !self.current_proposal(db, id, branch) {
+            return;
+        }
         match db.transition_draft(
             &self.design.id,
             branch,
@@ -399,15 +645,35 @@ pub fn drag(ed: &mut Editor, db: &Db, d: &Drag, tx: &mut Tx, at: Point) -> bool 
             ed.comment_ui.track.push(at);
         }
         Phase::Move if !ed.comment_ui.track.is_empty() => {
-            ed.comment_ui.track.truncate(1);
-            ed.comment_ui.track.push(at);
+            let track = &mut ed.comment_ui.track;
+            if ed.comment_ui.mark == Mark::Freehand {
+                if track.len() < 511 && track.last() != Some(&at) {
+                    track.push(at);
+                }
+            } else {
+                track.truncate(1);
+                track.push(at);
+            }
         }
         Phase::Up => {
-            let track = std::mem::take(&mut ed.comment_ui.track);
+            let mut track = std::mem::take(&mut ed.comment_ui.track);
             let Some(&start) = track.first() else {
                 return true;
             };
             if d.cancelled() {
+                return true;
+            }
+            if ed.comment_ui.mark != Mark::Pin {
+                track.push(at);
+                if let Some(mark) = ed.comment_ui.mark.shape(&track).filter(Markup::valid) {
+                    if ed.comment_ui.markup.len() >= 64 {
+                        ed.status = Some("A comment can hold up to 64 marks. Post it before drawing more.".into());
+                        return true;
+                    }
+                    ed.comment_ui.pending.get_or_insert_with(|| Anchor::Canvas { page_id: ed.page.clone(), at: start });
+                    ed.comment_ui.markup.push(mark);
+                    ed.comment_ui.focus(None);
+                }
                 return true;
             }
             let rect = between(start, at);
@@ -433,7 +699,7 @@ pub fn drag(ed: &mut Editor, db: &Db, d: &Drag, tx: &mut Tx, at: Point) -> bool 
             } else {
                 point_anchor(ed, at)
             });
-            ed.comment_ui.active = None;
+            ed.comment_ui.focus(None);
             if ed.comment_ui.pending.is_some() {
                 tx.focus("comment-pin-draft", false);
             }
@@ -621,15 +887,17 @@ pub fn overlay(t: &Theme, ed: &Editor, mut layer: El) -> El {
                 .on_press(move |s: &mut App| s.with_editor(|e, db| e.open_comment(db, &id))),
         );
     }
-    if let [from, to] = ed.comment_ui.track.as_slice()
-        && from != to
-    {
-        layer = layer.child(sheet_render::annotations::paint(
-            &Markup::Box { rect: between(*from, *to) },
-            [0.0, 0.0],
-            z,
-            t.selection,
-        ));
+    let track = &ed.comment_ui.track;
+    let drawing = if ed.comment_ui.mark == Mark::Pin {
+        match track.as_slice() {
+            [from, to] if from != to => Some(Markup::Box { rect: between(*from, *to) }),
+            _ => None,
+        }
+    } else {
+        ed.comment_ui.mark.shape(track)
+    };
+    for mark in ed.comment_ui.markup.iter().chain(drawing.iter()) {
+        layer = layer.child(sheet_render::annotations::paint(mark, [0.0, 0.0], z, t.selection));
     }
     if let Some(anchor) = &ed.comment_ui.pending
         && let Some([x, y]) = position(ed, anchor)
@@ -703,6 +971,10 @@ pub fn overlay(t: &Theme, ed: &Editor, mut layer: El) -> El {
     layer
 }
 
+fn batch_eligible(comment: &Comment) -> bool {
+    comment.resolved_at.is_none() && matches!(comment.status, Status::Open)
+}
+
 pub fn panel(t: &Theme, ed: &Editor) -> El {
     let mut body = col().w_full().gap(8.0).px(12.0).py(10.0);
     let resolved = ed.comments.iter().filter(|c| c.resolved_at.is_some()).count();
@@ -715,6 +987,55 @@ pub fn panel(t: &Theme, ed: &Editor) -> El {
             ed.show_resolved = id == "resolved";
         }
     }));
+    if ed.tool == Tool::Comment {
+        let mark = match ed.comment_ui.mark {
+            Mark::Pin => "Pin / Region",
+            Mark::Arrow => "Arrow",
+            Mark::Box => "Box",
+            Mark::Highlight => "Highlight",
+            Mark::Freehand => "Freehand",
+        };
+        body = body.child(ghost(t, "comments/markup", format!("Markup · {mark}")).on_press(|s: &mut App| {
+            use crate::menu::{Item, Menu};
+            s.open_menu(Menu::new("comments/markup", |s, key, _| {
+                if let Some(ed) = s.editor_mut() {
+                    ed.comment_ui.mark = match key {
+                        "arrow" => Mark::Arrow,
+                        "box" => Mark::Box,
+                        "highlight" => Mark::Highlight,
+                        "freehand" => Mark::Freehand,
+                        _ => Mark::Pin,
+                    };
+                }
+            })
+            .item(Item::new("pin", "Pin / Region"))
+            .item(Item::new("arrow", "Arrow"))
+            .item(Item::new("box", "Box"))
+            .item(Item::new("highlight", "Highlight"))
+            .item(Item::new("freehand", "Freehand")));
+        }));
+    }
+    let count = ed.comment_ui.marked.len();
+    if !ed.show_resolved && count > 0 {
+        body = body.child(ghost(t, "comments/assign", format!("Send {count} to agent")).on_press(|s: &mut App| {
+            use crate::menu::{Item, Menu};
+            s.open_menu(Menu::new("comments/assign", |s, agent, _| {
+                s.with_editor(|ed, db| {
+                    ed.refresh_comments(db);
+                    let ids: Vec<_> = ed.comment_ui.marked.iter().map(String::as_str).collect();
+                    match db.assign_comments(&ed.design.id, &ids, agent) {
+                        Ok(()) => ed.comment_ui.marked.clear(),
+                        Err(error) => ed.status = Some(error.to_string()),
+                    }
+                    ed.refresh_comments(db);
+                });
+            })
+            .item(Item::new("claude", "Claude Code"))
+            .item(Item::new("codex", "Codex"))
+            .item(Item::new("cursor", "Cursor"))
+            .item(Item::new("opencode", "OpenCode")));
+        }));
+    }
     let mut any = false;
     for (number, c) in ed.comments.iter().enumerate().rev() {
         if c.resolved_at.is_some() != ed.show_resolved {
@@ -774,19 +1095,6 @@ fn thread(t: &Theme, ed: &Editor, c: &Comment, number: usize) -> El {
     for message in &c.messages {
         card = card.child(message_view(t, message));
     }
-    if let Status::Proposed { branch_id, .. } = &c.status {
-        let (apply, discard) = (branch_id.clone(), branch_id.clone());
-        card = card.child(
-            row().gap(6.0)
-                .child(primary(t, "comment/apply", "Apply fix").on_press(move |s: &mut App| {
-                    s.with_editor(|e, db| e.apply_comment_fix(db, &apply))
-                }))
-                .child(ghost(t, "comment/discard", "Discard").on_press(move |s: &mut App| {
-                    s.with_editor(|e, db| e.discard_comment_fix(db, &discard))
-                })),
-        );
-        return card;
-    }
     if focused && c.resolved_at.is_none() {
         let reply_id = id.clone();
         let input = text_input(&ed.comment_ui.reply, ty::SM)
@@ -798,6 +1106,52 @@ fn thread(t: &Theme, ed: &Editor, c: &Comment, number: usize) -> El {
             .on_edit(|s: &mut App| s.editor_edit(|e| Some(&mut e.comment_ui.reply)))
             .on_submit(move |s: &mut App, _| s.with_editor(|e, db| e.reply_comment(db, &reply_id)));
         card = card.child(field_input(t, input, "comment-reply"));
+    }
+    if let Status::Proposed { branch_id, .. } = &c.status {
+        let (compare, apply, discard) = (branch_id.clone(), branch_id.clone(), branch_id.clone());
+        let (compare_thread, apply_thread, discard_thread) = (id.clone(), id.clone(), id.clone());
+        card = card.child(
+            row().gap(4.0)
+                .child(ghost(t, &format!("comment/compare/{id}"), "Compare").on_press(move |s: &mut App| {
+                    s.with_editor(|e, db| {
+                        if let Err(error) = e.compare_comment_fix(db, &compare_thread, &compare) {
+                            e.status = Some(error);
+                        }
+                    })
+                }))
+                .child(primary(t, &format!("comment/apply/{id}"), "Apply fix").on_press(move |s: &mut App| {
+                    s.with_editor(|e, db| e.apply_comment_fix(db, &apply_thread, &apply))
+                }))
+                .child(ghost(t, &format!("comment/discard/{id}"), "Discard").on_press(move |s: &mut App| {
+                    s.with_editor(|e, db| e.discard_comment_fix(db, &discard_thread, &discard))
+                })),
+        );
+        if let Some(preview) = ed.comment_ui.comparison.as_ref().filter(|p| p.thread == id && &p.branch == branch_id) {
+            for (title, pixels) in [
+                ("Before", &preview.before),
+                (if preview.conflicted { "Draft · conflicts pending" } else { "After" }, &preview.after),
+            ] {
+                card = card.child(label(title, ty::XS, t.muted_fg))
+                    .child(el().w_full().h(138.0).fill(t.well).pixels_fit(pixels, rune::SurfaceFit::Fit));
+            }
+        }
+        return card;
+    }
+    if batch_eligible(c) {
+        let marked = ed.comment_ui.marked.contains(&id);
+        let mark = id.clone();
+        card = card.child(ghost(t, &format!("comment/mark/{id}"), if marked { "Unselect" } else { "Select for batch" })
+            .on_press(move |s: &mut App| {
+                if let Some(ed) = s.editor_mut() {
+                    if ed.comment_ui.marked.contains(&mark) {
+                        ed.comment_ui.marked.retain(|id| id != &mark);
+                    } else if ed.comment_ui.marked.len() < 100 {
+                        ed.comment_ui.marked.push(mark.clone());
+                    } else {
+                        ed.status = Some("Send the selected 100 comments before selecting more.".into());
+                    }
+                }
+            }));
     }
     let resolved = c.resolved_at.is_some();
     card.child(
@@ -941,7 +1295,7 @@ mod tests {
         db.propose_comment_fix(&design.id, &ids, &branch.id, "fixture")
             .expect("link all pins");
         ed.refresh_comments(&db);
-        ed.apply_comment_fix(&db, &branch.id);
+        ed.apply_comment_fix(&db, &threads[0], &branch.id);
         let resolved = db.comments(&design.id).expect("resolved batch");
         assert!(resolved.iter().all(|c| matches!(&c.status, Status::Resolved { transaction_ids, version_id: Some(_), .. } if transaction_ids == &[tx.id.clone()])));
         assert_eq!(resolved.len(), 5);

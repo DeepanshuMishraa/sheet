@@ -845,6 +845,7 @@ impl Db {
         if author == "user"
             && matches!(thread.status, Status::Open | Status::Assigned { .. })
             && let Some(agent) = mention(text)
+            && !matches!(&thread.status, Status::Assigned { agent: assigned, .. } if assigned == agent)
         {
             self.write_comment_status(design, id, &assigned(agent)?)?;
         } else {
@@ -1096,6 +1097,14 @@ impl Db {
             }
             if !resolved {
                 return Ok(Status::Open);
+            }
+            if let Some(session) = session {
+                if !matches!(&prior, Status::Working { session: owner, expires, .. } if owner == session && *expires > now_ms()) {
+                    return Err(DbError::Invalid("Claim the comment before resolving it.".into()));
+                }
+                if !self.comment(design, id)?.allow_direct || transaction_ids.is_empty() {
+                    return Err(DbError::Invalid("Propose a draft fix. Direct resolution requires the reviewer's permission and the Main transaction IDs.".into()));
+                }
             }
             for txn in transaction_ids {
                 if !self.conn.query_row(

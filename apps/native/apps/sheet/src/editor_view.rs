@@ -84,6 +84,10 @@ fn titlebar(t: &Theme, s: &App, ed: &Editor, leading: f32) -> El {
         }))))
         .child(el().w(12.0))
         .child(agents.mr(6.0))
+        .children(ed.branch.as_ref().map(|branch| {
+            ghost(t, "titlebar/main", "Return to Main").help(format!("Editing {}", branch.name))
+                .on_press(|s: &mut App| s.with_editor(|ed, db| ed.switch_branch(db, None)))
+        }))
         .child(play_button(t, ed))
         .child(commit_button(t, ed).ml(2.0))
 }
@@ -960,7 +964,7 @@ impl App {
             "backward" => self.with_editor(|e, db| e.restack(db, false)),
             "component" => self.with_editor(|e, db| e.define_component(db)),
             "detach" => self.with_editor(|e, db| e.detach_instance(db)),
-            "comment" => self.with_editor(|e, db| e.set_right(db, RightTab::Comments)),
+            "comment" => self.with_editor(|e, db| e.comment_on_selection(db, tx)),
             "delete" => self.with_editor(|e, db| e.delete_selected(db)),
             _ => {}
         }
@@ -1613,9 +1617,11 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
             } else {
                 // Rune's wheel deltas already say which way the content moves (with the
                 // fingers under natural scrolling), and the pan is the content's offset, so
-                // they add. A pan only moves live values: nothing in the view reads the pan.
+                // they add. Guides need fresh geometry as the viewport crosses ticks.
                 ed.set_camera([ed.pan[0] + e.dx, ed.pan[1] + e.dy], ed.zoom);
-                tx.live_only();
+                if !ed.rulers && !(ed.pixel_grid && ed.zoom >= PIXEL_GRID_ZOOM) {
+                    tx.live_only();
+                }
             }
             true
         })
@@ -1783,7 +1789,9 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx, sp
             Gesture::Panning { pan_at_press } => {
                 let p = *pan_at_press;
                 ed.set_camera([p[0] + d.dx, p[1] + d.dy], ed.zoom);
-                tx.live_only();
+                if !ed.rulers && !(ed.pixel_grid && ed.zoom >= PIXEL_GRID_ZOOM) {
+                    tx.live_only();
+                }
             }
             Gesture::Moving { moved, .. } => {
                 *moved = [d.dx / ed.zoom, d.dy / ed.zoom];

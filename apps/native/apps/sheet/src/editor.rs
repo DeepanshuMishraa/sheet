@@ -199,7 +199,7 @@ pub struct Editor {
     pub canvas_text: Option<CanvasText>,
     /// What the shader player was last told (layout version, gallery open, each box's scale and
     /// stillness); `sync_shaders` skips repeats. `None` makes the next call send it again.
-    pub shader_plan: Option<(u64, bool, Vec<(f32, bool)>, Vec<(sheet_3d::Params, (f32, f32))>)>,
+    pub shader_plan: Option<(u64, bool, Vec<(f32, bool)>, Vec<(sheet_3d::Params, (f32, f32), NodeId, sheet_3d::Kind, String)>)>,
     /// Bumped on every full layout; the canvas memoizes each top-level frame on it.
     pub canvas_gen: u64,
     /// During a live resize or restyle: the press-time layout that previews splice one
@@ -763,9 +763,18 @@ impl Editor {
         };
         let source = self.images.asset_source();
         let preview = self.prototype.as_ref().and_then(|play| play.render.as_ref()).or(self.motion_frame.as_ref());
-        let (scene_styles, scene_layout) = preview.map_or((&*self.styled, &*self.layout), |(_, styled, layout)| (&**styled, &**layout));
-        let mut scenes: Vec<_> = self.scene_boxes.iter().filter_map(|(id, rect, asset)| {
-            let rect = scene_layout.by_node.get(id).map_or(*rect, |&i| scene_layout.boxes[i].rect);
+        let (scene_styles, preview_boxes) = if let Some((doc, styled, layout)) = preview {
+            let boxes = layout.boxes.iter().filter(|b| !b.anonymous).filter_map(|b| {
+                let id = styled.nodes[b.styled].node_id()?;
+                let asset = sheet_3d::Asset::of(doc.nodes.get(id))?;
+                Some((id.to_owned(), b.rect, asset))
+            }).collect::<Vec<_>>();
+            (&**styled, Some(boxes))
+        } else {
+            (&*self.styled, None)
+        };
+        let mut scenes: Vec<_> = preview_boxes.as_ref().unwrap_or(&self.scene_boxes).iter().filter_map(|(id, rect, asset)| {
+            let rect = *rect;
             if view.is_none() || !on_screen(rect) {
                 return None;
             }
@@ -816,7 +825,7 @@ impl Editor {
         // Keys, sizes and params follow the layout version; the camera only moves scale and still.
         let plan = (self.version, self.left == LeftTab::Shaders,
             jobs.iter().map(|j| (j.scale, j.still)).chain(scenes.iter().map(|j| (j.scale, j.still))).collect(),
-            scenes.iter().map(|j| (j.asset.params.clone(), j.size)).collect());
+            scenes.iter().map(|j| (j.asset.params.clone(), j.size, j.key.clone(), j.asset.kind, j.asset.id.clone())).collect());
         if self.shader_plan.as_ref() == Some(&plan) {
             return;
         }
@@ -966,6 +975,7 @@ impl Editor {
         match db.comments(&self.design.id) {
             Ok(c) => {
                 self.comments = c;
+                self.comment_ui.reconcile(&self.comments);
                 self.remember_comment_positions(db);
             }
             Err(e) => self.status = Some(e.to_string()),
@@ -1034,6 +1044,10 @@ impl Editor {
         let Some(id) = self.selected.clone() else { return };
         if self.doc.element(&id).is_none() {
             self.status = Some("Only elements can carry export settings. Select the text's parent box instead.".into());
+            return;
+        }
+        if let Err(error) = export_presets::validate(presets) {
+            self.status = Some(error);
             return;
         }
         let attributes = BTreeMap::from([(export_presets::ATTRIBUTE.to_owned(), export_presets::serialize(presets))]);
@@ -1309,8 +1323,8 @@ impl Editor {
     /// Writes every page's camera (the one on screen included), so the design reopens where
     /// the person left it next launch.
     pub fn save_cameras(&mut self, db: &Db) {
-        if self.fitted && self.prototype.is_none() {
-            self.page_cameras.insert(self.page.clone(), (self.pan, self.zoom));
+        if let Some((page, pan, zoom)) = self.editing_camera() {
+            self.page_cameras.insert(page, (pan, zoom));
         }
         for (page, (pan, zoom)) in &self.page_cameras {
             if let Err(e) = db.set_page_camera(&self.design.id, page.as_deref(), *pan, *zoom) {
@@ -1391,6 +1405,10 @@ impl Editor {
     }
 
     pub(crate) fn set_play_page(&mut self, page: PageId) {
+        if self.page != page {
+            self.comment_ui.clear_draft();
+            self.comment_draft = TextEdit::new("");
+        }
         self.page = page;
         self.selected = None;
         self.sync_stage_fields();
@@ -2155,6 +2173,11 @@ impl Editor {
                 }
                 Ok(sheet_db::Applied::Stale { .. }) => {
                     self.reload(db);
+                    // Deletion plans depend on the old tree, and undo can generate one too.
+                    if tx.operations.iter().any(|op| matches!(op, Operation::NodeDelete { .. })) {
+                        self.status = Some("The design changed before this deletion was saved. Review the updated layers and try again.".into());
+                        return None;
+                    }
                 }
                 Err(e) => {
                     self.status = Some(say(&e));
@@ -2177,10 +2200,18 @@ impl Editor {
             Some(branch) => branch.revision = revision,
             None => self.design.revision = revision,
         }
-        self.doc = Rc::new(document);
         self.status = None;
-        self.relayout();
+        self.accept_document(document);
         self.remember_comment_positions(db);
+    }
+
+    fn accept_document(&mut self, document: Document) {
+        self.doc = Rc::new(document);
+        if self.page.as_ref().is_some_and(|id| !self.doc.is_page_node(id)) {
+            self.set_play_page(None);
+        } else {
+            self.relayout();
+        }
     }
 
     pub(crate) fn record_undo(&mut self, inverse: Transaction) {
@@ -2220,13 +2251,7 @@ impl Editor {
                 if let Some(s) = summary {
                     self.design = s;
                 }
-                self.doc = Rc::new(doc);
-                if let Some(p) = &self.page
-                    && !self.doc.nodes.contains_key(p)
-                {
-                    self.page = None;
-                }
-                self.relayout();
+                self.accept_document(doc);
                 true
             }
             Ok(None) => false,
@@ -2409,6 +2434,7 @@ impl Editor {
                     Node::Element(e) => {
                         e.id = new_id;
                         e.parent_id = parent;
+                        sheet_model::interactions::remap_element(e, |target| fresh.get(target).cloned());
                         if e.id == fresh[&id] {
                             // The template root sits off the page; a position belongs to instances.
                             for k in ["position", "left", "top"] {
@@ -2506,6 +2532,7 @@ impl Editor {
             match &mut node {
                 Node::Element(e) => {
                     e.id = fresh[n].clone();
+                    sheet_model::interactions::remap_element(e, |target| fresh.get(target).cloned());
                     if !is_root {
                         e.parent_id = e.parent_id.as_ref().map(|p| fresh.get(p).cloned().unwrap_or_else(|| p.clone()));
                     }
@@ -3283,19 +3310,34 @@ impl Editor {
         let gid = sheet_model::new_id("element");
         let mut gstyles = BTreeMap::new();
         let mut ops = Vec::new();
-        if let Node::Element(e) = &node
-            && matches!(e.styles.get("position").map(String::as_str), Some("absolute"))
+        if let Some(&i) = self.styled.by_id.get(&id)
+            && let Some(&b) = self.layout.by_node.get(&id)
+            && matches!(self.styled.nodes[i].style.position, sheet_css::style::Position::Absolute | sheet_css::style::Position::Fixed)
         {
-            // The group takes the box's place on the page; the box sits at its origin.
-            for k in ["position", "left", "top", "width", "height"] {
-                if let Some(v) = e.styles.get(k) {
-                    gstyles.insert(k.to_owned(), v.clone());
-                }
-            }
-            let mut zero = BTreeMap::new();
-            zero.insert("left".to_owned(), Some("0px".to_owned()));
-            zero.insert("top".to_owned(), Some("0px".to_owned()));
-            ops.push(Operation::NodePatch { id: id.clone(), patch: NodePatch::Element { tag: None, attributes: BTreeMap::new(), styles: zero } });
+            let [x, y, width, height] = self.layout.boxes[b].rect;
+            let fixed = self.styled.nodes[i].style.position == sheet_css::style::Position::Fixed;
+            let [left, top, ..] = if fixed {
+                [0.0; 4]
+            } else {
+                self.containing_box(&id).or_else(|| self.page.as_ref()
+                    .and_then(|page| self.layout.by_node.get(page).map(|&i| self.layout.boxes[i].rect)))
+                    .unwrap_or([0.0; 4])
+            };
+            gstyles.extend([
+                ("position".into(), if fixed { "fixed" } else { "absolute" }.into()),
+                ("left".into(), fmt_px(x - left)),
+                ("top".into(), fmt_px(y - top)),
+                ("width".into(), fmt_px(width)),
+                ("height".into(), fmt_px(height)),
+                ("box-sizing".into(), "border-box".into()),
+            ]);
+            let child = [
+                ("position", "absolute".into()), ("left", "0px".into()), ("top", "0px".into()),
+                ("right", "auto".into()), ("bottom", "auto".into()), ("margin", "0px".into()),
+                ("box-sizing", "border-box".into()), ("width", fmt_px(width)), ("height", fmt_px(height)),
+            ];
+            let styles = child.into_iter().map(|(key, value)| (key.to_owned(), Some(value))).collect();
+            ops.push(Operation::NodePatch { id: id.clone(), patch: NodePatch::Element { tag: None, attributes: BTreeMap::new(), styles } });
         }
         for (k, v) in extra {
             gstyles.insert((*k).to_owned(), (*v).to_owned());
@@ -3635,21 +3677,17 @@ impl Editor {
             self.status = Some("A design needs at least one page. Add another page before deleting this one.".into());
             return;
         };
+        let current = self.page.clone();
+        let tx = Transaction::new("Delete page", ops);
+        let Some(inverse) = self.commit(db, &tx) else { return };
+        self.record_undo(inverse);
         if self.page_edit.as_ref().is_some_and(|(editing, _)| editing == page) {
             self.page_edit = None;
         }
-        self.transact(db, Transaction::new("Delete page", ops));
-        // Page 1 now holds the next page's layers; a deleted page node is gone. Either way,
-        // a view of it shows Page 1, fitted afresh.
-        let current = self.page.clone();
-        let shown_changed = match &current {
-            None => page.is_none(),
-            Some(id) => !self.doc.is_page_node(id),
-        };
-        if shown_changed {
+        if current != self.page || (current.is_none() && page.is_none()) {
             self.page_cameras.remove(&current);
             self.page_cameras.remove(&None);
-            self.set_play_page(None);
+            self.fitted = false;
         }
     }
 

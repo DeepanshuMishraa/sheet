@@ -36,13 +36,14 @@ pub(crate) struct Prototype {
     fields: HashMap<NodeId, rune::TextEdit>,
     animating: bool,
     scroll: HashMap<NodeId, [f32; 2]>,
-    timers: Vec<(f64, Action)>,
+    timers: Vec<(f64, NodeId, String, u32)>,
     visible: HashSet<NodeId>,
     revision: i64,
     canvas_version: u64,
     mode: Option<String>,
     trail: Vec<NodeId>,
     original: (PageId, Option<NodeId>, [f32; 2], f32),
+    original_fitted: bool,
     camera: Option<Camera>,
     scene_orbits: HashMap<NodeId, [f32; 2]>,
     orbit_drag: Option<(NodeId, [f32; 2])>,
@@ -177,6 +178,7 @@ impl Prototype {
             mode: None,
             trail: Vec::new(),
             original: (ed.page.clone(), ed.selected.clone(), ed.pan, ed.zoom),
+            original_fitted: ed.fitted,
             camera: None,
             scene_orbits: HashMap::new(),
             orbit_drag: None,
@@ -205,11 +207,10 @@ impl Prototype {
         self.declarations.clear();
         self.timers = tree_ids(doc, &self.current)
             .iter()
-            .flat_map(|id| doc.interactions(id))
-            .filter_map(|item| match item.trigger {
-                Trigger::AfterDelay { ms } => Some((clock + f64::from(ms) / 1000.0, item.action)),
+            .flat_map(|id| doc.interactions(id).into_iter().filter_map(move |item| match item.trigger {
+                Trigger::AfterDelay { ms } => Some((clock + f64::from(ms) / 1000.0, id.clone(), item.id, ms)),
                 _ => None,
-            })
+            }))
             .collect();
     }
 
@@ -525,6 +526,21 @@ impl Prototype {
         self.attrs.entry(id).or_default().insert(key.into(), value);
     }
 
+    fn can_activate(&self, doc: &Document, id: &str) -> bool {
+        parent_chain(doc, Some(id), &self.current).iter().all(|id| {
+            self.attribute(doc, id, "disabled").is_none()
+                && self.attribute(doc, id, "inert").is_none()
+                && self.attribute(doc, id, "hidden").is_none()
+        })
+    }
+
+    fn can_focus(&self, doc: &Document, id: &str) -> bool {
+        self.can_activate(doc, id)
+            && self.render.as_ref().is_some_and(|(runtime, _, layout)| {
+                layout.by_node.contains_key(id) && focusable(runtime, id)
+            })
+    }
+
     fn visible_actions(&mut self) -> Vec<Action> {
         let Some((doc, _, layout)) = &self.render else {
             return Vec::new();
@@ -597,16 +613,34 @@ impl Editor {
             .and_then(|id| frame_for(&self.doc, id))
     }
 
+    pub(crate) fn editing_camera(&self) -> Option<(PageId, [f32; 2], f32)> {
+        if let Some(play) = &self.prototype {
+            let (page, _, pan, zoom) = &play.original;
+            return play.original_fitted.then(|| (page.clone(), *pan, *zoom));
+        }
+        self.fitted.then(|| (self.page.clone(), self.pan, self.zoom))
+    }
+
     pub(crate) fn start_prototype(&mut self, frame: NodeId, clock: f64) {
-        if !self.gesture.is_idle() || self.scrub.is_some() {
+        if self.prototype.is_some() || !self.gesture.is_idle() || self.scrub.is_some()
+            || frame_for(&self.doc, &frame).as_deref() != Some(frame.as_str())
+        {
             return;
         }
         self.stop_motion();
         let mut play = Prototype::new(self, frame);
+        let page = sheet_render::page_of(&self.doc, &play.current);
+        if page != self.page {
+            self.set_play_page(page);
+        }
         play.reset_frame(&self.doc, clock);
         play.refresh(self, clock);
         let current = play.current.clone();
         self.prototype = Some(Box::new(play));
+        if self.displayed_rect(&current).is_none() {
+            self.stop_prototype();
+            return;
+        }
         self.play_scene_clips(Some(current));
         self.fit_prototype();
         self.canvas_gen += 1;
@@ -617,12 +651,13 @@ impl Editor {
             self.play_scene_clips(None);
             self.reset_play_scene_orbits();
             let (page, selection, pan, zoom) = play.original;
+            let page = page.filter(|id| self.doc.is_page_node(id));
             if page != self.page {
                 self.set_play_page(page);
-                self.fitted = true;
             }
             self.select(selection.filter(|id| self.doc.nodes.contains_key(id)));
             self.set_camera(pan, zoom);
+            self.fitted = play.original_fitted;
             self.canvas_gen += 1;
         }
     }
@@ -706,6 +741,9 @@ impl Editor {
         };
         let (aw, ah) = (vw - side * 2.0, vh - top - bottom);
         let zoom = ((aw / (w + bezel * 2.0).max(1.0)).min(ah / (h + bezel * 2.0).max(1.0))).clamp(crate::editor::MIN_ZOOM, 1.0);
+        if let Some(play) = &mut self.prototype {
+            play.camera = None;
+        }
         self.set_camera([(vw - w * zoom) * 0.5 - x * zoom, top + (ah - h * zoom) * 0.5 - y * zoom], zoom);
     }
 
@@ -803,22 +841,32 @@ impl Editor {
         if frame_for(&self.doc, to).as_deref() != Some(to) {
             return false;
         }
+        let previous_page = self.page.clone();
+        let previous_selection = self.selected.clone();
+        let fitted = self.fitted;
         let page = sheet_render::page_of(&self.doc, to);
-        let same_page = page == self.page;
+        let same_page = page == previous_page;
         if !same_page {
             self.set_play_page(page);
-            self.fitted = true;
         }
-        let Some([x, y, w, h]) = self.displayed_rect(to) else {
+        if !self.layout.by_node.contains_key(to) {
+            if !same_page {
+                self.set_play_page(previous_page);
+                self.select(previous_selection);
+                self.fitted = fitted;
+            }
             return false;
-        };
+        }
+        play.trail.push(std::mem::replace(&mut play.current, to.into()));
+        play.reset_frame(&self.doc, clock);
+        play.refresh(self, clock);
+        let [x, y, w, h] = play.render.as_ref()
+            .and_then(|(_, _, layout)| layout.by_node.get(to).map(|&i| layout.boxes[i].rect))
+            .unwrap_or_else(|| self.layout.boxes[self.layout.by_node[to]].rect);
         let dest = [
             (self.viewport[2] - w * self.zoom) * 0.5 - x * self.zoom,
             (self.viewport[3] - h * self.zoom) * 0.5 - y * self.zoom,
         ];
-        play.trail
-            .push(std::mem::replace(&mut play.current, to.into()));
-        play.reset_frame(&self.doc, clock);
         self.play_scene_clips(Some(play.current.clone()));
         if same_page && matches!(transition, Transition::Slide | Transition::Push) {
             play.camera = Some(Camera {
@@ -847,7 +895,7 @@ impl Editor {
         actions.extend(play.actions(&self.doc, id.as_deref(), &Trigger::Focus, false));
         play.focused = id;
         play.key_focus = keyboard;
-        self.play_actions(play, actions, tx.clock(), None);
+        self.play_actions(play, actions, tx.clock(), Some(tx));
     }
 
     pub(crate) fn prototype_hover(&mut self, point: Option<[f32; 2]>, tx: &mut Tx) {
@@ -866,7 +914,7 @@ impl Editor {
                 actions.extend(play.actions(&self.doc, Some(id), &Trigger::HoverIn, false));
             }
             play.hovered = hit;
-            self.play_actions(&mut play, actions, tx.clock(), None);
+            self.play_actions(&mut play, actions, tx.clock(), Some(tx));
             play.refresh(self, tx.clock());
             self.canvas_gen += 1;
         } else {
@@ -944,20 +992,22 @@ impl Editor {
                 });
             let focus = parent_chain(&self.doc, hit.as_deref(), &play.current)
                 .into_iter()
-                .find(|id| focusable(&self.doc, id));
+                .find(|id| play.can_focus(&self.doc, id));
             self.play_focus(&mut play, focus, false, tx);
         } else {
             let same = hit.is_some() && play.active == hit;
             play.active = None;
             play.orbit_drag = None;
-            if same && drag.dx.hypot(drag.dy) <= 6.0 {
+            if same && drag.dx.hypot(drag.dy) <= 6.0
+                && hit.as_deref().is_some_and(|id| play.can_activate(&self.doc, id))
+            {
                 let click = play.actions(&self.doc, hit.as_deref(), &Trigger::Click, true);
                 if click.is_empty() {
                     if let Some(id) = hit.as_deref() {
                         self.activate_control(&mut play, id, tx);
                         if !parent_chain(&self.doc, Some(id), &play.current)
                             .iter()
-                            .any(|id| focusable(&self.doc, id))
+                            .any(|id| play.can_focus(&self.doc, id))
                         {
                             let timeout = Duration::from_millis(580);
                             play.hotspots_until = Some(tx.clock() + timeout.as_secs_f64());
@@ -982,7 +1032,7 @@ impl Editor {
             let Some(node) = self.doc.element(&id) else {
                 continue;
             };
-            if node.attributes.contains_key("disabled") {
+            if !play.can_activate(&self.doc, &id) {
                 return;
             }
             if node.tag == "input"
@@ -1053,15 +1103,11 @@ impl Editor {
             return true;
         }
         if event.key == Key::Tab {
+            let actions = play.actions(&self.doc, play.focused.as_deref(), &Trigger::KeyDown { key: "Tab".into() }, true);
+            self.play_actions(&mut play, actions, tx.clock(), Some(tx));
             let ids = tree_ids(&self.doc, &play.current)
                 .into_iter()
-                .filter(|id| {
-                    focusable(&self.doc, id)
-                        && play
-                            .render
-                            .as_ref()
-                            .is_some_and(|(_, _, layout)| layout.by_node.contains_key(id))
-                })
+                .filter(|id| play.can_focus(&self.doc, id))
                 .collect::<Vec<_>>();
             let current = play
                 .focused
@@ -1075,7 +1121,7 @@ impl Editor {
                 Some(current.map_or(0, |i| (i + 1) % ids.len()))
             };
             self.play_focus(&mut play, next.and_then(|i| ids.get(i)).cloned(), true, tx);
-        } else if let Some(id) = play.focused.clone() {
+        } else if let Some(id) = play.focused.clone().filter(|id| play.can_activate(&self.doc, id)) {
             let named = match &event.key {
                 Key::Text(text) => text.as_str(),
                 Key::Enter => "Enter",
@@ -1161,21 +1207,40 @@ impl Editor {
             }
             changed = true;
         }
-        let mut actions = play.visible_actions();
-        play.timers.retain(|(at, action)| {
-            if *at <= clock {
-                actions.push(action.clone());
-                false
-            } else {
-                tx.wake_after(Duration::from_secs_f64(*at - clock));
-                true
+        let mut rebuild = play.revision != self.revision() || play.canvas_version != self.version;
+        if rebuild {
+            play.refresh(self, clock);
+        }
+        let previous_frame = play.current.clone();
+        for action in play.visible_actions() {
+            self.play_actions(&mut play, vec![action], clock, Some(tx));
+            rebuild = true;
+            if play.current != previous_frame {
+                break;
             }
-        });
-        let rebuild = !actions.is_empty()
-            || play.revision != self.revision()
-            || play.canvas_version != self.version;
-        if !actions.is_empty() {
-            self.play_actions(&mut play, actions, clock, None);
+        }
+        if play.current == previous_frame {
+            let mut queued = Vec::new();
+            play.timers.retain(|(at, node, id, delay)| {
+                let Some(item) = self.doc.interactions(node).into_iter().find(|item| {
+                    &item.id == id && matches!(item.trigger, Trigger::AfterDelay { ms } if ms == *delay)
+                }) else { return false };
+                if *at <= clock {
+                    queued.push((*at, item.action));
+                    false
+                } else {
+                    tx.wake_after(Duration::from_secs_f64(*at - clock));
+                    true
+                }
+            });
+            queued.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+            for (_, action) in queued {
+                self.play_actions(&mut play, vec![action], clock, Some(tx));
+                rebuild = true;
+                if play.current != previous_frame {
+                    break;
+                }
+            }
         }
         if rebuild {
             play.refresh(self, clock);
@@ -1238,6 +1303,54 @@ pub(crate) fn outline(t: &crate::theme::Theme, ed: &Editor, mut layer: rune::El)
     layer
 }
 
+#[derive(Clone, Copy)]
+enum BrowserPlay {
+    Html,
+    React,
+    Compare,
+}
+
+impl App {
+    fn prototype_browser(&mut self, frame: &str, mode: BrowserPlay, tx: &mut Tx) {
+        let result = (|| {
+            let ed = self
+                .editor()
+                .ok_or_else(|| "Open a design to play it.".to_owned())?;
+            let addr = self
+                .server
+                .as_ref()
+                .map_err(|e| format!("The preview server is unavailable. {e}"))?;
+            let dir = self
+                .prefs_file
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .ok_or_else(|| "Save the design to open its browser preview.".to_owned())?;
+            let mut url = sheet_server::play::url(
+                *addr,
+                dir,
+                &ed.design.id,
+                ed.branch.as_ref().map(|draft| draft.id.as_str()),
+                frame,
+            )?;
+            url.push_str(match mode {
+                BrowserPlay::Html => "",
+                BrowserPlay::React => "/react",
+                BrowserPlay::Compare => "/compare",
+            });
+            if let Some(device) = ed.playable(frame) {
+                url.push_str("?device=");
+                url.push_str(device.key());
+            }
+            tx.open_url(&url).map_err(|error| error.to_string())
+        })();
+        if let Err(error) = result
+            && let Some(ed) = self.editor_mut()
+        {
+            ed.status = Some(error);
+        }
+    }
+}
+
 impl App {
     /// The titlebar's Play: starts this page's playable frame, or stops playing.
     pub(crate) fn toggle_play(&mut self, tx: &mut Tx) {
@@ -1282,7 +1395,26 @@ pub(crate) fn play_bar(t: &crate::theme::Theme, ed: &Editor) -> rune::El {
     .pin(Some(16.0), Some(16.0), None, None);
     let devices = ed.play_devices();
     let current = ed.playable(&play.current);
-    let mut bar = el().w_full().h_full().child(exit);
+    let frame = play.current.clone();
+    let previews = enter(chrome_glass(t, icon_button(t, "prototype/options", "more", "Browser previews")
+        .size(32.0, 32.0).radius(10.0).continuous_corners())
+        .on_press(move |s: &mut App| {
+            let frame = frame.clone();
+            s.open_menu(crate::menu::Menu::new("prototype/options", move |s, item, tx| {
+                let mode = match item {
+                    "browser" => BrowserPlay::Html,
+                    "react" => BrowserPlay::React,
+                    "compare" => BrowserPlay::Compare,
+                    _ => return,
+                };
+                s.prototype_browser(&frame, mode, tx);
+            })
+            .item(crate::menu::Item::new("browser", "Open in browser"))
+            .item(crate::menu::Item::new("react", "Run as React"))
+            .item(crate::menu::Item::new("compare", "Compare")));
+        }))
+        .pin(None, Some(16.0), Some(16.0), None);
+    let mut bar = el().w_full().h_full().child(exit).child(previews);
     if devices.len() > 1 {
         let mut capsule = chrome_glass(t, row().key("prototype/device").h(32.0).padding(3.0).gap(2.0).radius(10.0).continuous_corners().items_center())
             .animated_changes();

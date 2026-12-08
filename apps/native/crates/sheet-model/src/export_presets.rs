@@ -108,8 +108,19 @@ impl ExportPreset {
 pub fn parse(value: Option<&str>) -> Result<Vec<ExportPreset>, String> {
     match value.map(str::trim).filter(|v| !v.is_empty()) {
         None => Ok(Vec::new()),
-        Some(v) => serde_json::from_str(v).map_err(|e| format!("the layer's export settings ({ATTRIBUTE}) are not valid ({e}); remove them and add presets again")),
+        Some(v) => {
+            let presets: Vec<ExportPreset> = serde_json::from_str(v).map_err(|e| format!("the layer's export settings ({ATTRIBUTE}) are not valid ({e}); remove them and add presets again"))?;
+            validate(&presets)?;
+            Ok(presets)
+        }
     }
+}
+
+pub fn validate(presets: &[ExportPreset]) -> Result<(), String> {
+    if presets.iter().any(|p| p.suffix.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'))) {
+        return Err("Export suffixes must be part of a file name. Remove path separators and reserved characters.".into());
+    }
+    Ok(())
 }
 
 /// The attribute value for `presets`, or `None` to remove the attribute when there are none.
@@ -126,7 +137,7 @@ pub fn duplicate_names(presets: &[ExportPreset], base: &str) -> Vec<String> {
     let mut dupes = Vec::new();
     for p in presets {
         let name = p.file_name(base);
-        if !seen.insert(name.clone()) && !dupes.contains(&name) {
+        if !seen.insert(name.to_lowercase()) && !dupes.contains(&name) {
             dupes.push(name);
         }
     }

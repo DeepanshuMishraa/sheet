@@ -396,6 +396,9 @@ impl Document {
                     let old = element.attributes.remove(interactions::ATTRIBUTE);
                     if !next.is_empty() {
                         let raw = serde_json::to_string(&next).map_err(|e| failure(e.to_string()))?;
+                        if raw.len() > interactions::MAX_ENCODED_BYTES {
+                            return Err(failure("This layer has too much interaction data. Shorten the actions and try again.".into()));
+                        }
                         element.attributes.insert(interactions::ATTRIBUTE.into(), raw);
                     }
                     inverse.push(Operation::NodePatch {
