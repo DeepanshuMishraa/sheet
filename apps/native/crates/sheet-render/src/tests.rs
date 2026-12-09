@@ -468,3 +468,66 @@ fn svg_export_of_a_missing_node_says_so() {
     let err = crate::vector::svg(Rc::new(doc()), &opts(Some("nope"), 1.0)).unwrap_err();
     assert!(matches!(err, CaptureError::MissingNode(_)));
 }
+
+fn transform(css: &str) -> crate::paint::BoxTransform {
+    let units = sheet_css::length::Units { em: 16.0, rem: 16.0, vw: 1000.0, vh: 1000.0 };
+    crate::paint::BoxTransform::of([0.0, 0.0, 100.0, 50.0], &sheet_css::paint::parse_transforms(css, &units), [0.5, 0.5])
+}
+
+fn points_near(a: [f32; 2], b: [f32; 2]) -> bool {
+    (a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3
+}
+
+#[test]
+fn skew_shears_points_about_the_origin() {
+    let t = transform("skewX(45deg)");
+    assert!(t.similarity().is_none(), "skew needs the affine path");
+    // The bottom edge sits 25px below the centre, so it leans 25px right.
+    assert!(points_near(t.project([0.0, 50.0]), [25.0, 50.0]));
+    let back = t.unproject([25.0, 50.0]);
+    assert!(back.is_some_and(|p| points_near(p, [0.0, 50.0])));
+}
+
+#[test]
+fn non_uniform_scale_keeps_both_axes() {
+    let t = transform("scale(2, 1)");
+    assert!(t.similarity().is_none());
+    assert!(points_near(t.project([100.0, 50.0]), [150.0, 50.0]));
+}
+
+#[test]
+fn transform_lists_compose_in_css_order() {
+    // Rotating first turns the later translate onto the y axis.
+    let t = transform("rotate(90deg) translate(10px, 0)");
+    assert!(points_near(t.project([50.0, 25.0]), [50.0, 35.0]));
+    let s = t.similarity();
+    assert!(s.is_some_and(|s| (s.scale - 1.0).abs() < 1e-5 && points_near(s.offset, [0.0, 10.0])));
+}
+
+#[test]
+fn collapsed_transforms_hit_nothing() {
+    assert!(transform("scale(0)").unproject([50.0, 25.0]).is_none());
+}
+
+#[test]
+fn css_matrix_reaches_raster_and_vector_exports() {
+    let mut d = doc();
+    let Some(sheet_model::Node::Element(node)) = d.nodes.get_mut("b") else { panic!("missing child") };
+    node.styles.insert("transform".into(), "matrix(1, 0, .5, 1, 40, 10)".into());
+    node.styles.insert("transform-origin".into(), "0 0".into());
+
+    let options = opts(Some("f"), 1.0);
+    let svg = crate::vector::svg(Rc::new(d.clone()), &options).expect("SVG export");
+    assert!(svg.svg.contains("matrix(1 0 0.5 1 40 10)"));
+    let Some(capture) = capture_or_skip(d.clone(), &options) else { return };
+    let image = decode(&capture);
+    assert!(near(image.get_pixel(10, 10), [255, 0, 0]), "the untransformed child is gone");
+    assert!(near(image.get_pixel(65, 30), [0, 0, 255]), "the transformed child paints at its new location");
+
+    let selection = opts(Some("b"), 1.0);
+    let svg = crate::vector::svg(Rc::new(d.clone()), &selection).expect("SVG selection");
+    assert_eq!((svg.width, svg.height), (60.0, 40.0));
+    let Some(capture) = capture_or_skip(d, &selection) else { return };
+    assert_eq!((capture.width, capture.height), (60, 40));
+    assert!(near(decode(&capture).get_pixel(30, 20), [0, 0, 255]));
+}

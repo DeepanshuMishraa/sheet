@@ -320,7 +320,7 @@ pub fn segmented(t: &Theme, key: &str, segs: Vec<Seg>, chosen: &str, pick: impl 
         };
         let text_w = if s.label.is_empty() { 0.0 } else { rune::text::measure(&s.label, &[], ty::SM, None).0 };
         let natural = text_w + if s.icon.is_some() { 15.0 } else { 0.0 } + if s.icon.is_some() && text_w > 0.0 { 6.0 } else { 0.0 } + 18.0;
-        let mut cell = el().grow(1.0).min_w(natural).h_full().radius(8.0).center().focusable(true).felt().on_press_tx(press).on_drag(drag);
+        let mut cell = el().grow(1.0).min_w(natural).h_full().radius(8.0).center().focusable(true).felt().on_press(press).on_drag(drag);
         if on {
             // The knob: white glass in light, smoked glass in dark; a specular line along the
             // top, a hairline edge and a soft drop. It slides to the next choice on a spring
@@ -379,7 +379,7 @@ pub fn vibrant(t: &Theme, e: El) -> El {
 pub fn theme_toggle(t: &Theme, key: &str) -> El {
     let dark = t.dark;
     let (glyph, help) = if dark { ("sun", "Light appearance") } else { ("moon", "Dark appearance") };
-    icon_button(t, key, glyph, help).on_press_tx(move |s: &mut App, tx: &mut Tx| {
+    icon_button(t, key, glyph, help).on_press(move |s: &mut App, tx: &mut Tx| {
         s.toggle_theme(dark, tx);
     })
 }

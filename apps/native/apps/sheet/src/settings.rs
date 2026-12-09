@@ -410,7 +410,7 @@ fn about(t: &Theme, app: &App) -> El {
         UpdateState::Failed(e) => e.clone(),
     };
     let control = match state {
-        UpdateState::Available { url, .. } => primary(t, "settings/update/open", "Download").on_press_tx(move |_: &mut App, tx: &mut rune::Tx| {
+        UpdateState::Available { url, .. } => primary(t, "settings/update/open", "Download").on_press(move |_: &mut App, tx: &mut rune::Tx| {
             let _ = tx.open_url(&url);
         }),
         _ => secondary(t, "settings/update/check", "Check now").on_press(|s: &mut App| {

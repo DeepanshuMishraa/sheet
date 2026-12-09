@@ -1,8 +1,12 @@
 use super::*;
 
 fn home() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("sheet-setup-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
-    let _ = std::fs::create_dir_all(&dir);
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("system clock");
+    let dir = std::env::temp_dir().join(format!("sheet-setup-{}-{}-{sequence}", std::process::id(), now.as_nanos()));
+    std::fs::create_dir(&dir).expect("unique test home");
     dir
 }
 

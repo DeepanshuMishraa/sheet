@@ -385,7 +385,7 @@ fn item_row(t: &Theme, item: &Item, n: usize, with_icons: bool, pick: Pick) -> E
     }
     let hover = if item.tone == Tone::Destructive { t.destructive.alpha(0.12) } else { t.hover };
     let id = item.id.clone();
-    r.felt().hover(hover).press(hover).focusable(true).motion(mo::HOVER).on_press_tx(move |s: &mut App, tx: &mut Tx| {
+    r.felt().hover(hover).press(hover).focusable(true).motion(mo::HOVER).on_press(move |s: &mut App, tx: &mut Tx| {
         s.menu = None;
         pick(s, &id, tx);
     })

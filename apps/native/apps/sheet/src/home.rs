@@ -266,7 +266,7 @@ fn new_tile(t: &Theme, hovered: bool) -> El {
             .focusable(true).label("New design")
             .felt().press_scale(0.985).motion(mo::HOVER)
             .on_hover_change(|s: &mut App, on: bool, _tx: &mut rune::Tx| s.hover_tile(KEY, on))
-            .on_press_tx(|s: &mut App, tx: &mut rune::Tx| {
+            .on_press(|s: &mut App, tx: &mut rune::Tx| {
                 s.create();
                 crate::tabs::reveal_active(s, tx);
             })
@@ -354,7 +354,7 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
         .child(crate::icons::icon("search", 14.0, t.muted_fg))
         .child(label("Search designs", ty::SM, t.muted_fg).grow(1.0))
         .child(kbd(t, "⌘K"))
-        .on_press_tx(|s: &mut App, tx: &mut rune::Tx| s.open_palette(tx));
+        .on_press(|s: &mut App, tx: &mut rune::Tx| s.open_palette(tx));
     let tools = chrome_glass(t, row().h(32.0).px(2.0).gap(0.0).radius(10.0).continuous_corners().items_center())
         .child(theme_toggle(t, "theme"))
         .child(icon_button(t, "settings", "settings", "Settings  ⌘,").on_press(|s: &mut App| s.open_settings()));

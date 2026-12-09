@@ -14,7 +14,7 @@ use sheet_layout::Layout;
 use sheet_model::Document;
 use sheet_model::{annotations::Markup, pages::PageId};
 
-use crate::paint::{Paint, content_bounds};
+use crate::paint::{BoxTransform, Paint, content_bounds};
 use crate::text_host::color;
 use crate::{lay_out_in, page_box, page_of};
 
@@ -207,7 +207,14 @@ pub(crate) fn scene(doc: Rc<Document>, opts: &CaptureOptions<'_>) -> Result<Scen
             .boxes
             .iter()
             .find(|b| !b.anonymous && styled.nodes[b.styled].node_id() == Some(id))
-            .map(|b| b.rect)
+            .map(|b| {
+                let style = &styled.nodes[b.styled].style;
+                if style.transforms.is_empty() {
+                    b.rect
+                } else {
+                    BoxTransform::new(b.rect, style).bounds(b.rect)
+                }
+            })
             .filter(|r| r[2] > 0.0 && r[3] > 0.0)
             .ok_or_else(|| CaptureError::NotDrawn(id.to_owned()))?,
         None => content_bounds(&layout).unwrap_or([0.0, 0.0, size.0, size.1]),

@@ -89,7 +89,7 @@ impl crate::App {
         }
     }
 
-    /// ⌘V: Sheet's own copy pastes as layers; HTML copied anywhere else is imported.
+    /// ⌘V: paste Sheet layers, Figma clipboard data, HTML, or an image.
     pub fn paste_layers(&mut self, tx: &mut rune::Tx) {
         tx.read_clipboard::<crate::App>(|s, content, _tx| {
             let text = content.text().trim();
@@ -98,7 +98,9 @@ impl crate::App {
                 return;
             }
             let markup = if looks_like_html(text) { Some(text) } else { content.html().filter(|html| looks_like_html(html)) };
-            let ours = !s.clipboard.is_empty() && (markup.is_none() || markup == Some(s.clipboard_html.trim()));
+            let copied = s.clipboard_html.trim();
+            let ours = !s.clipboard.is_empty() && !copied.is_empty()
+                && (text == copied || content.html().is_some_and(|html| html.trim() == copied));
             if ours {
                 let clip = s.clipboard.clone();
                 s.with_editor(|e, db| e.paste(db, &clip));
@@ -107,6 +109,8 @@ impl crate::App {
                 s.with_editor(|e, db| {
                     e.paste_html(db, &html);
                 });
+            } else if let Some(image) = content.image() {
+                s.with_editor(|e, db| e.paste_image(db, image));
             }
         });
     }
@@ -154,5 +158,67 @@ impl Editor {
         if !problems.is_empty() {
             self.status = Some(format!("{}. {} other file(s) opened.", problems.join("; "), opened));
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn canvas_paste_converts_images_to_undoable_assets() {
+    use rune::{ClipboardContent, ClipboardImage, Env, Key, KeyEvent, Mods, Runtime};
+
+    for draft in [false, true] {
+        let mut app = crate::App::init_at(":memory:".into(), true);
+        app.create();
+        let mut frame = String::new();
+        app.with_editor(|ed, db| {
+            ed.add_frame(db, 400.0, 300.0, "Frame");
+            frame = ed.selected.clone().expect("frame");
+            if draft {
+                ed.create_branch(db);
+                assert!(ed.branch.is_some());
+                ed.select(Some(frame.clone()));
+            }
+        });
+        let board = rune::clipboard::memory();
+        let mut rt = Runtime::new(app, crate::view, (1100.0, 760.0), Env::default());
+        rt.use_clipboard(&board);
+        rt.frame(0.0);
+        let command = |rt: &mut Runtime<crate::App>, key| {
+            rt.update(|app, tx| {
+                assert!(crate::on_key(app, &KeyEvent { key: Key::Command(key), mods: Mods { cmd: true, ..Default::default() } }, tx));
+            });
+            rt.frame(0.016);
+            rt.frame(0.032);
+        };
+
+        command(&mut rt, 'c');
+        assert!(!rt.state.clipboard.is_empty());
+        board.set_text("text copied in another app");
+        command(&mut rt, 'v');
+        assert_eq!(rt.state.editor().expect("editor").doc.nodes.len(), 1, "external text must not paste the previous layer copy");
+
+        let image = ClipboardImage::from_rgba(2, 1, &[255, 0, 0, 255, 0, 0, 255, 255]).expect("PNG");
+        board.set_content(ClipboardContent::default().with_image(image.clone()));
+        command(&mut rt, 'v');
+        let ed = rt.state.editor().expect("editor");
+        let id = ed.selected.clone().expect("selected pasted image");
+        let element = ed.doc.element(&id).expect("inserted image layer");
+        assert_eq!(element.tag, "img");
+        assert_eq!(element.parent_id.as_deref(), Some(frame.as_str()));
+        assert_eq!((&element.styles["width"][..], &element.styles["height"][..]), ("2px", "1px"));
+        let asset = element.attributes["src"].strip_prefix("/api/asset/").expect("asset URL");
+        let db = rt.state.db.as_ref().expect("database");
+        let (media, bytes) = db.asset_bytes(asset).expect("asset read").expect("stored asset");
+        assert_eq!(media, "image/png");
+        assert_eq!(bytes, image.png());
+        if draft {
+            assert!(db.get(&ed.design.id).expect("main").document.element(&id).is_none());
+        }
+        rt.state.with_editor(|ed, db| {
+            ed.undo(db);
+            assert!(ed.doc.element(&id).is_none());
+            ed.redo(db);
+            assert!(ed.doc.element(&id).is_some());
+        });
     }
 }

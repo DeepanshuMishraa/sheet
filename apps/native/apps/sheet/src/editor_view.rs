@@ -3,6 +3,7 @@
 //! panels sit on the window's vibrancy; the canvas card is solid.
 
 use rune::{Color, Cursor, Cx, Drag, El, GrowthSpec, MagnifyEvent, Phase, PointerButton, ScrollGlide, ScrollSpec, Tx, WheelEvent, col, el, memo, row, text_input};
+use rune::accesskit::Action;
 use sheet_model::pages::DropZone;
 use sheet_model::{Node, NodeId};
 use sheet_server::AgentKind;
@@ -78,7 +79,7 @@ fn titlebar(t: &Theme, s: &App, ed: &Editor, leading: f32) -> El {
         }))
         .child(bar_icon(t, "titlebar/home", "home", false, "All files").on_press(|s: &mut App| s.go_home()))
         .child(el().w(1.0).h(16.0).mx(6.0).fill(t.line))
-        .child(crate::tabs::strip(t, s, Some(bar_icon(t, "titlebar/new", "plus", false, "New design").on_press_tx(|s: &mut App, tx: &mut Tx| {
+        .child(crate::tabs::strip(t, s, Some(bar_icon(t, "titlebar/new", "plus", false, "New design").on_press(|s: &mut App, tx: &mut Tx| {
             s.create();
             crate::tabs::reveal_active(s, tx);
         }))))
@@ -118,7 +119,7 @@ fn play_button(t: &Theme, ed: &Editor) -> El {
     if !playing && start.is_none() {
         return button.opacity(0.4).help("Add a screen-sized frame to play this page");
     }
-    button.on_press_tx(|s: &mut App, tx: &mut Tx| s.toggle_play(tx))
+    button.on_press(|s: &mut App, tx: &mut Tx| s.toggle_play(tx))
 }
 
 /// The titlebar's Commit button: records what is open (Main or the branch) in its history.
@@ -135,7 +136,7 @@ fn commit_button(t: &Theme, ed: &Editor) -> El {
     crate::widgets::accent_shell(t, shape)
         .help("Commit the design  ⌘S")
         .child(label("Commit", ty::SM, t.accent_fg))
-        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+        .on_press(|s: &mut App, tx: &mut Tx| {
             s.with_editor(|e, db| e.toggle_commit(db));
             if s.editor().is_some_and(|e| e.committing) {
                 tx.focus("version-name", false);
@@ -177,7 +178,7 @@ fn commit_dialog(t: &Theme, ed: &Editor) -> El {
                     e.committing = false;
                 }
             }))
-            .child(primary(t, "commit/save", "Commit").on_press_tx(|s: &mut App, tx: &mut Tx| {
+            .child(primary(t, "commit/save", "Commit").on_press(|s: &mut App, tx: &mut Tx| {
                 crate::widgets::bump(tx);
                 s.with_editor(|e, db| e.save_version(db));
             })))
@@ -356,7 +357,13 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
     };
     let mark = if has_kids {
         let fold_id = id.clone();
-        mark.hit().label(if open { "Collapse" } else { "Expand" }).on_press_tx(move |s: &mut App, tx: &mut Tx| s.with_editor(|e, db| e.toggle_collapsed(db, &fold_id, tx.mods().alt)))
+        let action = if open { "Collapse" } else { "Expand" };
+        mark.hit()
+            .key(format!("layer-toggle/{id}"))
+            .role("button")
+            .label(format!("{action} {name}"))
+            .expanded(open)
+            .on_press(move |s: &mut App, tx: &mut Tx| s.with_editor(|e, db| e.toggle_collapsed(db, &fold_id, tx.mods().alt)))
     } else {
         mark
     };
@@ -368,9 +375,16 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
         }
         _ => None,
     };
-    row()
+    let item = row()
         .felt()
         .key(format!("layer/{id}"))
+        .role("treeitem")
+        .label(name)
+        .level(depth as u32 + 1)
+        .row_index(row_at + 1)
+        .a11y_selected(head);
+    let item = if has_kids { item.expanded(open) } else { item };
+    item
         .w_full()
         .h(LAYER_ROW)
         .pl(ROW_PAD + depth as f32 * INDENT)
@@ -528,7 +542,16 @@ fn layers(t: &Theme, ed: &Editor) -> El {
         let top_level = matches!(ed.layer_drop, Some(None));
         col().w_full()
             .child(
-                col().key("layer-rows").w_full().growth(GrowthSpec::default())
+                col().key("layer-rows").role("tree").label_static("Layers").w_full().growth(GrowthSpec::default())
+                    .on_a11y_action(|s: &mut App, key, action, _| {
+                        let Some(id) = key.strip_prefix("layer/") else { return false };
+                        let Some(ed) = s.editor_mut() else { return false };
+                        if action != Action::Click || !ed.doc.nodes.contains_key(id) {
+                            return false;
+                        }
+                        ed.select(Some(id.to_owned()));
+                        true
+                    })
                     .virtual_rows(
                         ed.rows.len(),
                         LAYER_ROW,
@@ -806,15 +829,15 @@ fn toolbar(t: &Theme, ed: &Editor) -> El {
         }
     };
     crate::theme::glass(t, row().key("toolbar").h(48.0).px(6.0).gap(2.0).radius(24.0).continuous_corners().items_center(), 24.0, crate::lens::Glass::chrome(t.dark))
-        .child(tool(t, "tool/select", "pointer", ed.tool == Tool::Select).help("Select  V").on_press_tx(pick(Tool::Select)))
-        .child(tool(t, "tool/hand", "hand", ed.tool == Tool::Hand).help("Hand  H").on_press_tx(pick(Tool::Hand)))
+        .child(tool(t, "tool/select", "pointer", ed.tool == Tool::Select).help("Select  V").on_press(pick(Tool::Select)))
+        .child(tool(t, "tool/hand", "hand", ed.tool == Tool::Hand).help("Hand  H").on_press(pick(Tool::Hand)))
         .child(el().w(4.0))
         .child(vdivider(t))
         .child(el().w(4.0))
         .child(tool(t, "tool/frame", "hash", false).help("Frame  F").on_press(|s: &mut App| s.open_frame_menu()))
-        .child(tool(t, "tool/rect", "square", ed.tool == Tool::Rect).help("Rectangle  R").on_press_tx(pick(Tool::Rect)))
-        .child(tool(t, "tool/pen", "pen-tool", ed.tool == Tool::Pen).help("Pen  P").on_press_tx(pick(Tool::Pen)))
-        .child(tool(t, "tool/text", "type", ed.tool == Tool::Text).help("Text  T").on_press_tx(pick(Tool::Text)))
+        .child(tool(t, "tool/rect", "square", ed.tool == Tool::Rect).help("Rectangle  R").on_press(pick(Tool::Rect)))
+        .child(tool(t, "tool/pen", "pen-tool", ed.tool == Tool::Pen).help("Pen  P").on_press(pick(Tool::Pen)))
+        .child(tool(t, "tool/text", "type", ed.tool == Tool::Text).help("Text  T").on_press(pick(Tool::Text)))
         .child(el().w(4.0))
         .child(vdivider(t))
         .child(el().w(4.0))
@@ -1096,7 +1119,7 @@ fn icons(t: &Theme, ed: &Editor) -> El {
 
 /// The Assets tab: upload files or insert a file already in the library.
 fn assets(t: &Theme, ed: &Editor) -> El {
-    let upload = primary(t, "assets/upload", "Upload assets").on_press_tx(|_: &mut App, tx: &mut rune::Tx| {
+    let upload = primary(t, "assets/upload", "Upload assets").on_press(|_: &mut App, tx: &mut rune::Tx| {
         let options = rune::FileDialogOptions { title: "Upload assets".into(), ..Default::default() }.filter("Images and 3D", &["png", "jpg", "jpeg", "gif", "webp", "glb", "gltf", "ply", "splat", "spz"]);
         tx.open_files(options, |s: &mut App, result, _| match result {
             Ok(Some(paths)) => s.with_editor(|e, db| e.upload_assets(db, &paths)),
@@ -1843,6 +1866,56 @@ fn drag_rect(a: [f32; 2], b: [f32; 2]) -> [f32; 4] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn layers_expose_an_accessible_outline_and_disclosure() {
+        use rune::accesskit::{Action, Role};
+
+        let mut app = crate::App::init_at(":memory:".into(), true);
+        app.create();
+        let (mut frame, mut child) = (String::new(), String::new());
+        app.with_editor(|ed, db| {
+            ed.add_frame(db, 400.0, 300.0, "Card");
+            frame = ed.selected.clone().expect("frame ID");
+            assert!(ed.paste_html(db, "<button>Continue</button>"));
+            child = ed.selected.clone().expect("child ID");
+            ed.select(None);
+        });
+
+        let frame_row = format!("layer/{frame}");
+        let child_row = format!("layer/{child}");
+        let toggle = format!("layer-toggle/{frame}");
+        let mut rt = rune::Runtime::new(app, crate::view, (1100.0, 760.0), rune::Env::default());
+        rt.frame(0.0);
+        let node = |rt: &rune::Runtime<crate::App>, key: &str| {
+            rt.accessibility_tree().nodes.into_iter()
+                .find_map(|(_, node)| (node.author_id() == Some(key)).then_some(node))
+        };
+        assert_eq!(node(&rt, "layer-rows").expect("layers tree").role(), Role::Tree);
+        let parent = node(&rt, &frame_row).expect("parent row");
+        assert_eq!(parent.role(), Role::TreeItem);
+        assert_eq!(parent.label(), Some("Card"));
+        assert_eq!(parent.level(), Some(0));
+        assert_eq!(parent.is_expanded(), Some(true));
+        let leaf = node(&rt, &child_row).expect("child row");
+        assert_eq!(leaf.level(), Some(1));
+        assert_eq!(leaf.row_index(), Some(1));
+        assert_eq!(leaf.is_expanded(), None);
+
+        assert!(rt.accessibility_action(&child_row, Action::Click, None));
+        rt.frame(0.016);
+        assert_eq!(node(&rt, &child_row).expect("child row").is_selected(), Some(true));
+        assert!(node(&rt, &toggle).expect("disclosure button").supports_action(Action::Collapse));
+        assert!(rt.accessibility_action(&toggle, Action::Collapse, None));
+        rt.frame(0.032);
+        assert_eq!(node(&rt, &frame_row).expect("parent row").is_expanded(), Some(false));
+        assert!(node(&rt, &child_row).is_none());
+
+        assert!(rt.accessibility_action(&toggle, Action::Expand, None));
+        rt.frame(0.048);
+        assert_eq!(node(&rt, &frame_row).expect("parent row").is_expanded(), Some(true));
+        assert!(node(&rt, &child_row).is_some());
+    }
+
     /// Menu rows are keyed by their ids; a repeated id would make two rows one.
     #[test]
     fn frame_menu_ids_are_unique() {

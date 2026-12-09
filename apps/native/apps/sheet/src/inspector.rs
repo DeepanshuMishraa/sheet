@@ -200,7 +200,7 @@ fn export_section(t: &Theme, ed: &Editor, id: &str) -> El {
     }
     let n = presets.len();
     let export = ghost(t, "export-layer/save", if n == 1 { "Export layer…".to_owned() } else { format!("Export {n} files…") })
-        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+        .on_press(|s: &mut App, tx: &mut Tx| {
             let Some(e) = s.editor_mut() else { return };
             let files = match e.export_layer_files() {
                 Ok(f) => f,
@@ -428,7 +428,7 @@ fn variable_modes(t: &Theme, ed: &Editor) -> El {
     });
     let mut chips = row().w_full().gap(4.0).items_center().child(el().grow(1.0).min_w(0.0).child(picker));
     if ed.mode_edit.is_none() {
-        chips = chips.child(icon_button(t, "var/mode/add", "plus", "Add a mode, such as dark").on_press_tx(|s: &mut App, tx: &mut Tx| {
+        chips = chips.child(icon_button(t, "var/mode/add", "plus", "Add a mode, such as dark").on_press(|s: &mut App, tx: &mut Tx| {
             if let Some(e) = s.editor_mut() {
                 e.mode_edit = Some(rune::TextEdit::new(""));
             }
@@ -468,14 +468,14 @@ fn variable_modes(t: &Theme, ed: &Editor) -> El {
 /// `var()` follows), right-click for more; search filters, + adds one.
 fn variables(t: &Theme, ed: &Editor) -> El {
     let open = ed.variables_open;
-    let search = icon_button(t, "var/search-toggle", "search", "Search variables").on_press_tx(|s: &mut App, tx: &mut Tx| {
+    let search = icon_button(t, "var/search-toggle", "search", "Search variables").on_press(|s: &mut App, tx: &mut Tx| {
         if let Some(e) = s.editor_mut() {
             e.variables_open = true;
             e.var_search = if e.var_search.is_some() { None } else { Some(rune::TextEdit::new("")) };
         }
         tx.focus("var/search", false);
     });
-    let add = icon_button(t, "var/add", "plus", "Add a variable").on_press_tx(|s: &mut App, tx: &mut Tx| {
+    let add = icon_button(t, "var/add", "plus", "Add a variable").on_press(|s: &mut App, tx: &mut Tx| {
         if let Some(e) = s.editor_mut() {
             e.variables_open = true;
             e.var_edit = Some(VarEdit::New { name: rune::TextEdit::new(""), value: rune::TextEdit::new("") });
@@ -600,7 +600,7 @@ fn variables(t: &Theme, ed: &Editor) -> El {
             }
             _ => {
                 let (n, n2) = (v.name.clone(), v.name.clone());
-                label(v.name.clone(), ty::SM, t.ink).truncate().grow(1.0).min_w(0.0).on_double_press_tx(move |s: &mut App, tx: &mut Tx| {
+                label(v.name.clone(), ty::SM, t.ink).truncate().grow(1.0).min_w(0.0).on_double_press(move |s: &mut App, tx: &mut Tx| {
                     if let Some(e) = s.editor_mut() {
                         e.var_edit = Some(VarEdit::Name { name: n.clone(), field: rune::TextEdit::new(n.clone()) });
                     }
@@ -619,7 +619,7 @@ fn variables(t: &Theme, ed: &Editor) -> El {
                     // Fonts pick from the installed families; weights from the named stops.
                     crate::variables::Kind::FontFamily => cell.child(icon("chevron-down", 10.0, t.muted_fg)).on_press(move |s: &mut App| s.open_menu(font_variable_menu(&n, &raw))),
                     crate::variables::Kind::FontWeight => cell.child(icon("chevron-down", 10.0, t.muted_fg)).on_press(move |s: &mut App| s.open_menu(weight_variable_menu(&n, &raw))),
-                    _ => cell.cursor(Cursor::Text).on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                    _ => cell.cursor(Cursor::Text).on_press(move |s: &mut App, tx: &mut Tx| {
                         if let Some(e) = s.editor_mut() {
                             e.var_edit = Some(VarEdit::Value { name: n.clone(), field: rune::TextEdit::new(raw.clone()) });
                         }
@@ -745,7 +745,7 @@ pub(crate) fn svg_dialog(t: &Theme, d: &crate::editor::SvgDraft) -> El {
 
     let body = row().w_full().h(356.0).px(20.0).gap(12.0).child(editor).child(preview);
 
-    let create = crate::widgets::primary_icon(t, "svg/create", "plus", "Create icon").on_press_tx(create_svg);
+    let create = crate::widgets::primary_icon(t, "svg/create", "plus", "Create icon").on_press(create_svg);
     let foot = row().w_full().px(20.0).pt(16.0).pb(18.0).gap(8.0).items_center()
         .child(row().gap(6.0).items_center()
             .child(kbd(t, "⌘ Return"))
@@ -803,7 +803,7 @@ fn svg_syntax(t: &Theme, kit: &Kit) -> SyntaxTheme {
 /// another copy, as library icons place; right-click to find where it is used.
 pub(crate) fn svg_icons(t: &Theme, ed: &Editor) -> El {
     let mut c = col().w_full().gap(8.0).px(12.0).pb(12.0);
-    c = c.child(crate::widgets::secondary(t, "svg/new", "Create from SVG code").w_full().on_press_tx(|s: &mut App, tx: &mut Tx| {
+    c = c.child(crate::widgets::secondary(t, "svg/new", "Create from SVG code").w_full().on_press(|s: &mut App, tx: &mut Tx| {
         if let Some(e) = s.editor_mut() {
             e.svg_draft = Some(crate::editor::SvgDraft { name: rune::TextEdit::new(""), code: rune::TextEdit::new("") });
         }
@@ -1341,7 +1341,7 @@ fn motion(t: &Theme, ed: &Editor) -> El {
     let playing = ed.playing.is_some();
     let play = present.then(|| {
         glyph(t, "motion/play".into(), if playing { "stop" } else { "play" }, playing, if playing { "Stop" } else { "Play on canvas" })
-            .on_press_tx(|s: &mut App, tx: &mut Tx| {
+            .on_press(|s: &mut App, tx: &mut Tx| {
                 let clock = tx.clock();
                 s.with_editor(|e, _| {
                     if e.playing.is_some() {
@@ -1510,7 +1510,7 @@ fn liquid_glass(t: &Theme, ed: &Editor, id: &str) -> El {
             }));
         let radius = ed.style("border-radius").unwrap_or("0").trim_end_matches("px").parse::<f32>().unwrap_or_default();
         let snippet = glass.swiftui(radius, radius >= 999.0);
-        body = body.child(ghost(t, "glass/copy-swiftui", "Copy SwiftUI").on_press_tx(move |_: &mut App, tx| {
+        body = body.child(ghost(t, "glass/copy-swiftui", "Copy SwiftUI").on_press(move |_: &mut App, tx: &mut Tx| {
             tx.copy_rich(rune::ClipboardContent::new(snippet.clone()));
         }));
     }

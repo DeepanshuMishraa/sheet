@@ -138,7 +138,7 @@ fn hit_row(t: &Theme, hit: &Hit, n: usize) -> El {
                 p.at = n;
             }
         })
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| s.palette_pick(pick.clone(), tx))
+        .on_press(move |s: &mut App, tx: &mut Tx| s.palette_pick(pick.clone(), tx))
         .child(icon(glyph, 14.0, t.muted_fg))
         .child(label(title, ty::SM, t.ink).truncate().grow(1.0).min_w(0.0));
     if meta.is_empty() { r } else { r.child(label(meta, ty::XS, t.muted_fg)) }

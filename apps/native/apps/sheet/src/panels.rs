@@ -197,7 +197,7 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
     } else {
         body = body.child(label(if ed.export_format == ExportFormat::Html { "Exports HTML and CSS. For interactive 3D, serve the HTML and its sheet-assets folder together over HTTP." } else { "The authored web document, as agents and the TS app read it." }, ty::XS, t.muted_fg).wrap().w_full());
     }
-    let save = primary(t, "export/save", "Export…").on_press_tx(|s: &mut App, tx: &mut rune::Tx| {
+    let save = primary(t, "export/save", "Export…").on_press(|s: &mut App, tx: &mut rune::Tx| {
         let Some(e) = s.editor() else { return };
         let web = matches!(e.export_format, ExportFormat::Html | ExportFormat::Jsx | ExportFormat::Tsx);
         let result = (|| {
@@ -240,7 +240,7 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
             }
         });
     });
-    let open = ghost(t, "export/open", "Open code…").on_press_tx(|_: &mut App, tx: &mut rune::Tx| {
+    let open = ghost(t, "export/open", "Open code…").on_press(|_: &mut App, tx: &mut rune::Tx| {
         let options = rune::FileDialogOptions { title: "Open HTML, JSX or TSX".into(), ..Default::default() }.filter("Code", &["html", "htm", "jsx", "tsx"]);
         tx.open_files(options, |s: &mut App, result, _| match result {
             Ok(Some(paths)) => s.with_editor(|e, db| e.open_code(db, &paths)),
@@ -254,7 +254,7 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
     });
     let mut actions = row().gap(6.0).flex_wrap().child(save).child(open);
     if ed.export_format == ExportFormat::Png {
-        actions = actions.child(ghost(t, "export/copy", "Copy PNG").on_press_tx(|s: &mut App, tx: &mut rune::Tx| {
+        actions = actions.child(ghost(t, "export/copy", "Copy PNG").on_press(|s: &mut App, tx: &mut rune::Tx| {
             let Some(e) = s.editor_mut() else { return };
             match e.export_file().ok().and_then(|(bytes, _)| rune::ClipboardImage::from_png(bytes)) {
                 Some(img) => tx.copy_rich(rune::ClipboardContent::default().with_image(img)),

@@ -523,7 +523,7 @@ pub fn link_dialog(t: &Theme, dialog: &LinkDialog) -> El {
                     s.figma_import.link_dialog = None;
                 }),
             )
-            .child(primary(t, "figma/submit", "Import").on_press_tx(App::submit_figma_link)),
+            .child(primary(t, "figma/submit", "Import").on_press(App::submit_figma_link)),
     );
     modal(t, "figma/link-dialog", content, |_| {})
         .role("dialog")
@@ -533,7 +533,7 @@ pub fn link_dialog(t: &Theme, dialog: &LinkDialog) -> El {
 
 pub fn controls(t: &Theme, report: Option<&Report>) -> El {
     let paper = ghost(t, "export/paper-import", "Import from Paper").help("Copy your selection as React CSS in Paper, then click to paste editable layers.")
-        .on_press_tx(|_: &mut App, tx: &mut Tx| {
+        .on_press(|_: &mut App, tx: &mut Tx| {
             tx.read_clipboard::<App>(|s, clipboard, _| {
                 let text = clipboard.text().trim();
                 let code = if crate::code_clipboard::looks_like_html(text) { text } else { clipboard.html().unwrap_or(text) };

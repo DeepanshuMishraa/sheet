@@ -11,59 +11,103 @@ use sheet_model::Document;
 
 use crate::text_host::{color, span_boxes, spans, style};
 
-/// The transform the canvas painter applies to a laid-out box and its subtree.
+/// The transform the canvas painter applies to a laid-out box and its subtree: the CSS
+/// `transform` list composed into one 2×3 matrix about `transform-origin`.
 pub struct BoxTransform {
     pub(crate) pivot: [f32; 2],
+    /// `[a, b, c, d, e, f]`, mapping `(x, y)` relative to `pivot` to `(a x + c y + e, b x + d y + f)`.
+    pub(crate) matrix: [f32; 6],
+}
+
+/// A transform that is only translate, rotate and uniform scale.
+pub(crate) struct Similarity {
     pub(crate) offset: [f32; 2],
     pub(crate) scale: f32,
     pub(crate) rotation: f32,
 }
 
 impl BoxTransform {
+    const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
     pub fn new(rect: [f32; 4], style: &ComputedStyle) -> Self {
+        Self::of(rect, &style.transforms, style.transform_origin)
+    }
+
+    pub(crate) fn of(rect: [f32; 4], transforms: &[Transform], origin: [f32; 2]) -> Self {
         let [x, y, w, h] = rect;
-        let mut offset = [0.0, 0.0];
-        let (mut sx, mut sy, mut rotation) = (1.0, 1.0, 0.0);
-        for transform in &style.transforms {
-            match *transform {
-                Transform::Translate(tx, ty) => {
-                    offset[0] += tx.resolve(w).unwrap_or(0.0);
-                    offset[1] += ty.resolve(h).unwrap_or(0.0);
+        let matrix = transforms.iter().fold(Self::IDENTITY, |m, transform| {
+            let next = match *transform {
+                Transform::Translate(tx, ty) => [1.0, 0.0, 0.0, 1.0, tx.resolve(w).unwrap_or(0.0), ty.resolve(h).unwrap_or(0.0)],
+                Transform::Scale(sx, sy) => [sx, 0.0, 0.0, sy, 0.0, 0.0],
+                Transform::Rotate(r) => {
+                    let (sin, cos) = r.sin_cos();
+                    [cos, sin, -sin, cos, 0.0, 0.0]
                 }
-                Transform::Scale(x, y) => {
-                    sx *= x;
-                    sy *= y;
-                }
-                Transform::Rotate(r) => rotation += r,
-                Transform::Skew(..) => {}
-            }
-        }
-        let scale = (sx + sy) / 2.0;
+                Transform::Skew(ax, ay) => [1.0, ay.tan(), ax.tan(), 1.0, 0.0, 0.0],
+                Transform::Matrix(matrix) => matrix,
+            };
+            multiply(m, next)
+        });
         Self {
-            pivot: [x + w * style.transform_origin[0], y + h * style.transform_origin[1]],
-            offset,
-            scale: if scale.is_finite() && scale >= 0.0 { scale } else { 1.0 },
-            rotation: if rotation.is_finite() { rotation } else { 0.0 },
+            pivot: [x + w * origin[0], y + h * origin[1]],
+            matrix: if matrix.iter().all(|v| v.is_finite()) { matrix } else { Self::IDENTITY },
         }
+    }
+
+    /// The transform as translate, rotate and uniform scale, when it is exactly that. Rune
+    /// draws these crisply without an offscreen layer.
+    pub(crate) fn similarity(&self) -> Option<Similarity> {
+        let [a, b, c, d, e, f] = self.matrix;
+        let scale = a.hypot(b);
+        let close = |p: f32, q: f32| (p - q).abs() <= 1e-5 * scale.max(1.0);
+        (scale > 1e-6 && close(a, d) && close(b, -c)).then(|| Similarity { offset: [e, f], scale, rotation: b.atan2(a) })
+    }
+
+    /// Applies this transform to a rune element.
+    pub(crate) fn apply(&self, e: El, origin: [f32; 2]) -> El {
+        let e = match self.similarity() {
+            Some(s) => e.scale(s.scale).rotate(s.rotation).offset(s.offset[0], s.offset[1]),
+            None => e.transform_matrix(self.matrix),
+        };
+        e.origin(origin[0], origin[1])
     }
 
     pub fn project(&self, [x, y]: [f32; 2]) -> [f32; 2] {
         let [px, py] = self.pivot;
-        let (sin, cos) = self.rotation.sin_cos();
-        [
-            px + self.offset[0] + ((x - px) * cos - (y - py) * sin) * self.scale,
-            py + self.offset[1] + ((x - px) * sin + (y - py) * cos) * self.scale,
-        ]
+        let [a, b, c, d, e, f] = self.matrix;
+        let (x, y) = (x - px, y - py);
+        [px + a * x + c * y + e, py + b * x + d * y + f]
+    }
+
+    pub(crate) fn bounds(&self, [x, y, w, h]: [f32; 4]) -> [f32; 4] {
+        let [p, q, r, s] = [[x, y], [x + w, y], [x, y + h], [x + w, y + h]].map(|point| self.project(point));
+        let left = p[0].min(q[0]).min(r[0]).min(s[0]);
+        let top = p[1].min(q[1]).min(r[1]).min(s[1]);
+        let right = p[0].max(q[0]).max(r[0]).max(s[0]);
+        let bottom = p[1].max(q[1]).max(r[1]).max(s[1]);
+        [left, top, right - left, bottom - top]
     }
 
     pub fn unproject(&self, [x, y]: [f32; 2]) -> Option<[f32; 2]> {
-        if self.scale <= 0.0 { return None; }
         let [px, py] = self.pivot;
-        let x = (x - px - self.offset[0]) / self.scale;
-        let y = (y - py - self.offset[1]) / self.scale;
-        let (sin, cos) = self.rotation.sin_cos();
-        Some([px + x * cos + y * sin, py - x * sin + y * cos])
+        let [a, b, c, d, e, f] = self.matrix;
+        let det = a * d - b * c;
+        if det.abs() <= f32::EPSILON { return None; }
+        let (x, y) = (x - px - e, y - py - f);
+        Some([px + (d * x - c * y) / det, py + (a * y - b * x) / det])
     }
+}
+
+/// `m · n`: `n` applies first, as in a CSS transform list.
+fn multiply(m: [f32; 6], n: [f32; 6]) -> [f32; 6] {
+    [
+        m[0] * n[0] + m[2] * n[1],
+        m[1] * n[0] + m[3] * n[1],
+        m[0] * n[2] + m[2] * n[3],
+        m[1] * n[2] + m[3] * n[3],
+        m[0] * n[4] + m[2] * n[5] + m[4],
+        m[1] * n[4] + m[3] * n[5] + m[5],
+    ]
 }
 
 pub struct Paint<'a> {
@@ -635,10 +679,7 @@ impl Paint<'_> {
                 e = wrap(id, [x - parent[0], y - parent[1], w, h], clips, e);
             }
             if !s.transforms.is_empty() {
-                let transform = BoxTransform::new(b.rect, s);
-                e = e.scale(transform.scale).rotate(transform.rotation)
-                    .offset(transform.offset[0], transform.offset[1])
-                    .origin(s.transform_origin[0], s.transform_origin[1]);
+                e = BoxTransform::new(b.rect, s).apply(e, s.transform_origin);
             }
             if let Some(wrapper) = node.node_id().and_then(live) {
                 // The box being dragged rides a live offset so a move redraws nothing else.

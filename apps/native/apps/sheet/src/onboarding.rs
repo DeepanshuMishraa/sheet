@@ -339,14 +339,14 @@ fn go(t: &Theme, key: &str, text: &str, next: impl Fn(&mut App, &mut Tx) + 'stat
     accent_shell(t, row().key(key.to_owned()).h(36.0).pl(16.0).pr(13.0).gap(8.0).radius(10.0).continuous_corners().items_center())
         .child(label(text.to_owned(), MEDIUM, t.accent_fg))
         .child(icon("arrow-right", 13.0, t.accent_fg))
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| next(s, tx))
+        .on_press(move |s: &mut App, tx: &mut Tx| next(s, tx))
 }
 
 /// The glass chip beside it, to go back a page.
 fn back_button(t: &Theme, to: Page, text: &str) -> El {
     chip_shell(t, row().key(format!("welcome/back/{to:?}")).h(36.0).px(15.0).radius(10.0).continuous_corners().items_center())
         .child(label(text.to_owned(), MEDIUM, t.ink))
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| s.welcome_page(to, tx))
+        .on_press(move |s: &mut App, tx: &mut Tx| s.welcome_page(to, tx))
 }
 
 /// A page's title and one line under it.
@@ -406,7 +406,7 @@ fn steps(t: &Theme, page: Page, w: f32) -> El {
         track = track.child(seg.focusable(true).label(name).felt().press_scale(mo::PRESS).motion(mo::HOVER)
             .child(mark)
             .child(label(name, MEDIUM, fg))
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| s.welcome_page(p, tx)));
+            .on_press(move |s: &mut App, tx: &mut Tx| s.welcome_page(p, tx)));
     }
     row().absolute(0.0, 14.0).w(w).justify_center().child(track)
         .transition(Transition::opacity()).transition_motion(rune::Curve::tween(0.4, mo::OUT), mo::EXIT).enter_delay(0.3)
@@ -453,9 +453,9 @@ fn intro(t: &Theme, w: f32, h: f32, elapsed: f32) -> El {
     let begin = accent_shell(t, row().key("welcome/intro/begin").h(40.0).pl(18.0).pr(8.0).gap(12.0).radius(11.0).continuous_corners().items_center())
         .child(label("Get started", rune::TextStyle { size: 14.0, ..MEDIUM }, t.accent_fg))
         .child(row().h(24.0).px(7.0).radius(6.0).items_center().fill(t.accent_fg.alpha(0.16)).child(label("↵", SM, t.accent_fg)))
-        .on_press_tx(|s: &mut App, tx: &mut Tx| s.welcome_begin(tx));
+        .on_press(|s: &mut App, tx: &mut Tx| s.welcome_begin(tx));
 
-    let mut scene = el().key("welcome/intro").w(w).h(h).on_press_tx(|s: &mut App, tx: &mut Tx| s.welcome_begin(tx));
+    let mut scene = el().key("welcome/intro").w(w).h(h).on_press(|s: &mut App, tx: &mut Tx| s.welcome_begin(tx));
     // The pieces sit either side of the words, never over them.
     let dx = (w * 0.3).max(300.0);
     let (cx, cy) = (w / 2.0, h / 2.0 - 12.0);
@@ -964,7 +964,7 @@ fn setup(s: &App, t: &Theme, o: &Onboarding) -> El {
                     .child(el().size(184.0, 112.0).radius(9.0).continuous_corners().clip_rounded(9.0).border(1.0, hairline(t))
                         .box_shadow(contact).box_shadow(ambient).child(preview)))
                 .child(label(name, SM, if on { t.ink } else { t.muted_fg }))
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| s.welcome_theme(choice, tx)),
+                .on_press(move |s: &mut App, tx: &mut Tx| s.welcome_theme(choice, tx)),
         );
     }
 
@@ -977,7 +977,7 @@ fn setup(s: &App, t: &Theme, o: &Onboarding) -> El {
                 .border(2.0, if on { t.ink.alpha(0.85) } else { t.ink.alpha(0.0) })
                 .focusable(true).label(a.id()).felt().press_scale(0.9).hover_brightness(1.08).motion(mo::HOVER)
                 .child(gloss(t, a.swatch(t.dark), el().size(22.0, 22.0).radius(11.0)))
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| s.welcome_accent(a, tx)),
+                .on_press(move |s: &mut App, tx: &mut Tx| s.welcome_accent(a, tx)),
         );
     }
 
@@ -1026,7 +1026,7 @@ fn setup(s: &App, t: &Theme, o: &Onboarding) -> El {
             slot
         } else {
             slot.focusable(true).label(format!("Connect {}", agent.label())).felt().press_scale(0.94).motion(mo::HOVER)
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| s.welcome_connect(agent, tx))
+                .on_press(move |s: &mut App, tx: &mut Tx| s.welcome_connect(agent, tx))
         }
     };
     let total = sheet_setup::Agent::ALL.len();
@@ -1085,7 +1085,7 @@ fn welcome(t: &Theme, h: f32) -> El {
     let start = accent_shell(t, row().key("welcome/start").h(36.0).pl(16.0).pr(7.0).gap(10.0).radius(10.0).continuous_corners().items_center())
         .child(label("Start designing", MEDIUM, t.accent_fg))
         .child(row().h(22.0).px(6.0).radius(6.0).items_center().fill(t.accent_fg.alpha(0.16)).child(label("↵", SM, t.accent_fg)))
-        .on_press_tx(|s: &mut App, tx: &mut Tx| s.welcome_finish(tx));
+        .on_press(|s: &mut App, tx: &mut Tx| s.welcome_finish(tx));
 
     col().w_full().min_h(h).items_center().justify_center().pb(24.0)
         .child(mark.mb(18.0))

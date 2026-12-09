@@ -124,9 +124,7 @@ fn asset_source(path: std::path::PathBuf) -> sheet_render::AssetSource {
 
 impl App {
     fn init() -> App {
-        // Headless runs (snapshots, scripts) leave the port to the real app.
-        let headless = std::env::args().any(|a| matches!(a.as_str(), "--snap" | "--script" | "--tree" | "--list-scenes"));
-        Self::init_at(sheet_db::default_path(), headless)
+        Self::init_at(sheet_db::default_path(), rune::is_headless())
     }
 
     fn init_at(path: std::path::PathBuf, headless: bool) -> App {
@@ -1431,7 +1429,7 @@ fn main() {
     } else {
         rune::WindowBackdrop::None
     };
-    let options = rune::WindowOptions { transparent: cfg!(target_os = "macos"), ..Default::default() };
+    let options = rune::WindowOptions::default().transparent(cfg!(target_os = "macos"));
     let app = with_window_input(rune::App::new(spec))
         .window_options(options)
         .color_scheme(settings::Prefs::load().theme.scheme())

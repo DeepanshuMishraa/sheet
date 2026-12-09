@@ -170,10 +170,11 @@ impl Writer<'_> {
             if !s.transforms.is_empty() {
                 let t = BoxTransform::new(b.rect, s);
                 let [px, py] = t.pivot;
+                let [a, b, c, d, e, f] = t.matrix;
                 let _ = write!(
                     group,
-                    r#" transform="translate({} {}) translate({} {}) rotate({}) scale({}) translate({} {})""#,
-                    num(t.offset[0]), num(t.offset[1]), num(px), num(py), num(t.rotation.to_degrees()), num(t.scale), num(-px), num(-py)
+                    r#" transform="translate({} {}) matrix({} {} {} {} {} {}) translate({} {})""#,
+                    num(px), num(py), num(a), num(b), num(c), num(d), num(e), num(f), num(-px), num(-py)
                 );
             }
             if s.filter_blur > 0.0 || s.backdrop_blur > 0.0 || (s.brightness - 1.0).abs() > 0.001 {

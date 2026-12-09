@@ -7,7 +7,7 @@ use rune::{Live, TextEdit};
 use crate::motion::Motion;
 use sheet_css::StyledTree;
 use sheet_db::branches::{Draft, Status};
-use sheet_db::{Db, DesignSummary};
+use sheet_db::{Db, DesignSummary, ImportAsset};
 use sheet_layout::Layout;
 use sheet_model::ops::NodePatch;
 use sheet_model::export_presets::{self, ExportPreset, PresetFormat};
@@ -593,6 +593,16 @@ fn px(v: Option<&String>) -> Option<f32> {
     v.and_then(|v| v.trim().strip_suffix("px").unwrap_or(v.trim()).parse::<f32>().ok())
 }
 
+fn unproject_hit_point(layout: &Layout, styled: &StyledTree, index: usize, point: [f32; 2]) -> Option<[f32; 2]> {
+    let b = &layout.boxes[index];
+    let style = &styled.nodes[b.styled].style;
+    if index == 0 || b.anonymous || style.transforms.is_empty() {
+        Some(point)
+    } else {
+        sheet_render::paint::BoxTransform::new(b.rect, style).unproject(point)
+    }
+}
+
 pub(crate) fn fmt_px(v: f32) -> String {
     let r = (v * 100.0).round() / 100.0;
     if r.fract() == 0.0 { format!("{}px", r as i64) } else { format!("{r}px") }
@@ -1168,7 +1178,33 @@ impl Editor {
 
     /// An `<img>` of the asset, placed like any insert, 240×160 and cropped to fill.
     pub fn insert_asset(&mut self, db: &Db, asset: &AssetItem) {
-        let (parent, x, y) = self.place_insert(240.0, 160.0);
+        let kind = sheet_3d::Kind::from_media(&asset.media_type);
+        let node = self.asset_layer(asset, 240.0, 160.0);
+        let id = node.id().to_owned();
+        self.transact(db, Transaction::new(if kind.is_some() { "Insert 3D asset" } else { "Insert image" }, vec![Operation::NodeInsert { node }]));
+        self.select(Some(id));
+        self.set_left(LeftTab::Layers);
+    }
+
+    pub fn paste_image(&mut self, db: &Db, image: &rune::ClipboardImage) {
+        let (width, height) = image.size();
+        let scale = (1024.0 / width.max(height) as f32).min(1.0);
+        let name = "Pasted image.png";
+        let asset = ImportAsset::new(name.into(), "image/png", image.png());
+        let item = AssetItem { id: asset.id().into(), name: name.into(), size: image.png().len() as i64, media_type: "image/png".into() };
+        let node = self.asset_layer(&item, width as f32 * scale, height as f32 * scale);
+        let id = node.id().to_owned();
+        let tx = Transaction::new("Paste image", vec![Operation::NodeInsert { node }]);
+        if let Some(inverse) = self.commit_with_assets(db, &tx, &[asset]) {
+            self.record_undo(inverse);
+            self.refresh_assets(db);
+            self.select(Some(id));
+            self.set_left(LeftTab::Layers);
+        }
+    }
+
+    fn asset_layer(&self, asset: &AssetItem, width: f32, height: f32) -> Node {
+        let (parent, x, y) = self.place_insert(f64::from(width), f64::from(height));
         let mut attributes = BTreeMap::new();
         let kind = sheet_3d::Kind::from_media(&asset.media_type);
         if kind.is_none() {
@@ -1178,17 +1214,15 @@ impl Editor {
             attributes.insert("data-name".into(), asset.name.clone());
         }
         let mut styles = BTreeMap::new();
-        for (k, v) in [("position", "absolute".to_owned()), ("left", fmt_px(x as f32)), ("top", fmt_px(y as f32)), ("width", "240px".to_owned()), ("height", "160px".to_owned()), ("object-fit", "cover".to_owned())] {
+        for (k, v) in [("position", "absolute".to_owned()), ("left", fmt_px(x as f32)), ("top", fmt_px(y as f32)), ("width", fmt_px(width)), ("height", fmt_px(height)), ("object-fit", "cover".to_owned())] {
             styles.insert(k.to_owned(), v);
         }
-        let id = sheet_model::new_id("element");
-        let mut element = sheet_model::ElementNode { id: id.clone(), parent_id: parent.clone(), order: self.doc.next_order(parent.as_deref()), namespace: sheet_model::Namespace::Html, tag: if kind.is_some() { "div" } else { "img" }.into(), attributes, styles };
+        let order = self.doc.next_order(parent.as_deref());
+        let mut element = sheet_model::ElementNode { id: sheet_model::new_id("element"), parent_id: parent, order, namespace: sheet_model::Namespace::Html, tag: if kind.is_some() { "div" } else { "img" }.into(), attributes, styles };
         if let Some(kind) = kind {
             sheet_3d::Asset { id: asset.id.clone(), kind, params: Default::default() }.write(&mut element);
         }
-        self.transact(db, Transaction::new(if kind.is_some() { "Insert 3D asset" } else { "Insert image" }, vec![Operation::NodeInsert { node: Node::Element(element) }]));
-        self.select(Some(id));
-        self.set_left(LeftTab::Layers);
+        Node::Element(element)
     }
 
     pub fn edit_scene(&mut self, db: &Db, id: &str, edit: impl FnOnce(&mut sheet_3d::Params)) {
@@ -1520,14 +1554,10 @@ impl Editor {
             let b = &l.boxes[i];
             let [x, y, w, h] = b.rect;
             let s = &st.nodes[b.styled].style;
-            let p = if preview && i != 0 && !b.anonymous {
-                if !s.visible || s.opacity <= 0.001 { return None; }
-                if s.transforms.is_empty() { p } else {
-                    sheet_render::paint::BoxTransform::new(b.rect, s).unproject(p)?
-                }
-            } else {
-                p
-            };
+            if preview && i != 0 && !b.anonymous && (!s.visible || s.opacity <= 0.001) {
+                return None;
+            }
+            let p = unproject_hit_point(l, st, i, p)?;
             let inside = p[0] >= x && p[0] <= x + w && p[1] >= y && p[1] <= y + h;
             let clips = s.overflow_x != sheet_css::style::Overflow::Visible
                 || s.overflow_y != sheet_css::style::Overflow::Visible;
@@ -1546,6 +1576,7 @@ impl Editor {
     /// node inside a component instance counts as its instance, listed once.
     pub fn hits_at(&self, p: [f32; 2]) -> Vec<NodeId> {
         fn walk(l: &Layout, st: &StyledTree, i: usize, p: [f32; 2], out: &mut Vec<usize>) {
+            let Some(p) = unproject_hit_point(l, st, i, p) else { return };
             let b = &l.boxes[i];
             let [x, y, w, h] = b.rect;
             let inside = p[0] >= x && p[0] <= x + w && p[1] >= y && p[1] <= y + h;
@@ -2183,10 +2214,19 @@ impl Editor {
     /// design meanwhile, the editor takes the newer document and applies `tx` on top once.
     /// Returns the inverse on success.
     fn commit(&mut self, db: &Db, tx: &Transaction) -> Option<Transaction> {
+        self.commit_with_assets(db, tx, &[])
+    }
+
+    fn commit_with_assets(&mut self, db: &Db, tx: &Transaction, assets: &[ImportAsset<'_>]) -> Option<Transaction> {
         for _ in 0..2 {
-            let applied = match &self.branch {
-                Some(b) => db.apply_draft_tx(&self.design.id, &b.id, b.revision, tx),
-                None => db.apply(&self.design.id, self.design.revision, tx, "editor"),
+            let applied = if assets.is_empty() {
+                match &self.branch {
+                    Some(b) => db.apply_draft_tx(&self.design.id, &b.id, b.revision, tx),
+                    None => db.apply(&self.design.id, self.design.revision, tx, "editor"),
+                }
+            } else {
+                let branch = self.branch.as_ref().map(|branch| branch.id.as_str());
+                db.apply_import(&self.design.id, branch, self.revision(), tx, assets)
             };
             match applied {
                 Ok(sheet_db::Applied::Applied { revision, document, inverse, .. }) => {
@@ -2716,6 +2756,7 @@ impl Editor {
             if id.is_some_and(|n| skip.contains(n)) {
                 return;
             }
+            let Some(p) = unproject_hit_point(&ed.layout, &ed.styled, i, p) else { return };
             let [x, y, w, h] = b.rect;
             let inside = p[0] >= x && p[0] <= x + w && p[1] >= y && p[1] <= y + h;
             if ed.styled.nodes[b.styled].style.overflow_x != sheet_css::style::Overflow::Visible && !inside {
@@ -4031,6 +4072,19 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_hits_the_painted_position_of_a_matrix_transform() {
+        let (db, mut ed) = editor();
+        assert!(ed.paste_html(&db, r#"<div style="position:absolute;left:10px;top:10px;width:40px;height:40px;transform-origin:0 0;transform:matrix(1,0,.5,1,80,20)"></div>"#));
+        let id = ed.selected.clone().expect("pasted layer");
+        let [x, y, ..] = ed.layout.boxes[ed.layout.by_node[&id]].rect;
+        let transformed = [x + 110.0, y + 40.0];
+        assert_eq!(ed.hit(transformed).as_deref(), Some(id.as_str()));
+        assert_eq!(ed.hits_at(transformed), [id.clone()]);
+        assert_eq!(ed.hit_outside(transformed, &HashSet::new()).as_deref(), Some(id.as_str()));
+        assert!(ed.hit([x + 20.0, y + 20.0]).is_none());
+    }
 
     fn get(m: &BTreeMap<String, Option<String>>, k: &str) -> Option<String> {
         m.get(k).cloned().flatten()

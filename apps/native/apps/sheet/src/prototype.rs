@@ -1448,7 +1448,7 @@ pub(crate) fn play_bar(t: &crate::theme::Theme, ed: &Editor) -> rune::El {
                     .focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER)
                     .label(device.label())
                     .child(label(device.label(), ty::SM, if on { t.ink } else { t.muted_fg }))
-                    .on_press_tx(move |s: &mut App, tx| {
+                    .on_press(move |s: &mut App, tx: &mut Tx| {
                         if let Some(ed) = s.editor_mut() {
                             ed.switch_play_frame(frame.clone(), tx.clock());
                         }

@@ -60,6 +60,7 @@ pub enum Transform {
     Scale(f32, f32),
     Rotate(f32),
     Skew(f32, f32),
+    Matrix([f32; 6]),
 }
 
 fn angle(s: &str) -> Option<f32> {
@@ -270,6 +271,13 @@ pub fn parse_transforms(s: &str, u: &Units) -> Vec<Transform> {
             "skew" => Transform::Skew(ang(0), ang(1)),
             "skewx" => Transform::Skew(ang(0), 0.0),
             "skewy" => Transform::Skew(0.0, ang(0)),
+            "matrix" => {
+                let [a, b, c, d, e, f] = a.as_slice() else { continue };
+                let [Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)] =
+                    [a, b, c, d, e, f].map(|value| value.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
+                else { continue };
+                Transform::Matrix([a, b, c, d, e, f])
+            }
             _ => continue,
         });
     }
@@ -297,5 +305,16 @@ mod tests {
         assert_eq!(s.len(), 2);
         assert_eq!((s[0].y, s[0].blur, s[0].spread), (24.0, 48.0, -12.0));
         assert!(s[1].inset);
+    }
+
+    #[test]
+    fn matrix_requires_six_finite_unitless_numbers() {
+        assert_eq!(
+            parse_transforms("matrix(1, 0, .5, 1, -2e1, 3)", &U),
+            [Transform::Matrix([1.0, 0.0, 0.5, 1.0, -20.0, 3.0])],
+        );
+        for invalid in ["matrix(1, 0, 0, 1, 2)", "matrix(1, 0, 0, 1, 2px, 0)", "matrix(1, 0, 0, 1, NaN, 0)"] {
+            assert!(parse_transforms(invalid, &U).is_empty(), "{invalid}");
+        }
     }
 }
