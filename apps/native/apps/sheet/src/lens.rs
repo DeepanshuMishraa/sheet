@@ -44,9 +44,16 @@ impl Glass {
         if dark { Glass { frost: 0.9, veil: 0.84, shade: 0.16, bevel: 10.0 } } else { Glass { frost: 0.85, veil: 0.82, shade: 1.0, bevel: 10.0 } }
     }
 
-    /// Small knobs (segmented, slider): a drop of glass, lighter than the well it sits in.
+    /// Small knobs (segmented, slider): a drop of clear glass, a touch brighter than its track
+    /// so the choice still reads.
     pub fn knob(dark: bool) -> Glass {
-        if dark { Glass { frost: 0.3, veil: 0.7, shade: 0.34, bevel: 8.0 } } else { Glass { frost: 0.15, veil: 0.7, shade: 1.0, bevel: 8.0 } }
+        if dark { Glass { frost: 0.0, veil: 0.3, shade: 0.42, bevel: 8.0 } } else { Glass { frost: 0.0, veil: 0.45, shade: 1.0, bevel: 8.0 } }
+    }
+
+    /// Tracks and capsules on the window's vibrancy (segmented tabs): clear glass, the
+    /// vibrancy bending through it with only a whisper of body and a lit rim.
+    pub fn clear(dark: bool) -> Glass {
+        if dark { Glass { frost: 0.0, veil: 0.08, shade: 0.5, bevel: 10.0 } } else { Glass { frost: 0.0, veil: 0.12, shade: 1.0, bevel: 10.0 } }
     }
 
     /// A knob while it is held: a clear drop with a deep rim, so the track bends through it.

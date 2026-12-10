@@ -185,9 +185,21 @@ pub fn glass(t: &Theme, e: rune::El, radius: f32, g: crate::lens::Glass) -> rune
         return e.box_shadow(elevation(t)[2]).child(crate::lens::glass_layer(g, radius));
     }
     if !t.liquid {
-        return solid(t, e);
+        return vibrant_chrome(t, e);
     }
     frosted(t, e)
+}
+
+/// A faint tint of the window's vibrancy: tracks and chrome with Liquid Glass off.
+pub fn wash(t: &Theme) -> Color {
+    if t.dark { Color::WHITE.alpha(0.06) } else { Color::BLACK.alpha(0.05) }
+}
+
+/// Chrome with Liquid Glass off on macOS: the window's vibrancy under a faint wash and a
+/// hairline, no slab. No box shadows: Rune fills them under the box, which reads as a haze.
+/// Elsewhere there is no vibrancy, so it is the solid slab.
+pub fn vibrant_chrome(t: &Theme, e: rune::El) -> rune::El {
+    if cfg!(target_os = "macos") { e.fill(wash(t)).border(1.0, t.edge) } else { solid(t, e) }
 }
 
 /// Floating chrome with liquid glass off: an opaque float slab, edged and lifted.

@@ -741,9 +741,10 @@ fn right_has_content(ed: &Editor) -> bool {
     ed.right != RightTab::Design || ed.selected.is_some()
 }
 
-/// The folded right panel: its tabs alone, in a glass capsule at the canvas's top right.
+/// The folded right panel: its tabs alone at the canvas's top right. The tab track is its own
+/// glass, so no capsule wraps it (a second layer would cloud the clear glass).
 fn right_tabs_capsule(t: &Theme, ed: &Editor) -> El {
-    crate::widgets::chrome_glass(t, row().key("right-tabs/folded").w(RIGHT - 2.0 * GUTTER).padding(3.0).radius(12.0).continuous_corners().items_center())
+    row().key("right-tabs/folded").w(RIGHT - 2.0 * GUTTER).items_center()
         .child(right_tabs(t, ed))
         .transition(rune::Transition::scale(0.96).combined(rune::Transition::opacity()))
         .transition_motion(mo::ENTER, mo::EXIT)

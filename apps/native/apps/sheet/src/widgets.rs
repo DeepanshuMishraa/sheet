@@ -66,7 +66,7 @@ pub fn accent_shell(t: &Theme, e: El) -> El {
 /// and murky in dark.
 pub fn chrome_glass(t: &Theme, e: El) -> El {
     if !t.liquid {
-        return chip_shell(t, e);
+        return crate::theme::vibrant_chrome(t, e);
     }
     let (top, bottom, edge, lit) = if t.dark {
         (Color::WHITE.alpha(0.13), Color::WHITE.alpha(0.07), Color::WHITE.alpha(0.12), Color::WHITE.alpha(0.18))
@@ -279,12 +279,10 @@ pub struct Seg {
 /// the knob follows the pointer from option to option, each one a haptic tick, as iOS's
 /// segmented controls do. `pick` runs with the option's id whenever the choice changes.
 pub fn segmented(t: &Theme, key: &str, segs: Vec<Seg>, chosen: &str, pick: impl Fn(&mut App, &str, &mut Tx) + Clone + 'static) -> El {
-    // The track is pressed into the surface: darker, with a shadow inside its top edge.
-    let track = if t.dark { Color::BLACK.alpha(0.28) } else { Color::BLACK.alpha(0.06) };
-    let mut bar = row().key(key.to_owned()).w_full().h(32.0).padding(3.0).gap(0.0).radius(11.0).continuous_corners().fill(track)
-        .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: Color::BLACK.alpha(if t.dark { 0.35 } else { 0.08 }), inset: true })
-        .box_shadow(rune::Shadow { x: 0.0, y: -1.0, blur: 0.0, spread: 0.0, color: Color::WHITE.alpha(if t.dark { 0.05 } else { 0.6 }), inset: true })
-        .animated_changes();
+    // The track sits on the window's vibrancy: clear lens glass with Liquid Glass on, a faint
+    // wash of the vibrancy with it off. Never a dark well.
+    let bar = row().key(key.to_owned()).w_full().h(32.0).padding(3.0).gap(0.0).radius(11.0).continuous_corners().animated_changes();
+    let mut bar = if t.lens() { bar.child(crate::lens::glass_layer(crate::lens::Glass::clear(t.dark), 11.0)) } else { bar.fill(crate::theme::wash(t)) };
     let pill_id = format!("{key}/pill");
     let ids: std::rc::Rc<Vec<String>> = std::rc::Rc::new(segs.iter().map(|s| s.id.clone()).collect());
     // The option a drag last landed on, so moving within one option picks nothing.
