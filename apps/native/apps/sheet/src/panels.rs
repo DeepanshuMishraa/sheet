@@ -220,19 +220,7 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
             }
         });
     });
-    let open = ghost(t, "export/open", "Open HTML…").on_press(|_: &mut App, tx: &mut rune::Tx| {
-        let options = rune::FileDialogOptions { title: "Open HTML".into(), ..Default::default() }.filter("HTML", &["html", "htm"]);
-        tx.open_files(options, |s: &mut App, result, _| match result {
-            Ok(Some(paths)) => s.with_editor(|e, db| e.open_html(db, &paths)),
-            Ok(None) => {}
-            Err(err) => {
-                if let Some(e) = s.editor_mut() {
-                    e.status = Some(format!("The file dialog could not open ({err}). Nothing was opened."));
-                }
-            }
-        });
-    });
-    let mut actions = row().gap(6.0).flex_wrap().child(save).child(open);
+    let mut actions = row().gap(6.0).flex_wrap().child(save);
     if ed.export_format == ExportFormat::Png {
         actions = actions.child(ghost(t, "export/copy", "Copy PNG").on_press(|s: &mut App, tx: &mut rune::Tx| {
             let Some(e) = s.editor_mut() else { return };
