@@ -66,6 +66,7 @@ svgs! {
     "pen-tool",
     "square",
     "rotate",
+    "reset",
     "arrow-down",
     "arrow-right",
     "align-l",

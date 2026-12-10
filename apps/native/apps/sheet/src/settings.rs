@@ -40,6 +40,9 @@ pub struct Settings {
     /// Whether each of `Agent::ALL` points at Sheet, read from their config files on a thread
     /// when Settings opens (some are large); `None` until that answers.
     pub connected: Arc<Mutex<Option<[bool; sheet_setup::Agent::ALL.len()]>>>,
+    /// The interface size while its slider is held; it applies (and saves) on release, so the
+    /// window does not rescale under the pointer mid-drag.
+    pub scale_draft: Option<f32>,
     /// What the threads had answered when the window last drew, so a poll redraws only when
     /// an answer arrives rather than on every tick while one is pending.
     seen: (Option<[bool; sheet_setup::Agent::ALL.len()]>, UpdateState),
@@ -56,7 +59,7 @@ impl Settings {
                 *s = Some(found);
             }
         });
-        Settings { section: Section::Appearance, messages: Vec::new(), update: Arc::new(Mutex::new(UpdateState::Idle)), connected, seen: (None, UpdateState::Idle) }
+        Settings { section: Section::Appearance, messages: Vec::new(), update: Arc::new(Mutex::new(UpdateState::Idle)), connected, scale_draft: None, seen: (None, UpdateState::Idle) }
     }
 
     /// Whether a thread is still working (the agent check or an update check).
@@ -88,6 +91,19 @@ pub struct Prefs {
     pub components_h: f32,
     /// Whether the welcome overlay has been seen (or skipped), so it shows once.
     pub onboarded: bool,
+    /// The interface size, as a page zoom: 1 is 100%, within [`UI_SCALE`].
+    pub ui_scale: f32,
+}
+
+/// The interface sizes Settings offers, smallest to largest; 1 is the default.
+pub const UI_SCALE: (f32, f32) = (0.8, 1.5);
+
+/// `k` as an interface size: finite, within [`UI_SCALE`], on a 5% step.
+pub fn ui_scale(k: f32) -> f32 {
+    if !k.is_finite() {
+        return 1.0;
+    }
+    ((k.clamp(UI_SCALE.0, UI_SCALE.1) * 20.0).round() / 20.0).clamp(UI_SCALE.0, UI_SCALE.1)
 }
 
 /// Whether Settings shows the Liquid Glass switch. Off while the glass is unfinished: the
@@ -106,7 +122,7 @@ pub const COMPONENTS_H: f32 = 160.0;
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { theme: ThemeChoice::System, accent: Accent::Mono, liquid_glass: true, global_assets: false, components_h: COMPONENTS_H, onboarded: false }
+        Prefs { theme: ThemeChoice::System, accent: Accent::Mono, liquid_glass: true, global_assets: false, components_h: COMPONENTS_H, onboarded: false, ui_scale: 1.0 }
     }
 }
 
@@ -133,6 +149,7 @@ impl Prefs {
             global_assets: v["globalAssets"].as_bool().unwrap_or(false),
             components_h: v["componentsHeight"].as_f64().map(|x| x as f32).filter(|x| x.is_finite() && *x > 0.0).unwrap_or(COMPONENTS_H),
             onboarded: v["onboarded"].as_bool().unwrap_or(false),
+            ui_scale: v["uiScale"].as_f64().map_or(1.0, |k| ui_scale(k as f32)),
         }
     }
 
@@ -143,7 +160,7 @@ impl Prefs {
             ThemeChoice::Light => "light",
             ThemeChoice::Dark => "dark",
         };
-        let text = serde_json::to_string_pretty(&json!({ "theme": theme, "accent": self.accent.id(), "liquidGlass": self.liquid_glass, "globalAssets": self.global_assets, "componentsHeight": self.components_h.round(), "onboarded": self.onboarded })).map_err(|e| e.to_string())?;
+        let text = serde_json::to_string_pretty(&json!({ "theme": theme, "accent": self.accent.id(), "liquidGlass": self.liquid_glass, "globalAssets": self.global_assets, "componentsHeight": self.components_h.round(), "onboarded": self.onboarded, "uiScale": self.ui_scale })).map_err(|e| e.to_string())?;
         sheet_setup::write_atomic(path, &format!("{text}\n")).map_err(|e| format!("Settings could not be saved ({e}); they apply until Sheet quits."))
     }
 }
@@ -276,6 +293,36 @@ fn setting(t: &Theme, title: &str, hint: &str, control: El) -> El {
         .child(control)
 }
 
+/// The interface size: a slider from 80% to 150% and a reset to 100%. While held it shows the
+/// size it will be; the window rescales once, on release.
+fn interface_size(t: &Theme, app: &App) -> El {
+    let (lo, hi) = UI_SCALE;
+    let k = app.settings.as_ref().and_then(|s| s.scale_draft).unwrap_or(app.prefs.ui_scale);
+    let slider = crate::widgets::slider(t, "settings/ui-scale", "Size", format!("{}%", (k * 100.0).round()), (k - lo) / (hi - lo), move |s: &mut App, v, phase, _| {
+        let k = ui_scale(lo + v * (hi - lo));
+        match phase {
+            crate::widgets::Slide::Moving => {
+                if let Some(st) = s.settings.as_mut() {
+                    st.scale_draft = Some(k);
+                }
+            }
+            crate::widgets::Slide::Done { cancelled } => {
+                if let Some(st) = s.settings.as_mut() {
+                    st.scale_draft = None;
+                }
+                if !cancelled {
+                    s.set_prefs(|p| p.ui_scale = k);
+                }
+            }
+        }
+    });
+    let default = (k - 1.0).abs() < 0.001;
+    let reset = crate::widgets::icon_button(t, "settings/ui-scale/reset", "reset", "Reset to 100%")
+        .opacity(if default { 0.35 } else { 1.0 })
+        .on_press(|s: &mut App| s.set_prefs(|p| p.ui_scale = 1.0));
+    row().w(260.0).gap(6.0).items_end().child(el().grow(1.0).min_w(0.0).child(slider)).child(reset)
+}
+
 fn general(t: &Theme, app: &App) -> El {
     let chosen = match app.prefs.theme {
         ThemeChoice::System => "system",
@@ -316,6 +363,7 @@ fn general(t: &Theme, app: &App) -> El {
     let mut rows = vec![
         setting(t, "Appearance", "Light, dark, or follow the system.", themes),
         setting(t, "Accent", "Marks selection, focus and whatever is live.", accents),
+        setting(t, "Interface size", "Scales every panel, control and label. Applies when you let go.", interface_size(t, app)),
     ];
     // Liquid Glass is unfinished: its switch stays hidden until it is (see `LIQUID_GLASS_SETTING`).
     if LIQUID_GLASS_SETTING {
@@ -501,6 +549,23 @@ mod tests {
         }
         assert_eq!(entries[0]["children"][0]["name"], "Search designs");
         assert_eq!(entries[1]["children"][0]["name"], "⌘K");
+    }
+
+    #[test]
+    fn the_interface_size_rounds_clamps_and_saves() {
+        assert_eq!(ui_scale(1.0), 1.0);
+        assert_eq!(ui_scale(1.12), 1.1);
+        assert_eq!(ui_scale(9.0), UI_SCALE.1);
+        assert_eq!(ui_scale(0.1), UI_SCALE.0);
+        assert_eq!(ui_scale(f32::NAN), 1.0);
+        let dir = std::env::temp_dir().join(format!("sheet-ui-scale-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("settings.json");
+        let prefs = Prefs { ui_scale: 1.25, ..Prefs::default() };
+        assert!(prefs.save_at(&path).is_ok());
+        assert_eq!(Prefs::load_at(&path).ui_scale, 1.25);
+        assert_eq!(Prefs::load_at(&dir.join("missing.json")).ui_scale, 1.0, "no file is 100%");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

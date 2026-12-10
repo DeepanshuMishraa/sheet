@@ -551,6 +551,8 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
 }
 
 fn view(s: &App, cx: &mut Cx<App>) -> El {
+    // Settings › Interface size, as a page zoom over the whole window.
+    cx.zoom(s.prefs.ui_scale);
     cx.help_look(theme::help_look(&s.theme(cx)));
     let screen = match &s.screen {
         Screen::Home(h) => home::view(s, h, cx),
