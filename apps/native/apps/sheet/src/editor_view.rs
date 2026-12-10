@@ -92,11 +92,6 @@ fn titlebar(t: &Theme, s: &App, ed: &Editor, leading: f32) -> El {
             ghost(t, "titlebar/main", "Return to Main").help(format!("Editing {}", branch.name))
                 .on_press(|s: &mut App| s.with_editor(|ed, db| ed.switch_branch(db, None)))
         }))
-        // With the right panel hidden (nothing selected), its tabs wait here as icons.
-        .children((!right_has_content(ed)).then(|| row().gap(2.0).mr(4.0)
-            .child(bar_icon(t, "titlebar/comments", "comment", false, "Comments").on_press(|s: &mut App| open_right(s, RightTab::Comments)))
-            .child(bar_icon(t, "titlebar/history", "history", false, "History").on_press(|s: &mut App| open_right(s, RightTab::History)))
-            .child(bar_icon(t, "titlebar/export", "download", false, "Export").on_press(|s: &mut App| open_right(s, RightTab::Export)))))
         .child(play_button(t, ed))
         .child(commit_button(t, ed).ml(2.0))
 }
@@ -743,8 +738,8 @@ fn left_panel(t: &Theme, ed: &Editor, components_h: f32) -> El {
 // ---------------------------------------------------------------------------------------------
 // Right: the inspector (`inspector.rs`), comments, history and export
 
-/// Whether the right panel shows: a selection to inspect, or Comments, History or Export.
-/// With nothing selected on Design it is hidden, and its tabs wait in the titlebar.
+/// Whether the right panel shows: a selection to inspect, or Comments (comment mode).
+/// Deselecting returns it to Design (`Editor::select`), which hides it.
 fn right_has_content(ed: &Editor) -> bool {
     ed.right != RightTab::Design || ed.selected.is_some()
 }
@@ -756,14 +751,11 @@ fn right_panel(t: &Theme, ed: &Editor) -> El {
         RightTab::History => crate::panels::history(t, ed),
         RightTab::Export => crate::panels::export(t, ed),
     };
-    // Away from the properties, a close button goes back to them (and hides the panel when
-    // nothing is selected).
-    let close = (ed.right != RightTab::Design).then(|| {
-        crate::widgets::icon_button(t, "right/close", "close", "Close").on_press(|s: &mut App| open_right(s, RightTab::Design))
-    });
-    col().w(RIGHT).h_full().min_h(0.0)
-        .child(row().w_full().px(8.0).pt(8.0).pb(6.0).gap(4.0).items_center().child(el().grow(1.0).min_w(0.0).child(right_tabs(t, ed))).children(close))
-        .child(content)
+    // The tabs sit in the titlebar strip, level with its buttons; the panel starts below it,
+    // level with the layers.
+    col().key("right-island").w(RIGHT + GUTTER).h_full().pr(GUTTER).pb(GUTTER)
+        .child(row().w_full().h(BAR).items_center().child(right_tabs(t, ed)))
+        .child(crate::theme::island(t, col().w(RIGHT).h_full().min_h(0.0).pt(6.0).child(content)).grow(1.0).min_h(0.0))
 }
 
 fn right_tabs(t: &Theme, ed: &Editor) -> El {
@@ -772,14 +764,13 @@ fn right_tabs(t: &Theme, ed: &Editor) -> El {
         && c.messages.last().is_some_and(|m| m.author != "user"));
     let comments_label = if unanswered { format!("Comments {open} ·") } else if open > 0 { format!("Comments {open}") } else { "Comments".into() };
     let segs = vec![
+        Seg { id: "design".into(), icon: None, label: "Design".into(), help: None },
         Seg { id: "comments".into(), icon: None, label: comments_label, help: unanswered.then_some("Agent feedback is waiting for your reply.".into()) },
         Seg { id: "history".into(), icon: None, label: "History".into(), help: None },
         Seg { id: "export".into(), icon: None, label: "Export".into(), help: None },
     ];
-    // The properties have no tab: they show whenever something is selected, so on them no
-    // tab is chosen.
     let chosen = match ed.right {
-        RightTab::Design => "",
+        RightTab::Design => "design",
         RightTab::Comments => "comments",
         RightTab::History => "history",
         RightTab::Export => "export",
@@ -1033,7 +1024,7 @@ pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
     let main = col().key("editor-main").grow(1.0).min_w(0.0).h_full().child(titlebar(t, s, ed, leading)).child(panels.key("editor-panels"));
     let mut root = row().w_full().h_full().child(main);
     if ed.right_open && !playing && right_has_content(ed) {
-        root = root.child(col().key("right-island").h_full().py(GUTTER).pr(GUTTER).child(crate::theme::island(t, right_panel(t, ed)).grow(1.0).min_h(0.0)));
+        root = root.child(right_panel(t, ed));
     }
     if ed.committing {
         root = root.child(modal(t, "commit", commit_dialog(t, ed), |s: &mut App| {
