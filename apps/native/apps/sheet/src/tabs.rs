@@ -24,7 +24,7 @@ fn raised(t: &Theme, e: El) -> El {
         return e.fill(t.ink.alpha(0.13))
             .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: t.ink.alpha(0.14), inset: false });
     }
-    e.fill(rune::Color::WHITE.alpha(0.85))
+    e.fill(rune::Color::WHITE.alpha(0.6))
         .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: rune::Color::BLACK.alpha(0.1), inset: false })
         .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: rune::Color::BLACK.alpha(0.08), inset: false })
 }

@@ -32,11 +32,12 @@ pub fn chip_shell(t: &Theme, e: El, radius: f32) -> El {
     if t.lens() {
         return e.child(crate::lens::glass_layer(crate::lens::Glass::clear(t.dark), radius));
     }
-    let (top, bottom) = if t.dark { (Color::WHITE.alpha(0.13), Color::WHITE.alpha(0.06)) } else { (Color::WHITE, rune::color::hex("#f3f3f1").unwrap_or(Color::WHITE)) };
+    // Light: translucent white, so the window's material shows through as it does around it.
+    let (top, bottom) = if t.dark { (Color::WHITE.alpha(0.13), Color::WHITE.alpha(0.06)) } else { (Color::WHITE.alpha(0.55), Color::WHITE.alpha(0.34)) };
     e.fill(bottom)
         .gradient(top, bottom)
-        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: if t.dark { Color::WHITE.alpha(0.1) } else { Color::BLACK.alpha(0.14) }, inset: false })
-        .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 0.0, spread: 0.0, color: Color::WHITE.alpha(if t.dark { 0.14 } else { 1.0 }), inset: true })
+        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: if t.dark { Color::WHITE.alpha(0.1) } else { Color::BLACK.alpha(0.1) }, inset: false })
+        .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 0.0, spread: 0.0, color: Color::WHITE.alpha(if t.dark { 0.14 } else { 0.7 }), inset: true })
         .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: Color::BLACK.alpha(if t.dark { 0.35 } else { 0.08 }), inset: false })
 }
 
@@ -335,10 +336,11 @@ pub fn segmented(t: &Theme, key: &str, segs: Vec<Seg>, chosen: &str, pick: impl 
         let natural = text_w + if s.icon.is_some() { 15.0 } else { 0.0 } + if s.icon.is_some() && text_w > 0.0 { 6.0 } else { 0.0 } + 18.0;
         let mut cell = el().grow(1.0).min_w(natural).h_full().radius(8.0).center().focusable(true).felt().on_press(press).on_drag(drag);
         if on {
-            // The knob: white glass in light, smoked glass in dark; a specular line along the
+            // The knob: translucent white in light (a step brighter than the track, so the
+            // window's material still shows), smoked glass in dark; a specular line along the
             // top, a hairline edge and a soft drop. It slides to the next choice on a spring
             // with a little give, so a drag feels like it carries the knob.
-            let (top, bottom) = if t.dark { (Color::WHITE.alpha(0.22), Color::WHITE.alpha(0.12)) } else { (Color::WHITE, rune::color::hex("#fafaf9").unwrap_or(Color::WHITE)) };
+            let (top, bottom) = if t.dark { (Color::WHITE.alpha(0.22), Color::WHITE.alpha(0.12)) } else { (Color::WHITE.alpha(0.78), Color::WHITE.alpha(0.62)) };
             // While held it swells and clears, so the track shows through the glass.
             let grabbed = held(key);
             let knob = el().key(pill_id.clone()).matched(pill_id.clone()).matched_in_place().matched_motion(rune::Spring::new(0.32, 0.18))
@@ -381,7 +383,11 @@ pub fn segmented(t: &Theme, key: &str, segs: Vec<Seg>, chosen: &str, pick: impl 
 /// the material: panes on it are clear (`Theme::pane`) and chrome is glass (`chrome_glass`).
 pub fn vibrant(t: &Theme, e: El) -> El {
     if cfg!(target_os = "macos") {
-        el().w_full().h_full().fill(t.vibrancy).system_material(rune::SystemMaterial::Sidebar).child(e)
+        // Light shows the window's own full-screen UI material (`window_material`) through a
+        // clear screen; dark wears Rune's sidebar material.
+        crate::window_material::want_light(!t.dark);
+        let screen = el().w_full().h_full().fill(t.vibrancy);
+        if t.dark { screen.system_material(rune::SystemMaterial::Sidebar).child(e) } else { screen.child(e) }
     } else {
         e.fill(t.background)
     }

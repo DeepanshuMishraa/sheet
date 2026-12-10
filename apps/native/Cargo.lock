@@ -3747,6 +3747,7 @@ dependencies = [
  "rune-fx",
  "rune-kit",
  "serde_json",
+ "sheet-appkit",
  "sheet-css",
  "sheet-db",
  "sheet-figma",
@@ -3758,6 +3759,14 @@ dependencies = [
  "sheet-setup",
  "sheet-shaders",
  "ureq",
+]
+
+[[package]]
+name = "sheet-appkit"
+version = "1.2.0"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
 ]
 
 [[package]]

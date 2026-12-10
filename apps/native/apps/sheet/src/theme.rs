@@ -62,7 +62,9 @@ impl Theme {
             surface_2: hex("#f7f7f6"),
             well: hex("#efefee"),
             secondary: hex("#ececea"),
-            muted_fg: hex("#6f6f6c"),
+            // A shade deeper than a plain white surface needs: much of it sits on the window's
+            // full-screen UI material, a mid grey.
+            muted_fg: hex("#5c5c59"),
             hover: hex("#171717").alpha(0.045),
             border: hex("#e5e5e3"),
             line: hex("#e8e8e6"),
@@ -71,7 +73,10 @@ impl Theme {
             destructive: hex("#dc2626"),
             selection: hex("#2563eb"),
             component: hex("#a33ee0"),
-            vibrancy: hex("#f3f3f2").alpha(0.55),
+            // Light: a thin white lift over the window's full-screen UI material
+            // (`window_material`), which runs a little dark on its own; the desktop's colour
+            // still comes through. Chrome takes only this colour (see `vibrant_fill`).
+            vibrancy: hex("#ffffff").alpha(0.18),
             card: hex("#ffffff"),
             float: hex("#ffffff"),
             shadow: Color::BLACK.alpha(0.08),
@@ -209,7 +214,9 @@ pub fn vibrant_chrome(t: &Theme, e: rune::El) -> rune::El {
 /// under the vibrancy tint made opaque enough to read on, plus the faint wash.
 pub fn vibrant_fill(t: &Theme, e: rune::El) -> rune::El {
     let wash = if t.dark { Color::WHITE } else { Color::BLACK };
-    e.fill(t.vibrancy.mix(wash, if t.dark { 0.06 } else { 0.04 }).alpha(0.86)).backdrop_blur(30.0)
+    // Light stays translucent: the window's material reads through, and the blur still keeps
+    // canvas content under it quiet.
+    e.fill(t.vibrancy.mix(wash, if t.dark { 0.06 } else { 0.04 }).alpha(if t.dark { 0.86 } else { 0.3 })).backdrop_blur(30.0)
 }
 
 /// Floating chrome with liquid glass off: an opaque float slab, edged and lifted.
