@@ -1534,7 +1534,7 @@ fn prototype_play_uses_live_css_and_restores_the_authored_document() {
 
 #[cfg(test)]
 #[test]
-fn the_inspector_folds_to_its_tabs_with_nothing_selected() {
+fn the_right_panel_shows_only_with_a_selection_or_a_tab() {
     let mut app = App::init_at(":memory:".into(), true);
     let design = app.db.as_ref().expect("test database").create("Fold test").expect("test design").id;
     app.open(&design);
@@ -1545,12 +1545,13 @@ fn the_inspector_folds_to_its_tabs_with_nothing_selected() {
     let mut rt = rune::Runtime::new(app, view, (1200.0, 800.0), rune::Env::default());
     rt.frame(0.0);
     assert!(rt.find("right-island").is_none(), "no selection hides the inspector");
-    assert!(rt.find("right-tabs/folded").is_some(), "its tabs stay reachable over the canvas");
+    assert!(rt.find("right-tabs").is_none(), "nothing floats over the canvas");
+    assert!(rt.find("titlebar/history").is_some(), "its tabs wait in the titlebar");
     rt.update(|app, _| app.with_editor(|ed, _| {
         let frame = ed.rows.first().map(|(id, _)| id.clone());
         ed.select(frame);
     }));
     rt.frame(0.5);
     assert!(rt.find("right-island").is_some(), "a selection brings the inspector back");
-    assert!(rt.find("right-tabs/folded").is_none());
+    assert!(rt.find("titlebar/history").is_none(), "the tabs are in the panel again");
 }

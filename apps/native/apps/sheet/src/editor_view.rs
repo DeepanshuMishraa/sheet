@@ -92,6 +92,11 @@ fn titlebar(t: &Theme, s: &App, ed: &Editor, leading: f32) -> El {
             ghost(t, "titlebar/main", "Return to Main").help(format!("Editing {}", branch.name))
                 .on_press(|s: &mut App| s.with_editor(|ed, db| ed.switch_branch(db, None)))
         }))
+        // With the right panel hidden (nothing selected), its tabs wait here as icons.
+        .children((!right_has_content(ed)).then(|| row().gap(2.0).mr(4.0)
+            .child(bar_icon(t, "titlebar/comments", "comment", false, "Comments").on_press(|s: &mut App| open_right(s, RightTab::Comments)))
+            .child(bar_icon(t, "titlebar/history", "history", false, "History").on_press(|s: &mut App| open_right(s, RightTab::History)))
+            .child(bar_icon(t, "titlebar/export", "download", false, "Export").on_press(|s: &mut App| open_right(s, RightTab::Export)))))
         .child(play_button(t, ed))
         .child(commit_button(t, ed).ml(2.0))
 }
@@ -738,19 +743,10 @@ fn left_panel(t: &Theme, ed: &Editor, components_h: f32) -> El {
 // ---------------------------------------------------------------------------------------------
 // Right: the inspector (`inspector.rs`), comments, history and export
 
-/// Whether the right panel has something to show: a selection to inspect, or another tab.
-/// With nothing selected on Design it folds to its tabs, floating over the canvas.
+/// Whether the right panel shows: a selection to inspect, or Comments, History or Export.
+/// With nothing selected on Design it is hidden, and its tabs wait in the titlebar.
 fn right_has_content(ed: &Editor) -> bool {
     ed.right != RightTab::Design || ed.selected.is_some()
-}
-
-/// The folded right panel: its tabs alone at the canvas's top right. The tab track is its own
-/// glass, so no capsule wraps it (a second layer would cloud the clear glass).
-fn right_tabs_capsule(t: &Theme, ed: &Editor) -> El {
-    row().key("right-tabs/folded").w(RIGHT - 2.0 * GUTTER).items_center()
-        .child(right_tabs(t, ed))
-        .transition(rune::Transition::scale(0.96).combined(rune::Transition::opacity()))
-        .transition_motion(mo::ENTER, mo::EXIT)
 }
 
 fn right_panel(t: &Theme, ed: &Editor) -> El {
@@ -760,7 +756,14 @@ fn right_panel(t: &Theme, ed: &Editor) -> El {
         RightTab::History => crate::panels::history(t, ed),
         RightTab::Export => crate::panels::export(t, ed),
     };
-    col().w(RIGHT).h_full().min_h(0.0).child(row().w_full().px(8.0).pt(8.0).pb(6.0).items_center().child(right_tabs(t, ed))).child(content)
+    // Away from the properties, a close button goes back to them (and hides the panel when
+    // nothing is selected).
+    let close = (ed.right != RightTab::Design).then(|| {
+        crate::widgets::icon_button(t, "right/close", "close", "Close").on_press(|s: &mut App| open_right(s, RightTab::Design))
+    });
+    col().w(RIGHT).h_full().min_h(0.0)
+        .child(row().w_full().px(8.0).pt(8.0).pb(6.0).gap(4.0).items_center().child(el().grow(1.0).min_w(0.0).child(right_tabs(t, ed))).children(close))
+        .child(content)
 }
 
 fn right_tabs(t: &Theme, ed: &Editor) -> El {
@@ -769,13 +772,14 @@ fn right_tabs(t: &Theme, ed: &Editor) -> El {
         && c.messages.last().is_some_and(|m| m.author != "user"));
     let comments_label = if unanswered { format!("Comments {open} ·") } else if open > 0 { format!("Comments {open}") } else { "Comments".into() };
     let segs = vec![
-        Seg { id: "design".into(), icon: None, label: "Design".into(), help: None },
         Seg { id: "comments".into(), icon: None, label: comments_label, help: unanswered.then_some("Agent feedback is waiting for your reply.".into()) },
         Seg { id: "history".into(), icon: None, label: "History".into(), help: None },
         Seg { id: "export".into(), icon: None, label: "Export".into(), help: None },
     ];
+    // The properties have no tab: they show whenever something is selected, so on them no
+    // tab is chosen.
     let chosen = match ed.right {
-        RightTab::Design => "design",
+        RightTab::Design => "",
         RightTab::Comments => "comments",
         RightTab::History => "history",
         RightTab::Export => "export",
@@ -787,17 +791,21 @@ fn right_tabs(t: &Theme, ed: &Editor) -> El {
             "export" => RightTab::Export,
             _ => RightTab::Design,
         };
-        // The Comments tab is comment mode: click a layer to comment on it.
-        s.with_editor(|e, db| match tab {
-            RightTab::Comments => e.begin_comment_mode(db),
-            _ => {
-                if e.tool == crate::editor::Tool::Comment {
-                    e.set_tool(db, crate::editor::Tool::Select);
-                }
-                e.set_right(db, tab);
-            }
-        });
+        open_right(s, tab);
     })
+}
+
+/// Shows the right panel on `tab`. Comments is comment mode: click a layer to comment on it.
+fn open_right(s: &mut App, tab: RightTab) {
+    s.with_editor(|e, db| match tab {
+        RightTab::Comments => e.begin_comment_mode(db),
+        _ => {
+            if e.tool == crate::editor::Tool::Comment {
+                e.set_tool(db, crate::editor::Tool::Select);
+            }
+            e.set_right(db, tab);
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1010,9 +1018,6 @@ pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
             })
             .child(toolbar(t, ed)))
         .child(zoom_pill(t, ed).pin(None, None, Some(16.0), Some(20.0)));
-        if ed.right_open && !right_has_content(ed) {
-            center = center.child(right_tabs_capsule(t, ed).pin(None, Some(GUTTER), Some(GUTTER), None));
-        }
     } else {
         center = center.child(crate::prototype::play_bar(t, ed));
     }

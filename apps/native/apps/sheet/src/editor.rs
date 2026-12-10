@@ -1608,6 +1608,11 @@ impl Editor {
     pub fn select(&mut self, id: Option<NodeId>) {
         let id = id.map(|id| self.selection_target(&id).to_owned());
         if self.selected != id {
+            // Selecting something shows its properties: the right panel leaves History or
+            // Export for them. Comment mode keeps its tab, as a click there is for a comment.
+            if id.is_some() && self.tool != Tool::Comment && self.right != RightTab::Design {
+                self.right = RightTab::Design;
+            }
             self.selected = id;
             self.sync_fields();
             self.sync_selection_vars();
@@ -5318,6 +5323,21 @@ mod tests {
         assert!(ed.right_open);
         ed.set_right(&db, RightTab::Comments);
         assert!(ed.right_open, "Comments opens the panel");
+    }
+
+    #[test]
+    fn a_new_selection_brings_the_properties_back() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 100.0, 100.0, "F");
+        let frame = ed.selected.clone().unwrap_or_default();
+        ed.select(None);
+        ed.set_right(&db, RightTab::History);
+        ed.select(Some(frame.clone()));
+        assert_eq!(ed.right, RightTab::Design, "History gives way to the selection's properties");
+        ed.select(None);
+        ed.begin_comment_mode(&db);
+        ed.select(Some(frame));
+        assert_eq!(ed.right, RightTab::Comments, "comment mode keeps its tab");
     }
 
     #[test]
