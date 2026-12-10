@@ -12,7 +12,7 @@ use sheet_setup::Agent;
 use crate::widgets::Felt;
 use crate::App;
 use crate::editor::{Editor, Gesture, IconFilter, LeftTab, RightTab, Tool};
-use crate::icons::{agent_logo, icon};
+use crate::icons::{agent_tile, icon};
 use crate::menu::{Item, Menu};
 use crate::theme::{Theme, mo, ty};
 use crate::widgets::{Notice, Seg, card, inset_rule, empty, field_input, ghost, icon_button, label, modal, primary, section, segmented, toast, tool, vdivider, vibrant};
@@ -35,8 +35,8 @@ const INDENT: f32 = 14.0;
 // Titlebar
 
 fn titlebar(t: &Theme, s: &App, ed: &Editor, leading: f32) -> El {
-    // One avatar per agent in this design.
-    let mut agents = row().gap(-4.0).items_center();
+    // One glossy app-icon tile per agent in this design, as Settings shows them.
+    let mut agents = row().gap(5.0).items_center();
     for a in &ed.agents {
         let agent = match a.agent.kind {
             AgentKind::Claude => Some(Agent::ClaudeCode),
@@ -48,14 +48,17 @@ fn titlebar(t: &Theme, s: &App, ed: &Editor, leading: f32) -> El {
             AgentKind::Antigravity => Some(Agent::Antigravity),
             AgentKind::Other => None,
         };
-        let logo = agent.map_or_else(|| icon("bot", 14.0, t.ink), |agent| agent_logo(agent, 14.0, t.ink));
+        // An agent Sheet has no logo for gets a plain graphite tile with a bot.
+        let tile = agent.map_or_else(
+            || crate::theme::gloss(t, rune::color::hex("#3d3d3b").unwrap_or(rune::Color::BLACK), el().size(22.0, 22.0).radius(6.3).continuous_corners().center()).child(icon("bot", 13.0, rune::Color::WHITE)),
+            |agent| agent_tile(agent, 22.0, t.dark),
+        );
         agents = agents.child(
             el().key(format!("presence/{}", a.agent.session))
-                .size(24.0, 24.0).radius(12.0).fill(t.well).border(2.0, t.background).center()
                 .help(format!("{} — {}", a.agent.name, a.tool))
                 .transition(rune::Transition::scale(0.9).combined(rune::Transition::opacity()))
                 .transition_motion(mo::ENTER, mo::EXIT)
-                .child(logo),
+                .child(tile),
         );
     }
     // Flat chrome: plain icon buttons, flat tabs, and two 28pt actions on the right. Only
