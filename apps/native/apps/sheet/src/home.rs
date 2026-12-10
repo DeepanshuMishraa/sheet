@@ -333,6 +333,33 @@ fn tile(t: &Theme, d: &DesignSummary, p: Option<&Rc<Preview>>, hovered: bool, me
 
 /// What the header says under its title: how much is here and how fresh it is, or an
 /// invitation when nothing is.
+/// "Good evening, Deepanshu.": the part of the day on this computer's clock and the first
+/// name on its account. Without a name it is just the greeting.
+fn greeting() -> String {
+    greet(jiff::ZonedDateTime::now().hour(), first_name())
+}
+
+fn greet(hour: i8, name: Option<&str>) -> String {
+    let part = match hour {
+        5..=11 => "Good morning",
+        12..=16 => "Good afternoon",
+        17..=21 => "Good evening",
+        _ => "Up late",
+    };
+    match name {
+        Some(n) => format!("{part}, {n}."),
+        None => format!("{part}."),
+    }
+}
+
+/// The first word of the account's full name (macOS, Windows and Linux all keep one), read
+/// once. `None` when the account has no full name.
+fn first_name() -> Option<&'static str> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| whoami::realname().ok().and_then(|n| n.split_whitespace().next().map(str::to_owned)))
+        .as_deref()
+}
+
 fn summary(designs: &[DesignSummary]) -> String {
     match designs {
         [] => "Nothing here yet. Start with a blank canvas, or ask your agent to make something.".into(),
@@ -421,16 +448,22 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
         main = main.child(label("Reading Figma layers…", ty::SM, t.muted_fg).key("home/figma-importing").mb(20.0));
     }
     main = main
-        .child(col().w_full().gap(6.0).pb(32.0)
+        .child(col().w_full().gap(10.0).pb(36.0)
             .child(row().w_full().items_center().gap(8.0)
-                .child(label(if home.archived { "Archived" } else { "Designs" }, ty::HEADING, t.ink).grow(1.0))
+                // A line to the person, not a label: the mono line below already counts designs.
+                .child(label(if home.archived { "Archived, not forgotten.".to_owned() } else { greeting() }, ty::DISPLAY, t.ink).grow(1.0).min_w(0.0))
                 .child(crate::widgets::ghost(t, "home/archive", if home.archived { "Designs" } else { "Archived" })
                     .on_press(|s: &mut App| s.with_home(|home, db| {
                         home.archived = !home.archived;
                         home.refresh(db);
                     })))
                 .children((!home.archived).then(|| crate::menu::import_button(t))))
-            .child(label(summary(&home.designs), ty::SM, t.muted_fg).wrap()))
+            // The count and last edit as a quiet mono line; the empty hint stays a sentence.
+            .child(if home.designs.is_empty() {
+                label(summary(&home.designs), ty::SM, t.muted_fg).wrap()
+            } else {
+                label(summary(&home.designs).to_uppercase(), ty::MONO_CAPS, t.muted_fg).wrap()
+            }))
         .child(grid);
 
     // The undo notice rises from the bottom of the card while a delete can still be taken back.
@@ -473,6 +506,14 @@ mod tests {
         assert_eq!(listed(&home), ["A"]);
         assert!(home.pending_delete.is_none());
         assert!(matches!(home.undo_delete(&db), Ok(false)), "nothing left to undo");
+    }
+
+    #[test]
+    fn the_greeting_follows_the_clock_and_the_name() {
+        assert_eq!(greet(8, Some("Ada")), "Good morning, Ada.");
+        assert_eq!(greet(12, Some("Ada")), "Good afternoon, Ada.");
+        assert_eq!(greet(21, None), "Good evening.");
+        assert_eq!(greet(2, Some("Ada")), "Up late, Ada.");
     }
 
     #[test]

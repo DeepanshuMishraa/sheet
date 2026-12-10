@@ -1405,6 +1405,9 @@ fn set_unbundled_app_icon() {
 
 fn main() {
     onboarding::register_fonts();
+    // Geist and Geist Mono (the interface's type, `theme::ty`) ship with the renderer; load
+    // them before the first screen, not with the first design, or Home draws in the fallback.
+    sheet_render::fonts::register();
     #[cfg(target_os = "macos")]
     set_unbundled_app_icon();
     #[cfg(target_os = "windows")]
