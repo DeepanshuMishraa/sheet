@@ -45,8 +45,6 @@ pub(crate) struct Prototype {
     original: (PageId, Option<NodeId>, [f32; 2], f32),
     original_fitted: bool,
     camera: Option<Camera>,
-    scene_orbits: HashMap<NodeId, [f32; 2]>,
-    orbit_drag: Option<(NodeId, [f32; 2])>,
 }
 
 struct Camera {
@@ -176,8 +174,6 @@ impl Prototype {
             original: (ed.page.clone(), ed.selected.clone(), ed.pan, ed.zoom),
             original_fitted: ed.fitted,
             camera: None,
-            scene_orbits: HashMap::new(),
-            orbit_drag: None,
         }
     }
 
@@ -194,7 +190,6 @@ impl Prototype {
         self.hovered = None;
         self.focused = None;
         self.active = None;
-        self.orbit_drag = None;
         self.scroll.clear();
         self.visible.clear();
         self.animations.clear();
@@ -607,7 +602,6 @@ impl Prototype {
 impl Editor {
     fn show_prototype(&mut self, play: Box<Prototype>) {
         self.prototype = Some(play);
-        self.sync_preview_scenes();
     }
 
     pub(crate) fn play_frame(&self) -> Option<NodeId> {
@@ -644,15 +638,12 @@ impl Editor {
             self.stop_prototype();
             return;
         }
-        self.play_scene_clips(Some(current));
         self.fit_prototype();
         self.canvas_gen += 1;
     }
 
     pub(crate) fn stop_prototype(&mut self) {
         if let Some(play) = self.prototype.take() {
-            self.play_scene_clips(None);
-            self.reset_play_scene_orbits();
             let (page, selection, pan, zoom) = play.original;
             let page = page.filter(|id| self.doc.is_page_node(id));
             if page != self.page {
@@ -875,7 +866,6 @@ impl Editor {
             (self.viewport[2] - w * self.zoom) * 0.5 - x * self.zoom,
             (self.viewport[3] - h * self.zoom) * 0.5 - y * self.zoom,
         ];
-        self.play_scene_clips(Some(play.current.clone()));
         if same_page && matches!(transition, Transition::Slide | Transition::Push) {
             play.camera = Some(Camera {
                 from: self.pan,
@@ -933,20 +923,6 @@ impl Editor {
 
     pub(crate) fn prototype_drag(&mut self, point: [f32; 2], drag: &Drag, tx: &mut Tx) {
         if drag.phase == Phase::Move {
-            if let Some(play) = &mut self.prototype
-                && let Some((id, [yaw, pitch])) = &play.orbit_drag
-                && drag.dx.hypot(drag.dy) > 4.0
-            {
-                let orbit = [
-                    (yaw - drag.dx * 0.35 + 180.0).rem_euclid(360.0) - 180.0,
-                    (pitch - drag.dy * 0.35).clamp(-89.0, 89.0),
-                ];
-                let id = id.clone();
-                play.scene_orbits.insert(id.clone(), orbit);
-                self.set_play_scene_orbit(&id, orbit);
-                tx.live_only();
-                return;
-            }
             self.prototype_hover(Some(point), tx);
             return;
         }
@@ -966,10 +942,8 @@ impl Editor {
         }
         if drag.cancelled() {
             play.active = None;
-            play.orbit_drag = None;
             play.refresh(self, tx.clock());
             self.show_prototype(play);
-            self.finish_play_scene_orbit();
             self.canvas_gen += 1;
             return;
         }
@@ -982,22 +956,6 @@ impl Editor {
         if drag.phase == Phase::Down {
             tx.blur();
             play.active = hit.clone();
-            play.orbit_drag = parent_chain(&self.doc, hit.as_deref(), &play.current)
-                .into_iter()
-                .find_map(|id| {
-                    let mut scene = sheet_3d::Asset::of(self.doc.nodes.get(&id))?;
-                    if let Some((_, styled, _)) = &play.render
-                        && let Some(&index) = styled.by_id.get(&id)
-                    {
-                        scene.apply_camera_css(styled.nodes[index].style.scene_camera);
-                    }
-                    let orbit = play
-                        .scene_orbits
-                        .get(&id)
-                        .copied()
-                        .unwrap_or(scene.params.camera.orbit);
-                    Some((id, orbit))
-                });
             let focus = parent_chain(&self.doc, hit.as_deref(), &play.current)
                 .into_iter()
                 .find(|id| play.can_focus(&self.doc, id));
@@ -1005,7 +963,6 @@ impl Editor {
         } else {
             let same = hit.is_some() && play.active == hit;
             play.active = None;
-            play.orbit_drag = None;
             if same && drag.dx.hypot(drag.dy) <= 6.0
                 && hit.as_deref().is_some_and(|id| play.can_activate(&self.doc, id))
             {
@@ -1029,9 +986,6 @@ impl Editor {
         self.play_actions(&mut play, actions, tx.clock(), Some(tx));
         play.refresh(self, tx.clock());
         self.show_prototype(play);
-        if drag.phase == Phase::Up {
-            self.finish_play_scene_orbit();
-        }
         self.canvas_gen += 1;
     }
 
@@ -1326,7 +1280,6 @@ pub(crate) fn outline(t: &crate::theme::Theme, ed: &Editor, mut layer: rune::El)
 #[derive(Clone, Copy)]
 enum BrowserPlay {
     Html,
-    React,
     Compare,
 }
 
@@ -1354,7 +1307,6 @@ impl App {
             )?;
             url.push_str(match mode {
                 BrowserPlay::Html => "",
-                BrowserPlay::React => "/react",
                 BrowserPlay::Compare => "/compare",
             });
             if let Some(device) = ed.playable(frame) {
@@ -1423,14 +1375,12 @@ pub(crate) fn play_bar(t: &crate::theme::Theme, ed: &Editor) -> rune::El {
             s.open_menu(crate::menu::Menu::new("prototype/options", move |s, item, tx| {
                 let mode = match item {
                     "browser" => BrowserPlay::Html,
-                    "react" => BrowserPlay::React,
                     "compare" => BrowserPlay::Compare,
                     _ => return,
                 };
                 s.prototype_browser(&frame, mode, tx);
             })
             .item(crate::menu::Item::new("browser", "Open in browser"))
-            .item(crate::menu::Item::new("react", "Run as React"))
             .item(crate::menu::Item::new("compare", "Compare")));
         }))
         .pin(None, Some(16.0), Some(16.0), None);

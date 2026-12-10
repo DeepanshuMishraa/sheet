@@ -192,27 +192,14 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
             body.child(label("Current page", ty::SM, t.ink))
         };
         if code {
-            body = body.child(label("A React module: components become function components with their props (typed in TSX). Open it again with ⌘V or an agent's writeCode.", ty::XS, t.muted_fg).wrap().w_full());
+            body = body.child(label("A React module: components become function components with their props (typed in TSX).", ty::XS, t.muted_fg).wrap().w_full());
         }
     } else {
-        body = body.child(label(if ed.export_format == ExportFormat::Html { "Exports HTML and CSS. For interactive 3D, serve the HTML and its sheet-assets folder together over HTTP." } else { "The authored web document, as agents and the TS app read it." }, ty::XS, t.muted_fg).wrap().w_full());
+        body = body.child(label(if ed.export_format == ExportFormat::Html { "Exports HTML and CSS." } else { "The authored web document, as agents and the TS app read it." }, ty::XS, t.muted_fg).wrap().w_full());
     }
     let save = primary(t, "export/save", "Export…").on_press(|s: &mut App, tx: &mut rune::Tx| {
         let Some(e) = s.editor() else { return };
-        let web = matches!(e.export_format, ExportFormat::Html | ExportFormat::Jsx | ExportFormat::Tsx);
-        let result = (|| {
-            if web {
-                let db = s.db.as_ref().map_err(ToString::to_string)?;
-                let mut doc = e.doc.as_ref().clone();
-                let assets = sheet_render::web_assets::WebAssets::prepare(db, &mut doc)?;
-                let (bytes, name) = e.export_file_with(&doc)?;
-                Ok((bytes, name, Some(assets)))
-            } else {
-                let (bytes, name) = e.export_file()?;
-                Ok::<_, String>((bytes, name, None))
-            }
-        })();
-        let (bytes, name, assets) = match result {
+        let (bytes, name) = match e.export_file() {
             Ok(export) => export,
             Err(err) => {
                 if let Some(e) = s.editor_mut() {
@@ -224,14 +211,7 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
         let options = rune::FileDialogOptions { title: "Export".into(), file_name: Some(name), ..Default::default() };
         tx.save_file(options, move |s: &mut App, result, _| {
             let message = match result {
-                Ok(Some(path)) => (|| -> Result<(), String> {
-                    if let Some(assets) = assets {
-                        let db = s.db.as_ref().map_err(ToString::to_string)?;
-                        let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
-                        assets.save(db, &path, text)?;
-                    }
-                    std::fs::write(&path, &bytes).map_err(|e| format!("Could not write {} ({e}).", path.display()))
-                })().err(),
+                Ok(Some(path)) => std::fs::write(&path, &bytes).map_err(|e| format!("Could not write {} ({e}).", path.display())).err(),
                 Ok(None) => None,
                 Err(err) => Some(format!("The save dialog could not open ({err}).")),
             };
@@ -240,10 +220,10 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
             }
         });
     });
-    let open = ghost(t, "export/open", "Open code…").on_press(|_: &mut App, tx: &mut rune::Tx| {
-        let options = rune::FileDialogOptions { title: "Open HTML, JSX or TSX".into(), ..Default::default() }.filter("Code", &["html", "htm", "jsx", "tsx"]);
+    let open = ghost(t, "export/open", "Open HTML…").on_press(|_: &mut App, tx: &mut rune::Tx| {
+        let options = rune::FileDialogOptions { title: "Open HTML".into(), ..Default::default() }.filter("HTML", &["html", "htm"]);
         tx.open_files(options, |s: &mut App, result, _| match result {
-            Ok(Some(paths)) => s.with_editor(|e, db| e.open_code(db, &paths)),
+            Ok(Some(paths)) => s.with_editor(|e, db| e.open_html(db, &paths)),
             Ok(None) => {}
             Err(err) => {
                 if let Some(e) = s.editor_mut() {
@@ -279,7 +259,7 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
                 .fill(t.well).pixels_fit(&preview.pixels, rune::SurfaceFit::Fit));
         }
         match ed.export_format {
-            ExportFormat::Svg => body = body.child(label("Vector SVG: boxes, borders, gradients, icons, images and text stay editable. Shaders, 3D, blur and glass refraction need PNG.", ty::XS, t.muted_fg).wrap().w_full()),
+            ExportFormat::Svg => body = body.child(label("Vector SVG: boxes, borders, gradients, icons, images and text stay editable. Shaders and blur need PNG.", ty::XS, t.muted_fg).wrap().w_full()),
             ExportFormat::Pdf => body = body.child(label("One PDF page at the chosen scale, as a flattened image. Use SVG for editable vectors.", ty::XS, t.muted_fg).wrap().w_full()),
             _ => {}
         }

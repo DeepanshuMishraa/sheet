@@ -1,6 +1,6 @@
 ---
 name: sheet-design-guide
-description: Builds, edits, reviews, prototypes, imports, and exports editable web-native designs through Sheet and its MCP server. Use when a user mentions a Sheet design, selected layer, canvas review or draft, Figma import, Play or browser preview, Liquid Glass, 3D models or splats, shaders, React or Tailwind handoff, or Sheet MCP tool and transaction schemas.
+description: Builds, edits, reviews, prototypes, imports, and exports editable web-native designs through Sheet and its MCP server. Use when a user mentions a Sheet design, selected layer, canvas review or draft, Figma import, Play or browser preview, shaders, React or Tailwind handoff, or Sheet MCP tool and transaction schemas.
 ---
 
 # Sheet Design Guide
@@ -25,7 +25,7 @@ client displays payload items as `unknown`, consult the reference for that type.
 | Write typed transactions, patch rules, or edit components | [Web schema](references/web-schema.md) |
 | Author layouts, responsive CSS, themes, motion, icons, or shaders | [Web authoring](references/web-authoring.md) and [design craft](references/design-craft.md) |
 | Wire navigation, state, triggers, or Play | [Prototypes](references/prototypes.md) |
-| Use Liquid Glass, 3D, scoped assets, or export formats | [Materials and exports](references/materials-and-exports.md) |
+| Use scoped assets or export formats | [Assets and exports](references/assets-and-exports.md) |
 | Import Figma, manage pages, or guide someone through the desktop | [Native workflows](references/native-workflows.md) |
 | Start from a known payload | [Worked examples](references/worked-examples.md) |
 
@@ -39,7 +39,7 @@ client displays payload items as `unknown`, consult the reference for that type.
    with `setVariables`. Use `var(--name)` for values covered by tokens. Check
    `listComponents` before rebuilding a reusable component.
 3. Place one top-level frame per screen with `createFrame`, then author sections
-   inside it with `writeHtml` or `writeCode`. Use the `iPhone 18 Pro` preset for
+   inside it with `writeHtml`. Use the `iPhone 18 Pro` preset for
    mobile work unless the brief specifies another device. It returns a
    402 × 874 logical-pixel frame and safe-area insets. Omit coordinates for
    automatic placement. Use separate pages when the user wants distinct pages.

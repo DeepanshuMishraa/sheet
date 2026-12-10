@@ -51,7 +51,7 @@ pub fn references(doc: &Document) -> BTreeSet<&str> {
         let Node::Element(element) = node else { continue };
         for (key, value) in &element.attributes {
             match key.as_str() {
-                "src" | "href" | "xlink:href" | "poster" | "data-3d-src" => ids.extend(id(value)),
+                "src" | "href" | "xlink:href" | "poster" => ids.extend(id(value)),
                 "srcset" => ids.extend(value.split(',').filter_map(|item| id(item.split_ascii_whitespace().next()?))),
                 _ => {}
             }

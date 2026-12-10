@@ -386,69 +386,6 @@ fn coincident_nested_spans_keep_their_own_rings_and_padding() {
 }
 
 #[test]
-fn capture_draws_authored_glass_over_its_backdrop() {
-    let mut design = doc();
-    let Some(sheet_model::Node::Element(layer)) = design.nodes.get_mut("b") else { panic!("fixture layer") };
-    layer.styles.remove("background");
-    layer.styles.extend([
-        ("--glass", "clear"),
-        ("--glass-tint", "#00ff00ff"),
-        ("--glass-rim", "0"),
-        ("--glass-shadow", "0"),
-    ].map(|(key, value)| (key.into(), value.into())));
-    let Some(shot) = capture_or_skip(design, &opts(Some("f"), 1.0)) else { return };
-    let image = decode(&shot);
-    let center = image.get_pixel(20, 20);
-    assert!(center[1] > center[0], "glass tint at lens center: {center:?}");
-    assert!(near(image.get_pixel(100, 60), [255, 0, 0]));
-}
-
-#[test]
-fn capture_draws_gaussian_splat_assets() {
-    let mut design = doc();
-    let Some(sheet_model::Node::Element(layer)) = design.nodes.get_mut("b") else { panic!("fixture layer") };
-    layer.styles.remove("background");
-    layer.styles.insert("width".into(), "120px".into());
-    layer.styles.insert("height".into(), "90px".into());
-    let asset = sheet_3d::Asset { id: "points".into(), kind: sheet_3d::Kind::Splat, params: Default::default() };
-    asset.write(layer);
-    let mut points = Vec::new();
-    for x in [-0.2f32, 0.2] {
-        for v in [x, 0.0, 0.0, 0.16, 0.16, 0.16] {
-            points.extend(v.to_le_bytes());
-        }
-        points.extend([0, 255, 0, 255, 255, 128, 128, 128]);
-    }
-    let images = Images::new(std::sync::Arc::new(move |id| (id == "points").then(|| points.clone())), false);
-    let Some(shot) = capture_or_skip(design, &CaptureOptions { images: &images, ..opts(Some("f"), 1.0) }) else { return };
-    let image = decode(&shot);
-    assert!(image.pixels().any(|p| p[1] > p[0]), "at least one green splat must be painted");
-}
-
-#[test]
-fn glass_group_joins_adjacent_sibling_lenses() {
-    use std::collections::BTreeMap;
-    let mut design = doc();
-    let Some(sheet_model::Node::Element(frame)) = design.nodes.get_mut("f") else { panic!("fixture frame") };
-    frame.styles.insert("--glass-group".into(), "merge".into());
-    let Some(sheet_model::Node::Element(first)) = design.nodes.get_mut("b") else { panic!("fixture lens") };
-    first.styles = BTreeMap::from([
-        ("position", "absolute"), ("left", "5px"), ("top", "5px"),
-        ("width", "35px"), ("height", "35px"), ("border-radius", "15px"), ("--glass", "clear"),
-        ("--glass-tint", "#00ff00ff"), ("--glass-rim", "0"), ("--glass-shadow", "0"),
-    ].map(|(k, v)| (k.into(), v.into())));
-    let mut second = first.clone();
-    second.id = "lens2".into();
-    second.order = 2.0;
-    second.styles.insert("left".into(), "44px".into());
-    design.nodes.insert(second.id.clone(), sheet_model::Node::Element(second));
-    let Some(shot) = capture_or_skip(design, &opts(Some("f"), 1.0)) else { return };
-    let image = decode(&shot);
-    let join = image.get_pixel(42, 22);
-    assert!(join[1] > join[0], "the overlap bridge is glass: {join:?}");
-}
-
-#[test]
 fn svg_export_draws_boxes_borders_gradients_and_wrapped_text_as_vectors() {
     let doc = Document::empty("d", "D", 0.0);
     let html = r#"<div style="position:absolute;left:0;top:0;width:240px;padding:12px;background:linear-gradient(90deg,#ff0000,#0000ff);border:2px solid #00ff00;border-radius:8px"><p style="margin:0;font-size:16px;color:#111111">A headline long enough to wrap onto a second line &amp; more</p></div>"#;

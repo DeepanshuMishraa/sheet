@@ -254,10 +254,6 @@ pub struct ComputedStyle {
     /// `filter: brightness(…)` as a factor; 1 leaves colours unchanged.
     pub brightness: f32,
     pub backdrop_blur: f32,
-    pub glass: Option<crate::glass::Material>,
-    pub glass_group: bool,
-    /// Yaw, pitch, distance and field of view for a 3D layer, supplied by the cascade.
-    pub scene_camera: [Option<f32>; 4],
     pub object_fit: ObjectFit,
 
     // Inherited.
@@ -333,9 +329,6 @@ impl ComputedStyle {
             filter_blur: 0.0,
             brightness: 1.0,
             backdrop_blur: 0.0,
-            glass: None,
-            glass_group: false,
-            scene_camera: [None; 4],
             object_fit: ObjectFit::Fill,
             color: Rgba::BLACK,
             font_size: 16.0,

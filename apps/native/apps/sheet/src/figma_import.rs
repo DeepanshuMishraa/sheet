@@ -12,7 +12,7 @@ use sheet_model::{NodeId, Transaction};
 
 use crate::editor::Editor;
 use crate::theme::{Theme, ty};
-use crate::widgets::{field_input, ghost, label, modal, primary, secondary};
+use crate::widgets::{field_input, label, modal, primary, secondary};
 use crate::{App, Screen};
 
 enum Destination {
@@ -532,27 +532,9 @@ pub fn link_dialog(t: &Theme, dialog: &LinkDialog) -> El {
 }
 
 pub fn controls(t: &Theme, report: Option<&Report>) -> El {
-    let paper = ghost(t, "export/paper-import", "Import from Paper").help("Copy your selection as React CSS in Paper, then click to paste editable layers.")
-        .on_press(|_: &mut App, tx: &mut Tx| {
-            tx.read_clipboard::<App>(|s, clipboard, _| {
-                let text = clipboard.text().trim();
-                let code = if crate::code_clipboard::looks_like_html(text) { text } else { clipboard.html().unwrap_or(text) };
-                s.with_editor(|editor, db| {
-                    if crate::code_clipboard::looks_like_html(code) {
-                        editor.paste_html(db, code);
-                    } else {
-                        editor.status = Some("In Paper, select your layers and choose Copy as React CSS. Then try again.".into());
-                    }
-                });
-            });
-        });
-    let mut body = col()
-        .w_full()
-        .gap(6.0)
-        .child(label("Import", ty::LABEL, t.muted_fg))
-        .child(row().child(paper));
+    let mut body = col().w_full().gap(6.0);
     if let Some(report) = report {
-        body = body.child(label(report.summary.clone(), ty::SM, t.ink).wrap().w_full());
+        body = body.child(label("Import", ty::LABEL, t.muted_fg)).child(label(report.summary.clone(), ty::SM, t.ink).wrap().w_full());
         for detail in report.details.iter().take(100) {
             body = body.child(label(detail.clone(), ty::XS, t.muted_fg).wrap().w_full());
         }

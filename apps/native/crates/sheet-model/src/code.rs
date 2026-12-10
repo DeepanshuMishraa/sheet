@@ -161,15 +161,15 @@ impl Writer<'_> {
         }
         match self.styling {
             Styling::Tailwind if !e.styles.is_empty() => {
-                let tw = crate::tailwind::classes(&crate::glass::web_styles(&e.styles));
+                let tw = crate::tailwind::classes(&e.styles);
                 class = if class.is_empty() { tw } else { format!("{class} {tw}") };
                 if let Some(s) = style_prop {
                     parts.push(format!("style={{{s}}}"));
                 }
             }
             Styling::Inline if !e.styles.is_empty() => parts.push(match style_prop {
-                Some(s) => format!("style={{{{ ...{}, ...{s} }}}}", style_object(&crate::glass::web_styles(&e.styles))),
-                None => format!("style={{{}}}", style_object(&crate::glass::web_styles(&e.styles))),
+                Some(s) => format!("style={{{{ ...{}, ...{s} }}}}", style_object(&e.styles)),
+                None => format!("style={{{}}}", style_object(&e.styles)),
             }),
             _ => {
                 if let Some(s) = style_prop {
@@ -438,12 +438,7 @@ impl Document {
         });
         let mut w = Writer { doc: self, styling, lang, names, used: BTreeSet::new(), index, frames, play_ids: plays };
         let mut page = String::new();
-        let scenes = roots.iter().any(|root| {
-            std::iter::once(root.clone()).chain(self.descendants(&w.index, root))
-                .any(|id| self.element(&id).is_some_and(|e| e.attributes.contains_key("data-3d-src")))
-        });
-        let glass = self.has_glass();
-        let wrap = plays || scenes || glass || roots.len() != 1;
+        let wrap = plays || roots.len() != 1;
         for r in &roots {
             w.node(r, if wrap { 3 } else { 2 }, &mut page);
         }
@@ -454,29 +449,14 @@ impl Document {
             defined.insert(next.clone());
             defs.push(w.definition(&next));
         }
-        let mut css = self.browser_css(styling == Styling::Tailwind);
-        if glass {
-            css.push_str(crate::glass::WEB_RULE);
-        }
+        let css = self.browser_css(styling == Styling::Tailwind);
         let mut out = format!("// {} — exported from Sheet.\n", self.name);
         if lang == Lang::Tsx && !defs.is_empty() {
             out.push_str("import type { CSSProperties, ReactNode } from \"react\";\n");
         }
-        if plays || scenes || glass {
-            out.push_str("import { useEffect as useSheetEffect, useRef as useSheetRef } from \"react\";\n");
-        }
-        if scenes {
-            out.push_str("import { mountSheetScenes } from \"./sheet-assets/render-scenes.mjs\";\n");
-        }
         if plays {
+            out.push_str("import { useEffect as useSheetEffect, useRef as useSheetRef } from \"react\";\n");
             out.push_str(crate::interactions::RUNTIME);
-        }
-        if glass {
-            if lang == Lang::Tsx {
-                out.push_str(&crate::glass::WEB_RUNTIME.replace("const observed = new Set()", "const observed = new Set<Element>()"));
-            } else {
-                out.push_str(crate::glass::WEB_RUNTIME);
-            }
         }
         out.push('\n');
         if !css.trim().is_empty() {
@@ -488,23 +468,15 @@ impl Document {
         }
         let style_tag = if css.trim().is_empty() { String::new() } else { "      <style>{css}</style>\n".into() };
         out.push_str(&format!("export default function {main}() {{\n"));
-        if plays || scenes || glass {
+        if plays {
             let target = if lang == Lang::Tsx { "<HTMLDivElement>" } else { "" };
             out.push_str(&format!("  const prototype = useSheetRef{target}(null);\n"));
-            if plays {
-                out.push_str("  useSheetEffect(() => {\n    const node = prototype.current;\n    if (node) return mountSheetPrototype(selector => node.querySelectorAll(selector), node);\n  }, []);\n");
-            }
-            if scenes {
-                out.push_str("  useSheetEffect(() => {\n    const node = prototype.current;\n    if (node) return mountSheetScenes(node, import.meta.url);\n  }, []);\n");
-            }
-            if glass {
-                out.push_str("  useSheetEffect(() => {\n    const node = prototype.current;\n    if (node) return mountSheetGlass(node);\n  }, []);\n");
-            }
+            out.push_str("  useSheetEffect(() => {\n    const node = prototype.current;\n    if (node) return mountSheetPrototype(selector => node.querySelectorAll(selector), node);\n  }, []);\n");
         }
         out.push_str(&format!("  return (\n    <>\n{style_tag}"));
         if wrap {
-            let props = if (plays || scenes || glass) && roots.len() == 1 { "ref={prototype} style={{ display: \"contents\" }}" }
-                else if plays || scenes || glass { "ref={prototype} style={{ position: \"relative\" }}" }
+            let props = if plays && roots.len() == 1 { "ref={prototype} style={{ display: \"contents\" }}" }
+                else if plays { "ref={prototype} style={{ position: \"relative\" }}" }
                 else { "style={{ position: \"relative\" }}" };
             out.push_str(&format!("      <div {CANVAS_ATTRIBUTE} {props}>\n"));
             out.push_str(&page);

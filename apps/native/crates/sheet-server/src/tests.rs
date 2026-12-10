@@ -66,9 +66,9 @@ fn agent_builds_separate_mobile_screens_and_exports_only_the_screen() {
         "designId": design, "parentId": first,
         "html": "<main data-name='Today content' style='position:absolute;left:-5px;top:-5px;width:412px;height:884px;box-sizing:border-box;padding:90px 24px;background:#ff4000'>Today</main>"
     }));
-    tool("writeCode", json!({
-        "designId": design, "parentId": second, "language": "jsx",
-        "code": "export default function Activity() { return <main data-name=\"Activity content\">Activity</main>; }"
+    tool("writeHtml", json!({
+        "designId": design, "parentId": second,
+        "html": "<main data-name=\"Activity content\">Activity</main>"
     }));
     let desktop = tool("createFrame", json!({ "designId": design, "preset": "MacBook Air", "name": "Desktop" }));
     let plain = tool("createFrame", json!({ "designId": design, "width": 402, "height": 874, "left": 80, "top": 80, "name": "Untyped portrait" }));
@@ -584,7 +584,7 @@ fn agent_builds_with_html_reads_the_tree_edits_text_and_exports_react() {
 }
 
 #[test]
-fn agent_writes_tsx_edits_it_on_the_canvas_and_exports_the_change() {
+fn agent_writes_html_edits_it_on_the_canvas_and_exports_react_with_tailwind() {
     let dir = tempfile::tempdir().expect("data dir");
     let path = dir.path().join("sheet.db");
     let addr = crate::spawn("127.0.0.1:0", path, crate::Presence::default()).expect("server");
@@ -592,23 +592,10 @@ fn agent_writes_tsx_edits_it_on_the_canvas_and_exports_the_change() {
     let (d, _) = call(addr, &sid, "createDesign", json!({ "name": "Code" }));
     let design = d["id"].as_str().unwrap_or("").to_owned();
 
-    let tsx = r#"type ButtonProps = { label?: string; tone?: "solid" | "ghost" };
-export function Button({ label = "Join", tone = "solid" }: ButtonProps) {
-  return <button data-tone={tone} className="px-4 py-2 rounded-lg bg-blue-600 text-white hover:bg-blue-700">{label}</button>;
-}
-export default function Hero() {
-  return (
-    <section className="flex flex-col items-center gap-6 p-12 w-[960px]">
-      <h1 className="text-4xl font-bold">Ship faster</h1>
-      <Button label="Start" />
-    </section>
-  );
-}"#;
-    let (written, err) = call(addr, &sid, "writeCode", json!({ "designId": design, "code": tsx }));
+    let html = r#"<section style="display:flex;width:960px"><h1 style="font-weight:700">Ship faster</h1></section>"#;
+    let (written, err) = call(addr, &sid, "writeHtml", json!({ "designId": design, "html": html }));
     assert!(!err && written["applied"] == json!(true), "{written}");
     let root = written["rootIds"][0].as_str().unwrap_or("").to_owned();
-    let (comps, _) = call(addr, &sid, "listComponents", json!({ "designId": design }));
-    assert_eq!(comps["components"][0]["name"], json!("Button"), "{comps}");
 
     // A canvas edit (here through setText) shows up in the exported code.
     let (doc, _) = call(addr, &sid, "getWebDocument", json!({ "designId": design }));
@@ -618,8 +605,7 @@ export default function Hero() {
     assert!(!err, "{set}");
     let (code, err) = call(addr, &sid, "exportDesign", json!({ "designId": design, "format": "jsx", "styling": "tailwind", "rootId": root }));
     let code = code["data"].as_str().unwrap_or("");
-    assert!(!err && code.contains("Ship today") && code.contains("export function Button({ label, tone = \"solid\", style })"), "{code}");
-    assert!(code.contains("text-4xl font-bold") && code.contains("hover:bg-blue-700") && !code.contains(": ButtonProps"), "{code}");
+    assert!(!err && code.contains("Ship today") && code.contains("font-bold") && code.contains("className="), "{code}");
     let (page, err) = call(addr, &sid, "exportDesign", json!({ "designId": design, "format": "html", "styling": "tailwind" }));
     assert!(!err && page["data"].as_str().is_some_and(|p| p.contains("cdn.tailwindcss.com")), "{page}");
 }
@@ -792,10 +778,8 @@ fn play_browser_serves_a_read_only_scoped_frame_with_live_revision() {
     for (id, text) in frames.iter().zip(["A screen to play", "Another screen", "Scoped out"]) {
         tool("writeHtml", json!({ "designId": design, "parentId": id, "html": format!("<button>{text}</button>") }));
     }
-    let ply = b"ply\nformat ascii 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\nend_header\n0 0 0\n1 0 0\n";
-    let asset = tool("upload3dAsset", json!({ "name": "play-points.ply", "data": crate::base64_encode(ply) }));
-    let material = tool("insertSplat", json!({
-        "designId": design, "parentId": frames[0], "assetId": asset["id"], "width": 80, "height": 64
+    let material = tool("insertShader", json!({
+        "designId": design, "parentId": frames[0], "shader": "swirl", "width": 80, "height": 64
     }));
     let material = material["nodeId"].as_str().expect("material node id");
     let saved = tool("setInteractions", json!({
@@ -812,7 +796,7 @@ fn play_browser_serves_a_read_only_scoped_frame_with_live_revision() {
     let frame = get(addr, &format!("{path}/frame"));
     assert!(frame.starts_with("HTTP/1.1 200") && frame.contains("A screen to play") && frame.contains("Another screen"));
     assert!(!frame.contains("Scoped out") && frame.contains("data-sheet-play-frame"));
-    assert!(frame.contains("data-sheet-play-orbit") && frame.contains("data-sheet-play-still"));
+    assert!(frame.contains("data-sheet-play-still"));
     let compare = get(addr, &format!("{path}/compare?device=phone"));
     assert!(compare.starts_with("HTTP/1.1 200") && compare.contains("--width:402px") && compare.contains("const comparing = true"));
     let phone = get(addr, &format!("{path}/frame?device=phone"));
@@ -830,7 +814,7 @@ fn play_browser_serves_a_read_only_scoped_frame_with_live_revision() {
         let image = png(&native);
         assert_eq!((image.width(), image.height()), (402, 874));
         let material = sheet_db::b64::encode_url(material.as_bytes());
-        let still = get_bytes(addr, &format!("{path}/still/{material}?device=phone&yaw=120&pitch=12"));
+        let still = get_bytes(addr, &format!("{path}/still/{material}?device=phone"));
         assert!(still.starts_with(b"HTTP/1.1 200"), "the scoped material renders");
         let image = png(&still);
         assert_eq!((image.width(), image.height()), (80, 64));
@@ -838,13 +822,6 @@ fn play_browser_serves_a_read_only_scoped_frame_with_live_revision() {
         assert!(native.starts_with(b"HTTP/1.1 422"), "only a renderer failure is allowed on headless hardware");
     }
 
-    let react = get(addr, &format!("{path}/react"));
-    assert!(react.starts_with("HTTP/1.1 200") && react.contains("/frame/react"));
-    let react_frame = get(addr, &format!("{path}/frame/react"));
-    assert!(react_frame.starts_with("HTTP/1.1 200") && react_frame.contains("id=\"sheet-react-preview\""));
-    assert!(react_frame.contains("/react-runtime.js") && react_frame.contains("nonce"));
-    let runtime = get(addr, &format!("{path}/react-runtime.js"));
-    assert!(runtime.starts_with("HTTP/1.1 200") && runtime.contains("text/javascript"));
     let revision = get(addr, &format!("{path}/revision"));
     assert!(revision.ends_with(&saved["revision"].to_string()));
 
@@ -869,36 +846,6 @@ fn play_browser_serves_a_read_only_scoped_frame_with_live_revision() {
     assert!(get(addr, &format!("{path}/frame")).contains("Live edit"));
     let bad_path = format!("{path}bad");
     assert!(get(addr, &bad_path).starts_with("HTTP/1.1 404"));
-}
-
-#[test]
-fn surface_tools_create_edit_and_export_glass_and_splats() {
-    let dir = tempfile::tempdir().expect("server directory");
-    let addr = crate::spawn("127.0.0.1:0", dir.path().join("sheet.db"), crate::Presence::default()).expect("server");
-    let (sid, _) = post(addr, None, &json!({ "jsonrpc":"2.0", "id":1, "method":"initialize", "params":{"clientInfo":{"name":"codex"}} }));
-    let (d, _) = call(addr, &sid, "createDesign", json!({"name":"Surface tools"}));
-    let design = d["id"].as_str().expect("design ID");
-    let (glass, err) = call(addr, &sid, "insertGlass", json!({"designId":design,"preset":"clear","shape":"capsule"}));
-    assert!(!err, "{glass}");
-    let (style, err) = call(addr, &sid, "styleGlass", json!({
-        "designId":design,"nodeId":glass["nodeId"],"params":{"frost":0.19,"tint":"#a7dafa44"}
-    }));
-    assert!(!err, "{style}");
-    let ply = "ply\nformat ascii 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\nend_header\n0 0 0\n1 0 0\n";
-    let (asset, err) = call(addr, &sid, "upload3dAsset", json!({"name":"points.ply","data":crate::base64_encode(ply.as_bytes())}));
-    assert!(!err, "{asset}");
-    let (splat, err) = call(addr, &sid, "insertSplat", json!({"designId":design,"assetId":asset["id"]}));
-    assert!(!err, "{splat}");
-    let (after, err) = call(addr, &sid, "style3d", json!({"designId":design,"nodeId":splat["nodeId"],"params":{"camera":{"distance":4.0}}}));
-    assert!(!err, "{after}");
-    let dir = tempfile::tempdir().expect("export directory");
-    let path = dir.path().join("design.html");
-    let (out, err) = call(addr, &sid, "exportDesign", json!({"designId":design,"format":"html","path":path}));
-    assert!(!err, "{out}");
-    let html = std::fs::read_to_string(path).expect("HTML");
-    assert!(html.contains("backdrop-filter:blur"));
-    assert!(html.contains("sheet-assets/"));
-    assert_eq!(std::fs::read_dir(dir.path().join("sheet-assets")).expect("sidecar directory").count(), 1);
 }
 
 mod benchmarks;

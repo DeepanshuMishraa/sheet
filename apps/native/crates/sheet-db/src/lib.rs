@@ -692,7 +692,7 @@ impl Db {
 
     pub const MAX_ASSET_BYTES: usize = 1024 * 1024 * 1024;
 
-    /// Stores an image or 3D asset, owned by `design` when given. Small assets keep the
+    /// Stores an image asset, owned by `design` when given. Small assets keep the
     /// legacy inline representation.
     pub fn create_asset(&self, design: Option<&str>, name: &str, media_type: &str, bytes: &[u8]) -> Result<String, DbError> {
         let id = sheet_model::new_id("asset");
@@ -717,7 +717,7 @@ impl Db {
         if bytes.len() > Self::MAX_ASSET_BYTES {
             return Err(DbError::Invalid(format!("\"{name}\" exceeds the 1 GiB asset limit. Compress or resize the file and try again.")));
         }
-        if !media_type.starts_with("image/") && !matches!(media_type, "model/gltf-binary" | "model/gltf+json" | "application/x-gaussian-splat") {
+        if !media_type.starts_with("image/") {
             return Err(DbError::Invalid(format!("\"{name}\" has an unsupported asset type ({media_type}).")));
         }
         let key = self.asset_dir.as_ref().filter(|_| bytes.len() > asset_files::INLINE_LIMIT)

@@ -7,11 +7,11 @@
 //! the glass is, how much it leans toward its own shade (so text on it stays readable) and
 //! which grey that shade is. Other platforms never mount a slot and keep their flat chrome.
 
-use rune::compose::{Compositor, DeviceKey, Frame};
+use rune::compose::{Compositor, DeviceKey, EffectSlot, Frame};
+use rune::render::{EffectPhase, EffectSite};
 use rune::wgpu;
 use rune::{El, effect};
-use rune_fx::{LensParams, rgb};
-use sheet_render::glass::{Compositing, GlassPass};
+use rune_fx::{Fx, FxFrame, FxOptions, FxRenderer, FxSlot, LensParams, Shape, rgb};
 
 use crate::App;
 
@@ -87,11 +87,17 @@ fn lens(d: [f32; 4]) -> LensParams {
     }
 }
 
-/// Draws design glass on every platform and mounts chrome lenses on macOS.
+fn shape(slot: &EffectSlot<'_>) -> Shape {
+    let [x, y, w, h] = slot.rect.map(|v| v / slot.scale);
+    let radius = slot.instance.radii.iter().map(|v| v.abs()).fold(0.0, f32::max) / slot.scale;
+    Shape::rounded(x, y, w, h, radius)
+}
+
+/// Mounts chrome lenses on macOS; elsewhere the UI draws as Rune renders it.
 #[derive(Default)]
 pub struct GlassCompositor {
     key: Option<(DeviceKey, wgpu::TextureFormat)>,
-    pass: GlassPass,
+    fx: Option<FxRenderer>,
 }
 
 impl Compositor<App> for GlassCompositor {
@@ -106,21 +112,51 @@ impl Compositor<App> for GlassCompositor {
     fn render(&mut self, frame: &mut Frame<'_, App>) {
         let key = (frame.device_key(), frame.format);
         if self.key != Some(key) {
-            self.pass = GlassPass::default();
+            self.fx = None;
             self.key = Some(key);
         }
-        self.pass.draw(
-            Compositing {
-                device: frame.device,
-                queue: frame.queue,
-                encoder: frame.encoder,
-                target: frame.target,
-                size: frame.size,
-                format: frame.format,
-            },
-            frame.ui,
-            frame.rt,
-            |mark, data| (ON && mark == LENS).then(|| lens(data)),
+        let (device, queue, size, format) = (frame.device, frame.queue, frame.size, frame.format);
+        let mut at = Vec::new();
+        let mut layers = Vec::new();
+        let mut placements = Vec::new();
+        if ON {
+            for slot in frame.rt.effect_slots().filter(|slot| slot.scale > 0.0 && slot.mark == LENS) {
+                at.push(slot.index);
+                layers.push(Fx::lens(lens(slot.data)).on(shape(&slot)));
+                placements.push(FxSlot::default().scale(slot.scale).clip(slot.instance.clip, slot.instance.fade));
+            }
+        }
+        let rt = &mut *frame.rt;
+        let clear = rt.clear_color();
+        frame.ui.set_fade_stops(rt.fade_stops());
+        frame.ui.prepare(device, queue, &mut rt.text.atlas, &rt.instances, size);
+        if layers.is_empty() {
+            frame.ui.draw(frame.encoder, frame.target, clear);
+            return;
+        }
+        let fx = self.fx.get_or_insert_with(|| {
+            let mut fx = FxRenderer::new(device, format, FxOptions { dither: true });
+            fx.add_format(device, wgpu::TextureFormat::Rgba16Float);
+            fx
+        });
+        fx.set_srgb_blend(rt.srgb_blend());
+        fx.prepare_with_encoder(
+            device,
+            queue,
+            frame.encoder,
+            &FxFrame { viewport: [size.0, size.1], scale: 1.0, layers: &layers, backdrop: None, sources: &[] },
+            &placements,
         );
+        frame.ui.draw_with_backdrop(frame.encoder, frame.target, clear, &mut |phase, site: &EffectSite<'_>| {
+            let Ok(k) = at.binary_search(&site.index) else { return };
+            match phase {
+                EffectPhase::Backdrop(enc) => {
+                    if let Some(backdrop) = site.backdrop {
+                        fx.blur_backdrop(device, queue, enc, backdrop, k);
+                    }
+                }
+                EffectPhase::Draw(pass) => fx.draw_layer_in(pass, site.format, site.origin, k),
+            }
+        });
     }
 }

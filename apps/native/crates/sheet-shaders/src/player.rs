@@ -38,54 +38,9 @@ impl Job {
     }
 }
 
-pub type AssetSource = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
-
-/// A 3D box shares the shader player's device, frame budget and pause behavior.
-#[derive(Clone)]
-pub struct SceneJob {
-    pub key: String,
-    pub asset: sheet_3d::Asset,
-    pub source: AssetSource,
-    pub size: (f32, f32),
-    pub scale: f32,
-    pub still: bool,
-    /// When this frame entered native Play, if it contains this model.
-    pub animation: Option<Instant>,
-}
-
-#[derive(Clone)]
-enum Work {
-    Shader(Job),
-    Scene(SceneJob),
-}
-
-impl Work {
-    fn key(&self) -> &str {
-        match self {
-            Self::Shader(j) => &j.key,
-            Self::Scene(j) => &j.key,
-        }
-    }
-
-    fn signature(&self) -> String {
-        match self {
-            Self::Shader(j) => j.signature(),
-            Self::Scene(j) => format!("{:?}|{:.1}x{:.1}@{:.2}|{}|{:?}", j.asset, j.size.0, j.size.1, j.scale, j.still, j.animation),
-        }
-    }
-
-    fn animated(&self, scenes: Option<&sheet_3d::Renderer>) -> bool {
-        match self {
-            Self::Shader(j) => j.animated(),
-            Self::Scene(j) => !j.still && (j.asset.params.autorotate != 0.0
-                || j.animation.is_some() && scenes.is_some_and(|renderer| renderer.is_animated(&j.asset.id))),
-        }
-    }
-}
-
 #[derive(Default)]
 struct State {
-    jobs: Vec<(Work, Pixels)>,
+    jobs: Vec<(Job, Pixels)>,
     generation: u64,
     stopped: bool,
 }
@@ -125,18 +80,13 @@ impl Player {
     /// Replaces what the view shows; returns each job's pixels by key. A box that keeps its
     /// key keeps its pixels, so its last frame stays up until the next one is drawn.
     pub fn set_jobs(&self, jobs: Vec<Job>) -> HashMap<String, Pixels> {
-        self.set_live_jobs(jobs, Vec::new())
-    }
-
-    pub fn set_live_jobs(&self, shaders: Vec<Job>, scenes: Vec<SceneJob>) -> HashMap<String, Pixels> {
-        let jobs = shaders.into_iter().map(Work::Shader).chain(scenes.into_iter().map(Work::Scene));
         let (lock, cvar) = &*self.shared;
         let Ok(mut state) = lock.lock() else { return HashMap::new() };
-        let mut old: HashMap<String, Pixels> = state.jobs.drain(..).map(|(j, p)| (j.key().to_owned(), p)).collect();
+        let mut old: HashMap<String, Pixels> = state.jobs.drain(..).map(|(j, p)| (j.key.clone(), p)).collect();
         let mut out = HashMap::new();
         for job in jobs {
-            let px = old.remove(job.key()).unwrap_or_default();
-            out.insert(job.key().to_owned(), px.clone());
+            let px = old.remove(&job.key).unwrap_or_default();
+            out.insert(job.key.clone(), px.clone());
             state.jobs.push((job, px));
         }
         state.generation += 1;
@@ -154,7 +104,6 @@ fn run(shared: Arc<(Mutex<State>, Condvar)>) {
         }
     };
     let mut renderer = Renderer::new(&gpu);
-    let mut scenes: Option<sheet_3d::Renderer> = None;
     let start = Instant::now();
     let mut drawn: HashMap<String, String> = HashMap::new();
     let mut seen = u64::MAX;
@@ -163,7 +112,7 @@ fn run(shared: Arc<(Mutex<State>, Condvar)>) {
             let (lock, cvar) = &*shared;
             let Ok(mut state) = lock.lock() else { return };
             // Sleep until there is something to draw: a change, or a moving shader's next frame.
-            let moving = state.jobs.iter().any(|(j, _)| j.animated(scenes.as_ref()));
+            let moving = state.jobs.iter().any(|(j, _)| j.animated());
             if !moving && state.generation == seen && !state.stopped {
                 state = match cvar.wait_timeout(state, Duration::from_millis(500)) {
                     Ok((s, _)) => s,
@@ -177,41 +126,22 @@ fn run(shared: Arc<(Mutex<State>, Condvar)>) {
         };
         if generation != seen {
             seen = generation;
-            drawn.retain(|k, _| jobs.iter().any(|(j, _)| j.key() == k));
-            if let Some(scenes) = &mut scenes {
-                scenes.retain(|id| jobs.iter().any(|(j, _)| matches!(j, Work::Scene(job) if job.asset.id == id)));
-            }
+            drawn.retain(|k, _| jobs.iter().any(|(j, _)| &j.key == k));
         }
         let frame_start = Instant::now();
         let t = start.elapsed().as_secs_f32();
         for (job, px) in &jobs {
             let sig = job.signature();
-            let animated = job.animated(scenes.as_ref());
-            if !animated && drawn.get(job.key()) == Some(&sig) {
+            let animated = job.animated();
+            if !animated && drawn.get(&job.key) == Some(&sig) {
                 continue;
             }
-            match job {
-                Work::Shader(j) => {
-                    let at = if animated { t + crate::STILL_SECONDS } else { crate::STILL_SECONDS };
-                    match renderer.render(j.shader, &j.params, j.size, j.scale, at) {
-                        Ok(f) => px.set(f.width, f.height, f.rgba),
-                        Err(e) => eprintln!("[sheet] {e}"),
-                    }
-                }
-                Work::Scene(j) => {
-                    let at = if j.still { 0.0 } else { t };
-                    let clip = j.animation.filter(|_| !j.still).map_or(0.0, |start| start.elapsed().as_secs_f32());
-                    let renderer = scenes.get_or_insert_with(|| sheet_3d::Renderer::new(&gpu));
-                    match renderer.render_with_clip_time(&j.asset, j.size, j.scale, at, clip, j.source.as_ref()) {
-                        Ok(frame) => {
-                            let (w, h) = frame.size();
-                            px.set(w, h, frame.rgba());
-                        }
-                        Err(e) => eprintln!("[sheet] {e}"),
-                    }
-                }
+            let at = if animated { t + crate::STILL_SECONDS } else { crate::STILL_SECONDS };
+            match renderer.render(job.shader, &job.params, job.size, job.scale, at) {
+                Ok(f) => px.set(f.width, f.height, f.rgba),
+                Err(e) => eprintln!("[sheet] {e}"),
             }
-            drawn.insert(job.key().to_owned(), sig);
+            drawn.insert(job.key.clone(), sig);
         }
         if let Some(rest) = FRAME.checked_sub(frame_start.elapsed()) {
             std::thread::sleep(rest);

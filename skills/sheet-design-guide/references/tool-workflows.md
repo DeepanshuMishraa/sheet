@@ -44,7 +44,7 @@ applying an edit, re-read the affected nodes and check what changed.
 | `getWebDocument` | Document plus `revision`; the authored source of truth. Pass `rootId` (a pageId or frame id) to read one subtree and save tokens |
 | `getWebHTML` | Serialized DOM only; cheap for reviewing markup |
 | `getWebCSS` | Serialized stylesheets in cascade order |
-| `listAssets` | Design-owned or shared image and 3D assets (use as `/api/asset/<id>`) |
+| `listAssets` | Design-owned or shared image assets (use as `/api/asset/<id>`) |
 | `listPages` | Pages: `pageId`, name, size |
 | `listVersions` | Saved versions (commits) of Main, or of a branch with `draftId` |
 | `listComments` / `waitForComments` | Read open threads, filter by status, page, author or node, or wait briefly for an assignment matching this agent |
@@ -241,8 +241,8 @@ Limits to keep in mind:
 - It renders the default state. Hover, focus, and active states, and media or
   container rules that do not match the chosen `width`, are not visible; check
   them structurally in `getWebCSS`.
-- PNG and JPG include a native still of each drawn Paper shader and 3D
-  layer. HTML carries shader boxes and their fallback styles. JSON preserves
+- PNG and JPG include a native still of each drawn Paper shader. HTML
+  carries shader boxes and their fallback styles. JSON preserves
   the authored data.
 - `width` sets the capture viewport for responsive checks. A frame with
   fixed authored dimensions keeps them, so verify actual narrow frames or
@@ -270,7 +270,7 @@ Capture the edited frame again after correcting a visible issue.
 ## Export
 
 Choose the delivery format and test the output using
-[materials and exports](materials-and-exports.md#pick-an-export). The native
+[assets and exports](assets-and-exports.md#pick-an-export). The native
 inspector provides per-layer presets, SVG and PDF. MCP supports HTML, React
 or Tailwind, JSON, PNG, and JPG. Use native or browser
 [Play](prototypes.md#try-the-result) to test prototype behavior.

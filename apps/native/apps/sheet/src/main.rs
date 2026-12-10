@@ -1281,15 +1281,15 @@ fn scene_layers_light(s: &mut App) {
     s.theme_choice = ThemeChoice::Light;
 }
 
-/// The inspector's Motion and CSS sections for what an agent writes: a button styled with
-/// Tailwind motion utilities, pasted and selected. Writes to the database, so run it on a copy
+/// The inspector's Motion and CSS sections for what an agent writes: a button with class
+/// motion rules, pasted and selected. Writes to the database, so run it on a copy
 /// (`SHEET_DATA_DIR`), with a tall `--size`.
 fn scene_motion(s: &mut App) {
     scene_inspector(s);
-    let html = r#"<button class="transition duration-300 ease-out hover:scale-105 animate-pulse px-4 py-2 rounded-lg bg-blue-500 text-white">Try it</button>"#;
+    let html = r#"<style>@keyframes pulse{50%{opacity:.5}}.try{transition:transform 300ms ease-out;animation:pulse 2s ease-in-out infinite;padding:8px 16px;border-radius:8px;background:#3b82f6;color:#fff}.try:hover{transform:scale(1.05)}</style><button class="try">Try it</button>"#;
     s.with_editor(|e, db| {
         e.select(None);
-        e.paste_code(db, html, false);
+        e.paste_html(db, html);
         e.css_open = true;
     });
 }
@@ -1452,7 +1452,7 @@ fn main() {
 
 /// Remembers where each open design's camera was, so the next launch reopens there.
 fn save_cameras_on_quit(app: &mut App, _: &mut Tx) {
-    // A quit nobody asked for (see the Play report in ux-review.md) is easier to trace with its
+    // A quit nobody asked for (see the Play report in docs/ux-review.md) is easier to trace with its
     // reason and what was on screen in the log.
     let playing = app.editor().is_some_and(|e| e.prototype.is_some());
     eprintln!("sheet: quitting ({:?}){}", rune::quit_reason(), if playing { " while playing a prototype" } else { "" });
@@ -1521,9 +1521,6 @@ fn prototype_play_uses_live_css_and_restores_the_authored_document() {
     assert_eq!(ed.revision(), revision);
     assert_eq!(ed.doc, saved);
 }
-
-#[cfg(test)]
-mod glass_tests;
 
 #[cfg(test)]
 #[test]

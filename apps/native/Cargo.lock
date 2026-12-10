@@ -1265,15 +1265,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "glam"
-version = "0.34.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "627003914c6057c9c8f0832ee4f870b5a4f599d0cfa83f4072675114860cd0ff"
-dependencies = [
- "bytemuck",
-]
-
-[[package]]
 name = "glow"
 version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1283,42 +1274,6 @@ dependencies = [
  "slotmap",
  "wasm-bindgen",
  "web-sys",
-]
-
-[[package]]
-name = "gltf"
-version = "1.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3ce1918195723ce6ac74e80542c5a96a40c2b26162c1957a5cd70799b8cacf7"
-dependencies = [
- "byteorder",
- "gltf-json",
- "lazy_static",
- "serde_json",
-]
-
-[[package]]
-name = "gltf-derive"
-version = "1.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14070e711538afba5d6c807edb74bcb84e5dbb9211a3bf5dea0dfab5b24f4c51"
-dependencies = [
- "inflections",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "gltf-json"
-version = "1.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6176f9d60a7eab0a877e8e96548605dedbde9190a7ae1e80bbcc1c9af03ab14"
-dependencies = [
- "gltf-derive",
- "serde",
- "serde_derive",
- "serde_json",
 ]
 
 [[package]]
@@ -1681,12 +1636,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "inflections"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a257582fdcde896fd96463bf2d40eefea0580021c0712a0e2b028b60b47a837a"
-
-[[package]]
 name = "inout"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1830,12 +1779,6 @@ dependencies = [
  "polycool",
  "smallvec",
 ]
-
-[[package]]
-name = "lazy_static"
-version = "1.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "libc"
@@ -3805,7 +3748,6 @@ dependencies = [
  "rune-fx",
  "rune-kit",
  "serde_json",
- "sheet-3d",
  "sheet-css",
  "sheet-db",
  "sheet-figma",
@@ -3817,23 +3759,6 @@ dependencies = [
  "sheet-setup",
  "sheet-shaders",
  "ureq",
-]
-
-[[package]]
-name = "sheet-3d"
-version = "1.2.0"
-dependencies = [
- "base64",
- "bytemuck",
- "flate2",
- "glam",
- "gltf",
- "image",
- "rune",
- "serde",
- "serde_json",
- "sheet-model",
- "zstd",
 ]
 
 [[package]]
@@ -3903,9 +3828,7 @@ version = "1.2.0"
 dependencies = [
  "image",
  "rune",
- "rune-fx",
  "serde_json",
- "sheet-3d",
  "sheet-css",
  "sheet-db",
  "sheet-layout",
@@ -3924,7 +3847,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "sheet-3d",
  "sheet-css",
  "sheet-db",
  "sheet-icons",
@@ -3952,7 +3874,6 @@ dependencies = [
  "rune",
  "serde",
  "serde_json",
- "sheet-3d",
  "sheet-css",
  "sheet-model",
  "wgpu",

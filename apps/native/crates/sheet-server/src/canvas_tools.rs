@@ -63,22 +63,7 @@ fn instance_json(doc: &Document, id: &str) -> Value {
 
 impl Ctx<'_> {
     pub fn write_html(&self, args: &Value) -> Out {
-        self.write_markup(args, str_arg(args, "html")?, false)
-    }
-
-    /// writeCode: HTML, JSX or TSX (`language`, or told apart by the code itself).
-    pub fn write_code(&self, args: &Value) -> Out {
-        let code = str_arg(args, "code")?;
-        let jsx = match opt_str(args, "language").unwrap_or("auto") {
-            "html" => false,
-            "jsx" | "tsx" => true,
-            "auto" => sheet_model::jsx::looks_like_jsx(code),
-            other => return Err(ToolError(format!("`language` must be html, jsx, tsx or auto, not \"{other}\". Nothing was written."))),
-        };
-        self.write_markup(args, code, jsx)
-    }
-
-    fn write_markup(&self, args: &Value, html: &str, jsx: bool) -> Out {
+        let html = str_arg(args, "html")?;
         let design = str_arg(args, "designId")?;
         let draft = opt_str(args, "draftId");
         let (doc, read_at) = load(self.db, design, draft)?;
@@ -89,8 +74,8 @@ impl Ctx<'_> {
             (None, None, Some(page)) => return Err(ToolError(format!("`{page}` is not a page of this design; call listPages for page ids. Nothing was written."))),
             (None, None, None) => Target::Append { parent: None },
         };
-        let plan = if jsx { doc.import_jsx(html, target) } else { doc.import_html(html, target) }.map_err(ToolError)?;
-        let label = opt_str(args, "label").unwrap_or(if jsx { "Write code" } else { "Write HTML" });
+        let plan = doc.import_html(html, target).map_err(ToolError)?;
+        let label = opt_str(args, "label").unwrap_or("Write HTML");
         let (revision, changed) = apply_ops(self.db, design, draft, read_at, label, plan.operations, &self.agent.name)?;
         Ok(json!({
             "applied": true, "revision": revision, "rootIds": plan.roots,
@@ -315,7 +300,7 @@ impl Ctx<'_> {
 
     pub fn export_code(&self, args: &Value) -> Out {
         let design = str_arg(args, "designId")?;
-        let (mut doc, revision) = load(self.db, design, opt_str(args, "draftId"))?;
+        let (doc, revision) = load(self.db, design, opt_str(args, "draftId"))?;
         let styling = match opt_str(args, "format").unwrap_or("react") {
             "react" => Styling::Inline,
             "tailwind" => Styling::Tailwind,
@@ -331,9 +316,7 @@ impl Ctx<'_> {
             if !path.is_absolute() || !path.parent().is_some_and(std::path::Path::is_dir) {
                 return Err(ToolError(format!("`path` must be absolute, in a folder that exists, not \"{raw}\". Nothing was exported.")));
             }
-            let assets = sheet_render::web_assets::WebAssets::prepare(self.db, &mut doc)?;
             let code = doc.to_react(opt_str(args, "rootId"), styling, lang).map_err(ToolError)?;
-            assets.save(self.db, &path, &code)?;
             std::fs::write(&path, &code).map_err(|e| ToolError(format!("Could not write {} ({e}). The design is unchanged; pass a path you can write to.", path.display())))?;
             return Ok(json!({ "revision": revision, "path": path.display().to_string(), "bytes": code.len() }));
         }

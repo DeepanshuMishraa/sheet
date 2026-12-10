@@ -114,7 +114,7 @@ pub struct Paint<'a> {
     pub layout: &'a Layout,
     pub styled: &'a StyledTree,
     pub doc: &'a Document,
-    /// Pixels for shaders and 3D scenes, by node ID.
+    /// Pixels for shaders, by node ID.
     pub media: &'a dyn Media,
     pub images: &'a crate::Images,
     /// A subtree drawn separately by the editor during a drag.
@@ -616,19 +616,11 @@ impl Paint<'_> {
                 if (s.brightness - 1.0).abs() > 0.001 {
                     e = e.brightness(s.brightness);
                 }
-                if s.glass.is_none() && s.backdrop_blur > 0.0 {
+                if s.backdrop_blur > 0.0 {
                     e = e.backdrop_blur(s.backdrop_blur);
                 }
                 if clips {
                     e = e.clip_corners(radii);
-                }
-                if let Some(glass) = s.glass {
-                    let group = node.parent.filter(|&parent| {
-                        self.styled.nodes[parent].style.glass_group
-                            && !clips && s.opacity >= 0.999 && s.transforms.is_empty() && s.filter_blur == 0.0
-                            && !s.background_color.is_visible() && s.background_images.is_empty()
-                    });
-                    e = e.child(crate::glass::layer(glass, radii, group));
                 }
                 for (k, img) in s.background_images.iter().enumerate().rev() {
                     if let Some(layer) = background_layer(img, s, w, h, s.background_size.get(k), self.images) {

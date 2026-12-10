@@ -2,7 +2,7 @@
 //!
 //! The SVG keeps boxes, borders, radii, shadows, gradients, inline SVG, images and text as
 //! vector elements, with text broken into the lines Rune shapes, so the file opens in browsers
-//! and design tools. Live surfaces (shaders, 3D, glass) and blur filters have no SVG
+//! and design tools. Live surfaces (shaders) and blur filters have no SVG
 //! equivalent; they are drawn as their still frame or skipped, and [`VectorExport::notes`]
 //! says which.
 //!
@@ -180,9 +180,6 @@ impl Writer<'_> {
             if s.filter_blur > 0.0 || s.backdrop_blur > 0.0 || (s.brightness - 1.0).abs() > 0.001 {
                 self.notes.push("Blur and brightness filters were left out (SVG viewers draw them differently).".into());
             }
-            if s.glass.is_some() {
-                self.notes.push("Liquid Glass is drawn as its tint only; export PNG for the refraction.".into());
-            }
         }
         group.push('>');
         self.body.push_str(&group);
@@ -232,9 +229,6 @@ impl Writer<'_> {
         }
         if s.background_color.is_visible() {
             let _ = write!(self.body, r#"<path d="{shape}" fill="{}"/>"#, paint(s.background_color));
-        }
-        if let Some(glass) = s.glass && glass.tint.is_visible() {
-            let _ = write!(self.body, r#"<path d="{shape}" fill="{}"/>"#, paint(glass.tint));
         }
         for img in s.background_images.iter().rev() {
             match self.gradient(img, s, rect) {
@@ -349,9 +343,6 @@ impl Writer<'_> {
         }
         if self.scene.doc.element(id).is_some_and(|e| e.attributes.contains_key(sheet_shaders::NAME_ATTRIBUTE)) {
             self.notes.push("Shaders were left out; export PNG to see them.".into());
-        }
-        if sheet_3d::Asset::of(self.scene.doc.nodes.get(id)).is_some() {
-            self.notes.push("3D scenes were left out; export PNG to see them.".into());
         }
     }
 
@@ -577,7 +568,7 @@ mod tests {
     fn svg_stage_tint_and_implicit_stops_match_canvas_colours() {
         let doc = Document::empty("svg", "SVG", 1.0);
         let import = doc.import_html(
-            r#"<div style="width:100px;height:50px;background:linear-gradient(90deg,red 0%,green,blue 20%,white 100%)"></div><div style="width:100px;height:50px;--glass:regular;--glass-tint:#00ff00"></div>"#,
+            r#"<div style="width:100px;height:50px;background:linear-gradient(90deg,red 0%,green,blue 20%,white 100%)"></div><div style="width:100px;height:50px;background:#00ff00"></div>"#,
             sheet_model::html::Target::Append { parent: None },
         ).expect("layers");
         let mut operations = import.operations;

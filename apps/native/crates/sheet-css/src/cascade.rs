@@ -10,10 +10,6 @@ use crate::selector::{Element, Selector, Specificity, matches, parse_list};
 use crate::shorthand::expand;
 use crate::style::{ComputedStyle, compute};
 
-pub const SCENE_CAMERA_PROPERTIES: [&str; 4] = [
-    "--3d-orbit-x", "--3d-orbit-y", "--3d-distance", "--3d-fov",
-];
-
 /// What a styled box comes from.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {
@@ -633,31 +629,6 @@ impl StyledTree {
                         container_values[slot] = declared.get(key).cloned();
                     }
                     let mut style = compute(&declared, &parent_style, rem, env.viewport);
-                    if node.and_then(Node::as_element).is_some_and(|element| element.attributes.contains_key("data-3d")) {
-                        for (index, key) in SCENE_CAMERA_PROPERTIES.into_iter().enumerate() {
-                            let value = own_vars.get(key).and_then(|raw| substitute(raw, &own_vars, 0));
-                            style.scene_camera[index] = value.as_deref().and_then(|text| text.trim().parse::<f32>().ok()).filter(|v| v.is_finite());
-                            if let (Some(captured), Some(value)) = (&mut captured, value) {
-                                let important = decls.iter().rev().find(|(_, k, _)| *k == key)
-                                    .is_some_and(|((important, ..), _, _)| *important);
-                                captured.insert(key.to_owned(), if important { format!("{value} !important") } else { value });
-                            }
-                        }
-                    }
-                    if let Some(mode) = decls.iter().rev().find(|(_, k, _)| *k == "--glass")
-                        .and_then(|(_, _, value)| substitute(value, &own_vars, 0))
-                    {
-                        style.glass = crate::glass::Material::from_css(&mode, style.color, |key| {
-                            own_vars.get(key).and_then(|value| substitute(value, &own_vars, 0))
-                        });
-                        if shape.active[i] && let Some(glass) = &mut style.glass {
-                            glass.rim = (glass.rim + 0.2).min(1.0);
-                            glass.refraction = (glass.refraction * 1.2).min(1.0);
-                        }
-                    }
-                    style.glass_group = decls.iter().rev().find(|(_, k, _)| *k == "--glass-group")
-                        .and_then(|(_, _, value)| substitute(value, &own_vars, 0))
-                        .is_some_and(|value| value.trim() == "merge");
                     let container = node.and_then(|_| Container::from_declared(&declared));
                     let (source, attributes) = match node {
                         Some(Node::Element(e)) => {

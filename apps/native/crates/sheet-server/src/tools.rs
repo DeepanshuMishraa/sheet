@@ -479,12 +479,7 @@ impl Ctx<'_> {
                     Some(p) => Some(export_path(p)?),
                     None => None,
                 };
-                let (mut document, revision) = load(db, design, opt_str(args, "draftId"))?;
-                let assets = if target.is_some() && matches!(format, "html" | "jsx" | "tsx") {
-                    Some(sheet_render::web_assets::WebAssets::prepare(db, &mut document)?)
-                } else {
-                    None
-                };
+                let (document, revision) = load(db, design, opt_str(args, "draftId"))?;
                 let filename = format!("{}.{format}", slug(&document.name));
                 let (mime, bytes, size) = match format {
                     "html" if tailwind => ("text/html", document.to_tailwind_page().into_bytes(), None),
@@ -507,9 +502,6 @@ impl Ctx<'_> {
                     meta["height"] = json!(h);
                 }
                 if let Some(path) = target {
-                    if let Some(assets) = assets {
-                        assets.save(db, &path, std::str::from_utf8(&bytes)?)?;
-                    }
                     meta["bytes"] = json!(bytes.len());
                     std::fs::write(&path, &bytes).map_err(|e| ToolError(format!("Could not write the export to {} ({e}). The design is unchanged; pass a path in a folder you can write to.", path.display())))?;
                     meta["path"] = json!(path.display().to_string());
@@ -733,8 +725,6 @@ impl Ctx<'_> {
                 let (revision, changed) = apply_ops(db, design, draft, read_at, "Style icon", vec![op], &self.agent.name)?;
                 Ok(json!({ "applied": true, "revision": revision, "changedNodeIds": changed }))
             }
-            "insertGlass" | "styleGlass" | "upload3dAsset" | "insertModel" | "insertSplat" | "style3d" =>
-                crate::surface_tools::run(self, name, args),
             "listShaders" => Ok(Value::Array(
                 sheet_shaders::all().iter().map(|s| json!({ "name": s.name, "label": s.label, "description": s.description, "params": s.param_specs_json() })).collect(),
             )),
@@ -754,7 +744,6 @@ impl Ctx<'_> {
                 Ok(json!({ "applied": true, "revision": revision, "changedNodeIds": changed }))
             }
             "writeHtml" => self.write_html(args),
-            "writeCode" => self.write_code(args),
             "getSelection" => self.get_selection(args),
             "getTreeSummary" => self.get_tree_summary(args),
             "getComputedStyles" => self.get_computed_styles(args),
@@ -833,7 +822,7 @@ pub fn touched_nodes(name: &str, args: &Value) -> Vec<String> {
                 out.push(id.to_owned());
             }
         }
-    } else if name == "writeHtml" || name == "writeCode" {
+    } else if name == "writeHtml" {
         out.extend(["replaceId", "parentId"].iter().filter_map(|k| args.get(*k).and_then(Value::as_str).map(str::to_owned)));
     } else if let Some(id) = args.get("nodeId").and_then(Value::as_str) {
         out.push(id.to_owned());

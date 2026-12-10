@@ -12,7 +12,7 @@ tools require one of several optional fields at runtime. For instance,
 
 For payloads that the advertised schema describes as generic objects, read
 [transactions](web-schema.md), [prototype interactions](prototypes.md),
-[materials](materials-and-exports.md), or [comment anchors and markup](tool-workflows.md#review-comments).
+[assets](assets-and-exports.md), or [comment anchors and markup](tool-workflows.md#review-comments).
 
 ## Read and orient
 
@@ -34,7 +34,6 @@ For payloads that the advertised schema describes as generic objects, read
 |---|---|---|
 | `applyWebTransaction` | `designId`, `expectedRevision`, `transaction` | `draftId`, `dryRun`, `verbose` |
 | `writeHtml` | `designId`, `html` | `draftId`, `parentId`, `pageId`, `replaceId`, `label` |
-| `writeCode` | `designId`, `code` | `draftId`, `language`, `parentId`, `pageId`, `replaceId`, `label` |
 | `setText` | `designId`, `nodeId`, `text` | `draftId` |
 | `setInteractions` | `designId`, `nodeId`, `interactions` | `draftId`, `expectedRevision` |
 | `listVariables` | `designId` | `draftId` |
@@ -63,7 +62,7 @@ For payloads that the advertised schema describes as generic objects, read
 | `closeBranch` | `designId`, `draftId`, `confirmed` | — |
 | `finishWork` | `designId` | — |
 
-## Canvas materials and assets
+## Shaders and assets
 
 | Tool | Required arguments | Optional arguments |
 |---|---|---|
@@ -75,12 +74,6 @@ For payloads that the advertised schema describes as generic objects, read
 | `insertShader` | `designId`, `shader` | `draftId`, `parentId`, `pageId`, `width`, `height`, `left`, `top`, `params` |
 | `styleShader` | `designId`, `nodeId` | `draftId`, `width`, `height`, `params` |
 | `listAssets` | — | `designId` |
-| `upload3dAsset` | `name`, `data` | `designId` |
-| `insertModel` | `designId`, `assetId` | `draftId`, `pageId`, `parentId`, `top`, `left`, `width`, `height`, `params` |
-| `insertSplat` | `designId`, `assetId` | `draftId`, `pageId`, `parentId`, `top`, `left`, `width`, `height`, `params` |
-| `style3d` | `designId`, `nodeId`, `params` | `draftId` |
-| `insertGlass` | `designId` | `draftId`, `pageId`, `parentId`, `top`, `left`, `width`, `height`, `params`, `preset`, `shape` |
-| `styleGlass` | `designId`, `nodeId` | `draftId`, `params`, `preset`, `shape` |
 
 ## Review and delivery
 

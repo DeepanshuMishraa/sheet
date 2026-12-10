@@ -397,14 +397,8 @@ impl Playback {
     }
 
     /// Resolves the selected layer's authored and hover styles into playable tracks.
-    pub fn new_in(doc: &Document, id: &str, mut rest: BTreeMap<String, String>, mut hover: BTreeMap<String, String>, start: f64, viewport: (f32, f32)) -> Result<Playback, Silent> {
+    pub fn new_in(doc: &Document, id: &str, rest: BTreeMap<String, String>, hover: BTreeMap<String, String>, start: f64, viewport: (f32, f32)) -> Result<Playback, Silent> {
         use crate::motion::priority;
-        if let Some(asset) = sheet_3d::Asset::of(doc.nodes.get(id)) {
-            for (key, value) in sheet_css::cascade::SCENE_CAMERA_PROPERTIES.into_iter().zip(asset.params.camera.values()) {
-                rest.entry(key.into()).or_insert_with(|| value.to_string());
-                hover.entry(key.into()).or_insert_with(|| value.to_string());
-            }
-        }
         let mut silent = Silent::NoMotion;
         let animations: Vec<_> = Motion::Animation.effective_layers(&rest).into_iter().filter_map(|layer| {
             let timing = Timing::of(Motion::Animation, &layer);
@@ -745,7 +739,7 @@ mod tests {
     #[test]
     fn tailwind_longhands_and_important_hover_rules_play_like_the_shorthand() {
         let doc = Document::empty("d", "D", 0.0);
-        // `transition duration-300 ease-linear hover:scale-105`, as the Tailwind import writes it.
+        // `transition duration-300 ease-linear hover:scale-105`, as Tailwind classes compute.
         let rest = BTreeMap::from([
             ("transition-property".to_owned(), "color, opacity, transform".to_owned()),
             ("transition-duration".to_owned(), "300ms".to_owned()),

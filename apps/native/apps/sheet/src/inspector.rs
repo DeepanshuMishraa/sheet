@@ -892,9 +892,6 @@ fn selection(t: &Theme, ed: &Editor, id: String) -> El {
     } else {
         body = body.child(fill(t, ed, text));
     }
-    if !text && !svg {
-        body = body.child(liquid_glass(t, ed, &id));
-    }
     if text {
         body = body.child(type_section(t, ed));
     }
@@ -902,11 +899,6 @@ fn selection(t: &Theme, ed: &Editor, id: String) -> El {
         body = body.child(border(t, ed));
     }
     body = body.child(shadow(t, ed, text, svg)).child(effects(t, ed));
-    if !text && !svg {
-        if let Some(asset) = sheet_3d::Asset::of(ed.doc.nodes.get(&id)) {
-            body = body.child(scene_inspector(t, &id, asset));
-        }
-    }
     body = body.child(motion(t, ed)).child(export_section(t, ed, &id)).child(css(t, ed));
     body
 }
@@ -1449,129 +1441,6 @@ fn effects(t: &Theme, ed: &Editor) -> El {
         rows = rows.child(el().key(format!("effects/{}/row", fx.key)).w_full().child(s));
     }
     section(t, "Effects", active, None, Some(rows))
-}
-
-fn liquid_glass(t: &Theme, ed: &Editor, id: &str) -> El {
-    let material = ed.styled.by_id.get(id).and_then(|&i| ed.styled.nodes[i].style.glass);
-    let mut swatches = row().w_full().flex_wrap().gap(6.0);
-    for &(key, name) in sheet_model::glass::PRESETS {
-        let Some(css) = sheet_model::glass::preset(key) else { continue };
-        // Each swatch is the real material over a small striped backdrop, so frost, tint and
-        // refraction read before the preset is applied.
-        let mut tile = el().size(68.0, 40.0).radius(8.0).clip_rounded(8.0).fill(t.well).border(1.0, t.edge);
-        for (i, color) in [t.accent, t.destructive, t.success, t.ink].into_iter().enumerate() {
-            tile = tile.child(el().absolute(6.0 + i as f32 * 15.0, 0.0).size(7.0, 40.0).fill(color.alpha(0.85)));
-        }
-        if let Some(glass) = sheet_css::glass::Material::from_properties(&css) {
-            tile = tile.child(el().absolute(12.0, 8.0).size(44.0, 24.0).child(sheet_render::glass::preview(glass, 7.0)));
-        }
-        let applied = material.is_some_and(|m| Some(m) == sheet_css::glass::Material::from_properties(&css));
-        swatches = swatches.child(col().key(format!("glass/preset/{key}")).padding(3.0).gap(3.0).items_center().radius(10.0)
-            .fill(if applied { t.hover } else { Color::TRANSPARENT })
-            .hover(t.hover).focusable(true).felt().press_scale(mo::PRESS).label(format!("{name} glass"))
-            .child(tile)
-            .child(label(name, ty::XS, if applied { t.ink } else { t.muted_fg }))
-            // Pressing the applied preset again removes the glass.
-            .on_press(move |s: &mut App| {
-                let (styles, title) = if applied {
-                    let mut styles: BTreeMap<_, _> = css.keys().map(|k| (k.clone(), None)).collect();
-                    styles.insert("--glass".into(), Some("none".into()));
-                    (styles, "Remove Liquid Glass")
-                } else {
-                    (css.clone().into_iter().map(|(k, v)| (k, Some(v))).collect(), "Liquid Glass")
-                };
-                s.with_editor(|e, db| e.set_styles(db, styles, title));
-            }));
-    }
-    let mut body = col().gap(8.0).w_full().child(swatches);
-    if let Some(glass) = material {
-        for (property, title, value, max, unit) in [
-            ("--glass-frost", "Frost", glass.frost, 1.0, ""),
-            ("--glass-refraction", "Refraction", glass.refraction, 1.0, ""),
-            ("--glass-depth", "Depth", glass.depth, 80.0, "px"),
-            ("--glass-rim", "Rim", glass.rim, 1.0, ""),
-            ("--glass-shadow", "Shadow", glass.shadow, 1.0, ""),
-        ] {
-            let value_text = if unit.is_empty() { format!("{:.0}%", value * 100.0) } else { format!("{value:.0}px") };
-            body = body.child(slider(t, property, title, value_text, value / max, move |s: &mut App, v, phase, _| {
-                s.with_editor(|e, db| match phase {
-                    Slide::Moving => e.preview_styles(BTreeMap::from([(property.into(), Some(format!("{:.2}{unit}", v * max)))])),
-                    Slide::Done { cancelled } => e.end_style_preview(db, cancelled, "Liquid Glass"),
-                });
-            }));
-        }
-        let tint = glass.tint;
-        body = body.child(slider(t, "glass/tint", "Tint opacity", format!("{:.0}%", tint.a * 100.0), tint.a,
-            move |s: &mut App, v, phase, _| {
-                s.with_editor(|e, db| match phase {
-                    Slide::Moving => e.preview_styles(BTreeMap::from([("--glass-tint".into(), Some(tint.with_alpha(v).to_hex()))])),
-                    Slide::Done { cancelled } => e.end_style_preview(db, cancelled, "Liquid Glass tint"),
-                });
-            }));
-        let radius = ed.style("border-radius").unwrap_or("0").trim_end_matches("px").parse::<f32>().unwrap_or_default();
-        let snippet = glass.swiftui(radius, radius >= 999.0);
-        body = body.child(ghost(t, "glass/copy-swiftui", "Copy SwiftUI").on_press(move |_: &mut App, tx: &mut Tx| {
-            tx.copy_rich(rune::ClipboardContent::new(snippet.clone()));
-        }));
-    }
-    section(t, "Liquid Glass", true, None, Some(body))
-}
-
-fn scene_inspector(t: &Theme, id: &str, asset: sheet_3d::Asset) -> El {
-    use sheet_3d::Params;
-    let camera = asset.params.camera;
-    let id = id.to_owned();
-    let mut body = col().gap(8.0).w_full();
-    type Set = fn(&mut Params, f32);
-    for (key, title, current, min, max, suffix, set) in [
-        ("azimuth", "Azimuth", camera.orbit[0], -180.0, 180.0, "°", (|p: &mut Params, v| p.camera.orbit[0] = v) as Set),
-        ("elevation", "Elevation", camera.orbit[1], -89.0, 89.0, "°", (|p: &mut Params, v| p.camera.orbit[1] = v) as Set),
-        ("distance", "Distance", camera.distance, 0.3, 12.0, "", (|p: &mut Params, v| p.camera.distance = v) as Set),
-        ("field-of-view", "Field of view", camera.fov, 10.0, 110.0, "°", (|p: &mut Params, v| p.camera.fov = v) as Set),
-        ("rotate", "Auto-rotate", asset.params.autorotate, -0.5, 0.5, " r/s", (|p: &mut Params, v| p.autorotate = v) as Set),
-    ] {
-        let id = id.clone();
-        body = body.child(slider(t, &format!("scene/{key}"), title, format!("{current:.1}{suffix}"), (current - min) / (max - min),
-            move |s: &mut App, v, phase, _| {
-                if let Slide::Done { cancelled: false } = phase {
-                    s.with_editor(|e, db| e.edit_scene(db, &id, |p| set(p, min + v * (max - min))));
-                }
-            }));
-    }
-    if asset.kind == sheet_3d::Kind::Model {
-        use sheet_3d::Light;
-        let current = asset.params.light;
-        let choices = [("studio", "Studio", Light::Studio), ("soft", "Soft", Light::Soft), ("dramatic", "Dramatic", Light::Dramatic)];
-        let title = choices.iter().find(|(_, _, light)| *light == current).map_or("Studio", |(_, title, _)| *title);
-        body = body.child(dropdown(t, "scene/light", title.into(), "3D lighting", move |s| {
-            let node = id.clone();
-            let mut menu = Menu::new("scene/light", move |s, key, _| {
-                if let Some((_, _, light)) = choices.iter().find(|(id, _, _)| *id == key) {
-                    s.with_editor(|e, db| e.edit_scene(db, &node, |p| p.light = *light));
-                }
-            });
-            for (key, label, light) in choices {
-                menu = menu.item(Item::new(key, label).checked(light == current));
-            }
-            s.open_menu(menu);
-        }));
-    } else {
-        let degree = asset.params.sh_degree;
-        let choices = ["Base color", "Degree 1", "Degree 2", "Degree 3"];
-        body = body.child(dropdown(t, "scene/harmonics", choices[usize::from(degree)].into(), "View-dependent color", move |s| {
-            let node = id.clone();
-            let mut menu = Menu::new("scene/harmonics", move |s, key, _| {
-                if let Ok(value) = key.parse() {
-                    s.with_editor(|e, db| e.edit_scene(db, &node, |p| p.sh_degree = value));
-                }
-            });
-            for (value, title) in choices.into_iter().enumerate() {
-                menu = menu.item(Item::new(value.to_string(), title).checked(value == usize::from(degree)));
-            }
-            s.open_menu(menu);
-        }));
-    }
-    section(t, "3D scene", true, None, Some(body))
 }
 
 #[derive(Clone)]

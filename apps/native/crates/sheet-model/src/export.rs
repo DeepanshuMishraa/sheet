@@ -3,8 +3,6 @@
 use crate::{Condition, Document, Namespace, Node, StyleSheet};
 use crate::interactions;
 
-pub const SCENE_RUNTIME: &str = include_str!("scene_export.js");
-
 fn escape_text(s: &str, out: &mut String) {
     for c in s.chars() {
         match c {
@@ -56,7 +54,7 @@ impl Document {
                 // Tailwind: styles as utilities beside the classes kept for variants.
                 if tailwind {
                     attributes.remove(crate::tailwind::MARK);
-                    let tw = crate::tailwind::classes(&crate::glass::web_styles(&e.styles));
+                    let tw = crate::tailwind::classes(&e.styles);
                     let class = [attributes.remove("class").unwrap_or_default(), tw].into_iter().filter(|c| !c.is_empty()).collect::<Vec<_>>().join(" ");
                     if !class.is_empty() {
                         attributes.insert("class".into(), class);
@@ -74,7 +72,7 @@ impl Document {
                 }
                 if !tailwind && !e.styles.is_empty() {
                     out.push_str(" style=\"");
-                    escape_attr(&declarations(&crate::glass::web_styles(&e.styles)), out);
+                    escape_attr(&declarations(&e.styles), out);
                     out.push('"');
                 }
                 out.push('>');
@@ -128,25 +126,21 @@ impl Document {
 
     /// Every stylesheet in cascade order; rules sharing conditions share one at-rule block.
     pub fn to_css(&self) -> String {
-        self.ordered_stylesheets().into_iter().map(|sheet| sheet_css(sheet, false)).collect()
+        self.ordered_stylesheets().into_iter().map(sheet_css).collect()
     }
 
     /// Every stylesheet but Sheet's Tailwind ones, which real Tailwind replaces.
     pub fn css_without_tailwind(&self) -> String {
-        self.stylesheet_css(false, true)
+        self.browser_css(true)
     }
 
     pub(crate) fn browser_css(&self, tailwind: bool) -> String {
-        self.stylesheet_css(true, tailwind)
-    }
-
-    fn stylesheet_css(&self, browser: bool, tailwind: bool) -> String {
         self.ordered_stylesheets().into_iter().filter(|s| !tailwind || s.name != crate::tailwind::BASE_STYLESHEET).map(|sheet| {
             if !tailwind || sheet.name != crate::tailwind::STYLESHEET {
-                return sheet_css(sheet, browser);
+                return sheet_css(sheet);
             }
             let rules: Vec<_> = sheet.ordered_rules().into_iter().filter(|r| r.conditions.iter().any(|c| matches!(c, Condition::Keyframes { .. }))).collect();
-            rule_css(&rules, browser)
+            rule_css(&rules)
         }).collect()
     }
 
@@ -165,23 +159,17 @@ impl Document {
         self.nodes.values().any(|node| node.as_element().is_some_and(|e| e.attributes.contains_key(interactions::ATTRIBUTE)))
     }
 
-    pub(crate) fn has_glass(&self) -> bool {
-        self.nodes.values().any(|node| node.as_element().is_some_and(|e| e.styles.contains_key("--glass")))
-            || self.stylesheets.values().any(|sheet| sheet.rules.values().any(|r| r.declarations.contains_key("--glass")))
-    }
-
     fn page(&self, tailwind: bool) -> String {
         self.html_page(tailwind, None)
     }
 
     /// An isolated browser preview supplies a nonce for its generated script.
-    pub fn preview_page(&self, nonce: &str, react_script: Option<&str>) -> String {
-        self.html_page(false, Some((nonce, react_script)))
+    pub fn preview_page(&self, nonce: &str) -> String {
+        self.html_page(false, Some(nonce))
     }
 
-    fn html_page(&self, tailwind: bool, preview: Option<(&str, Option<&str>)>) -> String {
-        let nonce = preview.map(|(nonce, _)| nonce);
-        let react = preview.and_then(|(_, react)| react);
+    /// `nonce` marks an isolated browser preview's generated script.
+    fn html_page(&self, tailwind: bool, nonce: Option<&str>) -> String {
         let mut page = String::from("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>");
         escape_text(&self.name, &mut page);
         page.push_str("</title>");
@@ -212,24 +200,11 @@ impl Document {
                 page.push_str(&css);
             }
         }
-        if self.has_glass() {
-            page.push_str(crate::glass::WEB_RULE);
-        }
         page.push_str("</style></head><body>");
         let index = self.index();
         let play_ids = self.has_interactions() || nonce.is_some();
-        if react.is_some() {
-            page.push_str("<div id=\"sheet-react-preview\" style=\"display:contents\">");
-        }
         for root in self.ordered_roots() {
             self.write_node(&index, &root, &mut page, false, tailwind, play_ids);
-        }
-        if let Some(src) = react {
-            page.push_str("</div><script src=\"");
-            escape_attr(src, &mut page);
-            page.push_str("\" nonce=\"");
-            escape_attr(nonce.unwrap_or_default(), &mut page);
-            page.push_str("\"></script>");
         }
         if play_ids {
             page.push_str("<script");
@@ -241,29 +216,6 @@ impl Document {
             page.push('>');
             page.push_str(interactions::RUNTIME);
             page.push_str("mountSheetPrototype();");
-            page.push_str("</script>");
-        }
-        if self.has_glass() {
-            page.push_str("<script");
-            if let Some(nonce) = nonce {
-                page.push_str(" nonce=\"");
-                escape_attr(nonce, &mut page);
-                page.push('"');
-            }
-            page.push('>');
-            page.push_str(crate::glass::WEB_RUNTIME);
-            page.push_str("requestAnimationFrame(() => mountSheetGlass());</script>");
-        }
-        if nonce.is_none() && self.nodes.values().any(|node| node.as_element().is_some_and(|e| e.attributes.contains_key("data-3d"))) {
-            page.push_str(concat!(
-                "<script type=\"importmap\">{\"imports\":{",
-                "\"three\":\"https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js\",",
-                "\"@google/model-viewer\":\"https://cdn.jsdelivr.net/npm/@google/model-viewer@4.1.0/dist/model-viewer.min.js\",",
-                "\"@sparkjsdev/spark\":\"https://cdn.jsdelivr.net/npm/@sparkjsdev/spark@2.4.0/dist/spark.module.js\"",
-                "}}</script><script type=\"module\">",
-            ));
-            page.push_str(SCENE_RUNTIME);
-            page.push_str("mountSheetScenes();");
             page.push_str("</script>");
         }
         page.push_str("</body></html>");
@@ -280,11 +232,11 @@ fn prelude(c: &Condition) -> String {
     }
 }
 
-fn sheet_css(sheet: &StyleSheet, browser: bool) -> String {
-    rule_css(&sheet.ordered_rules(), browser)
+fn sheet_css(sheet: &StyleSheet) -> String {
+    rule_css(&sheet.ordered_rules())
 }
 
-fn rule_css(rules: &[&crate::StyleRule], browser: bool) -> String {
+fn rule_css(rules: &[&crate::StyleRule]) -> String {
     let mut out = String::new();
     let mut i = 0;
     while i < rules.len() {
@@ -293,7 +245,7 @@ fn rule_css(rules: &[&crate::StyleRule], browser: bool) -> String {
         let mut inner = String::new();
         while j < rules.len() && &rules[j].conditions == conditions {
             let styles = &rules[j].declarations;
-            let css = if browser { declarations(&crate::glass::web_styles(styles)) } else { declarations(styles) };
+            let css = declarations(styles);
             inner.push_str(&format!("{}{{{css}}}", rules[j].selector));
             j += 1;
         }

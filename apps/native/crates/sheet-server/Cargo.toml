@@ -5,7 +5,6 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
-sheet-3d.workspace = true
 sheet-model = { workspace = true }
 sheet-db = { workspace = true }
 sheet-icons = { workspace = true }

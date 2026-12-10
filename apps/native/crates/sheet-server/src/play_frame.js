@@ -1,7 +1,7 @@
 const frameAttribute = "data-sheet-play-frame";
 const nodeAttribute = "data-sheet-play-id";
 const hotspotsAttribute = "data-sheet-play-hotspots";
-const hotspotSelector = "a[href],button,input,textarea,select,summary,[data-sheet-play-hit],[data-sheet-play-orbit]";
+const hotspotSelector = "a[href],button,input,textarea,select,summary,[data-sheet-play-hit]";
 let showHotspots = false, flash, trail = [];
 
 function post(data) {
@@ -49,50 +49,7 @@ window.addEventListener("message", event => {
   }
 });
 
-function orbitOnDrag(host, defaultOrbit, repaint) {
-  const css = getComputedStyle(host);
-  let orbit = defaultOrbit.split(",").map(Number);
-  for (const [index, name] of ["--3d-orbit-x", "--3d-orbit-y"].entries()) {
-    const value = parseFloat(css.getPropertyValue(name));
-    if (Number.isFinite(value)) orbit[index] = value;
-  }
-  if (!orbit.every(Number.isFinite)) return;
-  let drag, suppressClick = false;
-  host.addEventListener("click", event => {
-    if (suppressClick) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      suppressClick = false;
-    }
-  }, { capture: true });
-  host.style.cursor = "grab";
-  host.addEventListener("pointerdown", event => {
-    if (!event.isPrimary || event.button !== 0) return;
-    suppressClick = false;
-    drag = { id: event.pointerId, x: event.clientX, y: event.clientY };
-    host.setPointerCapture(event.pointerId);
-    host.style.cursor = "grabbing";
-  });
-  host.addEventListener("pointercancel", () => {
-    drag = undefined;
-    host.style.cursor = "grab";
-  });
-  host.addEventListener("pointerup", event => {
-    if (drag?.id !== event.pointerId) return;
-    const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
-    drag = undefined;
-    host.style.cursor = "grab";
-    if (Math.hypot(dx, dy) <= 5) return;
-    suppressClick = true;
-    orbit = [
-      ((orbit[0] - dx * .35) % 360 + 540) % 360 - 180,
-      Math.min(89, Math.max(-89, orbit[1] - dy * .35)),
-    ];
-    repaint(orbit);
-  });
-}
-
-// Scene and shader stills load once the layer becomes visible, including after navigation.
+// Shader stills load once the layer becomes visible, including after navigation.
 const observer = new IntersectionObserver(entries => {
   for (const entry of entries) {
     if (!entry.isIntersecting) continue;
@@ -105,18 +62,12 @@ const observer = new IntersectionObserver(entries => {
     image.className = "sheet-play-still";
     image.alt = host.getAttribute("aria-label") || host.getAttribute("data-name") || "";
     image.draggable = false;
-    let retries = 0, source = path;
+    let retries = 0;
     image.addEventListener("error", () => {
-      if (++retries <= 2) setTimeout(() => { image.src = source + "&retry=" + retries; }, retries * 350);
+      if (++retries <= 2) setTimeout(() => { image.src = path + "&retry=" + retries; }, retries * 350);
     });
     host.prepend(image);
-    image.src = source;
-    const orbit = host.getAttribute("data-sheet-play-orbit");
-    if (orbit) orbitOnDrag(host, orbit, ([yaw, pitch]) => {
-      retries = 0;
-      source = path + "&yaw=" + yaw.toFixed(2) + "&pitch=" + pitch.toFixed(2);
-      image.src = source;
-    });
+    image.src = path;
   }
 });
 for (const node of document.querySelectorAll("[data-sheet-play-still]")) observer.observe(node);

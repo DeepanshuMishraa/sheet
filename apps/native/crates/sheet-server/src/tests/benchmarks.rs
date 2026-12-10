@@ -243,13 +243,10 @@ fn play_and_mcp_latency() {
 
     let mut shell = Metric::new("Play shell HTTP", samples);
     let mut html = Metric::new("HTML frame HTTP", samples);
-    let mut react = Metric::new("React frame HTTP", samples);
     let mut write = Metric::new("MCP write acknowledgment", samples);
     let mut event = Metric::new("MCP write to SSE event", samples);
     let mut updated = Metric::new("MCP write to updated HTML", samples);
     let html_frame = format!("{path}/frame");
-    let react_frame = format!("{path}/frame/react");
-    assert!(get(addr, &format!("{path}/react-runtime.js")).len() > 10_000);
 
     for sample in 0..(samples + WARMUP) {
         let started = Instant::now();
@@ -261,11 +258,6 @@ fn play_and_mcp_latency() {
         let html_body = get(addr, &html_frame);
         let html_latency = started.elapsed();
         assert!(html_body.contains(MARKER));
-
-        let started = Instant::now();
-        let react_body = get(addr, &react_frame);
-        let react_latency = started.elapsed();
-        assert!(react_body.contains("sheet-react-preview"));
 
         let text = format!("{MARKER} revision {sample}");
         let args = json!({
@@ -296,7 +288,6 @@ fn play_and_mcp_latency() {
             for (metric, latency) in [
                 (&mut shell, shell_latency),
                 (&mut html, html_latency),
-                (&mut react, react_latency),
                 (&mut write, write_latency),
                 (&mut event, event_latency),
                 (&mut updated, updated_latency),
@@ -313,7 +304,7 @@ fn play_and_mcp_latency() {
         "{:<30} {:>8} {:>8} {:>8}",
         "Request", "p50 ms", "p95 ms", "max ms"
     );
-    for metric in [shell, html, react, write, event, updated] {
+    for metric in [shell, html, write, event, updated] {
         metric.report();
     }
 }

@@ -843,13 +843,9 @@ fn toolbar(t: &Theme, ed: &Editor) -> El {
         .child(el().w(4.0))
         .child(tool(t, "tool/insert", "plus", false).help("Insert").on_press(|s: &mut App| {
             s.open_menu(Menu::new("tool/insert", |s, id, tx| match id {
-                "image" | "model" | "splat" => {
-                    let (title, extensions): (&str, &[&str]) = match id {
-                        "image" => ("Upload image", &["png", "jpg", "jpeg", "gif", "webp"]),
-                        "model" => ("Insert 3D model", &["glb", "gltf"]),
-                        _ => ("Insert Gaussian splat", &["ply", "splat", "spz"]),
-                    };
-                    tx.open_files(rune::FileDialogOptions { title: title.into(), ..Default::default() }.filter(title, extensions),
+                "image" => {
+                    let title = "Upload image";
+                    tx.open_files(rune::FileDialogOptions { title: title.into(), ..Default::default() }.filter(title, &["png", "jpg", "jpeg", "gif", "webp"]),
                         |s: &mut App, result, _| match result {
                             Ok(Some(paths)) => s.with_editor(|e, db| {
                                 e.upload_assets(db, &paths);
@@ -863,14 +859,10 @@ fn toolbar(t: &Theme, ed: &Editor) -> El {
                             }
                         });
                 }
-                "glass" => s.with_editor(|e, db| e.add_glass(db)),
                 "shader" => s.with_editor(|e, _| e.set_left(LeftTab::Shaders)),
                 "icon" => s.with_editor(|e, _| e.set_left(LeftTab::Icons)),
                 _ => {}
             })
-            .item(Item::new("model", "3D model…"))
-            .item(Item::new("splat", "Gaussian splat…"))
-            .item(Item::new("glass", "Liquid Glass"))
             .item(Item::new("shader", "Shader"))
             .item(Item::new("image", "Image…"))
             .item(Item::new("icon", "Icon")));
@@ -1120,7 +1112,7 @@ fn icons(t: &Theme, ed: &Editor) -> El {
 /// The Assets tab: upload files or insert a file already in the library.
 fn assets(t: &Theme, ed: &Editor) -> El {
     let upload = primary(t, "assets/upload", "Upload assets").on_press(|_: &mut App, tx: &mut rune::Tx| {
-        let options = rune::FileDialogOptions { title: "Upload assets".into(), ..Default::default() }.filter("Images and 3D", &["png", "jpg", "jpeg", "gif", "webp", "glb", "gltf", "ply", "splat", "spz"]);
+        let options = rune::FileDialogOptions { title: "Upload assets".into(), ..Default::default() }.filter("Images", &["png", "jpg", "jpeg", "gif", "webp"]);
         tx.open_files(options, |s: &mut App, result, _| match result {
             Ok(Some(paths)) => s.with_editor(|e, db| e.upload_assets(db, &paths)),
             Ok(None) => {}
@@ -1135,10 +1127,7 @@ fn assets(t: &Theme, ed: &Editor) -> El {
     let mut grid = row().w_full().flex_wrap().gap(8.0).px(12.0).pb(12.0);
     for a in &ed.assets {
         let mut tile = el().size(w, h).radius(8.0).clip_rounded(8.0).fill(t.well);
-        if let Some(kind) = sheet_3d::Kind::from_media(&a.media_type) {
-            let name = if kind == sheet_3d::Kind::Model { "3D model" } else { "Gaussian splat" };
-            tile = tile.items_center().justify_center().child(label(name, ty::XS, t.muted_fg));
-        } else if let Some((px, _)) = ed.images.get(&a.src()) {
+        if let Some((px, _)) = ed.images.get(&a.src()) {
             tile = tile.child(el().size(w, h).pixels_fit(&px, rune::SurfaceFit::Fit));
         }
         let (item, del) = (a.clone(), a.id.clone());
@@ -1151,7 +1140,7 @@ fn assets(t: &Theme, ed: &Editor) -> El {
         );
     }
     if ed.assets.is_empty() {
-        grid = grid.child(label("Upload an image, 3D model, or Gaussian splat.", ty::XS, t.muted_fg).wrap().w_full());
+        grid = grid.child(label("Upload an image.", ty::XS, t.muted_fg).wrap().w_full());
     }
     col().w_full().grow(1.0).min_h(0.0)
         .child(col().w_full().px(12.0).py(10.0).child(upload))
@@ -1598,18 +1587,18 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
         .on_drop_files(|s: &mut App, files, _tx| {
             let ext = |p: &std::path::PathBuf| p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
             let (figma, other): (Vec<_>, Vec<_>) = files.iter().cloned().partition(|p| ext(p) == "fig");
-            let (code, images): (Vec<_>, Vec<_>) = other.into_iter().partition(|p| matches!(ext(p).as_str(), "html" | "htm" | "jsx" | "tsx"));
+            let (code, images): (Vec<_>, Vec<_>) = other.into_iter().partition(|p| matches!(ext(p).as_str(), "html" | "htm"));
             s.with_editor(|e, db| {
                 if !images.is_empty() {
                     e.upload_assets(db, &images);
                 }
                 if !code.is_empty() {
-                    e.open_code(db, &code);
+                    e.open_html(db, &code);
                 }
             });
             s.open_figma_files(figma);
         })
-        .accepts_extensions(&["fig", "html", "htm", "jsx", "tsx", "png", "jpg", "jpeg", "gif", "webp", "glb", "gltf", "ply", "splat", "spz"])
+        .accepts_extensions(&["fig", "html", "htm", "png", "jpg", "jpeg", "gif", "webp"])
         .on_drop_text(|s: &mut App, text, tx| {
             if sheet_figma::is_clipboard(text) {
                 s.paste_figma(text.to_owned());

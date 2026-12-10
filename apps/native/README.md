@@ -24,7 +24,7 @@ target/debug/sheet --script drag.json --scene editor --snap after.png --at 2
 
 `SHEET_DATA_DIR` points the app and server at another database folder (use a copy when
 scripting edits). Headless runs never start the server. Add `--realtime` when a snapshot
-should show live shaders or 3D scenes. Their frames come from a worker on the wall clock.
+should show live shaders. Their frames come from a worker on the wall clock.
 
 ## Play and MCP latency
 
@@ -60,9 +60,8 @@ after navigation.
 | `crates/sheet-render` | Laid-out boxes painted as Rune elements (canvas, thumbnails, icon previews), and offscreen PNG/JPG captures of a page or node on the GPU |
 | `crates/sheet-icons` | Hugeicons (6,990) and Lucide (2,100) as compressed data: search, the svg nodes an icon becomes, restyling |
 | `crates/sheet-figma` | Figma clipboard, .fig files, and REST import into editable layers |
-| `crates/sheet-3d` | glTF models and Gaussian splats, with cameras, lighting, and GPU rendering |
 | `crates/sheet-shaders` | The 19 Paper shaders: params and uniforms, GLSL rewritten and translated to WGSL by naga, a GPU renderer and a live player thread |
-| `crates/sheet-server` | MCP over Streamable HTTP on `127.0.0.1:4100` and over stdio (HTML, JSX and TSX in; HTML and React out, with Tailwind or CSS; selection and tree reads), agent sessions and presence, `/ready`, `/api/asset/:id` |
+| `crates/sheet-server` | MCP over Streamable HTTP on `127.0.0.1:4100` and over stdio (HTML in; HTML and React out, with Tailwind or CSS; selection and tree reads), agent sessions and presence, `/ready`, `/api/asset/:id` |
 | `apps/sheet` | The Rune app: design browser with live thumbnails, editor with layers, canvas, inspector, undo/redo; starts the server and reloads when agents write |
 
 The canvas is drawn by `crates/sheet-render/src/paint.rs`: every laid-out box becomes a Rune element
@@ -83,7 +82,7 @@ review; undo and redo through inverses; comments, history and export panels; han
 settings (appearance, accents, agents, shortcuts, updates); a Motion section for `transition`
 and `animation` (menus for property, easing, keyframes and repeat, drag-to-scrub times,
 animation presets saved as `@keyframes`, and Play to watch it on the canvas, a transition
-playing to its `:hover` look and back, whether the motion is inline, class CSS or Tailwind);
+playing to its `:hover` look and back, whether the motion is inline or class CSS);
 a CSS list that shows the rules styling the selection, `:hover` looks and keyframes included;
 agents editing live over MCP with avatars.
 
@@ -92,7 +91,7 @@ MCP is available over Streamable HTTP and stdio.
 ## Play, review, and canvas materials
 
 - Select a top-level frame and use **Play** to try its CSS states and prototype
-  interactions on the canvas. Choose **Browser** or **React** for a browser preview
+  interactions on the canvas. Choose **Browser** for a browser preview
   that refreshes as Sheet or an agent saves edits. Pick a preview size and use
   **Compare** to see the native capture alongside the browser at the same size.
   Press Escape to leave native Play.
@@ -101,79 +100,11 @@ MCP is available over Streamable HTTP and stdio.
   threads to a connected agent. Assign several pins together when they belong
   in one draft. Use the per-thread before and after crops to review the whole
   proposal and apply the branch.
-- Select a layer and choose a **Liquid Glass** preset in the Design inspector.
-  Frost, refraction, depth, rim, and shadow are editable. Use **Copy SwiftUI** for
-  an iOS 26 glass modifier. PNG and JPG use Rune's lens. HTML and React export
-  the authored CSS with a blur and tint fallback. Put `--glass-group: merge`
-  on a parent to join nearby sibling lenses with matching optics in the canvas.
-- Upload or drop a GLB, self-contained glTF, PLY, SPLAT, or SPZ file onto the
-  canvas. Set the camera and rotation in **3D scene**. You can orbit by dragging
-  during native Play. Native Play loops the first supported glTF clip, including
-  joint motion and morph weights. PNG and JPG include the first pose.
-  PLY and SPZ use directional color through degree three where the file provides
-  it. Gaussian layers reuse their GPU depth order while the camera holds still,
-  and restore full detail when an orbit drag ends.
-- CSS can animate a 3D layer through `--3d-orbit-x`, `--3d-orbit-y`, `--3d-distance`,
-  and `--3d-fov`. Use unitless numbers for distances and angles in degrees.
-  For interactive HTML or React output, serve the export and its adjacent
-  `sheet-assets` directory over HTTP. The page loads pinned renderers from jsDelivr.
 
 Backups of designs with large assets should include both `sheet.db` and the
 adjacent `assets` directory.
 
-### Native Liquid Glass verification
-
-On Apple M4 with Metal, a 20-lens editor canvas panned at 97.5 completed frames
-per second at 1× and 67.1 at 2× using two submissions in flight. When waiting for
-GPU completion after every frame, p95 was 15.66 ms at 1× and 20.54 ms at 2×. These
-offscreen tests measure CPU update, composition and GPU completion. They exclude
-display presentation and pixel readback.
-
-The native canvas and exported PNG differed by at most two levels per 8-bit
-channel at 1× and 3×. Rune's pixel-positioned grain varies with the export crop.
-For browser output, Chromium rendered the SVG refraction in HTML and React.
-macOS WebKit used the CSS blur fallback, and the SwiftUI modifier compiled
-for an iOS 26 deployment target.
-
-```sh
-cargo test --workspace --locked glass_canvas_png_equivalence -- --nocapture --test-threads=1
-cargo test --workspace --locked glass_pan_benchmark -- --ignored --nocapture --test-threads=1
-```
-
-### Native 3D verification
-
-The native renderer checks texture, skin and morph animation against public
-Khronos GLBs. The PLY orbit test uses Innerscene's CC0 measuring tape and checks
-that the scene changes on orbit and returns to the same pixels after reset.
-[Khronos samples](https://github.com/KhronosGroup/glTF-Sample-Assets)
-· [Measuring tape source](https://www.innerscene.com/tools/library/3d-parts/measuring-tape-ply-9c43edba)
-
-```sh
-sheet_3d_fixtures=$(mktemp -d)
-sheet_gltf_rev=e124e8d8d7330a5372bc2b4d00d39a4a9d7997ea
-for model in DamagedHelmet RiggedSimple AnimatedMorphCube; do
-  curl -fsSL "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/$sheet_gltf_rev/Models/$model/glTF-Binary/$model.glb" \
-    -o "$sheet_3d_fixtures/$model.glb"
-done
-curl -fsSL https://raw.githubusercontent.com/joltstudio/gaussian-splat-studio/81a38fa6c9a2a0a091f46cfaf569a6c4205dc865/public/projects/gsplat-measuring-tape.ply \
-  -o "$sheet_3d_fixtures/measuring-tape.ply"
-SHEET_TEST_GLTF="$sheet_3d_fixtures/DamagedHelmet.glb" \
-SHEET_TEST_GLTF_SKIN="$sheet_3d_fixtures/RiggedSimple.glb" \
-SHEET_TEST_GLTF_MORPH="$sheet_3d_fixtures/AnimatedMorphCube.glb" \
-  cargo test --workspace --locked gltf_reference -- --ignored
-SHEET_TEST_SPLAT="$sheet_3d_fixtures/measuring-tape.ply" \
-  cargo test --workspace --locked public_splat_scene_orbits -- --ignored
-cargo test --workspace --locked bench_two_million_splats -- --ignored --nocapture --test-threads=1
-```
-
-The synthetic benchmark renders a 512 × 320 offscreen image and waits through
-GPU readback. On an Apple M4 with macOS 27.0, ten samples per case produced
-medians of 30.45 ms for full-detail rendering with a cached depth order,
-45.71 ms for full-detail rendering while orbiting, and 10.53 ms for orbiting at
-the drag budget. The Sheet canvas reuses the last frame of a stationary scene
-until its view or parameters change.
-
-## Import from Figma or Paper
+## Import from Figma or HTML
 
 - **Figma selection.** Copy layers in Figma and paste in the Sheet canvas. For missing
   image fills, bring in the local file or import a Figma link.
@@ -185,13 +116,9 @@ until its view or parameters change.
   and uses it for that import. [Figma’s token setup](https://developers.figma.com/docs/rest-api/personal-access-tokens/)
 - **Import destination.** From the design browser, File imports open a new design.
   With a design open, they add to the current design or draft.
-- **Paper selection.** In Paper, select layers and choose **Copy as React CSS**. In
-  Sheet, choose **Import from Paper** in Export or paste on the canvas. You can also
-  open `.html`, `.jsx`, and `.tsx` files from the Export panel.
-
-Connect your agent in **Settings → Agents**. Use `writeHtml` for work that used
-Paper's `write_html`. Pass React code from Paper's `get_jsx` to `writeCode`, then
-use `exportCode` when you need Sheet's React output. [Paper MCP tools](https://paper.design/docs/mcp)
+- **HTML.** Paste HTML on the canvas, choose **File → Import HTML…**, or open `.html`
+  files from the Export panel. Agents write HTML with `writeHtml` and get React back
+  with `exportCode`.
 
 Figma auto layout comes in as flex, text stays editable, and vector path geometry
 comes in as SVG. The import report shows the layout count, any missing resources,

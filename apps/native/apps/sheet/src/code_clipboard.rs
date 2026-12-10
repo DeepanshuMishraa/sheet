@@ -1,5 +1,5 @@
 //! Code through the clipboard: HTML pasted from anywhere lands as editable layers, and the
-//! selection copies out as HTML, React or Tailwind.
+//! selection copies out as HTML or React.
 
 use sheet_db::Db;
 use sheet_model::code::Styling;
@@ -11,22 +11,16 @@ use crate::editor::Editor;
 /// Tags HTML is pasted into when selected; anything else gets it beside.
 const CONTAINERS: &[&str] = &["div", "section", "main", "header", "footer", "nav", "article", "aside", "ul", "ol", "form", "figure", "body"];
 
-/// Whether clipboard text is markup (HTML, or a JSX or TSX module) to import rather than
-/// plain words.
+/// Whether clipboard text is HTML markup to import rather than plain words.
 pub fn looks_like_html(text: &str) -> bool {
     let t = text.trim();
-    (t.starts_with('<') && t.ends_with('>') && !t.starts_with("<?")) || (sheet_model::jsx::looks_like_jsx(t) && t.contains('<') && t.contains("return"))
+    t.starts_with('<') && t.ends_with('>') && !t.starts_with("<?")
 }
 
 impl Editor {
     /// Imports `html` as layers: inside the selected container, else beside the selection,
     /// else on the page. Returns whether anything was added.
     pub fn paste_html(&mut self, db: &Db, html: &str) -> bool {
-        self.paste_code(db, html, sheet_model::jsx::looks_like_jsx(html))
-    }
-
-    /// Imports HTML, or a JSX or TSX module when `jsx`, as `paste_html` places it.
-    pub fn paste_code(&mut self, db: &Db, html: &str, jsx: bool) -> bool {
         let selected = self.selected.as_deref().and_then(|s| self.doc.nodes.get(s));
         let parent = match selected {
             Some(n) if self.page.as_deref() == Some(n.id()) => Some(n.id().to_owned()),
@@ -38,25 +32,22 @@ impl Editor {
             self.status = Some("HTML can't be pasted into a component instance outside its slots; paste beside it, or into a slot.".into());
             return false;
         }
-        let what = if jsx { "React" } else { "HTML" };
-        let target = Target::Append { parent: parent.as_deref() };
-        let planned = if jsx { self.doc.import_jsx(html, target) } else { self.doc.import_html(html, target) };
-        let plan = match planned {
+        let plan = match self.doc.import_html(html, Target::Append { parent: parent.as_deref() }) {
             Ok(plan) => plan,
             Err(e) => {
-                self.status = Some(format!("The pasted {what} was not added: {e}"));
+                self.status = Some(format!("The pasted HTML was not added: {e}"));
                 return false;
             }
         };
         if plan.operations.is_empty() {
-            self.status = Some(format!("The pasted {what} had no elements or text to add."));
+            self.status = Some("The pasted HTML had no elements or text to add.".into());
             return false;
         }
-        self.transact(db, Transaction::new(format!("Paste {what}"), plan.operations));
+        self.transact(db, Transaction::new("Paste HTML", plan.operations));
         let Some(root) = plan.roots.first().filter(|r| self.doc.nodes.contains_key(*r)).cloned() else { return false };
         self.select(Some(root));
         let skipped = if plan.warnings.is_empty() { String::new() } else { format!(" {}", plan.warnings.join(" ")) };
-        self.status = Some(format!("Pasted {} layers from {what}.{skipped}", plan.node_count));
+        self.status = Some(format!("Pasted {} layers from HTML.{skipped}", plan.node_count));
         true
     }
 
@@ -130,13 +121,12 @@ impl crate::App {
 }
 
 impl Editor {
-    /// Opens HTML, JSX and TSX files onto the canvas, one import (and undo step) each.
-    pub fn open_code(&mut self, db: &Db, paths: &[std::path::PathBuf]) {
+    /// Opens HTML files onto the canvas, one import (and undo step) each.
+    pub fn open_html(&mut self, db: &Db, paths: &[std::path::PathBuf]) {
         let mut problems = Vec::new();
         let mut opened = 0;
         for path in paths {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
             let code = match std::fs::read_to_string(path) {
                 Ok(c) => c,
                 Err(e) => {
@@ -144,12 +134,7 @@ impl Editor {
                     continue;
                 }
             };
-            let jsx = match ext.as_str() {
-                "jsx" | "tsx" | "js" | "ts" => true,
-                "html" | "htm" => false,
-                _ => sheet_model::jsx::looks_like_jsx(&code),
-            };
-            if self.paste_code(db, &code, jsx) {
+            if self.paste_html(db, &code) {
                 opened += 1;
             } else if let Some(s) = self.status.take() {
                 problems.push(format!("{name}: {s}"));

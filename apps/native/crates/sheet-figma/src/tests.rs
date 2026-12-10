@@ -251,54 +251,6 @@ fn c_string(out: &mut Vec<u8>, text: &str) {
 }
 
 #[test]
-fn paper_code_exports_keep_their_editable_structure() {
-    use sheet_model::code::{Lang, Styling};
-    use sheet_model::html::Target;
-    let doc = Document::empty("paper", "Paper import", 1.0);
-    let code = r#"
-export default function Badge() {
-    return <div layer-name="Badge" style={{ display: "flex", gap: 8, borderRadius: 16 }}>
-        <svg width="16" height="16" viewBox="0 0 16 16"><path fill="currentColor" d="M2 2L14 8L2 14Z" /></svg>
-        <span>Weekly report</span>
-    </div>
-}
-"#;
-    let plan = doc
-        .import_jsx(code, Target::Append { parent: None })
-        .unwrap();
-    let root = plan.roots[0].clone();
-    let tx = doc
-        .apply(&Transaction::new("Import from Paper", plan.operations))
-        .unwrap();
-    assert_eq!(tx.document.layer_name(&root), "Badge");
-    let html = tx.document.portable_node_html(&root);
-    assert!(
-        html.contains("display:flex") && html.contains("<path") && html.contains("Weekly report")
-    );
-    for styling in [Styling::Inline, Styling::Tailwind] {
-        let react = tx
-            .document
-            .to_react(Some(&root), styling, Lang::Tsx)
-            .unwrap();
-        let plan = doc
-            .import_jsx(&react, Target::Append { parent: None })
-            .unwrap();
-        let round_trip = doc
-            .apply(&Transaction::new(
-                "Reimport exported Paper design",
-                plan.operations,
-            ))
-            .unwrap();
-        let html = round_trip.document.portable_html();
-        assert!(
-            html.replace(' ', "").contains("display:flex")
-                && html.contains("<path")
-                && html.contains("Weekly report")
-        );
-    }
-}
-
-#[test]
 fn figma_component_masters_can_be_reused_after_import() {
     let document = Document::empty("components", "Components", 1.0);
     let import = from_rest(&json!({"nodes":{"1:1": {"document":{

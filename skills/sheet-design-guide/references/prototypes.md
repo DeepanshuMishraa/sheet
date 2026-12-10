@@ -80,8 +80,8 @@ source element, while the changes they make in Play are temporary.
   the first playable screen on the page. Try pointer input, Tab traversal,
   focus, disabled states, timed actions, back navigation, and scroll triggers.
   Press Escape to return to the editing camera and selection.
-- In Play, open **Browser previews** for **Open in browser**, **Run as React**,
-  or **Compare**. Compare puts a native capture next to the browser rendering.
+- In Play, open **Browser previews** for **Open in browser** or
+  **Compare**. Compare puts a native capture next to the browser rendering.
   Browser Play uses a signed loopback URL and refreshes as the design is saved.
   Share the design's editor link for durable collaboration.
 - Use `getPlayState { designId }` to observe native Play in the focused Sheet
@@ -92,5 +92,5 @@ source element, while the changes they make in Play are temporary.
   click, navigation, delayed trigger, focus order, browser renderer, or CSS
   animation. If you only used MCP, report which paths you inspected structurally.
 - Check generated HTML or React in the actual delivery format. The browser and
-  native renderer can differ. Treat React re-import as reconstruction and
-  recheck component interactions, especially nested interactive instances.
+  native renderer can differ. Recheck component interactions in the exported
+  code, especially nested interactive instances.

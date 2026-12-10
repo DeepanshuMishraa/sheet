@@ -58,8 +58,7 @@ still uses Sheet's HTML/SVG and CSS model, so continue with ordinary
 ## Local settings
 
 The **Liquid Glass** preference controls the editor's panels, toolbars, and
-controls. It is independent of the authored glass material on a layer. The
-**Shared assets** preference shows the full library in each design's Assets
+controls. The **Shared assets** preference shows the full library in each design's Assets
 tab. It leaves uploads owned by their original design. Use an explicit
 `designId` when you want the equivalent scoped view over MCP.
 

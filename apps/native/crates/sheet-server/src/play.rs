@@ -25,7 +25,6 @@ const FRAME_ATTR: &str = "data-sheet-play-frame";
 const SIZE_ATTR: &str = "data-sheet-play-size";
 const STILL_ATTR: &str = "data-sheet-play-still";
 const HIT_ATTR: &str = "data-sheet-play-hit";
-const ORBIT_ATTR: &str = "data-sheet-play-orbit";
 static CAPTURE: Mutex<()> = Mutex::new(());
 
 #[derive(Deserialize, Serialize)]
@@ -197,7 +196,6 @@ fn scope(mut doc: Document, root: &str, asset_root: &str) -> Option<Document> {
                         | SIZE_ATTR
                         | STILL_ATTR
                         | HIT_ATTR
-                        | ORBIT_ATTR
                 )
                 && name.bytes().all(|byte| {
                     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'.')
@@ -324,16 +322,9 @@ fn configure_frames(doc: &mut Document, device: PreviewDevice, still_root: &str)
         }
     }
     for (id, node) in &mut doc.nodes {
-        let model = sheet_3d::Asset::of(Some(node));
-        if (model.is_some() || sheet_shaders::info(Some(node)).is_some())
+        if sheet_shaders::info(Some(node)).is_some()
             && let Node::Element(element) = node
         {
-            if let Some(model) = model {
-                let [yaw, pitch] = model.params.camera.orbit;
-                element
-                    .attributes
-                    .insert(ORBIT_ATTR.into(), format!("{yaw},{pitch}"));
-            }
             let key = b64::encode_url(id.as_bytes());
             element.attributes.insert(
                 STILL_ATTR.into(),
@@ -375,31 +366,8 @@ fn capture_preview(
         device.apply(element);
         element.attributes.remove("hidden");
     }
-    if let Some(id) = material
-        && sheet_3d::Asset::of(doc.nodes.get(id)).is_some()
-        && let (Some(yaw), Some(pitch)) =
-            (query(request.url(), "yaw"), query(request.url(), "pitch"))
-        && let (Ok(yaw), Ok(pitch)) = (yaw.parse::<f32>(), pitch.parse::<f32>())
-        && yaw.is_finite()
-        && pitch.is_finite()
-        && let Some(Node::Element(element)) = doc.nodes.get_mut(id)
-    {
-        element.styles.insert(
-            "--3d-orbit-x".into(),
-            format!("{} !important", yaw.clamp(-360.0, 360.0)),
-        );
-        element.styles.insert(
-            "--3d-orbit-y".into(),
-            format!("{} !important", pitch.clamp(-89.0, 89.0)),
-        );
-    }
     let kind = match material {
-        Some(id)
-            if sheet_3d::Asset::of(doc.nodes.get(id)).is_some()
-                || sheet_shaders::info(doc.nodes.get(id)).is_some() =>
-        {
-            CaptureKind::Material
-        }
+        Some(id) if sheet_shaders::info(doc.nodes.get(id)).is_some() => CaptureKind::Material,
         Some(_) => return crate::respond(request, 404, "null".into(), Vec::new()),
         None => CaptureKind::Reference,
     };
@@ -607,22 +575,7 @@ pub(super) fn serve(request: Request, db: &Db, db_path: &Path, bound: SocketAddr
     }
     let nonce = b64::encode_url(&bytes);
     match route {
-        "react-runtime.js" => {
-            let mut response =
-                Response::from_string(include_str!("../vendor/play-react.production.js"))
-                    .with_chunked_threshold(usize::MAX);
-            for (key, value) in [
-                ("Content-Type", "text/javascript; charset=utf-8"),
-                ("Cache-Control", "private, max-age=3600"),
-                ("X-Content-Type-Options", "nosniff"),
-            ] {
-                if let Some(header) = crate::header(key, value) {
-                    response.add_header(header);
-                }
-            }
-            let _ = request.respond(response);
-        }
-        "" | "react" | "compare" if is_frame(&doc, &claims.root) => {
+        "" | "compare" if is_frame(&doc, &claims.root) => {
             let base = format!("/api/play/{token}");
             let (width, height) = viewport(&doc, &claims.root, device);
             let page = include_str!("play_shell.html")
@@ -635,14 +588,7 @@ pub(super) fn serve(request: Request, db: &Db, db_path: &Path, bound: SocketAddr
                     if route == "compare" { "true" } else { "false" },
                 )
                 .replace("@BASE@", &base)
-                .replace(
-                    "@FRAME@",
-                    if route == "react" {
-                        "frame/react"
-                    } else {
-                        "frame"
-                    },
-                )
+                .replace("@FRAME@", "frame")
                 .replace("@REVISION@", &revision.to_string());
             html(
                 request,
@@ -652,15 +598,13 @@ pub(super) fn serve(request: Request, db: &Db, db_path: &Path, bound: SocketAddr
                 ),
             );
         }
-        "frame" | "frame/react" => {
+        "frame" => {
             let Some(mut doc) = scope(doc, &claims.root, &asset_path) else {
                 return missing(request);
             };
             let still_root = format!("/api/play/{token}/still/");
             configure_frames(&mut doc, device, &still_root);
-            let react =
-                (route == "frame/react").then(|| format!("/api/play/{token}/react-runtime.js"));
-            let mut page = doc.preview_page(&nonce, react.as_deref());
+            let mut page = doc.preview_page(&nonce);
             let script = include_str!("play_frame.js");
             let end = page.len() - "</body></html>".len();
             page.insert_str(end, &format!(

@@ -107,11 +107,9 @@ It does **not** hold `@font-face`. So:
 
 - Hover, press, focus: rules with `:hover`, `:active`, `:focus-visible`, plus a
   `transition` on the base rule (for example `transition: transform .2s ease,
-  background-color .2s ease`). Tailwind's `transition duration-300 ease-out
-  hover:scale-105` works the same way.
+  background-color .2s ease`).
 - Entrance and looping motion: an `animation` that names `@keyframes` in the
-  design, or Tailwind's `animate-spin`, `animate-ping`, `animate-pulse` and
-  `animate-bounce`, which bring their keyframes.
+  design. Write the keyframes in the same `<style>` block.
 - The canvas stays still. The person presses Play in the inspector's Motion
   section to watch a layer's animation, or its transition to the `:hover` look
   and back.
@@ -216,19 +214,15 @@ Guidance:
 - Keep body text at a readable size and contrast, and visible `:focus-visible`
   styles.
 
-## Use imported code and preview materials
+## Write HTML into a design
 
-Use `writeCode` for HTML, JSX, or TSX that should become editable nodes and
-components. Set `language` to `html`, `jsx`, `tsx`, or leave it as `auto`.
-Pass `parentId` to append inside a frame, `pageId` to append to a named page,
-or `replaceId` to replace a subtree in place. Use one placement field.
-`writeHtml` takes `html` and the same placement fields. Both return
-`rootIds`, the new `revision`, and `warnings`. Function components and recognized text, boolean, variant,
-attribute, and slot props become Sheet definitions. Inspect `warnings` for
-unsupported logic, hooks, and dynamic expressions. Put the rendered HTML in
-`writeHtml` when the task only needs the editable design.
+`writeHtml` takes `html` (plain HTML and CSS; class utilities such as
+Tailwind's are not expanded). Pass `parentId` to append inside a frame,
+`pageId` to append to a named page, or `replaceId` to replace a subtree in
+place. Use one placement field. It returns `rootIds`, the new `revision`, and
+`warnings`. Sheet reads HTML in only; to hand off React, use `exportCode`.
 
 Use [prototypes](prototypes.md) for interaction records and screen flows.
-Use [materials and exports](materials-and-exports.md) for Liquid Glass,
-3D, and delivery formats. These authoring paths can share the same variables,
+Use [assets and exports](assets-and-exports.md) for images and delivery
+formats. These authoring paths can share the same variables,
 classes and layout as ordinary layers.

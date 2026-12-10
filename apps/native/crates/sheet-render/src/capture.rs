@@ -117,7 +117,7 @@ pub fn thumbnail(doc: Rc<Document>, styled: StyledTree, layout: Layout, size: (f
     let region = [b[0] - ((w - b[2] * k) / 2.0) / k, b[1] - ((h - b[3] * k) / 2.0) / k, w / k, h / k];
     let stage = doc.stage_color(&None).and_then(parse_color).map(|c| color(c.resolve(sheet_css::Rgba::BLACK)));
     let gpu = gpu()?;
-    let shaders = surface_stills(&gpu, &doc, &styled, &layout, (k * ratio).clamp(0.25, 2.0), images);
+    let shaders = surface_stills(&gpu, &doc, &styled, &layout, (k * ratio).clamp(0.25, 2.0));
     let scene = Scene { doc, styled, layout, screen: None, region, background: stage.unwrap_or(Color::TRANSPARENT), shaders, images: images.clone(), markup: Vec::new() };
     let (pw, ph) = ((w * ratio).ceil() as u32, (h * ratio).ceil() as u32);
     // The scene lays out at page size and the device scale shrinks it into the thumbnail.
@@ -129,28 +129,15 @@ pub fn thumbnail(doc: Rc<Document>, styled: StyledTree, layout: Layout, size: (f
     Ok(Some(rune::Pixels::from_rgba(pw.max(1), ph.max(1), target.read(&gpu.device))))
 }
 
-fn surface_stills(gpu: &Gpu, doc: &Document, styled: &StyledTree, layout: &Layout, scale: f32, images: &crate::Images) -> Frames {
+fn surface_stills(gpu: &Gpu, doc: &Document, styled: &StyledTree, layout: &Layout, scale: f32) -> Frames {
     let mut out = Frames::default();
     let mut shaders: Option<sheet_shaders::Renderer> = None;
-    let mut scenes: Option<sheet_3d::Renderer> = None;
-    let source = images.asset_source();
     for b in layout.boxes.iter().filter(|b| !b.anonymous) {
         let Some(id) = styled.nodes[b.styled].node_id() else { continue };
-        let node = doc.nodes.get(id);
-        let size = (b.rect[2], b.rect[3]);
-        let px = if let Some((shader, params)) = sheet_shaders::info(node) {
-            let renderer = shaders.get_or_insert_with(|| sheet_shaders::Renderer::new(gpu));
-            renderer.render(shader, &params, size, scale, sheet_shaders::STILL_SECONDS).ok()
-                .map(|f| rune::Pixels::from_rgba(f.width, f.height, f.rgba))
-        } else if let Some(mut asset) = sheet_3d::Asset::of(node) {
-            asset.apply_camera_css(styled.nodes[b.styled].style.scene_camera);
-            let renderer = scenes.get_or_insert_with(|| sheet_3d::Renderer::new(gpu));
-            renderer.render(&asset, size, scale, 0.0, source.as_ref()).ok()
-        } else {
-            None
-        };
-        if let Some(px) = px {
-            out.0.insert(id.to_owned(), px);
+        let Some((shader, params)) = sheet_shaders::info(doc.nodes.get(id)) else { continue };
+        let renderer = shaders.get_or_insert_with(|| sheet_shaders::Renderer::new(gpu));
+        if let Ok(f) = renderer.render(shader, &params, (b.rect[2], b.rect[3]), scale, sheet_shaders::STILL_SECONDS) {
+            out.0.insert(id.to_owned(), rune::Pixels::from_rgba(f.width, f.height, f.rgba));
         }
     }
     out
@@ -247,7 +234,7 @@ pub fn capture_play(doc: Rc<Document>, root: &str, viewport: (f32, f32), images:
     draw(scene, 1.0, ImageFormat::Png)
 }
 
-/// Captures a shader or a 3D node's pixels without baking the authored CSS box or its backdrop.
+/// Captures a shader node's pixels without baking the authored CSS box or its backdrop.
 pub fn capture_surface(doc: &Document, id: &str, viewport: (f32, f32), images: &crate::Images) -> Result<Captured, CaptureError> {
     let page = crate::page_of(doc, id);
     let (styled, layout) = lay_out_in(doc, &page, viewport, images);
@@ -257,7 +244,7 @@ pub fn capture_surface(doc: &Document, id: &str, viewport: (f32, f32), images: &
     let scale = (1_200.0 / laid.rect[2].max(laid.rect[3])).min(1.0);
     let single = Layout { boxes: vec![laid], by_node: HashMap::new(), size: layout.size };
     let device = gpu()?;
-    let pixels = surface_stills(&device, doc, &styled, &single, scale, images)
+    let pixels = surface_stills(&device, doc, &styled, &single, scale)
         .0.remove(id).ok_or_else(|| CaptureError::NotDrawn(id.into()))?;
     let (width, height) = pixels.size();
     let format = ImageFormat::Png;
@@ -284,7 +271,7 @@ fn draw(mut scene: Scene, ratio: f32, format: ImageFormat) -> Result<Captured, C
     }
     let (pw, ph) = (pw.max(1), ph.max(1));
     let gpu = gpu()?;
-    scene.shaders = surface_stills(&gpu, &scene.doc, &scene.styled, &scene.layout, ratio.max(2.0), &scene.images);
+    scene.shaders = surface_stills(&gpu, &scene.doc, &scene.styled, &scene.layout, ratio.max(2.0));
     let mut rt = Runtime::new(scene, view, (w, h), rune::Env::new(false, ratio));
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let target = Offscreen::new(&gpu.device, pw, ph);
@@ -295,25 +282,7 @@ fn draw(mut scene: Scene, ratio: f32, format: ImageFormat) -> Result<Captured, C
 }
 
 fn draw_scene(gpu: &Gpu, target: &Offscreen, renderer: &mut Renderer, rt: &mut Runtime<Scene>) {
-    let (device, queue) = (&gpu.device, &gpu.queue);
-    if rt.effect_slots().next().is_none() {
-        renderer.render_runtime_to_offscreen(device, queue, target, rt);
-        return;
-    }
-    let size = (target.width, target.height);
-    renderer.upload_images(device, queue, &mut rt.images);
-    renderer.prepare_surfaces(device, queue, &rt.surfaces, size);
-    let mut encoder = device.create_command_encoder(&Default::default());
-    crate::glass::GlassPass::default().draw(
-        crate::glass::Compositing {
-            device, queue, encoder: &mut encoder, target: &target.view, size, format: OFFSCREEN_FORMAT,
-        },
-        renderer,
-        rt,
-        |_, _| None,
-    );
-    target.copy(&mut encoder);
-    renderer.submit(queue, encoder);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, target, rt);
 }
 
 pub(crate) fn encode(rgba: &[u8], w: u32, h: u32, format: ImageFormat) -> Result<Vec<u8>, CaptureError> {

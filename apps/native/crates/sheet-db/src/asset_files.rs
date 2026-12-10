@@ -74,7 +74,7 @@ mod tests {
         let db = crate::Db::open(&dir.join("sheet.db")).expect("database");
         let design = db.create("Import").expect("design");
         let bytes = vec![42; INLINE_LIMIT + 1];
-        let staged = crate::ImportAsset::new("model.glb".into(), "model/gltf-binary", &bytes);
+        let staged = crate::ImportAsset::new("large.png".into(), "image/png", &bytes);
         let bad = crate::ImportAsset::new("rejected".into(), "application/octet-stream", &[0]);
         let tx = sheet_model::Transaction::new("Import", Vec::new());
         assert!(db.apply_import(&design.id, None, 0, &tx, &[staged, bad]).is_err());
@@ -90,8 +90,8 @@ mod tests {
         let path = dir.join("sheet.db");
         let bytes = vec![42; INLINE_LIMIT + 1];
         let db = crate::Db::open(&path).expect("database opens");
-        let a = db.create_asset(None, "one.glb", "model/gltf-binary", &bytes).expect("store bytes");
-        let b = db.create_asset(None, "two.glb", "model/gltf-binary", &bytes).expect("store same bytes");
+        let a = db.create_asset(None, "one.png", "image/png", &bytes).expect("store bytes");
+        let b = db.create_asset(None, "two.png", "image/png", &bytes).expect("store same bytes");
         assert_eq!(fs::read_dir(dir.join("assets")).expect("asset dir").count(), 1);
         db.delete_asset(&a).expect("delete one reference");
         drop(db);

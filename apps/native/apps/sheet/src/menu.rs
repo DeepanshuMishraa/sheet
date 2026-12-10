@@ -101,24 +101,6 @@ const NEW_DESIGN: FileAction = ("file/new-design", "New Design", |app, tx| {
 const FIGMA_LINK: FileAction = ("file/import-figma-link", "Import Figma Link…", App::show_figma_link_dialog);
 const FIGMA_FILE: FileAction = ("file/import-figma-file", "Import Figma File…", App::choose_figma_files);
 
-const PAPER: FileAction = ("file/import-paper", "Import from Paper", |_, tx| {
-    tx.read_clipboard::<App>(|s, clipboard, tx| {
-        let text = clipboard.text().trim();
-        let code = if crate::code_clipboard::looks_like_html(text) { text } else { clipboard.html().unwrap_or(text) };
-        if !crate::code_clipboard::looks_like_html(code) {
-            let message = "In Paper, select your layers and choose Copy as React CSS. Then try again.";
-            match &mut s.screen {
-                crate::Screen::Home(h) => h.error = Some(message.into()),
-                crate::Screen::Editor(e) => e.status = Some(message.into()),
-            }
-            return;
-        }
-        if s.editor().is_none() {
-            NEW_DESIGN.2(s, tx);
-        }
-        s.with_editor(|e, db| { e.paste_html(db, code); });
-    });
-});
 const HTML: FileAction = ("file/import-html", "Import HTML…", |_, tx| {
     tx.open_files(rune::FileDialogOptions { title: "Import HTML".into(), ..Default::default() }.filter("HTML", &["html", "htm"]),
         |s: &mut App, result, tx| {
@@ -127,7 +109,7 @@ const HTML: FileAction = ("file/import-html", "Import HTML…", |_, tx| {
                     if s.editor().is_none() {
                         NEW_DESIGN.2(s, tx);
                     }
-                    s.with_editor(|e, db| e.open_code(db, &paths));
+                    s.with_editor(|e, db| e.open_html(db, &paths));
                 }
                 Ok(None) => {}
                 Err(error) => match &mut s.screen {
@@ -137,7 +119,7 @@ const HTML: FileAction = ("file/import-html", "Import HTML…", |_, tx| {
             }
         });
 });
-const IMPORTS: [FileAction; 4] = [FIGMA_LINK, FIGMA_FILE, PAPER, HTML];
+const IMPORTS: [FileAction; 3] = [FIGMA_LINK, FIGMA_FILE, HTML];
 
 const FIGMA_IMPORTS: [FileAction; 2] = [FIGMA_LINK, FIGMA_FILE];
 
@@ -167,7 +149,6 @@ pub fn install_file_menu(app: rune::App<App>) -> rune::App<App> {
         .menu_item(rune::MenuItem::separator().menu("File"))
         .menu_item(item(FIGMA_LINK))
         .menu_item(item(FIGMA_FILE))
-        .menu_item(item(PAPER))
         .menu_item(item(HTML))
         .menu_item(item(("file/close-tab", "Close Tab", |s, _| {
             if let Some(id) = s.editor().map(|e| e.design.id.clone()) {
@@ -281,7 +262,6 @@ pub fn file_button(t: &Theme) -> El {
         .separator()
         .item(item(FIGMA_LINK))
         .item(item(FIGMA_FILE))
-        .item(item(PAPER))
         .item(item(HTML))
         .separator()
         .item(item(RULERS))

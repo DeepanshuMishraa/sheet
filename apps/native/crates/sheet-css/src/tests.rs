@@ -122,35 +122,6 @@ fn filter_reads_blur_brightness_and_drop_shadows_together() {
 }
 
 #[test]
-fn tailwind_variants_breakpoints_dark_mode_and_preflight_cascade() {
-    let html = r#"<div class="p-2 md:p-10 hover:p-1 space-y-3 bg-white dark:bg-black"><h2 class="font-bold">A</h2><p>B</p></div><div data-theme="dark"><p class="bg-white dark:bg-black">C</p></div>"#;
-    let empty = Document::empty("d", "D", 0.0);
-    let plan = match empty.import_html(html, sheet_model::html::Target::Append { parent: None }) {
-        Ok(p) => p,
-        Err(e) => panic!("{e}"),
-    };
-    let d = match empty.apply(&sheet_model::Transaction::new("Import", plan.operations)) {
-        Ok(r) => r.document,
-        Err(e) => panic!("{e:?}"),
-    };
-    let el = |tag: &str, nth: usize| d.nodes.values().filter_map(|n| n.as_element()).filter(|e| e.tag == tag).nth(nth).map(|e| e.id.clone()).unwrap_or_default();
-    let style = |t: &StyledTree, id: &str| t.nodes[t.by_id[id]].style.clone();
-    let wide = StyledTree::build(&d, &d.roots, Env { viewport: (1440.0, 900.0) });
-    let narrow = StyledTree::build(&d, &d.roots, Env { viewport: (400.0, 900.0) });
-    let card = plan.roots[0].clone();
-    assert_eq!(style(&wide, &card).padding.top, Length::px(40.0), "md:p-10 beats the inline p-2 at 1440px");
-    assert_eq!(style(&narrow, &card).padding.top, Length::px(8.0));
-    assert_eq!(style(&wide, &card).background_color.to_hex(), "#ffffff");
-    let (h2, ps) = (el("h2", 0), [el("p", 0), el("p", 1)]);
-    assert_eq!(style(&wide, &h2).margin.top, Length::px(0.0), "preflight resets heading margins");
-    assert_eq!(style(&wide, &h2).font_weight, 700.0);
-    let tops: Vec<Length> = ps.iter().map(|p| style(&wide, p).margin.top).collect();
-    assert!(tops.contains(&Length::px(12.0)), "space-y-3 spaces the second child: {tops:?}");
-    let dark_p = ps.iter().find(|p| d.nodes.get(p.as_str()).and_then(|n| n.parent_id()).is_some_and(|parent| parent != card)).cloned().unwrap_or_default();
-    assert_eq!(style(&wide, &dark_p).background_color.to_hex(), "#000000", "dark: follows data-theme");
-}
-
-#[test]
 fn container_rules_apply_from_the_nearest_container_once_it_is_measured() {
     let json = r##"{
       "model":"web","schemaVersion":3,"id":"d","name":"Doc",
@@ -239,39 +210,4 @@ fn scope_hover_and_root_order_match_between_css_list_and_canvas() {
     assert!(matched.iter().any(|r| r.state == crate::rules::State::Rest));
     assert!(matched.iter().any(|r| r.state == crate::rules::State::Hover));
     assert!(crate::rules::rules_for(&doc, env.viewport, &roots[1]).is_empty());
-}
-
-#[test]
-fn composed_tailwind_transforms_respect_cascade_and_reset_inherited_slots() {
-    let doc = Document::empty("d", "D", 0.0);
-    let html = r#"<div class="translate-x-4 lg:translate-x-8 md:translate-x-6">
-      <div id="child" class="rotate-3 hover:scale-105"></div>
-      <div id="inline" class="rotate-3 hover:scale-105" style="transform:translateY(9px)"></div>
-    </div>"#;
-    let import = doc.import_html(html, sheet_model::html::Target::Append { parent: None }).unwrap();
-    let doc = doc.apply(&sheet_model::Transaction::new("Fixture", import.operations)).unwrap().document;
-    let tree = StyledTree::build(&doc, &doc.roots, Env { viewport: (1200.0, 900.0) });
-    let transforms = |name: &str| {
-        let node = tree.nodes.iter().find(|node| node.attributes.get("id").is_some_and(|id| id == name)).unwrap();
-        &node.style.transforms
-    };
-    use crate::paint::Transform;
-    assert!(matches!(transforms("child")[0], Transform::Translate(x, _) if x.fixed() == Some(0.0)));
-    assert!(matches!(transforms("inline").as_slice(), [Transform::Translate(_, y)] if y.fixed() == Some(9.0)));
-    let root = &tree.nodes[tree.by_id[&import.roots[0]]].style.transforms;
-    assert!(matches!(root[0], Transform::Translate(x, _) if x.fixed() == Some(32.0)));
-}
-
-#[test]
-fn explicit_tailwind_transform_priority_applies_with_and_without_variants() {
-    let doc = Document::empty("d", "D", 0.0);
-    let html = r#"<div class="!translate-x-4" style="transform:translateY(9px)"></div>
-      <div class="translate-x-4! translate-x-8 hover:scale-105" style="transform:translateY(9px)"></div>"#;
-    let import = doc.import_html(html, sheet_model::html::Target::Append { parent: None }).unwrap();
-    let doc = doc.apply(&sheet_model::Transaction::new("Fixture", import.operations)).unwrap().document;
-    let tree = StyledTree::build(&doc, &doc.roots, Env { viewport: (1200.0, 900.0) });
-    for id in &import.roots {
-        let transforms = &tree.nodes[tree.by_id[id]].style.transforms;
-        assert!(matches!(transforms[0], crate::paint::Transform::Translate(x, _) if x.fixed() == Some(16.0)));
-    }
 }

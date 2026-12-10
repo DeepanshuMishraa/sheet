@@ -756,67 +756,6 @@ mod html_import {
     }
 
     #[test]
-    fn tailwind_motion_utilities_set_their_styles_and_animate_brings_its_keyframes() {
-        let html = r#"<div class="animate-bounce delay-150 hover:-translate-y-1 hover:rotate-3"></div>"#;
-        let (doc, plan) = import(&Document::empty("d", "D", 0.0), html, Target::Append { parent: None });
-        let root = doc.element(&plan.roots[0]).expect("div");
-        assert_eq!(root.styles.get("animation").map(String::as_str), Some("bounce 1s infinite"));
-        assert_eq!(root.styles.get("transition-delay").map(String::as_str), Some("150ms"));
-        let rules: Vec<&StyleRule> = doc.stylesheets.values().flat_map(|s| s.rules.values()).collect();
-        assert!(rules.iter().any(|r| r.selector.contains("hover:-translate-y-1") && r.declarations.get("--sheet-tw-transform-1").is_some_and(|t| t == "-4px !important")));
-        assert!(rules.iter().any(|r| r.declarations.get("--sheet-tw-transform-2").is_some_and(|t| t == "3deg !important")));
-        let bounce: Vec<&&StyleRule> = rules.iter().filter(|r| r.conditions == vec![Condition::Keyframes { name: "bounce".into(), definition: None }]).collect();
-        assert_eq!(bounce.len(), 2, "0%, 100% and 50%");
-        assert!(doc.to_css().contains("@keyframes bounce{"), "{}", doc.to_css());
-    }
-
-    #[test]
-    fn responsive_transform_rules_stay_in_breakpoint_order_across_imports() {
-        let (doc, _) = import(&Document::empty("d", "D", 0.0), r#"<div class="lg:translate-x-8"></div>"#, Target::Append { parent: None });
-        let (doc, _) = import(&doc, r#"<div class="lg:translate-x-8 md:translate-x-4"></div>"#, Target::Append { parent: None });
-        let sheet = doc.stylesheets.values().find(|s| s.name == crate::tailwind::STYLESHEET).unwrap();
-        let rules: Vec<_> = sheet.ordered_rules().into_iter().filter_map(|rule| match rule.conditions.as_slice() {
-            [Condition::Media { query }] => Some(query.as_str()),
-            _ => None,
-        }).collect();
-        assert_eq!(rules, ["(min-width: 768px)", "(min-width: 1024px)"]);
-    }
-
-    #[test]
-    fn tailwind_classes_become_styles_and_variant_rules_and_export_back() {
-        use crate::code::{Lang, Styling};
-        let html = r#"<style>.card { color: red }</style><section class="card flex flex-col gap-4 p-6 bg-white hover:bg-blue-50 md:p-10 dark:bg-slate-900" style="width: 400px"><h2 class="text-xl font-bold">Studio</h2></section>"#;
-        let (doc, plan) = import(&Document::empty("d", "D", 0.0), html, Target::Append { parent: None });
-        let root = doc.element(&plan.roots[0]).expect("section");
-        assert_eq!(root.styles.get("padding").map(String::as_str), Some("24px"));
-        assert_eq!(root.styles.get("width").map(String::as_str), Some("400px"), "inline style still wins");
-        assert_eq!(root.attributes.get("class").map(String::as_str), Some("card hover:bg-blue-50 md:p-10 dark:bg-slate-900"));
-        assert!(root.attributes.contains_key(crate::tailwind::MARK));
-        let sheet = |name: &str| doc.stylesheets.values().find(|s| s.name == name).expect(name);
-        assert_eq!(sheet(crate::tailwind::STYLESHEET).rules.len(), 3);
-        assert!(sheet(crate::tailwind::BASE_STYLESHEET).order < sheet(crate::html::IMPORT_STYLESHEET).order);
-        // A second import does not repeat rules.
-        let (again, _) = import(&doc, r#"<a class="hover:bg-blue-50 px-2">x</a>"#, Target::Append { parent: None });
-        assert_eq!(again.stylesheets.values().find(|s| s.name == crate::tailwind::STYLESHEET).map(|s| s.rules.len()), Some(3));
-
-        let tw = doc.to_react(Some(&plan.roots[0]), Styling::Tailwind, Lang::Jsx).expect("export");
-        assert!(tw.contains("className=\"card hover:bg-blue-50 md:p-10 dark:bg-slate-900 flex flex-col p-6 bg-white gap-4 w-[400px]\""), "{tw}");
-        assert!(tw.contains("text-xl font-bold") && !tw.contains("data-tailwind") && !tw.contains("import type") && !tw.contains("class~="), "{tw}");
-        let page = doc.to_tailwind_page();
-        assert!(page.contains("cdn.tailwindcss.com") && page.contains("class=\"text-xl font-bold\"") && !page.contains("style=\""), "{page}");
-        // Exported classes read back to the same styles.
-        let (back, plan) = import(&Document::empty("d", "D", 0.0), &format!("<section class=\"{}\"></section>", crate::tailwind::classes(&root.styles)), Target::Append { parent: None });
-        let mut want = root.styles.clone();
-        let mut got = back.element(&plan.roots[0]).expect("section").styles.clone();
-        for s in [&mut want, &mut got] {
-            for k in ["position", "left", "top"] {
-                s.remove(k);
-            }
-        }
-        assert_eq!(got, want);
-    }
-
-    #[test]
     fn text_whitespace_collapses_like_css() {
         let (doc, _) = import(&Document::empty("d", "D", 0.0), "<p>\n    Hello\n    world\n</p>", Target::Append { parent: None });
         assert_eq!(texts(&doc), vec!["Hello world"]);
@@ -824,179 +763,20 @@ mod html_import {
 }
 
 mod tailwind_classes {
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::BTreeMap;
 
-    use crate::Condition;
-    use crate::tailwind::{classes, read};
-
-    fn styles(class: &str) -> BTreeMap<String, String> {
-        read(class, &HashSet::new()).styles
-    }
+    use crate::tailwind::classes;
 
     fn pairs(p: &[(&str, &str)]) -> BTreeMap<String, String> {
         p.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
     }
 
     #[test]
-    fn utilities_read_as_css() {
-        assert_eq!(styles("flex flex-col gap-4 p-6"), pairs(&[("display", "flex"), ("flex-direction", "column"), ("gap", "16px"), ("padding", "24px")]));
-        assert_eq!(styles("px-2.5 -mt-1 w-1/2 max-w-md h-screen"), pairs(&[("padding-left", "10px"), ("padding-right", "10px"), ("margin-top", "-4px"), ("width", "50%"), ("max-width", "448px"), ("height", "100vh")]));
-        assert_eq!(styles("text-sm font-semibold text-gray-900 tracking-tight"), pairs(&[("font-size", "14px"), ("line-height", "20px"), ("font-weight", "600"), ("color", "#111827"), ("letter-spacing", "-0.025em")]));
-        assert_eq!(styles("bg-blue-500/50 rounded-xl border border-black/10"), pairs(&[("background", "rgba(59, 130, 246, 0.5)"), ("border-radius", "12px"), ("border-width", "1px"), ("border-color", "rgba(0, 0, 0, 0.1)")]));
-        assert_eq!(styles("bg-[var(--accent)] text-(--ink) text-[13px] w-[812px] [mix-blend-mode:multiply]"), pairs(&[("background", "var(--accent)"), ("color", "var(--ink)"), ("font-size", "13px"), ("width", "812px"), ("mix-blend-mode", "multiply")]));
-        assert_eq!(styles("grid grid-cols-3 col-span-2 shadow-md"), pairs(&[("display", "grid"), ("grid-template-columns", "repeat(3, minmax(0, 1fr))"), ("grid-column", "span 2 / span 2"), ("box-shadow", "0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -2px rgba(0, 0, 0, 0.1)")]));
-        assert_eq!(styles("bg-gradient-to-r from-indigo-500 to-pink-500"), pairs(&[("background", "linear-gradient(to right, #6366f1, #ec4899)")]));
-        assert_eq!(styles("grid-cols-[1fr_2fr]"), pairs(&[("grid-template-columns", "1fr 2fr")]));
-    }
-
-    #[test]
-    fn variants_become_rules_and_unknown_classes_stay() {
-        let defined: HashSet<String> = ["card".to_owned()].into_iter().collect();
-        let c = read("card hover:bg-blue-600 md:p-8 dark:text-white space-y-2 my-thing", &defined);
-        assert_eq!(c.keep, vec!["card", "hover:bg-blue-600", "md:p-8", "dark:text-white", "space-y-2", "my-thing"]);
-        assert!(c.styles.is_empty());
-        assert_eq!(c.rules[0].0, "[class~=\"hover:bg-blue-600\"]:hover");
-        assert_eq!(c.rules[0].1.get("background").map(String::as_str), Some("#2563eb !important"));
-        assert_eq!(c.rules[1].2, vec![Condition::Media { query: "(min-width: 768px)".into() }]);
-        assert!(c.rules[2].0.starts_with("[data-theme=\"dark\"]"));
-        assert_eq!(c.rules[3].0, "[class~=\"space-y-2\"] > * + *");
-    }
-
-    #[test]
-    fn styles_write_back_as_the_same_utilities() {
-        for class in [
-            "flex flex-col items-center gap-4 p-6",
-            "text-sm font-semibold text-gray-900",
-            "w-full max-w-md rounded-xl bg-white shadow-md",
-            "px-4 py-2 border border-zinc-200",
-            "bg-[var(--accent)] text-[var(--ink)] w-[812px]",
-            "absolute -top-2 left-1/2 z-10 opacity-50",
-            "truncate leading-tight tracking-wide",
-        ] {
-            let s = styles(class);
-            let back = classes(&s);
-            assert_eq!(styles(&back), s, "{class} → {back}");
-        }
+    fn styles_export_as_utilities_or_arbitrary_values() {
         assert_eq!(classes(&pairs(&[("padding", "16px 24px")])), "py-4 px-6");
         assert_eq!(classes(&pairs(&[("font-size", "var(--size-lg)")])), "text-[length:var(--size-lg)]");
-        assert_eq!(styles("text-[length:var(--size-lg)]"), pairs(&[("font-size", "var(--size-lg)")]));
+        assert_eq!(classes(&pairs(&[("display", "flex"), ("font-weight", "700")])), "flex font-bold");
     }
-}
-
-mod jsx_import {
-    use super::*;
-    use crate::code::{Lang, Styling};
-    use crate::components::PropKind;
-    use crate::html::Target;
-
-    fn import(doc: &Document, src: &str) -> (Document, crate::html::Import) {
-        let plan = match doc.import_jsx(src, Target::Append { parent: None }) {
-            Ok(p) => p,
-            Err(e) => panic!("{e}"),
-        };
-        match doc.apply(&Transaction::new("Import", plan.operations.clone())) {
-            Ok(r) => (r.document, plan),
-            Err(e) => panic!("{e}"),
-        }
-    }
-
-    const PRICING: &str = r#"
-import type { ReactNode } from "react";
-
-type PlanProps = {
-  name?: string;
-  tier?: "free" | "pro";
-  featured?: boolean;
-  href?: string;
-  children?: ReactNode;
-};
-
-export function Plan({ name, tier = "free", featured = false, href, children }: PlanProps) {
-  name ??= "Starter";
-  return (
-    <article data-tier={tier} className="flex flex-col gap-2 rounded-xl p-6 hover:shadow-lg">
-      <h3 className="text-lg font-semibold">{name}</h3>
-      {featured && (<span className="badge">Popular</span>)}
-      <div className="body">{children}</div>
-      <a href={href}>Choose {name}</a>
-    </article>
-  );
-}
-
-export function Plans() {
-  return (
-    <section className="plans" style={{ display: "grid", gap: 24, width: 960 }}>
-      <Plan name="Studio" tier="pro" featured>
-        <p>Everything, for teams. Don't wait.</p>
-      </Plan>
-      <Plan />
-    </section>
-  );
-}
-"#;
-
-    #[test]
-    fn a_tsx_module_becomes_components_with_props_and_a_frame() {
-        let (doc, plan) = import(&Document::empty("d", "D", 0.0), PRICING);
-        let c = doc.components.values().find(|c| c.name == "Plan").expect("Plan component");
-        let kinds: Vec<(&str, &PropKind)> = c.props.iter().map(|p| (p.name.as_str(), &p.kind)).collect();
-        assert!(matches!(kinds.iter().find(|(n, _)| *n == "tier"), Some((_, PropKind::Variant { options, default })) if options == &vec!["free".to_owned(), "pro".to_owned()] && default == "free"), "{kinds:?}");
-        assert!(matches!(kinds.iter().find(|(n, _)| *n == "name"), Some((_, PropKind::Text { .. }))), "{kinds:?}");
-        assert!(matches!(kinds.iter().find(|(n, _)| *n == "featured"), Some((_, PropKind::Boolean { target: Some(_), default: false }))), "{kinds:?}");
-        assert!(matches!(kinds.iter().find(|(n, _)| *n == "href"), Some((_, PropKind::Attribute { attribute, .. })) if attribute == "href"), "{kinds:?}");
-        assert!(matches!(kinds.iter().find(|(n, _)| *n == "children"), Some((_, PropKind::Slot { .. }))), "{kinds:?}");
-        assert_eq!(doc.instances.len(), 2);
-        let frame = doc.element(&plan.roots[0]).expect("frame");
-        assert_eq!(frame.attributes.get(crate::NAME_ATTRIBUTE).map(String::as_str), Some("Plans"));
-        assert_eq!(frame.styles.get("gap").map(String::as_str), Some("24px"));
-        assert_eq!(frame.attributes.get("class").map(String::as_str), Some("plans"));
-        let texts: Vec<&str> = doc.nodes.values().filter_map(|n| if let Node::Text(t) = n { Some(t.text.as_str()) } else { None }).collect();
-        assert!(texts.contains(&"Everything, for teams. Don't wait."), "{texts:?}");
-        assert!(texts.contains(&"Starter"), "the template shows the default: {texts:?}");
-        let template = doc.element(&c.template_root_ids[0]).expect("template root");
-        assert_eq!(template.styles.get("padding").map(String::as_str), Some("24px"), "Tailwind in a template");
-    }
-
-    #[test]
-    fn exported_react_reads_back_as_the_same_design() {
-        let (doc, plan) = import(&Document::empty("d", "D", 0.0), PRICING);
-        for (styling, lang) in [(Styling::Inline, Lang::Tsx), (Styling::Tailwind, Lang::Jsx), (Styling::Tailwind, Lang::Tsx)] {
-            let first = doc.to_react(Some(&plan.roots[0]), styling, lang).expect("export");
-            let (again, plan2) = import(&Document::empty("d", "D", 0.0), &first);
-            let second = again.to_react(Some(&plan2.roots[0]), styling, lang).expect("export again");
-            assert_eq!(first, second, "{styling:?} {lang:?}");
-        }
-        // The whole page, with several frames, unwraps the canvas wrapper.
-        let (two, _) = import(&doc, "export default function More() { return <div style={{ width: 200 }}>More</div>; }");
-        let all = two.to_react(None, Styling::Inline, Lang::Tsx).expect("page");
-        assert!(all.contains(crate::code::CANVAS_ATTRIBUTE), "{all}");
-        let (back, plan3) = import(&Document::empty("d", "D", 0.0), &all);
-        assert_eq!(plan3.roots.len(), 2);
-        assert_eq!(back.to_react(None, Styling::Inline, Lang::Tsx).expect("page again"), all);
-    }
-
-    #[test]
-    fn bare_jsx_and_logic_import_with_warnings() {
-        let (doc, plan) = import(&Document::empty("d", "D", 0.0), "<div className=\"p-4\">{items.map(i => <p>{i}</p>)}<b>Hi</b></div>");
-        assert_eq!(plan.roots.len(), 1);
-        assert!(plan.warnings.iter().any(|w| w.contains("logic")), "{:?}", plan.warnings);
-        assert!(doc.nodes.values().any(|n| matches!(n, Node::Text(t) if t.text == "Hi")));
-        assert!(crate::jsx::looks_like_jsx("export default function A() {}") && !crate::jsx::looks_like_jsx("<div class=\"a\">x</div>"));
-    }
-}
-
-
-#[test]
-fn composed_tailwind_motion_keeps_generated_keyframes_and_distinct_authored_blocks() {
-    let doc = Document::empty("d", "D", 0.0);
-    let html = "<style>@keyframes fade{from{opacity:0}} @keyframes fade{to{opacity:1}}</style><div class='translate-x-4 rotate-45 animate-spin'></div>";
-    let import = doc.import_html(html, crate::html::Target::Append { parent: None }).unwrap();
-    let doc = doc.apply(&Transaction::new("Motion import", import.operations)).unwrap().document;
-    let root = doc.visible_roots(&None).pop().unwrap();
-    assert_eq!(doc.element(&root).unwrap().styles["transform"], "translateX(16px) rotate(45deg)");
-    let css = doc.css_without_tailwind();
-    assert_eq!(css.matches("@keyframes fade{").count(), 2);
-    assert!(css.contains("@keyframes spin{"));
 }
 
 #[test]

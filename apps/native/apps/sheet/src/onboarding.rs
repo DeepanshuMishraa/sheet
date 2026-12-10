@@ -2,7 +2,7 @@
 //!
 //! 1. **Tour**: a short intro ("This is Sheet."), then one look at Sheet as a bento grid.
 //!    Each card fills with a small live illustration in the app's own interface (real CSS
-//!    being dragged, agents connecting, React becoming layers, a component rippling to its
+//!    being dragged, agents connecting, HTML becoming layers, a component rippling to its
 //!    instances, versions, shaders, comments).
 //! 2. **Setup**: everything Sheet needs on one page: appearance, accent and agents.
 //! 3. **Welcome**: a welcome and one button to start designing.
@@ -570,7 +570,7 @@ fn tour(t: &Theme, o: &Onboarding, w: f32, h: f32) -> El {
     let cells: [(f32, f32, f32, &str, &str, El); 7] = [
         (0.0, 0.0, wide, "Real HTML and CSS", "Every layer is a real element. What you draw is what ships.", canvas_pic(t, c)),
         (wide, 0.0, rest, "Your agents, on the canvas", "Claude Code, Codex, Cursor and more.", agents_pic(t, o, c, rest / k, ph)),
-        (0.0, rh, cw, "Paste React", "JSX, TSX and Tailwind become layers.", react_pic(t, c)),
+        (0.0, rh, cw, "Paste HTML", "HTML and CSS become layers.", html_pic(t, c)),
         (cw, rh, cw, "Components with props", "Change the main; instances follow.", components_pic(t, c)),
         (wide, rh, rest, "Every version kept", "Save with ⌘S. Branch to try an idea.", history_pic(t, c, rest / k - 48.0)),
         (0.0, rh * 2.0, cw, "Icons and live shaders", "Hugeicons, Lucide and GPU shaders.", assets_pic(t, c)),
@@ -746,10 +746,10 @@ fn flow(t: &Theme, c: f32) -> El {
         .child(el().absolute(ease(p / 0.8) * 22.0, 2.0).size(4.0, 4.0).radius(2.0).fill(t.accent.alpha(1.0 - ((p - 0.8) / 0.2).clamp(0.0, 1.0))))
 }
 
-/// TSX with Tailwind typing out, and the card it becomes.
-fn react_pic(t: &Theme, c: f32) -> El {
+/// HTML typing out, and the card it becomes.
+fn html_pic(t: &Theme, c: f32) -> El {
     let since = c % 8.0;
-    let src = ["<div className=", "  \"rounded-xl", "   p-4 shadow\">", "  Pro"];
+    let src = ["<div style=", "  \"radius:12px", "   padding:16px\">", "  Pro"];
     let mut budget = ((since - 0.3).max(0.0) * 26.0) as usize;
     let mut lines = col().gap(3.0);
     for (i, line) in src.into_iter().enumerate() {
@@ -759,7 +759,7 @@ fn react_pic(t: &Theme, c: f32) -> El {
         budget = budget.saturating_sub(n);
     }
     let chip = solid_sheet(t, col().w(128.0).padding(10.0).gap(6.0), 10.0)
-        .child(label("Plan.tsx", XS, t.muted_fg))
+        .child(label("plan.html", XS, t.muted_fg))
         .child(lines);
     let made = since > 2.4;
     let lift = if made { wave(since - 2.4, 2.4) } else { 0.0 };
@@ -770,14 +770,14 @@ fn react_pic(t: &Theme, c: f32) -> El {
         .child(label("$12 a month", XS, Color::BLACK.alpha(0.55)))
         .child(gloss(t, t.accent, el().mt(6.0).h(18.0).w_full().radius(6.0)));
     let right = if made {
-        col().key("welcome/react/out").gap(5.0).items_start()
-            .child(row().gap(4.0).items_center().child(icon("component", 10.0, t.component)).child(label("Plan", XS, t.component)))
+        col().key("welcome/html/out").gap(5.0).items_start()
+            .child(label("Plan", XS, t.muted_fg))
             .child(card)
             .transition(Transition::scale(0.9).combined(Transition::opacity()).combined(Transition::blur(4.0)))
             .transition_motion(Spring::new(0.45, 0.1), mo::EXIT)
             .animated_changes()
     } else {
-        el().key("welcome/react/wait").size(92.0, 90.0)
+        el().key("welcome/html/wait").size(92.0, 90.0)
     };
     col().w_full().h_full().center().pb(10.0).child(row().gap(10.0).items_center().child(chip).child(flow(t, c)).child(right))
 }
@@ -1090,7 +1090,7 @@ fn welcome(t: &Theme, h: f32) -> El {
     col().w_full().min_h(h).items_center().justify_center().pb(24.0)
         .child(mark.mb(18.0))
         .child(words("Welcome to Sheet.", display(48.0), t.ink, "welcome/ready/title", 0.2, 0.08))
-        .child(arrive(label("Start from a blank page, paste some React, or hand a brief to an agent.", BODY, t.muted_fg).mt(14.0), 0.45))
+        .child(arrive(label("Start from a blank page, paste some HTML, or hand a brief to an agent.", BODY, t.muted_fg).mt(14.0), 0.45))
         .child(arrive(row().mt(36.0).gap(10.0).items_center().child(back_button(t, Page::Setup, "Back")).child(start), 0.6))
         .child(arrive(row().mt(64.0).gap(48.0).items_start()
             .child(shortcut(t, &["⌘", "N"], "New design"))

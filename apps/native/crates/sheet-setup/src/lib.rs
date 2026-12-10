@@ -191,7 +191,7 @@ pub const SKILL_FILES: &[(&str, &str)] = &[
     ("SKILL.md", include_str!("../../../../../skills/sheet-design-guide/SKILL.md")),
     ("agents/openai.yaml", include_str!("../../../../../skills/sheet-design-guide/agents/openai.yaml")),
     ("references/design-craft.md", include_str!("../../../../../skills/sheet-design-guide/references/design-craft.md")),
-    ("references/materials-and-exports.md", include_str!("../../../../../skills/sheet-design-guide/references/materials-and-exports.md")),
+    ("references/assets-and-exports.md", include_str!("../../../../../skills/sheet-design-guide/references/assets-and-exports.md")),
     ("references/mcp-tools.md", include_str!("../../../../../skills/sheet-design-guide/references/mcp-tools.md")),
     ("references/mcp-tools.json", include_str!("../../sheet-server/src/tools.json")),
     ("references/native-workflows.md", include_str!("../../../../../skills/sheet-design-guide/references/native-workflows.md")),

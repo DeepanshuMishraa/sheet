@@ -8,7 +8,6 @@
 
 pub mod cascade;
 pub mod color;
-pub mod glass;
 pub mod container;
 pub mod length;
 pub mod paint;
