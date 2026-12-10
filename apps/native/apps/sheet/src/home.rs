@@ -318,7 +318,7 @@ fn new_tile(t: &Theme, hovered: bool) -> El {
                 crate::tabs::reveal_active(s, tx);
             })
             .child(frame(t, hovered).fill(well).center()
-                // The one hover in Sheet you can feel: a tick as the pointer enters the card.
+                // A tick as the pointer enters the card, as on every design tile.
                 .on_hover_change_any(|on: bool, tx: &mut rune::Tx| {
                     if on {
                         crate::widgets::tick(tx);
@@ -366,7 +366,14 @@ fn tile(t: &Theme, d: &DesignSummary, p: Option<&Rc<Preview>>, hovered: bool, me
             .on_hover_change(move |s: &mut App, on: bool, _tx: &mut rune::Tx| s.hover_tile(&hover_key, on))
             .on_press(move |s: &mut App| s.open(&id_open))
             .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut rune::Tx| s.open_file_menu(id_menu.clone(), p.into()))
-            .child(frame(t, lifted).fill(t.canvas).child(picture))
+            // A tick as the pointer enters the picture, as on the New design card.
+            .child(frame(t, lifted).fill(t.canvas)
+                .on_hover_change_any(|on: bool, tx: &mut rune::Tx| {
+                    if on {
+                        crate::widgets::tick(tx);
+                    }
+                })
+                .child(picture))
             .child(
                 row().w_full().pl(2.0).gap(6.0).items_center()
                     .child(col().grow(1.0).min_w(0.0).gap(2.0)
