@@ -73,6 +73,14 @@ pub struct DesignSummary {
     pub node_count: usize,
 }
 
+/// A design's identity and revision, for change detection without its document.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DesignHead {
+    pub id: String,
+    pub name: String,
+    pub revision: i64,
+}
+
 #[derive(Clone, Debug)]
 pub struct DesignRecord {
     pub summary: DesignSummary,
@@ -237,6 +245,10 @@ impl Db {
 
     fn init(conn: Connection, asset_dir: Option<PathBuf>) -> Result<Db, DbError> {
         conn.pragma_update(None, "journal_mode", "WAL").map_err(sql("enable WAL"))?;
+        // In WAL mode NORMAL skips the fsync on every commit (checkpoints still sync), so
+        // agents' many small writes stay fast. A crash cannot corrupt the file; at worst a
+        // power loss drops the last commits.
+        conn.pragma_update(None, "synchronous", "NORMAL").map_err(sql("set synchronous"))?;
         conn.pragma_update(None, "foreign_keys", "ON").map_err(sql("enable foreign keys"))?;
         conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(sql("set busy timeout"))?;
         conn.execute_batch(SCHEMA).map_err(sql("create schema"))?;
@@ -276,6 +288,20 @@ impl Db {
             })
             .map_err(sql("list designs"))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(sql("read design rows"))
+    }
+
+    /// What [`Db::list`] returns, minus the documents: cheap enough for the file list to poll.
+    pub fn design_heads(&self, listing: Listing) -> Result<Vec<DesignHead>, DbError> {
+        let filter = match listing {
+            Listing::Active => "archived_at IS NULL",
+            Listing::Archived => "archived_at IS NOT NULL",
+        };
+        let q = format!("SELECT id, name, revision FROM design WHERE user_id = ?1 AND {filter} ORDER BY updated_at DESC");
+        let mut stmt = self.conn.prepare_cached(&q).map_err(sql("list design heads"))?;
+        let rows = stmt
+            .query_map(params![LOCAL_USER], |r| Ok(DesignHead { id: r.get(0)?, name: r.get(1)?, revision: r.get(2)? }))
+            .map_err(sql("list design heads"))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sql("read design heads"))
     }
 
     /// Revisions across both listings, without loading canvas documents.
@@ -911,6 +937,20 @@ mod tests {
         assert_eq!(db.list(Listing::Active).map(|l| l.len()).ok(), Some(0));
         assert_eq!(db.list(Listing::Archived).map(|l| l.len()).ok(), Some(1));
         assert!(db.delete(&d.id).is_ok());
+    }
+
+    #[test]
+    fn heads_match_the_listing_without_documents() {
+        let Ok(db) = Db::in_memory() else { panic!("db opens") };
+        let Ok(a) = db.create("A") else { panic!("create") };
+        let Ok(b) = db.create("B") else { panic!("create") };
+        assert!(db.rename(&b.id, "B2").is_ok());
+        assert!(db.set_archived(&a.id, true).is_ok());
+        let heads = |l| db.design_heads(l).unwrap_or_default();
+        let from_list = |l| db.list(l).unwrap_or_default().into_iter().map(|d| DesignHead { id: d.id, name: d.name, revision: d.revision }).collect::<Vec<_>>();
+        assert_eq!(heads(Listing::Active), from_list(Listing::Active));
+        assert_eq!(heads(Listing::Archived), from_list(Listing::Archived));
+        assert_eq!(heads(Listing::Active).len(), 1);
     }
 
     #[test]

@@ -520,9 +520,10 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         Screen::Home(h) => {
             if due_home {
                 *last_home_poll = clock;
-                if let Ok(list) = db.list(h.listing()) {
-                    let same = list.len() == h.designs.len()
-                        && list.iter().zip(&h.designs).all(|(a, b)| a.id == b.id && a.revision == b.revision && a.name == b.name);
+                // Heads only: loading every document every two seconds read megabytes on the UI thread.
+                if let Ok(heads) = db.design_heads(h.listing()) {
+                    let same = heads.len() == h.designs.len()
+                        && heads.iter().zip(&h.designs).all(|(a, b)| a.id == b.id && a.revision == b.revision && a.name == b.name);
                     if !same {
                         h.refresh(db);
                         changed = true;
