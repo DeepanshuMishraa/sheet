@@ -43,6 +43,8 @@ pub(crate) fn install(app: rune::App<crate::App>) -> rune::App<crate::App> {
     let window = Rc::new(OnceCell::<rune::WindowHandle>::new());
     let created_window = Rc::clone(&window);
     let mut feedback = ResizeFeedback::default();
+    // Rune keeps one frame-drawn hook, so the light window material rides on this one.
+    let mut material = crate::window_material::Material::default();
     app.on_window(move |handle| {
         created_window.get_or_init(|| handle.clone());
     })
@@ -59,6 +61,7 @@ pub(crate) fn install(app: rune::App<crate::App>) -> rune::App<crate::App> {
         else {
             return;
         };
+        material.sync(&window, number as isize);
         let size = window.frame().size;
         if feedback.should_tick(
             (size.width, size.height),

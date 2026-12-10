@@ -1457,8 +1457,6 @@ fn main() {
     let app = menu::install_file_menu(app);
     #[cfg(target_os = "macos")]
     let app = window_haptics::install(app);
-    #[cfg(target_os = "macos")]
-    let app = window_material::install(app);
     app.run();
 }
 

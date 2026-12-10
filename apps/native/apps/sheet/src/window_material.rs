@@ -15,33 +15,22 @@ pub(crate) fn want_light(light: bool) {
     LIGHT.store(light, Ordering::Relaxed);
 }
 
+/// The installed light material, kept in step with the window from the one frame-drawn hook
+/// (`window_haptics::install`; Rune keeps a single `on_frame_drawn`).
 #[cfg(target_os = "macos")]
-pub(crate) fn install(app: rune::App<crate::App>) -> rune::App<crate::App> {
-    use std::{cell::OnceCell, cell::RefCell, rc::Rc};
+#[derive(Default)]
+pub(crate) struct Material {
+    /// The installed view and the window number it lives in, so a new window gets its own.
+    installed: Option<(isize, objc2::rc::Retained<objc2_app_kit::NSVisualEffectView>)>,
+}
 
-    use objc2::MainThreadMarker;
-    use objc2::rc::Retained;
-    use objc2_app_kit::{NSApplication, NSVisualEffectMaterial, NSVisualEffectView};
-
-    // Rune refreshes this handle if it recreates the native window.
-    let window = Rc::new(OnceCell::<rune::WindowHandle>::new());
-    let created_window = Rc::clone(&window);
-    // The installed view and the window number it lives in, so a new window gets its own.
-    let installed: RefCell<Option<(isize, Retained<NSVisualEffectView>)>> = RefCell::new(None);
-    app.on_window(move |handle| {
-        created_window.get_or_init(|| handle.clone());
-    })
-    .on_frame_drawn(move |_| {
-        let Some(number) = window.get().and_then(rune::WindowHandle::window_number) else {
-            return;
-        };
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
+#[cfg(target_os = "macos")]
+impl Material {
+    /// Shows the material in light and hides it in dark, installing it in `window` first.
+    pub(crate) fn sync(&mut self, window: &objc2_app_kit::NSWindow, number: isize) {
         let light = LIGHT.load(Ordering::Relaxed);
-        let mut slot = installed.borrow_mut();
-        if let Some((n, view)) = slot.as_ref() {
-            if *n == number as isize {
+        if let Some((n, view)) = self.installed.as_ref() {
+            if *n == number {
                 if view.isHidden() == light {
                     view.setHidden(!light);
                 }
@@ -49,11 +38,9 @@ pub(crate) fn install(app: rune::App<crate::App>) -> rune::App<crate::App> {
             }
             view.removeFromSuperview();
         }
-        let Some(ns_window) = NSApplication::sharedApplication(mtm).windowWithWindowNumber(number as isize) else {
-            return;
-        };
-        let Some(view) = sheet_appkit::material_behind_content(&ns_window, NSVisualEffectMaterial::FullScreenUI) else { return };
-        view.setHidden(!light);
-        *slot = Some((number as isize, view));
-    })
+        self.installed = sheet_appkit::material_behind_content(window, objc2_app_kit::NSVisualEffectMaterial::FullScreenUI).map(|view| {
+            view.setHidden(!light);
+            (number, view)
+        });
+    }
 }
