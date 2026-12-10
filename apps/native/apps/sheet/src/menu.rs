@@ -168,11 +168,7 @@ pub fn install_file_menu(app: rune::App<App>) -> rune::App<App> {
             if let Some(e) = s.editor_mut() { e.fit(); }
         }).id("view/fit").menu("View"))
         .menu_item(rune::MenuItem::new("Zoom to Selection", |s: &mut App, _| {
-            let Some(e) = s.editor_mut() else { return };
-            let Some([x, y, w, h]) = e.selected.as_deref().and_then(|id| e.displayed_rect(id)) else { return };
-            let [_, _, vw, vh] = e.viewport;
-            let zoom = ((vw - 80.0) / w.max(1.0)).min((vh - 80.0) / h.max(1.0)).clamp(crate::editor::MIN_ZOOM, 1.0);
-            e.set_camera([(vw - w * zoom) * 0.5 - x * zoom, (vh - h * zoom) * 0.5 - y * zoom], zoom);
+            if let Some(e) = s.editor_mut() { e.zoom_to_selection(); }
         }).id("view/selection").menu("View"))
         .menu_item(rune::MenuItem::new("Actual Size", |s: &mut App, _| {
             if let Some(e) = s.editor_mut() {

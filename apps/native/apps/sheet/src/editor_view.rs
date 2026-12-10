@@ -613,13 +613,13 @@ fn components(t: &Theme, ed: &Editor, height: f32) -> El {
         let generic = matches!(c.name.as_str(), "div" | "span" | "a" | "p" | "svg" | "nav" | "button");
         list = list.child(
             row().key(format!("component/{}", c.id)).w_full().h(LAYER_ROW).px(6.0).gap(7.0).items_center().radius(6.0).hover(t.component.alpha(0.08)).focusable(true).felt().press_scale(mo::PRESS)
-                .help("Click to insert an instance · right-click to rename, copy or delete")
+                .help("Click to go to it · right-click to insert, rename, copy or delete")
                 .child(el().size(14.0, 14.0).center().child(icon("component", 12.0, t.component)))
                 .child(label(c.name.clone(), ty::SM, t.ink).truncate().grow(1.0).min_w(0.0))
                 .children((duplicate || generic).then(|| label("!", ty::SM, t.destructive)
                     .help(if duplicate { "Another component has this name" } else { "Name this component for what it does" })))
                 .child(label(format!("{uses}"), ty::MONO_XS, t.muted_fg).px(5.0).h(16.0).radius(5.0).fill(t.field))
-                .on_press(move |s: &mut App| s.with_editor(|e, db| e.insert_instance(db, &id)))
+                .on_press(move |s: &mut App| s.with_editor(|e, db| e.go_to_component(db, &id)))
                 .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut Tx| s.open_menu(component_menu(&menu_id, p.into()))),
         );
     }

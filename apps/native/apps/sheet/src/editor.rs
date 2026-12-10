@@ -57,8 +57,9 @@ pub enum Gesture {
     Inert,
     /// Resizing from a handle. `handle` is -1, 0 or 1 per axis (left/none/right, top/none/bottom);
     /// `start` is the box in page points at the press, `origin` its authored left/top when it
-    /// is free-positioned, and `base` the document the preview is drawn from.
-    Resizing { id: NodeId, handle: [i8; 2], start: [f32; 4], origin: Option<(f32, f32)>, base: Rc<Document>, styles: BTreeMap<String, Option<String>> },
+    /// is free-positioned, `base` the document the preview is drawn from, and `content_box`
+    /// whether its width and height exclude padding and borders at the press.
+    Resizing { id: NodeId, handle: [i8; 2], start: [f32; 4], origin: Option<(f32, f32)>, content_box: bool, base: Rc<Document>, styles: BTreeMap<String, Option<String>> },
     /// Drawing a rectangle from `start` to `now`, both in page points.
     Drawing { start: [f32; 2], now: [f32; 2] },
     /// A pen press that placed a point; dragging pulls out its handle.
@@ -2559,6 +2560,28 @@ impl Editor {
         self.transact(db, Transaction::new(format!("Delete {name}"), vec![Operation::ComponentDelete { id: component.to_owned() }]));
     }
 
+    /// Selects an instance of `component` and brings it into view, switching page if needed.
+    /// Pressing again steps to its next instance; with none placed yet, inserts the first.
+    pub fn go_to_component(&mut self, db: &Db, component: &str) {
+        let roots: Vec<NodeId> = self.doc.instances.values().filter(|i| i.component_id == component).map(|i| i.root_id.clone()).collect();
+        let next = self.selected.as_ref().and_then(|s| roots.iter().position(|r| r == s)).map_or(0, |i| (i + 1) % roots.len());
+        let Some(root) = roots.get(next).cloned() else {
+            self.insert_instance(db, component);
+            return;
+        };
+        self.reveal(&root);
+        self.zoom_to_selection();
+    }
+
+    /// Centres the selection on the canvas, zoomed to fit it (never past 100%).
+    pub fn zoom_to_selection(&mut self) {
+        let Some([x, y, w, h]) = self.selected.as_deref().and_then(|id| self.displayed_rect(id)) else { return };
+        let [_, _, vw, vh] = self.viewport;
+        let zoom = ((vw - 80.0) / w.max(1.0)).min((vh - 80.0) / h.max(1.0)).clamp(MIN_ZOOM, 1.0);
+        self.set_camera([(vw - w * zoom) * 0.5 - x * zoom, (vh - h * zoom) * 0.5 - y * zoom], zoom);
+        self.fitted = true;
+    }
+
     /// An instance of `component`: inside the selected element, or placed like an insert.
     pub fn insert_instance(&mut self, db: &Db, component: &str) {
         let (parent, x, y) = self.place_insert(0.0, 0.0);
@@ -2825,19 +2848,23 @@ impl Editor {
         }
         let start = self.layout.boxes[i].rect;
         let origin = self.movable(&id);
-        self.gesture = Gesture::Resizing { id, handle, start, origin, base: self.doc.clone(), styles: BTreeMap::new() };
+        let content_box = self.styled.by_id.get(&id).is_some_and(|&s| !self.styled.nodes[s].style.box_sizing_border);
+        self.gesture = Gesture::Resizing { id, handle, start, origin, content_box, base: self.doc.clone(), styles: BTreeMap::new() };
     }
 
     /// Redraws the resized box from the press-time document, without saving.
     pub fn preview_resize(&mut self, delta: [f32; 2], keep_ratio: bool) {
-        let Gesture::Resizing { id, handle, start, origin, base, styles } = &mut self.gesture else { return };
+        let Gesture::Resizing { id, handle, start, origin, content_box, base, styles } = &mut self.gesture else { return };
         *styles = resize_styles(*handle, *start, *origin, delta, keep_ratio);
+        // The handles drag the border box; a content-box size would jump by the padding.
+        if *content_box && !styles.is_empty() {
+            styles.insert("box-sizing".to_owned(), Some("border-box".to_owned()));
+        }
         let id = id.clone();
-        let tx = Transaction::new("Resize", vec![Operation::NodePatch {
-            id: id.clone(),
-            patch: NodePatch::Element { tag: None, attributes: BTreeMap::new(), styles: styles.clone() },
-        }]);
-        if let Ok(result) = base.apply(&tx) {
+        // An instance's nodes take styles as overrides; a plain patch would be refused and the
+        // box would only move on release.
+        let Some(op) = style_operation(base, &id, styles.clone()) else { return };
+        if let Ok(result) = base.apply(&Transaction::new("Resize", vec![op])) {
             self.doc = Rc::new(result.document);
             self.lay_out_live(&id);
         }
@@ -5309,6 +5336,38 @@ mod tests {
         assert!(ed.live_root.is_none() && ed.canvas_gen > before, "the release lays the page out in full");
         assert_eq!(ed.layout.by_node.get(&b).map(|&i| ed.layout.boxes[i].rect), live, "the preview matched the saved layout");
         assert_eq!(style(&ed, &b, "width").as_deref(), Some("150px"));
+    }
+
+    #[test]
+    fn an_instance_resizes_live_before_the_release() {
+        let (db, mut ed) = editor();
+        ed.new_component(&db);
+        let root = ed.selected.clone().expect("the new instance is selected");
+        let start = ed.layout.by_node.get(&root).map(|&i| ed.layout.boxes[i].rect).expect("laid out");
+        ed.begin_resize([1, 1]);
+        ed.preview_resize([30.0, 20.0], false);
+        let live = ed.layout.by_node.get(&root).map(|&i| ed.layout.boxes[i].rect).expect("laid out");
+        assert_eq!(live[2], start[2] + 30.0, "the box follows the pointer before release");
+        ed.end_resize(&db, false);
+        assert_eq!(ed.layout.by_node.get(&root).map(|&i| ed.layout.boxes[i].rect), Some(live), "{:?}", ed.status);
+    }
+
+    #[test]
+    fn pressing_a_component_goes_to_its_instances_without_adding_one() {
+        let (db, mut ed) = editor();
+        ed.new_component(&db);
+        let c = ed.doc.components.keys().next().cloned().expect("component");
+        ed.insert_instance(&db, &c);
+        let roots: Vec<NodeId> = ed.doc.instances.values().map(|i| i.root_id.clone()).collect();
+        assert_eq!(roots.len(), 2);
+        ed.select(None);
+        ed.go_to_component(&db, &c);
+        assert_eq!(ed.selected.as_ref(), Some(&roots[0]));
+        ed.go_to_component(&db, &c);
+        assert_eq!(ed.selected.as_ref(), Some(&roots[1]), "pressing again steps to the next instance");
+        ed.go_to_component(&db, &c);
+        assert_eq!(ed.selected.as_ref(), Some(&roots[0]), "and wraps around");
+        assert_eq!(ed.doc.instances.len(), 2, "nothing is inserted");
     }
 
     #[test]
