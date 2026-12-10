@@ -344,7 +344,7 @@ fn go(t: &Theme, key: &str, text: &str, next: impl Fn(&mut App, &mut Tx) + 'stat
 
 /// The glass chip beside it, to go back a page.
 fn back_button(t: &Theme, to: Page, text: &str) -> El {
-    chip_shell(t, row().key(format!("welcome/back/{to:?}")).h(36.0).px(15.0).radius(10.0).continuous_corners().items_center())
+    chip_shell(t, row().key(format!("welcome/back/{to:?}")).h(36.0).px(15.0).radius(10.0).continuous_corners().items_center(), 10.0)
         .child(label(text.to_owned(), MEDIUM, t.ink))
         .on_press(move |s: &mut App, tx: &mut Tx| s.welcome_page(to, tx))
 }

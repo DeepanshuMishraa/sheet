@@ -12,8 +12,13 @@ use crate::icons::icon;
 use crate::theme::{Theme, mo, ty};
 use crate::widgets::{field_input, label};
 
-/// The tab on screen: a soft tint and hairline that read on glass and solid chrome alike.
+/// The tab on screen: clear lens glass with Liquid Glass on (macOS), like the rest of the
+/// titlebar chrome; otherwise a soft tint and hairline. Call it before adding content: the
+/// glass goes in as the first child, under it.
 fn raised(t: &Theme, e: El) -> El {
+    if t.lens() {
+        return e.child(crate::lens::glass_layer(crate::lens::Glass::clear(t.dark), 7.0));
+    }
     e.fill(t.ink.alpha(if t.dark { 0.09 } else { 0.06 }))
         .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: t.ink.alpha(if t.dark { 0.1 } else { 0.08 }), inset: false })
 }

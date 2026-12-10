@@ -16,25 +16,28 @@ fn pressable(t: &Theme, e: El) -> El {
     e.hover(t.hover).press(t.hover).focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER)
 }
 
-/// A secondary button: a small glass chip (light at the top, a specular rim, a hairline and a
-/// soft drop), ink on top.
+/// A secondary button: a small chip of clear glass (a solid lit chip with Liquid Glass off),
+/// ink on top.
 pub fn ghost(t: &Theme, key: &str, s: impl Into<String>) -> El {
-    chip_shell(t, row().key(key.to_owned()).h(28.0).px(11.0).radius(9.0).continuous_corners().items_center().justify_center())
+    chip_shell(t, row().key(key.to_owned()).h(28.0).px(11.0).radius(9.0).continuous_corners().items_center().justify_center(), 9.0)
         .child(label(s, ty::SM, t.ink))
 }
 
-/// The glass chip `ghost` buttons wear, for callers that lay out their own content.
-pub fn chip_shell(t: &Theme, e: El) -> El {
+/// The chip `ghost` buttons wear, for callers that lay out their own content. With the lens
+/// it is clear glass (added as `e`'s first child, so call this before adding content; `radius`
+/// is `e`'s corner radius); otherwise light at the top, a specular rim, a hairline and a soft
+/// drop.
+pub fn chip_shell(t: &Theme, e: El, radius: f32) -> El {
+    let e = e.hover_brightness(if t.dark { 1.15 } else { 0.98 }).focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER);
+    if t.lens() {
+        return e.child(crate::lens::glass_layer(crate::lens::Glass::clear(t.dark), radius));
+    }
     let (top, bottom) = if t.dark { (Color::WHITE.alpha(0.13), Color::WHITE.alpha(0.06)) } else { (Color::WHITE, rune::color::hex("#f3f3f1").unwrap_or(Color::WHITE)) };
     e.fill(bottom)
         .gradient(top, bottom)
         .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: if t.dark { Color::WHITE.alpha(0.1) } else { Color::BLACK.alpha(0.14) }, inset: false })
         .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 0.0, spread: 0.0, color: Color::WHITE.alpha(if t.dark { 0.14 } else { 1.0 }), inset: true })
         .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: Color::BLACK.alpha(if t.dark { 0.35 } else { 0.08 }), inset: false })
-        .hover_brightness(if t.dark { 1.15 } else { 0.98 })
-        .focusable(true)
-        .felt().press_scale(mo::PRESS)
-        .motion(mo::HOVER)
 }
 
 /// The filled button: the accent, ink on top.
@@ -60,13 +63,16 @@ pub fn accent_shell(t: &Theme, e: El) -> El {
 }
 
 /// Titlebar chrome over the window's vibrancy (the home search, the theme and settings
-/// capsule, the branch chip, an open panel toggle): a clear glass capsule drawn by Rune, so it
-/// reads the same in light and dark. It frosts what is under it, is lit along the top and edged
-/// by a hairline, with no grey cast. Native `NSGlassEffectView` here came out faint in light
-/// and murky in dark.
-pub fn chrome_glass(t: &Theme, e: El) -> El {
+/// capsule, Play's controls): clear lens glass on macOS, added as `e`'s first child (call this
+/// before adding content; `radius` is `e`'s corner radius). Native `NSGlassEffectView` here
+/// came out faint in light and murky in dark. Elsewhere a frosted capsule lit along the top
+/// and edged by a hairline; with Liquid Glass off, a wash of the vibrancy.
+pub fn chrome_glass(t: &Theme, e: El, radius: f32) -> El {
     if !t.liquid {
         return crate::theme::vibrant_chrome(t, e);
+    }
+    if t.lens() {
+        return e.child(crate::lens::glass_layer(crate::lens::Glass::clear(t.dark), radius));
     }
     let (top, bottom, edge, lit) = if t.dark {
         (Color::WHITE.alpha(0.13), Color::WHITE.alpha(0.07), Color::WHITE.alpha(0.12), Color::WHITE.alpha(0.18))
@@ -203,9 +209,11 @@ fn held(key: &str) -> bool {
     HELD.with(|h| h.borrow().as_deref() == Some(key))
 }
 
-/// The far shadow a held drop of glass casts: near ones would refract into its rim.
+/// The far shadow a held drop casts. None on lens glass: Rune fills a shadow under the whole
+/// box, which hazes through a clear drop.
 fn drop_shadow(t: &Theme) -> rune::Shadow {
-    rune::Shadow { x: 0.0, y: 6.0, blur: 14.0, spread: -2.0, color: Color::BLACK.alpha(if t.dark { 0.45 } else { 0.18 }), inset: false }
+    let color = if t.lens() { Color::TRANSPARENT } else { Color::BLACK.alpha(if t.dark { 0.45 } else { 0.18 }) };
+    rune::Shadow { x: 0.0, y: 6.0, blur: 14.0, spread: -2.0, color, inset: false }
 }
 
 /// A switch, as macOS draws one: a capsule that fills with the accent when on and a white
@@ -329,7 +337,9 @@ pub fn segmented(t: &Theme, key: &str, segs: Vec<Seg>, chosen: &str, pick: impl 
             let knob = el().key(pill_id.clone()).matched(pill_id.clone()).matched_in_place().matched_motion(rune::Spring::new(0.32, 0.18))
                 .absolute(0.0, 0.0).w_full().h_full().radius(8.0).continuous_corners()
                 .scale(if grabbed { 1.22 } else { 1.0 }).scale_motion(mo::GROW)
-                .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: if t.lens() { Color::TRANSPARENT } else if t.dark { Color::WHITE.alpha(0.12) } else { Color::BLACK.alpha(0.1) }, inset: false });
+                .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: if t.lens() && t.dark { Color::TRANSPARENT } else if t.dark { Color::WHITE.alpha(0.12) } else { Color::BLACK.alpha(0.1) }, inset: false })
+                // White glass on a light track needs an edge and a lift to read.
+                .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 3.0, spread: 0.0, color: if t.lens() && !t.dark { Color::BLACK.alpha(0.12) } else { Color::TRANSPARENT }, inset: false });
             // On macOS the knob is a drop of lens glass; elsewhere a lit white chip.
             cell = cell.child(if grabbed {
                 let knob = knob.box_shadow(drop_shadow(t));
@@ -413,13 +423,31 @@ pub fn solid_sheet(t: &Theme, e: El, radius: f32) -> El {
 /// faint hairline and a soft shadow) on every platform, never lens glass with a lit rim.
 pub fn modal(t: &Theme, key: &str, panel: El, dismiss: impl Fn(&mut App) + 'static) -> El {
     let sheet = solid_sheet(t, col().key(key.to_owned()).clip_rounded(16.0), 16.0);
+    dimmed(t, key, sheet.child(panel), dismiss)
+}
+
+/// A dialog sheet with a touch of the window's vibrancy (Settings): mostly the window's own
+/// surface, with what is under it blurred through faintly. It stays mostly opaque, as anything
+/// clearer shows the screen under it as blotches, and has a hairline edge but no box shadows
+/// (Rune fills those under the box, a haze through a translucent sheet).
+pub fn frosted_modal(t: &Theme, key: &str, panel: El, dismiss: impl Fn(&mut App) + 'static) -> El {
+    let fill = if t.dark { t.float.alpha(0.86) } else { t.background.alpha(0.84) };
+    let sheet = col().key(key.to_owned()).radius(16.0).continuous_corners().clip_rounded(16.0)
+        .fill(fill).backdrop_blur(48.0)
+        .border(1.0, if t.dark { Color::WHITE.alpha(0.1) } else { Color::BLACK.alpha(0.1) });
+    dimmed(t, key, sheet.child(panel), dismiss)
+}
+
+/// The dimmed window behind a dialog: it fades in and out with it, and a press on it runs
+/// `dismiss`.
+fn dimmed(t: &Theme, key: &str, sheet: El, dismiss: impl Fn(&mut App) + 'static) -> El {
     el().key(format!("{key}/backdrop")).absolute(0.0, 0.0).w_full().h_full().fill(Color::BLACK.alpha(if t.dark { 0.45 } else { 0.25 })).center()
         .motion(Spring::NONE)
         .animated_changes()
         .transition(Transition::opacity())
         .transition_motion(mo::FADE_IN, mo::FADE_OUT)
         .on_press(dismiss)
-        .child(sheet.child(panel).on_press(|_: &mut App| {}))
+        .child(sheet.on_press(|_: &mut App| {}))
 }
 
 /// What a notice reports, which sets its mark and tint.
@@ -495,20 +523,20 @@ pub fn toast_with(t: &Theme, key: &str, message: &str, notice: Notice, action: O
         .radius(14.0)
         .continuous_corners()
         .items_center();
-    // Lens glass on macOS (first, under the content); a frosted card elsewhere.
-    // Glass keeps only far shadows: near ones would refract into its rim as a grey ring.
+    // Lens glass on macOS (first, under the content), with no box shadows: Rune fills them
+    // under the whole box, a haze through the glass. A frosted card elsewhere.
     let shell = if t.lens() {
-        shell.box_shadow(ambient).child(crate::lens::glass_layer(crate::lens::Glass::panel(t.dark), 14.0))
+        shell.child(crate::lens::glass_layer(crate::lens::Glass::panel(t.dark), 14.0))
     } else {
         shell.fill(if t.dark { t.float.alpha(0.8) } else { Color::WHITE.alpha(0.82) }).backdrop_blur(18.0)
             .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: ring, inset: false })
             .box_shadow(highlight)
             .box_shadow(contact)
             .box_shadow(ambient)
+            // A deeper cast below than the other floating chrome: the toast sits above it.
+            .box_shadow(rune::Shadow { x: 0.0, y: 12.0, blur: 28.0, spread: -8.0, color: Color::BLACK.alpha(if t.dark { 0.55 } else { 0.18 }), inset: false })
     };
     shell
-        // A deeper cast below than the other floating chrome: the toast sits above it.
-        .box_shadow(rune::Shadow { x: 0.0, y: 12.0, blur: 28.0, spread: -8.0, color: Color::BLACK.alpha(if t.dark { 0.55 } else { 0.18 }), inset: false })
         .animated_changes()
         .transition(Transition::offset(0.0, 10.0).combined(Transition::scale(0.96)).combined(Transition::opacity()))
         .transition_motion(mo::ENTER, mo::EXIT)
@@ -551,7 +579,7 @@ pub fn slider(t: &Theme, key: &str, name: &str, readout: String, value: f32, cha
         pill.fill(bottom).gradient(top, bottom)
             .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: Color::BLACK.alpha(if t.dark { 0.25 } else { 0.06 }), inset: false })
     }
-    .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: if t.lens() { Color::TRANSPARENT } else if t.dark { Color::WHITE.alpha(0.12) } else { Color::BLACK.alpha(0.1) }, inset: false })
+    .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: if t.lens() && t.dark { Color::TRANSPARENT } else if t.dark { Color::WHITE.alpha(0.12) } else { Color::BLACK.alpha(0.1) }, inset: false })
     .child(handle);
     // While held, a drop of clear glass swells over the handle and rides with it, so the pill's
     // end and the field bend through it. It lands at its place at once (only its size springs),

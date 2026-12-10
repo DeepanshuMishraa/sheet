@@ -34,31 +34,33 @@ pub struct Glass {
 }
 
 impl Glass {
-    /// Toolbars and pills over the canvas: clear enough to see the design bend through.
+    /// Toolbars and pills over the canvas: clear glass the design bends through, with a smoked
+    /// body just deep enough for the icons on it to read over busy content.
     pub fn chrome(dark: bool) -> Glass {
-        if dark { Glass { frost: 0.4, veil: 0.62, shade: 0.2, bevel: 12.0 } } else { Glass { frost: 0.35, veil: 0.62, shade: 1.0, bevel: 12.0 } }
+        if dark { Glass { frost: 0.0, veil: 0.32, shade: 0.1, bevel: 14.0 } } else { Glass { frost: 0.0, veil: 0.4, shade: 1.0, bevel: 14.0 } }
     }
 
-    /// Menus, the palette and dialogs: frosted, with more veil, as text sits on them.
+    /// Menus and toasts: frosted, with more body, as text sits on them.
     pub fn panel(dark: bool) -> Glass {
-        if dark { Glass { frost: 0.9, veil: 0.84, shade: 0.16, bevel: 10.0 } } else { Glass { frost: 0.85, veil: 0.82, shade: 1.0, bevel: 10.0 } }
+        if dark { Glass { frost: 0.8, veil: 0.72, shade: 0.12, bevel: 10.0 } } else { Glass { frost: 0.8, veil: 0.72, shade: 1.0, bevel: 10.0 } }
     }
 
-    /// Small knobs (segmented, slider): a drop of clear glass, a touch brighter than its track
-    /// so the choice still reads.
+    /// Small knobs (the chosen segment, a slider's pill): a drop of glass a shade brighter
+    /// than its track, so the choice reads.
     pub fn knob(dark: bool) -> Glass {
-        if dark { Glass { frost: 0.0, veil: 0.3, shade: 0.42, bevel: 8.0 } } else { Glass { frost: 0.0, veil: 0.45, shade: 1.0, bevel: 8.0 } }
+        if dark { Glass { frost: 0.0, veil: 0.14, shade: 0.75, bevel: 8.0 } } else { Glass { frost: 0.0, veil: 0.9, shade: 1.0, bevel: 8.0 } }
     }
 
-    /// Tracks and capsules on the window's vibrancy (segmented tabs): clear glass, the
-    /// vibrancy bending through it with only a whisper of body and a lit rim.
+    /// Tracks, capsules and buttons on the window's vibrancy (segmented tabs, the search
+    /// field, ghost buttons): clear glass, the vibrancy showing through with only a whisper of
+    /// body and a lit rim.
     pub fn clear(dark: bool) -> Glass {
-        if dark { Glass { frost: 0.0, veil: 0.08, shade: 0.5, bevel: 10.0 } } else { Glass { frost: 0.0, veil: 0.12, shade: 1.0, bevel: 10.0 } }
+        if dark { Glass { frost: 0.0, veil: 0.06, shade: 0.6, bevel: 10.0 } } else { Glass { frost: 0.0, veil: 0.22, shade: 0.86, bevel: 10.0 } }
     }
 
     /// A knob while it is held: a clear drop with a deep rim, so the track bends through it.
     pub fn drop(dark: bool) -> Glass {
-        if dark { Glass { frost: 0.0, veil: 0.08, shade: 0.5, bevel: 10.0 } } else { Glass { frost: 0.0, veil: 0.06, shade: 1.0, bevel: 10.0 } }
+        if dark { Glass { frost: 0.0, veil: 0.04, shade: 0.6, bevel: 12.0 } } else { Glass { frost: 0.0, veil: 0.06, shade: 1.0, bevel: 12.0 } }
     }
 }
 
@@ -72,17 +74,19 @@ pub fn glass_layer(g: Glass, radius: f32) -> El {
 }
 
 /// The lens for one slot. No lens shadow and no multiplicative tint: both read as a grey,
-/// dirty glass. The body leans toward its shade through `veil` only, and the bevel bends
-/// shallowly so it never drags the shadow around the element into the rim. Smoked glass gets
-/// a quieter rim: a bright one on a dark body reads as a white outline, not light on glass.
+/// dirty glass. The body leans toward its shade through `veil` only; where the window is
+/// clear (its vibrancy) the glass stays that clear too (vendored rune-fx keeps the backdrop's
+/// alpha). The rim is a thin specular line, brightest where it faces the light (top left) with
+/// a fainter counter-light (bottom right). On dark glass it stays quiet: a bright one reads as a
+/// white outline, not light on glass. Light glass (shade 0.85 and up) takes a stronger one.
 fn lens(d: [f32; 4]) -> LensParams {
     let shade = d[2].clamp(0.0, 1.0);
     let g = (shade * 255.0).round() as u32;
-    let rim = if shade > 0.5 { 1.4 } else { 0.55 };
+    let rim = if shade >= 0.85 { 0.7 } else { 0.38 };
     LensParams {
         bevel: d[3].max(2.0),
-        depth: d[3].max(2.0) * 0.5,
-        dispersion: 0.06,
+        depth: d[3].max(2.0) * 0.6,
+        dispersion: 0.08,
         magnification: 1.0,
         frost: d[0].clamp(0.0, 1.0),
         shadow: 0.0,

@@ -1355,21 +1355,22 @@ pub(crate) fn play_bar(t: &crate::theme::Theme, ed: &Editor) -> rune::El {
         e.transition(rune::Transition::offset(0.0, -6.0).combined(rune::Transition::opacity()))
             .transition_motion(mo::ENTER, mo::EXIT)
     };
-    let exit = enter(
-        chrome_glass(t, icon_button(t, "prototype/stop", "close", "Exit Play · Esc").size(32.0, 32.0).radius(10.0).continuous_corners())
+    // The glass sits under each button (first child), so the button is its child.
+    let glass_button = |b: El| chrome_glass(t, el().size(32.0, 32.0).radius(10.0).continuous_corners(), 10.0).child(b.size(32.0, 32.0).radius(10.0).continuous_corners());
+    let exit = enter(glass_button(
+        icon_button(t, "prototype/stop", "close", "Exit Play · Esc")
             .label("Exit Play")
             .on_press(|s: &mut App| {
                 if let Some(ed) = s.editor_mut() {
                     ed.stop_prototype();
                 }
             }),
-    )
+    ))
     .pin(Some(16.0), Some(16.0), None, None);
     let devices = ed.play_devices();
     let current = ed.playable(&play.current);
     let frame = play.current.clone();
-    let previews = enter(chrome_glass(t, icon_button(t, "prototype/options", "more", "Browser previews")
-        .size(32.0, 32.0).radius(10.0).continuous_corners())
+    let previews = enter(glass_button(icon_button(t, "prototype/options", "more", "Browser previews")
         .on_press(move |s: &mut App| {
             let frame = frame.clone();
             s.open_menu(crate::menu::Menu::new("prototype/options", move |s, item, tx| {
@@ -1382,11 +1383,11 @@ pub(crate) fn play_bar(t: &crate::theme::Theme, ed: &Editor) -> rune::El {
             })
             .item(crate::menu::Item::new("browser", "Open in browser"))
             .item(crate::menu::Item::new("compare", "Compare")));
-        }))
+        })))
         .pin(None, Some(16.0), Some(16.0), None);
     let mut bar = el().w_full().h_full().child(exit).child(previews);
     if devices.len() > 1 {
-        let mut capsule = chrome_glass(t, row().key("prototype/device").h(32.0).padding(3.0).gap(2.0).radius(10.0).continuous_corners().items_center())
+        let mut capsule = chrome_glass(t, row().key("prototype/device").h(32.0).padding(3.0).gap(2.0).radius(10.0).continuous_corners().items_center(), 10.0)
             .animated_changes();
         for (device, frame) in devices {
             let on = Some(device) == current;

@@ -256,7 +256,7 @@ fn arrive(e: El, order: usize) -> El {
 fn new_tile(t: &Theme, hovered: bool) -> El {
     const KEY: &str = "home/new";
     let well = if t.dark { Color::WHITE.alpha(if hovered { 0.05 } else { 0.03 }) } else { Color::BLACK.alpha(if hovered { 0.035 } else { 0.022 }) };
-    let plus = chip_shell(t, el().size(44.0, 44.0).radius(22.0).center())
+    let plus = chip_shell(t, el().size(44.0, 44.0).radius(22.0).center(), 22.0)
         .scale(if hovered { 1.08 } else { 1.0 }).scale_motion(mo::LIFT)
         .rotate(if hovered { std::f32::consts::FRAC_PI_2 } else { 0.0 }).rotate_motion(mo::LIFT)
         .child(crate::icons::icon("plus", 18.0, t.ink));
@@ -349,13 +349,13 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
 
     // Search opens the ⌘K palette: a glass capsule on the window's centre line.
     const SEARCH_W: f32 = 340.0;
-    let search = chrome_glass(t, row().key("search").w(SEARCH_W).h(30.0).pl(10.0).pr(6.0).radius(10.0).continuous_corners().items_center().gap(8.0))
+    let search = chrome_glass(t, row().key("search").w(SEARCH_W).h(30.0).pl(10.0).pr(6.0).radius(10.0).continuous_corners().items_center().gap(8.0), 10.0)
         .hover(t.hover).focusable(true).felt().motion(mo::HOVER).label("Search designs")
         .child(crate::icons::icon("search", 14.0, t.muted_fg))
         .child(label("Search designs", ty::SM, t.muted_fg).grow(1.0))
         .child(kbd(t, "⌘K"))
         .on_press(|s: &mut App, tx: &mut rune::Tx| s.open_palette(tx));
-    let tools = chrome_glass(t, row().h(32.0).px(2.0).gap(0.0).radius(10.0).continuous_corners().items_center())
+    let tools = chrome_glass(t, row().h(32.0).px(2.0).gap(0.0).radius(10.0).continuous_corners().items_center(), 10.0)
         .child(theme_toggle(t, "theme"))
         .child(icon_button(t, "settings", "settings", "Settings  ⌘,").on_press(|s: &mut App| s.open_settings()));
     let bar = row().w_full().h(52.0).pl(leading.max(12.0) + 14.0).pr(12.0).items_center().gap(10.0).window_drag()

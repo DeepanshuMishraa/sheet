@@ -944,7 +944,7 @@ fn page(t: &Theme, ed: &Editor) -> El {
 
 /// A small "+ name" chip that adds a component property.
 fn add_chip(t: &Theme, key: &str, text: &str) -> El {
-    crate::widgets::chip_shell(t, row().key(key.to_owned()).h(24.0).pl(6.0).pr(9.0).gap(4.0).radius(7.0).continuous_corners().items_center())
+    crate::widgets::chip_shell(t, row().key(key.to_owned()).h(24.0).pl(6.0).pr(9.0).gap(4.0).radius(7.0).continuous_corners().items_center(), 7.0)
         .child(icon("plus", 11.0, t.muted_fg))
         .child(label(text.to_owned(), ty::XS, t.ink))
 }

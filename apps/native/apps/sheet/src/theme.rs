@@ -181,8 +181,9 @@ pub fn elevation(t: &Theme) -> [rune::Shadow; 3] {
 /// `radius` is `e`'s corner radius. Elsewhere it is the frosted slab below.
 pub fn glass(t: &Theme, e: rune::El, radius: f32, g: crate::lens::Glass) -> rune::El {
     if t.lens() {
-        // Only the far, soft lift: a near shadow would refract into the rim as a grey ring.
-        return e.box_shadow(elevation(t)[2]).child(crate::lens::glass_layer(g, radius));
+        // No box shadow: Rune fills shadows under the whole box, which reads as a haze through
+        // clear glass.
+        return e.child(crate::lens::glass_layer(g, radius));
     }
     if !t.liquid {
         return vibrant_chrome(t, e);

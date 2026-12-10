@@ -125,7 +125,7 @@ const FIGMA_IMPORTS: [FileAction; 2] = [FIGMA_LINK, FIGMA_FILE];
 
 /// The home screen's one import: Figma, by link or `.fig` file.
 pub fn import_button(t: &Theme) -> El {
-    crate::widgets::chip_shell(t, row().key("home/import").h(28.0).px(11.0).gap(7.0).radius(9.0).continuous_corners().items_center().justify_center())
+    crate::widgets::chip_shell(t, row().key("home/import").h(28.0).px(11.0).gap(7.0).radius(9.0).continuous_corners().items_center().justify_center(), 9.0)
         .focusable(true).label("Import from Figma")
         .child(crate::icons::figma_logo(14.0))
         .child(label("Import from Figma", ty::SM, t.ink))
