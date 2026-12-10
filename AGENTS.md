@@ -29,7 +29,6 @@ apps/native/crates/sheet-setup  Writes MCP config for Claude Code, Codex, Cursor
 apps/site                       The website (Vite + React, Cloudflare)
 skills/sheet-design-guide       The agent skill; copy changes to ~/.agents/skills and ~/.claude/skills
 docs                            README images, legal pages (privacy, terms)
-assets                          Design source files (app icon concepts)
 ```
 
 See `apps/native/README.md` for crate details and headless snapshot tooling.
