@@ -396,28 +396,28 @@ impl App {
         }
     }
 
-    /// Takes design `id` off the file list at once, undoable for a few seconds (`home.rs`):
-    /// its tab closes first.
-    pub fn delete_design(&mut self, id: &str) {
+    /// Archives design `id`: off the file list at once, undoable for a few seconds and from
+    /// the Archived view after (`home.rs`). Its tab closes first.
+    pub fn archive_design(&mut self, id: &str) {
         if self.tab_order.iter().any(|t| t == id) {
             self.close_tab(id);
         }
         self.with_home(|h, db| {
-            let result = h.delete(db, id);
+            let result = h.archive(db, id);
             h.refresh(db);
             if let Err(e) = result {
-                h.error = Some(format!("This design could not be deleted: {e}. It is still in your designs; try again."));
+                h.error = Some(format!("This design could not be archived: {e}. It is still in your designs; try again."));
             }
         });
     }
 
-    /// Brings back the design deleted last, while its undo notice shows.
+    /// Brings back the design archived last, while its undo notice shows.
     pub fn undo_delete(&mut self) {
         self.with_home(|h, db| {
             let result = h.undo_delete(db);
             h.refresh(db);
             if let Err(e) = result {
-                h.error = Some(format!("The deleted design could not be restored: {e}. It is kept until the notice closes; press Undo again."));
+                h.error = Some(format!("The archived design could not be brought back: {e}. It is in Archived until the notice closes; press Undo again."));
             }
         });
     }

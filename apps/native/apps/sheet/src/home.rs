@@ -37,8 +37,14 @@ pub struct PendingDelete {
     pub since: Instant,
 }
 
-/// How long a deleted design can be brought back.
+/// How long an archived design can be brought back from its notice.
 pub const UNDO_WINDOW: Duration = Duration::from_secs(6);
+
+/// A design waiting on "Delete forever" to be confirmed: the dialog names it.
+pub struct ConfirmDelete {
+    pub id: String,
+    pub name: String,
+}
 
 /// The thumbnail box in a tile, in points, and its margin around the page.
 const THUMB: (f32, f32) = (384.0, 248.0);
@@ -65,11 +71,13 @@ pub struct Home {
     /// The tile under the pointer (`tile/<id>` or `home/new`), which lifts.
     pub hovered: Option<String>,
     pub pending_delete: Option<PendingDelete>,
+    /// The design "Delete" is asking about, while its confirmation shows.
+    pub confirm_delete: Option<ConfirmDelete>,
 }
 
 impl Home {
     pub fn new(images: sheet_render::Images, player: sheet_shaders::Player) -> Home {
-        Home { designs: Vec::new(), archived: false, by_name: false, list_view: false, previews: HashMap::new(), error: None, images, player, hovered: None, pending_delete: None }
+        Home { designs: Vec::new(), archived: false, by_name: false, list_view: false, previews: HashMap::new(), error: None, images, player, hovered: None, pending_delete: None, confirm_delete: None }
     }
 
     pub fn listing(&self) -> Listing {
@@ -93,12 +101,24 @@ impl Home {
         }
     }
 
-    /// Takes design `id` off the grid, recoverable with [`Home::undo_delete`] for
-    /// [`UNDO_WINDOW`]. Older archived designs can be restored from the Archived view.
-    pub fn delete(&mut self, db: &sheet_db::Db, id: &str) -> Result<(), sheet_db::DbError> {
+    /// Archives design `id`: off the grid, recoverable with [`Home::undo_delete`] for
+    /// [`UNDO_WINDOW`], and from the Archived view after that.
+    pub fn archive(&mut self, db: &sheet_db::Db, id: &str) -> Result<(), sheet_db::DbError> {
         let name = self.designs.iter().find(|d| d.id == id).map_or_else(|| "Untitled".to_owned(), |d| d.name.clone());
         db.set_archived(id, true)?;
         self.pending_delete = Some(PendingDelete { id: id.to_owned(), name, since: Instant::now() });
+        Ok(())
+    }
+
+    /// Deletes design `id` for good. The store hard-deletes only archived designs, so it is
+    /// archived first (again, if it already was). Its archive notice, if showing, goes too.
+    pub fn delete_forever(&mut self, db: &sheet_db::Db, id: &str) -> Result<(), sheet_db::DbError> {
+        db.set_archived(id, true)?;
+        db.delete(id)?;
+        if self.pending_delete.as_ref().is_some_and(|p| p.id == id) {
+            self.pending_delete = None;
+        }
+        self.previews.remove(id);
         Ok(())
     }
 
@@ -196,23 +216,50 @@ fn preview(t: &Theme, p: &Preview) -> El {
 fn file_menu(anchor: Anchor, id: String) -> Menu {
     Menu::new(anchor, move |s: &mut App, action, _| s.file_action(&id, action))
         .item(Item::new("open", "Open").icon("file"))
-        .item(Item::new("duplicate", "Duplicate").icon("copy"))
+        .item(Item::new("archive", "Archive").icon("archive"))
         .separator()
-        .item(Item::new("delete", "Delete").icon("trash").destructive())
+        .item(Item::new("delete", "Delete\u{2026}").icon("trash").destructive())
 }
 
 impl App {
     fn file_action(&mut self, id: &str, action: &str) {
         match action {
             "open" => self.open(id),
-            "duplicate" => self.duplicate(id),
-            "delete" => self.delete_design(id),
+            "archive" => self.archive_design(id),
+            "delete" => self.ask_delete(id),
             _ => {}
         }
     }
 
     fn open_file_menu(&mut self, id: String, anchor: Anchor) {
         self.open_menu(file_menu(anchor, id));
+    }
+
+    /// Asks before deleting design `id` for good.
+    fn ask_delete(&mut self, id: &str) {
+        self.with_home(|h, _| {
+            let name = h.designs.iter().find(|d| d.id == id).map_or_else(|| "Untitled".to_owned(), |d| d.name.clone());
+            h.confirm_delete = Some(ConfirmDelete { id: id.to_owned(), name });
+        });
+    }
+
+    /// Deletes the design the confirmation names, closing its tab first.
+    fn confirm_delete(&mut self) {
+        let Some(id) = (match &self.screen {
+            crate::Screen::Home(h) => h.confirm_delete.as_ref().map(|c| c.id.clone()),
+            _ => None,
+        }) else { return };
+        if self.tab_order.iter().any(|t| *t == id) {
+            self.close_tab(&id);
+        }
+        self.with_home(|h, db| {
+            h.confirm_delete = None;
+            let result = h.delete_forever(db, &id);
+            h.refresh(db);
+            if let Err(e) = result {
+                h.error = Some(format!("This design could not be deleted: {e}. It is in Archived, unchanged; try again from there."));
+            }
+        });
     }
 
     /// Lifts the tile `key` under the pointer, and lowers it when the pointer leaves.
@@ -414,8 +461,11 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
     for (order, d) in designs.into_iter().enumerate() {
         let id = d.id.clone();
         if home.archived {
+        let forget = id.clone();
             grid = grid.child(row().key(format!("archive/{id}")).w_full().items_center().gap(8.0)
                 .child(label(d.name.clone(), ty::SM, t.ink).truncate().grow(1.0))
+                .child(crate::widgets::ghost(t, &format!("delete/{id}"), "Delete forever")
+                    .on_press(move |s: &mut App| s.ask_delete(&forget)))
                 .child(crate::widgets::ghost(t, &format!("restore/{id}"), "Restore")
                     .on_press(move |s: &mut App| s.with_home(|h, db| {
                         if let Err(error) = db.set_archived(&id, false) {
@@ -466,16 +516,34 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
             }))
         .child(grid);
 
-    // The undo notice rises from the bottom of the card while a delete can still be taken back.
+    // The undo notice rises from the bottom of the card while an archive can still be taken back.
     let notice = home.pending_delete.as_ref().map(|p| {
         let undo = crate::widgets::ghost(t, "home/undo", "Undo").on_press(|s: &mut App| s.undo_delete());
-        crate::widgets::toast_with(t, "home/deleted", &format!("Deleted \u{201c}{}\u{201d}", p.name), crate::widgets::Notice::Info, Some(undo), |s: &mut App| s.dismiss_delete())
+        crate::widgets::toast_with(t, "home/archived", &format!("Archived \u{201c}{}\u{201d}", p.name), crate::widgets::Notice::Info, Some(undo), |s: &mut App| s.dismiss_delete())
     });
     let content = card(t, col().grow(1.0).min_w(0.0).h_full().min_h(0.0))
         .child(col().key("home/scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(main))
         .child(col().pin(Some(0.0), None, Some(0.0), Some(20.0)).px(16.0).items_center().child(notice.unwrap_or_else(el)));
     let root = col().w_full().h_full().child(bar).child(row().w_full().grow(1.0).min_h(0.0).px(GUTTER).pb(GUTTER).child(content));
+    let root = match &home.confirm_delete {
+        Some(c) => root.child(crate::widgets::modal(t, "home/confirm-delete", delete_dialog(t, &c.name), |s: &mut App| s.with_home(|h, _| h.confirm_delete = None))),
+        None => root,
+    };
     vibrant(t, root)
+}
+
+/// "Delete forever?": names the design and says it cannot come back.
+fn delete_dialog(t: &Theme, name: &str) -> El {
+    col().w(380.0).padding(18.0).gap(10.0)
+        .child(label(format!("Delete \u{201c}{name}\u{201d} forever?"), ty::TITLE, t.ink).wrap().w_full())
+        .child(label("Its pages, versions, drafts and comments are removed from this Mac. This cannot be undone. To keep it out of the way instead, archive it.", ty::SM, t.muted_fg).wrap().w_full())
+        .child(row().w_full().gap(6.0).pt(6.0)
+            .child(el().grow(1.0))
+            .child(crate::widgets::ghost(t, "home/confirm-delete/cancel", "Cancel").on_press(|s: &mut App| s.with_home(|h, _| h.confirm_delete = None)))
+            .child(crate::theme::gloss(t, t.destructive, row().key("home/confirm-delete/ok").h(28.0).px(12.0).radius(9.0).continuous_corners().items_center())
+                .focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER).hover_brightness(1.07)
+                .child(label("Delete forever", ty::MEDIUM, Color::WHITE))
+                .on_press(|s: &mut App| s.confirm_delete())))
 }
 
 #[cfg(test)]
@@ -497,7 +565,7 @@ mod tests {
         let Ok(db) = sheet_db::Db::in_memory() else { panic!("db") };
         let Ok(a) = db.create("A") else { panic!("create") };
         let mut home = home_with(&db);
-        assert!(home.delete(&db, &a.id).is_ok());
+        assert!(home.archive(&db, &a.id).is_ok());
         home.refresh(&db);
         assert!(listed(&home).is_empty(), "the tile leaves at once");
         assert_eq!(home.pending_delete.as_ref().map(|p| p.name.as_str()), Some("A"));
@@ -517,12 +585,31 @@ mod tests {
     }
 
     #[test]
+    fn delete_forever_removes_an_active_or_archived_design_for_good() {
+        let Ok(db) = sheet_db::Db::in_memory() else { panic!("db") };
+        let (Ok(a), Ok(b)) = (db.create("A"), db.create("B")) else { panic!("create") };
+        let mut home = home_with(&db);
+        // From the grid: never archived by hand.
+        assert!(home.delete_forever(&db, &a.id).is_ok());
+        home.refresh(&db);
+        assert_eq!(listed(&home), ["B"]);
+        // From Archived, while its archive notice still shows.
+        assert!(home.archive(&db, &b.id).is_ok());
+        assert!(home.delete_forever(&db, &b.id).is_ok());
+        assert!(home.pending_delete.is_none(), "nothing left to bring back");
+        home.archived = true;
+        home.refresh(&db);
+        assert!(listed(&home).is_empty(), "gone from Archived too");
+        assert!(db.get(&a.id).is_err() && db.get(&b.id).is_err());
+    }
+
+    #[test]
     fn archived_designs_survive_the_undo_window_and_the_next_archive() {
         let Ok(db) = sheet_db::Db::in_memory() else { panic!("db") };
         let (Ok(a), Ok(b)) = (db.create("A"), db.create("B")) else { panic!("create") };
         let mut home = home_with(&db);
-        assert!(home.delete(&db, &a.id).is_ok());
-        assert!(home.delete(&db, &b.id).is_ok());
+        assert!(home.archive(&db, &a.id).is_ok());
+        assert!(home.archive(&db, &b.id).is_ok());
         assert!(db.get(&a.id).is_ok(), "the earlier archived design still exists");
         let Some(since) = home.pending_delete.as_ref().map(|p| p.since) else { panic!("pending") };
         assert!(!home.expire_undo(since + Duration::from_secs(1)), "still undoable");
@@ -541,7 +628,7 @@ mod tests {
             let Ok(rec) = db.get(&d.id) else { panic!("get") };
             home.previews.insert(d.id.clone(), Thumb { revision: rec.summary.revision, images: home.images.generation(), preview: None });
         }
-        assert!(home.delete(&db, &b.id).is_ok() && matches!(home.undo_delete(&db), Ok(true)));
+        assert!(home.archive(&db, &b.id).is_ok() && matches!(home.undo_delete(&db), Ok(true)));
         home.refresh(&db);
         assert!(!home.previews_pending(), "an undone delete keeps its thumbnail");
         let Ok(rec) = db.get(&a.id) else { panic!("get") };

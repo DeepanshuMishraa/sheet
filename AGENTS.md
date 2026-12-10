@@ -67,7 +67,7 @@ which builds macOS (DMG), Windows (zip) and Linux (tar.gz).
 5. **Pointer previews are live-only**; commit one transaction on release.
 6. **Exports are one-way** (HTML, JSON, PNG, JPG).
 7. **Branches are drafts** (`active` → `proposed` → `applied` | `closed`). Pull requests are not a Sheet feature.
-8. **Deleting a design archives it.** Hard delete only from the Archived view.
+8. **Archive is the soft way out.** A hard delete always asks for confirmation first (grid menu or Archived view); the store deletes only archived designs, so the app archives first.
 9. **Destructive MCP actions need confirmation** (`confirmed: true`).
 
 ### Pages and frames
