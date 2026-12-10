@@ -556,6 +556,10 @@ pub fn toast_with(t: &Theme, key: &str, message: &str, notice: Notice, action: O
     // under the whole box, a haze through the glass. A frosted card elsewhere.
     let shell = if t.lens() {
         shell.child(crate::lens::glass_layer(crate::lens::Glass::panel(t.dark), 14.0))
+    } else if cfg!(target_os = "macos") {
+        // The window's vibrancy, as the toolbar and the zoom pill wear it, edged by a hairline.
+        // No box shadows: Rune fills them under the box, a haze through a translucent toast.
+        crate::theme::vibrant_chrome(t, shell)
     } else {
         shell.fill(if t.dark { t.float.alpha(0.8) } else { Color::WHITE.alpha(0.82) }).backdrop_blur(18.0)
             .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: ring, inset: false })
