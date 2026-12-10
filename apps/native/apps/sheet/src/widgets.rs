@@ -217,33 +217,40 @@ fn drop_shadow(t: &Theme) -> rune::Shadow {
     rune::Shadow { x: 0.0, y: 6.0, blur: 14.0, spread: -2.0, color, inset: false }
 }
 
-/// A switch, as macOS draws one: a capsule that fills with the accent when on and a white
-/// knob that slides across on a spring. Tap it to flip it, or hold the knob and drag it left
-/// or right: it flips as soon as the drag heads the other way, with a haptic tick. `set` runs
-/// with the new value only when it changes. While held, the knob swells into clear glass (on
-/// macOS) and the track bends through it, as iOS's liquid glass switches do.
+/// A switch: a rounded-square track that fills with the accent (lit from below) when on, and
+/// a squarish white key that slides across on a spring, ringed by a translucent grey rim and
+/// lifted on a soft shadow. Tap it to flip it, or hold the key and drag it left or right: it
+/// flips as soon as the drag heads the other way. Each flip ticks the trackpad, and pressing
+/// the key ticks too. `set` runs with the new value only when it changes. While held, the key
+/// swells a touch.
 pub fn switch(t: &Theme, key: &str, on: bool, set: impl Fn(&mut App, bool) + 'static) -> El {
-    const W: f32 = 32.0;
-    const H: f32 = 20.0;
-    const KNOB: f32 = 16.0;
+    const W: f32 = 38.0;
+    const H: f32 = 22.0;
+    const KNOB_W: f32 = 23.0;
+    const R: f32 = 7.5;
     let grabbed = held(key);
     let knob_id = format!("{key}/knob");
+    let (face_top, face_bottom) = (Color::WHITE, rune::color::hex("#f1f1f0").unwrap_or(Color::WHITE));
     let knob = el().key(knob_id.clone()).matched(knob_id).matched_in_place().matched_motion(rune::Spring::new(0.28, 0.12))
-        .size(KNOB, KNOB).radius(KNOB / 2.0)
-        .scale(if grabbed { 1.45 } else { 1.0 }).scale_motion(mo::GROW);
-    let knob = match (grabbed, t.lens()) {
-        (true, true) => knob.box_shadow(drop_shadow(t)).child(crate::lens::glass_layer(crate::lens::Glass::drop(t.dark), KNOB / 2.0)),
-        (true, false) => knob.fill(Color::WHITE.alpha(0.55)).box_shadow(drop_shadow(t)),
-        (false, _) => knob.fill(Color::WHITE)
-            .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.5, spread: 0.0, color: Color::BLACK.alpha(0.25), inset: false })
-            .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: Color::BLACK.alpha(0.08), inset: false }),
-    };
+        .size(KNOB_W, H).radius(R - 0.5).continuous_corners()
+        .scale(if grabbed { 1.08 } else { 1.0 }).scale_motion(mo::GROW)
+        .fill(face_bottom).gradient(face_top, face_bottom)
+        // A white band inside the rim, then the grey rim, then the lift.
+        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 2.0, color: Color::WHITE, inset: true })
+        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.5, color: Color::BLACK.alpha(if t.dark { 0.45 } else { 0.24 }), inset: false })
+        .box_shadow(rune::Shadow { x: 0.0, y: 3.0, blur: 7.0, spread: -1.0, color: Color::BLACK.alpha(if t.dark { 0.5 } else { 0.18 }), inset: false });
     let held_key = key.to_owned();
-    let track = if on { t.accent } else if t.dark { Color::WHITE.alpha(0.16) } else { Color::BLACK.alpha(0.12) };
+    // On: the accent, a shade deeper at the top and lighter at the bottom.
+    let track = row().key(key.to_owned()).size(W, H).radius(R).continuous_corners().items_center();
+    let track = if on {
+        track.fill(t.accent).gradient(t.accent.mix(Color::BLACK, 0.12), t.accent.mix(Color::WHITE, 0.16))
+    } else {
+        track.fill(if t.dark { Color::WHITE.alpha(0.14) } else { Color::BLACK.alpha(0.1) })
+    };
     // What the switch shows during this gesture, so a drag flips it once per direction.
     let shown = std::rc::Rc::new(std::cell::Cell::new(on));
-    row().key(key.to_owned()).size(W, H).padding(2.0).radius(H / 2.0).items_center().fill(track).focusable(true).label("Switch")
-        .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: Color::BLACK.alpha(if on { 0.12 } else if t.dark { 0.3 } else { 0.08 }), inset: true })
+    track.focusable(true).label("Switch")
+        .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: Color::BLACK.alpha(if on { 0.16 } else if t.dark { 0.3 } else { 0.08 }), inset: true })
         .animated_changes()
         .motion(mo::HOVER)
         .child(el().grow(if on { 1.0 } else { 0.0 }))
@@ -254,6 +261,7 @@ pub fn switch(t: &Theme, key: &str, on: bool, set: impl Fn(&mut App, bool) + 'st
             let want = match d.phase {
                 rune::Phase::Down => {
                     shown.set(on);
+                    tick(tx);
                     return;
                 }
                 // A tap (no real travel) flips it; a drag lands where it was heading.
