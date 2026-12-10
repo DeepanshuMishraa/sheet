@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./readme-banner-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="./readme-banner.png" />
-    <img src="./readme-banner.png" alt="Sheet's design browser showing a grid of projects" />
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/images/readme-banner-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="./docs/images/readme-banner.png" />
+    <img src="./docs/images/readme-banner.png" alt="Sheet's design browser showing a grid of projects" />
   </picture>
 </p>
 
