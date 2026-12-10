@@ -62,6 +62,11 @@ parley_engine = { git = "https://github.com/anomalyco/rune", rev = "4ea92d0092fa
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "4ea92d0092fa1d66170972f195e9e79dc9bad460" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "4ea92d0092fa1d66170972f195e9e79dc9bad460" }
 
+# The lens keeps its backdrop's alpha, so liquid glass over the window's vibrancy stays clear
+# (see vendor/rune-fx/Cargo.toml).
+[patch."https://github.com/anomalyco/rune"]
+rune-fx = { path = "vendor/rune-fx" }
+
 [profile.dev]
 debug = "line-tables-only"
 # Layout, CSS and painting run per frame; unoptimized they make `cargo run` janky.

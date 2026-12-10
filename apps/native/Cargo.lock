@@ -3191,7 +3191,6 @@ dependencies = [
 [[package]]
 name = "rune-fx"
 version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune?rev=4ea92d0092fa1d66170972f195e9e79dc9bad460#4ea92d0092fa1d66170972f195e9e79dc9bad460"
 dependencies = [
  "bytemuck",
  "rune-motion",
