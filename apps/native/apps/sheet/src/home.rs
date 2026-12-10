@@ -347,9 +347,9 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
     let leading = cx.chrome_insets().leading;
     let (window_w, _) = cx.window_size();
 
-    // Search opens the ⌘K palette: a glass capsule on the window's centre line.
-    const SEARCH_W: f32 = 340.0;
-    let search = chrome_glass(t, row().key("search").w(SEARCH_W).h(30.0).pl(10.0).pr(6.0).radius(10.0).continuous_corners().items_center().gap(8.0), 10.0)
+    // Search opens the ⌘K palette: a glass field leading the bar, the open tabs right after it.
+    const SEARCH_W: f32 = 300.0;
+    let search = chrome_glass(t, row().key("search").w(SEARCH_W).min_w(160.0).shrink().h(30.0).pl(10.0).pr(6.0).radius(10.0).continuous_corners().items_center().gap(8.0), 10.0)
         .hover(t.hover).focusable(true).felt().motion(mo::HOVER).label("Search designs")
         .child(crate::icons::icon("search", 14.0, t.muted_fg))
         .child(label("Search designs", ty::SM, t.muted_fg).grow(1.0))
@@ -358,14 +358,13 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
     let tools = chrome_glass(t, row().h(32.0).px(2.0).gap(0.0).radius(10.0).continuous_corners().items_center(), 10.0)
         .child(theme_toggle(t, "theme"))
         .child(icon_button(t, "settings", "settings", "Settings  ⌘,").on_press(|s: &mut App| s.open_settings()));
-    let bar = row().w_full().h(52.0).pl(leading.max(12.0) + 14.0).pr(12.0).items_center().gap(10.0).window_drag()
-        .child(search.absolute(((window_w - SEARCH_W) / 2.0).round(), 11.0));
+    let bar = row().w_full().h(52.0).pl(leading.max(12.0) + 14.0).pr(12.0).items_center().gap(10.0).window_drag();
     #[cfg(not(target_os = "macos"))]
     let bar = bar.child(crate::menu::file_button(t));
     let bar = bar
+        .child(search)
         .child(row().grow(1.0).min_w(0.0).items_center().child(crate::tabs::strip(t, s, None)))
-        .child(el().w(SEARCH_W + 20.0))
-        .child(row().grow(1.0).min_w(0.0).items_center().justify_end().child(tools));
+        .child(tools);
 
     let menu_key = match s.menu.as_ref().map(|m| &m.anchor) {
         Some(Anchor::Key(k)) => Some(k.as_str()),

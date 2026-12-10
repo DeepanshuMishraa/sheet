@@ -50,7 +50,8 @@ fn design_tab(t: &Theme, app: &App, id: &str, name: &str, on: bool) -> El {
         .group_opacity(if on { 1.0 } else { 0.0 }, 1.0)
         .child(icon("close", 10.0, t.muted_fg))
         .on_press(move |s: &mut App| s.close_tab(&close_id));
-    tab_shell(t, format!("tab/{id}"), on).pl(10.0).pr(5.0).min_w(64.0).max_w(180.0).shrink()
+    // Every tab is the same width, as a browser's are, and they narrow together when crowded.
+    tab_shell(t, format!("tab/{id}"), on).pl(10.0).pr(5.0).w(180.0).min_w(64.0).shrink()
         .help(if on { "Double-click to rename".to_owned() } else { name.to_owned() })
         .child(name_el.grow(1.0))
         .child(close)
