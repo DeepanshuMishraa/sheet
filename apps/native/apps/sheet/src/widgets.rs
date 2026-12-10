@@ -362,14 +362,12 @@ pub fn segmented(t: &Theme, key: &str, segs: Vec<Seg>, chosen: &str, pick: impl 
     bar
 }
 
-/// A screen over the window's vibrancy (macOS); solid elsewhere. The native material replaces
-/// an element's own fill, so the Settings › Vibrancy tint is a layer of its own between the
-/// material and `e`. It is always there (transparent at full vibrancy) so the tree keeps
-/// its shape when the slider moves.
+/// A screen over the window's full vibrancy (macOS); solid elsewhere. Only the window wears
+/// the material: panels on it are solid (`theme::island`) and chrome is glass
+/// (`chrome_glass`), so neither reads as a hole in the window.
 pub fn vibrant(t: &Theme, e: El) -> El {
     if cfg!(target_os = "macos") {
-        let tint = el().absolute(0.0, 0.0).w_full().h_full().fill(t.background.alpha(1.0 - t.glass));
-        el().w_full().h_full().fill(t.vibrancy).system_material(rune::SystemMaterial::Sidebar).child(tint).child(e)
+        el().w_full().h_full().fill(t.vibrancy).system_material(rune::SystemMaterial::Sidebar).child(e)
     } else {
         e.fill(t.background)
     }

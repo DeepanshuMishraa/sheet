@@ -80,10 +80,7 @@ impl Settings {
 pub struct Prefs {
     pub theme: ThemeChoice,
     pub accent: Accent,
-    /// How much of the desktop shows through the window's material (macOS): 0 is solid,
-    /// 1 is the system material alone.
-    pub vibrancy: f32,
-    /// Liquid glass on panels and floating chrome; off draws them solid.
+    /// Liquid glass on floating chrome and controls; off draws them solid.
     pub liquid_glass: bool,
     /// Every design's uploads show in each design's Assets tab; off keeps them per design.
     pub global_assets: bool,
@@ -98,7 +95,7 @@ pub const COMPONENTS_H: f32 = 160.0;
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { theme: ThemeChoice::System, accent: Accent::Mono, vibrancy: 1.0, liquid_glass: true, global_assets: false, components_h: COMPONENTS_H, onboarded: false }
+        Prefs { theme: ThemeChoice::System, accent: Accent::Mono, liquid_glass: true, global_assets: false, components_h: COMPONENTS_H, onboarded: false }
     }
 }
 
@@ -121,7 +118,6 @@ impl Prefs {
                 _ => ThemeChoice::System,
             },
             accent: v["accent"].as_str().and_then(Accent::parse).unwrap_or_default(),
-            vibrancy: v["vibrancy"].as_f64().map(|x| (x as f32).clamp(0.0, 1.0)).unwrap_or(1.0),
             liquid_glass: v["liquidGlass"].as_bool().unwrap_or(true),
             global_assets: v["globalAssets"].as_bool().unwrap_or(false),
             components_h: v["componentsHeight"].as_f64().map(|x| x as f32).filter(|x| x.is_finite() && *x > 0.0).unwrap_or(COMPONENTS_H),
@@ -136,7 +132,7 @@ impl Prefs {
             ThemeChoice::Light => "light",
             ThemeChoice::Dark => "dark",
         };
-        let text = serde_json::to_string_pretty(&json!({ "theme": theme, "accent": self.accent.id(), "vibrancy": self.vibrancy, "liquidGlass": self.liquid_glass, "globalAssets": self.global_assets, "componentsHeight": self.components_h.round(), "onboarded": self.onboarded })).map_err(|e| e.to_string())?;
+        let text = serde_json::to_string_pretty(&json!({ "theme": theme, "accent": self.accent.id(), "liquidGlass": self.liquid_glass, "globalAssets": self.global_assets, "componentsHeight": self.components_h.round(), "onboarded": self.onboarded })).map_err(|e| e.to_string())?;
         sheet_setup::write_atomic(path, &format!("{text}\n")).map_err(|e| format!("Settings could not be saved ({e}); they apply until Sheet quits."))
     }
 }
@@ -311,22 +307,8 @@ fn general(t: &Theme, app: &App) -> El {
         setting(t, "Accent", "Marks selection, focus and whatever is live.", accents),
     ];
     let liquid = app.prefs.liquid_glass;
-    rows.push(setting(t, "Liquid Glass", "Glass panels, toolbars and controls. Turn off for solid ones.",
+    rows.push(setting(t, "Liquid Glass", "Glass toolbars, tabs and controls over the window's vibrancy. Turn off for solid ones.",
         crate::widgets::switch(t, "settings/liquid-glass", liquid, |s: &mut App, on| s.set_prefs(|p| p.liquid_glass = on))));
-    // Only macOS draws the material behind the panels; elsewhere they are solid.
-    if cfg!(target_os = "macos") && liquid {
-        let v = app.prefs.vibrancy;
-        let slider = crate::widgets::slider(t, "settings/vibrancy", "Amount", format!("{}%", (v * 100.0).round()), v, |s: &mut App, value, phase, _| {
-            // Follow the knob live in 5% steps; write settings.json once, on release.
-            let value = (value * 20.0).round() / 20.0;
-            match phase {
-                crate::widgets::Slide::Done { .. } => s.set_prefs(|p| p.vibrancy = value),
-                crate::widgets::Slide::Moving => s.prefs.vibrancy = value,
-            }
-        });
-        let control = el().w(220.0).child(slider);
-        rows.push(setting(t, "Vibrancy", "How much of the desktop shows through the side panels.", control));
-    }
     let shared = crate::widgets::switch(t, "settings/global-assets", app.prefs.global_assets, |s: &mut App, on| s.set_prefs(|p| p.global_assets = on));
     let library = group(t, vec![setting(t, "Shared assets", "Show every design's uploads in each design's Assets tab. Off keeps them with the design they were added to.", shared)]);
     col().w_full().gap(20.0)

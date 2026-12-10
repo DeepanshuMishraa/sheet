@@ -1014,7 +1014,7 @@ pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
     }
     center = card(t, center).key("canvas-island");
     // Three islands float on the window's vibrancy with one 10-point gutter between and
-    // around them: the layers (glass), the canvas (a solid card) and the inspector (glass),
+    // around them: the layers, the canvas and the inspector, all solid cards,
     // which runs the window's full height. A closed panel gives its room to the canvas.
     let mut panels = row().w_full().grow(1.0).min_h(0.0).px(GUTTER).pb(GUTTER).gap(GUTTER);
     if ed.left_open && !playing {

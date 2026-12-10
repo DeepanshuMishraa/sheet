@@ -190,7 +190,7 @@ impl App {
             ThemeChoice::Light => Theme::light(),
             ThemeChoice::Dark => Theme::dark(),
         };
-        base.with_accent(self.prefs.accent).with_glass(self.prefs.vibrancy).with_liquid(self.prefs.liquid_glass)
+        base.with_accent(self.prefs.accent).with_liquid(self.prefs.liquid_glass)
     }
 
     pub fn open_settings(&mut self) {
@@ -1441,7 +1441,7 @@ fn main() {
         // which stalls `nextDrawable()` and drops panning and animations to 30 fps. Rune fixed
         // that in e6beda393; drop this line once the pin includes it.
         .frame_latency(2)
-        // The window's vibrancy, the Liquid Glass islands and the titlebar capsules.
+        // The window's vibrancy and the titlebar capsules.
         .max_native_materials(12);
     #[cfg(target_os = "linux")]
     let app = app.app_id("design.sheet");

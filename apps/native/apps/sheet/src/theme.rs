@@ -40,9 +40,7 @@ pub struct Theme {
     pub field: Color,
     /// The well's edge: transparent at rest (kept so wells keep their shape on focus).
     pub field_edge: Color,
-    /// How much of the macOS material shows through `vibrant` panels (Settings › Vibrancy).
-    pub glass: f32,
-    /// Liquid glass on floating chrome and panels (Settings › Liquid Glass); off is solid.
+    /// Liquid glass on floating chrome and controls (Settings › Liquid Glass); off is solid.
     pub liquid: bool,
 }
 
@@ -80,7 +78,6 @@ impl Theme {
             success: hex("#16a34a"),
             field: hex("#171717").alpha(0.045),
             field_edge: Color::TRANSPARENT,
-            glass: 1.0,
             liquid: true,
         }
     }
@@ -114,7 +111,6 @@ impl Theme {
             success: hex("#4ade80"),
             field: Color::WHITE.alpha(0.06),
             field_edge: Color::TRANSPARENT,
-            glass: 1.0,
             liquid: true,
         }
     }
@@ -131,12 +127,6 @@ impl Theme {
         if accent != Accent::Mono {
             self.selection = self.accent;
         }
-        self
-    }
-
-    /// The palette with `glass` (0 solid, 1 the material alone) for `vibrant` panels.
-    pub fn with_glass(mut self, glass: f32) -> Theme {
-        self.glass = glass.clamp(0.0, 1.0);
         self
     }
 
@@ -235,9 +225,9 @@ pub fn gloss(t: &Theme, base: Color, e: rune::El) -> rune::El {
         .box_shadow(rune::Shadow { x: 0.0, y: 2.0, blur: 6.0, spread: -1.0, color: base.mix(Color::BLACK, 0.3).alpha(0.45), inset: false })
 }
 
-/// A panel floating over the window as a glass island: native Liquid Glass on macOS
-/// (`NSGlassEffectView`, the desktop shows through, as Finder's sidebar), a translucent card
-/// with a lit rim elsewhere and in headless snapshots.
+/// A panel floating over the window as a solid island, the same surface as the canvas card.
+/// Only the window behind it is vibrant; the glass is for the chrome on top (`chrome_glass`,
+/// knobs, toolbars), so panels stay calm and readable whatever the desktop is.
 pub fn island(t: &Theme, e: rune::El) -> rune::El {
     let [_, contact, _] = elevation(t);
     let e = e.radius(18.0).continuous_corners().clip_rounded(18.0)
@@ -245,14 +235,7 @@ pub fn island(t: &Theme, e: rune::El) -> rune::El {
         .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 0.0, spread: 0.0, color: Color::WHITE.alpha(if t.dark { 0.10 } else { 0.9 }), inset: true })
         .box_shadow(contact)
         .box_shadow(rune::Shadow { x: 0.0, y: 8.0, blur: 24.0, spread: -10.0, color: Color::BLACK.alpha(if t.dark { 0.5 } else { 0.14 }), inset: false });
-    let tint = if t.dark { Color::WHITE.alpha(0.045) } else { Color::WHITE.alpha(0.72) };
-    if !t.liquid {
-        e.fill(t.surface)
-    } else if cfg!(target_os = "macos") {
-        e.fill(tint).system_material(rune::SystemMaterial::Glass)
-    } else {
-        e.fill(tint)
-    }
+    e.fill(t.surface)
 }
 
 /// The accent hues on offer, as `@sheet/shell/lib/accent` has them. Mono is the default.
