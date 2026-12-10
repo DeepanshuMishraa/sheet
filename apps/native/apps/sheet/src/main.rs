@@ -190,7 +190,7 @@ impl App {
             ThemeChoice::Light => Theme::light(),
             ThemeChoice::Dark => Theme::dark(),
         };
-        base.with_accent(self.prefs.accent).with_liquid(self.prefs.liquid_glass)
+        base.with_accent(self.prefs.accent).with_liquid(self.prefs.glass())
     }
 
     pub fn open_settings(&mut self) {

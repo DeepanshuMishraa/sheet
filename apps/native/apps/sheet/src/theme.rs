@@ -196,11 +196,20 @@ pub fn wash(t: &Theme) -> Color {
     if t.dark { Color::WHITE.alpha(0.06) } else { Color::BLACK.alpha(0.05) }
 }
 
-/// Chrome with Liquid Glass off on macOS: the window's vibrancy under a faint wash and a
-/// hairline, no slab. No box shadows: Rune fills them under the box, which reads as a haze.
+/// Chrome with Liquid Glass off on macOS: a hairline-edged slab of the window's vibrancy.
+/// The system material only blurs what is behind the window, not Sheet's own content (the
+/// canvas under the toolbar), so this blurs that content and tints it like the window, with
+/// the faint wash on top. No box shadows: Rune fills them under the box, which reads as a haze.
 /// Elsewhere there is no vibrancy, so it is the solid slab.
 pub fn vibrant_chrome(t: &Theme, e: rune::El) -> rune::El {
-    if cfg!(target_os = "macos") { e.fill(wash(t)).border(1.0, t.edge) } else { solid(t, e) }
+    if cfg!(target_os = "macos") { vibrant_fill(t, e).border(1.0, t.edge) } else { solid(t, e) }
+}
+
+/// The window's vibrancy redrawn on `e` over Sheet's own content: what is under it blurred,
+/// under the vibrancy tint made opaque enough to read on, plus the faint wash.
+pub fn vibrant_fill(t: &Theme, e: rune::El) -> rune::El {
+    let wash = if t.dark { Color::WHITE } else { Color::BLACK };
+    e.fill(t.vibrancy.mix(wash, if t.dark { 0.06 } else { 0.04 }).alpha(0.86)).backdrop_blur(30.0)
 }
 
 /// Floating chrome with liquid glass off: an opaque float slab, edged and lifted.

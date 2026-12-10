@@ -287,10 +287,17 @@ pub struct Seg {
 /// the knob follows the pointer from option to option, each one a haptic tick, as iOS's
 /// segmented controls do. `pick` runs with the option's id whenever the choice changes.
 pub fn segmented(t: &Theme, key: &str, segs: Vec<Seg>, chosen: &str, pick: impl Fn(&mut App, &str, &mut Tx) + Clone + 'static) -> El {
-    // The track sits on the window's vibrancy: clear lens glass with Liquid Glass on, a faint
-    // wash of the vibrancy with it off. Never a dark well.
+    // The track sits on the window's vibrancy: clear lens glass with Liquid Glass on, a slab
+    // of the vibrancy with it off (macOS), so content scrolled under it stays out of the way.
+    // Never a dark well.
     let bar = row().key(key.to_owned()).w_full().h(32.0).padding(3.0).gap(0.0).radius(11.0).continuous_corners().animated_changes();
-    let mut bar = if t.lens() { bar.child(crate::lens::glass_layer(crate::lens::Glass::clear(t.dark), 11.0)) } else { bar.fill(crate::theme::wash(t)) };
+    let mut bar = if t.lens() {
+        bar.child(crate::lens::glass_layer(crate::lens::Glass::clear(t.dark), 11.0))
+    } else if cfg!(target_os = "macos") {
+        crate::theme::vibrant_fill(t, bar)
+    } else {
+        bar.fill(crate::theme::wash(t))
+    };
     let pill_id = format!("{key}/pill");
     let ids: std::rc::Rc<Vec<String>> = std::rc::Rc::new(segs.iter().map(|s| s.id.clone()).collect());
     // The option a drag last landed on, so moving within one option picks nothing.

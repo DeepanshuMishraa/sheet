@@ -90,6 +90,17 @@ pub struct Prefs {
     pub onboarded: bool,
 }
 
+/// Whether Settings shows the Liquid Glass switch. Off while the glass is unfinished: the
+/// stored pref is kept but ignored, so everyone gets the vibrancy chrome (`Prefs::glass`).
+pub const LIQUID_GLASS_SETTING: bool = false;
+
+impl Prefs {
+    /// Whether chrome draws liquid glass: the stored pref, while its switch is shown.
+    pub fn glass(&self) -> bool {
+        LIQUID_GLASS_SETTING && self.liquid_glass
+    }
+}
+
 /// The Components panel's height before anyone drags it.
 pub const COMPONENTS_H: f32 = 160.0;
 
@@ -306,9 +317,12 @@ fn general(t: &Theme, app: &App) -> El {
         setting(t, "Appearance", "Light, dark, or follow the system.", themes),
         setting(t, "Accent", "Marks selection, focus and whatever is live.", accents),
     ];
-    let liquid = app.prefs.liquid_glass;
-    rows.push(setting(t, "Liquid Glass", "Glass toolbars, tabs and controls over the window's vibrancy. Turn off for solid ones.",
-        crate::widgets::switch(t, "settings/liquid-glass", liquid, |s: &mut App, on| s.set_prefs(|p| p.liquid_glass = on))));
+    // Liquid Glass is unfinished: its switch stays hidden until it is (see `LIQUID_GLASS_SETTING`).
+    if LIQUID_GLASS_SETTING {
+        let liquid = app.prefs.liquid_glass;
+        rows.push(setting(t, "Liquid Glass", "Glass toolbars, tabs and controls over the window's vibrancy. Turn off for solid ones.",
+            crate::widgets::switch(t, "settings/liquid-glass", liquid, |s: &mut App, on| s.set_prefs(|p| p.liquid_glass = on))));
+    }
     let shared = crate::widgets::switch(t, "settings/global-assets", app.prefs.global_assets, |s: &mut App, on| s.set_prefs(|p| p.global_assets = on));
     let library = group(t, vec![setting(t, "Shared assets", "Show every design's uploads in each design's Assets tab. Off keeps them with the design they were added to.", shared)]);
     col().w_full().gap(20.0)
