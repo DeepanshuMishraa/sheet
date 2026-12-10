@@ -363,8 +363,7 @@ pub fn segmented(t: &Theme, key: &str, segs: Vec<Seg>, chosen: &str, pick: impl 
 }
 
 /// A screen over the window's full vibrancy (macOS); solid elsewhere. Only the window wears
-/// the material: panels on it are solid (`theme::island`) and chrome is glass
-/// (`chrome_glass`), so neither reads as a hole in the window.
+/// the material: panes on it are clear (`Theme::pane`) and chrome is glass (`chrome_glass`).
 pub fn vibrant(t: &Theme, e: El) -> El {
     if cfg!(target_os = "macos") {
         el().w_full().h_full().fill(t.vibrancy).system_material(rune::SystemMaterial::Sidebar).child(e)
@@ -382,8 +381,12 @@ pub fn theme_toggle(t: &Theme, key: &str) -> El {
     })
 }
 
-/// The raised card content sits in: rounded, edged, a soft shadow.
+/// The card content sits in: rounded, edged, a soft shadow; clear over the window's vibrancy
+/// on macOS (see `theme::clear_pane`).
 pub fn card(t: &Theme, e: El) -> El {
+    if cfg!(target_os = "macos") {
+        return crate::theme::clear_pane(e);
+    }
     e.fill(t.card)
         .radius(18.0)
         .continuous_corners()

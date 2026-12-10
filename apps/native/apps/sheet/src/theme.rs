@@ -135,6 +135,12 @@ impl Theme {
         self
     }
 
+    /// The fill of a pane on the window (the home card, the canvas, the side panels): clear
+    /// on macOS, so the window's vibrancy shows through every pane; `solid` elsewhere.
+    pub fn pane(&self, solid: Color) -> Color {
+        if cfg!(target_os = "macos") { Color::TRANSPARENT } else { solid }
+    }
+
     /// Whether floating chrome draws the refracting liquid-glass lens.
     pub fn lens(&self) -> bool {
         crate::lens::ON && self.liquid
@@ -225,10 +231,19 @@ pub fn gloss(t: &Theme, base: Color, e: rune::El) -> rune::El {
         .box_shadow(rune::Shadow { x: 0.0, y: 2.0, blur: 6.0, spread: -1.0, color: base.mix(Color::BLACK, 0.3).alpha(0.45), inset: false })
 }
 
-/// A panel floating over the window as a solid island, the same surface as the canvas card.
-/// Only the window behind it is vibrant; the glass is for the chrome on top (`chrome_glass`,
-/// knobs, toolbars), so panels stay calm and readable whatever the desktop is.
+/// A pane on the window's vibrancy (macOS): fully clear, with no border or shadow, so the
+/// home card, the canvas and the side panels read as one surface split only by spacing.
+/// (Rune fills box shadows under the whole box, so on a clear pane they read as a haze.)
+pub fn clear_pane(e: rune::El) -> rune::El {
+    e.radius(18.0).continuous_corners().clip_rounded(18.0)
+}
+
+/// A panel on the window as an island: clear over the window's vibrancy on macOS (see
+/// `clear_pane`), the surface colour elsewhere. The glass is for the chrome on top.
 pub fn island(t: &Theme, e: rune::El) -> rune::El {
+    if cfg!(target_os = "macos") {
+        return clear_pane(e);
+    }
     let [_, contact, _] = elevation(t);
     let e = e.radius(18.0).continuous_corners().clip_rounded(18.0)
         .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: if t.dark { Color::WHITE.alpha(0.07) } else { Color::BLACK.alpha(0.06) }, inset: false })
