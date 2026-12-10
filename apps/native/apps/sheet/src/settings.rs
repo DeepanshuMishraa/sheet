@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::widgets::Felt;
 use crate::icons::{agent_logo, icon};
 use crate::theme::{Accent, Theme, mo, ty};
-use crate::widgets::{Seg, icon_button, kbd, label, modal, primary, secondary, segmented};
+use crate::widgets::{Seg, frosted_modal, icon_button, kbd, label, primary, secondary, segmented};
 use crate::{App, ThemeChoice};
 
 pub const RELEASES_API: &str = "https://api.github.com/repos/DeepanshuMishraa/sheet/releases/latest";
@@ -245,9 +245,9 @@ fn heading(t: &Theme, title: &str, hint: &str) -> El {
 /// Rows on one card, split by inset hairlines, as macOS groups its settings.
 fn group(t: &Theme, rows: Vec<El>) -> El {
     let mut card = col().w_full().radius(12.0).continuous_corners()
+        // White on the light sheet's grey, as System Settings groups; a lifted tint in dark.
         .fill(if t.dark { Color::WHITE.alpha(0.05) } else { Color::WHITE })
-        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: if t.dark { Color::WHITE.alpha(0.08) } else { Color::BLACK.alpha(0.08) }, inset: false })
-        .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: Color::BLACK.alpha(if t.dark { 0.2 } else { 0.04 }), inset: false });
+        .border(1.0, t.edge);
     let last = rows.len().saturating_sub(1);
     for (k, r) in rows.into_iter().enumerate() {
         card = card.child(r);
@@ -407,11 +407,12 @@ fn about(t: &Theme, app: &App) -> El {
 }
 
 pub fn view(t: &Theme, app: &App, s: &Settings) -> El {
-    // An inset sidebar, as System Settings has: each page wears a coloured glossy tile, and the
-    // page on screen sits on an accent slab.
+    // A sidebar, as System Settings has: part of the sheet, a shade apart and split from the page
+    // by a hairline. Each page wears a coloured glossy tile; the page on screen sits on a quiet
+    // selection fill.
     let tint = |hex: &str| rune::color::hex(hex).unwrap_or(t.accent);
-    let mut nav = col().w(196.0).h_full().gap(2.0).padding(8.0).pt(16.0).radius(12.0).continuous_corners()
-        .fill(if t.dark { Color::WHITE.alpha(0.035) } else { Color::BLACK.alpha(0.035) })
+    let mut nav = col().w(204.0).h_full().gap(2.0).padding(10.0).pt(18.0)
+        .fill(if t.dark { Color::WHITE.alpha(0.025) } else { Color::BLACK.alpha(0.025) })
         .child(label("Settings", ty::LABEL, t.muted_fg).px(8.0).pb(8.0));
     for (sec, name, glyph, hue) in [
         (Section::Appearance, "General", "appearance", "#8e8e93"),
@@ -421,11 +422,11 @@ pub fn view(t: &Theme, app: &App, s: &Settings) -> El {
     ] {
         let on = s.section == sec;
         let base = row().key(format!("settings/nav/{name}")).w_full().h(32.0).px(6.0).gap(9.0).radius(8.0).continuous_corners().items_center().focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER);
-        let item = if on { crate::theme::gloss(t, t.accent, base) } else { base.hover(t.hover) };
+        let item = if on { base.fill(if t.dark { Color::WHITE.alpha(0.1) } else { Color::BLACK.alpha(0.07) }) } else { base.hover(t.hover) };
         let tile = crate::theme::gloss(t, tint(hue), el().size(22.0, 22.0).radius(6.0).continuous_corners().center()).child(icon(glyph, 13.0, Color::WHITE));
         nav = nav.child(
             item.child(tile)
-                .child(label(name, ty::MEDIUM, if on { t.accent_fg } else { t.ink }))
+                .child(label(name, ty::MEDIUM, t.ink))
                 .on_press(move |a: &mut App| {
                     if let Some(st) = a.settings.as_mut() {
                         st.section = sec;
@@ -449,15 +450,16 @@ pub fn view(t: &Theme, app: &App, s: &Settings) -> El {
         content = content.child(notes);
     }
     // Switching sections swaps the page at once; only the sheet itself fades in and out. The
-    // dialog sheet (`modal`) is the solid surface behind it.
-    let panel = row().w(760.0).h(540.0).padding(8.0).instant_changes()
+    // dialog sheet (`frosted_modal`) is the surface behind it.
+    let panel = row().w(760.0).h(540.0).instant_changes()
         .child(nav)
+        .child(el().w(1.0).h_full().fill(t.line))
         .child(
             el().grow(1.0).h_full().min_w(0.0)
                 .child(col().key("settings-body").w_full().h_full().scroll(ScrollSpec::default()).child(content))
                 .child(icon_button(t, "settings/close", "close", "Close  Esc").pin(None, Some(6.0), Some(6.0), None).on_press(|a: &mut App| a.settings = None)),
         );
-    modal(t, "settings", panel, |a: &mut App| a.settings = None)
+    frosted_modal(t, "settings", panel, |a: &mut App| a.settings = None)
 }
 
 #[cfg(test)]
