@@ -574,61 +574,50 @@ pub enum Slide {
     Done { cancelled: bool },
 }
 
-/// A slider: a recessed field holding a glass pill that fills from the left up to `value`,
-/// with an accent handle at its right edge. `name` sits on the left inside the field and
-/// `readout` (the value as the user reads it) on the right, so callers need no labels around
-/// it. `value` is 0 to 1; `change` runs with the new value on every move and once on release,
-/// so a caller can preview live and save once. A press anywhere jumps there.
+/// A slider: `name` on the left and `readout` (the value as the user reads it) on the right
+/// above a quiet recessed track. A flat, slightly raised fill runs from the left up to `value`
+/// and carries a thin vertical handle at its right end, which brightens and grows while held.
+/// `value` is 0 to 1; `change` runs with the new value on every move and once on release, so
+/// a caller can preview live and save once. A press anywhere on the track jumps there.
 ///
-/// The name is drawn over the track, so the pill shrinks to its handle at 0 and fills the
-/// track at 1. A drag ticks the trackpad every 5% and bumps at
-/// either end.
+/// The fill shrinks to just its handle at 0 and fills the track at 1. A drag ticks the
+/// trackpad every 5% and bumps at either end.
 pub fn slider(t: &Theme, key: &str, name: &str, readout: String, value: f32, change: impl Fn(&mut App, f32, Slide, &mut Tx) + 'static) -> El {
-    const H: f32 = 30.0;
+    const H: f32 = 34.0;
     const INSET: f32 = 2.0;
-    const R: f32 = 9.0;
+    const R: f32 = 10.0;
     let v = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 };
-    let handle = el().w(3.0).h(14.0).radius(1.5).fill(t.accent).pin(None, Some((H - 2.0 * INSET - 14.0) / 2.0), Some(5.0), None);
-    // At 0 the pill is just wide enough for its handle, flush with the left edge.
-    let base = 12.0;
-    // The pill hangs from the end of the value's share of the track back to the left edge.
-    let pill = el().pin(Some(-base), Some(0.0), Some(0.0), Some(0.0)).radius(R - INSET).continuous_corners();
-    let pill = if t.lens() {
-        pill.child(crate::lens::glass_layer(crate::lens::Glass::knob(t.dark), R - INSET))
-    } else {
-        let (top, bottom) = if t.dark { (Color::WHITE.alpha(0.16), Color::WHITE.alpha(0.08)) } else { (Color::WHITE, rune::color::hex("#f6f6f4").unwrap_or(Color::WHITE)) };
-        pill.fill(bottom).gradient(top, bottom)
-            .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: Color::BLACK.alpha(if t.dark { 0.25 } else { 0.06 }), inset: false })
-    }
-    .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: if t.lens() && t.dark { Color::TRANSPARENT } else if t.dark { Color::WHITE.alpha(0.12) } else { Color::BLACK.alpha(0.1) }, inset: false })
-    .child(handle);
-    // While held, a drop of clear glass swells over the handle and rides with it, so the pill's
-    // end and the field bend through it. It lands at its place at once (only its size springs),
-    // so it never trails the pointer.
     let grabbed = held(key);
-    let (drop_w, drop_h) = (46.0, H + 8.0);
-    let drop = el().key(format!("{key}/drop"))
-        .pin(None, Some((H - 2.0 * INSET - drop_h) / 2.0), Some(6.5 - drop_w / 2.0), None).size(drop_w, drop_h)
-        .radius(drop_h / 2.0).continuous_corners()
-        .motion(Spring::NONE).animated_changes()
-        .scale(if grabbed { 1.0 } else { 0.0 }).scale_motion(mo::GROW)
-        .box_shadow(drop_shadow(t));
-    let drop = if t.lens() {
-        drop.child(crate::lens::glass_layer(crate::lens::Glass::drop(t.dark), drop_h / 2.0))
+    // The handle: a hairline of ink at the fill's end, brighter and taller while held.
+    let handle_h = if grabbed { 20.0 } else { 16.0 };
+    let handle = el().key(format!("{key}/handle")).w(2.0).h(handle_h).radius(1.0)
+        .fill(t.ink.alpha(if grabbed { 1.0 } else { 0.6 }))
+        .pin(None, Some((H - 2.0 * INSET - handle_h) / 2.0), Some(6.0), None)
+        .animated_changes().motion(mo::HOVER);
+    // At 0 the fill is just wide enough for its handle, flush with the left edge.
+    let base = 14.0;
+    // The fill hangs from the end of the value's share of the track back to the left edge.
+    let (fill, edge, lit) = if t.dark {
+        (Color::WHITE.alpha(0.09), Color::WHITE.alpha(0.06), Color::WHITE.alpha(0.07))
     } else {
-        drop.fill(Color::WHITE.alpha(if t.dark { 0.18 } else { 0.5 }))
+        (Color::WHITE, Color::BLACK.alpha(0.08), Color::WHITE)
     };
-    let pill = pill.child(drop);
-    let side = |e: El, left: Option<f32>, right: Option<f32>| e.pin(left, Some(0.0), right, Some(0.0));
+    let pill = el().pin(Some(-base), Some(0.0), Some(0.0), Some(0.0)).radius(R - INSET).continuous_corners()
+        .fill(fill)
+        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: edge, inset: false })
+        .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 0.0, spread: 0.0, color: lit, inset: true })
+        .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: Color::BLACK.alpha(if t.dark { 0.3 } else { 0.06 }), inset: false })
+        .child(handle);
     let step = std::rc::Rc::new(std::cell::Cell::new((v * 20.0).round() as i32));
     let held_key = key.to_owned();
-    row().key(key.to_owned()).w_full().min_w(0.0).h(H).padding(INSET).radius(R).continuous_corners().fill(t.field).items_center().focusable(true).label(name.to_owned())
-        .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: Color::BLACK.alpha(if t.dark { 0.3 } else { 0.06 }), inset: true })
+    let track = row().key(key.to_owned()).w_full().min_w(0.0).h(H).padding(INSET).radius(R).continuous_corners()
+        .fill(if t.dark { Color::WHITE.alpha(0.035) } else { Color::BLACK.alpha(0.045) })
+        .items_center().focusable(true).label(name.to_owned())
+        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: if t.dark { Color::BLACK.alpha(0.5) } else { Color::BLACK.alpha(0.05) }, inset: false })
+        .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: Color::BLACK.alpha(if t.dark { 0.35 } else { 0.06 }), inset: true })
         .child(el().w(base).h_full())
         .child(el().h_full().grow(v).min_w(0.0).child(pill))
         .child(el().h_full().grow(1.0 - v).min_w(0.0))
-        .child(side(row().items_center(), Some(10.0), None).child(label(name, ty::SM, t.ink)))
-        .child(side(row().items_center(), None, Some(16.0)).child(label(readout, ty::MONO_SM, t.muted_fg)))
         .on_drag(move |s: &mut App, d: &mut rune::Drag, tx: &mut Tx| {
             hold(&held_key, d.phase);
             let span = (d.w - 2.0 * INSET - base).max(1.0);
@@ -643,7 +632,12 @@ pub fn slider(t: &Theme, key: &str, name: &str, readout: String, value: f32, cha
                 _ => Slide::Moving,
             };
             change(s, at, phase, tx);
-        })
+        });
+    col().w_full().min_w(0.0).gap(6.0)
+        .child(row().w_full().items_center().justify_between()
+            .child(label(name, ty::SM, t.ink))
+            .child(label(readout, ty::MONO_SM, t.muted_fg)))
+        .child(track)
 }
 
 /// A hairline inset from the panel's edges, between groups inside a panel.

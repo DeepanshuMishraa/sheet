@@ -1238,7 +1238,7 @@ fn radius(t: &Theme, ed: &Editor) -> El {
             Slide::Done { cancelled } => e.end_style_preview(db, cancelled, "Radius"),
         });
     });
-    section(t, "Radius", true, None, Some(row().w_full().gap(6.0).items_center()
+    section(t, "Radius", true, None, Some(row().w_full().gap(6.0).items_end()
         .child(el().grow(1.0).min_w(0.0).child(s))
         .child(el().w(64.0).child(quick(t, ed, "border-radius", Prefix::Icon("corners"), "0")))))
 }
@@ -1422,7 +1422,7 @@ fn effect_amount(value: &str, fx: &Effect) -> f32 {
 /// Layer blur, background blur and brightness: each edits its own function in `filter` or
 /// `backdrop-filter` and keeps the rest (a drop shadow stays). Sliders preview live.
 fn effects(t: &Theme, ed: &Editor) -> El {
-    let mut rows = col().w_full().gap(6.0);
+    let mut rows = col().w_full().gap(12.0);
     let mut active = false;
     for fx in &EFFECTS {
         let value = ed.style(fx.property).unwrap_or("").to_owned();
