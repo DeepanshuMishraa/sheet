@@ -8,7 +8,7 @@ const guides = [
     demo: 'A prototype changes state on click and receives a live copy edit through MCP.',
     steps: [
       ['Select a frame', 'Choose Play above a top-level frame. Try its links, controls, hover states, and animations. Press Escape to return to editing.'],
-      ['Check the browser', 'Choose Browser or React above the frame for live updates. Pick a device size in Play and use Compare to see the native and browser versions side by side.'],
+      ['Check the browser', 'Choose Browser above the frame for live updates. Pick a device size in Play and use Compare to see the native and browser versions side by side.'],
       ['Link a flow', 'Ask your agent to wire a button to another frame with setInteractions. Reopen the start frame to try the flow from the beginning.'],
     ],
   },
@@ -24,37 +24,15 @@ const guides = [
     ],
   },
   {
-    slug: 'liquid-glass',
-    title: 'Put Liquid Glass in a design',
-    summary: 'Apply a refractive material to a button, toolbar, or card on the canvas.',
-    demo: 'An animated backdrop bends and blurs under a glass capsule in native Play.',
-    steps: [
-      ['Choose a layer', 'Select the layer and pick a Liquid Glass preset in the Design inspector. Use a rounded layer to get a capsule or card.'],
-      ['Tune the material', 'Adjust frost and refraction over the actual background. Check that text stays readable as the content underneath changes.'],
-      ['Export the result', 'PNG and JPG use the native renderer. HTML includes a browser glass effect. Copy SwiftUI from the inspector to use the system material in an Apple app.'],
-    ],
-  },
-  {
     slug: 'import',
-    title: 'Bring a Figma or Paper design to Sheet',
+    title: 'Bring a Figma design or HTML to Sheet',
     summary: 'Keep editing your layouts after you import them.',
     demo: 'Drop a Figma sample on the canvas. Sheet opens its editable layers on a page.',
     steps: [
       ['From Figma', 'Choose File → Import Figma Link… and paste a design or layer URL with a Figma access token. You can also import a local .fig file from File or copy individual layers and paste them onto the canvas.'],
-      ['From Paper', 'Copy your selection as React CSS. In Sheet, paste on the canvas or open Export and choose Import from Paper. HTML, JSX, and TSX files also open as layers.'],
-      ['Move an agent workflow', 'Connect your agent from Settings → Agents. Replace Paper’s write_html with writeHtml in Sheet. Feed Paper’s get_jsx output to writeCode, then call exportCode to get the edited frame back as React. Inspect with getTreeSummary and getWebScreenshot.'],
+      ['From HTML', 'Paste HTML on the canvas or open .html files from Export. Elements and CSS become editable layers.'],
+      ['Move an agent workflow', 'Connect your agent from Settings → Agents. It writes HTML with writeHtml and calls exportCode to get the edited frame back as React. Inspect with getTreeSummary and getWebScreenshot.'],
       ['Check the import', 'See what came through in the import report. Inspect auto layout and fonts before editing, and use Undo to remove the import in one step.'],
-    ],
-  },
-  {
-    slug: '3d',
-    title: 'Place a 3D scene on the canvas',
-    summary: 'Use models and Gaussian splats inside an ordinary Sheet layer.',
-    demo: 'A glTF model rotates inside a frame in the editor.',
-    steps: [
-      ['Bring an asset', 'Drop a GLB, self-contained glTF, PLY, SPLAT, or SPZ file onto the canvas. You can also choose Upload assets in the Assets tab.'],
-      ['Frame the shot', 'Set the camera angle, distance, and field of view in the 3D scene inspector. Enter Play to try embedded glTF animation or drag to orbit a scene.'],
-      ['Publish it', 'Export a still as PNG or JPG. For an interactive HTML export, serve the page and its sheet-assets folder together over HTTP.'],
     ],
   },
 ] as const

@@ -27,7 +27,7 @@ your designs locally in SQLite and runs without a Sheet account.
 - **Lay out screens with CSS.** Arrange frames and reusable components visually.
   Layers are editable web elements, with flexbox and grid for layout.
 - **Pick up an existing design.** Bring in Figma layers or `.fig` files, or turn
-  HTML, JSX, and TSX into editable layers.
+  HTML into editable layers.
 - **Try the flow.** Use Play to test navigation between frames, hover states, and
   animations on the canvas or in a live browser preview.
 - **Review changes on the canvas.** Pin feedback to a layer, assign it to an agent,
