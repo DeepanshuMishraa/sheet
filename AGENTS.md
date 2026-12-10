@@ -28,7 +28,7 @@ apps/native/crates/sheet-shaders Paper shaders: GLSL → WGSL via naga, GPU rend
 apps/native/crates/sheet-setup  Writes MCP config for Claude Code, Codex, Cursor, opencode, VS Code, …
 apps/site                       The website (Vite + React, Cloudflare)
 skills/sheet-design-guide       The agent skill; copy changes to ~/.agents/skills and ~/.claude/skills
-docs                            README images, legal pages (privacy, terms), UX review notes
+docs                            README images, legal pages (privacy, terms)
 assets                          Design source files (app icon concepts)
 ```
 

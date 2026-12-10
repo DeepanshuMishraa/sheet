@@ -1452,7 +1452,7 @@ fn main() {
 
 /// Remembers where each open design's camera was, so the next launch reopens there.
 fn save_cameras_on_quit(app: &mut App, _: &mut Tx) {
-    // A quit nobody asked for (see the Play report in docs/ux-review.md) is easier to trace with its
+    // A quit nobody asked for is easier to trace with its
     // reason and what was on screen in the log.
     let playing = app.editor().is_some_and(|e| e.prototype.is_some());
     eprintln!("sheet: quitting ({:?}){}", rune::quit_reason(), if playing { " while playing a prototype" } else { "" });
