@@ -8,7 +8,7 @@ use crate::widgets::Felt;
 use crate::App;
 use crate::icons::icon;
 use crate::theme::{Theme, mo, ty};
-use crate::widgets::{kbd, label, solid_sheet};
+use crate::widgets::{frosted_sheet, kbd, label};
 
 pub struct Palette {
     pub query: TextEdit,
@@ -186,7 +186,7 @@ pub fn view(t: &Theme, p: &Palette) -> El {
     if hits.is_empty() {
         list = list.child(label(format!("Nothing is named like \u{201c}{}\u{201d}.", p.query.text.trim()), ty::SM, t.muted_fg).px(10.0).py(14.0));
     }
-    let panel = solid_sheet(t, col().key("palette").w(540.0).clip_rounded(14.0), 14.0)
+    let panel = frosted_sheet(t, col().key("palette").w(540.0).clip_rounded(14.0), 14.0, 0.76)
         .child(row().w_full().h(48.0).px(16.0).gap(10.0).items_center()
             .child(icon("search", 15.0, t.muted_fg))
             .child(el().grow(1.0).min_w(0.0).child(input))

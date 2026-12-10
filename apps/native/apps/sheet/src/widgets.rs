@@ -431,11 +431,19 @@ pub fn modal(t: &Theme, key: &str, panel: El, dismiss: impl Fn(&mut App) + 'stat
 /// clearer shows the screen under it as blotches, and has a hairline edge but no box shadows
 /// (Rune fills those under the box, a haze through a translucent sheet).
 pub fn frosted_modal(t: &Theme, key: &str, panel: El, dismiss: impl Fn(&mut App) + 'static) -> El {
-    let fill = if t.dark { t.float.alpha(0.86) } else { t.background.alpha(0.84) };
-    let sheet = col().key(key.to_owned()).radius(16.0).continuous_corners().clip_rounded(16.0)
-        .fill(fill).backdrop_blur(48.0)
-        .border(1.0, if t.dark { Color::WHITE.alpha(0.1) } else { Color::BLACK.alpha(0.1) });
+    let sheet = frosted_sheet(t, col().key(key.to_owned()).clip_rounded(16.0), 16.0, 0.85);
     dimmed(t, key, sheet.child(panel), dismiss)
+}
+
+/// A window-like sheet that lets the window's vibrancy through: the window's own surface at
+/// `opacity` over a heavy blur, with a hairline edge. No box shadows: Rune fills those under
+/// the box, a haze through a translucent sheet. Below about 0.7 what is under it shows as
+/// blotches.
+pub fn frosted_sheet(t: &Theme, e: El, radius: f32, opacity: f32) -> El {
+    let fill = if t.dark { t.float.alpha(opacity) } else { t.background.alpha(opacity) };
+    e.radius(radius).continuous_corners()
+        .fill(fill).backdrop_blur(48.0)
+        .border(1.0, if t.dark { Color::WHITE.alpha(0.1) } else { Color::BLACK.alpha(0.1) })
 }
 
 /// The dimmed window behind a dialog: it fades in and out with it, and a press on it runs

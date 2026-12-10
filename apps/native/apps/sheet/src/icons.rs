@@ -143,6 +143,36 @@ pub fn agent_logo(agent: sheet_setup::Agent, size: f32, ink: Color) -> El {
     rune::icon(logo, size).color(ink)
 }
 
+/// An agent's logo on a glossy app-icon tile in its brand colours, as on the website's hero
+/// (`apps/site/src/styles.css`, `.agent-tile`): a diagonal gradient, a lit top edge, a shaded
+/// bottom, a hairline ring and a soft drop. `size` is the tile's side.
+pub fn agent_tile(agent: sheet_setup::Agent, size: f32, dark: bool) -> El {
+    use sheet_setup::Agent;
+
+    let rgb = |s: &str| rune::color::hex(s).unwrap_or(Color::BLACK);
+    let white = Color::WHITE;
+    // (gradient top-left, bottom-right, mark ink)
+    let (a, b, fg) = match agent {
+        Agent::ClaudeCode => (rgb("#f0845f"), rgb("#c8502b"), white),
+        Agent::Codex => (white, rgb("#d6d6d6"), rgb("#111111")),
+        Agent::Cursor => (rgb("#3a3930"), rgb("#14130e"), rgb("#f2f1ea")),
+        Agent::VsCode => (rgb("#3ba7f2"), rgb("#0a66b8"), white),
+        Agent::GithubCopilot => (rgb("#3d434b"), rgb("#121519"), white),
+        Agent::OpenCode => (rgb("#4a4a48"), rgb("#1a1a19"), rgb("#f4f4f2")),
+        Agent::Antigravity => (white, rgb("#dfe3ea"), rgb("#111111")),
+    };
+    // Antigravity's mark is its colour arch; the rest are one-ink marks on the brand tile.
+    let mark = if agent == Agent::Antigravity { agent_logo_color(agent, size * 0.56, fg) } else { agent_logo(agent, size * 0.54, fg) };
+    let k = size / 28.0;
+    rune::el().size(size, size).radius(size * 0.2857).continuous_corners().center()
+        .fill(b).linear_gradient(160.0, [(0.0, a), (1.0, b)])
+        .box_shadow(rune::Shadow { x: 0.0, y: k, blur: 0.0, spread: 0.0, color: white.alpha(0.45), inset: true })
+        .box_shadow(rune::Shadow { x: 0.0, y: -2.0 * k, blur: 4.0 * k, spread: 0.0, color: Color::BLACK.alpha(0.18), inset: true })
+        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.0, color: Color::BLACK.alpha(if dark { 0.55 } else { 0.12 }), inset: false })
+        .box_shadow(rune::Shadow { x: 0.0, y: 6.0 * k, blur: 14.0 * k, spread: -4.0 * k, color: Color::BLACK.alpha(if dark { 0.45 } else { 0.25 }), inset: false })
+        .child(mark)
+}
+
 /// An agent's logo in its own brand colours where it has them (Claude Code, Codex, VS Code,
 /// Antigravity). Cursor, GitHub Copilot and OpenCode are single-colour marks and draw in `ink`.
 pub fn agent_logo_color(agent: sheet_setup::Agent, size: f32, ink: Color) -> El {

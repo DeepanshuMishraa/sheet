@@ -13,20 +13,28 @@ use crate::theme::{Theme, mo, ty};
 use crate::widgets::{field_input, label};
 
 /// The tab on screen: clear lens glass with Liquid Glass on (macOS), like the rest of the
-/// titlebar chrome; otherwise a soft tint and hairline. Call it before adding content: the
-/// glass goes in as the first child, under it.
+/// titlebar chrome. Otherwise a soft tint and hairline in dark mode; in light mode an ink tint
+/// vanishes into the pale vibrancy, so the tab is a white chip with a hairline and contact shadow.
+/// Call it before adding content: the glass goes in as the first child, under it.
 fn raised(t: &Theme, e: El) -> El {
     if t.lens() {
         return e.child(crate::lens::glass_layer(crate::lens::Glass::clear(t.dark), 7.0));
     }
-    e.fill(t.ink.alpha(if t.dark { 0.09 } else { 0.06 }))
-        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: t.ink.alpha(if t.dark { 0.1 } else { 0.08 }), inset: false })
+    if t.dark {
+        return e.fill(t.ink.alpha(0.13))
+            .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: t.ink.alpha(0.14), inset: false });
+    }
+    e.fill(rune::Color::WHITE.alpha(0.85))
+        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: rune::Color::BLACK.alpha(0.1), inset: false })
+        .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: rune::Color::BLACK.alpha(0.08), inset: false })
 }
 
 fn tab_shell(t: &Theme, key: String, on: bool) -> El {
     let e = row().key(key).h(28.0).gap(4.0).radius(7.0).continuous_corners().items_center()
         .focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER).hover_group_pointer();
-    if on { raised(t, e) } else { e.hover(t.hover) }
+    // A tab behind the one on screen (every tab, from the files) still reads as an open tab: a
+    // faint wash of the vibrancy, deepening on hover.
+    if on { raised(t, e) } else { e.fill(crate::theme::wash(t)).hover(t.hover) }
 }
 
 /// One design's tab: its name, and a close button.
