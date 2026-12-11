@@ -47,15 +47,168 @@ fn fixture(db: &Db, frames: usize) -> (String, String, String) {
     (design.id, root, text)
 }
 
+fn samples() -> usize {
+    let n = std::env::var("SHEET_BENCH_SAMPLES").map_or(100, |s| s.parse().expect("sample count"));
+    assert!((1..=1000).contains(&n));
+    n
+}
+
+fn timed_frame(
+    rt: &mut rune::Runtime<App>,
+    log: &mut String,
+    cycle: usize,
+    name: &str,
+    action: impl FnOnce(&mut App, &mut rune::Tx),
+) {
+    let start = Instant::now();
+    rt.update(action);
+    let action_us = start.elapsed().as_micros();
+    rt.frame(1.0 / 60.0);
+    let frame_us = start.elapsed().as_micros();
+    if cycle >= 8 {
+        writeln!(log, "{name},{action_us},{frame_us}").expect("sample");
+    }
+}
+
+/// The same text run is edited, undone and redone on the zoomed canvas.
+/// Every commit must be visible at the expected revision before we continue.
+#[test]
+#[ignore = "release benchmark, see LATENCY.md"]
+fn editing() {
+    let dir = tempfile::tempdir().expect("benchmark database");
+    let mut app = App::init_at(dir.path().join("sheet.db"), true);
+    let (id, root, text) = fixture(app.db.as_ref().expect("database"), 24);
+    app.open(&id);
+    let mut rt = rune::Runtime::new(app, crate::view, (1440.0, 900.0), rune::Env::default());
+    rt.frame(1.0 / 60.0);
+    let mut log = String::new();
+    for i in 0..samples() + 8 {
+        let mut step = |name, action: &dyn Fn(&mut crate::editor::Editor, &Db)| {
+            timed_frame(&mut rt, &mut log, i, name, |a, _| a.with_editor(action));
+        };
+        step("pan", &|ed, _| {
+            ed.set_camera([80.0 + (i % 10) as f32 * 4.0, 30.0], 1.0);
+        });
+        step("zoom", &|ed, _| ed.zoom_about([650.0, 350.0], 1.1));
+        step("hit", &|ed, _| {
+            let index = ed.layout.by_node[&root];
+            let [x, y, ..] = ed.layout.boxes[index].rect;
+            let hit = ed.hit([x + 44.0, y + 22.0]).expect("item");
+            ed.select(Some(hit));
+        });
+        step("edit", &|ed, _| assert!(ed.begin_canvas_text(&text)));
+        let value = format!("A new product {i}");
+        step("type", &|ed, _| {
+            ed.canvas_text.as_mut().expect("editing").edit = rune::TextEdit::new(value.clone());
+        });
+        let revision = 1 + i as i64 * 3;
+        step("commit", &|ed, db| {
+            ed.commit_canvas_text(db);
+            assert_eq!(ed.revision(), revision + 1);
+        });
+        step("undo", &|ed, db| {
+            ed.undo(db);
+            assert_eq!(ed.revision(), revision + 2);
+            assert!(matches!(ed.doc.nodes.get(&text), Some(Node::Text(t)) if t.text != value));
+        });
+        step("redo", &|ed, db| {
+            ed.redo(db);
+            assert_eq!(ed.revision(), revision + 3);
+            assert!(matches!(ed.doc.nodes.get(&text), Some(Node::Text(t)) if t.text == value));
+        });
+        rt.update(|app, _| app.with_editor(|ed, _| ed.select(None)));
+        rt.frame(1.0 / 60.0);
+    }
+    println!("action,action_us,through_frame_us\n{log}");
+}
+
+/// Populate after startup to time library refresh and palette open independently
+/// of import, disk thumbnail creation, or any personal library.
+#[test]
+#[ignore = "release benchmark, see LATENCY.md"]
+fn library() {
+    let dir = tempfile::tempdir().expect("benchmark database");
+    let app = App::init_at(dir.path().join("sheet.db"), true);
+    let db = app.db.as_ref().expect("database");
+    let (id, ..) = fixture(db, 8);
+    let catalog = db.get(&id).expect("catalog").document;
+    for i in 1..100 {
+        let new = db.create(&format!("Catalog {i}")).expect("new design");
+        db.save(&new.id, &catalog, 0).expect("save");
+    }
+    let mut rt = rune::Runtime::new(app, crate::view, (1440.0, 900.0), rune::Env::default());
+    rt.frame(1.0 / 60.0);
+    let mut log = String::new();
+    for i in 0..samples() + 8 {
+        timed_frame(&mut rt, &mut log, i, "library", |app, _| {
+            app.with_home(|home, db| {
+                home.refresh(db);
+                assert_eq!(home.designs.len(), 100);
+            });
+        });
+        timed_frame(&mut rt, &mut log, i, "palette", |app, tx| {
+            app.open_palette(tx);
+            assert_eq!(app.palette.as_ref().expect("palette").designs.len(), 100);
+        });
+        rt.update(|a, _| a.palette = None);
+        rt.frame(1.0 / 60.0);
+    }
+    println!("action,action_us,through_frame_us\n{log}");
+}
+
+/// Actual GPU submission, synchronous readback and alpha conversion. Hash
+/// the output after timing so an empty or stale frame cannot count as a win.
+#[test]
+#[ignore = "release GPU benchmark, see LATENCY.md"]
+fn shader_frames() {
+    use rune::render::Gpu;
+    use std::hash::{DefaultHasher, Hasher};
+    let gpu = Gpu::try_new(Gpu::instance(), None).expect("GPU");
+    let mut renderer = sheet_shaders::Renderer::new(&gpu);
+    let mut log = String::new();
+    for (name, shaders, size, scale) in [
+        (
+            "shader",
+            vec![sheet_shaders::get("mesh-gradient").expect("mesh")],
+            (640.0, 360.0),
+            1.0,
+        ),
+        (
+            "gallery",
+            sheet_shaders::all().iter().collect(),
+            (104.0, 78.0),
+            2.0,
+        ),
+    ] {
+        let jobs: Vec<_> = shaders.into_iter().map(|s| (s, s.defaults())).collect();
+        let mut hash = DefaultHasher::new();
+        for i in 0..samples() + 8 {
+            let mut us = 0;
+            for (s, params) in &jobs {
+                let start = Instant::now();
+                let frame = renderer
+                    .render(s, params, size, scale, i as f32 / 30.0)
+                    .expect("draw");
+                us += start.elapsed().as_nanos();
+                assert_eq!(frame.rgba.len(), (frame.width * frame.height * 4) as usize);
+                hash.write(&frame.rgba);
+            }
+            if i >= 8 {
+                writeln!(log, "{name},{}", us / 1000).expect("sample");
+            }
+        }
+        eprintln!("{name} hash {:016x}", hash.finish());
+    }
+    println!("action,draw_us\n{log}");
+}
+
 #[test]
 #[ignore = "release benchmark, see LATENCY.md"]
 fn editor_latency() {
-    let setting = |key, fallback| {
-        std::env::var(key).map_or(fallback, |v| v.parse::<usize>().expect("positive integer"))
-    };
-    let frames = setting("SHEET_BENCH_FRAMES", 24);
-    let samples = setting("SHEET_BENCH_SAMPLES", 100);
-    assert!((1..=40).contains(&frames) && (1..=1000).contains(&samples));
+    let frames =
+        std::env::var("SHEET_BENCH_FRAMES").map_or(24, |v| v.parse::<usize>().expect("frames"));
+    let samples = samples();
+    assert!((1..=40).contains(&frames));
     let dir = tempfile::tempdir().expect("benchmark database");
     let path = dir.path().join("sheet.db");
     let mut app = App::init_at(path.clone(), true);
@@ -70,14 +223,7 @@ fn editor_latency() {
     let mut log = String::new();
     for i in 0..samples + 8 {
         let mut step = |name: &str, action: &dyn Fn(&mut App)| {
-            let start = Instant::now();
-            rt.update(|app, _| action(app));
-            let action_us = start.elapsed().as_micros();
-            rt.frame(1.0 / 60.0);
-            let frame_us = start.elapsed().as_micros();
-            if i >= 8 {
-                writeln!(log, "{name},{action_us},{frame_us}").expect("sample");
-            }
+            timed_frame(&mut rt, &mut log, i, name, |a, _| action(a));
         };
         step("select", &|a| {
             a.with_editor(|e, _| e.select(Some(root.clone())))

@@ -13,11 +13,68 @@ import resource
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 
-def run(port, frames, cycles, rate, editor):
+def contended_writes(tool, design, revision, root, nodes, cycles):
+    """Eight sessions start from the same revision and edit disjoint text nodes.
+
+    Each client retries only its own stable transaction against the returned CAS
+    revision. Validate every committed revision, final text and duplicate response.
+    """
+    targets = {v.get("text"): k for k, v in nodes.items() if v.get("kind") == "text"}
+    ids = [targets[f"Item 0-{lane}"] for lane in range(8)]
+    out = csv.writer(sys.stdout)
+    out.writerow(("cycle", "lane", "attempts", "completion_us", "batch_us"))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for cycle in range(cycles + 8):
+            txs = [dict(id=f"bench-{cycle}-{lane}", label="Edit item", operations=[{
+                "type": "node.patch", "id": node,
+                "patch": {"kind": "text", "text": f"Updated {cycle}-{lane}."},
+            }]) for lane, node in enumerate(ids)]
+            start = None
+
+            def release():
+                nonlocal start
+                start = time.perf_counter()
+
+            barrier = threading.Barrier(8, action=release)
+
+            def writer(lane):
+                expected = revision
+                barrier.wait(timeout=10)
+                for attempt in range(1, 9):
+                    end, result = tool(lane, "applyWebTransaction", designId=design,
+                                       expectedRevision=expected, transaction=txs[lane])
+                    if result["applied"]:
+                        assert not result.get("duplicate") and result["revision"] == expected + 1
+                        assert ids[lane] in result["changedNodeIds"]
+                        return result["revision"], attempt, round((end - start) * 1e6)
+                    assert result["reason"] == "stale" and result["revision"] > expected
+                    expected = result["revision"]
+                raise AssertionError("a writer never committed")
+
+            results = list(pool.map(writer, range(8)))
+            assert sorted(r[0] for r in results) == list(range(revision + 1, revision + 9))
+            # Replaying the same ID must succeed at the original revision, even
+            # after other sessions committed. The next read must see all edits.
+            _, duplicate = tool(0, "applyWebTransaction", designId=design,
+                                expectedRevision=revision, transaction=txs[0])
+            assert duplicate["duplicate"] and duplicate["revision"] == results[0][0]
+            revision += 8
+            _, after = tool(0, "getWebDocument", designId=design, rootId=root)
+            assert after["revision"] == revision
+            for lane, node in enumerate(ids):
+                assert after["document"]["nodes"][node]["text"] == f"Updated {cycle}-{lane}."
+            if cycle >= 8:
+                batch = max(r[2] for r in results)
+                for lane, (_, attempts, us) in enumerate(results):
+                    out.writerow((cycle, lane, attempts, us, batch))
+
+
+def run(port, frames, cycles, rate, editor, burst, writers):
     def rpc(method, params, session=None):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
         headers = {"Content-Type": "application/json", "Connection": "close"}
@@ -60,6 +117,9 @@ def run(port, frames, cycles, rate, editor):
     cards = sorted((v["order"], k) for k, v in nodes.items() if v.get("parentId") == root)
     ids = [k for _, k in cards[:20]]
     print(f"{len(nodes)} nodes, html sha256={hashlib.sha256(html.encode()).hexdigest()}", file=sys.stderr)
+
+    if writers:
+        return contended_writes(tool, design, seed["revision"], root, nodes, cycles)
 
     def request(i, due):
         lane = i % 8
@@ -105,7 +165,7 @@ def run(port, frames, cycles, rate, editor):
         start = time.perf_counter()
         jobs = []
         for i in range((cycles + 8) * 8):
-            due = start + i / rate
+            due = start + (i // 8 * 8 if burst else i) / rate
             while (remaining := due - time.perf_counter()) > 0:
                 time.sleep(min(remaining, 0.001))
             jobs.append(pool.submit(request, i, due))
@@ -126,9 +186,13 @@ def main():
     parser.add_argument("binary")
     parser.add_argument("--cycles", type=int, default=200)
     parser.add_argument("--rate", type=int, default=160)
+    parser.add_argument("--writers", action="store_true", help="race eight writers per cycle, including CAS retries")
+    parser.add_argument("--burst", action="store_true", help="issue all eight clients together each cycle at the same average rate")
     parser.add_argument("--frames", type=int, default=24)
     parser.add_argument("--editor-trace", metavar="CSV", help="run the Sheet test binary with the editor open and save frame times")
     args = parser.parse_args()
+    if args.writers and (args.burst or args.editor_trace):
+        parser.error("--writers uses its own barrier and cannot run with --burst or --editor-trace")
     if not 1 <= args.frames <= 40 or not math.isfinite(args.rate) or args.rate <= 0 or args.cycles <= 0:
         parser.error("Use 1–40 frames and positive cycles and rate")
     with tempfile.TemporaryDirectory() as data:
@@ -145,7 +209,7 @@ def main():
                 if not match:
                     raise RuntimeError(line)
                 print(f"server pid={server.pid}", file=sys.stderr, flush=True)
-                run(int(match[1]), args.frames, args.cycles, args.rate, server if args.editor_trace else None)
+                run(int(match[1]), args.frames, args.cycles, args.rate, server if args.editor_trace else None, args.burst, args.writers)
             finally:
                 if server.poll() is None:
                     server.terminate()
