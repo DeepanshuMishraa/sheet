@@ -613,12 +613,13 @@ impl StyledTree {
                     sheets.index.candidates(el, sheets.rules.len(), &mut candidates);
                     for &r in &candidates {
                         let rule = &sheets.rules[r];
-                        // Selectors first: they rule out most candidates far more cheaply
-                        // than a container query, which walks up to the nearest container.
-                        let best = rule.selectors.iter().filter(|s| matches(s, el)).map(|s| s.specificity).max();
-                        if best.is_some() && !rule.containers.iter().all(|q| container_holds(q, &nodes, &shape.parent, i, sizes, crate::length::Units { em: rem, rem, vw: env.viewport.0, vh: env.viewport.1 })) {
+                        // Container conditions first: one walk up the ancestors, while a
+                        // selector with many descendant combinators can try far more paths.
+                        // Most rules have none, so this costs nothing for them.
+                        if !rule.containers.iter().all(|q| container_holds(q, &nodes, &shape.parent, i, sizes, crate::length::Units { em: rem, rem, vw: env.viewport.0, vh: env.viewport.1 })) {
                             continue;
                         }
+                        let best = rule.selectors.iter().filter(|s| matches(s, el)).map(|s| s.specificity).max();
                         if let Some(spec) = best {
                             for (k, v, imp) in &rule.declarations {
                                 decls.push(((*imp, 0, spec, seq), k, v));
