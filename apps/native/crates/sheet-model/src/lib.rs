@@ -248,6 +248,8 @@ impl std::error::Error for ParseError {}
 /// Children of every parent, ordered, built once per document revision.
 #[derive(Clone, Debug, Default)]
 pub struct Index {
+    /// All parentless nodes in order, including component template roots.
+    roots: Vec<NodeId>,
     children: HashMap<NodeId, Vec<NodeId>>,
 }
 

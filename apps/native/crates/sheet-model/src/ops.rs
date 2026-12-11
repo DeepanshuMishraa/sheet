@@ -896,6 +896,16 @@ fn sync_roots(doc: &mut Document) {
     // Only parentless nodes can be roots, so there is no need to walk the
     // ancestors of every layer to identify members of a component template.
     let templates: HashSet<&str> = doc.components.values().flat_map(|c| c.template_root_ids.iter().map(String::as_str)).collect();
+    // Patches preserve identity, parents and order. If the UI or another
+    // reader already indexed the tree, reuse its parentless nodes too.
+    if let Some(roots) = doc.nodes.indexed_roots() {
+        if templates.is_empty() {
+            doc.roots.clone_from(roots);
+        } else {
+            doc.roots = roots.iter().filter(|id| !templates.contains(id.as_str())).cloned().collect();
+        }
+        return;
+    }
     let mut roots: Vec<(f64, NodeId)> = doc
         .nodes
         .values()

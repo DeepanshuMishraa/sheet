@@ -42,6 +42,27 @@ fn sample() -> Document {
 }
 
 #[test]
+fn indexed_roots_match_rebuilding_after_patches_and_moves() {
+    let mut warm = sample();
+    warm.nodes.get_mut("b").expect("child").set_place(None, 0.5);
+    let cold = warm.clone();
+    // The denormalized list can be incomplete on import. A patch still has
+    // to restore the canonical order even when children were already indexed.
+    assert_eq!(warm.index().children("b"), ["t"]);
+    let patch = Transaction::new("Type", vec![Operation::NodePatch {
+        id: "t".into(), patch: NodePatch::Text { text: "edited".into() },
+    }]);
+    let updated = warm.apply(&patch).expect("patch").document;
+    assert_eq!(updated.roots, ["b", "a"]);
+    assert_eq!(updated, cold.apply(&patch).expect("cold patch").document);
+    let moved = updated.apply(&Transaction::new("Move", vec![Operation::NodeMove {
+        id: "b".into(), parent_id: Some("a".into()), order: 4.0,
+    }])).expect("move").document;
+    assert_eq!(moved.roots, ["a"]);
+    assert_eq!(moved.index().children("a"), ["b"]);
+}
+
+#[test]
 fn patches_share_other_layers_but_moves_and_direct_edits_reindex() {
     use std::sync::Arc;
     let original = sample();
