@@ -548,10 +548,8 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 *last_home_poll = clock;
                 // Heads only: loading every document every two seconds read megabytes on the UI thread.
                 if let Ok(heads) = db.design_heads(h.listing()) {
-                    let same = heads.len() == h.designs.len()
-                        && heads.iter().zip(&h.designs).all(|(a, b)| a.id == b.id && a.revision == b.revision && a.name == b.name);
-                    if !same {
-                        h.refresh(db);
+                    if heads != h.designs {
+                        h.replace_designs(db, heads);
                         changed = true;
                     }
                 }
@@ -1237,7 +1235,10 @@ fn scene_editor(s: &mut App) {
         .designs
         .iter()
         .find(|d| want.as_deref().is_some_and(|w| d.id == w || d.name == w))
-        .or_else(|| h.designs.iter().find(|d| d.node_count > 0))
+        .or_else(|| {
+            let db = s.db.as_ref().ok()?;
+            h.designs.iter().find(|d| db.current_design(&d.id).is_ok_and(|(_, doc)| !doc.nodes.is_empty()))
+        })
         .map(|d| d.id.clone());
     if let Some(id) = pick {
         s.open(&id);
@@ -1343,7 +1344,7 @@ fn scene_settings(s: &mut App) {
 fn scene_palette(s: &mut App) {
     scene_editor(s);
     let designs = match &s.db {
-        Ok(db) => db.list(sheet_db::Listing::Active).unwrap_or_default(),
+        Ok(db) => db.design_heads(sheet_db::Listing::Active).unwrap_or_default(),
         Err(_) => Vec::new(),
     };
     s.palette = Some(palette::Palette { query: rune::TextEdit::new(""), at: 0, designs });
