@@ -85,6 +85,9 @@ thread_local! {
     static AWAITED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Set when a [`Images::get`] on this thread asked for an image that failed to load.
     static FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set when a [`Images::get`] on this thread read a source outside the database (a file,
+    /// a URL), which can change without the design or its assets changing.
+    static EXTERNAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Numbers each background load, so one that finishes after its slot was forgotten (or
@@ -113,6 +116,9 @@ pub struct Images {
     epoch: Arc<AtomicU64>,
     background: bool,
     embedded_only: bool,
+    /// Where a remote image this store lacks is asked for instead of fetched inline: the
+    /// shared store, which fetches it in the background. Set on [`Images::preview`] stores.
+    remote_via: Option<Box<Images>>,
 }
 
 impl Default for Images {
@@ -124,7 +130,7 @@ impl Default for Images {
 impl Images {
     /// `background`: load remote images on a thread instead of inline.
     pub fn new(assets: AssetSource, background: bool) -> Images {
-        Images { slots: Arc::default(), assets, generation: Arc::default(), epoch: Arc::default(), background, embedded_only: false }
+        Images { slots: Arc::default(), assets, generation: Arc::default(), epoch: Arc::default(), background, embedded_only: false, remote_via: None }
     }
 
     /// Browser preview captures can read embedded and stored assets through their resolver.
@@ -187,10 +193,29 @@ impl Images {
         (out, FAILED.replace(before))
     }
 
-    /// A store reading the same assets that decodes inline, for exports and captures: they
-    /// need every image now, not on a later frame. It decodes independently of this one.
+    /// Runs `f` and says whether it read an image from outside the database (a file path or
+    /// a URL): what `f` drew may change with no new revision or asset stamp.
+    pub fn external<R>(f: impl FnOnce() -> R) -> (R, bool) {
+        let before = EXTERNAL.replace(false);
+        let out = f();
+        (out, EXTERNAL.replace(before))
+    }
+
+    /// A store reading the same assets that decodes inline, for exports: they need every
+    /// image now, not on a later frame. It starts with the images this one has decoded.
     pub fn synchronous(&self) -> Images {
-        Images { embedded_only: self.embedded_only, ..Images::new(self.assets.clone(), false) }
+        let warm = Images { embedded_only: self.embedded_only, ..Images::new(self.assets.clone(), false) };
+        if let (Ok(mine), Ok(mut theirs)) = (self.slots.lock(), warm.slots.lock()) {
+            theirs.extend(mine.iter().filter(|(_, e)| matches!(e.slot, Slot::Ready { .. })).map(|(k, e)| (k.clone(), Entry { slot: e.slot.clone(), used: 0 })));
+        }
+        warm
+    }
+
+    /// Like [`Images::synchronous`], for previews drawn on the UI thread: stored images decode
+    /// inline, but a remote one not yet here is fetched in the background by this store, and
+    /// left out (reported by [`Images::awaiting`] or [`Images::failing`]) rather than waited for.
+    pub fn preview(&self) -> Images {
+        Images { remote_via: Some(Box::new(self.clone())), ..self.synchronous() }
     }
 
     /// The image `src` names and its natural size in px, starting a load when it is new.
@@ -208,6 +233,10 @@ impl Images {
             || (self.embedded_only && asset_id(src).is_none() && !src.starts_with("data:"))
         {
             return None;
+        }
+        let remote = src.starts_with("http://") || src.starts_with("https://");
+        if asset_id(src).is_none() && !src.starts_with("data:") {
+            EXTERNAL.set(true);
         }
         let slot_key = if side == MAX_SIDE { src.to_owned() } else { format!("{src}{THUMB}{side}") };
         {
@@ -227,9 +256,13 @@ impl Images {
                 };
             }
         }
+        if remote && let Some(via) = &self.remote_via {
+            return via.fetch(src, side);
+        }
         if self.background {
             let token = LOADS.fetch_add(1, Ordering::Relaxed);
             self.insert(slot_key.clone(), Slot::Loading(token));
+            let fail_key = slot_key.clone();
             let me = self.clone();
             let owned = src.to_owned();
             let job = move || {
@@ -245,9 +278,13 @@ impl Images {
                 me.generation.fetch_add(1, Ordering::Relaxed);
             };
             // A fetch waits on the network, so it takes a thread rather than a decoder.
-            if src.starts_with("http://") || src.starts_with("https://") {
+            if remote {
                 if let Err(e) = std::thread::Builder::new().name("sheet-image-fetch".into()).spawn(job) {
-                    self.insert(format!("{src}{}", if side == MAX_SIDE { String::new() } else { format!("{THUMB}{side}") }), Slot::Failed(format!("could not start fetching {}: {e}", short(src))));
+                    // Settled now, not pending: nothing would ever finish it.
+                    self.insert(fail_key, Slot::Failed(format!("could not start fetching {}: {e}", short(src))));
+                    self.generation.fetch_add(1, Ordering::Relaxed);
+                    FAILED.set(true);
+                    return None;
                 }
             } else {
                 Decoders::shared().run(Box::new(job));

@@ -503,3 +503,17 @@ fn percent_decoding_keeps_multibyte_text_whole() {
     assert_eq!(crate::images::percent_decode("%"), b"%".to_vec());
     assert_eq!(crate::images::percent_decode("%E2%9C%93"), "✓".as_bytes().to_vec());
 }
+
+#[test]
+fn a_preview_store_reuses_decoded_images_and_never_fetches_inline() {
+    let red = red_png_data_url();
+    let shared = Images::default();
+    assert!(shared.get(&red).is_some());
+    // The source is gone, but the decoded image is still shown.
+    let preview = shared.preview();
+    let unreadable = Images::new(std::sync::Arc::new(|_: &str| None), true);
+    assert!(preview.get(&red).is_some(), "an image already decoded is reused");
+    let ((got, awaited), external) = Images::external(|| Images::awaiting(|| unreadable.preview().get("https://127.0.0.1:9/x.png")));
+    assert!(got.is_none() && awaited, "a remote image is left to the shared store's background fetch");
+    assert!(external, "a URL is read from outside the database");
+}
