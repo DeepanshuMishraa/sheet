@@ -176,6 +176,14 @@ pub struct Editor {
     /// Decoded images, shared with the app; `images_seen` is the generation laid out last.
     pub images: sheet_render::Images,
     pub images_seen: u64,
+    /// The current layout asked for an image still loading: its arrival changes sizes.
+    layout_awaits: bool,
+    /// A frame painted while an image it shows was loading: its arrival repaints the canvas.
+    pub paint_awaits: std::cell::Cell<bool>,
+    /// The document's pages as of the last layout, so the pages list reads a row in O(1).
+    pub pages: Vec<sheet_model::Page>,
+    /// Component ids in list order as of the last layout, for the same reason.
+    pub component_ids: Vec<String>,
     pub assets: Vec<AssetItem>,
     /// Lists every design's uploads instead of this design's (Settings → Shared assets).
     pub global_assets: bool,
@@ -716,6 +724,10 @@ impl Editor {
             player,
             shader_frames: sheet_render::Frames::default(),
             images_seen: images.generation(),
+            layout_awaits: false,
+            paint_awaits: std::cell::Cell::new(false),
+            pages: Vec::new(),
+            component_ids: Vec::new(),
             images,
             assets: Vec::new(),
             global_assets: false,
@@ -1190,15 +1202,22 @@ impl Editor {
         self.set_left(LeftTab::Layers);
     }
 
-    /// Lays out again when an image arrived since the last layout; true when it did.
+    /// Catches up with images that arrived since the last look; true when the view changes.
+    /// Only a layout that waited on one lays out again, and only a canvas that painted
+    /// without one repaints: an asset tile's preview arriving leaves the canvas alone.
     pub fn images_arrived(&mut self) -> bool {
         let g = self.images.generation();
         if g == self.images_seen {
             return false;
         }
         self.images_seen = g;
-        self.clear_motion_frame();
-        self.layout_document();
+        if self.layout_awaits || self.motion_frame.is_some() || self.prototype.is_some() {
+            self.clear_motion_frame();
+            self.layout_document();
+        } else if self.paint_awaits.replace(false) {
+            self.canvas_gen += 1;
+            self.frame_gens.clear();
+        }
         true
     }
 
@@ -1208,7 +1227,9 @@ impl Editor {
     }
 
     fn layout_document(&mut self) {
-        let (styled, layout) = lay_out(&self.doc, &self.page, &self.images);
+        let ((styled, layout), awaits) = sheet_render::Images::awaiting(|| lay_out(&self.doc, &self.page, &self.images));
+        self.layout_awaits = awaits;
+        self.paint_awaits.set(false);
         self.styled = Rc::new(styled);
         self.layout = Rc::new(layout);
         self.canvas_gen += 1;
@@ -1226,7 +1247,9 @@ impl Editor {
         // A gesture's preview spliced into the press-time layout, which matches `old`.
         let (styled, layout) = self.live_base.clone().unwrap_or_else(|| (self.styled.clone(), self.layout.clone()));
         let Some(frame) = changed_frame(old, &self.doc, &self.page, &layout) else { return false };
-        let Some((styled, layout)) = sheet_render::relayout_root(&self.doc, &self.page, &self.images, &styled, &layout, &frame) else { return false };
+        let (relaid, awaits) = sheet_render::Images::awaiting(|| sheet_render::relayout_root(&self.doc, &self.page, &self.images, &styled, &layout, &frame));
+        let Some((styled, layout)) = relaid else { return false };
+        self.layout_awaits |= awaits;
         self.styled = Rc::new(styled);
         self.layout = Rc::new(layout);
         self.frame_gens.insert(frame, next_frame_gen());
@@ -1237,6 +1260,8 @@ impl Editor {
     /// What follows a new layout of the current document, whole or one frame.
     fn laid_out(&mut self) {
         self.version += 1;
+        self.pages = self.doc.pages();
+        self.component_ids = self.doc.components.keys().cloned().collect();
         self.live_base = None;
         self.live_root = None;
         self.sync_dirty();
