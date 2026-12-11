@@ -1553,8 +1553,10 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
         }
         let (paint, live, wrap) = (&paint, &live, &wrap);
         let lifting = if id.is_some() && id == lifted_root { lifted } else { None };
-        // Duplicated designs share node IDs, and Rune keeps these memos across tabs.
-        let version = (&ed.design.id, ed.design.revision, ed.canvas_gen, live_gen, motion_gen, holds_selection, t.dark, lifting);
+        // Duplicated designs share node IDs, and Rune keeps these memos across tabs. A commit
+        // inside one frame bumps that frame's generation only, so the rest keep their memo.
+        let frame_gen = id.as_ref().and_then(|id| ed.frame_gens.get(id)).copied().unwrap_or(0);
+        let version = (&ed.design.id, ed.canvas_gen, frame_gen, live_gen, motion_gen, holds_selection, t.dark, lifting);
         world = world.child(memo(key.clone(), version, move || {
             paint.boxed_with(r, [0.0, 0.0], live, wrap).unwrap_or_else(el).key(key)
         }));

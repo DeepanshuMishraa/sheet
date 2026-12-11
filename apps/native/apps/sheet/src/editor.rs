@@ -1,6 +1,7 @@
 //! An open design: its document, layout, selection, camera and history.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::rc::Rc;
 
 use rune::{Live, TextEdit};
@@ -201,8 +202,12 @@ pub struct Editor {
     /// What the shader player was last told (layout version, gallery open, each box's scale and
     /// stillness); `sync_shaders` skips repeats. `None` makes the next call send it again.
     pub shader_plan: Option<(u64, bool, Vec<(f32, bool)>)>,
-    /// Bumped on every full layout; the canvas memoizes each top-level frame on it.
+    /// Bumped on every full layout; the canvas memoizes each top-level frame on it. Starts at
+    /// a value no other editor used, so a reopened design never matches an old memo.
     pub canvas_gen: u64,
+    /// Top-level frames laid out again on their own since the last full layout, each with a
+    /// value unique to that splice: the canvas repaints those frames and keeps the rest.
+    pub frame_gens: HashMap<NodeId, u64>,
     /// During a live resize or restyle: the press-time layout that previews splice one
     /// frame into, the frame being laid out again, and a counter for its redraws.
     pub live_base: Option<(Rc<StyledTree>, Rc<Layout>)>,
@@ -600,6 +605,71 @@ fn unproject_hit_point(layout: &Layout, styled: &StyledTree, index: usize, point
     }
 }
 
+/// A canvas generation no editor has used: each editor starts a range of 2^32 of them.
+fn next_canvas_epoch() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1 << 32, Ordering::Relaxed)
+}
+
+/// A value for [`Editor::frame_gens`] never handed out before.
+fn next_frame_gen() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The one top-level frame of `page` that differs between `old` and `new`, when nothing else
+/// does: a commit inside it lays out and repaints that frame alone. `None` when stylesheets,
+/// components, the page's roots or more than one frame changed, or a change is off this page.
+fn changed_frame(old: &Document, new: &Document, page: &PageId, layout: &Layout) -> Option<NodeId> {
+    // Of the metadata only the page size lays anything out; `updated_at` moves on every save.
+    if old.roots != new.roots
+        || old.stylesheet_order != new.stylesheet_order
+        || old.metadata.page != new.metadata.page
+        || old.components != new.components
+        || old.instances != new.instances
+        || old.stylesheets != new.stylesheets
+    {
+        return None;
+    }
+    let tops = &layout.boxes.first()?.children;
+    let visible = new.visible_roots(page);
+    let top_of = |doc: &Document, id: &str| -> Option<NodeId> {
+        let mut at = id;
+        loop {
+            if layout.by_node.get(at).is_some_and(|b| tops.contains(b)) {
+                return visible.iter().any(|v| v == at).then(|| at.to_owned());
+            }
+            at = doc.nodes.get(at)?.parent_id()?;
+        }
+    };
+    let mut frame: Option<NodeId> = None;
+    let mut note = |top: Option<NodeId>| -> Option<()> {
+        let top = top?;
+        match &frame {
+            Some(f) if *f != top => None,
+            Some(_) => Some(()),
+            None => {
+                frame = Some(top);
+                Some(())
+            }
+        }
+    };
+    for (id, node) in &new.nodes {
+        match old.nodes.get(id) {
+            Some(before) if before == node => {}
+            Some(_) => {
+                note(top_of(old, id))?;
+                note(top_of(new, id))?;
+            }
+            None => note(top_of(new, id))?,
+        }
+    }
+    for id in old.nodes.keys().filter(|id| !new.nodes.contains_key(*id)) {
+        note(top_of(old, id))?;
+    }
+    frame
+}
+
 pub(crate) fn fmt_px(v: f32) -> String {
     let r = (v * 100.0).round() / 100.0;
     if r.fract() == 0.0 { format!("{}px", r as i64) } else { format!("{r}px") }
@@ -666,7 +736,8 @@ impl Editor {
             export_tailwind: false,
             canvas_text: None,
             shader_plan: None,
-            canvas_gen: 0,
+            canvas_gen: next_canvas_epoch(),
+            frame_gens: HashMap::new(),
             live_base: None,
             live_root: None,
             live_gen: 0,
@@ -1140,8 +1211,32 @@ impl Editor {
         let (styled, layout) = lay_out(&self.doc, &self.page, &self.images);
         self.styled = Rc::new(styled);
         self.layout = Rc::new(layout);
-        self.version += 1;
         self.canvas_gen += 1;
+        self.frame_gens.clear();
+        self.laid_out();
+    }
+
+    /// Lays out only the top-level frame that changed from `old` to the current document, when
+    /// one free-placed frame holds every change; true when it did. On a page of many frames
+    /// an edit then costs one frame's layout and repaint instead of the page's.
+    fn layout_changed_frame(&mut self, old: &Document) -> bool {
+        if self.playing.is_some() || self.motion_frame.is_some() {
+            return false;
+        }
+        // A gesture's preview spliced into the press-time layout, which matches `old`.
+        let (styled, layout) = self.live_base.clone().unwrap_or_else(|| (self.styled.clone(), self.layout.clone()));
+        let Some(frame) = changed_frame(old, &self.doc, &self.page, &layout) else { return false };
+        let Some((styled, layout)) = sheet_render::relayout_root(&self.doc, &self.page, &self.images, &styled, &layout, &frame) else { return false };
+        self.styled = Rc::new(styled);
+        self.layout = Rc::new(layout);
+        self.frame_gens.insert(frame, next_frame_gen());
+        self.laid_out();
+        true
+    }
+
+    /// What follows a new layout of the current document, whole or one frame.
+    fn laid_out(&mut self) {
+        self.version += 1;
         self.live_base = None;
         self.live_root = None;
         self.sync_dirty();
@@ -2119,10 +2214,10 @@ impl Editor {
     }
 
     fn accept_document(&mut self, document: Document) {
-        self.doc = Rc::new(document);
+        let old = std::mem::replace(&mut self.doc, Rc::new(document));
         if self.page.as_ref().is_some_and(|id| !self.doc.is_page_node(id)) {
             self.set_play_page(None);
-        } else {
+        } else if !self.layout_changed_frame(&old) {
             self.relayout();
         }
     }
@@ -5352,9 +5447,51 @@ mod tests {
         assert_eq!(ed.canvas_gen, before, "the other frames keep their drawing");
         let live = ed.layout.by_node.get(&b).map(|&i| ed.layout.boxes[i].rect);
         ed.end_resize(&db, false);
-        assert!(ed.live_root.is_none() && ed.canvas_gen > before, "the release lays the page out in full");
+        assert!(ed.live_root.is_none() && ed.canvas_gen == before, "the release lays out and repaints that frame alone");
+        assert!(ed.frame_gens.contains_key(&b), "the canvas repaints the saved frame");
         assert_eq!(ed.layout.by_node.get(&b).map(|&i| ed.layout.boxes[i].rect), live, "the preview matched the saved layout");
         assert_eq!(style(&ed, &b, "width").as_deref(), Some("150px"));
+        assert_same_as_full_layout(&ed);
+    }
+
+    /// The editor's layout (spliced or not) is what laying the page out from scratch gives.
+    fn assert_same_as_full_layout(ed: &Editor) {
+        let (styled, layout) = lay_out(&ed.doc, &ed.page, &ed.images);
+        let boxes = |l: &Layout, s: &StyledTree| l.boxes.iter().map(|b| format!("{:?} {:?} {:?} {:?}", b.rect, b.children, b.anonymous, s.nodes[b.styled].node_id())).collect::<Vec<_>>();
+        assert_eq!(boxes(&ed.layout, &ed.styled), boxes(&layout, &styled));
+        let nodes = |s: &StyledTree| s.nodes.iter().map(|n| format!("{:?} {:?} {:?} {:?}", n.node_id(), n.parent, n.children, n.style)).collect::<Vec<_>>();
+        assert_eq!(nodes(&ed.styled), nodes(&styled));
+        let mut a: Vec<_> = ed.layout.by_node.iter().collect();
+        let mut b: Vec<_> = layout.by_node.iter().collect();
+        a.sort();
+        b.sort();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn commits_inside_one_frame_lay_out_that_frame_and_match_a_full_layout() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 200.0, 100.0, "A");
+        let a = ed.selected.clone().unwrap_or_default();
+        ed.add_frame(&db, 120.0, 80.0, "B");
+        let b = ed.selected.clone().unwrap_or_default();
+        ed.add_frame(&db, 90.0, 60.0, "C");
+        let before = ed.canvas_gen;
+        // Commit after commit in the middle frame, then one in the first: each splices.
+        for (id, width) in [(&b, "130px"), (&b, "140px"), (&a, "210px")] {
+            ed.patch_styles(&db, id, BTreeMap::from([("width".to_owned(), Some(width.to_owned()))]), "Resize");
+            assert_eq!(style(&ed, id, "width").as_deref(), Some(width));
+            assert_eq!(ed.canvas_gen, before, "one frame, not the page");
+            assert_same_as_full_layout(&ed);
+        }
+        assert_eq!(ed.layout.boxes.len(), lay_out(&ed.doc, &ed.page, &ed.images).1.boxes.len(), "no stale boxes pile up");
+        // Undo restores the frame the same way.
+        ed.undo(&db);
+        assert_eq!(style(&ed, &a, "width").as_deref(), Some("200px"));
+        assert_same_as_full_layout(&ed);
+        // A new frame changes the page's roots: the page lays out in full.
+        ed.add_frame(&db, 50.0, 50.0, "D");
+        assert!(ed.canvas_gen > before, "a new frame changes the page's roots");
     }
 
     #[test]
