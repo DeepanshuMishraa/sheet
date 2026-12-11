@@ -1,6 +1,7 @@
 //! The MCP tools: the same names, inputs and results as the TS server, over the same SQLite.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use sheet_db::branches::{BranchApply, Draft, Status, resolutions};
@@ -63,18 +64,52 @@ pub fn iso(ms: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z", rem / 3600, rem % 3600 / 60, rem % 60, ms.rem_euclid(1000))
 }
 
-/// The document and revision a call targets: Main, or the branch `draftId` names.
-pub(crate) fn load(db: &Db, design: &str, draft: Option<&str>) -> Result<(Document, i64), ToolError> {
-    match draft {
+/// A parsed document: the database file, design, branch, and the revision it was read at.
+type CachedDoc = (String, String, Option<String>, i64, Arc<Document>);
+
+/// Documents read recently, newest last. Agents read far more than they write, and a large
+/// design takes milliseconds to parse where its revision reads in microseconds; every write
+/// moves the revision, so a document whose revision still stands is current.
+static DOCS: Mutex<Vec<CachedDoc>> = Mutex::new(Vec::new());
+/// A large design parses to several megabytes; agents work in one or two at a time.
+const DOCS_KEPT: usize = 4;
+
+/// The document and revision a call targets: Main, or the branch `draftId` names. Shared:
+/// a caller that edits it takes its own copy (`Arc::unwrap_or_clone`).
+pub(crate) fn load(db: &Db, design: &str, draft: Option<&str>) -> Result<(Arc<Document>, i64), ToolError> {
+    let file = db.file().map(str::to_owned);
+    if let Some(file) = &file {
+        let revision = match draft {
+            None => db.revision(design)?,
+            Some(id) => db.draft_revision(design, id)?,
+        };
+        if let Some(revision) = revision
+            && let Ok(docs) = DOCS.lock()
+            && let Some((.., doc)) = docs.iter().rev().find(|(f, d, b, r, _)| f == file && d == design && b.as_deref() == draft && *r == revision)
+        {
+            return Ok((doc.clone(), revision));
+        }
+    }
+    let (doc, revision) = match draft {
         None => {
             let rec = db.get(design)?;
-            Ok((rec.document, rec.summary.revision))
+            (Arc::new(rec.document), rec.summary.revision)
         }
         Some(id) => {
             let (d, _, doc) = db.draft(design, id)?;
-            Ok((doc, d.revision))
+            (Arc::new(doc), d.revision)
         }
+    };
+    if let Some(file) = file
+        && let Ok(mut docs) = DOCS.lock()
+    {
+        docs.retain(|(f, d, b, ..)| !(*f == file && d == design && b.as_deref() == draft));
+        if docs.len() >= DOCS_KEPT {
+            docs.remove(0);
+        }
+        docs.push((file, design.to_owned(), draft.map(str::to_owned), revision, doc.clone()));
     }
+    Ok((doc, revision))
 }
 
 /// Applies `tx` to the target at `expected`.
@@ -384,7 +419,7 @@ impl Ctx<'_> {
         }
         let (doc, read_at) = load(db, design, draft)?;
         // Plan step by step on a scratch copy so later steps see earlier ones.
-        let mut plan = doc.clone();
+        let mut plan = Document::clone(&doc);
         let mut ops = Vec::new();
         for (from, to) in &renames {
             let step = plan.rename_variable_ops(from, to)?;
@@ -440,13 +475,13 @@ impl Ctx<'_> {
                 let rec = db.get(id)?;
                 let (document, revision) = match opt_str(args, "draftId") {
                     Some(draft) => load(db, id, Some(draft))?,
-                    None => (rec.document, rec.summary.revision),
+                    None => (Arc::new(rec.document), rec.summary.revision),
                 };
                 let document = match opt_str(args, "rootId") {
-                    Some(root) => subtree(document, root)?,
+                    Some(root) => Arc::new(subtree(Arc::unwrap_or_clone(document), root)?),
                     None => document,
                 };
-                Ok(json!({ "status": "ready", "designId": id, "name": rec.summary.name, "revision": revision, "document": document }))
+                Ok(json!({ "status": "ready", "designId": id, "name": rec.summary.name, "revision": revision, "document": &*document }))
             }
             "getWebHTML" => {
                 let (document, revision) = load(db, str_arg(args, "designId")?, opt_str(args, "draftId"))?;
@@ -489,10 +524,10 @@ impl Ctx<'_> {
                         let lang = if format == "tsx" { sheet_model::code::Lang::Tsx } else { sheet_model::code::Lang::Jsx };
                         ("text/plain", document.to_react(opt_str(args, "rootId"), styling, lang).map_err(ToolError)?.into_bytes(), None)
                     }
-                    "json" => ("application/json", serde_json::to_string_pretty(&document)?.into_bytes(), None),
+                    "json" => ("application/json", serde_json::to_string_pretty(&*document)?.into_bytes(), None),
                     _ => {
                         let image = if format == "png" { ImageFormat::Png } else { ImageFormat::Jpeg };
-                        let shot = shoot(db, document, args, image)?;
+                        let shot = shoot(db, Arc::unwrap_or_clone(document), args, image)?;
                         (image.mime(), shot.bytes, Some((shot.width, shot.height)))
                     }
                 };
@@ -681,7 +716,7 @@ impl Ctx<'_> {
                 let draft = opt_str(args, "draftId");
                 let (document, revision) = load(db, design, draft)?;
                 let root = opt_str(args, "rootId");
-                let shot = shoot(db, document, args, ImageFormat::Png)?;
+                let shot = shoot(db, Arc::unwrap_or_clone(document), args, ImageFormat::Png)?;
                 let meta = json!({
                     "mimeType": "image/png", "width": shot.width, "height": shot.height, "revision": revision,
                     "target": { "designId": design, "draftId": draft, "rootId": root }, "skippedImages": [],

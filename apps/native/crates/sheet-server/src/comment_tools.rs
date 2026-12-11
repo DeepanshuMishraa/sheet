@@ -1,6 +1,7 @@
 //! MCP review tools. A claim is a short lease, and fixes wait on Sheet's existing branch review.
 
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -442,7 +443,7 @@ impl Ctx<'_> {
         };
         markup.extend(c.markup);
         result["crop"] = json!({ "pageId": page_id, "rect": rect });
-        match sheet_render::capture::capture_region(Rc::new(doc), &page_id, rect, &markup, &images)
+        match sheet_render::capture::capture_region(Rc::new(Arc::unwrap_or_clone(doc)), &page_id, rect, &markup, &images)
         {
             Ok(image) => Ok(json!({ (CONTENT_KEY): [
                 { "type": "text", "text": result.to_string() },

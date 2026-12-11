@@ -675,6 +675,11 @@ impl Db {
     }
 
     /// The current revision alone, cheap enough to poll.
+    /// The database file, or `None` for one in memory. Caches of what was read key on it.
+    pub fn file(&self) -> Option<&str> {
+        self.conn.path().filter(|p| !p.is_empty())
+    }
+
     pub fn revision(&self, design: &str) -> Result<Option<i64>, DbError> {
         self.conn
             .query_row("SELECT revision FROM design WHERE id = ?1 AND user_id = ?2", params![design, LOCAL_USER], |r| r.get(0))
