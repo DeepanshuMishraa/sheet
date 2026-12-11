@@ -134,7 +134,7 @@ fn image_preview(ed: &Editor, root: Option<&str>) -> Result<rune::Pixels, String
         width: 1440.0,
         pixel_ratio: 1.0,
         format: sheet_render::ImageFormat::Png,
-        images: &ed.images.synchronous(),
+        images: &ed.images.preview(),
     };
     let capture = sheet_render::capture(ed.doc.clone(), &opts).map_err(|e| e.to_string())?;
     let rgba = image::load_from_memory(&capture.bytes).map_err(|e| e.to_string())?.into_rgba8();
@@ -235,7 +235,12 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
         actions = actions.child(ghost(t, "export/preview", "Canvas preview").on_press(|s: &mut App| {
             let Some(ed) = s.editor_mut() else { return };
             let root = if ed.export_selection { ed.selected.clone().or_else(|| ed.page.clone()) } else { ed.page.clone() };
-            match image_preview(ed, root.as_deref()) {
+            let ((preview, awaiting), failed) = sheet_render::Images::failing(|| sheet_render::Images::awaiting(|| image_preview(ed, root.as_deref())));
+            if awaiting || failed {
+                let why = if failed { "could not load" } else { "are still loading" };
+                ed.status = Some(format!("Some images in the preview {why}. Preview again to include them; exports wait for every image."));
+            }
+            match preview {
                 Ok(pixels) => ed.export_preview = Some(ExportPreview { doc: std::rc::Rc::downgrade(&ed.doc), root, pixels }),
                 Err(err) => ed.status = Some(format!("Could not preview the image ({err}).")),
             }

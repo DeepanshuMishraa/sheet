@@ -507,8 +507,8 @@ impl Editor {
         } else {
             proposed
         };
-        // Review crops need every image decoded now, not on a later frame.
-        let images = self.images.synchronous();
+        // Stored images decode now; a remote one not loaded yet is left out, not waited for.
+        let images = self.images.preview();
         let [before, after_crop] = review_crops(&main.document, &after, &c.anchor, &images)
             .ok_or_else(|| "This comment has no area to preview.".to_owned())?;
         let capture = |doc, crop: ReviewCrop| {
@@ -529,12 +529,19 @@ impl Editor {
                 rgba.into_raw(),
             ))
         };
+        let (((before, after), awaiting), failed) = sheet_render::Images::failing(|| {
+            sheet_render::Images::awaiting(|| (capture(main.document, before), capture(after, after_crop)))
+        });
+        if awaiting || failed {
+            let why = if failed { "could not load" } else { "are still loading" };
+            self.status = Some(format!("Some images in this comparison {why}. Compare again to include them."));
+        }
         self.comment_ui.comparison = Some(Comparison {
             thread: id.into(),
             branch: branch.into(),
             conflicted,
-            before: capture(main.document, before)?,
-            after: capture(after, after_crop)?,
+            before: before?,
+            after: after?,
             main_revision: main.summary.revision,
             draft_revision: draft.revision,
         });

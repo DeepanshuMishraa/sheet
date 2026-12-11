@@ -705,6 +705,8 @@ pub(crate) fn fmt_px(v: f32) -> String {
 impl Editor {
     pub fn open(design: DesignSummary, doc: Document, player: sheet_shaders::Player, images: sheet_render::Images) -> Editor {
         let page = None;
+        // Read before laying out: an image finishing during layout still counts as news.
+        let images_seen = images.generation();
         let ((styled, layout), layout_awaits) = sheet_render::Images::awaiting(|| lay_out(&doc, &page, &images));
         let stage_edit = TextEdit::new(doc.stage_color(&page).unwrap_or(""));
         let (doc, layout) = (Rc::new(doc), Rc::new(layout));
@@ -744,7 +746,7 @@ impl Editor {
             icon_filter: IconFilter::All,
             player,
             shader_frames: sheet_render::Frames::default(),
-            images_seen: images.generation(),
+            images_seen,
             layout_awaits,
             paint_awaits: std::cell::Cell::new(false),
             lists: std::cell::RefCell::new(None),
