@@ -45,7 +45,7 @@ impl Decoders {
         jobs.push(job);
         drop(jobs);
         let most = std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(1).clamp(1, 4)) as u64;
-        let started = self.threads.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < most).then_some(n + 1)).is_ok();
+        let started = self.threads.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < most).then_some(n + 1)).is_ok();
         if started && std::thread::Builder::new().name("sheet-image".into()).spawn(move || self.work()).is_err() {
             self.threads.fetch_sub(1, Ordering::Relaxed);
         }

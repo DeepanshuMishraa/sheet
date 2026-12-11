@@ -79,11 +79,19 @@ pub struct Home {
     /// Where thumbnails are kept between launches (`<design id>@<revision>.png`), so the file
     /// list shows without laying out and drawing every design again; `None` keeps none.
     pub thumbs: Option<PathBuf>,
+    /// Designs whose tile has been built. In a large library only these get thumbnails, so
+    /// a thousand designs hold the pictures of the ones scrolled past, not all of them.
+    seen: std::cell::RefCell<std::collections::HashSet<String>>,
 }
 
 impl Home {
     pub fn new(images: sheet_render::Images, player: sheet_shaders::Player, thumbs: Option<PathBuf>) -> Home {
-        Home { designs: Vec::new(), archived: false, by_name: false, list_view: false, previews: HashMap::new(), error: None, images, player, hovered: None, pending_delete: None, confirm_delete: None, thumbs }
+        Home { designs: Vec::new(), archived: false, by_name: false, list_view: false, previews: HashMap::new(), error: None, images, player, hovered: None, pending_delete: None, confirm_delete: None, thumbs, seen: Default::default() }
+    }
+
+    /// Whether `id` needs a thumbnail: every design in a small library, the ones shown in a large one.
+    fn wanted(&self, id: &str) -> bool {
+        self.designs.len() <= VIRTUAL_FROM || self.seen.borrow().contains(id)
     }
 
     pub fn listing(&self) -> Listing {
@@ -153,7 +161,7 @@ impl Home {
     /// Whether some listed file has no thumbnail, or one drawn before images it shows arrived.
     pub fn previews_pending(&self) -> bool {
         let generation = self.images.generation();
-        self.designs.iter().any(|d| self.previews.get(&d.id).is_none_or(|t| t.revision != d.revision || t.awaiting.is_some_and(|g| g != generation)))
+        self.designs.iter().filter(|d| self.wanted(&d.id)).any(|d| self.previews.get(&d.id).is_none_or(|t| t.revision != d.revision || t.awaiting.is_some_and(|g| g != generation)))
     }
 
     /// Draws missing (then image-stale) thumbnails, newest first, for about `budget` of wall
@@ -165,6 +173,7 @@ impl Home {
         let mut todo: Vec<(bool, String, i64)> = self
             .designs
             .iter()
+            .filter(|d| self.wanted(&d.id))
             .filter_map(|d| match self.previews.get(&d.id) {
                 Some(t) if t.revision == d.revision => t.awaiting.is_some_and(|g| g != generation).then(|| (true, d.id.clone(), d.revision)),
                 _ => Some((false, d.id.clone(), d.revision)),
@@ -517,54 +526,23 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
         .child(row().grow(1.0).min_w(0.0).items_center().child(crate::tabs::strip(t, s, None)))
         .child(tools);
 
-    let menu_key = match s.menu.as_ref().map(|m| &m.anchor) {
-        Some(Anchor::Key(k)) => Some(k.as_str()),
-        _ => None,
-    };
     // As many columns as fit; they share the width, so the grid's edges line up with the header.
     let content_w = (window_w - 2.0 * GUTTER).min(MAX_W) - 2.0 * PAD_X;
     let columns = (((content_w + GAP) / (MIN_COL + GAP)).floor() as usize).clamp(1, 6);
-    let hovered = home.hovered.as_deref();
-    let mut designs: Vec<_> = home.designs.iter().collect();
-    if home.by_name {
-        designs.sort_by_cached_key(|design| design.name.to_lowercase());
-    }
     let list = home.list_view || home.archived;
-    let mut grid = col().w_full().gap(6.0);
-    if !list {
-        grid = grid.grid_columns(&vec![rune::GridTrack::new(0.0, 1.0); columns]).gaps(GAP + 8.0, GAP)
-            .animated_changes().child(new_tile(t, hovered == Some("home/new")));
-    }
-    for (order, d) in designs.into_iter().enumerate() {
-        let id = d.id.clone();
-        if home.archived {
-        let forget = id.clone();
-            grid = grid.child(row().key(format!("archive/{id}")).w_full().items_center().gap(8.0)
-                .child(label(d.name.clone(), ty::SM, t.ink).truncate().grow(1.0))
-                .child(crate::widgets::ghost(t, &format!("delete/{id}"), "Delete forever")
-                    .on_press(move |s: &mut App| s.ask_delete(&forget)))
-                .child(crate::widgets::ghost(t, &format!("restore/{id}"), "Restore")
-                    .on_press(move |s: &mut App| s.with_home(|h, db| {
-                        if let Err(error) = db.set_archived(&id, false) {
-                            h.error = Some(error.to_string());
-                        } else {
-                            if h.pending_delete.as_ref().is_some_and(|p| p.id == id) {
-                                h.pending_delete = None;
-                            }
-                            h.refresh(db);
-                        }
-                    }))));
-        } else if list {
-            grid = grid.child(row().key(format!("tile/{id}")).w_full().h(34.0).px(8.0).items_center().gap(8.0)
-                .hover(t.hover).focusable(true).label(d.name.clone())
-                .child(label(d.name.clone(), ty::SM, t.ink).truncate().grow(1.0))
-                .child(label(crate::panels::ago(d.updated_at), ty::XS, t.muted_fg))
-                .on_press(move |s: &mut App| s.open(&id)));
-        } else {
-            let lifted = hovered.is_some_and(|k| k.strip_prefix("tile/") == Some(d.id.as_str()));
-            grid = grid.child(tile(t, d, home.previews.get(&d.id).and_then(|t| t.preview.as_ref()), lifted, menu_key, order + 1));
+    let grid = if home.designs.len() > VIRTUAL_FROM {
+        virtual_grid(home, columns, (content_w - GAP * (columns - 1) as f32) / columns as f32)
+    } else {
+        let mut grid = col().w_full().gap(6.0);
+        if !list {
+            grid = grid.grid_columns(&vec![rune::GridTrack::new(0.0, 1.0); columns]).gaps(GAP + 8.0, GAP)
+                .animated_changes().child(new_tile(t, home.hovered.as_deref() == Some("home/new")));
         }
-    }
+        for (order, d) in ordered(home).into_iter().enumerate() {
+            grid = grid.child(design_cell(t, s, home, d, order + 1));
+        }
+        grid
+    };
 
     let mut main = col().w_full().max_w(MAX_W).px(PAD_X).pt(44.0).pb(72.0).self_center();
     if let Some(err) = &home.error {
@@ -609,6 +587,97 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
     vibrant(t, root)
 }
 
+/// Past this many designs the grid builds only the rows in view. Below it every tile is
+/// built, so tiles keep their arrival and reorder animations.
+const VIRTUAL_FROM: usize = 60;
+
+/// The designs in the order the grid shows them.
+fn ordered(home: &Home) -> Vec<&DesignSummary> {
+    let mut designs: Vec<_> = home.designs.iter().collect();
+    if home.by_name {
+        designs.sort_by_cached_key(|design| design.name.to_lowercase());
+    }
+    designs
+}
+
+/// One design in the grid: a tile, or a line in the list and archive views.
+fn design_cell(t: &Theme, s: &App, home: &Home, d: &DesignSummary, order: usize) -> El {
+    let id = d.id.clone();
+    if home.archived {
+        let forget = id.clone();
+        return row().key(format!("archive/{id}")).w_full().items_center().gap(8.0)
+            .child(label(d.name.clone(), ty::SM, t.ink).truncate().grow(1.0))
+            .child(crate::widgets::ghost(t, &format!("delete/{id}"), "Delete forever")
+                .on_press(move |s: &mut App| s.ask_delete(&forget)))
+            .child(crate::widgets::ghost(t, &format!("restore/{id}"), "Restore")
+                .on_press(move |s: &mut App| s.with_home(|h, db| {
+                    if let Err(error) = db.set_archived(&id, false) {
+                        h.error = Some(error.to_string());
+                    } else {
+                        if h.pending_delete.as_ref().is_some_and(|p| p.id == id) {
+                            h.pending_delete = None;
+                        }
+                        h.refresh(db);
+                    }
+                })));
+    }
+    if home.list_view {
+        return row().key(format!("tile/{id}")).w_full().h(34.0).px(8.0).items_center().gap(8.0)
+            .hover(t.hover).focusable(true).label(d.name.clone())
+            .child(label(d.name.clone(), ty::SM, t.ink).truncate().grow(1.0))
+            .child(label(crate::panels::ago(d.updated_at), ty::XS, t.muted_fg))
+            .on_press(move |s: &mut App| s.open(&id));
+    }
+    let menu_key = match s.menu.as_ref().map(|m| &m.anchor) {
+        Some(Anchor::Key(k)) => Some(k.as_str()),
+        _ => None,
+    };
+    if !home.seen.borrow().contains(&d.id) {
+        home.seen.borrow_mut().insert(d.id.clone());
+    }
+    let lifted = home.hovered.as_deref().is_some_and(|k| k.strip_prefix("tile/") == Some(d.id.as_str()));
+    tile(t, d, home.previews.get(&d.id).and_then(|t| t.preview.as_ref()), lifted, menu_key, order)
+}
+
+/// The grid of a large library: only rows in view are built. A grid row holds `columns`
+/// cells `cell_w` wide, the New design card first; the list and archive views hold one line.
+fn virtual_grid(home: &Home, columns: usize, cell_w: f32) -> El {
+    let list = home.list_view || home.archived;
+    let per_row = if list { 1 } else { columns };
+    let cells = home.designs.len() + usize::from(!list);
+    let row_h = if list { 40.0 } else { cell_w * THUMB.1 / THUMB.0 + 12.0 + 40.0 + GAP + 8.0 };
+    let order = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        ordered(home).iter().for_each(|d| d.id.hash(&mut h));
+        h.finish()
+    };
+    col().key("home/rows").w_full().growth(rune::GrowthSpec::default())
+        .virtual_rows(
+            cells.div_ceil(per_row),
+            row_h,
+            |_: &App, i| std::borrow::Cow::Owned(format!("home/row/{i}")),
+            move |s: &App, i| {
+                let crate::Screen::Home(home) = &s.screen else { return el() };
+                let t = &s.view_theme.get();
+                let designs = ordered(home);
+                let mut cells_row = row().w_full().gap(GAP).pb(if list { 6.0 } else { GAP + 8.0 });
+                for at in i * per_row..((i + 1) * per_row).min(cells) {
+                    let cell = match at.checked_sub(usize::from(!list)) {
+                        None => new_tile(t, home.hovered.as_deref() == Some("home/new")),
+                        Some(k) => match designs.get(k) {
+                            Some(d) => design_cell(t, s, home, d, 0),
+                            None => continue,
+                        },
+                    };
+                    cells_row = cells_row.child(if list { cell } else { col().w(cell_w).min_w(0.0).child(cell) });
+                }
+                cells_row
+            },
+        )
+        .virtual_rows_version((list, columns, order))
+}
+
 /// "Delete forever?": names the design and says it cannot come back.
 fn delete_dialog(t: &Theme, name: &str) -> El {
     col().w(380.0).padding(18.0).gap(10.0)
@@ -635,6 +704,31 @@ mod tests {
 
     fn listed(home: &Home) -> Vec<&str> {
         home.designs.iter().map(|d| d.name.as_str()).collect()
+    }
+
+    /// A large library builds the tiles in view and draws thumbnails only for those.
+    #[test]
+    fn a_large_library_builds_and_draws_only_the_tiles_in_view() {
+        let mut app = crate::App::init_at(":memory:".into(), true);
+        let total = VIRTUAL_FROM * 3;
+        app.with_home(|h, db| {
+            for n in 0..total {
+                assert!(db.create(&format!("Design {n}")).is_ok());
+            }
+            h.refresh(db);
+        });
+        let mut rt = rune::Runtime::new(app, crate::view, (1100.0, 760.0), rune::Env::default());
+        rt.frame(0.0);
+        let tiles = rt.accessibility_tree().nodes.into_iter().filter(|(_, n)| n.author_id().is_some_and(|k| k.starts_with("tile/"))).count();
+        assert!(tiles > 0 && tiles < total / 2, "{tiles} of {total} tiles were built");
+        rt.update(|app, _| {
+            let crate::Screen::Home(h) = &mut app.screen else { panic!("home") };
+            let Ok(db) = &app.db else { panic!("db") };
+            while h.previews_pending() {
+                h.build_previews(db, Duration::MAX);
+            }
+            assert_eq!(h.previews.len(), tiles, "thumbnails are drawn for the tiles shown, no more");
+        });
     }
 
     #[test]
