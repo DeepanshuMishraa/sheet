@@ -272,6 +272,9 @@ fn merge_record(target: &mut BTreeMap<String, String>, patch: &BTreeMap<String, 
 impl Document {
     /// Every node reachable from the components' template roots.
     pub fn template_members(&self) -> HashSet<NodeId> {
+        if self.components.is_empty() {
+            return HashSet::new();
+        }
         let roots: HashSet<&str> = self.components.values().flat_map(|c| c.template_root_ids.iter().map(String::as_str)).collect();
         let mut out = HashSet::new();
         for id in self.nodes.keys() {
@@ -298,8 +301,16 @@ impl Document {
 
     /// The component whose template holds `id`, or `None` for live nodes.
     pub fn template_owner(&self, id: &str) -> Option<String> {
+        if self.components.is_empty() {
+            return None;
+        }
         let top = self.top_of(id)?;
         self.components.values().find(|c| c.template_root_ids.iter().any(|r| r == top)).map(|c| c.id.clone())
+    }
+
+    /// Check one layer without copying every binding in the design.
+    pub fn is_bound(&self, id: &str) -> bool {
+        self.instances.values().any(|inst| inst.bindings.contains_key(id))
     }
 
     /// Live node → its binding, across every instance.
@@ -336,7 +347,7 @@ impl Document {
     /// Whether layers may be inserted into or moved under `id`: anything but a bound
     /// instance node, except an instance's slot element.
     pub fn accepts_children(&self, id: &str) -> bool {
-        !self.bound_index().contains_key(id) || self.live_slots().contains(id)
+        !self.is_bound(id) || self.live_slots().contains(id)
     }
 
     /// The slot prop of `component` that `id` (a template node) sits under, as default

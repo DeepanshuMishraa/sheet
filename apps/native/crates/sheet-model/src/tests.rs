@@ -42,6 +42,26 @@ fn sample() -> Document {
 }
 
 #[test]
+fn read_projections_and_dirty_checks_preserve_transaction_semantics() {
+    let doc = sample();
+    let scope = doc.project(vec!["b".into()], ["b".into(), "t".into()]);
+    assert_eq!(scope.nodes.len(), 2);
+    assert_eq!(scope.nodes["b"].parent_id(), Some("a"));
+    assert_eq!(scope.roots, ["b"]);
+    let tx = Transaction::new("Edit", vec![Operation::NodePatch {
+        id: "t".into(), patch: NodePatch::Text { text: "updated".into() },
+    }]);
+    let edit = doc.clone().apply_owned(&tx).expect("apply");
+    let undo = edit.document.apply(&edit.inverse).expect("undo").document;
+    let mut metadata = doc.clone();
+    metadata.metadata.updated_at = 42.0;
+    for next in [&doc, &scope, &edit.document, &metadata, &undo] {
+        assert_eq!(doc.differs(next), !doc.diff(next).is_empty());
+    }
+    assert_eq!(undo, doc);
+}
+
+#[test]
 fn round_trips_the_ts_shape() {
     let doc = sample();
     let again = match Document::parse(&doc.to_json()) {

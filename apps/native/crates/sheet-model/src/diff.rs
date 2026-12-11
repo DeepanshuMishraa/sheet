@@ -32,6 +32,22 @@ impl Diff {
 }
 
 impl Document {
+    /// The editor only needs to know whether Commit should be enabled. Match
+    /// `diff`'s treatment of derived bindings and ordering, stopping at the first change.
+    pub fn differs(&self, next: &Document) -> bool {
+        self.nodes.len() != next.nodes.len()
+            || self.stylesheets.len() != next.stylesheets.len()
+            || self.components != next.components
+            || self.instances != next.instances
+            || self.stylesheets.iter().any(|(id, before)| next.stylesheets.get(id).is_none_or(|after| {
+                before.name != after.name || before.order != after.order || before.rules != after.rules
+            }))
+            || self.nodes.iter().any(|(id, before)| next.nodes.get(id).is_none_or(|after| {
+                // Equal instance records above imply equal binding sets.
+                before != after && !self.is_bound(id)
+            }))
+    }
+
     pub fn diff(&self, next: &Document) -> Diff {
         let mut d = Diff::default();
         let bound_before: HashSet<String> = self.bound_index().into_keys().collect();
