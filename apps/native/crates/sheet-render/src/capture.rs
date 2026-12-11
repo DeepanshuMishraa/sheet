@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use rune::{Color, Cx, El, Runtime, el};
@@ -123,18 +123,18 @@ pub fn thumbnail(doc: Arc<Document>, styled: StyledTree, layout: Layout, size: (
     let (pw, ph) = ((w * ratio).ceil() as u32, (h * ratio).ceil() as u32);
     // The scene lays out at page size and the device scale shrinks it into the thumbnail.
     let mut rt = Runtime::new(scene, view, (region[2], region[3]), rune::Env::new(false, k * ratio));
-    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let target = Offscreen::new(&gpu.device, pw.max(1), ph.max(1));
-    rt.frame(0.0);
-    draw_scene(&gpu, &target, &mut renderer, &mut rt);
-    Ok(Some(rune::Pixels::from_rgba(pw.max(1), ph.max(1), target.read(&gpu.device))))
+    let (pw, ph) = (pw.max(1), ph.max(1));
+    let pixels = draw_pixels(&gpu, pw, ph, &mut rt);
+    Ok(Some(rune::Pixels::from_rgba(pw, ph, pixels)))
 }
 
 fn surface_stills(gpu: &Gpu, doc: &Document, styled: &StyledTree, layout: &Layout, scale: f32) -> Frames {
     let mut out = Frames::default();
     let mut shaders: Option<sheet_shaders::Renderer> = None;
     for b in layout.boxes.iter().filter(|b| !b.anonymous) {
-        let Some(id) = styled.nodes[b.styled].node_id() else { continue };
+        let node = &styled.nodes[b.styled];
+        if !node.attributes.contains_key(sheet_shaders::NAME_ATTRIBUTE) { continue; }
+        let Some(id) = node.node_id() else { continue };
         let Some((shader, params)) = sheet_shaders::info(doc.nodes.get(id)) else { continue };
         let renderer = shaders.get_or_insert_with(|| sheet_shaders::Renderer::new(gpu));
         if let Ok(f) = renderer.render(shader, &params, (b.rect[2], b.rect[3]), scale, sheet_shaders::STILL_SECONDS) {
@@ -148,7 +148,10 @@ fn view(s: &Scene, _: &mut Cx<Scene>) -> El {
     let paint = Paint { layout: &s.layout, styled: &s.styled, doc: &s.doc, media: &s.shaders, images: &s.images, skip: None };
     let world = match s.screen {
         Some(i) => el().child(paint.boxed(i, [0.0, 0.0], &|_| None).unwrap_or_else(el)),
-        None => paint.world(None, &|_| None),
+        None => {
+            let [x, y, w, h] = s.region;
+            paint.world_in(None, &|_| None, Some([x, y, x + w, y + h]))
+        }
     }.absolute(-s.region[0], -s.region[1]);
     let mut crop = el().size(s.region[2], s.region[3]).fill(s.background).clip_rounded(0.0).child(world);
     for mark in &s.markup {
@@ -157,20 +160,29 @@ fn view(s: &Scene, _: &mut Cx<Scene>) -> El {
     crop
 }
 
-thread_local! {
-    /// One GPU per thread: creating a device costs far more than a render.
-    static GPU: RefCell<Option<Rc<Gpu>>> = const { RefCell::new(None) };
-}
-
-fn gpu() -> Result<Rc<Gpu>, CaptureError> {
-    GPU.with(|slot| {
+// Capture threads share Rune's device and immutable pipeline cache. A thumbnail
+// worker can exit and release the last reference without a permanent global GPU.
+fn gpu() -> Result<Arc<Gpu>, CaptureError> {
+    static SHARED: Mutex<Weak<Gpu>> = Mutex::new(Weak::new());
+    thread_local! {
+        static LOCAL: RefCell<Option<Arc<Gpu>>> = const { RefCell::new(None) };
+    }
+    LOCAL.with(|slot| {
         let mut slot = slot.borrow_mut();
-        if let Some(g) = slot.as_ref() {
+        if let Some(g) = slot.as_ref().filter(|g| !g.is_lost()) {
             return Ok(g.clone());
         }
-        let g = Rc::new(Gpu::try_new(Gpu::instance(), None).map_err(CaptureError::Gpu)?);
-        *slot = Some(g.clone());
-        Ok(g)
+        let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = match shared.upgrade().filter(|g| !g.is_lost()) {
+            Some(g) => g,
+            None => {
+                let g = Arc::new(Gpu::try_new(Gpu::instance(), None).map_err(CaptureError::Gpu)?);
+                *shared = Arc::downgrade(&g);
+                g
+            }
+        };
+        *slot = Some(gpu.clone());
+        Ok(gpu)
     })
 }
 
@@ -274,16 +286,24 @@ fn draw(mut scene: Scene, ratio: f32, format: ImageFormat) -> Result<Captured, C
     let gpu = gpu()?;
     scene.shaders = surface_stills(&gpu, &scene.doc, &scene.styled, &scene.layout, ratio.max(2.0));
     let mut rt = Runtime::new(scene, view, (w, h), rune::Env::new(false, ratio));
-    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let target = Offscreen::new(&gpu.device, pw, ph);
-    rt.frame(0.0);
-    draw_scene(&gpu, &target, &mut renderer, &mut rt);
-    let rgba = target.read(&gpu.device);
+    // A large readback can be hundreds of MiB. Finish encoding it before
+    // allocating another large one, even when many agents export at once.
+    static LARGE: Mutex<()> = Mutex::new(());
+    let _large = (pw * ph > 2_000_000).then(|| LARGE.lock().unwrap_or_else(|e| e.into_inner()));
+    let rgba = draw_pixels(&gpu, pw, ph, &mut rt);
     encode(&rgba, pw, ph, format).map(|bytes| Captured { bytes, width: pw, height: ph, format })
 }
 
-fn draw_scene(gpu: &Gpu, target: &Offscreen, renderer: &mut Renderer, rt: &mut Runtime<Scene>) {
-    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, target, rt);
+fn draw_pixels(gpu: &Gpu, width: u32, height: u32, rt: &mut Runtime<Scene>) -> Vec<u8> {
+    // Resolve images and build the frame before entering the shared draw.
+    // Only one renderer, atlas, target and staging buffer need to be resident.
+    rt.frame(0.0);
+    static DRAW: Mutex<()> = Mutex::new(());
+    let _draw = DRAW.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, width, height);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, rt);
+    target.read(&gpu.device)
 }
 
 /// A drawn thumbnail as PNG bytes, to keep between launches.

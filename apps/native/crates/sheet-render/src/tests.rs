@@ -231,6 +231,12 @@ fn concurrent_image_misses_queue_one_decode_and_wake_once() {
     rx.recv_timeout(std::time::Duration::from_secs(5)).expect("image resolved");
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     assert_eq!(store.generation(), 1);
+    let tile = store.for_thumbnail();
+    assert_eq!(tile.generation(), store.generation());
+    let src = red_png_data_url();
+    assert!(tile.get(&src).is_some());
+    assert_eq!(tile.len(), 1);
+    assert_eq!(store.len(), 1, "a tile's embedded originals stay out of the window cache");
     assert!(store.error("asset:missing").is_some());
     assert!(rx.try_recv().is_err());
 }
