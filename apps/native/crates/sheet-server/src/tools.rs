@@ -9,7 +9,7 @@ use sheet_db::{Applied, Db, Listing, VersionSummary, now_ms};
 use sheet_model::frames::{DeviceFrame, FRAME_PRESET_GROUPS, FrameSpec, NEW_FRAME_SIZE, PageSpec, find_preset, frame_node_with_device, page_node};
 use sheet_model::{Document, Node, Operation, Transaction};
 
-use sheet_render::{CaptureOptions, ImageFormat};
+use sheet_render::ImageFormat;
 
 use crate::presence::{Activity, Agent, CLAIM_MS, Presence};
 
@@ -121,14 +121,6 @@ pub(crate) fn design_images(db: &Db, doc: &Arc<Document>) -> sheet_render::Image
 }
 
 /// Renders the capture `args` asks for (rootId, width, pixelRatio).
-fn shoot(db: &Db, doc: Arc<Document>, args: &Value, format: ImageFormat) -> Result<sheet_render::Captured, ToolError> {
-    let width = args.get("width").and_then(Value::as_f64).unwrap_or(1440.0).clamp(200.0, 3840.0) as f32;
-    let pixel_ratio = args.get("pixelRatio").and_then(Value::as_f64).unwrap_or(1.0) as f32;
-    let images = design_images(db, &doc);
-    let opts = CaptureOptions { root: opt_str(args, "rootId"), width, pixel_ratio, format, images: &images };
-    Ok(sheet_render::capture(doc, &opts)?)
-}
-
 /// Where an icon goes: `parentId`, else the `pageId` root, else Page 1's only top-level frame
 /// (refused when there are several), else top level beside the page's other objects; with the
 /// free spot it takes when it is top level.
@@ -204,6 +196,7 @@ fn describe(a: &Activity, now: i64) -> String {
 
 pub struct Ctx<'a> {
     pub(super) pages: &'a crate::canvas_layout::PageCache,
+    pub(super) screenshots: &'a crate::screenshots::Screenshots,
     pub db: &'a Db,
     pub agent: &'a Agent,
     pub presence: &'a Presence,
@@ -522,7 +515,7 @@ impl Ctx<'_> {
                     "json" => ("application/json", serde_json::to_string_pretty(&*document)?.into_bytes(), None),
                     _ => {
                         let image = if format == "png" { ImageFormat::Png } else { ImageFormat::Jpeg };
-                        let shot = shoot(db, document, args, image)?;
+                        let shot = crate::screenshots::View::from_args(args).render(db, document, image)?;
                         (image.mime(), shot.bytes, Some((shot.width, shot.height)))
                     }
                 };
@@ -712,7 +705,7 @@ impl Ctx<'_> {
                 let draft = opt_str(args, "draftId");
                 let (document, revision) = load(db, design, draft)?;
                 let root = opt_str(args, "rootId");
-                let shot = shoot(db, document, args, ImageFormat::Png)?;
+                let shot = self.screenshots.png(db, &document, args)?;
                 let meta = json!({
                     "mimeType": "image/png", "width": shot.width, "height": shot.height, "revision": revision,
                     "target": { "designId": design, "draftId": draft, "rootId": root }, "skippedImages": [],

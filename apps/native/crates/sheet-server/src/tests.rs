@@ -4,6 +4,70 @@ use std::net::TcpStream;
 use serde_json::{Value, json};
 
 #[test]
+fn concurrent_screenshots_share_one_draw_until_any_input_changes() {
+    use crate::screenshots::{Screenshots, View};
+    use sheet_render::{Captured, ImageFormat};
+    use std::sync::{Arc, Barrier, atomic::{AtomicUsize, Ordering}};
+
+    let dir = tempfile::tempdir().expect("directory");
+    let path = dir.path().join("sheet.db");
+    let db = sheet_db::Db::open(&path).expect("db");
+    let id = db.create("Shared").expect("design").id;
+    let (_, doc) = db.current_design(&id).expect("snapshot");
+    let cache = Screenshots::default();
+    let barrier = Barrier::new(8);
+    let count = AtomicUsize::new(0);
+    let draw = |_: &View| {
+        count.fetch_add(1, Ordering::Relaxed);
+        Ok(Captured { width: 1, height: 1, format: ImageFormat::Png, bytes: vec![1] })
+    };
+    let get = |db: &sheet_db::Db, doc: &Arc<sheet_model::Document>, args| {
+        cache.get_or_draw(db, doc, View::from_args(&args), draw).unwrap_or_else(|e| panic!("{}", e.0))
+    };
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..8).map(|_| scope.spawn(|| {
+            let worker = sheet_db::Db::open_worker(&path).expect("worker");
+            barrier.wait();
+            get(&worker, &doc, json!({}))
+        })).collect();
+        let frames: Vec<_> = threads.into_iter().map(|t| t.join().expect("shot")).collect();
+        assert!(frames.iter().all(|f| Arc::ptr_eq(&frames[0], f)));
+    });
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    get(&db, &doc, json!({"pixelRatio": 1, "width": 1440}));
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    get(&db, &doc, json!({"pixelRatio": 2}));
+    get(&db, &doc, json!({"width": 720}));
+    get(&db, &doc, json!({"rootId": "card"}));
+    assert_eq!(count.load(Ordering::Relaxed), 4);
+    db.create_asset(Some(&id), "red.png", "image/png", b"test").expect("asset");
+    get(&db, &doc, json!({}));
+    get(&db, &Arc::new((*doc).clone()), json!({}));
+    assert_eq!(count.load(Ordering::Relaxed), 6);
+    for _ in 0..2 {
+        let error = cache.get_or_draw(&db, &doc, View::from_args(&json!({"rootId": "failure"})), |_| {
+            Err(crate::tools::ToolError("retry".into()))
+        });
+        assert!(error.is_err());
+    }
+    get(&db, &doc, json!({"rootId": "failure"}));
+    assert_eq!(count.load(Ordering::Relaxed), 7);
+    let large = |_: &View| { Ok(Captured { width: 600, height: 600, format: ImageFormat::Png, bytes: vec![0; 1_048_577] }) };
+    let _ = cache.get_or_draw(&db, &doc, View::from_args(&json!({"rootId": "big"})), large);
+    get(&db, &doc, json!({"rootId": "big"}));
+    assert_eq!(count.load(Ordering::Relaxed), 8);
+    for _ in 0..2 {
+        let missing = View::from_args(&json!({"rootId": "missing image"}));
+        let shot = cache.get_or_draw(&db, &doc, missing, |view| {
+            assert!(sheet_render::Images::default().get("asset:missing").is_none());
+            draw(view)
+        });
+        assert!(shot.is_ok(), "draw a placeholder");
+    }
+    assert_eq!(count.load(Ordering::Relaxed), 10, "a placeholder must be retried");
+}
+
+#[test]
 fn incremental_geometry_matches_a_cold_read_and_falls_back_when_frames_interact() {
     use crate::canvas_layout::{Boxes, PageCache};
     use sheet_model::{Node, Operation, Transaction, html::Target, ops::NodePatch};
@@ -28,7 +92,7 @@ fn incremental_geometry_matches_a_cold_read_and_falls_back_when_frames_interact(
         assert!(matches!(doc.nodes.get(text), Some(Node::Text(_))));
         let pages = PageCache::default();
         let agent = crate::Agent { session: "s".into(), kind: crate::AgentKind::Other, name: "Agent".into() };
-        let ctx = crate::tools::Ctx { db: &db, agent: &agent, presence: &Default::default(), pages: &pages };
+        let ctx = crate::tools::Ctx { db: &db, screenshots: &Default::default(), agent: &agent, presence: &Default::default(), pages: &pages };
         let initial = Boxes::new(&doc, &db, &pages).page(&None).clone();
         let patch = |id: &str, key: &str, value: &str| Operation::NodePatch {
             id: id.to_owned(),
@@ -479,7 +543,7 @@ fn every_listed_tool_is_served() {
     let db = sheet_db::Db::in_memory().unwrap_or_else(|e| panic!("db: {e}"));
     let agent = crate::Agent { session: "s".into(), kind: crate::AgentKind::Other, name: "Agent".into() };
     let presence = crate::Presence::default();
-    let ctx = crate::tools::Ctx { db: &db, pages: &Default::default(), agent: &agent, presence: &presence };
+    let ctx = crate::tools::Ctx { db: &db, screenshots: &Default::default(), pages: &Default::default(), agent: &agent, presence: &presence };
     for tool in &tools {
         let name = tool["name"].as_str().unwrap_or("");
         assert!(tool["inputSchema"]["type"] == json!("object"), "{name} has an object schema");

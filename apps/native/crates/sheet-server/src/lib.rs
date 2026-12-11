@@ -11,6 +11,7 @@ mod capture;
 pub mod handoff;
 pub mod play;
 pub mod presence;
+mod screenshots;
 pub mod tools;
 
 use std::collections::HashMap;
@@ -90,6 +91,7 @@ impl Sessions {
 
 struct Shared {
     pages: canvas_layout::PageCache,
+    screenshots: screenshots::Screenshots,
     db_path: PathBuf,
     presence: Presence,
     sessions: Mutex<Sessions>,
@@ -98,7 +100,7 @@ struct Shared {
 
 impl Shared {
     fn new(db_path: PathBuf, presence: Presence) -> Shared {
-        Shared { db_path, presence, pages: Default::default(), sessions: Mutex::default(), tools: serde_json::from_str(TOOLS_JSON).unwrap_or(Value::Array(Vec::new())) }
+        Shared { db_path, presence, pages: Default::default(), screenshots: Default::default(), sessions: Mutex::default(), tools: serde_json::from_str(TOOLS_JSON).unwrap_or(Value::Array(Vec::new())) }
     }
 }
 
@@ -356,7 +358,7 @@ fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<String>) -> (u16, O
                 let empty = Value::Object(Default::default());
                 let args = params.get("arguments").unwrap_or(&empty);
                 let agent = agent_for(shared, session.as_deref().or(new_session.as_deref()));
-                let ctx = tools::Ctx { db, pages: &shared.pages, agent: &agent, presence: &shared.presence };
+                let ctx = tools::Ctx { db, pages: &shared.pages, screenshots: &shared.screenshots, agent: &agent, presence: &shared.presence };
                 let started = std::time::Instant::now();
                 let result = ctx.call(name, args);
                 let is_error = result.is_err();
