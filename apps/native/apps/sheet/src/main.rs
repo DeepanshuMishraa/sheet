@@ -1463,10 +1463,6 @@ fn main() {
         .titlebar(rune::Titlebar::new(48.0).traffic_lights(18.0, 17.0))
         .window_backdrop(backdrop)
         .on_quit(save_cameras_on_quit)
-        // Three drawables on every display. Rune 4ea92d0 defaults 60 Hz macOS windows to two,
-        // which stalls `nextDrawable()` and drops panning and animations to 30 fps. Rune fixed
-        // that in e6beda393; drop this line once the pin includes it.
-        .frame_latency(2)
         // The window's vibrancy and the titlebar capsules.
         .max_native_materials(12);
     #[cfg(target_os = "linux")]

@@ -1,4 +1,4 @@
-# rune-fx at rune 4ea92d0 with one change: the liquid-glass lens (`shaders/distort.wgsl`,
+# rune-fx at rune 7274b98 with one change: the liquid-glass lens (`shaders/distort.wgsl`,
 # variant 2) keeps its backdrop's alpha instead of writing opaque pixels, so glass over the
 # window's clear vibrancy stays clear. Drop this patch once upstream carries it.
 [package]
@@ -10,8 +10,8 @@ description = "Rune's special-effects layers: glow, pulses, electricity, fire, m
 autotests = false
 
 [dependencies]
-rune-motion = { git = "https://github.com/anomalyco/rune", rev = "4ea92d0092fa1d66170972f195e9e79dc9bad460" }
-rune-staging = { git = "https://github.com/anomalyco/rune", rev = "4ea92d0092fa1d66170972f195e9e79dc9bad460" }
+rune-motion = { git = "https://github.com/anomalyco/rune", rev = "7274b98b2fe4f1314069422274be8d58fa3ca46d" }
+rune-staging = { git = "https://github.com/anomalyco/rune", rev = "7274b98b2fe4f1314069422274be8d58fa3ca46d" }
 wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 
