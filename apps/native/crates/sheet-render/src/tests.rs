@@ -185,6 +185,30 @@ fn asset_sources_name_their_ids() {
 }
 
 #[test]
+fn an_asynchronous_store_decodes_off_the_caller_and_previews_at_their_size() {
+    let img = image::RgbaImage::from_pixel(400, 100, image::Rgba([0, 0, 255, 255]));
+    let mut png = Vec::new();
+    let _ = image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png);
+    let assets: AssetSource = std::sync::Arc::new(move |id: &str| (id == "wide").then(|| png.clone()));
+    let store = Images::new(assets, true);
+    let ((full, thumb), awaited) = Images::awaiting(|| (store.get("/api/asset/wide"), store.thumb("/api/asset/wide", 40)));
+    assert!(full.is_none() && thumb.is_none(), "nothing decodes on the caller's thread");
+    assert!(awaited, "the caller learns it asked for images still loading");
+    let start = std::time::Instant::now();
+    while store.generation() < 2 {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "the decoders never finished");
+        std::thread::yield_now();
+    }
+    let Some((px, natural)) = store.get("/api/asset/wide") else { panic!("the image did not arrive") };
+    assert_eq!(natural, (400.0, 100.0));
+    assert_eq!(px.size(), (400, 100));
+    let Some(small) = store.thumb("/api/asset/wide", 40) else { panic!("the preview did not arrive") };
+    assert_eq!(small.size(), (40, 10), "a preview fits its side and keeps its shape");
+    store.forget("/api/asset/wide");
+    assert!(store.is_empty(), "forgetting an image drops its previews too");
+}
+
+#[test]
 fn a_sweep_keeps_only_the_images_the_new_screen_uses() {
     let store = Images::default();
     let red = red_png_data_url();

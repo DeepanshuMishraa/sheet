@@ -1,14 +1,16 @@
 //! Images a design shows (`<img src>`, `background-image: url()`), decoded once and shared.
 //!
 //! Sources: `/api/asset/<id>` (and `asset:<id>`) from the design's own asset table, `data:` URLs,
-//! `http(s)://` URLs, and local paths or `file:` URLs. Asset and data images decode on first use;
-//! remote ones load on a thread when the store is asynchronous (the editor), or inline when it
-//! is not (captures), and `generation` moves when one arrives so the view lays out again.
+//! `http(s)://` URLs, and local paths or `file:` URLs. A store that is asynchronous (the editor)
+//! decodes off the UI thread: remote images each on a thread, the rest on a few shared decoders
+//! that take the newest request first, so the screen just opened loads before one left behind.
+//! `generation` moves when one arrives so the view lays out again. A synchronous store
+//! (captures, the MCP server) decodes inline.
 
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use rune::Pixels;
@@ -20,6 +22,53 @@ const MAX_SIDE: u32 = 4096;
 
 /// Asset bytes by id, from whichever database the caller has open.
 pub type AssetSource = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Decodes waiting for a decoder, run newest first.
+#[derive(Default)]
+struct Decoders {
+    jobs: Mutex<Vec<Job>>,
+    ready: Condvar,
+    threads: AtomicU64,
+}
+
+impl Decoders {
+    fn shared() -> &'static Decoders {
+        static DECODERS: OnceLock<Decoders> = OnceLock::new();
+        DECODERS.get_or_init(Decoders::default)
+    }
+
+    /// Queues `job`, starting another decoder while there are fewer than the cores leave room for.
+    fn run(&'static self, job: Job) {
+        let Ok(mut jobs) = self.jobs.lock() else { return };
+        jobs.push(job);
+        drop(jobs);
+        let most = std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(1).clamp(1, 4)) as u64;
+        let started = self.threads.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < most).then_some(n + 1)).is_ok();
+        if started && std::thread::Builder::new().name("sheet-image".into()).spawn(move || self.work()).is_err() {
+            self.threads.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.ready.notify_one();
+    }
+
+    fn work(&self) {
+        loop {
+            let Ok(mut jobs) = self.jobs.lock() else { return };
+            let job = loop {
+                if let Some(job) = jobs.pop() {
+                    break job;
+                }
+                jobs = match self.ready.wait(jobs) {
+                    Ok(jobs) => jobs,
+                    Err(_) => return,
+                };
+            };
+            drop(jobs);
+            job();
+        }
+    }
+}
 
 thread_local! {
     /// Set when a [`Images::get`] on this thread asked for an image still loading.
@@ -116,15 +165,24 @@ impl Images {
 
     /// The image `src` names and its natural size in px, starting a load when it is new.
     pub fn get(&self, src: &str) -> Option<(Pixels, (f32, f32))> {
-        let src = src.trim();
+        self.fetch(src.trim(), MAX_SIDE)
+    }
+
+    /// `src` scaled to fit `side` px a side, for a preview tile: small to hold and to draw.
+    pub fn thumb(&self, src: &str, side: u32) -> Option<Pixels> {
+        self.fetch(src.trim(), side.clamp(1, MAX_SIDE)).map(|(px, _)| px)
+    }
+
+    fn fetch(&self, src: &str, side: u32) -> Option<(Pixels, (f32, f32))> {
         if src.is_empty()
             || (self.embedded_only && asset_id(src).is_none() && !src.starts_with("data:"))
         {
             return None;
         }
+        let slot_key = if side == MAX_SIDE { src.to_owned() } else { format!("{src}{THUMB}{side}") };
         {
             let mut slots = self.slots.lock().ok()?;
-            if let Some(e) = slots.get_mut(src) {
+            if let Some(e) = slots.get_mut(&slot_key) {
                 e.used = self.epoch.load(Ordering::Relaxed);
                 return match &e.slot {
                     Slot::Ready { pixels, size } => Some((pixels.clone(), *size)),
@@ -136,25 +194,30 @@ impl Images {
                 };
             }
         }
-        let remote = src.starts_with("http://") || src.starts_with("https://");
-        if remote && self.background {
-            self.insert(src.to_owned(), Slot::Loading);
+        if self.background {
+            self.insert(slot_key.clone(), Slot::Loading);
             let me = self.clone();
             let owned = src.to_owned();
-            let _ = std::thread::Builder::new().name("sheet-image".into()).spawn(move || {
-                let slot = load(&owned, &me.assets);
-                me.insert(owned, slot);
+            let job = move || {
+                let slot = load(&owned, &me.assets, side);
+                me.insert(slot_key, slot);
                 me.generation.fetch_add(1, Ordering::Relaxed);
-            });
+            };
+            // A fetch waits on the network, so it takes a thread rather than a decoder.
+            if src.starts_with("http://") || src.starts_with("https://") {
+                let _ = std::thread::Builder::new().name("sheet-image-fetch".into()).spawn(job);
+            } else {
+                Decoders::shared().run(Box::new(job));
+            }
             AWAITED.set(true);
             return None;
         }
-        let slot = load(src, &self.assets);
+        let slot = load(src, &self.assets, side);
         let out = match &slot {
             Slot::Ready { pixels, size } => Some((pixels.clone(), *size)),
             _ => None,
         };
-        self.insert(src.to_owned(), slot);
+        self.insert(slot_key, slot);
         out
     }
 
@@ -166,10 +229,11 @@ impl Images {
         }
     }
 
-    /// Forgets `src` so the next use loads it again (an asset replaced or deleted).
+    /// Forgets `src` and its previews so the next use loads it again (an asset replaced or deleted).
     pub fn forget(&self, src: &str) {
+        let src = src.trim();
         if let Ok(mut slots) = self.slots.lock() {
-            slots.remove(src.trim());
+            slots.retain(|k, _| k != src && !k.strip_prefix(src).is_some_and(|rest| rest.starts_with(THUMB)));
         }
     }
 }
@@ -222,7 +286,11 @@ fn percent_decode(s: &str) -> Vec<u8> {
     out
 }
 
-fn load(src: &str, assets: &AssetSource) -> Slot {
+/// Between a source and the side a preview of it fits, in a slot's key. Not valid in a URL.
+const THUMB: &str = "\u{0}thumb";
+
+/// Decodes `src`, scaled down to fit `side` px a side.
+fn load(src: &str, assets: &AssetSource, side: u32) -> Slot {
     let bytes = match bytes_of(src, assets) {
         Ok(b) => b,
         Err(e) => return Slot::Failed(e),
@@ -232,7 +300,7 @@ fn load(src: &str, assets: &AssetSource) -> Slot {
         Err(e) => return Slot::Failed(format!("could not decode {}: {e}", short(src))),
     };
     let (w, h) = (img.width(), img.height());
-    let img = if w.max(h) > MAX_SIDE { img.thumbnail(MAX_SIDE, MAX_SIDE) } else { img };
+    let img = if w.max(h) > side { img.thumbnail(side, side) } else { img };
     let rgba = img.into_rgba8();
     let pixels = Pixels::from_rgba(rgba.width(), rgba.height(), rgba.into_raw());
     Slot::Ready { pixels, size: (w as f32, h as f32) }
