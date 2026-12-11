@@ -495,3 +495,11 @@ fn css_matrix_reaches_raster_and_vector_exports() {
     assert_eq!((capture.width, capture.height), (60, 40));
     assert!(near(decode(&capture).get_pixel(30, 20), [0, 0, 255]));
 }
+
+#[test]
+fn percent_decoding_keeps_multibyte_text_whole() {
+    // A `%` right before a multibyte character once sliced the str mid-character and panicked.
+    assert_eq!(crate::images::percent_decode("a%é%41"), "a%é%41".replace("%41", "A").into_bytes());
+    assert_eq!(crate::images::percent_decode("%"), b"%".to_vec());
+    assert_eq!(crate::images::percent_decode("%E2%9C%93"), "✓".as_bytes().to_vec());
+}

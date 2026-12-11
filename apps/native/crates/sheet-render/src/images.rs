@@ -40,44 +40,60 @@ impl Decoders {
     }
 
     /// Queues `job`, starting another decoder while there are fewer than the cores leave room for.
+    /// With no decoder running and none able to start, runs the queue here, so no request
+    /// is left loading for good.
     fn run(&'static self, job: Job) {
-        let Ok(mut jobs) = self.jobs.lock() else { return };
+        let Ok(mut jobs) = self.jobs.lock() else { return job() };
         jobs.push(job);
         drop(jobs);
         let most = std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(1).clamp(1, 4)) as u64;
         let started = self.threads.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < most).then_some(n + 1)).is_ok();
         if started && std::thread::Builder::new().name("sheet-image".into()).spawn(move || self.work()).is_err() {
-            self.threads.fetch_sub(1, Ordering::Relaxed);
+            let left = self.threads.fetch_sub(1, Ordering::Relaxed) - 1;
+            if left == 0 {
+                let queued = self.jobs.lock().map(|mut jobs| std::mem::take(&mut *jobs)).unwrap_or_default();
+                queued.into_iter().rev().for_each(|job| job());
+                return;
+            }
         }
         self.ready.notify_one();
     }
 
     fn work(&self) {
         loop {
-            let Ok(mut jobs) = self.jobs.lock() else { return };
+            let Ok(mut jobs) = self.jobs.lock() else { break };
             let job = loop {
                 if let Some(job) = jobs.pop() {
-                    break job;
+                    drop(jobs);
+                    break Some(job);
                 }
                 jobs = match self.ready.wait(jobs) {
                     Ok(jobs) => jobs,
-                    Err(_) => return,
+                    Err(_) => break None,
                 };
             };
-            drop(jobs);
-            job();
+            let Some(job) = job else { break };
+            // Jobs settle their own slot even when decoding panics; this keeps the decoder.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
         }
+        self.threads.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 thread_local! {
     /// Set when a [`Images::get`] on this thread asked for an image still loading.
     static AWAITED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set when a [`Images::get`] on this thread asked for an image that failed to load.
+    static FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+/// Numbers each background load, so one that finishes after its slot was forgotten (or
+/// loaded again) is dropped instead of bringing back what was there.
+static LOADS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
 enum Slot {
-    Loading,
+    Loading(u64),
     Ready { pixels: Pixels, size: (f32, f32) },
     Failed(String),
 }
@@ -128,7 +144,7 @@ impl Images {
         let epoch = self.epoch.fetch_add(1, Ordering::Relaxed) + 1;
         let out = f();
         if let Ok(mut slots) = self.slots.lock() {
-            slots.retain(|_, e| e.used >= epoch || matches!(e.slot, Slot::Loading));
+            slots.retain(|_, e| e.used >= epoch || matches!(e.slot, Slot::Loading(_)));
             slots.shrink_to_fit();
         }
         out
@@ -163,6 +179,20 @@ impl Images {
         (out, AWAITED.replace(before))
     }
 
+    /// Runs `f` and says whether it asked for an image that failed to load (a fetch that timed
+    /// out, a deleted asset): what `f` drew may change once that source is back.
+    pub fn failing<R>(f: impl FnOnce() -> R) -> (R, bool) {
+        let before = FAILED.replace(false);
+        let out = f();
+        (out, FAILED.replace(before))
+    }
+
+    /// A store reading the same assets that decodes inline, for exports and captures: they
+    /// need every image now, not on a later frame. It decodes independently of this one.
+    pub fn synchronous(&self) -> Images {
+        Images { embedded_only: self.embedded_only, ..Images::new(self.assets.clone(), false) }
+    }
+
     /// The image `src` names and its natural size in px, starting a load when it is new.
     pub fn get(&self, src: &str) -> Option<(Pixels, (f32, f32))> {
         self.fetch(src.trim(), MAX_SIDE)
@@ -186,26 +216,39 @@ impl Images {
                 e.used = self.epoch.load(Ordering::Relaxed);
                 return match &e.slot {
                     Slot::Ready { pixels, size } => Some((pixels.clone(), *size)),
-                    Slot::Loading => {
+                    Slot::Loading(_) => {
                         AWAITED.set(true);
                         None
                     }
-                    _ => None,
+                    Slot::Failed(_) => {
+                        FAILED.set(true);
+                        None
+                    }
                 };
             }
         }
         if self.background {
-            self.insert(slot_key.clone(), Slot::Loading);
+            let token = LOADS.fetch_add(1, Ordering::Relaxed);
+            self.insert(slot_key.clone(), Slot::Loading(token));
             let me = self.clone();
             let owned = src.to_owned();
             let job = move || {
-                let slot = load(&owned, &me.assets, side);
-                me.insert(slot_key, slot);
+                let slot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(&owned, &me.assets, side)))
+                    .unwrap_or_else(|_| Slot::Failed(format!("decoding {} stopped unexpectedly", short(&owned))));
+                // Only into the slot this load was started for: a forgotten one stays gone.
+                if let Ok(mut slots) = me.slots.lock()
+                    && let Some(e) = slots.get_mut(&slot_key)
+                    && matches!(e.slot, Slot::Loading(t) if t == token)
+                {
+                    e.slot = slot;
+                }
                 me.generation.fetch_add(1, Ordering::Relaxed);
             };
             // A fetch waits on the network, so it takes a thread rather than a decoder.
             if src.starts_with("http://") || src.starts_with("https://") {
-                let _ = std::thread::Builder::new().name("sheet-image-fetch".into()).spawn(job);
+                if let Err(e) = std::thread::Builder::new().name("sheet-image-fetch".into()).spawn(job) {
+                    self.insert(format!("{src}{}", if side == MAX_SIDE { String::new() } else { format!("{THUMB}{side}") }), Slot::Failed(format!("could not start fetching {}: {e}", short(src))));
+                }
             } else {
                 Decoders::shared().run(Box::new(job));
             }
@@ -215,7 +258,11 @@ impl Images {
         let slot = load(src, &self.assets, side);
         let out = match &slot {
             Slot::Ready { pixels, size } => Some((pixels.clone(), *size)),
-            _ => None,
+            Slot::Failed(_) => {
+                FAILED.set(true);
+                None
+            }
+            Slot::Loading(_) => None,
         };
         self.insert(slot_key, slot);
         out
@@ -267,16 +314,17 @@ fn bytes_of(src: &str, assets: &AssetSource) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("could not read {path}: {e}"))
 }
 
-fn percent_decode(s: &str) -> Vec<u8> {
+pub(crate) fn percent_decode(s: &str) -> Vec<u8> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
+        // Hex digits read as bytes: a slice of the str could end inside a multibyte character.
+        let hex = |c: u8| (c as char).to_digit(16);
         if b[i] == b'%'
-            && i + 2 < b.len()
-            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+            && let (Some(hi), Some(lo)) = (b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex))
         {
-            out.push(v);
+            out.push((hi * 16 + lo) as u8);
             i += 3;
             continue;
         }
