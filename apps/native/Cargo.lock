@@ -3974,6 +3974,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "sheet-model",
+ "tempfile",
 ]
 
 [[package]]

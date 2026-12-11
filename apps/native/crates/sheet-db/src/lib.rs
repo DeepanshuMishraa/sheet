@@ -7,10 +7,12 @@
 
 pub mod b64;
 mod asset_files;
+mod snapshots;
 pub mod branches;
 pub mod comments;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -79,6 +81,8 @@ pub struct DesignHead {
     pub id: String,
     pub name: String,
     pub revision: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -102,7 +106,7 @@ pub use comments::Comment;
 /// What a stored-document transaction did.
 #[derive(Debug)]
 pub enum Applied {
-    Applied { revision: i64, changed: Vec<String>, document: Document, inverse: sheet_model::Transaction },
+    Applied { revision: i64, changed: Vec<String>, document: Arc<Document>, inverse: sheet_model::Transaction },
     /// The design moved past the expected revision; nothing was written.
     Stale { revision: i64 },
     /// The same transaction id already landed; nothing was written again.
@@ -191,20 +195,30 @@ pub enum Listing {
 pub struct Db {
     conn: Connection,
     asset_dir: Option<PathBuf>,
+    shared: Arc<snapshots::Shared>,
 }
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS `user` (`id` text PRIMARY KEY NOT NULL, `name` text NOT NULL, `email` text NOT NULL, `created_at` integer NOT NULL, `updated_at` integer NOT NULL);
 CREATE TABLE IF NOT EXISTS `design` (`id` text NOT NULL, `user_id` text NOT NULL, `name` text NOT NULL, `shapes` text NOT NULL, `pages` text NOT NULL, `canvas_version` integer DEFAULT 1 NOT NULL, `canvas_document` text, `revision` integer DEFAULT 0 NOT NULL, `archived_at` integer, `created_at` integer NOT NULL, `updated_at` integer NOT NULL, PRIMARY KEY(`id`, `user_id`), FOREIGN KEY (`user_id`) REFERENCES `user`(`id`) ON UPDATE no action ON DELETE cascade);
 CREATE INDEX IF NOT EXISTS `design_user_id_idx` ON `design` (`user_id`);
+-- Revision and listing queries can stay on the index, off the large document rows.
+CREATE INDEX IF NOT EXISTS design_head_idx ON design (user_id, id, revision, archived_at, updated_at, created_at, name);
 CREATE TABLE IF NOT EXISTS `design_draft` (`id` text NOT NULL, `design_id` text NOT NULL, `user_id` text NOT NULL, `name` text NOT NULL, `description` text DEFAULT '' NOT NULL, `status` text DEFAULT 'active' NOT NULL, `base_shapes` text NOT NULL, `shapes` text NOT NULL, `base_pages` text NOT NULL, `pages` text NOT NULL, `canvas_version` integer DEFAULT 1 NOT NULL, `base_canvas_version` integer DEFAULT 1 NOT NULL, `base_canvas_document` text, `canvas_document` text, `base_revision` integer NOT NULL, `revision` integer DEFAULT 0 NOT NULL, `applied_version_id` text, `proposed_at` integer, `applied_at` integer, `closed_at` integer, `created_at` integer NOT NULL, `updated_at` integer NOT NULL, PRIMARY KEY(`id`, `user_id`), FOREIGN KEY (`design_id`,`user_id`) REFERENCES `design`(`id`,`user_id`) ON UPDATE no action ON DELETE cascade);
 CREATE INDEX IF NOT EXISTS `design_draft_design_idx` ON `design_draft` (`user_id`,`design_id`,`status`,`updated_at`);
+CREATE INDEX IF NOT EXISTS draft_revision_idx ON design_draft (user_id, design_id, id, revision, status);
 CREATE TABLE IF NOT EXISTS `design_version` (`id` text NOT NULL, `design_id` text NOT NULL, `draft_id` text, `user_id` text NOT NULL, `message` text NOT NULL, `shapes` text NOT NULL, `pages` text NOT NULL, `canvas_version` integer DEFAULT 1 NOT NULL, `canvas_document` text, `added` integer NOT NULL, `removed` integer NOT NULL, `changed` integer NOT NULL, `created_at` integer NOT NULL, PRIMARY KEY(`id`, `user_id`), FOREIGN KEY (`design_id`,`user_id`) REFERENCES `design`(`id`,`user_id`) ON UPDATE no action ON DELETE cascade, FOREIGN KEY (`draft_id`,`user_id`) REFERENCES `design_draft`(`id`,`user_id`) ON UPDATE no action ON DELETE cascade);
 CREATE INDEX IF NOT EXISTS `design_version_design_idx` ON `design_version` (`user_id`,`design_id`,`draft_id`,`created_at`);
 CREATE TABLE IF NOT EXISTS `canvas_transaction` (`design_id` text NOT NULL, `user_id` text NOT NULL, `author_user_id` text, `target_key` text NOT NULL, `transaction_id` text NOT NULL, `base_revision` integer NOT NULL, `revision` integer NOT NULL, `transaction` text NOT NULL, `created_at` integer NOT NULL, PRIMARY KEY(`user_id`, `design_id`, `target_key`, `transaction_id`), FOREIGN KEY (`design_id`,`user_id`) REFERENCES `design`(`id`,`user_id`) ON UPDATE no action ON DELETE cascade);
 CREATE INDEX IF NOT EXISTS `canvas_transaction_target_revision_idx` ON `canvas_transaction` (`user_id`,`design_id`,`target_key`,`revision`);
 CREATE TABLE IF NOT EXISTS `asset` (`id` text PRIMARY KEY NOT NULL, `user_id` text NOT NULL, `name` text NOT NULL, `media_type` text NOT NULL, `size` integer NOT NULL, `storage_key` text, `data` text, `created_at` integer NOT NULL, FOREIGN KEY (`user_id`) REFERENCES `user`(`id`) ON UPDATE no action ON DELETE cascade);
--- Covers `asset_stamp`: count, newest and total size without reading the image bytes.
+-- The asset list orders by created_at. Layout and thumbnail validity require
+-- an exact change counter, including same-sized replacements by other processes.
+CREATE TABLE IF NOT EXISTS asset_clock (id INTEGER PRIMARY KEY CHECK (id = 1), stamp INTEGER NOT NULL);
+INSERT OR IGNORE INTO asset_clock (id, stamp) VALUES (1, 0);
+CREATE TRIGGER IF NOT EXISTS asset_added AFTER INSERT ON asset BEGIN UPDATE asset_clock SET stamp = stamp + 1; END;
+CREATE TRIGGER IF NOT EXISTS asset_changed AFTER UPDATE ON asset BEGIN UPDATE asset_clock SET stamp = stamp + 1; END;
+CREATE TRIGGER IF NOT EXISTS asset_removed AFTER DELETE ON asset BEGIN UPDATE asset_clock SET stamp = stamp + 1; END;
 CREATE INDEX IF NOT EXISTS `asset_stamp_idx` ON `asset` (`user_id`,`created_at`,`size`);
 CREATE TABLE IF NOT EXISTS `user_preferences` (`user_id` text PRIMARY KEY NOT NULL, `shortcuts` text NOT NULL, `updated_at` integer NOT NULL, FOREIGN KEY (`user_id`) REFERENCES `user`(`id`) ON UPDATE no action ON DELETE cascade);
 CREATE TABLE IF NOT EXISTS `design_comment` (`id` text NOT NULL, `design_id` text NOT NULL, `user_id` text NOT NULL, `node_id` text NOT NULL, `node_label` text NOT NULL, `body` text NOT NULL, `author` text DEFAULT 'user' NOT NULL, `resolved_at` integer, `created_at` integer NOT NULL, `updated_at` integer NOT NULL, PRIMARY KEY(`id`, `user_id`), FOREIGN KEY (`design_id`,`user_id`) REFERENCES `design`(`id`,`user_id`) ON UPDATE no action ON DELETE cascade);
@@ -245,14 +259,29 @@ impl Db {
         Db::init(Connection::open_in_memory().map_err(sql("open in-memory database"))?, None)
     }
 
-    fn init(conn: Connection, asset_dir: Option<PathBuf>) -> Result<Db, DbError> {
-        conn.pragma_update(None, "journal_mode", "WAL").map_err(sql("enable WAL"))?;
+    /// An additional connection to a database already initialized by this server.
+    /// Never create a new file or run schema migrations on a request worker.
+    pub fn open_worker(path: &Path) -> Result<Db, DbError> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(|source| DbError::Open { path: path.into(), source })?;
+        Self::configure(&conn)?;
+        let shared = snapshots::Shared::for_file(conn.path());
+        Ok(Db { conn, asset_dir: Some(path.with_file_name("assets")), shared })
+    }
+
+    fn configure(conn: &Connection) -> Result<(), DbError> {
+        conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(sql("set busy timeout"))?;
         // In WAL mode NORMAL skips the fsync on every commit (checkpoints still sync), so
         // agents' many small writes stay fast. A crash cannot corrupt the file; at worst a
         // power loss drops the last commits.
         conn.pragma_update(None, "synchronous", "NORMAL").map_err(sql("set synchronous"))?;
         conn.pragma_update(None, "foreign_keys", "ON").map_err(sql("enable foreign keys"))?;
-        conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(sql("set busy timeout"))?;
+        Ok(())
+    }
+
+    fn init(conn: Connection, asset_dir: Option<PathBuf>) -> Result<Db, DbError> {
+        conn.pragma_update(None, "journal_mode", "WAL").map_err(sql("enable WAL"))?;
+        Self::configure(&conn)?;
         conn.execute_batch(SCHEMA).map_err(sql("create schema"))?;
         comments::migrate(&conn)?;
         migrate_asset_scope(&conn)?;
@@ -262,7 +291,8 @@ impl Db {
             params![LOCAL_USER, now],
         )
         .map_err(sql("create the local user"))?;
-        Ok(Db { conn, asset_dir })
+        let shared = snapshots::Shared::for_file(conn.path());
+        Ok(Db { conn, asset_dir, shared })
     }
 
     pub fn list(&self, listing: Listing) -> Result<Vec<DesignSummary>, DbError> {
@@ -301,10 +331,10 @@ impl Db {
             Listing::Active => "archived_at IS NULL",
             Listing::Archived => "archived_at IS NOT NULL",
         };
-        let q = format!("SELECT id, name, revision FROM design WHERE user_id = ?1 AND {filter} ORDER BY updated_at DESC");
+        let q = format!("SELECT id, name, revision, created_at, updated_at FROM design WHERE user_id = ?1 AND {filter} ORDER BY updated_at DESC");
         let mut stmt = self.conn.prepare_cached(&q).map_err(sql("list design heads"))?;
         let rows = stmt
-            .query_map(params![LOCAL_USER], |r| Ok(DesignHead { id: r.get(0)?, name: r.get(1)?, revision: r.get(2)? }))
+            .query_map(params![LOCAL_USER], |r| Ok(DesignHead { id: r.get(0)?, name: r.get(1)?, revision: r.get(2)?, created_at: r.get(3)?, updated_at: r.get(4)? }))
             .map_err(sql("list design heads"))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(sql("read design heads"))
     }
@@ -314,6 +344,33 @@ impl Db {
         let mut stmt = self.conn.prepare("SELECT id, revision FROM design WHERE user_id = ?1").map_err(sql("list design revisions"))?;
         let rows = stmt.query_map(params![LOCAL_USER], |r| Ok((r.get(0)?, r.get(1)?))).map_err(sql("list design revisions"))?;
         rows.collect::<Result<_, _>>().map_err(sql("read design revisions"))
+    }
+
+    /// Read the row metadata even on a hit: renaming and archiving do not bump the revision.
+    pub fn current_design(&self, id: &str) -> Result<(DesignSummary, Arc<Document>), DbError> {
+        let head = self.conn.prepare_cached(
+            "SELECT name, revision, archived_at, created_at, updated_at FROM design WHERE id = ?1 AND user_id = ?2",
+        ).and_then(|mut stmt| stmt.query_row(params![id, LOCAL_USER], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        }).optional()).map_err(sql("read design head"))?;
+        let Some((name, revision, archived_at, created_at, updated_at)) = head else {
+            return Err(DbError::NotFound { design: id.into() });
+        };
+        if let Some(doc) = self.shared.get(id, None, revision) {
+            let summary = DesignSummary { id: id.into(), name, revision, archived_at, created_at, updated_at, node_count: doc.node_count() };
+            return Ok((summary, doc));
+        }
+        // Another connection may have committed since the head query. Use the
+        // revision and metadata from the same row as the document we just read.
+        let rec = self.get(id)?;
+        let doc = self.shared.remember(id, None, rec.summary.revision, Arc::new(rec.document));
+        Ok((rec.summary, doc))
+    }
+
+    pub fn design_name(&self, id: &str) -> Result<String, DbError> {
+        self.conn.prepare_cached("SELECT name FROM design WHERE id = ?1 AND user_id = ?2")
+            .and_then(|mut stmt| stmt.query_row(params![id, LOCAL_USER], |r| r.get(0)).optional())
+            .map_err(sql("read design name"))?.ok_or_else(|| DbError::NotFound { design: id.into() })
     }
 
     pub fn get(&self, id: &str) -> Result<DesignRecord, DbError> {
@@ -603,6 +660,7 @@ impl Db {
         let write = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate).map_err(sql("begin design edit"))?;
         let applied = self.apply_main_locked(design, expected, tx, author)?;
         write.commit().map_err(sql("commit design edit"))?;
+        self.shared.publish(design, None, &applied);
         Ok(applied)
     }
 
@@ -623,6 +681,7 @@ impl Db {
                 }
             }
             write.commit().map_err(sql("commit import"))?;
+            self.shared.publish(design, branch, &applied);
             Ok(applied)
         })();
         if result.is_err() && !files.is_empty() {
@@ -644,11 +703,15 @@ impl Db {
         if let Some(revision) = logged {
             return Ok(Applied::Duplicate { revision });
         }
-        let rec = self.get(design)?;
-        if rec.summary.revision != expected {
-            return Ok(Applied::Stale { revision: rec.summary.revision });
+        let revision = self.revision(design)?.ok_or_else(|| DbError::NotFound { design: design.into() })?;
+        if revision != expected {
+            return Ok(Applied::Stale { revision });
         }
-        let result = rec.document.apply(tx).map_err(|source| DbError::Apply { design: design.into(), source })?;
+        let working = match self.shared.get(design, None, revision) {
+            Some(doc) => Arc::unwrap_or_clone(doc),
+            None => self.get(design)?.document,
+        };
+        let result = working.apply_owned(tx).map_err(|source| DbError::Apply { design: design.into(), source })?;
         let mut doc = result.document;
         doc.metadata.updated_at = now_ms() as f64;
         let revision = self.save(design, &doc, expected)?;
@@ -660,7 +723,7 @@ impl Db {
             .map_err(sql("log transaction"))?;
         let mut changed: Vec<String> = result.changed.into_iter().collect();
         changed.sort();
-        Ok(Applied::Applied { revision, changed, document: doc, inverse: result.inverse })
+        Ok(Applied::Applied { revision, changed, document: Arc::new(doc), inverse: result.inverse })
     }
 
     pub fn assets(&self, scope: AssetScope<'_>) -> Result<Vec<(String, String, String, i64)>, DbError> {
@@ -686,12 +749,10 @@ impl Db {
 
     /// A number that changes when assets are added, removed or replaced. Caches of what was
     /// drawn with them (thumbnails, layouts) key on it, since none of that moves a design's
-    /// revision. Reads only the columns before the image bytes.
+    /// revision. The counter is updated in the same transaction as the asset.
     pub fn asset_stamp(&self) -> Result<i64, DbError> {
-        self.conn
-            .prepare_cached("SELECT count(*), coalesce(max(created_at), 0), coalesce(sum(size), 0) FROM asset WHERE user_id = ?1")
-            .and_then(|mut stmt| stmt.query_row(params![LOCAL_USER], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))))
-            .map(|(count, newest, bytes)| count.wrapping_mul(1_000_003).wrapping_add(newest).wrapping_mul(1_000_003).wrapping_add(bytes))
+        self.conn.prepare_cached("SELECT stamp FROM asset_clock WHERE id = 1")
+            .and_then(|mut stmt| stmt.query_row([], |r| r.get(0)))
             .map_err(sql("read asset stamp"))
     }
 
@@ -702,9 +763,8 @@ impl Db {
 
     /// The current revision alone, cheap enough to poll.
     pub fn revision(&self, design: &str) -> Result<Option<i64>, DbError> {
-        self.conn
-            .query_row("SELECT revision FROM design WHERE id = ?1 AND user_id = ?2", params![design, LOCAL_USER], |r| r.get(0))
-            .optional()
+        self.conn.prepare_cached("SELECT revision FROM design WHERE id = ?1 AND user_id = ?2")
+            .and_then(|mut stmt| stmt.query_row(params![design, LOCAL_USER], |r| r.get(0)).optional())
             .map_err(sql("read revision"))
     }
 
@@ -816,7 +876,7 @@ impl Db {
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|source| DbError::Open { path: path.into(), source })?;
         conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(sql("set busy timeout"))?;
-        Db { conn, asset_dir: Some(path.with_file_name("assets")) }.asset_bytes(id)
+        Db { conn, asset_dir: Some(path.with_file_name("assets")), shared: Arc::default() }.asset_bytes(id)
     }
 
     /// Opens the asset as a stream. Sidecar assets can go directly to an HTTP response.
@@ -855,6 +915,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn committed_snapshots_are_shared_per_file_target_and_revision() {
+        use sheet_model::{Operation, Transaction};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let path = dir.path().join("sheet.db");
+        let editor = Db::open(&path).expect("editor");
+        let worker = Db::open(&path).expect("worker");
+        let other = Db::open(&dir.path().join("other.db")).expect("other");
+        let wake = Arc::new(AtomicUsize::new(0));
+        let calls = wake.clone();
+        editor.on_edit(move || { calls.fetch_add(1, Ordering::Relaxed); });
+        let id = editor.create("Design").expect("design").id;
+        let branch = editor.create_draft(&id, "Draft").expect("branch");
+        let (_, old) = editor.current_design(&id).expect("main");
+        let tx = Transaction::new("Rename page", vec![Operation::PageSetName { name: Some("Agent".into()) }]);
+        let seen = editor.edit_generation();
+        let Applied::Applied { document, .. } = worker.apply(&id, 0, &tx, "MCP").expect("write") else { panic!("apply") };
+        assert_ne!(editor.edit_generation(), seen);
+        assert_eq!(other.edit_generation(), 0);
+        assert!(old.metadata.page_one_name.is_none());
+        assert!(matches!(worker.apply(&id, 0, &tx, "MCP"), Ok(Applied::Duplicate { .. })));
+        assert!(matches!(worker.apply(&id, 0, &Transaction::new("Retry", vec![]), "MCP"), Ok(Applied::Stale { .. })));
+        assert_eq!(wake.load(Ordering::Relaxed), 1);
+        worker.rename(&id, "New name").expect("rename");
+        worker.set_archived(&id, true).expect("archive");
+        let (head, main) = editor.current_design(&id).expect("updated metadata");
+        assert_eq!(head.name, "New name");
+        assert!(head.archived_at.is_some());
+        assert!(Arc::ptr_eq(&document, &main));
+        assert!(Arc::ptr_eq(&editor.document_index(&main), &worker.document_index(&document)));
+        let Applied::Applied { document: draft, .. } = worker.apply_draft_tx(&id, &branch.id, 0, &tx).expect("edit branch") else { panic!("draft") };
+        assert_eq!(wake.load(Ordering::Relaxed), 2);
+        assert!(Arc::ptr_eq(&draft, &editor.current_draft(&id, &branch.id).expect("draft").1));
+        assert!(!Arc::ptr_eq(&draft, &main));
+        // An independent write has no in-process notification. SQLite still wins.
+        worker.save(&id, &old, 1).expect("external save");
+        let (head, updated) = editor.current_design(&id).expect("external update");
+        assert_eq!(head.revision, 2);
+        assert!(updated.metadata.page_one_name.is_none());
+        assert!(!Arc::ptr_eq(&updated, &main));
+    }
+
+    #[test]
     fn import_assets_and_transaction_commit_or_roll_back_together() {
         let db = Db::in_memory().expect("db opens");
         let design = db.create("Import").expect("design");
@@ -865,7 +969,9 @@ mod tests {
                 ImportAsset::new("valid.png".into(), "image/png", b"sample bytes"),
                 ImportAsset::new("bad.zip".into(), "application/zip", b"sample bytes"),
             ];
+            let seen = db.edit_generation();
             assert!(db.apply_import(&design.id, branch, 0, &tx, &assets).is_err());
+            assert_eq!(seen, db.edit_generation(), "rolled back imports must not wake readers");
             assert!(db.assets(AssetScope::All).expect("asset library").iter().all(|entry| entry.0 != assets[0].id()));
             let (revision, doc) = match branch {
                 Some(id) => { let (draft, _, doc) = db.draft(&design.id, id).unwrap(); (draft.revision, doc) }
@@ -879,6 +985,23 @@ mod tests {
             assert_eq!(db.assets(AssetScope::All).unwrap().iter().filter(|entry| entry.0 == assets[0].id()).count(), 1);
         }
         assert_eq!(db.assets(AssetScope::All).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn asset_clock_covers_replacements_and_rolls_back_with_the_asset() {
+        let db = Db::in_memory().expect("open");
+        let before = db.asset_stamp().expect("stamp");
+        let id = db.create_asset(None, "file.png", "image/png", b"xyz").expect("asset");
+        let inserted = db.asset_stamp().expect("inserted");
+        assert_ne!(before, inserted);
+        db.conn.execute("UPDATE asset SET data = 'YWJj' WHERE id = ?1", params![id]).expect("same-size update");
+        let updated = db.asset_stamp().expect("updated");
+        assert_ne!(inserted, updated);
+        let tx = db.conn.unchecked_transaction().expect("transaction");
+        tx.execute("DELETE FROM asset WHERE id = ?1", params![id]).expect("delete");
+        assert_ne!(updated, db.asset_stamp().expect("deleted"));
+        tx.rollback().expect("rollback");
+        assert_eq!(updated, db.asset_stamp().expect("restored"));
     }
 
     #[test]
@@ -976,7 +1099,7 @@ mod tests {
         assert!(db.rename(&b.id, "B2").is_ok());
         assert!(db.set_archived(&a.id, true).is_ok());
         let heads = |l| db.design_heads(l).unwrap_or_default();
-        let from_list = |l| db.list(l).unwrap_or_default().into_iter().map(|d| DesignHead { id: d.id, name: d.name, revision: d.revision }).collect::<Vec<_>>();
+        let from_list = |l| db.list(l).unwrap_or_default().into_iter().map(|d| DesignHead { id: d.id, name: d.name, revision: d.revision, created_at: d.created_at, updated_at: d.updated_at }).collect::<Vec<_>>();
         assert_eq!(heads(Listing::Active), from_list(Listing::Active));
         assert_eq!(heads(Listing::Archived), from_list(Listing::Archived));
         assert_eq!(heads(Listing::Active).len(), 1);
