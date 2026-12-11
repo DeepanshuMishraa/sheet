@@ -517,3 +517,23 @@ fn a_preview_store_reuses_decoded_images_and_never_fetches_inline() {
     assert!(got.is_none() && awaited, "a remote image is left to the shared store's background fetch");
     assert!(external, "a URL is read from outside the database");
 }
+
+#[test]
+fn retrying_reloads_only_images_that_failed() {
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = reads.clone();
+    let red = red_png_data_url();
+    let assets: AssetSource = std::sync::Arc::new(move |_: &str| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        None
+    });
+    let store = Images::new(assets, false);
+    assert!(store.get(&red).is_some());
+    assert!(store.get("/api/asset/gone").is_none());
+    assert!(store.get("/api/asset/gone").is_none(), "a failure is remembered");
+    assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+    store.retry_failed();
+    assert!(store.get("/api/asset/gone").is_none());
+    assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 2, "a retried failure loads again");
+    assert_eq!(store.len(), 2, "the decoded image stays");
+}

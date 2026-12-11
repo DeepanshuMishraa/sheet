@@ -156,6 +156,14 @@ impl Images {
         out
     }
 
+    /// Forgets every image that failed to load, so the next ask loads it again (in the
+    /// background for this store). Decoded and loading ones stay.
+    pub fn retry_failed(&self) {
+        if let Ok(mut slots) = self.slots.lock() {
+            slots.retain(|_, e| !matches!(e.slot, Slot::Failed(_)));
+        }
+    }
+
     /// How many images are held, decoded or not.
     pub fn len(&self) -> usize {
         self.slots.lock().map(|s| s.len()).unwrap_or(0)
