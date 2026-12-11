@@ -164,6 +164,11 @@ impl Home {
         self.designs.iter().filter(|d| self.wanted(&d.id)).any(|d| self.previews.get(&d.id).is_none_or(|t| t.revision != d.revision || t.awaiting.is_some_and(|g| g != generation)))
     }
 
+    /// Whether some thumbnail was drawn while an image it shows was still decoding.
+    pub fn previews_awaiting(&self) -> bool {
+        self.previews.values().any(|t| t.awaiting.is_some())
+    }
+
     /// Draws missing (then image-stale) thumbnails, newest first, for about `budget` of wall
     /// time (at least one). Returns whether any was drawn; a stale one stays up until its
     /// replacement is ready, and a file that can't be read shows an empty tile.
@@ -181,6 +186,9 @@ impl Home {
             .collect();
         // Missing ones first; `sort_by_key` is stable, so newest first within each group.
         todo.sort_by_key(|(stale, ..)| *stale);
+        // Kept thumbnails also depend on the images they show; without a stamp none are kept.
+        let stamp = if todo.is_empty() { None } else { db.asset_stamp().ok() };
+        let kept = self.thumbs.as_deref().zip(stamp);
         let mut built = false;
         for (stale, id, revision) in todo {
             if built && start.elapsed() > budget {
@@ -189,11 +197,11 @@ impl Home {
             built = true;
             // One kept from an earlier launch decodes in a millisecond or two; drawing one
             // lays out and paints the whole design.
-            if !stale && let Some(preview) = self.thumbs.as_deref().and_then(|dir| read_thumb(dir, &id, revision)) {
+            if !stale && let Some(preview) = kept.and_then(|(dir, stamp)| read_thumb(dir, &id, revision, stamp)) {
                 self.previews.insert(id, Thumb { revision, awaiting: None, preview: Some(Rc::new(preview)) });
                 continue;
             }
-            let (preview, awaiting) = sheet_render::Images::awaiting(|| {
+            let ((preview, failed), awaiting) = sheet_render::Images::awaiting(|| sheet_render::Images::failing(|| {
                 db.get(&id).ok().and_then(|rec| {
                     let (styled, layout) = sheet_render::lay_out(&rec.document, &None, &self.images);
                     match sheet_render::thumbnail(Rc::new(rec.document), styled, layout, THUMB, THUMB_PAD, 2.0, &self.images) {
@@ -205,9 +213,10 @@ impl Home {
                         }
                     }
                 })
-            });
-            if !awaiting && let (Some(dir), Some(preview)) = (&self.thumbs, &preview) {
-                write_thumb(dir, &id, revision, preview);
+            }));
+            // One drawn without an image it shows (still loading, or broken) isn't kept.
+            if !awaiting && !failed && let (Some((dir, stamp)), Some(preview)) = (kept, &preview) {
+                write_thumb(dir, &id, revision, stamp, preview);
             }
             let awaiting = awaiting.then_some(generation);
             self.previews.insert(id, Thumb { revision, awaiting, preview: preview.map(Rc::new) });
@@ -221,14 +230,15 @@ impl Home {
     }
 }
 
-/// A kept thumbnail's file. Design ids are generated (`design_…`); any other id keeps none.
-fn thumb_path(dir: &Path, id: &str, revision: i64) -> Option<PathBuf> {
-    id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-').then(|| dir.join(format!("{id}@{revision}.png")))
+/// A kept thumbnail's file, by the design's revision and the asset `stamp` it was drawn
+/// with. Design ids are generated (`design_…`); any other id keeps none.
+fn thumb_path(dir: &Path, id: &str, revision: i64, stamp: i64) -> Option<PathBuf> {
+    id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-').then(|| dir.join(format!("{id}@{revision}-{stamp}.png")))
 }
 
-/// The thumbnail kept for `id` at `revision`; an empty file is a page that draws nothing.
-fn read_thumb(dir: &Path, id: &str, revision: i64) -> Option<Preview> {
-    let bytes = std::fs::read(thumb_path(dir, id, revision)?).ok()?;
+/// The thumbnail kept for `id` at `revision` and `stamp`; an empty file is a page that draws nothing.
+fn read_thumb(dir: &Path, id: &str, revision: i64, stamp: i64) -> Option<Preview> {
+    let bytes = std::fs::read(thumb_path(dir, id, revision, stamp)?).ok()?;
     if bytes.is_empty() {
         return Some(Preview::Empty);
     }
@@ -237,8 +247,8 @@ fn read_thumb(dir: &Path, id: &str, revision: i64) -> Option<Preview> {
 
 /// Keeps `preview` for the next launch and drops the design's older ones. A cache: when it
 /// can't be written, the next launch draws this thumbnail again.
-fn write_thumb(dir: &Path, id: &str, revision: i64, preview: &Preview) {
-    let Some(path) = thumb_path(dir, id, revision) else { return };
+fn write_thumb(dir: &Path, id: &str, revision: i64, stamp: i64, preview: &Preview) {
+    let Some(path) = thumb_path(dir, id, revision, stamp) else { return };
     let bytes = match preview {
         Preview::Empty => Vec::new(),
         Preview::Image(px) => match sheet_render::capture::encode_png(px) {
@@ -249,22 +259,26 @@ fn write_thumb(dir: &Path, id: &str, revision: i64, preview: &Preview) {
             }
         },
     };
-    if let Err(e) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&path, bytes)) {
+    // Written aside then renamed, so a crash mid-write never leaves a truncated (or empty,
+    // which reads as a blank page) thumbnail under the real name.
+    let tmp = path.with_extension("png.tmp");
+    let saved = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&tmp, bytes)).and_then(|()| std::fs::rename(&tmp, &path));
+    if let Err(e) = saved {
+        let _ = std::fs::remove_file(&tmp);
         eprintln!("[sheet] the thumbnail of design {id} could not be saved to {} ({e}); it draws again next launch", path.display());
         return;
     }
-    remove_thumbs(dir, id, Some(revision));
+    remove_thumbs(dir, id, path.file_name().and_then(|n| n.to_str()));
 }
 
-/// Removes the thumbnails kept for `id`, except the one for `keep`.
-fn remove_thumbs(dir: &Path, id: &str, keep: Option<i64>) {
+/// Removes the thumbnails kept for `id`, except the file named `keep`.
+fn remove_thumbs(dir: &Path, id: &str, keep: Option<&str>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let prefix = format!("{id}@");
-    let kept = keep.map(|r| format!("{id}@{r}.png"));
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if name.starts_with(&prefix) && Some(name) != kept.as_deref() {
+        if name.starts_with(&prefix) && Some(name) != keep {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -795,19 +809,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sheet-thumbs-{}-{:?}", std::process::id(), std::thread::current().id()));
         let _ = std::fs::remove_dir_all(&dir);
         let px = rune::Pixels::from_rgba(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 128]);
-        write_thumb(&dir, "design_a", 1, &Preview::Image(px));
-        write_thumb(&dir, "design_b", 4, &Preview::Empty);
-        let Some(Preview::Image(back)) = read_thumb(&dir, "design_a", 1) else { panic!("kept image") };
+        write_thumb(&dir, "design_a", 1, 7, &Preview::Image(px));
+        write_thumb(&dir, "design_b", 4, 7, &Preview::Empty);
+        let Some(Preview::Image(back)) = read_thumb(&dir, "design_a", 1, 7) else { panic!("kept image") };
         assert_eq!(back.to_rgba(), Some((2, 1, vec![255, 0, 0, 255, 0, 0, 255, 128])));
-        assert!(matches!(read_thumb(&dir, "design_b", 4), Some(Preview::Empty)));
-        assert!(read_thumb(&dir, "design_a", 2).is_none(), "another revision draws again");
+        assert!(matches!(read_thumb(&dir, "design_b", 4, 7), Some(Preview::Empty)));
+        assert!(read_thumb(&dir, "design_a", 2, 7).is_none(), "another revision draws again");
+        assert!(read_thumb(&dir, "design_a", 1, 8).is_none(), "changed assets draw again");
+        assert!(!dir.join("design_a@1-7.png.tmp").exists(), "no temp file is left behind");
 
-        write_thumb(&dir, "design_a", 2, &Preview::Empty);
-        assert!(read_thumb(&dir, "design_a", 1).is_none(), "a newer thumbnail replaces the older");
+        write_thumb(&dir, "design_a", 2, 7, &Preview::Empty);
+        assert!(read_thumb(&dir, "design_a", 1, 7).is_none(), "a newer thumbnail replaces the older");
         remove_thumbs(&dir, "design_a", None);
-        assert!(read_thumb(&dir, "design_a", 2).is_none());
-        assert!(read_thumb(&dir, "design_b", 4).is_some(), "other designs keep theirs");
-        assert!(thumb_path(&dir, "../x", 1).is_none(), "ids that aren't generated keep none");
+        assert!(read_thumb(&dir, "design_a", 2, 7).is_none());
+        assert!(read_thumb(&dir, "design_b", 4, 7).is_some(), "other designs keep theirs");
+        assert!(thumb_path(&dir, "../x", 1, 7).is_none(), "ids that aren't generated keep none");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

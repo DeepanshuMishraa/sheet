@@ -137,15 +137,26 @@ impl App {
         let onboarding = (!headless && (onboarding::ALWAYS || !prefs.onboarded)).then(|| onboarding::Onboarding::new());
         let images = sheet_render::Images::new(asset_source(path.clone()), true);
         let player = sheet_shaders::Player::spawn();
-        let thumbs = (path.as_os_str() != ":memory:").then(|| path.with_file_name("thumbnails"));
+        // One folder per database file, so a copy (`SHEET_DATA_DIR`, a test db) beside the
+        // real one never reads or replaces its thumbnails.
+        let thumbs = (path.as_os_str() != ":memory:").then(|| match path.file_stem().and_then(|s| s.to_str()) {
+            Some(stem) if path.file_name().is_some_and(|n| n != "sheet.db") => path.with_file_name(format!("thumbnails-{stem}")),
+            _ => path.with_file_name("thumbnails"),
+        });
         let mut home = Home::new(images.clone(), player.clone(), thumbs.clone());
         match &db {
             Ok(db) => {
                 home.refresh(db);
                 // The window shows first; `poll` lays the thumbnails out a few per frame.
-                // A snapshot has no frames after the first, so it lays them all out now.
+                // A snapshot has no frames after the first, so it lays them all out now and
+                // waits (up to a limit) for the images they show to decode.
                 if headless {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
                     home.build_previews(db, std::time::Duration::MAX);
+                    while (home.previews_pending() || home.previews_awaiting()) && std::time::Instant::now() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        home.build_previews(db, std::time::Duration::MAX);
+                    }
                 }
             }
             Err(e) => home.error = Some(e.clone()),
