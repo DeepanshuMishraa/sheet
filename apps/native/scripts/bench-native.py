@@ -19,6 +19,7 @@ LOAD = {
     "editor": [],
     "burst": ["--burst"],
     "writers": ["--writers", "--cycles", "100"],
+    "sessions": ["--sessions", "--frames", "8", "--cycles", "100"],
     "screenshots": ["--screenshots", "--frames", "8", "--cycles", "72"],
 }
 
@@ -80,8 +81,8 @@ def collect(folder, case):
             for r in csv.DictReader(data):
                 if case == "motion":
                     times[r["gesture"]].append(int(r["frame_us"]))
-                elif case in ("writers", "screenshots"):
-                    name = r.get("capture", "writers")
+                elif case in ("writers", "screenshots", "sessions"):
+                    name = r.get("capture", case)
                     times[name + " call"].append(int(r["completion_us"]))
                     if r["lane"] == "0":
                         times[name + " batch"].append(int(r["batch_us"]))
@@ -113,6 +114,8 @@ def main():
     parser.add_argument("--motion", action="store_true", help="include offscreen input replay (needs the tooling builds)")
     parser.add_argument("--summarize", action="store_true", help="regenerate the summary from saved logs")
     args = parser.parse_args()
+    if not __debug__:
+        parser.error("Run Python without -O to enable the benchmark assertions")
     cases = args.only or (*ACTIONS, "play", *(key for key in LOAD if key != "motion" or args.motion))
     if args.rounds < 1:
         parser.error("rounds must be positive")

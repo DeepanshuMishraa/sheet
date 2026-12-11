@@ -45,8 +45,11 @@ def build(source, dest, motion):
     if motion:
         commands.append((["build", "--features", "sheet/tooling"], {"sheet": "sheet-tooling"}))
     for args, targets in commands:
+        packages = ["-p", "sheet"]
+        if "--features" not in args:
+            packages.extend(["-p", "sheet-server"])
         output = subprocess.check_output([
-            "cargo", *args, "--locked", "--release", "-p", "sheet", "-p", "sheet-server",
+            "cargo", *args, "--locked", "--release", *packages,
             "--message-format=json-render-diagnostics",
         ], cwd=source)
         for line in output.splitlines():

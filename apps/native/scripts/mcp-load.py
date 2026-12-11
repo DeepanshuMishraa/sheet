@@ -121,6 +121,68 @@ def screenshots(tool, design, revision, roots, text, cycles):
                         out.writerow((cycle, lane, kind, us, batch))
 
 
+def session_churn(rpc, tool, setup_session, html, cycles):
+    """Start and close 16 MCP clients per wave across four independent designs."""
+    designs = []
+    for i in range(4):
+        design = tool(0, "createDesign", name=f"Catalog {i}")[1]["id"]
+        seed = tool(0, "writeHtml", designId=design, html=html)[1]
+        root = seed["rootIds"][0]
+        nodes = tool(0, "getWebDocument", designId=design)[1]["document"]["nodes"]
+        text = next(k for k, v in nodes.items() if v.get("text") == "Item 0-0")
+        designs.append((design, seed["revision"], root, text))
+    rpc("disconnect", None, setup_session)
+
+    out = csv.writer(sys.stdout)
+    out.writerow(("cycle", "lane", "completion_us", "batch_us"))
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        for cycle in range(cycles + 8):
+            start = None
+
+            def release():
+                nonlocal start
+                start = time.perf_counter()
+
+            barrier = threading.Barrier(16, action=release)
+
+            def visit(lane):
+                ix, op = divmod(lane, 4)
+                design, first, root, text = designs[ix]
+                name, kwargs = [
+                    ("setText", dict(nodeId=text, text=f"Catalog {ix} revision {cycle}.")),
+                    ("getTreeSummary", dict(rootId=root)),
+                    ("getComputedStyles", dict(nodeIds=[root])),
+                    ("getWebDocument", dict(rootId=root)),
+                ][op]
+                barrier.wait(timeout=10)
+                session = rpc("initialize", {"clientInfo": {"name": "Codex"}})
+                assert session
+                try:
+                    params = dict(name=name, arguments=dict(designId=design, **kwargs))
+                    _, result = rpc("tools/call", params, session)
+                    revision = result["revision"] - first - 1
+                    assert revision in (cycle - 1, cycle)
+                    marker = f"Catalog {ix} revision {revision}." if revision >= 0 else "Item 0-0"
+                    if op == 0:
+                        assert result["applied"] and revision == cycle
+                    elif op == 1:
+                        assert marker in result["outline"]
+                    elif op == 2:
+                        assert result["nodes"][root]["box"]
+                    else:
+                        assert result["document"]["nodes"][text]["text"] == marker
+                finally:
+                    end = rpc("disconnect", None, session)
+                return session, round((end - start) * 1e6)
+
+            results = list(pool.map(visit, range(16)))
+            assert len({sid for sid, _ in results}) == 16
+            if cycle >= 8:
+                batch = max(us for _, us in results)
+                for lane, (_, us) in enumerate(results):
+                    out.writerow((cycle, lane, us, batch))
+
+
 def motion(binary, data, env, design):
     """Exercise actual wheel and magnification events, including offscreen rendering."""
     from pathlib import Path
@@ -165,13 +227,19 @@ def motion(binary, data, env, design):
     assert tick == 288 and all(len(v) > 60 for v in poses.values()), (tick, {k: len(v) for k, v in poses.items()})
 
 
-def run(port, frames, cycles, rate, editor, burst, writers, shots, seed_only):
+def run(port, frames, cycles, rate, editor, burst, writers, shots, seed_only, churn=False):
     def rpc(method, params, session=None):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
         headers = {"Content-Type": "application/json", "Connection": "close"}
         if session:
             headers["Mcp-Session-Id"] = session
         try:
+            if method == "disconnect":
+                conn.request("DELETE", "/mcp", headers=headers)
+                response = conn.getresponse()
+                response.read()
+                assert response.status == 200
+                return time.perf_counter()
             body = json.dumps(dict(jsonrpc="2.0", id=1, method=method, params=params))
             conn.request("POST", "/mcp", body, headers)
             response = conn.getresponse()
@@ -193,13 +261,13 @@ def run(port, frames, cycles, rate, editor, burst, writers, shots, seed_only):
         finally:
             conn.close()
 
-    sessions = [rpc("initialize", {"clientInfo": {"name": f"Agent {i}"}}) for i in range(8)]
-    assert all(sessions) and len(set(sessions)) == 8
+    count = 1 if churn or seed_only else 8
+    sessions = [rpc("initialize", {"clientInfo": {"name": f"Agent {i}"}}) for i in range(count)]
+    assert all(sessions) and len(set(sessions)) == count
 
     def tool(index, method, **arguments):
         return rpc("tools/call", dict(name=method, arguments=arguments), sessions[index])
 
-    design = tool(0, "createDesign", name="Catalog")[1]["id"]
     html = "<style>main{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}" \
            "article{background:#efefef;padding:8px}h2{font-size:16px}</style>"
     for frame in range(frames):
@@ -207,6 +275,9 @@ def run(port, frames, cycles, rate, editor, burst, writers, shots, seed_only):
         for card in range(24):
             html += f"<article><h2>Item {frame}-{card}</h2><p>In stock · {card} units</p></article>"
         html += "</main>"
+    if churn:
+        return session_churn(rpc, tool, sessions[0], html, cycles)
+    design = tool(0, "createDesign", name="Catalog")[1]["id"]
     seed = tool(0, "writeHtml", designId=design, html=html)[1]
     root = seed["rootIds"][0]
     nodes = tool(0, "getWebDocument", designId=design)[1]["document"]["nodes"]
@@ -262,14 +333,17 @@ def run(port, frames, cycles, rate, editor, burst, writers, shots, seed_only):
         if line.strip() != "editor ready":
             raise RuntimeError(line or "Editor exited during setup")
 
-    # Issue calls on a fixed clock. A slow reply must not delay scheduling the next one.
-    with ThreadPoolExecutor(max_workers=32) as pool:
+    # The one writer issues edits in order even when it falls behind. Keep
+    # the scheduled send times so that backlog still counts towards latency.
+    # Readers remain independent. The writers case exercises CAS collisions.
+    with ThreadPoolExecutor(max_workers=1) as writer, ThreadPoolExecutor(max_workers=31) as readers:
         start = time.perf_counter()
         jobs = []
         for i in range((cycles + 8) * 8):
             due = start + (i // 8 * 8 if burst else i) / rate
             while (remaining := due - time.perf_counter()) > 0:
                 time.sleep(min(remaining, 0.001))
+            pool = writer if i % 8 == 0 else readers
             jobs.append(pool.submit(request, i, due))
         out = csv.writer(sys.stdout)
         out.writerow(("cycle", "lane", "tool", "send_lag_us", "scheduled_to_reply_us"))
@@ -288,6 +362,7 @@ def main():
     parser.add_argument("binary")
     parser.add_argument("--cycles", type=int, default=200)
     parser.add_argument("--rate", type=int, default=160)
+    parser.add_argument("--sessions", action="store_true", help="open, use and close 16 sessions per wave on four designs")
     parser.add_argument("--motion", metavar="SHEET_TOOLING", help="replay wheel and magnification events in a tooling build")
     parser.add_argument("--screenshots", action="store_true", help="issue batches of eight identical or distinct PNG requests")
     parser.add_argument("--writers", action="store_true", help="race eight writers per cycle, including CAS retries")
@@ -295,6 +370,10 @@ def main():
     parser.add_argument("--frames", type=int, default=24)
     parser.add_argument("--editor-trace", metavar="CSV", help="run the Sheet test binary with the editor open and save frame times")
     args = parser.parse_args()
+    if not __debug__:
+        parser.error("Run Python without -O to enable response validation")
+    if args.sessions and (args.writers or args.screenshots or args.burst or args.editor_trace or args.motion):
+        parser.error("--sessions runs on its own")
     if args.motion and (args.writers or args.screenshots or args.burst or args.editor_trace):
         parser.error("--motion needs a standalone seed server and no other workload")
     if args.screenshots and (args.writers or args.frames < 8):
@@ -319,7 +398,7 @@ def main():
                 print(f"server pid={server.pid}", file=sys.stderr, flush=True)
                 design = run(int(match[1]), args.frames, args.cycles, args.rate,
                              server if args.editor_trace else None, args.burst, args.writers,
-                             args.screenshots, args.motion)
+                             args.screenshots, args.motion, args.sessions)
             finally:
                 if server.poll() is None:
                     server.terminate()
