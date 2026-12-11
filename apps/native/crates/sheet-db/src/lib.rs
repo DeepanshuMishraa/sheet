@@ -268,13 +268,17 @@ impl Db {
             Listing::Active => "archived_at IS NULL",
             Listing::Archived => "archived_at IS NOT NULL",
         };
+        // Counting `"kind":` is close enough for a card's subtitle. SQLite counts it (each one
+        // removed shortens the text by 7 characters), so no document is copied out to count.
         let q = format!(
-            "SELECT id, name, revision, archived_at, created_at, updated_at, canvas_document FROM design WHERE user_id = ?1 AND {filter} ORDER BY updated_at DESC"
+            "SELECT id, name, revision, archived_at, created_at, updated_at, \
+             COALESCE((length(canvas_document) - length(replace(canvas_document, '\"kind\":', ''))) / 7, 0) \
+             FROM design WHERE user_id = ?1 AND {filter} ORDER BY updated_at DESC"
         );
-        let mut stmt = self.conn.prepare(&q).map_err(sql("list designs"))?;
+        let mut stmt = self.conn.prepare_cached(&q).map_err(sql("list designs"))?;
         let rows = stmt
             .query_map(params![LOCAL_USER], |r| {
-                let doc: Option<String> = r.get(6)?;
+                let count: i64 = r.get(6)?;
                 Ok(DesignSummary {
                     id: r.get(0)?,
                     name: r.get(1)?,
@@ -282,8 +286,7 @@ impl Db {
                     archived_at: r.get(3)?,
                     created_at: r.get(4)?,
                     updated_at: r.get(5)?,
-                    // Counting `"kind":` is cheap and close enough for a card's subtitle.
-                    node_count: doc.map(|d| d.matches("\"kind\":").count()).unwrap_or(0),
+                    node_count: usize::try_from(count).unwrap_or(0),
                 })
             })
             .map_err(sql("list designs"))?;
