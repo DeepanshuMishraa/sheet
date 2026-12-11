@@ -34,7 +34,8 @@ thread_local! {
 struct Boxes<'d> {
     doc: &'d Arc<Document>,
     db: &'d sheet_db::Db,
-    images: Option<sheet_render::Images>,
+    /// Images read for this request, with the asset stamp they were read under.
+    images: Option<(Option<i64>, sheet_render::Images)>,
     pages: HashMap<Option<NodeId>, Laid>,
 }
 
@@ -62,9 +63,15 @@ impl<'d> Boxes<'d> {
             kept.as_ref().filter(|(doc, p, s, _)| Arc::ptr_eq(doc, self.doc) && p == page && Some(*s) == stamp).map(|(.., laid)| laid.clone())
         });
         let laid = kept.unwrap_or_else(|| {
-            let images = self.images.get_or_insert_with(|| design_images(self.db, self.doc));
-            let laid = Rc::new(sheet_render::lay_out(self.doc, page, images));
-            LAID.set(stamp.map(|s| (self.doc.clone(), page.clone(), s, laid.clone())));
+            // Images read under another stamp may show a deleted or replaced asset.
+            if self.images.as_ref().is_none_or(|(s, _)| *s != stamp) {
+                self.images = Some((stamp, design_images(self.db, self.doc)));
+            }
+            let images = self.images.as_ref().map(|(_, images)| images.clone()).unwrap_or_default();
+            let (laid, failed) = sheet_render::Images::failing(|| sheet_render::lay_out(self.doc, page, &images));
+            let laid = Rc::new(laid);
+            // A layout missing an image that failed to read isn't kept: the next read retries.
+            LAID.set(stamp.filter(|_| !failed).map(|s| (self.doc.clone(), page.clone(), s, laid.clone())));
             laid
         });
         self.pages.insert(page.clone(), laid.clone());
