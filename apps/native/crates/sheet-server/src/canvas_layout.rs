@@ -85,7 +85,7 @@ impl<'d> Boxes<'d> {
                     sheet_render::lay_out_indexed(doc, &index, page, size, images)
                 }));
                 let sizes = sheet_render::container_sizes(&styled, &layout);
-                let rects = layout.by_node.into_iter().map(|(id, i)| (id, layout.boxes[i].rect.map(f32::round))).collect();
+                let rects = std::rc::Rc::unwrap_or_clone(layout.by_node).into_iter().map(|(id, i)| (id, layout.boxes[i].rect.map(f32::round))).collect();
                 let reusable = !external && !failed && stamp.is_some() && stamp == db.asset_stamp().ok();
                 (Arc::new(Geometry { rects, sizes }), reusable)
             });

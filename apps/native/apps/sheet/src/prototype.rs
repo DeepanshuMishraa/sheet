@@ -416,9 +416,12 @@ impl Prototype {
                 i: usize,
                 delta: [f32; 2],
             ) {
-                let b = &mut layout.boxes[i];
-                b.rect[0] += delta[0];
-                b.rect[1] += delta[1];
+                if delta != [0.0; 2] {
+                    let b = Rc::make_mut(&mut layout.boxes[i]);
+                    b.rect[0] += delta[0];
+                    b.rect[1] += delta[1];
+                }
+                let b = &layout.boxes[i];
                 let own = (!b.anonymous)
                     .then(|| styled.nodes[b.styled].node_id())
                     .flatten()

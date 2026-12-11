@@ -406,6 +406,37 @@ fn a_nested_inline_box_keeps_one_outer_ring_across_the_text() {
 }
 
 #[test]
+fn repeated_middle_frame_edits_share_unchanged_boxes_and_match_full_layout() {
+    let blank = Document::empty("d", "Three frames", 0.0);
+    let html = "<main style='position:absolute;left:20px;top:30px;width:200px;height:140px'><p>Hello</p></main>".repeat(3);
+    let plan = blank.import_html(&html, sheet_model::html::Target::Append { parent: None }).expect("plan");
+    let (first, middle, last) = (&plan.roots[0], &plan.roots[1], &plan.roots[2]);
+    let mut doc = blank.apply(&sheet_model::Transaction::new("fixture", plan.operations)).expect("apply").document;
+    let (mut styled, mut layout) = lay_out(&doc, &None, no_images());
+    for width in ["300px", "100px", "40px"] {
+        let Some(sheet_model::Node::Element(frame)) = doc.nodes.get_mut(middle) else { panic!("middle") };
+        frame.styles.insert("width".into(), width.into());
+        let (next, fresh) = relayout_root(&doc, &None, no_images(), &styled, &layout, middle).expect("free frame");
+        let (full, reference) = lay_out(&doc, &None, no_images());
+        assert!(Rc::ptr_eq(&next.by_id, &styled.by_id));
+        assert!(Rc::ptr_eq(&fresh.by_node, &layout.by_node));
+        for id in [first, last] {
+            assert!(Rc::ptr_eq(&next.nodes[next.by_id[id]], &styled.nodes[styled.by_id[id]]));
+            assert!(Rc::ptr_eq(&fresh.boxes[fresh.by_node[id]], &layout.boxes[layout.by_node[id]]));
+        }
+        assert_eq!(full.by_id, next.by_id);
+        assert_eq!(reference.by_node, fresh.by_node);
+        for (a, b) in full.nodes.iter().zip(&next.nodes) {
+            assert_eq!((a.parent, &a.children), (b.parent, &b.children));
+        }
+        for (a, b) in reference.boxes.iter().zip(&fresh.boxes) {
+            assert_eq!((a.styled, &a.children, a.rect), (b.styled, &b.children, b.rect));
+        }
+        (styled, layout) = (next, fresh);
+    }
+}
+
+#[test]
 fn a_root_splice_removes_hidden_boxes_and_keeps_other_roots() {
     let mut before = doc();
     let Some(sheet_model::Node::Element(other)) = before.nodes.get_mut("p") else { panic!("fixture page") };

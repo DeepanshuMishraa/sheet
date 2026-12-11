@@ -64,8 +64,10 @@ impl Styled {
 /// A document's styled boxes, `nodes[0]` the scope.
 #[derive(Clone, Debug)]
 pub struct StyledTree {
-    pub nodes: Vec<Styled>,
-    pub by_id: HashMap<NodeId, usize>,
+    /// Immutable nodes and lookup tables survive a style-only splice. A drag
+    /// can keep its press-time tree without cloning every unrelated style.
+    pub nodes: Vec<Rc<Styled>>,
+    pub by_id: Rc<HashMap<NodeId, usize>>,
     /// Whether any `@container` rule could apply, so a caller knows to measure the
     /// containers and style again (`build_in`).
     pub container_queries: bool,
@@ -185,7 +187,7 @@ fn split_important(v: &str) -> (String, bool) {
 /// Whether `query` holds for node `i`: tested against its nearest ancestor container that
 /// answers the query's name, at the size an earlier layout measured. No such container, or
 /// no measurement yet, means the rule does not apply.
-fn container_holds(query: &ContainerQuery, nodes: &[Styled], parent: &[Option<usize>], i: usize, sizes: &ContainerSizes, root_units: crate::length::Units) -> bool {
+fn container_holds(query: &ContainerQuery, nodes: &[Rc<Styled>], parent: &[Option<usize>], i: usize, sizes: &ContainerSizes, root_units: crate::length::Units) -> bool {
     let mut at = parent.get(i).copied().flatten();
     while let Some(p) = at {
         if let Some(c) = nodes.get(p).and_then(|n| n.container.as_ref())
@@ -627,7 +629,7 @@ impl StyledTree {
             }
         }
 
-        let mut nodes: Vec<Styled> = Vec::with_capacity(n);
+        let mut nodes: Vec<Rc<Styled>> = Vec::with_capacity(n);
         let mut vars: Vec<Rc<HashMap<String, Rc<str>>>> = Vec::with_capacity(n);
         let mut container_properties: Vec<[Option<String>; 2]> = Vec::with_capacity(n);
         let mut by_id = HashMap::with_capacity(n.saturating_sub(1));
@@ -788,9 +790,9 @@ impl StyledTree {
             }
             vars.push(own_vars);
             container_properties.push(container_values);
-            nodes.push(Styled { source, parent, children: std::mem::take(&mut children_of[i]), style, attributes, uses, container });
+            nodes.push(Rc::new(Styled { source, parent, children: std::mem::take(&mut children_of[i]), style, attributes, uses, container }));
         }
-        StyledTree { nodes, by_id, container_queries, sibling_selectors }
+        StyledTree { nodes, by_id: Rc::new(by_id), container_queries, sibling_selectors }
     }
 }
 
