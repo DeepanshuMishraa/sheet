@@ -89,7 +89,9 @@ fn segs(options: &[(&str, &str)]) -> Vec<Seg> {
 pub struct ExportPreview {
     doc: std::rc::Weak<sheet_model::Document>,
     root: Option<String>,
-    pixels: rune::Pixels,
+    pub(crate) pixels: rune::Pixels,
+    /// Drawn while a remote image it shows was still loading; drawn again when one arrives.
+    pub(crate) awaiting: bool,
 }
 
 /// The start of the code the Export tab would write, for the settings it was made with.
@@ -126,6 +128,28 @@ impl CodePreview {
 
 fn export_root(ed: &Editor) -> Option<String> {
     if ed.export_selection { ed.selected.clone().or_else(|| ed.page.clone()) } else { ed.page.clone() }
+}
+
+/// Draws the canvas preview of `root`. Remote images still loading are left out and drawn
+/// in when they arrive ([`refresh_awaiting_export_preview`]); the UI never waits on them.
+pub(crate) fn draw_export_preview(ed: &mut Editor, root: Option<String>) {
+    let ((preview, awaiting), failed) = sheet_render::Images::failing(|| sheet_render::Images::awaiting(|| image_preview(ed, root.as_deref())));
+    if failed {
+        ed.status = Some("Some images in the preview could not load. Preview again once they can.".into());
+    }
+    match preview {
+        Ok(pixels) => ed.export_preview = Some(ExportPreview { doc: std::rc::Rc::downgrade(&ed.doc), root, pixels, awaiting }),
+        Err(err) => ed.status = Some(format!("Could not preview the image ({err}).")),
+    }
+}
+
+/// Redraws a canvas preview drawn while images were loading, if it still shows the design.
+pub fn refresh_awaiting_export_preview(ed: &mut Editor) {
+    let Some(preview) = ed.export_preview.as_ref().filter(|p| p.awaiting) else { return };
+    if std::rc::Weak::ptr_eq(&preview.doc, &std::rc::Rc::downgrade(&ed.doc)) {
+        let root = preview.root.clone();
+        draw_export_preview(ed, root);
+    }
 }
 
 fn image_preview(ed: &Editor, root: Option<&str>) -> Result<rune::Pixels, String> {
@@ -235,15 +259,7 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
         actions = actions.child(ghost(t, "export/preview", "Canvas preview").on_press(|s: &mut App| {
             let Some(ed) = s.editor_mut() else { return };
             let root = if ed.export_selection { ed.selected.clone().or_else(|| ed.page.clone()) } else { ed.page.clone() };
-            let ((preview, awaiting), failed) = sheet_render::Images::failing(|| sheet_render::Images::awaiting(|| image_preview(ed, root.as_deref())));
-            if awaiting || failed {
-                let why = if failed { "could not load" } else { "are still loading" };
-                ed.status = Some(format!("Some images in the preview {why}. Preview again to include them; exports wait for every image."));
-            }
-            match preview {
-                Ok(pixels) => ed.export_preview = Some(ExportPreview { doc: std::rc::Rc::downgrade(&ed.doc), root, pixels }),
-                Err(err) => ed.status = Some(format!("Could not preview the image ({err}).")),
-            }
+            draw_export_preview(ed, root);
         }));
         if let Some(preview) = ed.export_preview.as_ref().filter(|preview| {
             preview.root.as_ref() == root && std::rc::Weak::ptr_eq(&preview.doc, &std::rc::Rc::downgrade(&ed.doc))

@@ -501,7 +501,10 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             {
                 changed |= e.reload(db);
             }
-            changed |= e.images_arrived();
+            if e.images_arrived() {
+                e.refresh_awaiting_previews(db);
+                changed = true;
+            }
             changed |= e.step_motion(clock);
             changed |= e.step_prototype(clock, tx);
             if let Some(play) = &e.playing {

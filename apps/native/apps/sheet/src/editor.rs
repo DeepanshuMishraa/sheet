@@ -5635,4 +5635,48 @@ mod tests {
         let tiny = resize_styles([1, 1], [0.0, 0.0, 10.0, 10.0], None, [-50.0, -50.0], false);
         assert_eq!(get(&tiny, "width").as_deref(), Some("1px"));
     }
+
+    /// The canvas preview doesn't wait on a remote image: it draws without it, then again
+    /// once the image arrives, with no click.
+    #[test]
+    fn a_canvas_preview_draws_a_remote_image_in_when_it_arrives() {
+        use std::io::{Read as _, Write as _};
+        let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255]));
+        let mut png = Vec::new();
+        let _ = image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png);
+        let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") else { panic!("listen") };
+        let Ok(addr) = listener.local_addr() else { panic!("addr") };
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let Ok((mut conn, _)) = listener.accept() else { return };
+            let mut buf = [0u8; 2048];
+            let _ = conn.read(&mut buf);
+            let _ = released.recv();
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
+            let _ = conn.write_all(head.as_bytes()).and_then(|()| conn.write_all(&png));
+        });
+
+        let (db, mut ed) = editor();
+        ed.images = sheet_render::Images::new(std::sync::Arc::new(|_: &str| None), true);
+        ed.add_frame(&db, 40.0, 40.0, "Frame");
+        let Some(frame) = ed.selected.clone() else { panic!("frame") };
+        let styles = BTreeMap::from([("position", "absolute"), ("left", "0px"), ("top", "0px"), ("width", "40px"), ("height", "40px")].map(|(k, v)| (k.to_owned(), v.to_owned())));
+        let attributes = BTreeMap::from([("src".to_owned(), format!("http://{addr}/red.png"))]);
+        let order = ed.doc.next_order(Some(&frame));
+        let node = Node::Element(sheet_model::ElementNode { id: sheet_model::new_id("element"), parent_id: Some(frame.clone()), order, namespace: sheet_model::Namespace::Html, tag: "img".into(), attributes, styles });
+        ed.transact(&db, Transaction::new("Insert image", vec![Operation::NodeInsert { node }]));
+
+        crate::panels::draw_export_preview(&mut ed, Some(frame.clone()));
+        let Some(first) = ed.export_preview.as_ref().filter(|p| p.awaiting).and_then(|p| p.pixels.to_rgba()) else { panic!("a preview drawn while the image loads") };
+        let _ = release.send(());
+        let start = std::time::Instant::now();
+        while !ed.images_arrived() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the image never arrived");
+            std::thread::yield_now();
+        }
+        ed.refresh_awaiting_previews(&db);
+        let Some(preview) = ed.export_preview.as_ref() else { panic!("preview kept") };
+        assert!(!preview.awaiting, "nothing left to wait for");
+        assert_ne!(preview.pixels.to_rgba(), Some(first), "the image is drawn in");
+    }
 }

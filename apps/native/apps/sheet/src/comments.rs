@@ -71,6 +71,8 @@ struct Comparison {
     main_revision: i64,
     draft_revision: i64,
     conflicted: bool,
+    /// Drawn while a remote image it shows was still loading; drawn again when one arrives.
+    awaiting: bool,
 }
 
 impl ReviewUi {
@@ -489,6 +491,17 @@ impl Editor {
         self.refresh_comments(db);
     }
 
+    /// After an image arrives: redraws a comparison or canvas preview drawn without it.
+    /// Nothing to do (one check each) unless one was drawn while images were loading.
+    pub fn refresh_awaiting_previews(&mut self, db: &Db) {
+        if let Some((thread, branch)) = self.comment_ui.comparison.as_ref().filter(|c| c.awaiting).map(|c| (c.thread.clone(), c.branch.clone()))
+            && let Err(error) = self.compare_comment_fix(db, &thread, &branch)
+        {
+            self.status = Some(error);
+        }
+        crate::panels::refresh_awaiting_export_preview(self);
+    }
+
     fn compare_comment_fix(&mut self, db: &Db, id: &str, branch: &str) -> Result<(), String> {
         let c = db.comment(&self.design.id, id).map_err(|e| e.to_string())?;
         if !matches!(&c.status, Status::Proposed { branch_id, .. } if branch_id == branch) {
@@ -509,8 +522,10 @@ impl Editor {
         };
         // Stored images decode now; a remote one not loaded yet is left out, not waited for.
         let images = self.images.preview();
-        let [before, after_crop] = review_crops(&main.document, &after, &c.anchor, &images)
-            .ok_or_else(|| "This comment has no area to preview.".to_owned())?;
+        let ((crops, crops_await), crops_fail) = sheet_render::Images::failing(|| {
+            sheet_render::Images::awaiting(|| review_crops(&main.document, &after, &c.anchor, &images))
+        });
+        let [before, after_crop] = crops.ok_or_else(|| "This comment has no area to preview.".to_owned())?;
         let capture = |doc, crop: ReviewCrop| {
             let cap = sheet_render::capture::capture_region(
                 Rc::new(doc),
@@ -532,14 +547,15 @@ impl Editor {
         let (((before, after), awaiting), failed) = sheet_render::Images::failing(|| {
             sheet_render::Images::awaiting(|| (capture(main.document, before), capture(after, after_crop)))
         });
-        if awaiting || failed {
-            let why = if failed { "could not load" } else { "are still loading" };
-            self.status = Some(format!("Some images in this comparison {why}. Compare again to include them."));
+        // Images still loading redraw it when they arrive (`refresh_awaiting_previews`).
+        if failed || crops_fail {
+            self.status = Some("Some images in this comparison could not load. Compare again once they can.".into());
         }
         self.comment_ui.comparison = Some(Comparison {
             thread: id.into(),
             branch: branch.into(),
             conflicted,
+            awaiting: awaiting || crops_await,
             before: before?,
             after: after?,
             main_revision: main.summary.revision,
