@@ -52,7 +52,7 @@ pub fn svg(doc: Arc<Document>, opts: &CaptureOptions<'_>) -> Result<VectorExport
         None => top_boxes(&scene),
     };
     let _ = write!(out.body, r#"<g transform="translate({} {})">"#, num(-rx), num(-ry));
-    for i in in_paint_order(&scene.layout, &scene.styled, &roots) {
+    for &i in in_paint_order(&scene.layout, &scene.styled, &roots).iter() {
         out.boxed(i);
     }
     out.body.push_str("</g>");
@@ -199,7 +199,7 @@ impl Writer<'_> {
         if !b.anonymous && let Some(id) = node.node_id() {
             self.content(id, &b.content, s, [x, y, w, h], radii);
         }
-        for c in in_paint_order(&scene.layout, &scene.styled, &b.children) {
+        for &c in in_paint_order(&scene.layout, &scene.styled, &b.children).iter() {
             self.boxed(c);
         }
         if clip.is_some() {

@@ -1,5 +1,7 @@
 //! Laid-out boxes → Rune elements: the design drawn the way a browser draws its HTML and CSS.
 
+use std::borrow::Cow;
+
 use rune::{Align, Color, El, LineCap, Shadow, Shape, el, rich};
 use sheet_css::cascade::StyledTree;
 use sheet_css::color::{ColorValue, parse_color};
@@ -532,9 +534,8 @@ fn text_el(run: &TextRun, w: f32, h: f32, tint: Option<Color>) -> El {
 }
 
 /// Paint order among siblings: in-flow boxes, then positioned ones by `z-index`.
-pub fn in_paint_order(layout: &Layout, styled: &StyledTree, kids: &[usize]) -> Vec<usize> {
-    let mut out = kids.to_vec();
-    out.sort_by_key(|&i| {
+pub fn in_paint_order<'a>(layout: &Layout, styled: &StyledTree, kids: &'a [usize]) -> Cow<'a, [usize]> {
+    let layer = |&i: &usize| {
         let b = &layout.boxes[i];
         let style = &styled.nodes[b.styled].style;
         if b.anonymous || style.position == Position::Static {
@@ -542,11 +543,34 @@ pub fn in_paint_order(layout: &Layout, styled: &StyledTree, kids: &[usize]) -> V
         } else {
             style.z_index.map_or(1, |z| if z < 0 { -1 } else { i64::from(z) + 1 })
         }
-    });
-    out
+    };
+    // Hit testing takes this path for every pointer move. Most sibling lists
+    // are already in paint order, especially text runs and in-flow children.
+    if kids.len() < 2 || kids.iter().map(layer).is_sorted() {
+        return Cow::Borrowed(kids);
+    }
+    let mut sorted = kids.to_vec();
+    sorted.sort_by_key(layer);
+    Cow::Owned(sorted)
 }
 
 impl Paint<'_> {
+    /// Only a clipped, undecorated root has a known conservative paint bound.
+    /// A child of an overflow-visible box can be arbitrarily far outside it.
+    pub fn clipped_outside(&self, i: usize, [left, top, right, bottom]: [f32; 4]) -> bool {
+        let b = &self.layout.boxes[i];
+        let [x, y, w, h] = b.rect;
+        if !(x + w.max(0.0) < left || y + h.max(0.0) < top || x > right || y > bottom) {
+            return false;
+        }
+        let node = &self.styled.nodes[b.styled];
+        let s = &node.style;
+        !b.anonymous && !matches!(b.content, Content::Text(_))
+            && (s.overflow_x != sheet_css::style::Overflow::Visible || s.overflow_y != sheet_css::style::Overflow::Visible)
+            && s.transforms.is_empty() && s.shadows.is_empty() && s.filter_blur == 0.0 && s.backdrop_blur == 0.0
+            && node.node_id().and_then(|id| self.doc.nodes.get(id)).and_then(sheet_model::frames::DeviceFrame::of).is_none()
+    }
+
     pub fn boxed(&self, i: usize, parent: [f32; 2], live: &dyn Fn(&str) -> Option<El>) -> Option<El> {
         self.boxed_with(i, parent, live, &|_, _, _, content| content)
     }
@@ -661,7 +685,7 @@ impl Paint<'_> {
             }
             _ => {}
         }
-        for c in in_paint_order(self.layout, self.styled, &b.children) {
+        for &c in in_paint_order(self.layout, self.styled, &b.children).iter() {
             if let Some(child) = self.boxed_with(c, [x, y], live, wrap) {
                 e = e.child(child);
             }
@@ -683,7 +707,7 @@ impl Paint<'_> {
 
     /// The page's top-level boxes in paint order, for drawing each one on its own (and
     /// rebuilding only the ones that changed).
-    pub fn roots(&self) -> Vec<usize> {
+    pub fn roots(&self) -> Cow<'_, [usize]> {
         self.layout.boxes.first().map(|root| in_paint_order(self.layout, self.styled, &root.children)).unwrap_or_default()
     }
 
@@ -694,7 +718,7 @@ impl Paint<'_> {
         if let Some(bg) = background {
             world = world.fill(bg);
         }
-        for c in in_paint_order(self.layout, self.styled, &root.children) {
+        for &c in in_paint_order(self.layout, self.styled, &root.children).iter() {
             if let Some(child) = self.boxed(c, [0.0, 0.0], live) {
                 world = world.child(child);
             }

@@ -153,6 +153,8 @@ pub struct Editor {
     pub drag_live: Live<[f32; 2]>,
     pub drag_screen: Live<[f32; 2]>,
     pub viewport: [f32; 4],
+    /// Page-space edges covered by the retained canvas, or None if it includes every root.
+    pub paint_bounds: std::cell::Cell<Option<[f32; 4]>>,
     pub fitted: bool,
     pub collapsed: HashSet<NodeId>,
     pub fields: Vec<PropField>,
@@ -735,6 +737,7 @@ impl Editor {
             drag_live: Live::new([0.0, 0.0]),
             drag_screen: Live::new([0.0, 0.0]),
             viewport: [0.0, 0.0, 0.0, 0.0],
+            paint_bounds: std::cell::Cell::new(None),
             fitted: false,
             collapsed: HashSet::new(),
             fields: Vec::new(),
@@ -848,14 +851,7 @@ impl Editor {
         /// Device pixels the moving shaders may draw per frame, together.
         const MOVING_BUDGET: f32 = 2.5e6;
         let zoom_scale = (2.0 * self.zoom).log2().ceil().exp2().clamp(0.25, 2.0);
-        let [_, _, vw, vh] = self.viewport;
-        let view = (vw > 0.0 && vh > 0.0).then(|| {
-            let [x0, y0] = self.to_page([0.0, 0.0]);
-            let [x1, y1] = self.to_page([vw, vh]);
-            // A quarter screen of margin, so a box starts moving before it scrolls in.
-            let (mx, my) = ((x1 - x0) * 0.25, (y1 - y0) * 0.25);
-            [x0 - mx, y0 - my, x1 + mx, y1 + my]
-        });
+        let view = self.padded_view();
         // The shader boxes change only with the layout; the camera moves far more often.
         if self.shader_boxes.0 != self.version {
             let mut boxes = Vec::new();
@@ -1514,6 +1510,26 @@ impl Editor {
         [(p[0] - self.pan[0]) / self.zoom, (p[1] - self.pan[1]) / self.zoom]
     }
 
+    /// Page-space edges with a quarter screen of overscan on each side.
+    pub fn padded_view(&self) -> Option<[f32; 4]> {
+        let [_, _, w, h] = self.viewport;
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        let [left, top] = self.to_page([-0.25 * w, -0.25 * h]);
+        let [right, bottom] = self.to_page([1.25 * w, 1.25 * h]);
+        Some([left, top, right, bottom])
+    }
+
+    /// A live offset alone is enough until a previously omitted frame could become visible.
+    pub fn pan_is_covered(&self) -> bool {
+        self.paint_bounds.get().is_none_or(|[left, top, right, bottom]| {
+            let [x, y] = self.to_page([0.0, 0.0]);
+            let [r, b] = self.to_page([self.viewport[2], self.viewport[3]]);
+            x >= left && y >= top && r <= right && b <= bottom
+        })
+    }
+
     /// Zooms by `factor` keeping canvas point `about` still.
     pub fn zoom_about(&mut self, about: [f32; 2], factor: f32) {
         let before = self.to_page(about);
@@ -1588,7 +1604,7 @@ impl Editor {
             if clips && !inside {
                 return None;
             }
-            sheet_render::paint::in_paint_order(l, st, &b.children).into_iter().rev()
+            sheet_render::paint::in_paint_order(l, st, &b.children).iter().rev().copied()
                 .find_map(|child| walk(l, st, child, p, preview))
                 .or_else(|| (inside && !b.anonymous && i != 0).then_some(i))
         }
