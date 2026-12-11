@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Capture to Sheet",
+  "version": "1.0.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmNXvABYMZ7zyo5851zsycFAfdAsqPejuI3geXG7hTBgAmtbXWOsbg/BDEBipF/a3HaYVyomHNB+ABwVi9maNKgbA9mHwIWdQ88ifDPqZU34/U8ayials/R98qZn2jfn3hk5JKZYHd/ag+C+bAh12sp7fkvkY1gn5cha/zMMjRqJwntRk/nzcuA5y308vR2SD1EmCNWE6kMa5/qUASJEGgR58W7vEbvFGtLgYxO4HjN1qh1Xx7se4hBHXUCdZawJ8NrVjTV23lB1jtZDUG/w1R/J9crDZh2WCaGz7RRfFVLDJIsEQWoEht3hkHG3UV2MdVcMMBhZfLp37rkQXPyBlsQIDAQAB",
+  "permissions": [
+    "activeTab",
+    "scripting"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "action": {
+    "default_popup": "popup.html"
+  }
+}

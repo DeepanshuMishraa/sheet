@@ -6,6 +6,7 @@
 
 pub mod canvas_tools;
 mod comment_tools;
+mod capture;
 pub mod handoff;
 pub mod play;
 pub mod presence;
@@ -28,7 +29,7 @@ const TOOLS_JSON: &str = include_str!("tools.json");
 const MAX_BODY: usize = 8 * 1024 * 1024;
 const WORKERS: usize = 16;
 
-pub const INSTRUCTIONS: &str = "Several agents can work in Sheet at once; Sheet knows which one you are from your MCP session.\n\nWhen another agent is in your design, each tool result for it ends with a note naming the agent and the node ids it is touching. Never edit, move, delete, restyle or undo those nodes. If your task needs them or could conflict, stop and ask the user how to split the work. Expect stale revisions near other agents: re-read, rebase your edit, retry once.\n\nEvery design has theme tokens. When you create or restyle a design, first define its variables with setVariables (colors, spacing, radii, font families and weights), then style with var(--name) instead of raw values; the person edits them in the Variables panel. Read existing ones with listVariables and reuse them.\n\nWhen the request says this, here or the selected, call getSelection first to see what the person has open.\n\nBuild with writeHtml: HTML plus <style> becomes editable layers and rules in one step; write a screen one section per call. Reuse components (listComponents): write them as tags like <PricingCard plan=\"pro\">children</PricingCard>. Fix copy with setText; check structure with getTreeSummary and styles with getComputedStyles. exportCode turns a frame into React (tsx or jsx, inline styles or Tailwind).\n\nFor a mobile request, call createFrame with preset \"iPhone 18 Pro\" once per screen. It creates a 402 × 874 logical screen with a native editor preview. Omit left/top for automatic spacing and pass that screen's returned frameId as parentId for all of its layers. Use device.safeArea for controls (62px top, 34px bottom on the default screen), and rootId = frameId for a design-only screenshot or raster export.\n\nFor icons use insertIcon (library) or insertSvg (your own SVG markup).\n\nKeep reads small: getTreeSummary for structure, getWebDocument with rootId for one frame, getWebHTML for markup, exportDesign with path to save files.\n\nFor a requested comment review, use listComments or waitForComments, claimComment, and getCommentContext. Make fixes on a branch and call proposeFix with all the related comment IDs. The reviewer can apply the proposal in Sheet. If the thread has allowDirectFix set, you may edit Main and give resolveComment the transaction IDs.\n\nWhen the task in a design is done, call finishWork { designId } once.";
+pub const INSTRUCTIONS: &str = "Several agents can work in Sheet at once; Sheet knows which one you are from your MCP session.\n\nWhen another agent is in your design, each tool result for it ends with a note naming the agent and the node ids it is touching. Never edit, move, delete, restyle or undo those nodes. If your task needs them or could conflict, stop and ask the user how to split the work. Expect stale revisions near other agents: re-read, rebase your edit, retry once.\n\nEvery design has theme tokens. When you create or restyle a design, first define its variables with setVariables (colors, spacing, radii, font families and weights), then style with var(--name) instead of raw values; the person edits them in the Variables panel. Read existing ones with listVariables and reuse them.\n\nWhen the request says this, here or the selected, call getSelection first to see what the person has open.\n\nFor an exact copy of a website, use captureWebsite with its URL to import real browser layers. Check the result with getWebScreenshot.\n\nBuild with writeHtml: HTML plus <style> becomes editable layers and rules in one step; write a screen one section per call. Reuse components (listComponents): write them as tags like <PricingCard plan=\"pro\">children</PricingCard>. Fix copy with setText; check structure with getTreeSummary and styles with getComputedStyles. exportCode turns a frame into React (tsx or jsx, inline styles or Tailwind).\n\nFor a mobile request, call createFrame with preset \"iPhone 18 Pro\" once per screen. It creates a 402 × 874 logical screen with a native editor preview. Omit left/top for automatic spacing and pass that screen's returned frameId as parentId for all of its layers. Use device.safeArea for controls (62px top, 34px bottom on the default screen), and rootId = frameId for a design-only screenshot or raster export.\n\nFor icons use insertIcon (library) or insertSvg (your own SVG markup).\n\nKeep reads small: getTreeSummary for structure, getWebDocument with rootId for one frame, getWebHTML for markup, exportDesign with path to save files.\n\nFor a requested comment review, use listComments or waitForComments, claimComment, and getCommentContext. Make fixes on a branch and call proposeFix with all the related comment IDs. The reviewer can apply the proposal in Sheet. If the thread has allowDirectFix set, you may edit Main and give resolveComment the transaction IDs.\n\nWhen the task in a design is done, call finishWork { designId } once.";
 
 #[derive(Debug)]
 pub enum ServeError {
@@ -151,6 +152,22 @@ fn foreign_origin(request: &Request) -> bool {
 fn handle(shared: &Shared, db: &Db, bound: SocketAddr, mut request: Request) {
     let url = request.url().to_owned();
     let path = url.split('?').next().unwrap_or("");
+    if path == "/api/capture" && request.method() == &Method::Post {
+        if !request.headers().iter().any(|h| h.field.equiv("Origin") && h.value.as_str() == capture::ORIGIN) {
+            respond(request, 403, json!({"error":"Use the Sheet Chrome extension."}).to_string(), vec![]);
+            return;
+        }
+        let mut body = Vec::new();
+        if request.as_reader().take(capture::LIMIT as u64 + 1).read_to_end(&mut body).is_err() || body.len() > capture::LIMIT {
+            respond(request, 413, json!({"error":"Capture exceeds 32 MiB. Try a smaller window."}).to_string(), vec![]);
+            return;
+        }
+        match capture::extension(db, &body) {
+            Ok(saved) => respond(request, 200, saved.to_string(), vec![]),
+            Err(error) => respond(request, 400, json!({"error":error.0}).to_string(), vec![]),
+        }
+        return;
+    }
     if foreign_origin(&request) {
         respond(request, 403, json!({ "error": "Requests from web pages on other origins are refused." }).to_string(), Vec::new());
         return;

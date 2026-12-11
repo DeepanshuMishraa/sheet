@@ -1,0 +1,304 @@
+//! Browser geometry is untrusted. Accept a flat, parent-first list of paint boxes,
+//! never markup, source URLs, selectors, page-supplied ids or model operations.
+mod chrome;
+use crate::tools::{Out, ToolError, load, opt_str, str_arg};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sheet_db::{Applied, Db, ImportAsset};
+use sheet_model::{
+    ElementNode, NAME_ATTRIBUTE, Namespace, Node, Operation, TextNode, Transaction,
+    frames::{FrameSpec, frame_node},
+    new_id,
+};
+use std::collections::BTreeMap;
+
+pub(super) const ORIGIN: &str = "chrome-extension://ajploeopenkcmndaloiimakhbmdcbceg";
+pub(super) const LIMIT: usize = 32 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct Snapshot {
+    name: String,
+    width: u32,
+    height: u32,
+    layers: Vec<Layer>,
+    png: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Layer {
+    parent: Option<usize>,
+    name: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    styles: BTreeMap<String, String>,
+    text: Option<String>,
+    raster: bool,
+}
+
+fn safe_style(key: &str, value: &str) -> bool {
+    let allowed = matches!(
+        key,
+        "background-color"
+            | "background-image"
+            | "opacity"
+            | "overflow"
+            | "box-shadow"
+            | "z-index"
+            | "font-family"
+            | "font-weight"
+            | "font-style"
+            | "font-size"
+            | "letter-spacing"
+            | "color"
+            | "text-align"
+            | "text-transform"
+            | "text-decoration-line"
+            | "text-shadow"
+            | "line-height"
+            | "white-space"
+    ) || ["top", "right", "bottom", "left"].iter().any(|side| {
+        key.strip_prefix("border-")
+            .and_then(|k| k.strip_prefix(side))
+            .is_some_and(|v| {
+                matches!(
+                    v,
+                    "-width" | "-color" | "-style" | "-left-radius" | "-right-radius"
+                )
+            })
+    });
+    allowed
+        && value.len() <= 2048
+        && !value.contains([';', '{', '}', '<', '>', '\\', '@'])
+        && !value.contains("/*")
+        && !value.to_ascii_lowercase().contains("url")
+        && (key != "background-image"
+            || value.starts_with("linear-gradient(")
+                && !value.contains('"')
+                && !value.contains('\''))
+}
+
+impl Snapshot {
+    fn validate(&self) -> Result<(), ToolError> {
+        if self.name.len() > 1024
+            || self.width == 0
+            || self.height == 0
+            || self.width.saturating_mul(self.height) > 16_000_000
+            || !(1..=6000).contains(&self.layers.len())
+        {
+            return Err("Empty or oversized capture. Try a smaller page.".into());
+        }
+        let mut depths = Vec::new();
+        for l in &self.layers {
+            let depth = match l.parent {
+                None => 1,
+                Some(p)
+                    if p < depths.len()
+                        && self.layers[p].text.is_none()
+                        && !self.layers[p].raster =>
+                {
+                    depths[p] + 1
+                }
+                _ => return Err("Invalid capture parent.".into()),
+            };
+            if depth > 104
+                || l.name.len() > 1024
+                || l.text.as_ref().is_some_and(|s| s.len() > 65536 || l.raster)
+                || l.width <= 0.
+                || l.height <= 0.
+                || [l.x, l.y, l.width, l.height]
+                    .iter()
+                    .any(|v| !v.is_finite() || v.abs() > 1e6)
+            {
+                return Err("Invalid browser layer size or depth.".into());
+            }
+            depths.push(depth);
+        }
+        Ok(())
+    }
+
+    // Decode once. Clip media to the screenshot before allocating crops, including at Retina scale.
+    fn images(&self) -> Result<BTreeMap<usize, Vec<u8>>, ToolError> {
+        use image::{ImageFormat, ImageReader};
+        use std::io::Cursor;
+        let mut images = BTreeMap::new();
+        if !self.layers.iter().any(|l| l.raster) {
+            return Ok(images);
+        }
+        let bytes = self
+            .png
+            .as_deref()
+            .and_then(sheet_db::b64::decode)
+            .ok_or("Missing capture pixels.")?;
+        let reader = || ImageReader::with_format(Cursor::new(&bytes), ImageFormat::Png);
+        let (w, h) = reader().into_dimensions()?;
+        if w.saturating_mul(h) > 32_000_000 {
+            return Err("Screenshot exceeds 32 megapixels.".into());
+        }
+        let image = reader().decode()?;
+        let mut remaining = 48_000_000u32;
+        for (i, l) in self.layers.iter().enumerate().filter(|(_, l)| l.raster) {
+            let x = |v: f64| {
+                (v * w as f64 / self.width as f64)
+                    .round()
+                    .clamp(0., w as f64) as u32
+            };
+            let y = |v: f64| {
+                (v * h as f64 / self.height as f64)
+                    .round()
+                    .clamp(0., h as f64) as u32
+            };
+            let (left, top) = (x(l.x), y(l.y));
+            let (cw, ch) = (x(l.x + l.width) - left, y(l.y + l.height) - top);
+            if cw == 0 || ch == 0 {
+                continue;
+            }
+            remaining = remaining
+                .checked_sub(cw * ch)
+                .ok_or("Too many overlapping images. Try a smaller capture.")?;
+            let mut png = Cursor::new(Vec::new());
+            image
+                .crop_imm(left, top, cw, ch)
+                .write_to(&mut png, ImageFormat::Png)?;
+            images.insert(i, png.into_inner());
+        }
+        Ok(images)
+    }
+
+    fn import(self, db: &Db, target: Option<&str>, draft: Option<&str>, page: Option<&str>) -> Out {
+        self.validate()?;
+        let images = self.images()?;
+        let assets: BTreeMap<_, _> = images
+            .iter()
+            .map(|(&i, b)| {
+                (
+                    i,
+                    ImportAsset::new(self.layers[i].name.clone(), "image/png", b),
+                )
+            })
+            .collect();
+        let design = match target {
+            Some(id) => id.to_owned(),
+            None => db.create(&self.name)?.id,
+        };
+        let (doc, rev) = load(db, &design, draft)?;
+        if page.is_some_and(|id| !doc.is_page_node(id)) {
+            return Err("Choose an existing page with listPages.".into());
+        }
+        let (left, top) = doc.free_frame_spot(page);
+        let frame = frame_node(FrameSpec {
+            parent: page.map(String::from),
+            order: doc.next_order(page),
+            name: &self.name,
+            width: self.width.into(),
+            height: self.height.into(),
+            left,
+            top,
+        });
+        let frame_id = frame.id().to_owned();
+        let mut ops = vec![Operation::NodeInsert { node: frame }];
+        let mut origins: Vec<(String, f64, f64)> = Vec::new();
+        let mut texts = 0;
+        for (i, l) in self.layers.into_iter().enumerate() {
+            let (parent, px, py) = l
+                .parent
+                .map(|p| origins[p].clone())
+                .unwrap_or_else(|| (frame_id.clone(), 0., 0.));
+            let id = new_id("element");
+            let mut styles: BTreeMap<_, _> = l
+                .styles
+                .into_iter()
+                .filter(|(k, v)| safe_style(k, v))
+                .collect();
+            let border = |side: &str| {
+                styles
+                    .get(side)
+                    .and_then(|v| v.strip_suffix("px")?.parse::<f64>().ok())
+                    .unwrap_or(0.)
+            };
+            origins.push((
+                id.clone(),
+                l.x + border("border-left-width"),
+                l.y + border("border-top-width"),
+            ));
+            let mut attributes = BTreeMap::from([(NAME_ATTRIBUTE.into(), l.name)]);
+            let (x, y, w, h) = if l.raster {
+                let Some(asset) = assets.get(&i) else {
+                    continue;
+                };
+                attributes.insert("src".into(), format!("/api/asset/{}", asset.id()));
+                let (x, y) = (l.x.max(0.), l.y.max(0.));
+                (
+                    x,
+                    y,
+                    (l.x + l.width).min(self.width.into()) - x,
+                    (l.y + l.height).min(self.height.into()) - y,
+                )
+            } else {
+                (l.x, l.y, l.width, l.height)
+            };
+            for (key, v) in [
+                ("left", x - px),
+                ("top", y - py),
+                ("width", w),
+                ("height", h),
+            ] {
+                styles.insert(key.into(), format!("{v}px"));
+            }
+            // Sheet may substitute a wider local font. Keep the measured anchor
+            // and let each line grow to its intrinsic width instead of ellipsizing.
+            if l.text.is_some() && !styles.contains_key("text-align") {
+                styles.insert("min-width".into(), format!("{w}px"));
+                styles.insert("width".into(), "max-content".into());
+            }
+            styles.insert("position".into(), "absolute".into());
+            styles.insert("box-sizing".into(), "border-box".into());
+            styles.insert("display".into(), "block".into());
+            let node = Node::Element(ElementNode {
+                id: id.clone(),
+                parent_id: Some(parent),
+                order: (i + 1) as f64 * 1024.,
+                namespace: Namespace::Html,
+                tag: if l.raster { "img" } else { "div" }.into(),
+                attributes,
+                styles,
+            });
+            ops.push(Operation::NodeInsert { node });
+            if let Some(text) = l.text {
+                texts += 1;
+                ops.push(Operation::NodeInsert {
+                    node: Node::Text(TextNode {
+                        id: new_id("text"),
+                        parent_id: Some(id),
+                        order: 1024.,
+                        text,
+                    }),
+                });
+            }
+        }
+        let layers = ops.len() - texts - 1;
+        let assets: Vec<_> = assets.into_values().collect();
+        let tx = Transaction::new("Capture website", ops);
+        let Applied::Applied { revision, .. } =
+            db.apply_import(&design, draft, rev, &tx, &assets)?
+        else {
+            return Err("Design changed during capture. Retry the import.".into());
+        };
+        Ok(
+            json!({"designId":design,"revision":revision,"frameId":frame_id,"name":self.name,"width":self.width,"height":self.height,
+            "layers":layers,"images":images.len(),"textRuns":texts}),
+        )
+    }
+}
+
+pub(super) fn extension(db: &Db, body: &[u8]) -> Out {
+    serde_json::from_slice::<Snapshot>(body)?.import(db, None, None, None)
+}
+
+pub(super) fn capture(db: &Db, args: &Value) -> Out {
+    let design = str_arg(args, "designId")?;
+    let draft = opt_str(args, "draftId");
+    load(db, design, draft)?;
+    chrome::capture(args)?.import(db, Some(design), draft, opt_str(args, "pageId"))
+}

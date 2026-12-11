@@ -28,6 +28,9 @@ your designs locally in SQLite and runs without a Sheet account.
   Layers are editable web elements, with flexbox and grid for layout.
 - **Pick up an existing design.** Bring in Figma layers or `.fig` files, or turn
   HTML into editable layers.
+- **Capture a website.** Use [Capture to Sheet](./extensions/browser-capture/README.md)
+  in Chrome or ask an agent to run `captureWebsite` with a URL. Edit text,
+  boxes and images in the resulting frame.
 - **Try the flow.** Use Play to test navigation between frames, hover states, and
   animations on the canvas or in a live browser preview.
 - **Review changes on the canvas.** Pin feedback to a layer, assign it to an agent,

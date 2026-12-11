@@ -623,6 +623,7 @@ impl Ctx<'_> {
                     }).collect::<Vec<_>>() }))
                     .collect(),
             )),
+            "captureWebsite" => crate::capture::capture(db, args),
             "createFrame" => {
                 let design = str_arg(args, "designId")?;
                 let draft = opt_str(args, "draftId");

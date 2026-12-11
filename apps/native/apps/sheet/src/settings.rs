@@ -34,6 +34,8 @@ pub enum UpdateState {
 
 pub struct Settings {
     pub section: Section,
+    #[cfg(debug_assertions)]
+    extension_setup: Option<String>,
     /// One line per agent or skill folder after the last action.
     pub messages: Vec<String>,
     pub update: Arc<Mutex<UpdateState>>,
@@ -59,7 +61,7 @@ impl Settings {
                 *s = Some(found);
             }
         });
-        Settings { section: Section::Appearance, messages: Vec::new(), update: Arc::new(Mutex::new(UpdateState::Idle)), connected, scale_draft: None, seen: (None, UpdateState::Idle) }
+        Settings { #[cfg(debug_assertions)] extension_setup: None, section: Section::Appearance, messages: Vec::new(), update: Arc::new(Mutex::new(UpdateState::Idle)), connected, scale_draft: None, seen: (None, UpdateState::Idle) }
     }
 
     /// Whether a thread is still working (the agent check or an update check).
@@ -323,6 +325,47 @@ fn interface_size(t: &Theme, app: &App) -> El {
     row().w(260.0).gap(6.0).items_end().child(el().grow(1.0).min_w(0.0).child(slider)).child(reset)
 }
 
+#[cfg(debug_assertions)]
+fn unpack_extension(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    macro_rules! bundle {
+        ($($file:literal),*) => {
+            $(std::fs::write(dir.join($file), include_bytes!(concat!("../../../../../extensions/browser-capture/", $file)))?;)*
+        };
+    }
+    bundle!("manifest.json", "capture.js", "popup.html", "popup.js");
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+fn show_extension(app: &mut App) {
+    let Some(settings) = app.settings.as_mut() else { return };
+    let dir = prefs_path().with_file_name("Sheet Capture");
+    if let Err(error) = unpack_extension(&dir) {
+        settings.extension_setup = Some(format!("Could not unpack the extension ({error}). Check the Sheet data folder."));
+        return;
+    }
+    let reveal = if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "explorer" } else { "xdg-open" };
+    let _ = std::process::Command::new(reveal).arg(&dir).spawn();
+    settings.extension_setup = Some(format!("Open chrome://extensions, turn on Developer mode and choose Load unpacked. Select {}.", dir.display()));
+}
+
+fn chrome_extension(t: &Theme, _app: &App) -> El {
+    static STORE: rune::Icon = rune::Icon::svg("chrome-web-store", include_str!("../icons/chrome-web-store.svg"));
+    #[cfg(debug_assertions)]
+    let control = secondary(t, "settings/chrome", "Load unpacked…").on_press(show_extension);
+    #[cfg(not(debug_assertions))]
+    let control = label("Coming soon", ty::SM, t.muted_fg);
+    let info = col().grow(1.0).min_w(0.0).gap(2.0)
+        .child(label("Chrome extension", ty::MEDIUM, t.ink))
+        .child(label("Capture the visible part of a website as editable layers in a new design.", ty::XS, t.muted_fg).wrap().w_full());
+    #[cfg(debug_assertions)]
+    let info = info.children(_app.settings.as_ref().and_then(|s| s.extension_setup.as_ref())
+        .map(|hint| label(hint.clone(), ty::XS, t.muted_fg).wrap().w_full()));
+    row().w_full().min_h(52.0).px(14.0).py(10.0).gap(12.0).items_center()
+        .child(rune::icon(&STORE, 26.0)).child(info).child(control)
+}
+
 fn general(t: &Theme, app: &App) -> El {
     let chosen = match app.prefs.theme {
         ThemeChoice::System => "system",
@@ -372,10 +415,10 @@ fn general(t: &Theme, app: &App) -> El {
             crate::widgets::switch(t, "settings/liquid-glass", liquid, |s: &mut App, on| s.set_prefs(|p| p.liquid_glass = on))));
     }
     let shared = crate::widgets::switch(t, "settings/global-assets", app.prefs.global_assets, |s: &mut App, on| s.set_prefs(|p| p.global_assets = on));
-    let library = group(t, vec![setting(t, "Shared assets", "Show every design's uploads in each design's Assets tab. Off keeps them with the design they were added to.", shared)]);
+    let library = group(t, vec![setting(t, "Shared assets", "Show every design's uploads in each design's Assets tab. Off keeps them with the design they were added to.", shared), chrome_extension(t, app)]);
     col().w_full().gap(20.0)
         .child(col().w_full().child(heading(t, "General", "How Sheet looks.")).child(group(t, rows)))
-        .child(col().w_full().child(heading(t, "Assets", "Where uploads show up.")).child(library))
+        .child(col().w_full().child(heading(t, "Assets", "Manage uploads and browser captures.")).child(library))
 }
 
 fn agents(t: &Theme, app: &App) -> El {
@@ -527,6 +570,19 @@ pub fn view(t: &Theme, app: &App, s: &Settings) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn unpacked_extension_has_a_complete_popup() {
+        let dir = std::env::temp_dir().join(sheet_model::new_id("sheet-capture"));
+        unpack_extension(&dir).expect("unpack");
+        let manifest: Value = serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).expect("manifest")).expect("json");
+        let popup = std::fs::read_to_string(dir.join(manifest["action"]["default_popup"].as_str().expect("popup"))).expect("html");
+        for script in ["capture.js", "popup.js"] {
+            assert!(popup.contains(script) && dir.join(script).is_file());
+        }
+        std::fs::remove_dir_all(dir).expect("clean test folder");
+    }
 
     #[test]
     fn shortcuts_expose_actions_and_key_bindings_as_pairs() {

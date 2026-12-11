@@ -1,6 +1,6 @@
 # Sheet MCP tools
 
-The table lists argument names for all 61 tools. The callable server’s
+The table lists argument names for the available tools. The callable server’s
 `tools/list` response gives exact JSON Schema, including types, defaults,
 enums, and bounds. Sheet’s installed skill also includes `mcp-tools.json`, a
 snapshot embedded directly from `apps/native/crates/sheet-server/src/tools.json`.
@@ -50,6 +50,7 @@ For payloads that the advertised schema describes as generic objects, read
 | `listPages` | `designId` | `draftId` |
 | `createPage` | `designId` | `draftId`, `name`, `width`, `height`, `background` |
 | `listFramePresets` | — | — |
+| `captureWebsite` | `designId`, `url` | `draftId`, `pageId`, `width`, `height`, `fullPage`, `waitMs` |
 | `createFrame` | `designId` | `draftId`, `preset`, `width`, `height`, `name`, `pageId`, `left`, `top` |
 | `listVersions` | `designId` | `draftId`, `limit` |
 | `commitVersion` | `designId`, `message` | `draftId` |

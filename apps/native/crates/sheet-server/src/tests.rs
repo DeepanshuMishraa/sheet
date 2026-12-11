@@ -849,3 +849,72 @@ fn play_browser_serves_a_read_only_scoped_frame_with_live_revision() {
 }
 
 mod benchmarks;
+
+#[test]
+fn browser_capture_accepts_only_the_extension_and_imports_typed_layers() {
+    let dir = tempfile::tempdir().expect("temp");
+    let path = dir.path().join("capture.db");
+    let addr = crate::spawn("127.0.0.1:0", path.clone(), crate::Presence::default()).expect("server");
+    let db = sheet_db::Db::open(&path).expect("database");
+    let send = |origin: &str, body: &Value| {
+        let body = body.to_string();
+        let mut s = TcpStream::connect(addr).expect("connection");
+        write!(s, "POST /api/capture HTTP/1.1\r\nHost: {addr}\r\nOrigin: {origin}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).expect("write");
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).expect("response");
+        let (head, body) = raw.split_once("\r\n\r\n").expect("HTTP");
+        (head.split_whitespace().nth(1).expect("code").to_owned(), serde_json::from_str::<Value>(body).expect("json"))
+    };
+    let mut capture = json!({"name":"Fixture","width":400,"height":200,"layers":[
+        {"name":"box","x":10,"y":20,"width":300,"height":120,"styles":{"border-left-width":"2px","background-image":"url(https://example.org)"},"raster":false},
+        {"name":"label","parent":0,"x":32,"y":45,"width":60,"height":18,"styles":{"color":"red","position":"fixed"},"text":"Hello","raster":false}
+    ]});
+    for origin in ["https://example.org", "null", "chrome-extension://other", "http://localhost"] {
+        assert_eq!(send(origin, &capture).0, "403");
+    }
+    capture["layers"][1]["parent"] = json!(1);
+    assert_eq!(send(crate::capture::ORIGIN, &capture).0, "400");
+    assert!(db.list(sheet_db::Listing::Active).expect("list").is_empty());
+    capture["layers"][1]["parent"] = json!(0);
+    let (status, result) = send(crate::capture::ORIGIN, &capture);
+    assert_eq!(status, "200", "{result}");
+    let doc = db.get(result["designId"].as_str().expect("id")).expect("design").document;
+    let html = doc.to_html();
+    assert!(!html.contains("example.org") && !html.contains("fixed"));
+    assert!(html.contains("Hello"));
+    let label = doc.nodes.keys().find(|id| doc.layer_name(id) == "label").expect("label");
+    let styles = &doc.element(label).expect("element").styles;
+    assert_eq!(styles["left"], "20px");
+    assert_eq!(styles["top"], "25px");
+    assert_eq!(styles["width"], "max-content");
+    assert_eq!(styles["min-width"], "60px");
+    assert_eq!(styles["color"], "red");
+}
+
+#[test]
+#[ignore = "requires Chrome or SHEET_CHROME"]
+fn chrome_captures_a_rendered_page_into_one_frame() {
+    let server = tiny_http::Server::http("127.0.0.1:0").expect("fixture");
+    let url = format!("http://{}/", server.server_addr());
+    let fixture = std::thread::spawn(move || {
+        let request = server.recv_timeout(std::time::Duration::from_secs(12)).expect("request").expect("navigation");
+        let html = r#"<title>Fixture</title><style>body{margin:0}main{background:#124578;height:1200px;color:white}footer{background:red}</style>
+            <main>Editable <b>heading</b><input value="private"><input type="submit" value="Search"><svg width="24" height="24"><circle cx="12" cy="12" r="10"/></svg></main>
+            <footer>Below fold</footer>"#;
+        let header = tiny_http::Header::from_bytes("Content-Type", "text/html").expect("header");
+        request.respond(tiny_http::Response::from_string(html).with_header(header)).expect("fixture");
+    });
+    let db = sheet_db::Db::in_memory().expect("database");
+    let design = db.create("Canvas").expect("design");
+    let args = json!({"designId":design.id,"url":url,"width":640,"height":480,"fullPage":true});
+    let result = crate::capture::capture(&db, &args).unwrap_or_else(|e| panic!("{}", e.0));
+    fixture.join().expect("fixture");
+    assert_eq!(result["images"], 1);
+    assert_eq!(result["textRuns"], 4);
+    assert_eq!(result["revision"], design.revision + 1);
+    let doc = db.get(&design.id).expect("design").document;
+    assert_eq!(doc.roots.len(), 1);
+    let html = doc.to_html();
+    assert!(html.contains("Editable") && html.contains("heading") && html.contains("Below fold") && html.contains("Search"));
+    assert!(html.contains("/api/asset/") && !html.contains("private"));
+}
