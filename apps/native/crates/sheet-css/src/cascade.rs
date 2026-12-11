@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
-use sheet_model::{Condition, Document, Index, Node, NodeId};
+use sheet_model::{Condition, Document, Node, NodeId};
 
 use crate::container::{Container, ContainerQuery, ContainerSizes};
 use crate::selector::{Element, Selector, Specificity, matches, parse_list};
@@ -419,30 +419,25 @@ pub struct DynamicState<'a> {
 
 impl StyledTree {
     pub fn build_live(doc: &Document, roots: &[NodeId], env: Env, sizes: &ContainerSizes, state: DynamicState<'_>) -> StyledTree {
-        Self::build_live_indexed(doc, &doc.index(), roots, env, sizes, state)
-    }
-
-    /// Reuse an index of this document across layout passes and frame previews.
-    pub fn build_live_indexed(doc: &Document, index: &Index, roots: &[NodeId], env: Env, sizes: &ContainerSizes, state: DynamicState<'_>) -> StyledTree {
-        Self::build_inner(doc, index, roots, env, sizes, state, None)
+        Self::build_inner(doc, roots, env, sizes, state, None)
     }
 
     pub fn live_declarations(doc: &Document, roots: &[NodeId], env: Env, sizes: &ContainerSizes, state: DynamicState<'_>, ids: &HashSet<NodeId>) -> HashMap<NodeId, BTreeMap<String, String>> {
         let mut declarations = HashMap::new();
-        Self::build_inner(doc, &doc.index(), roots, env, sizes, state, Some(("", ids, &mut declarations)));
+        Self::build_inner(doc, roots, env, sizes, state, Some(("", ids, &mut declarations)));
         declarations
     }
 
     /// Styles `roots` (one page's top-level nodes) under the document scope.
     /// No `@container` rule applies here; see [`StyledTree::build_in`].
     pub fn build(doc: &Document, roots: &[NodeId], env: Env) -> StyledTree {
-        Self::build_inner(doc, &doc.index(), roots, env, &ContainerSizes::new(), DynamicState::default(), None)
+        Self::build_inner(doc, roots, env, &ContainerSizes::new(), DynamicState::default(), None)
     }
 
     /// [`StyledTree::build`] with the containers measured by a layout of an earlier pass, so
     /// `@container` rules apply where their container's size matches.
     pub fn build_in(doc: &Document, roots: &[NodeId], env: Env, sizes: &ContainerSizes) -> StyledTree {
-        Self::build_inner(doc, &doc.index(), roots, env, sizes, DynamicState::default(), None)
+        Self::build_inner(doc, roots, env, sizes, DynamicState::default(), None)
     }
 
     /// CSS overrides for declarations that change when a subtree is reparented.
@@ -481,13 +476,8 @@ impl StyledTree {
     /// cascade order, shorthands expanded and `var()` resolved (what devtools calls computed,
     /// before units are resolved).
     pub fn matched_declarations(doc: &Document, page: &sheet_model::PageId, env: Env, ids: &HashSet<NodeId>, sizes: &ContainerSizes) -> HashMap<NodeId, BTreeMap<String, String>> {
-        Self::matched_declarations_indexed(doc, &doc.index(), page, env, ids, sizes)
-    }
-
-    /// The inspector and MCP already have this revision's ordered children.
-    pub fn matched_declarations_indexed(doc: &Document, index: &Index, page: &sheet_model::PageId, env: Env, ids: &HashSet<NodeId>, sizes: &ContainerSizes) -> HashMap<NodeId, BTreeMap<String, String>> {
         let mut declarations = HashMap::new();
-        Self::build_inner(doc, index, &doc.visible_roots(page), env, sizes, DynamicState::default(), Some(("", ids, &mut declarations)));
+        Self::build_inner(doc, &doc.visible_roots(page), env, sizes, DynamicState::default(), Some(("", ids, &mut declarations)));
         declarations
     }
 
@@ -498,9 +488,8 @@ impl StyledTree {
         let roots = doc.visible_roots(page);
         let mut rest = HashMap::new();
         let mut hovered = HashMap::new();
-        let index = doc.index();
-        let rest_tree = Self::build_inner(doc, &index, &roots, env, sizes, DynamicState::default(), Some(("", &ids, &mut rest)));
-        let hover_tree = Self::build_inner(doc, &index, &roots, env, sizes, DynamicState { hovered: Some(id), ..DynamicState::default() }, Some(("", &ids, &mut hovered)));
+        let rest_tree = Self::build_inner(doc, &roots, env, sizes, DynamicState::default(), Some(("", &ids, &mut rest)));
+        let hover_tree = Self::build_inner(doc, &roots, env, sizes, DynamicState { hovered: Some(id), ..DynamicState::default() }, Some(("", &ids, &mut hovered)));
         let colors = |tree: &StyledTree, mut values: BTreeMap<String, String>| {
             if let Some(&i) = tree.by_id.get(id) {
                 let (value, important) = values.get("color").map_or_else(|| (String::new(), false), |v| split_important(v));
@@ -516,13 +505,12 @@ impl StyledTree {
 
     fn subtree_declarations(doc: &Document, page: &sheet_model::PageId, env: Env, root: &str, ids: &HashSet<NodeId>, sizes: &ContainerSizes) -> HashMap<NodeId, BTreeMap<String, String>> {
         let mut declarations = HashMap::new();
-        Self::build_inner(doc, &doc.index(), &doc.visible_roots(page), env, sizes, DynamicState::default(), Some((root, ids, &mut declarations)));
+        Self::build_inner(doc, &doc.visible_roots(page), env, sizes, DynamicState::default(), Some((root, ids, &mut declarations)));
         declarations
     }
 
     fn build_inner(
         doc: &Document,
-        index: &Index,
         roots: &[NodeId],
         env: Env,
         sizes: &ContainerSizes,
@@ -531,6 +519,7 @@ impl StyledTree {
     ) -> StyledTree {
         let sheets = Sheets::compile(doc, env.viewport);
         let container_queries = sheets.rules.iter().any(|r| !r.containers.is_empty());
+        let index = doc.index();
         let uses_siblings = sheets.rules.iter().flat_map(|r| &r.selectors).any(Selector::uses_siblings);
         let sibling_selectors = roots.len() > 1 && uses_siblings;
 

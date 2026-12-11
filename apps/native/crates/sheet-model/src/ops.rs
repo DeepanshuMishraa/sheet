@@ -327,7 +327,7 @@ impl Document {
                     if doc.is_bound(id) {
                         return Err(ApplyError::BoundToComponent { id: id.clone() });
                     }
-                    let current = doc.nodes.get_mut(id).ok_or_else(|| ApplyError::MissingNode { id: id.clone(), op: "node.patch" })?;
+                    let current = doc.nodes.content_mut(id).ok_or_else(|| ApplyError::MissingNode { id: id.clone(), op: "node.patch" })?;
                     match (current, patch) {
                         (Node::Text(t), NodePatch::Text { text }) => {
                             let prev = std::mem::replace(&mut t.text, text.clone());
@@ -394,7 +394,7 @@ impl Document {
                             }
                         }
                     }
-                    let node = doc.nodes.get_mut(id).ok_or_else(|| ApplyError::MissingNode { id: id.clone(), op: "interaction" })?;
+                    let node = doc.nodes.content_mut(id).ok_or_else(|| ApplyError::MissingNode { id: id.clone(), op: "interaction" })?;
                     let Node::Element(element) = node else {
                         return Err(ApplyError::PatchKindMismatch { id: id.clone() });
                     };

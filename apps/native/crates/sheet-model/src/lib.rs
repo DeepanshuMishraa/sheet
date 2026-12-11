@@ -17,6 +17,7 @@ pub mod html;
 pub mod interactions;
 pub mod merge;
 pub mod frames;
+mod nodes;
 pub mod ops;
 pub mod pages;
 pub mod tailwind;
@@ -27,6 +28,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 
 pub use components::{Binding, Component, Instance, Override, PropDef, PropKind, PropValue};
+pub use nodes::Nodes;
 pub use ops::{ApplyError, Operation, Transaction, TransactionResult};
 pub use pages::{Page, PageId};
 
@@ -206,7 +208,7 @@ pub struct Document {
     pub schema_version: u32,
     pub id: String,
     pub name: String,
-    pub nodes: HashMap<NodeId, Node>,
+    pub nodes: Nodes,
     pub roots: Vec<NodeId>,
     #[serde(default)]
     pub stylesheets: HashMap<String, StyleSheet>,
@@ -273,7 +275,7 @@ impl Document {
             schema_version: SCHEMA_VERSION,
             id: id.into(),
             name: name.into(),
-            nodes: HashMap::new(),
+            nodes: Nodes::default(),
             roots: Vec::new(),
             stylesheets: HashMap::new(),
             stylesheet_order: Vec::new(),
@@ -310,24 +312,8 @@ impl Document {
         Ok(())
     }
 
-    pub fn index(&self) -> Index {
-        let mut children: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
-        for node in self.nodes.values() {
-            if let Some(parent) = node.parent_id() {
-                if let Some(list) = children.get_mut(parent) {
-                    list.push(node.id().to_owned());
-                } else {
-                    children.insert(parent.to_owned(), vec![node.id().to_owned()]);
-                }
-            }
-        }
-        for list in children.values_mut() {
-            list.sort_unstable_by(|a, b| {
-                let (oa, ob) = (self.nodes[a].order(), self.nodes[b].order());
-                oa.total_cmp(&ob).then_with(|| a.cmp(b))
-            });
-        }
-        Index { children }
+    pub fn index(&self) -> std::sync::Arc<Index> {
+        self.nodes.index()
     }
 
     /// Roots in document order (the `roots` list, which the TS engine keeps sorted).
@@ -387,7 +373,7 @@ impl Document {
     /// document's styles and component definitions, and the original parent ids.
     /// This is a projection for export, never an editable replacement document.
     pub fn project(&self, roots: Vec<NodeId>, ids: impl IntoIterator<Item = NodeId>) -> Document {
-        let nodes = ids.into_iter().filter_map(|id| self.nodes.get(&id).map(|node| (id, node.clone()))).collect();
+        let nodes = self.nodes.subset(ids);
         Document {
             model: self.model.clone(), schema_version: self.schema_version,
             id: self.id.clone(), name: self.name.clone(), nodes, roots,

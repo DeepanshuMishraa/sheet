@@ -129,7 +129,7 @@ struct Writer<'d> {
     names: HashMap<String, String>,
     /// Components to define, found while writing.
     used: BTreeSet<String>,
-    index: crate::Index,
+    index: std::sync::Arc<crate::Index>,
     /// Top-level frames being exported: their canvas placement is left out.
     frames: BTreeSet<NodeId>,
     play_ids: bool,

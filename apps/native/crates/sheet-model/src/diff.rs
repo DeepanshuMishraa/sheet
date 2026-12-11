@@ -44,7 +44,7 @@ impl Document {
             }))
             || self.nodes.iter().any(|(id, before)| next.nodes.get(id).is_none_or(|after| {
                 // Equal instance records above imply equal binding sets.
-                before != after && !self.is_bound(id)
+                !std::ptr::eq(before, after) && before != after && !self.is_bound(id)
             }))
     }
 
@@ -52,7 +52,7 @@ impl Document {
         let mut d = Diff::default();
         let bound_before: HashSet<String> = self.bound_index().into_keys().collect();
         let bound_after: HashSet<String> = next.bound_index().into_keys().collect();
-        for (id, after) in &next.nodes {
+        for (id, after) in next.nodes.iter() {
             match self.nodes.get(id) {
                 None => d.added += 1,
                 Some(_) if bound_before.contains(id) && bound_after.contains(id) => {}

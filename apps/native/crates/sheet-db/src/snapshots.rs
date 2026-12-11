@@ -2,10 +2,10 @@
 //! The database still decides which revision is current, including after a write
 //! by a different process.
 
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
-use sheet_model::{Document, Index};
+use sheet_model::Document;
 
 use crate::{Applied, Db};
 
@@ -16,7 +16,6 @@ struct Snapshot {
     draft: Option<String>,
     revision: i64,
     document: Arc<Document>,
-    index: Arc<OnceLock<Arc<Index>>>,
 }
 
 #[derive(Default)]
@@ -68,7 +67,7 @@ impl Shared {
         } else {
             None
         };
-        recent.push(Snapshot { design: design.into(), draft: draft.map(str::to_owned), revision, document: document.clone(), index: Arc::default() });
+        recent.push(Snapshot { design: design.into(), draft: draft.map(str::to_owned), revision, document: document.clone() });
         drop(recent);
         drop(old);
         document
@@ -90,17 +89,6 @@ impl Shared {
 }
 
 impl Db {
-    /// Share the ordered child lists for an immutable revision across requests.
-    /// Sorting a large tree must never block reads of an unrelated document.
-    pub fn document_index(&self, doc: &Arc<Document>) -> Arc<Index> {
-        let slot = self.shared.recent.lock().unwrap_or_else(|e| e.into_inner()).iter()
-            .find(|entry| Arc::ptr_eq(&entry.document, doc)).map(|entry| entry.index.clone());
-        match slot {
-            Some(slot) => slot.get_or_init(|| Arc::new(doc.index())).clone(),
-            None => Arc::new(doc.index()),
-        }
-    }
-
     /// Wake the local editor on a committed edit. A wake is only a hint to check SQLite.
     pub fn on_edit(&self, wake: impl Fn() + Send + Sync + 'static) {
         *self.shared.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(wake));

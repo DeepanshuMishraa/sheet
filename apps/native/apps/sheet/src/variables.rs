@@ -83,6 +83,9 @@ impl Variable {
 /// The variables layer `root` and everything inside it use (as the cascade recorded them in
 /// `styled`), following `var()` chains to the tokens they lean on, in panel order.
 pub fn used_by(all: &[Variable], doc: &Document, index: &sheet_model::Index, styled: &sheet_css::cascade::StyledTree, root: &str) -> Vec<Variable> {
+    if all.is_empty() {
+        return Vec::new();
+    }
     let mut ids = vec![root.to_owned()];
     ids.extend(doc.descendants(index, root));
     let mut names: std::collections::HashSet<String> = ids

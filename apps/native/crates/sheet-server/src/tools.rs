@@ -162,11 +162,11 @@ fn version_json(v: &VersionSummary) -> Value {
 
 /// The document cut down to `root` and its descendants, so an agent editing one frame
 /// does not read every other frame. Stylesheets, components and instances stay whole.
-fn subtree(db: &Db, doc: &Arc<Document>, root: &str) -> Result<Document, ToolError> {
+fn subtree(doc: &Document, root: &str) -> Result<Document, ToolError> {
     if !doc.nodes.contains_key(root) {
         return Err(ToolError(format!("Node \"{root}\" is not in this design; omit rootId to read the whole document, or pass a pageId or frame id from it.")));
     }
-    let index = db.document_index(doc);
+    let index = doc.index();
     let ids = std::iter::once(root.to_owned()).chain(doc.descendants(&index, root));
     Ok(doc.project(vec![root.to_owned()], ids))
 }
@@ -441,7 +441,7 @@ impl Ctx<'_> {
                     }
                 };
                 let document = match opt_str(args, "rootId") {
-                    Some(root) => Arc::new(subtree(db, &document, root)?),
+                    Some(root) => Arc::new(subtree(&document, root)?),
                     None => document,
                 };
                 Ok(json!({ "status": "ready", "designId": id, "name": name, "revision": revision, "document": &*document }))

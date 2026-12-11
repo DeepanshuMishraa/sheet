@@ -79,10 +79,8 @@ impl<'d> Boxes<'d> {
                     *images = None;
                 }
                 let (_, images) = images.get_or_insert_with(|| (stamp, design_images(db, doc)));
-                let index = db.document_index(doc);
-                let size = sheet_render::page_box(doc, page);
                 let (((styled, layout), external), failed) = Images::failing(|| Images::external(|| {
-                    sheet_render::lay_out_indexed(doc, &index, page, size, images)
+                    sheet_render::lay_out(doc, page, images)
                 }));
                 let sizes = sheet_render::container_sizes(&styled, &layout);
                 let rects = std::rc::Rc::unwrap_or_clone(layout.by_node).into_iter().map(|(id, i)| (id, layout.boxes[i].rect.map(f32::round))).collect();

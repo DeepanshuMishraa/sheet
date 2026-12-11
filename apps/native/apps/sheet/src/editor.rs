@@ -241,7 +241,7 @@ pub struct Editor {
     pub rows_gen: u64,
     /// The document's parent→children index and the layers panel's rows, rebuilt when the
     /// document, page or folding changes rather than on every frame.
-    pub index: Rc<sheet_model::Index>,
+    pub index: Arc<sheet_model::Index>,
     pub rows: Rc<Vec<(NodeId, usize)>>,
     /// Nodes that belong to a component instance (roots and bound clones), drawn in the
     /// component colour in the layers panel and on the canvas. Rebuilt with `rows`.
@@ -671,9 +671,9 @@ fn changed_frame(old: &Document, new: &Document, page: &PageId, layout: &Layout)
             }
         }
     };
-    for (id, node) in &new.nodes {
+    for (id, node) in new.nodes.iter() {
         match old.nodes.get(id) {
-            Some(before) if before == node => {}
+            Some(before) if std::ptr::eq(before, node) || before == node => {}
             Some(_) => {
                 note(top_of(old, id))?;
                 note(top_of(new, id))?;
@@ -681,8 +681,10 @@ fn changed_frame(old: &Document, new: &Document, page: &PageId, layout: &Layout)
             None => note(top_of(new, id))?,
         }
     }
-    for id in old.nodes.keys().filter(|id| !new.nodes.contains_key(*id)) {
-        note(top_of(old, id))?;
+    if !Arc::ptr_eq(&old.index(), &new.index()) {
+        for id in old.nodes.keys().filter(|id| !new.nodes.contains_key(*id)) {
+            note(top_of(old, id))?;
+        }
     }
     // A frame without an inset on each axis takes its static position from the siblings
     // before it, which a layout of the frame alone doesn't have.
@@ -785,7 +787,7 @@ impl Editor {
             stage_alpha_edit: TextEdit::new("100"),
             quick: Vec::new(),
             rows_gen: 0,
-            index: Rc::new(sheet_model::Index::default()),
+            index: Arc::default(),
             rows: Rc::new(Vec::new()),
             in_instance: Rc::new(Default::default()),
             instance_roots: Rc::new(Default::default()),
@@ -858,7 +860,9 @@ impl Editor {
         if self.shader_boxes.0 != self.version {
             let mut boxes = Vec::new();
             for b in self.layout.boxes.iter().filter(|b| !b.anonymous) {
-                let Some(id) = self.styled.nodes[b.styled].node_id() else { continue };
+                let node = &self.styled.nodes[b.styled];
+                if !node.attributes.contains_key(sheet_shaders::NAME_ATTRIBUTE) { continue; }
+                let Some(id) = node.node_id() else { continue };
                 if let Some((shader, params)) = sheet_shaders::info(self.doc.nodes.get(id)) {
                     boxes.push((id.to_owned(), b.rect, shader, params));
                 }
@@ -1276,7 +1280,7 @@ impl Editor {
         self.laid = Some((self.doc.clone(), self.layout.clone()));
         self.canvas_gen += 1;
         self.frame_gens.clear();
-        self.laid_out();
+        self.laid_out(false);
     }
 
     /// Lays out only the top-level frame that changed since the last committed layout, when
@@ -1300,12 +1304,15 @@ impl Editor {
         self.layout = Rc::new(layout);
         self.laid = Some((self.doc.clone(), self.layout.clone()));
         self.frame_gens.insert(frame, next_frame_gen());
-        self.laid_out();
+        // changed_frame verified that roots, components, instances and CSS
+        // are unchanged. An identical index also guarantees the same hierarchy.
+        let same_tree = Arc::ptr_eq(&self.index, &self.doc.index());
+        self.laid_out(same_tree);
         true
     }
 
     /// What follows a new layout of the current document, whole or one frame.
-    fn laid_out(&mut self) {
+    fn laid_out(&mut self, same_tree: bool) {
         self.version += 1;
         self.live_base = None;
         self.live_root = None;
@@ -1316,13 +1323,19 @@ impl Editor {
         {
             self.select(None);
         }
-        self.refresh_rows();
+        if same_tree {
+            // A patch can still change SVG attributes or variable references.
+            self.icons_used = Rc::new(self.icons_in_use());
+            self.sync_selection_vars();
+        } else {
+            self.refresh_rows();
+        }
         self.sync_fields();
     }
 
     /// Rebuilds the cached index and layer rows.
     pub fn refresh_rows(&mut self) {
-        self.index = Rc::new(self.doc.index());
+        self.index = self.doc.index();
         self.instance_roots = Rc::new(self.doc.instances.values().map(|i| i.root_id.clone()).collect());
         self.rows = Rc::new(self.layer_rows());
         self.rows_gen += 1;
@@ -2012,12 +2025,12 @@ impl Editor {
     /// Reads what styles `target`: its matching rules, and the declarations that win at rest.
     fn sync_declared(&mut self, target: &str) {
         let viewport = sheet_render::page_box(&self.doc, &self.page);
-        let mut rules = sheet_css::rules::rules_for_indexed(&self.doc, &self.index, viewport, target);
+        let mut rules = sheet_css::rules::rules_for(&self.doc, viewport, target);
         // Tailwind's preflight resets every element it covers; listing it would bury the rest.
         rules.retain(|r| r.sheet != sheet_model::tailwind::BASE_STYLESHEET);
         let sizes = sheet_render::container_sizes(&self.styled, &self.layout);
-        let mut matched = StyledTree::matched_declarations_indexed(
-            &self.doc, &self.index, &self.page, sheet_css::Env { viewport }, &HashSet::from([target.to_owned()]), &sizes,
+        let mut matched = StyledTree::matched_declarations(
+            &self.doc, &self.page, sheet_css::Env { viewport }, &HashSet::from([target.to_owned()]), &sizes,
         );
         let normal = matched.remove(target).unwrap_or_default();
         // The keyframes the animation plays sit with the rules, so the CSS list shows them.
@@ -3054,10 +3067,7 @@ impl Editor {
     fn lay_out_live(&mut self, id: &str) {
         let base = self.live_base.get_or_insert_with(|| (self.styled.clone(), self.layout.clone())).clone();
         let root = self.top_root(&base.1, id);
-        let viewport = sheet_render::page_box(&self.doc, &self.page);
-        let partial = root.as_deref().and_then(|r| sheet_render::relayout_root_indexed(
-            &self.doc, &self.index, &self.page, &self.images, &base.0, &base.1, r, viewport, Default::default(),
-        ));
+        let partial = root.as_deref().and_then(|r| sheet_render::relayout_root(&self.doc, &self.page, &self.images, &base.0, &base.1, r));
         match (root, partial) {
             (Some(root), Some((styled, layout))) => {
                 self.styled = Rc::new(styled);
@@ -3066,7 +3076,7 @@ impl Editor {
                 self.live_gen += 1;
             }
             _ => {
-                let (styled, layout) = sheet_render::lay_out_indexed(&self.doc, &self.index, &self.page, viewport, &self.images);
+                let (styled, layout) = lay_out(&self.doc, &self.page, &self.images);
                 self.styled = Rc::new(styled);
                 self.layout = Rc::new(layout);
                 self.canvas_gen += 1;
@@ -3711,9 +3721,8 @@ impl Editor {
                 return;
             }
             let kids = index.children(id);
-            let element_kids = kids.iter().filter(|k| matches!(ed.doc.nodes.get(*k), Some(Node::Element(_)))).count();
-            // A text node that is an element's only child is that element's label, not a layer.
-            if element_kids == 0 && kids.len() == 1 {
+            // A text node that is an element's only child is its label.
+            if let [only] = kids && !matches!(ed.doc.nodes.get(only), Some(Node::Element(_))) {
                 return;
             }
             if collapse && ed.collapsed.contains(id) {
@@ -4198,7 +4207,8 @@ mod tests {
         assert!(ed.versions.is_empty(), "a new branch has its own history");
         // Back on A, checking out its commit restores it after a delete.
         ed.switch_branch(&db, Some(&a));
-        ed.select(ed.doc.nodes.keys().next().cloned());
+        let selection = ed.doc.nodes.keys().next().cloned();
+        ed.select(selection);
         ed.delete_selected(&db);
         assert_eq!(ed.doc.node_count(), 0);
         let c = ed.versions[0].id.clone();
@@ -5558,11 +5568,13 @@ mod tests {
         let b = ed.selected.clone().unwrap_or_default();
         ed.add_frame(&db, 90.0, 60.0, "C");
         let before = ed.canvas_gen;
+        let rows = ed.rows.clone();
         // Commit after commit in the middle frame, then one in the first: each splices.
         for (id, width) in [(&b, "130px"), (&b, "140px"), (&a, "210px")] {
             ed.patch_styles(&db, id, BTreeMap::from([("width".to_owned(), Some(width.to_owned()))]), "Resize");
             assert_eq!(style(&ed, id, "width").as_deref(), Some(width));
             assert_eq!(ed.canvas_gen, before, "one frame, not the page");
+            assert!(Rc::ptr_eq(&rows, &ed.rows), "a style edit preserves the layer hierarchy");
             assert_same_as_full_layout(&ed);
         }
         assert_eq!(ed.layout.boxes.len(), lay_out(&ed.doc, &ed.page, &ed.images).1.boxes.len(), "no stale boxes pile up");

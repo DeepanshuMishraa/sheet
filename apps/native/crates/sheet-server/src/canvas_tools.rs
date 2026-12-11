@@ -112,7 +112,7 @@ impl Ctx<'_> {
             Some(r) => return Err(ToolError(format!("Node \"{r}\" is not in this design; omit rootId for Page 1, or pass a pageId or frame id."))),
             None => doc.visible_roots(&None),
         };
-        let index = self.db.document_index(&doc);
+        let index = doc.index();
         let mut boxes = Boxes::new(&doc, self.db);
         let page = opt_str(args, "rootId").and_then(|root| sheet_render::page_of(&doc, root));
         let geometry = (!roots.is_empty()).then(|| boxes.page(&page));
@@ -208,12 +208,11 @@ impl Ctx<'_> {
             by_page.entry(sheet_render::page_of(&doc, id)).or_default().insert(id.clone());
         }
         let mut boxes = Boxes::new(&doc, self.db);
-        let index = self.db.document_index(&doc);
         let mut out = serde_json::Map::new();
         for (page, set) in by_page {
             let viewport = sheet_render::page_box(&doc, &page);
             let laid = boxes.page(&page);
-            let matched = sheet_css::StyledTree::matched_declarations_indexed(&doc, &index, &page, sheet_css::Env { viewport }, &set, &laid.sizes);
+            let matched = sheet_css::StyledTree::matched_declarations(&doc, &page, sheet_css::Env { viewport }, &set, &laid.sizes);
             for id in set {
                 out.insert(id.clone(), json!({ "styles": matched.get(&id), "box": laid.rect(&id), "inline": doc.element(&id).map(|e| &e.styles) }));
             }
@@ -231,7 +230,7 @@ impl Ctx<'_> {
         let target = match doc.nodes.get(node) {
             Some(Node::Text(_)) => node.to_owned(),
             Some(Node::Element(_)) => {
-                let index = self.db.document_index(&doc);
+                let index = doc.index();
                 match index.children(node) {
                     [only] if matches!(doc.nodes.get(only), Some(Node::Text(_))) => only.clone(),
                     _ => return Err(ToolError(format!("\"{node}\" holds more than one text or other layers; pass the text node's id (getTreeSummary shows it). Nothing was changed."))),

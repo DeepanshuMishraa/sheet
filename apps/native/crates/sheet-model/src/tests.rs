@@ -42,6 +42,41 @@ fn sample() -> Document {
 }
 
 #[test]
+fn patches_share_other_layers_but_moves_and_direct_edits_reindex() {
+    use std::sync::Arc;
+    let original = sample();
+    let index = original.index();
+    let tx = Transaction::new("Patch", vec![Operation::NodePatch {
+        id: "t".into(), patch: NodePatch::Text { text: "new".into() },
+    }]);
+    let edit = original.apply(&tx).expect("patch");
+    let updated = edit.document;
+    assert!(Arc::ptr_eq(&index, &updated.index()));
+    assert!(std::ptr::eq(&original.nodes["b"], &updated.nodes["b"]));
+    assert!(!std::ptr::eq(&original.nodes["t"], &updated.nodes["t"]));
+    assert_eq!(original, updated.apply(&edit.inverse).expect("undo").document);
+    let json = serde_json::to_value(&updated).expect("wire shape");
+    assert_eq!(json["nodes"]["t"]["text"], "new");
+    assert_eq!(json["nodes"].as_object().expect("id map").len(), 3);
+    let reloaded = Document::parse(&updated.to_json()).expect("parse");
+    assert_eq!(reloaded, updated);
+    assert!(!Arc::ptr_eq(&updated.index(), &reloaded.index()));
+
+    let moved = updated.apply(&Transaction::new("Move", vec![Operation::NodeMove {
+        id: "t".into(), parent_id: Some("a".into()), order: 3.0,
+    }])).expect("move").document;
+    assert_eq!(moved.index().children("a"), ["b", "t"]);
+    assert!(moved.index().children("b").is_empty());
+    assert_eq!(index.children("b"), ["t"]);
+    let mut private = moved.clone();
+    private.nodes.get_mut("t").expect("text").set_place(Some("b".into()), 1.0);
+    assert_eq!(private.index().children("b"), ["t"]);
+    assert_eq!(moved.index().children("a"), ["b", "t"]);
+    private.nodes.remove("t");
+    assert!(private.index().children("b").is_empty());
+}
+
+#[test]
 fn read_projections_and_dirty_checks_preserve_transaction_semantics() {
     let doc = sample();
     let scope = doc.project(vec!["b".into()], ["b".into(), "t".into()]);

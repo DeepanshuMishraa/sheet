@@ -39,7 +39,6 @@ fn focused_declarations_match_the_full_cascade() {
     use std::collections::HashSet;
     let mut d = doc();
     let env = Env { viewport: (1440.0, 900.0) };
-    let index = d.index();
     for selector in [
         ".card > .btn",
         "h2:not(:empty) + .btn:last-child",
@@ -52,7 +51,7 @@ fn focused_declarations_match_the_full_cascade() {
         let expected = StyledTree::matched_declarations(&d, &None, env, &all, &Default::default());
         for id in ["card", "btn", "title", "t", "missing"] {
             let wanted = HashSet::from([id.to_owned()]);
-            let actual = StyledTree::matched_declarations_indexed(&d, &index, &None, env, &wanted, &Default::default());
+            let actual = StyledTree::matched_declarations(&d, &None, env, &wanted, &Default::default());
             assert_eq!(actual.get(id), expected.get(id), "{selector} at {id}");
         }
     }

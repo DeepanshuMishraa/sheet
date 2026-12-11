@@ -176,7 +176,7 @@ fn scope(doc: &Document, index: &sheet_model::Index, root: &str, asset_root: &st
             .replace("/api/asset/", asset_root)
             .replace("asset:", asset_root);
     };
-    for (id, node) in &mut doc.nodes {
+    for (id, node) in doc.nodes.iter_mut() {
         let Node::Element(element) = node else {
             continue;
         };
@@ -316,7 +316,7 @@ fn configure_frames(doc: &mut Document, device: PreviewDevice, still_root: &str)
                 .or_insert_with(|| "0".into());
         }
     }
-    for (id, node) in &mut doc.nodes {
+    for (id, node) in doc.nodes.iter_mut() {
         if sheet_shaders::info(Some(node)).is_some()
             && let Node::Element(element) = node
         {
@@ -521,7 +521,7 @@ pub(super) fn serve(request: Request, db: &Db, db_path: &Path, bound: SocketAddr
         return missing(request);
     };
     if let Some(asset) = route.strip_prefix("asset/") {
-        if scope(&doc, &db.document_index(&doc), &claims.root, "/api/asset/").is_some_and(|doc| {
+        if scope(&doc, &doc.index(), &claims.root, "/api/asset/").is_some_and(|doc| {
             sheet_render::asset_ids_in(&doc)
                 .iter()
                 .any(|id| id == asset)
@@ -543,7 +543,7 @@ pub(super) fn serve(request: Request, db: &Db, db_path: &Path, bound: SocketAddr
             }
             None => None,
         };
-        let Some(doc) = scope(&doc, &db.document_index(&doc), &claims.root, "/api/asset/") else {
+        let Some(doc) = scope(&doc, &doc.index(), &claims.root, "/api/asset/") else {
             return missing(request);
         };
         let frame = if let Some(material) = selected.as_deref() {
@@ -595,7 +595,7 @@ pub(super) fn serve(request: Request, db: &Db, db_path: &Path, bound: SocketAddr
             );
         }
         "frame" => {
-            let Some(mut doc) = scope(&doc, &db.document_index(&doc), &claims.root, &asset_path) else {
+            let Some(mut doc) = scope(&doc, &doc.index(), &claims.root, &asset_path) else {
                 return missing(request);
             };
             let still_root = format!("/api/play/{token}/still/");

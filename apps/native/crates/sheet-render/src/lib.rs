@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use sheet_css::{Env, StyledTree};
 use sheet_layout::Layout;
-use sheet_model::{Document, Index, PageId};
+use sheet_model::{Document, PageId};
 
 pub use capture::{CaptureError, CaptureOptions, Captured, Frames, ImageFormat, capture, thumbnail};
 pub mod vector;
@@ -30,16 +30,11 @@ pub fn lay_out(doc: &Document, page: &PageId, images: &Images) -> (StyledTree, L
 
 /// [`lay_out`] in a viewport of `size`, as a capture at a chosen width lays Page 1 out.
 pub fn lay_out_in(doc: &Document, page: &PageId, size: (f32, f32), images: &Images) -> (StyledTree, Layout) {
-    lay_out_indexed(doc, &doc.index(), page, size, images)
-}
-
-/// Lay out a revision whose ordered child lists are already available.
-pub fn lay_out_indexed(doc: &Document, index: &Index, page: &PageId, size: (f32, f32), images: &Images) -> (StyledTree, Layout) {
     fonts::register();
     let roots = doc.visible_roots(page);
     let natural = |src: &str| images.get(src).map(|(_, s)| s);
     let mut host = RuneHost { images: &natural };
-    style_and_lay_out_in(doc, index, &roots, size, size, &mut host, Default::default())
+    style_and_lay_out(doc, &roots, size, &mut host, Default::default())
 }
 
 /// Resolve container queries against the same content boxes that layout produced.
@@ -53,12 +48,16 @@ pub fn container_sizes(styled: &StyledTree, layout: &Layout) -> sheet_css::Conta
 pub fn lay_out_live_in(doc: &Document, page: &PageId, viewport: (f32, f32), images: &Images, state: sheet_css::cascade::DynamicState<'_>) -> (StyledTree, Layout) {
     let natural = |src: &str| images.get(src).map(|(_, s)| s);
     let mut host = RuneHost { images: &natural };
-    style_and_lay_out_in(doc, &doc.index(), &doc.visible_roots(page), page_box(doc, page), viewport, &mut host, state)
+    style_and_lay_out_in(doc, &doc.visible_roots(page), page_box(doc, page), viewport, &mut host, state)
 }
 
-fn style_and_lay_out_in(doc: &Document, index: &Index, roots: &[String], size: (f32, f32), viewport: (f32, f32), host: &mut dyn sheet_layout::Host, state: sheet_css::cascade::DynamicState<'_>) -> (StyledTree, Layout) {
+fn style_and_lay_out(doc: &Document, roots: &[String], size: (f32, f32), host: &mut dyn sheet_layout::Host, state: sheet_css::cascade::DynamicState<'_>) -> (StyledTree, Layout) {
+    style_and_lay_out_in(doc, roots, size, size, host, state)
+}
+
+fn style_and_lay_out_in(doc: &Document, roots: &[String], size: (f32, f32), viewport: (f32, f32), host: &mut dyn sheet_layout::Host, state: sheet_css::cascade::DynamicState<'_>) -> (StyledTree, Layout) {
     let env = Env { viewport };
-    let mut styled = StyledTree::build_live_indexed(doc, index, roots, env, &Default::default(), state);
+    let mut styled = StyledTree::build_live(doc, roots, env, &Default::default(), state);
     let mut layout = sheet_layout::layout(&styled, size, host);
     if styled.container_queries {
         let mut sizes = sheet_css::ContainerSizes::new();
@@ -70,7 +69,7 @@ fn style_and_lay_out_in(doc: &Document, index: &Index, roots: &[String], size: (
                 break;
             }
             sizes = next;
-            styled = StyledTree::build_live_indexed(doc, index, roots, env, &sizes, state);
+            styled = StyledTree::build_live(doc, roots, env, &sizes, state);
             layout = sheet_layout::layout(&styled, size, host);
         }
     }
@@ -90,11 +89,6 @@ pub fn relayout_root(doc: &Document, page: &PageId, images: &Images, styled: &St
 }
 
 pub fn relayout_root_live(doc: &Document, page: &PageId, images: &Images, styled: &StyledTree, layout: &Layout, root: &str, viewport: (f32, f32), state: sheet_css::cascade::DynamicState<'_>) -> Option<(StyledTree, Layout)> {
-    relayout_root_indexed(doc, &doc.index(), page, images, styled, layout, root, viewport, state)
-}
-
-/// Splice using the child order of `doc`. A style-only preview reuses the press-time index.
-pub fn relayout_root_indexed(doc: &Document, index: &Index, page: &PageId, images: &Images, styled: &StyledTree, layout: &Layout, root: &str, viewport: (f32, f32), state: sheet_css::cascade::DynamicState<'_>) -> Option<(StyledTree, Layout)> {
     if styled.container_queries || styled.sibling_selectors {
         return None;
     }
@@ -111,7 +105,7 @@ pub fn relayout_root_indexed(doc: &Document, index: &Index, page: &PageId, image
     let size = page_box(doc, page);
     let natural = |src: &str| images.get(src).map(|(_, s)| s);
     let mut host = RuneHost { images: &natural };
-    let (mut one_styled, mut one) = style_and_lay_out_in(doc, index, &[root.to_owned()], size, viewport, &mut host, state);
+    let (mut one_styled, mut one) = style_and_lay_out_in(doc, &[root.to_owned()], size, viewport, &mut host, state);
     let new_box = *one.by_node.get(root)?;
     let new_styled = *one_styled.by_id.get(root)?;
     // A root that stops being free-placed moves its siblings: that takes the whole page.

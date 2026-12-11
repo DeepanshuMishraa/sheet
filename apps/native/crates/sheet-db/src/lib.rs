@@ -945,7 +945,7 @@ mod tests {
         assert_eq!(head.name, "New name");
         assert!(head.archived_at.is_some());
         assert!(Arc::ptr_eq(&document, &main));
-        assert!(Arc::ptr_eq(&editor.document_index(&main), &worker.document_index(&document)));
+        assert!(Arc::ptr_eq(&main.index(), &document.index()));
         let Applied::Applied { document: draft, .. } = worker.apply_draft_tx(&id, &branch.id, 0, &tx).expect("edit branch") else { panic!("draft") };
         assert_eq!(wake.load(Ordering::Relaxed), 2);
         assert!(Arc::ptr_eq(&draft, &editor.current_draft(&id, &branch.id).expect("draft").1));
