@@ -722,6 +722,12 @@ fn handoff_http_serves_only_assets_referenced_by_its_branch() {
         }]
     })).expect("transaction");
     db.apply_draft_tx(&design, &branch.id, 0, &tx).expect("add branch asset");
+    let (draft_doc, _) = crate::tools::load(&db, &design, Some(&branch.id)).unwrap_or_else(|e| panic!("{}", e.0));
+    let read = crate::tools::design_images(&db, &draft_doc).asset_source();
+    assert!(read(&other).is_none());
+    assert_eq!(read(&asset).as_deref(), Some(b"asset bytes".as_slice()));
+    let (_, main_doc) = db.current_design(&design).expect("main");
+    assert!(crate::tools::design_images(&db, &main_doc).asset_source()(&asset).is_none());
 
     let get = |path: &str| {
         let mut stream = TcpStream::connect(addr).expect("connect");

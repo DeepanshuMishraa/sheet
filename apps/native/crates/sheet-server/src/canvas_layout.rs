@@ -66,6 +66,7 @@ impl PageCache {
         changed: &[NodeId],
     ) {
         if before.roots.len() < 2
+            || before.roots != after.roots
             || !before.components.is_empty()
             || !before.instances.is_empty()
             || changed.is_empty()
@@ -95,7 +96,14 @@ impl PageCache {
         let mut root = None;
         for id in changed {
             let mut at = id.as_str();
+            // Even an imported document with a detached cycle must not
+            // strand other readers on the cache lock.
+            let mut remaining = after.nodes.len();
             while let Some(parent) = after.nodes.get(at).and_then(|n| n.parent_id()) {
+                if remaining == 0 {
+                    return;
+                }
+                remaining -= 1;
                 at = parent;
             }
             if !geometry.independent.contains(at)

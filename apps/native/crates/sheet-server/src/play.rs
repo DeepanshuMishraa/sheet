@@ -371,13 +371,14 @@ fn capture_preview(
     };
     // Resolve only the authorized design's stored assets. Preview screenshots never read file
     // paths or fetch URLs on the server's behalf.
+    let doc = Arc::new(doc);
     let assets =
         sheet_render::Images::embedded(crate::tools::design_images(db, &doc).asset_source());
     let captured = match (kind, material) {
         (CaptureKind::Material, Some(id)) => {
             sheet_render::capture::capture_surface(&doc, id, size, &assets)
         }
-        _ => sheet_render::capture::capture_play(Arc::new(doc), root, size, &assets),
+        _ => sheet_render::capture::capture_play(doc, root, size, &assets),
     };
     drop(_capture);
     let Ok(captured) = captured else {

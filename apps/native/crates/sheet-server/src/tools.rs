@@ -99,11 +99,15 @@ fn slug(name: &str) -> String {
     if s.is_empty() { "design".into() } else { s }
 }
 
-pub(crate) fn design_images(db: &Db, doc: &Document) -> sheet_render::Images {
+pub(crate) fn design_images(db: &Db, doc: &Arc<Document>) -> sheet_render::Images {
     if let Some(path) = db.database_path().map(std::path::Path::to_path_buf) {
-        let ids: std::collections::HashSet<_> = sheet_render::asset_ids_in(doc).into_iter().collect();
-        return sheet_render::Images::new(std::sync::Arc::new(move |id| {
-            if ids.contains(id) {
+        // An incremental layout often needs no local assets at all. Resolve
+        // the allowlist once, on first use, against exactly this revision.
+        let doc = doc.clone();
+        let ids = std::sync::OnceLock::<std::collections::HashSet<String>>::new();
+        return sheet_render::Images::new(Arc::new(move |id| {
+            let allowed = ids.get_or_init(|| sheet_render::asset_ids_in(&doc).into_iter().collect());
+            if allowed.contains(id) {
                 Db::read_asset_at(&path, id).ok().flatten().map(|(_, bytes)| bytes)
             } else {
                 None
