@@ -239,6 +239,19 @@ impl Images {
         Images { remote_via: Some(Box::new(self.clone())), ..self.synchronous() }
     }
 
+    /// A background thumbnail only needs local originals for this one tile.
+    /// Keep the full natural dimensions and decode once per tile. Remote fetches
+    /// still share the window's bounded decoder pool and wake it on completion.
+    pub fn for_thumbnail(&self) -> Images {
+        Images {
+            embedded_only: self.embedded_only,
+            remote_via: Some(Box::new(self.clone())),
+            // A tile waiting on an HTTP image observes the window's generation.
+            generation: self.generation.clone(),
+            ..Images::new(self.assets.clone(), false)
+        }
+    }
+
     /// The image `src` names and its natural size in px, starting a load when it is new.
     pub fn get(&self, src: &str) -> Option<(Pixels, (f32, f32))> {
         self.fetch(src.trim(), MAX_SIDE)

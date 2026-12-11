@@ -1,6 +1,8 @@
 //! The design browser: one calm grid of designs, led by a blank canvas to start the next one.
 //! A tile lifts toward the pointer; deleting is immediate and undoable for a few seconds.
 
+mod previews;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -83,11 +85,12 @@ pub struct Home {
     by_name_order: std::cell::OnceCell<Vec<usize>>,
     preview_range: std::ops::Range<usize>,
     grid_version: u64,
+    loader: previews::Loader,
 }
 
 impl Home {
     pub fn new(images: sheet_render::Images, player: sheet_shaders::Player, thumbs: Option<PathBuf>) -> Home {
-        Home { designs: Vec::new(), archived: false, by_name: false, list_view: false, previews: HashMap::new(), error: None, images, player, hovered: None, pending_delete: None, confirm_delete: None, thumbs, by_name_order: Default::default(), preview_range: 0..0, grid_version: 0 }
+        Home { designs: Vec::new(), archived: false, by_name: false, list_view: false, previews: HashMap::new(), error: None, images, player, hovered: None, pending_delete: None, confirm_delete: None, thumbs, by_name_order: Default::default(), preview_range: 0..0, grid_version: 0, loader: Default::default() }
     }
 
     fn design_at(&self, i: usize) -> Option<&DesignHead> {
@@ -115,8 +118,13 @@ impl Home {
     /// Draw the visible rows and keep nearby pictures for scrolling back.
     /// Each decoded 2x thumbnail costs nearly 1.5 MiB, even on a cache hit.
     fn visible_rows(&mut self, rows: std::ops::Range<usize>, columns: usize) {
-        let cell = |row: usize| (row * columns).saturating_sub(1).min(self.designs.len());
-        self.preview_range = cell(rows.start)..cell(rows.end);
+        let count = self.designs.len();
+        let cell = |row: usize| (row * columns).saturating_sub(1).min(count);
+        let range = cell(rows.start)..cell(rows.end);
+        if self.preview_range != range {
+            self.preview_range = range;
+            self.viewport_changed();
+        }
         let pad = rows.len().max(1);
         let nearby = cell(rows.start.saturating_sub(pad))..cell(rows.end + pad);
         if !self.previews.is_empty() {
@@ -130,7 +138,7 @@ impl Home {
     }
 
     /// Lists the files again and drops previews that are out of date. The previews themselves
-    /// are built by [`Home::build_previews`] a few per frame, so the window shows at once.
+    /// are built by [`Home::build_previews`] after the window appears.
     pub fn refresh(&mut self, db: &sheet_db::Db) {
         match db.design_heads(self.listing()) {
             Ok(list) => self.replace_designs(db, list),
@@ -139,6 +147,9 @@ impl Home {
     }
 
     pub fn replace_designs(&mut self, db: &sheet_db::Db, designs: Vec<DesignHead>) {
+        if self.designs != designs {
+            self.viewport_changed();
+        }
         self.designs = designs;
         self.by_name_order.take();
         self.grid_version = self.grid_version.wrapping_add(1);
@@ -201,61 +212,7 @@ impl Home {
 
     /// Whether some thumbnail was drawn while an image it shows was still decoding.
     pub fn previews_awaiting(&self) -> bool {
-        self.previews.values().any(|t| t.awaiting.is_some())
-    }
-
-    /// Draws missing (then image-stale) thumbnails, newest first, for about `budget` of wall
-    /// time (at least one). Returns whether any was drawn; a stale one stays up until its
-    /// replacement is ready, and a file that can't be read shows an empty tile.
-    pub fn build_previews(&mut self, db: &sheet_db::Db, budget: Duration) -> bool {
-        let start = Instant::now();
-        let generation = self.images.generation();
-        let mut todo: Vec<(bool, String, i64)> = self
-            .preview_designs()
-            .filter_map(|d| match self.previews.get(&d.id) {
-                Some(t) if t.revision == d.revision => t.awaiting.is_some_and(|g| g != generation).then(|| (true, d.id.clone(), d.revision)),
-                _ => Some((false, d.id.clone(), d.revision)),
-            })
-            .collect();
-        // Missing ones first; `sort_by_key` is stable, so newest first within each group.
-        todo.sort_by_key(|(stale, ..)| *stale);
-        // Kept thumbnails also depend on the images they show; without a stamp none are kept.
-        let stamp = if todo.is_empty() { None } else { db.asset_stamp().ok() };
-        let kept = self.thumbs.as_deref().zip(stamp);
-        let mut built = false;
-        for (stale, id, revision) in todo {
-            if built && start.elapsed() > budget {
-                break;
-            }
-            built = true;
-            // One kept from an earlier launch decodes in a millisecond or two; drawing one
-            // lays out and paints the whole design.
-            if !stale && let Some(preview) = kept.and_then(|(dir, stamp)| read_thumb(dir, &id, revision, stamp)) {
-                self.previews.insert(id, Thumb { revision, awaiting: None, preview: Some(Rc::new(preview)) });
-                continue;
-            }
-            let (((preview, external), failed), awaiting) = sheet_render::Images::awaiting(|| sheet_render::Images::failing(|| sheet_render::Images::external(|| {
-                db.get(&id).ok().and_then(|rec| {
-                    let (styled, layout) = sheet_render::lay_out(&rec.document, &None, &self.images);
-                    match sheet_render::thumbnail(std::sync::Arc::new(rec.document), styled, layout, THUMB, THUMB_PAD, 2.0, &self.images) {
-                        Ok(Some(px)) => Some(Preview::Image(px)),
-                        Ok(None) => Some(Preview::Empty),
-                        Err(e) => {
-                            eprintln!("[sheet] the thumbnail of design {id} could not be drawn ({e}); its tile stays empty");
-                            None
-                        }
-                    }
-                })
-            })));
-            // One drawn without an image it shows (still loading, or broken) isn't kept, nor one
-            // showing a file or URL: that can change with no new revision or asset stamp.
-            if !awaiting && !failed && !external && let (Some((dir, stamp)), Some(preview)) = (kept, &preview) {
-                write_thumb(dir, &id, revision, stamp, preview);
-            }
-            let awaiting = awaiting.then_some(generation);
-            self.previews.insert(id, Thumb { revision, awaiting, preview: preview.map(Rc::new) });
-        }
-        built
+        self.preview_designs().any(|d| self.previews.get(&d.id).is_some_and(|t| t.awaiting.is_some()))
     }
 
     /// Thumbnails are images; the file list runs no live shaders, so the player stops.
@@ -651,7 +608,7 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
 
 /// Past this many designs the grid builds only the rows in view. Below it every tile is
 /// built, so tiles keep their arrival and reorder animations.
-const VIRTUAL_FROM: usize = 60;
+const VIRTUAL_FROM: usize = 20;
 
 /// One design in the grid: a tile, or a line in the list and archive views.
 fn design_cell(t: &Theme, s: &App, home: &Home, d: &DesignHead, order: usize) -> El {
@@ -722,6 +679,9 @@ fn virtual_grid(home: &Home, columns: usize, cell_w: f32) -> El {
         .on_visible_rows(move |s: &mut App, rows| {
             if !list && let crate::Screen::Home(home) = &mut s.screen {
                 home.visible_rows(rows, columns);
+                if s.headless && let Ok(db) = &s.db {
+                    return home.settle_previews(db);
+                }
             }
             false
         })
@@ -759,7 +719,7 @@ mod tests {
     #[test]
     fn a_large_library_builds_and_draws_only_the_tiles_in_view() {
         let mut app = crate::App::init_at(":memory:".into(), true);
-        let total = VIRTUAL_FROM * 3;
+        let total = 180;
         app.with_home(|h, db| {
             for n in 0..total {
                 assert!(db.create(&format!("Design {n}")).is_ok());
@@ -768,16 +728,67 @@ mod tests {
         });
         let mut rt = rune::Runtime::new(app, crate::view, (1100.0, 760.0), rune::Env::default());
         rt.frame(0.0);
-        let tiles = rt.accessibility_tree().nodes.into_iter().filter(|(_, n)| n.author_id().is_some_and(|k| k.starts_with("tile/"))).count();
-        assert!(tiles > 0 && tiles < total / 2, "{tiles} of {total} tiles were built");
+        // Rune can build overscan rows beyond the grid's reported range.
+        // Include all visible tiles and at most one extra row of thumbnails.
+        let tiles: Vec<_> = rt.accessibility_tree().nodes.into_iter().filter_map(|(_, n)| {
+            let id = n.author_id()?.strip_prefix("tile/")?;
+            Some((id.to_owned(), n.bounds()?))
+        }).collect();
+        assert!(!tiles.is_empty() && tiles.len() < total / 2, "{} of {total} tiles were built", tiles.len());
         rt.update(|app, _| {
             let crate::Screen::Home(h) = &mut app.screen else { panic!("home") };
-            let Ok(db) = &app.db else { panic!("db") };
-            while h.previews_pending() {
-                h.build_previews(db, Duration::MAX);
+            assert!(!h.previews_pending(), "a snapshot must finish its tiles in the first frame");
+            assert!(!h.previews.is_empty());
+            assert_eq!(h.previews.len(), h.preview_designs().count());
+            let mut visible = 0;
+            for (id, rect) in tiles {
+                if rect.y0 < 760.0 - f64::from(GUTTER) && rect.y1 > 52.0 {
+                    assert!(h.previews.contains_key(&id), "missing tile at {rect:?}");
+                    visible += 1;
+                }
             }
-            assert_eq!(h.previews.len(), tiles, "thumbnails are drawn for the tiles shown, no more");
+            assert!(visible > 0 && h.previews.len() <= visible + 4);
         });
+        rt.wheel_event(rune::WheelEvent::new(0.0, -2400.0).at(500.0, 400.0).precise(true));
+        for frame in 1..=12 {
+            rt.frame(f64::from(frame) / 60.0);
+        }
+        rt.update(|app, _| {
+            let crate::Screen::Home(h) = &mut app.screen else { panic!("home") };
+            assert!(h.preview_range.start > 0, "the grid scrolled");
+            assert!(!h.previews_pending());
+            assert!(h.previews.len() < total / 2, "scrolling keeps only nearby images");
+        });
+    }
+
+    #[test]
+    fn a_worker_result_for_an_old_revision_cannot_replace_a_newer_tile() {
+        let dir = tempfile::tempdir().expect("directory");
+        let db = sheet_db::Db::open(&dir.path().join("sheet.db")).expect("open");
+        let design = db.create("Catalog").expect("create");
+        let mut h = home_with(&db);
+        let (wake, ready) = std::sync::mpsc::channel();
+        h.on_previews_ready(move || { let _ = wake.send(std::thread::current().id()); });
+        assert!(!h.build_previews(&db, Duration::ZERO));
+        let worker = ready.recv_timeout(Duration::from_secs(5)).expect("worker wake");
+        assert_ne!(worker, std::thread::current().id());
+        assert!(h.previews.is_empty(), "publication happens on the UI thread");
+
+        let record = db.get(&design.id).expect("record");
+        db.save(&design.id, &record.document, 0).expect("agent edit");
+        h.refresh(&db);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            h.build_previews(&db, Duration::ZERO);
+            if let Some(thumb) = h.previews.get(&design.id) {
+                assert_eq!(thumb.revision, 1);
+                assert!(matches!(thumb.preview.as_deref(), Some(Preview::Empty)));
+                break;
+            }
+            ready.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("new result");
+        }
+        assert!(!h.previews_pending());
+        h.park();
     }
 
     #[test]

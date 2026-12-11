@@ -150,16 +150,11 @@ impl App {
         match &db {
             Ok(db) => {
                 home.refresh(db);
-                // The window shows first; `poll` lays the thumbnails out a few per frame.
+                // The window shows first. A live window schedules thumbnails from poll.
                 // A snapshot has no frames after the first, so it lays them all out now and
                 // waits (up to a limit) for the images they show to decode.
                 if headless {
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                    home.build_previews(db, std::time::Duration::MAX);
-                    while (home.previews_pending() || home.previews_awaiting()) && std::time::Instant::now() < deadline {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                        home.build_previews(db, std::time::Duration::MAX);
-                    }
+                    home.settle_previews(db);
                 }
             }
             Err(e) => home.error = Some(e.clone()),
@@ -320,7 +315,10 @@ impl App {
                     self.tab_order.push(id.to_owned());
                 }
                 match std::mem::replace(&mut self.screen, Screen::Editor(ed)) {
-                    Screen::Home(h) => self.parked_home = Some(h),
+                    Screen::Home(mut h) => {
+                        h.park();
+                        self.parked_home = Some(h);
+                    }
                     Screen::Editor(mut prev) => {
                         prev.park();
                         self.background.push(prev);
@@ -563,13 +561,9 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 tx.wake_after(left.max(std::time::Duration::from_millis(16)));
                 changed |= h.expire_undo(std::time::Instant::now());
             }
-            // Thumbnails lay out a few per frame (about 8 ms of each), newest first.
-            if h.previews_pending() {
-                changed |= h.build_previews(db, std::time::Duration::from_millis(8));
-                if h.previews_pending() {
-                    tx.wake_after(std::time::Duration::from_millis(1));
-                }
-            }
+            // A completed thumbnail wakes Rune. Only headless and synchronous
+            // fallbacks use the time budget here.
+            changed |= h.build_previews(db, std::time::Duration::from_millis(8));
         }
     }
     s.publish_play();
@@ -1485,7 +1479,11 @@ fn main() {
     // Rune coalesces wakeups. Poll still checks for edits from standalone MCP processes.
     let handle = app.handle();
     app.init(move || {
-        let state = App::init();
+        let mut state = App::init();
+        if !state.headless && let Screen::Home(home) = &mut state.screen {
+            let thumbnails = handle.clone();
+            home.on_previews_ready(move || thumbnails.wake());
+        }
         if let Ok(db) = &state.db {
             let edits = handle.clone();
             db.on_edit(move || edits.wake());
