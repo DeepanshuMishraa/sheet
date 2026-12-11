@@ -212,9 +212,10 @@ pub struct Editor {
     pub export_tailwind: bool,
     /// Text being edited in place on the canvas.
     pub canvas_text: Option<CanvasText>,
+    parked: bool,
     /// What the shader player was last told (layout version, gallery open, each box's scale and
     /// stillness); `sync_shaders` skips repeats. `None` makes the next call send it again.
-    pub shader_plan: Option<(u64, bool, Vec<(f32, bool)>)>,
+    shader_plan: Option<(u64, bool, Vec<(f32, bool)>)>,
     /// Bumped on every full layout; the canvas memoizes each top-level frame on it. Starts at
     /// a value no other editor used, so a reopened design never matches an old memo.
     pub canvas_gen: u64,
@@ -776,6 +777,7 @@ impl Editor {
             export_selection: false,
             export_tailwind: false,
             canvas_text: None,
+            parked: false,
             shader_plan: None,
             canvas_gen: next_canvas_epoch(),
             frame_gens: HashMap::new(),
@@ -850,6 +852,7 @@ impl Editor {
     pub fn sync_shaders(&mut self) {
         /// Device pixels the moving shaders may draw per frame, together.
         const MOVING_BUDGET: f32 = 2.5e6;
+        if self.parked { return; }
         let zoom_scale = (2.0 * self.zoom).log2().ceil().exp2().clamp(0.25, 2.0);
         let view = self.padded_view();
         // The shader boxes change only with the layout; the camera moves far more often.
@@ -868,29 +871,38 @@ impl Editor {
         let on_screen = |[x, y, w, h]: [f32; 4]| {
             view.is_none_or(|[x0, y0, x1, y1]| x + w >= x0 && x <= x1 && y + h >= y0 && y <= y1)
         };
-        let mut jobs = Vec::new();
-        for (id, [x, y, w, h], shader, params) in &self.shader_boxes.1 {
-            jobs.push(sheet_shaders::Job { key: id.clone(), shader, params: params.clone(), size: (*w, *h), scale: zoom_scale, still: !on_screen([*x, *y, *w, *h]) });
-        }
-        let moving: f32 = jobs.iter().filter(|j| !j.still).map(|j| j.size.0 * j.size.1 * j.scale * j.scale).sum();
-        if moving > MOVING_BUDGET {
+        let boxes = &self.shader_boxes.1;
+        let gallery = self.left == LeftTab::Shaders;
+        let moving: f32 = boxes.iter().filter(|(_, rect, ..)| on_screen(*rect))
+            .map(|(_, [_, _, w, h], ..)| w * h * zoom_scale * zoom_scale).sum();
+        let active_scale = if moving > MOVING_BUDGET {
             // Snap the shared factor to eighths so small layout changes don't redraw everything.
             let factor = ((MOVING_BUDGET / moving).sqrt() * 8.0).floor().max(1.0) / 8.0;
-            for j in jobs.iter_mut().filter(|j| !j.still) {
-                j.scale = (j.scale * factor).max(0.25);
-            }
+            (zoom_scale * factor).max(0.25)
+        } else {
+            zoom_scale
+        };
+        // Offscreen frames only serve as a placeholder until the camera reaches them.
+        let quality = |rect| if on_screen(rect) { (active_scale, false) } else { (0.25, true) };
+        // Keys, sizes and params follow the layout version. Camera moves usually keep
+        // this plan, including gallery defaults, entirely unchanged.
+        if let Some((version, show_gallery, plan)) = &self.shader_plan
+            && *version == self.version && *show_gallery == gallery
+            && plan.iter().copied().eq(boxes.iter().map(|(_, rect, ..)| quality(*rect)))
+        {
+            return;
         }
-        if self.left == LeftTab::Shaders {
+        let plan: Vec<_> = boxes.iter().map(|(_, rect, ..)| quality(*rect)).collect();
+        let mut jobs = Vec::with_capacity(boxes.len() + if gallery { sheet_shaders::all().len() } else { 0 });
+        for ((id, [_, _, w, h], shader, params), &(scale, still)) in boxes.iter().zip(&plan) {
+            jobs.push(sheet_shaders::Job { key: id.clone(), shader, params: params.clone(), size: (*w, *h), scale, still });
+        }
+        if gallery {
             for shader in sheet_shaders::all() {
                 jobs.push(sheet_shaders::Job { key: format!("gallery/{}", shader.name), shader, params: shader.defaults(), size: GALLERY_TILE, scale: 2.0, still: false });
             }
         }
-        // Keys, sizes and params follow the layout version; the camera only moves scale and still.
-        let plan = (self.version, self.left == LeftTab::Shaders, jobs.iter().map(|j| (j.scale, j.still)).collect());
-        if self.shader_plan.as_ref() == Some(&plan) {
-            return;
-        }
-        self.shader_plan = Some(plan);
+        self.shader_plan = Some((self.version, gallery, plan));
         self.shader_frames = sheet_render::Frames(self.player.set_jobs(jobs));
     }
 
@@ -1782,13 +1794,25 @@ impl Editor {
             .collect()
     }
 
-    /// Writes the open design, branch, page and selection for agents' `getSelection`, when
-    /// they changed since the last write. A failed write keeps the old one and tries again.
+    /// Parked tabs keep their editable state. The player belongs to the visible
+    /// screen, which will produce fresh pixel handles when the tab is restored.
+    pub fn park(&mut self) {
+        self.parked = true;
+        self.shader_plan = None;
+        if !self.shader_frames.0.is_empty() {
+            self.shader_frames = sheet_render::Frames::default();
+            self.canvas_gen += 1;
+        }
+    }
+
     /// Another tab may have replaced the shared selection while this one was parked.
     pub fn reactivated(&mut self) {
+        self.parked = false;
         self.published_focus = None;
     }
 
+    /// Writes the open design, branch, page and selection for agents' `getSelection`, when
+    /// they changed since the last write. A failed write keeps the old one and tries again.
     pub fn publish_focus(&mut self, db: &Db) {
         if self.published_focus.as_ref().is_some_and(|old| {
             old.design_id == self.design.id && old.page_id == self.page
@@ -4971,7 +4995,16 @@ mod tests {
         ed.set_camera([0.0, 0.0], 0.25);
         assert!(plan(&ed)[0].0 < full, "zoomed out draws fewer pixels");
         ed.set_camera([-1.0e6, -1.0e6], 1.0);
-        assert!(plan(&ed)[0].1, "off screen holds a still frame");
+        assert_eq!(plan(&ed)[0], (0.25, true), "off screen holds a low-resolution still");
+        let epoch = ed.canvas_gen;
+        assert!(!ed.shader_frames.0.is_empty());
+        ed.park();
+        ed.sync_shaders();
+        assert!(ed.shader_frames.0.is_empty());
+        assert!(ed.canvas_gen > epoch);
+        ed.reactivated();
+        ed.sync_shaders();
+        assert_eq!(ed.shader_frames.0.len(), 1);
     }
 
     #[test]

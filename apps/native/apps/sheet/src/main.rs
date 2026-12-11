@@ -297,7 +297,6 @@ impl App {
                 // It missed agents' writes and its shaders while it was behind.
                 ed.reload(db);
                 // The player drew another screen meanwhile: hand it this one's plan again.
-                ed.shader_plan = None;
                 ed.sync_shaders();
                 ed.refresh_comments(db);
                 Ok(ed)
@@ -322,7 +321,10 @@ impl App {
                 }
                 match std::mem::replace(&mut self.screen, Screen::Editor(ed)) {
                     Screen::Home(h) => self.parked_home = Some(h),
-                    Screen::Editor(prev) => self.background.push(prev),
+                    Screen::Editor(mut prev) => {
+                        prev.park();
+                        self.background.push(prev);
+                    }
                 }
             }
             Err(e) => match &mut self.screen {
@@ -344,7 +346,8 @@ impl App {
         }
         // The editor's shader jobs replaced the thumbnails' stills; ask for them again.
         home.sync_shaders();
-        if let Screen::Editor(ed) = std::mem::replace(&mut self.screen, Screen::Home(home)) {
+        if let Screen::Editor(mut ed) = std::mem::replace(&mut self.screen, Screen::Home(home)) {
+            ed.park();
             self.background.push(ed);
         }
         self.publish_play();

@@ -95,6 +95,37 @@ fn every_shader_draws() {
     }
 }
 
+#[test]
+fn reused_bindings_and_targets_match_fresh_draws() {
+    let gpu = match Gpu::try_new(Gpu::instance(), None) {
+        Ok(g) => g,
+        Err(e) if std::env::var("RUNE_ALLOW_NO_GPU").is_ok() => return eprintln!("skipping: no GPU ({e})"),
+        Err(e) => panic!("{e}"),
+    };
+    let shader = get("mesh-gradient").expect("registered shader");
+    let base = shader.parse_params(&json!({ "speed": 1.0 }));
+    let edited = shader.parse_params(&json!({ "speed": 0.6, "colors": ["#f00", "#0fc"] }));
+    let mut live = Renderer::new(&gpu);
+    let mut last = None;
+    for (params, size, scale, t) in [
+        (&base, (79.0, 38.0), 1.0, 0.0),
+        (&base, (79.0, 38.0), 1.0, 1.0),
+        (&edited, (79.0, 38.0), 1.0, 1.0),
+        (&edited, (158.0, 76.0), 0.5, 1.0),
+        (&edited, (81.0, 40.0), 1.5, 2.0),
+        (&base, (79.0, 38.0), 1.0, 0.0),
+    ] {
+        let frame = live.render(shader, params, size, scale, t).expect("live draw");
+        let cold = Renderer::new(&gpu).render(shader, params, size, scale, t).expect("cold draw");
+        assert_eq!((frame.width, frame.height), (cold.width, cold.height));
+        assert!(frame.rgba == cold.rgba, "stale uniforms or staging contents at {size:?}, {scale}x, t={t}");
+        if t == 1.0 && params == &base {
+            assert!(last.as_ref() != Some(&frame.rgba), "time changes the pixels");
+        }
+        last = Some(frame.rgba);
+    }
+}
+
 use rune::render::Gpu;
 
 /// `SHEET_SHADER_SHEET=out.png cargo test -p sheet-shaders contact_sheet -- --ignored` draws
