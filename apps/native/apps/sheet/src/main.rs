@@ -5,6 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod benchmarks;
 mod code_clipboard;
 mod figma_import;
 mod component_props;

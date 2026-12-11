@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Exercise a release sheet-mcp over loopback. See LATENCY.md for the workload."""
+
+import argparse
+import csv
+import hashlib
+import http.client
+import json
+import os
+import re
+import resource
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+
+def run(port, frames, cycles, rate):
+    def rpc(method, params, session=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+        headers = {"Content-Type": "application/json", "Connection": "close"}
+        if session:
+            headers["Mcp-Session-Id"] = session
+        try:
+            body = json.dumps(dict(jsonrpc="2.0", id=1, method=method, params=params))
+            conn.request("POST", "/mcp", body, headers)
+            response = conn.getresponse()
+            data = response.read()
+            end = time.perf_counter()
+            assert response.status == 200, data[:200]
+            result = json.loads(data)["result"]
+            if not session:
+                return response.getheader("Mcp-Session-Id")
+            assert not result["isError"], result["content"][0]["text"][:250]
+            return end, json.loads(result["content"][0]["text"])
+        finally:
+            conn.close()
+
+    sessions = [rpc("initialize", {"clientInfo": {"name": f"Agent {i}"}}) for i in range(8)]
+    assert all(sessions) and len(set(sessions)) == 8
+
+    def tool(index, method, **arguments):
+        return rpc("tools/call", dict(name=method, arguments=arguments), sessions[index])
+
+    design = tool(0, "createDesign", name="Catalog")[1]["id"]
+    html = "<style>main{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}" \
+           "article{background:#efefef;padding:8px}h2{font-size:16px}</style>"
+    for frame in range(frames):
+        html += "<main style='width:960px;height:800px;overflow:hidden'>"
+        for card in range(24):
+            html += f"<article><h2>Item {frame}-{card}</h2><p>In stock · {card} units</p></article>"
+        html += "</main>"
+    seed = tool(0, "writeHtml", designId=design, html=html)[1]
+    root = seed["rootIds"][0]
+    nodes = tool(0, "getWebDocument", designId=design)[1]["document"]["nodes"]
+    assert len(nodes) == 121 * frames
+    text = next(k for k, v in nodes.items() if v.get("text") == "Item 0-0")
+    cards = sorted((v["order"], k) for k, v in nodes.items() if v.get("parentId") == root)
+    ids = [k for _, k in cards[:20]]
+    print(f"{len(nodes)} nodes, html sha256={hashlib.sha256(html.encode()).hexdigest()}", file=sys.stderr)
+
+    def request(i, due):
+        lane = i % 8
+        cycle = i // 8
+        name, args = [
+            ("setText", dict(nodeId=text, text=f"Updated {cycle}.")),
+            ("getTreeSummary", dict(rootId=root)),
+            ("getComputedStyles", dict(nodeIds=ids)),
+            ("getWebDocument", dict(rootId=root)),
+            ("listDesigns", {}),
+            ("getComputedStyles", dict(nodeIds=ids[::-1])),
+            ("getTreeSummary", dict(depth=40)),
+            ("listPages", {}),
+        ][lane]
+        if name != "listDesigns":
+            args["designId"] = design
+        sent = time.perf_counter()
+        end, result = tool(lane, name, **args)
+        if name == "listDesigns":
+            assert result[0]["id"] == design
+        else:
+            version = result["revision"] - seed["revision"] - 1
+            marker = f"Updated {version}." if version >= 0 else "Item 0-0"
+            if name == "setText":
+                assert result["applied"] and version == cycle
+            elif name == "getTreeSummary":
+                assert marker in result["outline"]
+            elif name == "getComputedStyles":
+                assert len(result["nodes"]) == 20 and result["nodes"][ids[0]]["box"]
+            elif name == "getWebDocument":
+                assert result["document"]["nodes"][text]["text"] == marker
+        return cycle, lane, name, round((sent - due) * 1e6), round((end - due) * 1e6)
+
+    # Issue calls on a fixed clock. A slow reply must not delay scheduling the next one.
+    with ThreadPoolExecutor(max_workers=32) as pool:
+        start = time.perf_counter()
+        jobs = []
+        for i in range((cycles + 8) * 8):
+            due = start + i / rate
+            while (remaining := due - time.perf_counter()) > 0:
+                time.sleep(min(remaining, 0.001))
+            jobs.append(pool.submit(request, i, due))
+        out = csv.writer(sys.stdout)
+        out.writerow(("cycle", "lane", "tool", "send_lag_us", "scheduled_to_reply_us"))
+        for job in jobs:
+            row = job.result()
+            if row[0] >= 8:
+                out.writerow(row)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary")
+    parser.add_argument("--cycles", type=int, default=200)
+    parser.add_argument("--rate", type=int, default=160)
+    parser.add_argument("--frames", type=int, default=24)
+    args = parser.parse_args()
+    if not 1 <= args.frames <= 40 or args.rate <= 0 or args.cycles <= 0:
+        parser.error("Use 1–40 frames and positive cycles and rate")
+    with tempfile.TemporaryDirectory() as data:
+        env = dict(os.environ, SHEET_DATA_DIR=data, SHEET_MCP_ADDR="127.0.0.1:0")
+        with subprocess.Popen([args.binary], env=env, stderr=subprocess.PIPE, text=True) as server:
+            try:
+                line = server.stderr.readline()
+                match = re.search(r"http://127\.0\.0\.1:(\d+)/mcp", line)
+                if not match:
+                    raise RuntimeError(line)
+                print(f"server pid={server.pid}", file=sys.stderr, flush=True)
+                run(int(match[1]), args.frames, args.cycles, args.rate)
+            finally:
+                server.terminate()
+                server.wait(timeout=10)
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    mib = usage.ru_maxrss / (1024 ** 2 if sys.platform == "darwin" else 1024)
+    print(f"server CPU {usage.ru_utime + usage.ru_stime:.3f} s, peak RSS {mib:.1f} MiB", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
