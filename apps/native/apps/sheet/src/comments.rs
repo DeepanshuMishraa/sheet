@@ -71,6 +71,8 @@ struct Comparison {
     main_revision: i64,
     draft_revision: i64,
     conflicted: bool,
+    /// Whether it shows every image; one still loading redraws it when it arrives.
+    images: crate::panels::ImagesShown,
 }
 
 impl ReviewUi {
@@ -489,6 +491,17 @@ impl Editor {
         self.refresh_comments(db);
     }
 
+    /// After an image arrives: redraws a comparison or canvas preview drawn without it.
+    /// Nothing to do (one check each) unless one was drawn while images were loading.
+    pub fn refresh_awaiting_previews(&mut self, db: &Db) {
+        if let Some((thread, branch)) = self.comment_ui.comparison.as_ref().filter(|c| c.images == crate::panels::ImagesShown::Loading).map(|c| (c.thread.clone(), c.branch.clone()))
+            && let Err(error) = self.compare_comment_fix(db, &thread, &branch)
+        {
+            self.status = Some(error);
+        }
+        crate::panels::refresh_awaiting_export_preview(self);
+    }
+
     fn compare_comment_fix(&mut self, db: &Db, id: &str, branch: &str) -> Result<(), String> {
         let c = db.comment(&self.design.id, id).map_err(|e| e.to_string())?;
         if !matches!(&c.status, Status::Proposed { branch_id, .. } if branch_id == branch) {
@@ -507,15 +520,15 @@ impl Editor {
         } else {
             proposed
         };
-        let [before, after_crop] = review_crops(&main.document, &after, &c.anchor, &self.images)
-            .ok_or_else(|| "This comment has no area to preview.".to_owned())?;
+        // Stored images decode now; a remote one not loaded yet is left out, not waited for.
+        let images = self.images.preview();
         let capture = |doc, crop: ReviewCrop| {
             let cap = sheet_render::capture::capture_region(
                 Rc::new(doc),
                 &crop.page,
                 crop.rect,
                 &[],
-                &self.images,
+                &images,
             )
             .map_err(|e| e.to_string())?;
             let rgba = image::load_from_memory(&cap.bytes)
@@ -527,12 +540,23 @@ impl Editor {
                 rgba.into_raw(),
             ))
         };
+        // One span from crops through both captures: an image landing between them still
+        // counts, so the stored comparison says whether it is complete.
+        let ((captured, awaiting), failed) = sheet_render::Images::failing(|| {
+            sheet_render::Images::awaiting(|| {
+                let [before, after_crop] = review_crops(&main.document, &after, &c.anchor, &images)
+                    .ok_or_else(|| "This comment has no area to preview.".to_owned())?;
+                Ok::<_, String>((capture(main.document, before)?, capture(after, after_crop)?))
+            })
+        });
+        let (before, after) = captured?;
         self.comment_ui.comparison = Some(Comparison {
             thread: id.into(),
             branch: branch.into(),
             conflicted,
-            before: capture(main.document, before)?,
-            after: capture(after, after_crop)?,
+            images: crate::panels::ImagesShown::of(awaiting, failed),
+            before,
+            after,
             main_revision: main.summary.revision,
             draft_revision: draft.revision,
         });
@@ -1114,6 +1138,8 @@ fn thread(t: &Theme, ed: &Editor, c: &Comment, number: usize) -> El {
             row().gap(4.0)
                 .child(ghost(t, &format!("comment/compare/{id}"), "Compare").on_press(move |s: &mut App| {
                     s.with_editor(|e, db| {
+                        // Compare is how a failed image is retried; it fetches in the background.
+                        e.images.retry_failed();
                         if let Err(error) = e.compare_comment_fix(db, &compare_thread, &compare) {
                             e.status = Some(error);
                         }
@@ -1133,6 +1159,9 @@ fn thread(t: &Theme, ed: &Editor, c: &Comment, number: usize) -> El {
             ] {
                 card = card.child(label(title, ty::XS, t.muted_fg))
                     .child(el().w_full().h(138.0).fill(t.well).pixels_fit(pixels, rune::SurfaceFit::Fit));
+            }
+            if let Some(note) = preview.images.note("Click Compare") {
+                card = card.child(label(note, ty::XS, t.muted_fg).wrap().w_full());
             }
         }
         return card;

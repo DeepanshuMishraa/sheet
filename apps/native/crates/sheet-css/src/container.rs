@@ -54,6 +54,9 @@ impl Container {
 pub struct ContainerQuery {
     pub name: Option<String>,
     condition: String,
+    /// Whether the condition tests the block axis, so only a `size` container answers it.
+    /// Worked out once here: the cascade asks for every element a rule matches.
+    block_axis: bool,
 }
 
 impl ContainerQuery {
@@ -62,17 +65,19 @@ impl ContainerQuery {
         let q = query.trim();
         let first = q.split_whitespace().next().unwrap_or("");
         let named = !first.is_empty() && !first.starts_with('(') && !matches!(first, "not" | "and" | "or");
-        if named {
-            ContainerQuery { name: Some(first.to_owned()), condition: q[first.len()..].trim().to_ascii_lowercase() }
+        let (name, condition) = if named {
+            (Some(first.to_owned()), q[first.len()..].trim().to_ascii_lowercase())
         } else {
-            ContainerQuery { name: None, condition: q.to_ascii_lowercase() }
-        }
+            (None, q.to_ascii_lowercase())
+        };
+        let block_axis = condition.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .any(|word| matches!(word, "height" | "min-height" | "max-height" | "block-size" | "min-block-size" | "max-block-size" | "aspect-ratio" | "orientation"));
+        ContainerQuery { name, condition, block_axis }
     }
 
     /// Size-contained ancestors support every axis used by a query, including under negation.
     pub fn supports(&self, axes: Axes) -> bool {
-        axes == Axes::Both || !self.condition.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-            .any(|word| matches!(word, "height" | "min-height" | "max-height" | "block-size" | "min-block-size" | "max-block-size" | "aspect-ratio" | "orientation"))
+        axes == Axes::Both || !self.block_axis
     }
 
     #[cfg(test)]

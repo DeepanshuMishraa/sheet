@@ -89,7 +89,9 @@ fn segs(options: &[(&str, &str)]) -> Vec<Seg> {
 pub struct ExportPreview {
     doc: std::rc::Weak<sheet_model::Document>,
     root: Option<String>,
-    pixels: rune::Pixels,
+    pub(crate) pixels: rune::Pixels,
+    /// Whether it shows every image; one still loading redraws it when it arrives.
+    pub(crate) images: ImagesShown,
 }
 
 /// The start of the code the Export tab would write, for the settings it was made with.
@@ -128,13 +130,59 @@ fn export_root(ed: &Editor) -> Option<String> {
     if ed.export_selection { ed.selected.clone().or_else(|| ed.page.clone()) } else { ed.page.clone() }
 }
 
+/// Whether a preview shows every image it names. Kept with the preview, so its note stays
+/// as long as the pixels it describes and goes when a complete one replaces them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ImagesShown {
+    All,
+    /// Some remote image was still loading; the preview redraws when one arrives.
+    Loading,
+    /// Some image could not load; drawing the preview again retries it.
+    Failed,
+}
+
+impl ImagesShown {
+    /// What `awaiting` and `failed` (from [`sheet_render::Images`]) say about a drawing.
+    pub fn of(awaiting: bool, failed: bool) -> ImagesShown {
+        if awaiting { ImagesShown::Loading } else if failed { ImagesShown::Failed } else { ImagesShown::All }
+    }
+
+    /// The line shown under the preview, if any.
+    pub fn note(self, again: &str) -> Option<String> {
+        match self {
+            ImagesShown::All => None,
+            ImagesShown::Loading => Some("Some images are still loading; they appear here when they arrive.".into()),
+            ImagesShown::Failed => Some(format!("Some images could not load. {again} to try them again.")),
+        }
+    }
+}
+
+/// Draws the canvas preview of `root`. Remote images still loading are left out and drawn
+/// in when they arrive ([`refresh_awaiting_export_preview`]); the UI never waits on them.
+pub(crate) fn draw_export_preview(ed: &mut Editor, root: Option<String>) {
+    let ((preview, awaiting), failed) = sheet_render::Images::failing(|| sheet_render::Images::awaiting(|| image_preview(ed, root.as_deref())));
+    match preview {
+        Ok(pixels) => ed.export_preview = Some(ExportPreview { doc: std::rc::Rc::downgrade(&ed.doc), root, pixels, images: ImagesShown::of(awaiting, failed) }),
+        Err(err) => ed.status = Some(format!("Could not preview the image ({err}).")),
+    }
+}
+
+/// Redraws a canvas preview drawn while images were loading, if it still shows the design.
+pub fn refresh_awaiting_export_preview(ed: &mut Editor) {
+    let Some(preview) = ed.export_preview.as_ref().filter(|p| p.images == ImagesShown::Loading) else { return };
+    if std::rc::Weak::ptr_eq(&preview.doc, &std::rc::Rc::downgrade(&ed.doc)) {
+        let root = preview.root.clone();
+        draw_export_preview(ed, root);
+    }
+}
+
 fn image_preview(ed: &Editor, root: Option<&str>) -> Result<rune::Pixels, String> {
     let opts = sheet_render::CaptureOptions {
         root,
         width: 1440.0,
         pixel_ratio: 1.0,
         format: sheet_render::ImageFormat::Png,
-        images: &ed.images,
+        images: &ed.images.preview(),
     };
     let capture = sheet_render::capture(ed.doc.clone(), &opts).map_err(|e| e.to_string())?;
     let rgba = image::load_from_memory(&capture.bytes).map_err(|e| e.to_string())?.into_rgba8();
@@ -235,16 +283,18 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
         actions = actions.child(ghost(t, "export/preview", "Canvas preview").on_press(|s: &mut App| {
             let Some(ed) = s.editor_mut() else { return };
             let root = if ed.export_selection { ed.selected.clone().or_else(|| ed.page.clone()) } else { ed.page.clone() };
-            match image_preview(ed, root.as_deref()) {
-                Ok(pixels) => ed.export_preview = Some(ExportPreview { doc: std::rc::Rc::downgrade(&ed.doc), root, pixels }),
-                Err(err) => ed.status = Some(format!("Could not preview the image ({err}).")),
-            }
+            // Preview again is how a failed image is retried; it fetches in the background.
+            ed.images.retry_failed();
+            draw_export_preview(ed, root);
         }));
         if let Some(preview) = ed.export_preview.as_ref().filter(|preview| {
             preview.root.as_ref() == root && std::rc::Weak::ptr_eq(&preview.doc, &std::rc::Rc::downgrade(&ed.doc))
         }) {
             body = body.child(label("Canvas preview", ty::XS, t.muted_fg)).child(el().key("export/image-preview").w_full().h(144.0)
                 .fill(t.well).pixels_fit(&preview.pixels, rune::SurfaceFit::Fit));
+            if let Some(note) = preview.images.note("Click Canvas preview") {
+                body = body.child(label(note, ty::XS, t.muted_fg).wrap().w_full());
+            }
         }
         match ed.export_format {
             ExportFormat::Svg => body = body.child(label("Vector SVG: boxes, borders, gradients, icons, images and text stay editable. Shaders and blur need PNG.", ty::XS, t.muted_fg).wrap().w_full()),

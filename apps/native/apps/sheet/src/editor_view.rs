@@ -463,35 +463,57 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
 }
 
 fn pages(t: &Theme, ed: &Editor) -> El {
-    let mut list = col().w_full().gap(1.0);
-    for page in ed.doc.pages() {
-        let on = page.id == ed.page;
-        let id = page.id.clone();
-        let key = format!("page/{}", page.id.as_deref().unwrap_or("main"));
-        if let Some((editing, edit)) = &ed.page_edit
-            && *editing == page.id
-        {
-            list = list.child(field_input(
-                t,
-                text_input(edit, ty::SM)
-                    .key(format!("{key}/name"))
-                    .autofocus()
-                    .label("Page name")
-                    .w_full()
-                    .color(t.ink)
-                    .on_edit(|s: &mut App| s.editor_edit(|e| e.page_edit.as_mut().map(|(_, edit)| edit)))
-                    .on_submit(|s: &mut App, _tx| s.with_editor(|e, db| e.rename_page(db)))
-                    // Clicking away saves the name and closes the field, as Return does.
-                    .on_focus_lost(|s: &mut App, _tx| s.with_editor(|e, db| e.rename_page(db))),
-                &format!("{key}/name"),
-            ));
-            continue;
-        }
-        let rename_id = page.id.clone();
-        let menu_page = page.id.clone();
-        let name = page.name.clone();
-        let deletable = ed.doc.pages().len() > 1;
-        list = list.child(
+    // Only the rows in view are built: a file of a thousand pages lists as fast as one of five.
+    let list = col().key("page-rows").w_full().growth(GrowthSpec::default())
+        .virtual_rows(
+            ed.lists().pages.len(),
+            LAYER_ROW + 1.0,
+            |s: &App, i| {
+                let id = s.editor().and_then(|e| e.lists().pages.get(i).and_then(|p| p.id.clone()));
+                std::borrow::Cow::Owned(format!("page-row/{}", id.as_deref().unwrap_or("main")))
+            },
+            |s: &App, i| match s.editor() {
+                Some(e) => page_row(&s.view_theme.get(), e, i),
+                None => el(),
+            },
+        )
+        .virtual_rows_version((&ed.design.id, ed.design.revision));
+    col().w_full().px(8.0).pb(6.0)
+        .child(section(t, "Pages", Some(icon_button(t, "page/new", "plus", "Add a page").on_press(|s: &mut App| s.with_editor(|e, db| e.add_page(db))))).px(4.0))
+        .child(col().key("pages").w_full().max_h((LAYER_ROW + 1.0) * 4.0 - 1.0).scroll(ScrollSpec::default()).child(list))
+}
+
+/// Row `i` of the pages list: the page, or its name field while it is renamed.
+fn page_row(t: &Theme, ed: &Editor, i: usize) -> El {
+    let lists = ed.lists();
+    let deletable = lists.pages.len() > 1;
+    let Some(page) = lists.pages.get(i) else { return el() };
+    let on = page.id == ed.page;
+    let id = page.id.clone();
+    let key = format!("page/{}", page.id.as_deref().unwrap_or("main"));
+    let row_key = format!("page-row/{}", page.id.as_deref().unwrap_or("main"));
+    if let Some((editing, edit)) = &ed.page_edit
+        && *editing == page.id
+    {
+        return el().key(row_key).w_full().pb(1.0).child(field_input(
+            t,
+            text_input(edit, ty::SM)
+                .key(format!("{key}/name"))
+                .autofocus()
+                .label("Page name")
+                .w_full()
+                .color(t.ink)
+                .on_edit(|s: &mut App| s.editor_edit(|e| e.page_edit.as_mut().map(|(_, edit)| edit)))
+                .on_submit(|s: &mut App, _tx| s.with_editor(|e, db| e.rename_page(db)))
+                // Clicking away saves the name and closes the field, as Return does.
+                .on_focus_lost(|s: &mut App, _tx| s.with_editor(|e, db| e.rename_page(db))),
+            &format!("{key}/name"),
+        ));
+    }
+    let rename_id = page.id.clone();
+    let menu_page = page.id.clone();
+    let name = page.name.clone();
+    el().key(row_key).w_full().pb(1.0).child(
             row().felt().key(key).w_full().h(LAYER_ROW).px(6.0).gap(7.0).items_center().radius(6.0)
                 .fill(if on { t.field } else { Color::TRANSPARENT })
                 .hover(t.hover)
@@ -513,11 +535,7 @@ fn pages(t: &Theme, ed: &Editor) -> El {
                 })
                 .child(el().size(14.0, 14.0).center().child(icon("file", 12.0, if on { t.ink } else { t.muted_fg.alpha(0.7) })))
                 .child(label(page.name.clone(), ty::SM, if on { t.ink } else { t.muted_fg }).truncate().grow(1.0).min_w(0.0)),
-        );
-    }
-    col().w_full().px(8.0).pb(6.0)
-        .child(section(t, "Pages", Some(icon_button(t, "page/new", "plus", "Add a page").on_press(|s: &mut App| s.with_editor(|e, db| e.add_page(db))))).px(4.0))
-        .child(col().key("pages").w_full().max_h(LAYER_ROW * 4.0 + 3.0).scroll(ScrollSpec::default()).child(list))
+    )
 }
 
 fn page_menu(page: &sheet_model::PageId, deletable: bool, at: crate::menu::Anchor) -> Menu {
@@ -577,7 +595,7 @@ fn layers(t: &Theme, ed: &Editor) -> El {
 
 /// Components under the layers: make one from the selection, insert an instance.
 fn components(t: &Theme, ed: &Editor, height: f32) -> El {
-    let mut list = col().w_full().gap(1.0).px(8.0).pb(8.0);
+    let mut list = col().w_full().px(8.0).pb(8.0);
     if ed.doc.components.is_empty() {
         let cap = |k: &str| el().px(5.0).h(18.0).radius(4.0).center().fill(t.field).border(1.0, t.field_edge).child(label(k.to_owned(), ty::MONO_XS, t.muted_fg));
         let mac = cfg!(target_os = "macos");
@@ -590,40 +608,21 @@ fn components(t: &Theme, ed: &Editor, height: f32) -> El {
                     .child(cap(keys[0])).child(cap(keys[1])).child(cap(keys[2])))
                 .child(label("to make a component", ty::XS, t.muted_fg)),
         );
-    }
-    for c in ed.doc.components.values() {
-        if let Some((editing, edit)) = &ed.component_edit
-            && *editing == c.id
-        {
-            let key = format!("component/{}/name", c.id);
-            list = list.child(field_input(
-                t,
-                text_input(edit, ty::SM)
-                    .key(key.clone())
-                    .autofocus()
-                    .label("Component name")
-                    .w_full()
-                    .color(t.ink)
-                    .on_edit(|s: &mut App| s.editor_edit(|e| e.component_edit.as_mut().map(|(_, edit)| edit)))
-                    .on_submit(|s: &mut App, _tx| s.with_editor(|e, db| e.rename_component(db))),
-                &key,
-            ));
-            continue;
-        }
-        let (id, menu_id) = (c.id.clone(), c.id.clone());
-        let uses = ed.doc.instances.values().filter(|i| i.component_id == c.id).count();
-        let duplicate = ed.doc.components.values().any(|other| other.id != c.id && other.name.eq_ignore_ascii_case(&c.name));
-        let generic = matches!(c.name.as_str(), "div" | "span" | "a" | "p" | "svg" | "nav" | "button");
+    } else {
+        // Only the rows in view are built, each counting its own uses: a library of a
+        // thousand components costs what the ten on screen do.
         list = list.child(
-            row().key(format!("component/{}", c.id)).w_full().h(LAYER_ROW).px(6.0).gap(7.0).items_center().radius(6.0).hover(t.component.alpha(0.08)).focusable(true).felt().press_scale(mo::PRESS)
-                .help("Click to go to it · right-click to insert, rename, copy or delete")
-                .child(el().size(14.0, 14.0).center().child(icon("component", 12.0, t.component)))
-                .child(label(c.name.clone(), ty::SM, t.ink).truncate().grow(1.0).min_w(0.0))
-                .children((duplicate || generic).then(|| label("!", ty::SM, t.destructive)
-                    .help(if duplicate { "Another component has this name" } else { "Name this component for what it does" })))
-                .child(label(format!("{uses}"), ty::MONO_XS, t.muted_fg).px(5.0).h(16.0).radius(5.0).fill(t.field))
-                .on_press(move |s: &mut App| s.with_editor(|e, db| e.go_to_component(db, &id)))
-                .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut Tx| s.open_menu(component_menu(&menu_id, p.into()))),
+            col().key("component-rows").w_full().growth(GrowthSpec::default())
+                .virtual_rows(
+                    ed.lists().components.len(),
+                    LAYER_ROW + 1.0,
+                    |s: &App, i| std::borrow::Cow::Owned(format!("component-row/{}", s.editor().and_then(|e| e.lists().components.get(i).cloned()).as_deref().unwrap_or("none"))),
+                    |s: &App, i| match s.editor() {
+                        Some(e) => component_row(&s.view_theme.get(), e, i),
+                        None => el(),
+                    },
+                )
+                .virtual_rows_version((&ed.design.id, ed.design.revision)),
         );
     }
     let selected = ed.selected.as_ref().is_some_and(|id| matches!(ed.doc.nodes.get(id), Some(Node::Element(_))));
@@ -665,6 +664,43 @@ fn components(t: &Theme, ed: &Editor, height: f32) -> El {
     col().key("components/panel").w_full().h(height).shrink().min_h(COMPONENTS_MIN).child(grip)
         .child(section(t, "Components", Some(add)).px(12.0).pt(4.0))
         .child(col().key("components").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list))
+}
+
+/// Row `i` of the components list: the component, or its name field while it is renamed.
+fn component_row(t: &Theme, ed: &Editor, i: usize) -> El {
+    let Some(c) = ed.lists().components.get(i).and_then(|id| ed.doc.components.get(id)) else { return el() };
+    if let Some((editing, edit)) = &ed.component_edit
+        && *editing == c.id
+    {
+        let key = format!("component/{}/name", c.id);
+        return el().w_full().pb(1.0).child(field_input(
+            t,
+            text_input(edit, ty::SM)
+                .key(key.clone())
+                .autofocus()
+                .label("Component name")
+                .w_full()
+                .color(t.ink)
+                .on_edit(|s: &mut App| s.editor_edit(|e| e.component_edit.as_mut().map(|(_, edit)| edit)))
+                .on_submit(|s: &mut App, _tx| s.with_editor(|e, db| e.rename_component(db))),
+            &key,
+        ));
+    }
+    let (id, menu_id) = (c.id.clone(), c.id.clone());
+    let uses = ed.doc.instances.values().filter(|i| i.component_id == c.id).count();
+    let duplicate = ed.doc.components.values().any(|other| other.id != c.id && other.name.eq_ignore_ascii_case(&c.name));
+    let generic = matches!(c.name.as_str(), "div" | "span" | "a" | "p" | "svg" | "nav" | "button");
+    el().w_full().pb(1.0).child(
+        row().key(format!("component/{}", c.id)).w_full().h(LAYER_ROW).px(6.0).gap(7.0).items_center().radius(6.0).hover(t.component.alpha(0.08)).focusable(true).felt().press_scale(mo::PRESS)
+            .help("Click to go to it · right-click to insert, rename, copy or delete")
+            .child(el().size(14.0, 14.0).center().child(icon("component", 12.0, t.component)))
+            .child(label(c.name.clone(), ty::SM, t.ink).truncate().grow(1.0).min_w(0.0))
+            .children((duplicate || generic).then(|| label("!", ty::SM, t.destructive)
+                .help(if duplicate { "Another component has this name" } else { "Name this component for what it does" })))
+            .child(label(format!("{uses}"), ty::MONO_XS, t.muted_fg).px(5.0).h(16.0).radius(5.0).fill(t.field))
+            .on_press(move |s: &mut App| s.with_editor(|e, db| e.go_to_component(db, &id)))
+            .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut Tx| s.open_menu(component_menu(&menu_id, p.into()))),
+    )
 }
 
 /// A component's menu: place it, copy its code, or delete it.
@@ -1123,28 +1159,57 @@ fn assets(t: &Theme, ed: &Editor) -> El {
             }
         });
     });
+    let grid = if ed.assets.is_empty() {
+        col().w_full().px(12.0).child(label("Upload an image.", ty::XS, t.muted_fg).wrap().w_full())
+    } else {
+        // Only the rows in view are built, so a library of thousands opens as fast as one of ten.
+        let ids = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            ed.assets.iter().for_each(|a| a.id.hash(&mut h));
+            h.finish()
+        };
+        col().key("asset-rows").w_full().px(12.0).growth(GrowthSpec::default())
+            .virtual_rows(
+                ed.assets.len().div_ceil(ASSET_COLUMNS),
+                ASSET_ROW,
+                |s: &App, i| std::borrow::Cow::Owned(format!("asset-row/{}", s.editor().and_then(|e| e.assets.get(i * ASSET_COLUMNS)).map_or("none", |a| a.id.as_str()))),
+                |s: &App, i| match s.editor() {
+                    Some(e) => asset_row(&s.view_theme.get(), e, i),
+                    None => el(),
+                },
+            )
+            .virtual_rows_version((&ed.design.id, ids))
+    };
+    col().w_full().grow(1.0).min_h(0.0)
+        .child(col().w_full().px(12.0).py(10.0).child(upload))
+        .child(col().key("assets").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(grid))
+}
+
+/// Asset tiles a row of the Assets tab holds.
+const ASSET_COLUMNS: usize = 2;
+/// A tile, the name under it and the gap to the next row.
+const ASSET_ROW: f32 = crate::editor::GALLERY_TILE.1 + 4.0 + 16.0 + 8.0;
+
+/// Row `i` of the Assets tab. Tiles show a preview decoded at twice their size, not the image.
+fn asset_row(t: &Theme, ed: &Editor, i: usize) -> El {
     let (w, h) = crate::editor::GALLERY_TILE;
-    let mut grid = row().w_full().flex_wrap().gap(8.0).px(12.0).pb(12.0);
-    for a in &ed.assets {
+    let mut cells = row().w_full().h(ASSET_ROW).gap(8.0).pb(8.0);
+    for a in ed.assets.iter().skip(i * ASSET_COLUMNS).take(ASSET_COLUMNS) {
         let mut tile = el().size(w, h).radius(8.0).clip_rounded(8.0).fill(t.well);
-        if let Some((px, _)) = ed.images.get(&a.src()) {
+        if let Some(px) = ed.images.thumb(&a.src(), (w.max(h) * 2.0) as u32) {
             tile = tile.child(el().size(w, h).pixels_fit(&px, rune::SurfaceFit::Fit));
         }
         let (item, del) = (a.clone(), a.id.clone());
-        grid = grid.child(
+        cells = cells.child(
             col().key(format!("asset/{}", a.id)).gap(4.0)
                 .child(tile.focusable(true).help(format!("{} · {} KB", a.name, a.size / 1024)).on_press(move |s: &mut App| s.with_editor(|e, db| e.insert_asset(db, &item))))
-                .child(row().w(w).items_center().gap(4.0)
+                .child(row().w(w).h(16.0).items_center().gap(4.0)
                     .child(label(a.name.clone(), ty::XS, t.muted_fg).truncate().grow(1.0).min_w(0.0))
                     .child(el().child(crate::icons::icon("trash", 14.0, t.muted_fg)).key(format!("asset-delete/{}", a.id)).help("Delete this asset").on_press(move |s: &mut App| s.with_editor(|e, db| e.delete_asset(db, &del))))),
         );
     }
-    if ed.assets.is_empty() {
-        grid = grid.child(label("Upload an image.", ty::XS, t.muted_fg).wrap().w_full());
-    }
-    col().w_full().grow(1.0).min_h(0.0)
-        .child(col().w_full().px(12.0).py(10.0).child(upload))
-        .child(col().key("assets").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(grid))
+    cells
 }
 
 /// The Shaders tab: every shader running live; press one to place it on the page.
@@ -1553,10 +1618,17 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
         }
         let (paint, live, wrap) = (&paint, &live, &wrap);
         let lifting = if id.is_some() && id == lifted_root { lifted } else { None };
-        // Duplicated designs share node IDs, and Rune keeps these memos across tabs.
-        let version = (&ed.design.id, ed.design.revision, ed.canvas_gen, live_gen, motion_gen, holds_selection, t.dark, lifting);
+        // Duplicated designs share node IDs, and Rune keeps these memos across tabs. A commit
+        // inside one frame bumps that frame's generation only, so the rest keep their memo.
+        let frame_gen = id.as_ref().and_then(|id| ed.frame_gens.get(id)).copied().unwrap_or(0);
+        let version = (&ed.design.id, ed.canvas_gen, frame_gen, live_gen, motion_gen, holds_selection, t.dark, lifting);
+        let paint_awaits = &ed.paint_awaits;
         world = world.child(memo(key.clone(), version, move || {
-            paint.boxed_with(r, [0.0, 0.0], live, wrap).unwrap_or_else(el).key(key)
+            let (painted, awaits) = sheet_render::Images::awaiting(|| paint.boxed_with(r, [0.0, 0.0], live, wrap));
+            if awaits {
+                paint_awaits.set(true);
+            }
+            painted.unwrap_or_else(el).key(key)
         }));
     }
     if let Some(i) = lifted.and_then(|id| layout.by_node.get(id))
@@ -1855,6 +1927,83 @@ fn drag_rect(a: [f32; 2], b: [f32; 2]) -> [f32; 4] {
 
 #[cfg(test)]
 mod tests {
+    /// Times what a person waits for in a large design: opening it, the left tabs, each page
+    /// (twice, to show what a second visit costs) and the first components. Run on a copy:
+    /// `SHEET_BENCH_DIR=<data dir> SHEET_BENCH_DESIGN=<id> cargo test --release -p sheet bench_switches -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a benchmark on a real database; needs SHEET_BENCH_DIR and SHEET_BENCH_DESIGN"]
+    fn bench_switches() {
+        let (Ok(dir), Ok(design)) = (std::env::var("SHEET_BENCH_DIR"), std::env::var("SHEET_BENCH_DESIGN")) else { return };
+        let mut app = crate::App::init_at(std::path::Path::new(&dir).join("sheet.db"), true);
+        let t = std::time::Instant::now();
+        app.open(&design);
+        eprintln!("open design\t{:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        let Some(ed) = app.editor() else { panic!("design {design} did not open") };
+        let pages: Vec<sheet_model::PageId> = ed.doc.pages().into_iter().map(|p| p.id).collect();
+        let components: Vec<String> = ed.doc.components.keys().take(6).cloned().collect();
+        let mut rt = rune::Runtime::new(app, crate::view, (1440.0, 900.0), rune::Env::default());
+        let mut now = 0.0;
+        // What a press does, then the frame that shows it (view, layout, paint).
+        let mut step = |rt: &mut rune::Runtime<crate::App>, label: &str, act: &dyn Fn(&mut crate::App)| {
+            let t = std::time::Instant::now();
+            rt.update(|app, _| act(app));
+            now += 0.5;
+            rt.frame(now);
+            eprintln!("{label}\t{:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        };
+        let tab = |tab: crate::editor::LeftTab| move |app: &mut crate::App| app.with_editor(|e, db| {
+            if tab == crate::editor::LeftTab::Assets {
+                e.refresh_assets(db);
+            }
+            e.set_left(tab);
+        });
+        step(&mut rt, "first editor frame", &|_| {});
+        step(&mut rt, "Layers → Assets", &tab(crate::editor::LeftTab::Assets));
+        step(&mut rt, "Assets → Layers", &tab(crate::editor::LeftTab::Layers));
+        step(&mut rt, "Layers → Assets again", &tab(crate::editor::LeftTab::Assets));
+        step(&mut rt, "Assets → Layers again", &tab(crate::editor::LeftTab::Layers));
+        // The first pages, the last and back to the first: a long file's far end costs no more.
+        let visits: Vec<(usize, &sheet_model::PageId)> = pages.iter().enumerate().skip(1).take(5).chain(pages.iter().enumerate().skip(6).last()).chain(pages.first().map(|p| (0, p))).collect();
+        for round in ["", " again"] {
+            for &(n, p) in &visits {
+                step(&mut rt, &format!("page {}{round}", n + 1), &|app| app.with_editor(|e, db| {
+                    e.rename_page(db);
+                    e.set_page(p.clone());
+                }));
+            }
+        }
+        for c in &components {
+            step(&mut rt, &format!("component {c}"), &|app| app.with_editor(|e, db| e.go_to_component(db, c)));
+        }
+    }
+
+    /// A design opened fresh lists its pages and components at once, before any edit.
+    #[test]
+    fn a_reopened_design_lists_its_pages_and_components() {
+        let mut app = crate::App::init_at(":memory:".into(), true);
+        app.create();
+        let (mut page, mut component) = (None, String::new());
+        app.with_editor(|ed, db| {
+            ed.add_frame(db, 400.0, 300.0, "Card");
+            ed.define_component(db);
+            component = ed.doc.components.keys().next().cloned().expect("a component");
+            ed.add_page(db);
+            page = ed.page.clone();
+        });
+        let Some(page) = page else { panic!("an added page") };
+        let Ok(db) = &app.db else { panic!("db") };
+        let Some(id) = app.editor().map(|e| e.design.id.clone()) else { panic!("an open design") };
+        let Ok(rec) = db.get(&id) else { panic!("the saved design") };
+        let fresh = crate::editor::Editor::open(rec.summary, rec.document, sheet_shaders::Player::spawn(), app.images.clone());
+        app.screen = crate::Screen::Editor(Box::new(fresh));
+        let mut rt = rune::Runtime::new(app, crate::view, (1100.0, 760.0), rune::Env::default());
+        rt.frame(0.0);
+        let keys: Vec<String> = rt.accessibility_tree().nodes.into_iter().filter_map(|(_, n)| n.author_id().map(str::to_owned)).collect();
+        for key in ["page/main".to_owned(), format!("page/{page}"), format!("component/{component}")] {
+            assert!(keys.contains(&key), "{key} is not listed");
+        }
+    }
+
     #[test]
     fn layers_expose_an_accessible_outline_and_disclosure() {
         use rune::accesskit::{Action, Role};

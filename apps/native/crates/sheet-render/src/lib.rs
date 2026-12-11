@@ -10,6 +10,8 @@ pub mod images;
 pub mod paint;
 pub mod text_host;
 
+use std::collections::HashMap;
+
 use sheet_css::{Env, StyledTree};
 use sheet_layout::Layout;
 use sheet_model::{Document, PageId};
@@ -77,9 +79,10 @@ fn style_and_lay_out_in(doc: &Document, roots: &[String], size: (f32, f32), view
 /// lay out the same page of an earlier `doc`: a live resize redoes one frame, not the page.
 ///
 /// Only an absolutely placed top-level root is independent of its siblings, so anything else
-/// returns `None` and the caller lays the page out in full. Other roots keep their box and
-/// styled indices; the replaced root's old entries stay unreferenced until the next full
-/// layout. Container queries and selectors that need sibling context use full layout.
+/// returns `None` and the caller lays the page out in full. The result is compact, in the
+/// preorder a full layout has, so indices of other roots move but nothing stale stays: an
+/// editor can splice commit after commit. Container queries and selectors that need sibling
+/// context use full layout.
 pub fn relayout_root(doc: &Document, page: &PageId, images: &Images, styled: &StyledTree, layout: &Layout, root: &str) -> Option<(StyledTree, Layout)> {
     relayout_root_live(doc, page, images, styled, layout, root, page_box(doc, page), Default::default())
 }
@@ -103,67 +106,70 @@ pub fn relayout_root_live(doc: &Document, page: &PageId, images: &Images, styled
     let mut host = RuneHost { images: &natural };
     let (one_styled, one) = style_and_lay_out_in(doc, &[root.to_owned()], size, viewport, &mut host, state);
     let new_box = *one.by_node.get(root)?;
-
-    // Styled nodes 1.. of the new tree go after the old ones; its scope (0) is the old scope.
-    let mut st = styled.clone();
-    let mut replaced = vec![old_styled];
-    while let Some(i) = replaced.pop() {
-        let node = &styled.nodes[i];
-        if let Some(id) = node.node_id() {
-            st.by_id.remove(id);
-        }
-        replaced.extend(&node.children);
-    }
-    let off_s = st.nodes.len() - 1;
-    let map_s = |i: usize| if i == 0 { 0 } else { i + off_s };
-    for n in one_styled.nodes.into_iter().skip(1) {
-        let mut n = n;
-        n.parent = n.parent.map(map_s);
-        n.children = n.children.into_iter().map(map_s).collect();
-        st.nodes.push(n);
-    }
-    for (id, i) in one_styled.by_id {
-        if i != 0 {
-            st.by_id.insert(id, map_s(i));
-        }
-    }
-    let new_styled = *st.by_id.get(root)?;
-    for c in &mut st.nodes[0].children {
-        if *c == old_styled {
-            *c = new_styled;
-        }
+    let new_styled = *one_styled.by_id.get(root)?;
+    // A root that stops being free-placed moves its siblings: that takes the whole page.
+    if !matches!(one_styled.nodes[new_styled].style.position, Position::Absolute | Position::Fixed) {
+        return None;
     }
 
-    // Boxes 1.. likewise; the page box (0) stays the old one.
-    let mut lay = layout.clone();
-    let mut replaced = vec![old_box];
-    while let Some(i) = replaced.pop() {
-        let b = &layout.boxes[i];
-        if let Some(id) = styled.nodes[b.styled].node_id()
-            && lay.by_node.get(id) == Some(&i)
-        {
-            lay.by_node.remove(id);
-        }
-        replaced.extend(&b.children);
-    }
-    let off_b = lay.boxes.len() - 1;
-    let map_b = |j: usize| if j == 0 { 0 } else { j + off_b };
-    for b in one.boxes.into_iter().skip(1) {
-        let mut b = b;
-        b.styled = map_s(b.styled);
-        b.children = b.children.into_iter().map(map_b).collect();
-        lay.boxes.push(b);
-    }
-    for (id, j) in one.by_node {
-        if j != 0 {
-            lay.by_node.insert(id, map_b(j));
+    // Both trees keep preorder, so copying the old ones in order with the new subtree in place
+    // of the old one leaves nothing of the old subtree behind: every index stays reachable.
+    let mut st = StyledTree {
+        nodes: Vec::with_capacity(styled.nodes.len()),
+        by_id: HashMap::with_capacity(styled.by_id.len()),
+        container_queries: styled.container_queries,
+        sibling_selectors: styled.sibling_selectors,
+    };
+    let (mut old_s, mut new_s) = (vec![usize::MAX; styled.nodes.len()], vec![usize::MAX; one_styled.nodes.len()]);
+    old_s[0] = 0;
+    new_s[0] = 0;
+    let mut from_new_s = vec![false];
+    st.nodes.push(styled.nodes[0].clone());
+    for &top in &styled.nodes[0].children {
+        let (src, start, map, fresh) = if top == old_styled { (&one_styled.nodes, new_styled, &mut new_s, true) } else { (&styled.nodes, top, &mut old_s, false) };
+        let mut stack = vec![start];
+        while let Some(i) = stack.pop() {
+            map[i] = st.nodes.len();
+            st.nodes.push(src[i].clone());
+            from_new_s.push(fresh);
+            stack.extend(src[i].children.iter().rev());
         }
     }
-    for c in &mut lay.boxes[0].children {
-        if *c == old_box {
-            *c = map_b(new_box);
+    // The scope still lists the old root among its children: it now means the new one.
+    old_s[old_styled] = new_s[new_styled];
+    for (n, &fresh) in st.nodes.iter_mut().zip(&from_new_s) {
+        let map = if fresh { &new_s } else { &old_s };
+        n.parent = n.parent.map(|p| map[p]);
+        n.children.iter_mut().for_each(|c| *c = map[*c]);
+    }
+    st.by_id.extend(styled.by_id.iter().filter(|&(_, &i)| old_s[i] != usize::MAX).map(|(id, &i)| (id.clone(), old_s[i])));
+    st.by_id.extend(one_styled.by_id.iter().filter(|&(_, &i)| i != 0 && new_s[i] != usize::MAX).map(|(id, &i)| (id.clone(), new_s[i])));
+
+    // Boxes likewise; the page box (0) stays the old one.
+    let mut lay = Layout { boxes: Vec::with_capacity(layout.boxes.len()), by_node: HashMap::with_capacity(layout.by_node.len()), size: layout.size };
+    let (mut old_b, mut new_b) = (vec![usize::MAX; layout.boxes.len()], vec![usize::MAX; one.boxes.len()]);
+    old_b[0] = 0;
+    new_b[0] = 0;
+    let mut from_new_b = vec![false];
+    lay.boxes.push(layout.boxes[0].clone());
+    for &top in &layout.boxes[0].children {
+        let (src, start, map, fresh) = if top == old_box { (&one.boxes, new_box, &mut new_b, true) } else { (&layout.boxes, top, &mut old_b, false) };
+        let mut stack = vec![start];
+        while let Some(i) = stack.pop() {
+            map[i] = lay.boxes.len();
+            lay.boxes.push(src[i].clone());
+            from_new_b.push(fresh);
+            stack.extend(src[i].children.iter().rev());
         }
     }
+    old_b[old_box] = new_b[new_box];
+    for (b, &fresh) in lay.boxes.iter_mut().zip(&from_new_b) {
+        let (boxes, styles) = if fresh { (&new_b, &new_s) } else { (&old_b, &old_s) };
+        b.styled = styles[b.styled];
+        b.children.iter_mut().for_each(|c| *c = boxes[*c]);
+    }
+    lay.by_node.extend(layout.by_node.iter().filter(|&(_, &j)| old_b[j] != usize::MAX).map(|(id, &j)| (id.clone(), old_b[j])));
+    lay.by_node.extend(one.by_node.iter().filter(|&(_, &j)| j != 0 && new_b[j] != usize::MAX).map(|(id, &j)| (id.clone(), new_b[j])));
     Some((st, lay))
 }
 

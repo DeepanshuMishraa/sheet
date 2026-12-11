@@ -204,6 +204,8 @@ CREATE INDEX IF NOT EXISTS `design_version_design_idx` ON `design_version` (`use
 CREATE TABLE IF NOT EXISTS `canvas_transaction` (`design_id` text NOT NULL, `user_id` text NOT NULL, `author_user_id` text, `target_key` text NOT NULL, `transaction_id` text NOT NULL, `base_revision` integer NOT NULL, `revision` integer NOT NULL, `transaction` text NOT NULL, `created_at` integer NOT NULL, PRIMARY KEY(`user_id`, `design_id`, `target_key`, `transaction_id`), FOREIGN KEY (`design_id`,`user_id`) REFERENCES `design`(`id`,`user_id`) ON UPDATE no action ON DELETE cascade);
 CREATE INDEX IF NOT EXISTS `canvas_transaction_target_revision_idx` ON `canvas_transaction` (`user_id`,`design_id`,`target_key`,`revision`);
 CREATE TABLE IF NOT EXISTS `asset` (`id` text PRIMARY KEY NOT NULL, `user_id` text NOT NULL, `name` text NOT NULL, `media_type` text NOT NULL, `size` integer NOT NULL, `storage_key` text, `data` text, `created_at` integer NOT NULL, FOREIGN KEY (`user_id`) REFERENCES `user`(`id`) ON UPDATE no action ON DELETE cascade);
+-- Covers `asset_stamp`: count, newest and total size without reading the image bytes.
+CREATE INDEX IF NOT EXISTS `asset_stamp_idx` ON `asset` (`user_id`,`created_at`,`size`);
 CREATE TABLE IF NOT EXISTS `user_preferences` (`user_id` text PRIMARY KEY NOT NULL, `shortcuts` text NOT NULL, `updated_at` integer NOT NULL, FOREIGN KEY (`user_id`) REFERENCES `user`(`id`) ON UPDATE no action ON DELETE cascade);
 CREATE TABLE IF NOT EXISTS `design_comment` (`id` text NOT NULL, `design_id` text NOT NULL, `user_id` text NOT NULL, `node_id` text NOT NULL, `node_label` text NOT NULL, `body` text NOT NULL, `author` text DEFAULT 'user' NOT NULL, `resolved_at` integer, `created_at` integer NOT NULL, `updated_at` integer NOT NULL, PRIMARY KEY(`id`, `user_id`), FOREIGN KEY (`design_id`,`user_id`) REFERENCES `design`(`id`,`user_id`) ON UPDATE no action ON DELETE cascade);
 CREATE TABLE IF NOT EXISTS `design_layer_state` (`design_id` text NOT NULL, `user_id` text NOT NULL, `collapsed` text NOT NULL, `updated_at` integer NOT NULL, PRIMARY KEY(`design_id`, `user_id`), FOREIGN KEY (`design_id`,`user_id`) REFERENCES `design`(`id`,`user_id`) ON UPDATE no action ON DELETE cascade);
@@ -268,13 +270,17 @@ impl Db {
             Listing::Active => "archived_at IS NULL",
             Listing::Archived => "archived_at IS NOT NULL",
         };
+        // Counting `"kind":` is close enough for a card's subtitle. SQLite counts it (each one
+        // removed shortens the text by 7 characters), so no document is copied out to count.
         let q = format!(
-            "SELECT id, name, revision, archived_at, created_at, updated_at, canvas_document FROM design WHERE user_id = ?1 AND {filter} ORDER BY updated_at DESC"
+            "SELECT id, name, revision, archived_at, created_at, updated_at, \
+             COALESCE((length(canvas_document) - length(replace(canvas_document, '\"kind\":', ''))) / 7, 0) \
+             FROM design WHERE user_id = ?1 AND {filter} ORDER BY updated_at DESC"
         );
-        let mut stmt = self.conn.prepare(&q).map_err(sql("list designs"))?;
+        let mut stmt = self.conn.prepare_cached(&q).map_err(sql("list designs"))?;
         let rows = stmt
             .query_map(params![LOCAL_USER], |r| {
-                let doc: Option<String> = r.get(6)?;
+                let count: i64 = r.get(6)?;
                 Ok(DesignSummary {
                     id: r.get(0)?,
                     name: r.get(1)?,
@@ -282,8 +288,7 @@ impl Db {
                     archived_at: r.get(3)?,
                     created_at: r.get(4)?,
                     updated_at: r.get(5)?,
-                    // Counting `"kind":` is cheap and close enough for a card's subtitle.
-                    node_count: doc.map(|d| d.matches("\"kind\":").count()).unwrap_or(0),
+                    node_count: usize::try_from(count).unwrap_or(0),
                 })
             })
             .map_err(sql("list designs"))?;
@@ -659,16 +664,40 @@ impl Db {
     }
 
     pub fn assets(&self, scope: AssetScope<'_>) -> Result<Vec<(String, String, String, i64)>, DbError> {
-        let design = match scope {
-            AssetScope::Design(design) => Some(design),
-            AssetScope::All => None,
+        // Each filter and the order come from an index: `design_id` and `created_at` sit after
+        // the image bytes in the row, so a scan reading them reads every image.
+        let read = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
+        let rows = match scope {
+            AssetScope::Design(design) => self
+                .conn
+                .prepare_cached(
+                    "SELECT id, name, media_type, size, created_at FROM asset WHERE user_id = ?1 AND design_id = ?2
+                     UNION ALL SELECT id, name, media_type, size, created_at FROM asset WHERE user_id = ?1 AND design_id IS NULL
+                     ORDER BY created_at DESC",
+                )
+                .and_then(|mut stmt| stmt.query_map(params![LOCAL_USER, design], read)?.collect::<Result<Vec<_>, _>>()),
+            AssetScope::All => self
+                .conn
+                .prepare_cached("SELECT id, name, media_type, size FROM asset WHERE user_id = ?1 ORDER BY created_at DESC")
+                .and_then(|mut stmt| stmt.query_map(params![LOCAL_USER], read)?.collect::<Result<Vec<_>, _>>()),
         };
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, name, media_type, size FROM asset WHERE user_id = ?1 AND (?2 IS NULL OR design_id IS NULL OR design_id = ?2) ORDER BY created_at DESC")
-            .map_err(sql("list assets"))?;
-        let rows = stmt.query_map(params![LOCAL_USER, design], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map_err(sql("list assets"))?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(sql("read assets"))
+        rows.map_err(sql("list assets"))
+    }
+
+    /// A number that changes when assets are added, removed or replaced. Caches of what was
+    /// drawn with them (thumbnails, layouts) key on it, since none of that moves a design's
+    /// revision. Reads only the columns before the image bytes.
+    pub fn asset_stamp(&self) -> Result<i64, DbError> {
+        self.conn
+            .prepare_cached("SELECT count(*), coalesce(max(created_at), 0), coalesce(sum(size), 0) FROM asset WHERE user_id = ?1")
+            .and_then(|mut stmt| stmt.query_row(params![LOCAL_USER], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))))
+            .map(|(count, newest, bytes)| count.wrapping_mul(1_000_003).wrapping_add(newest).wrapping_mul(1_000_003).wrapping_add(bytes))
+            .map_err(sql("read asset stamp"))
+    }
+
+    /// The database file, or `None` for one in memory. Caches of what was read key on it.
+    pub fn file(&self) -> Option<&str> {
+        self.conn.path().filter(|p| !p.is_empty())
     }
 
     /// The current revision alone, cheap enough to poll.

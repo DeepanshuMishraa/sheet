@@ -2,7 +2,10 @@
 //! selected, a compact outline instead of the whole document, the styles that actually apply,
 //! a text change without a transaction, components with their props, and code out.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use sheet_db::now_ms;
@@ -16,32 +19,64 @@ use crate::tools::{Ctx, Out, ToolError, apply_ops, design_images, iso, load, opt
 const MAX_OUTLINE_LINES: usize = 1_500;
 const MAX_STYLE_NODES: usize = 20;
 
+type Laid = Rc<(sheet_css::StyledTree, Layout)>;
+
+thread_local! {
+    /// This worker's last page layout, with the shared document it lays out (held, so that
+    /// address can't name another document while the entry lives). Documents come from the
+    /// revision-checked cache in `load`, so outline and style reads of an unchanged design
+    /// lay out nothing. Keyed on the asset table's stamp too: an image deleted or added
+    /// changes sizes without a new revision. One entry: a large page's layout runs to megabytes.
+    static LAID: RefCell<Option<(Arc<Document>, Option<NodeId>, i64, Laid)>> = const { RefCell::new(None) };
+}
+
 /// Layouts per page, computed on first use.
 struct Boxes<'d> {
-    doc: &'d Document,
+    doc: &'d Arc<Document>,
     db: &'d sheet_db::Db,
-    images: Option<sheet_render::Images>,
-    pages: HashMap<Option<NodeId>, (sheet_css::StyledTree, Layout)>,
+    /// Images read for this request, with the asset stamp they were read under.
+    images: Option<(Option<i64>, sheet_render::Images)>,
+    pages: HashMap<Option<NodeId>, Laid>,
 }
 
 impl<'d> Boxes<'d> {
-    fn new(doc: &'d Document, db: &'d sheet_db::Db) -> Self {
+    fn new(doc: &'d Arc<Document>, db: &'d sheet_db::Db) -> Self {
         Boxes { doc, db, images: None, pages: HashMap::new() }
     }
 
     /// `[x, y, width, height]` of `id`'s border box, rounded to the pixel.
     fn rect(&mut self, id: &str) -> Option<[f32; 4]> {
         let page = sheet_render::page_of(self.doc, id);
-        let (_, layout) = self.page(&page);
+        let laid = self.page(&page);
+        let layout = &laid.1;
         let b = layout.by_node.get(id).and_then(|i| layout.boxes.get(*i))?;
         Some(b.rect.map(f32::round))
     }
 
-    fn page(&mut self, page: &Option<NodeId>) -> &(sheet_css::StyledTree, Layout) {
-        self.pages.entry(page.clone()).or_insert_with(|| {
-            let images = self.images.get_or_insert_with(|| design_images(self.db, self.doc));
-            sheet_render::lay_out(self.doc, page, images)
-        })
+    fn page(&mut self, page: &Option<NodeId>) -> Laid {
+        if let Some(laid) = self.pages.get(page) {
+            return laid.clone();
+        }
+        // Without a stamp, nothing is reused.
+        let stamp = self.db.asset_stamp().ok();
+        let kept = LAID.with_borrow(|kept| {
+            kept.as_ref().filter(|(doc, p, s, _)| Arc::ptr_eq(doc, self.doc) && p == page && Some(*s) == stamp).map(|(.., laid)| laid.clone())
+        });
+        let laid = kept.unwrap_or_else(|| {
+            // Images read under another stamp may show a deleted or replaced asset.
+            if self.images.as_ref().is_none_or(|(s, _)| *s != stamp) {
+                self.images = Some((stamp, design_images(self.db, self.doc)));
+            }
+            let images = self.images.as_ref().map(|(_, images)| images.clone()).unwrap_or_default();
+            let ((laid, external), failed) = sheet_render::Images::failing(|| sheet_render::Images::external(|| sheet_render::lay_out(self.doc, page, &images)));
+            let laid = Rc::new(laid);
+            // Kept only when it rests on the database alone: not when an image failed to read
+            // (the next read retries) or came from a file or URL (it can change unseen).
+            LAID.set(stamp.filter(|_| !failed && !external).map(|s| (self.doc.clone(), page.clone(), s, laid.clone())));
+            laid
+        });
+        self.pages.insert(page.clone(), laid.clone());
+        laid
     }
 }
 
@@ -235,8 +270,8 @@ impl Ctx<'_> {
         let mut out = serde_json::Map::new();
         for (page, set) in by_page {
             let viewport = sheet_render::page_box(&doc, &page);
-            let (styled, layout) = boxes.page(&page);
-            let sizes = sheet_render::container_sizes(styled, layout);
+            let laid = boxes.page(&page);
+            let sizes = sheet_render::container_sizes(&laid.0, &laid.1);
             let matched = sheet_css::StyledTree::matched_declarations(&doc, &page, sheet_css::Env { viewport }, &set, &sizes);
             for id in set {
                 out.insert(id.clone(), json!({ "styles": matched.get(&id), "box": boxes.rect(&id), "inline": doc.element(&id).map(|e| &e.styles) }));

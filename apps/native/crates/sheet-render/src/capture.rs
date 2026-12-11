@@ -285,6 +285,18 @@ fn draw_scene(gpu: &Gpu, target: &Offscreen, renderer: &mut Renderer, rt: &mut R
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, target, rt);
 }
 
+/// A drawn thumbnail as PNG bytes, to keep between launches.
+pub fn encode_png(pixels: &rune::Pixels) -> Result<Vec<u8>, CaptureError> {
+    let (w, h, rgba) = pixels.to_rgba().ok_or_else(|| CaptureError::Encode("the image holds no pixels".into()))?;
+    encode(&rgba, w, h, ImageFormat::Png)
+}
+
+/// PNG bytes from [`encode_png`] as pixels again.
+pub fn decode_png(bytes: &[u8]) -> Result<rune::Pixels, CaptureError> {
+    let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).map_err(|e| CaptureError::Encode(e.to_string()))?.into_rgba8();
+    Ok(rune::Pixels::from_rgba(image.width(), image.height(), image.into_raw()))
+}
+
 pub(crate) fn encode(rgba: &[u8], w: u32, h: u32, format: ImageFormat) -> Result<Vec<u8>, CaptureError> {
     use image::ImageEncoder;
     let mut out = Vec::new();

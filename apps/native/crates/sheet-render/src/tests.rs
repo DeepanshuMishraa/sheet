@@ -185,6 +185,30 @@ fn asset_sources_name_their_ids() {
 }
 
 #[test]
+fn an_asynchronous_store_decodes_off_the_caller_and_previews_at_their_size() {
+    let img = image::RgbaImage::from_pixel(400, 100, image::Rgba([0, 0, 255, 255]));
+    let mut png = Vec::new();
+    let _ = image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png);
+    let assets: AssetSource = std::sync::Arc::new(move |id: &str| (id == "wide").then(|| png.clone()));
+    let store = Images::new(assets, true);
+    let ((full, thumb), awaited) = Images::awaiting(|| (store.get("/api/asset/wide"), store.thumb("/api/asset/wide", 40)));
+    assert!(full.is_none() && thumb.is_none(), "nothing decodes on the caller's thread");
+    assert!(awaited, "the caller learns it asked for images still loading");
+    let start = std::time::Instant::now();
+    while store.generation() < 2 {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "the decoders never finished");
+        std::thread::yield_now();
+    }
+    let Some((px, natural)) = store.get("/api/asset/wide") else { panic!("the image did not arrive") };
+    assert_eq!(natural, (400.0, 100.0));
+    assert_eq!(px.size(), (400, 100));
+    let Some(small) = store.thumb("/api/asset/wide", 40) else { panic!("the preview did not arrive") };
+    assert_eq!(small.size(), (40, 10), "a preview fits its side and keeps its shape");
+    store.forget("/api/asset/wide");
+    assert!(store.is_empty(), "forgetting an image drops its previews too");
+}
+
+#[test]
 fn a_sweep_keeps_only_the_images_the_new_screen_uses() {
     let store = Images::default();
     let red = red_png_data_url();
@@ -363,10 +387,13 @@ fn a_root_splice_removes_hidden_boxes_and_keeps_other_roots() {
     let mut after = before.clone();
     let Some(sheet_model::Node::Element(child)) = after.nodes.get_mut("b") else { panic!("fixture child") };
     child.styles.insert("display".into(), "none".into());
-    let (_, sampled) = relayout_root(&after, &None, no_images(), &styled, &layout, "f").unwrap();
+    let (sampled_styled, sampled) = relayout_root(&after, &None, no_images(), &styled, &layout, "f").unwrap();
     assert!(layout.by_node.contains_key("b"));
     assert!(!sampled.by_node.contains_key("b"));
-    assert_eq!(sampled.by_node["p"], layout.by_node["p"]);
+    // The splice renumbers boxes in preorder, so the other root keeps its box, not its index.
+    let (old, new) = (&layout.boxes[layout.by_node["p"]], &sampled.boxes[sampled.by_node["p"]]);
+    assert_eq!(new.rect, old.rect);
+    assert_eq!(sampled_styled.nodes[new.styled].node_id(), Some("p"));
 }
 
 #[test]
@@ -467,4 +494,46 @@ fn css_matrix_reaches_raster_and_vector_exports() {
     let Some(capture) = capture_or_skip(d, &selection) else { return };
     assert_eq!((capture.width, capture.height), (60, 40));
     assert!(near(decode(&capture).get_pixel(30, 20), [0, 0, 255]));
+}
+
+#[test]
+fn percent_decoding_keeps_multibyte_text_whole() {
+    // A `%` right before a multibyte character once sliced the str mid-character and panicked.
+    assert_eq!(crate::images::percent_decode("a%é%41"), "a%é%41".replace("%41", "A").into_bytes());
+    assert_eq!(crate::images::percent_decode("%"), b"%".to_vec());
+    assert_eq!(crate::images::percent_decode("%E2%9C%93"), "✓".as_bytes().to_vec());
+}
+
+#[test]
+fn a_preview_store_reuses_decoded_images_and_never_fetches_inline() {
+    let red = red_png_data_url();
+    let shared = Images::default();
+    assert!(shared.get(&red).is_some());
+    // The source is gone, but the decoded image is still shown.
+    let preview = shared.preview();
+    let unreadable = Images::new(std::sync::Arc::new(|_: &str| None), true);
+    assert!(preview.get(&red).is_some(), "an image already decoded is reused");
+    let ((got, awaited), external) = Images::external(|| Images::awaiting(|| unreadable.preview().get("https://127.0.0.1:9/x.png")));
+    assert!(got.is_none() && awaited, "a remote image is left to the shared store's background fetch");
+    assert!(external, "a URL is read from outside the database");
+}
+
+#[test]
+fn retrying_reloads_only_images_that_failed() {
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = reads.clone();
+    let red = red_png_data_url();
+    let assets: AssetSource = std::sync::Arc::new(move |_: &str| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        None
+    });
+    let store = Images::new(assets, false);
+    assert!(store.get(&red).is_some());
+    assert!(store.get("/api/asset/gone").is_none());
+    assert!(store.get("/api/asset/gone").is_none(), "a failure is remembered");
+    assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+    store.retry_failed();
+    assert!(store.get("/api/asset/gone").is_none());
+    assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 2, "a retried failure loads again");
+    assert_eq!(store.len(), 2, "the decoded image stays");
 }

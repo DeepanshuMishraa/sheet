@@ -81,6 +81,8 @@ pub struct App {
     /// The file browser while a design is open, kept with its laid-out thumbnails so going
     /// back is instant and only changed files lay out again.
     parked_home: Option<Home>,
+    /// Where the file list keeps thumbnails between launches (`Home::thumbs`).
+    thumbs: Option<std::path::PathBuf>,
     /// The open menu, if any (`menu.rs`).
     pub menu: Option<menu::Menu>,
     pub paint_picker: Option<inspector::PaintPicker>,
@@ -135,14 +137,26 @@ impl App {
         let onboarding = (!headless && (onboarding::ALWAYS || !prefs.onboarded)).then(|| onboarding::Onboarding::new());
         let images = sheet_render::Images::new(asset_source(path.clone()), true);
         let player = sheet_shaders::Player::spawn();
-        let mut home = Home::new(images.clone(), player.clone());
+        // One folder per database file, so a copy (`SHEET_DATA_DIR`, a test db) beside the
+        // real one never reads or replaces its thumbnails.
+        let thumbs = (path.as_os_str() != ":memory:").then(|| match path.file_stem().and_then(|s| s.to_str()) {
+            Some(stem) if path.file_name().is_some_and(|n| n != "sheet.db") => path.with_file_name(format!("thumbnails-{stem}")),
+            _ => path.with_file_name("thumbnails"),
+        });
+        let mut home = Home::new(images.clone(), player.clone(), thumbs.clone());
         match &db {
             Ok(db) => {
                 home.refresh(db);
                 // The window shows first; `poll` lays the thumbnails out a few per frame.
-                // A snapshot has no frames after the first, so it lays them all out now.
+                // A snapshot has no frames after the first, so it lays them all out now and
+                // waits (up to a limit) for the images they show to decode.
                 if headless {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
                     home.build_previews(db, std::time::Duration::MAX);
+                    while (home.previews_pending() || home.previews_awaiting()) && std::time::Instant::now() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        home.build_previews(db, std::time::Duration::MAX);
+                    }
                 }
             }
             Err(e) => home.error = Some(e.clone()),
@@ -163,6 +177,7 @@ impl App {
             space_held: false,
             screen: Screen::Home(home),
             parked_home: None,
+            thumbs,
             menu: None,
             paint_picker: None,
             theme_choice: prefs.theme,
@@ -317,7 +332,7 @@ impl App {
     pub fn close_editor(&mut self) {
         self.menu = None;
         self.with_editor(|e, db| e.save_cameras(db));
-        let mut home = self.parked_home.take().unwrap_or_else(|| Home::new(self.images.clone(), self.player.clone()));
+        let mut home = self.parked_home.take().unwrap_or_else(|| Home::new(self.images.clone(), self.player.clone(), self.thumbs.clone()));
         if let Ok(db) = &self.db {
             home.refresh(db);
             home.build_previews(db, std::time::Duration::from_millis(12));
@@ -486,7 +501,10 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             {
                 changed |= e.reload(db);
             }
-            changed |= e.images_arrived();
+            if e.images_arrived() {
+                e.refresh_awaiting_previews(db);
+                changed = true;
+            }
             changed |= e.step_motion(clock);
             changed |= e.step_prototype(clock, tx);
             if let Some(play) = &e.playing {
