@@ -21,6 +21,11 @@ const MAX_SIDE: u32 = 4096;
 /// Asset bytes by id, from whichever database the caller has open.
 pub type AssetSource = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
 
+thread_local! {
+    /// Set when a [`Images::get`] on this thread asked for an image still loading.
+    static AWAITED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[derive(Clone)]
 enum Slot {
     Loading,
@@ -101,6 +106,14 @@ impl Images {
         self.generation.load(Ordering::Relaxed)
     }
 
+    /// Runs `f` and says whether it asked for an image that is still loading: what `f` drew
+    /// then changes when that image arrives. Images that failed count as settled.
+    pub fn awaiting<R>(f: impl FnOnce() -> R) -> (R, bool) {
+        let before = AWAITED.replace(false);
+        let out = f();
+        (out, AWAITED.replace(before))
+    }
+
     /// The image `src` names and its natural size in px, starting a load when it is new.
     pub fn get(&self, src: &str) -> Option<(Pixels, (f32, f32))> {
         let src = src.trim();
@@ -115,6 +128,10 @@ impl Images {
                 e.used = self.epoch.load(Ordering::Relaxed);
                 return match &e.slot {
                     Slot::Ready { pixels, size } => Some((pixels.clone(), *size)),
+                    Slot::Loading => {
+                        AWAITED.set(true);
+                        None
+                    }
                     _ => None,
                 };
             }
@@ -129,6 +146,7 @@ impl Images {
                 me.insert(owned, slot);
                 me.generation.fetch_add(1, Ordering::Relaxed);
             });
+            AWAITED.set(true);
             return None;
         }
         let slot = load(src, &self.assets);

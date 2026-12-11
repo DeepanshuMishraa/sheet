@@ -2,6 +2,7 @@
 //! A tile lifts toward the pointer; deleting is immediate and undoable for a few seconds.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -21,11 +22,13 @@ pub enum Preview {
     Image(rune::Pixels),
 }
 
-/// A built thumbnail and what it shows: the file's revision and the image generation it was
-/// drawn with (images decode after the first draw, which then draws again).
+/// A built thumbnail and what it shows: the file's revision, and while an image it shows was
+/// still loading, the image generation it was drawn with (it draws again once one arrives).
 pub struct Thumb {
     pub revision: i64,
-    pub images: u64,
+    /// `None` once it shows every image it asks for (or they failed): images that arrive
+    /// for other designs then leave it alone, and it is kept on disk between launches.
+    pub awaiting: Option<u64>,
     /// `None` for a file that could not be read or drawn.
     pub preview: Option<Rc<Preview>>,
 }
@@ -73,11 +76,14 @@ pub struct Home {
     pub pending_delete: Option<PendingDelete>,
     /// The design "Delete" is asking about, while its confirmation shows.
     pub confirm_delete: Option<ConfirmDelete>,
+    /// Where thumbnails are kept between launches (`<design id>@<revision>.png`), so the file
+    /// list shows without laying out and drawing every design again; `None` keeps none.
+    pub thumbs: Option<PathBuf>,
 }
 
 impl Home {
-    pub fn new(images: sheet_render::Images, player: sheet_shaders::Player) -> Home {
-        Home { designs: Vec::new(), archived: false, by_name: false, list_view: false, previews: HashMap::new(), error: None, images, player, hovered: None, pending_delete: None, confirm_delete: None }
+    pub fn new(images: sheet_render::Images, player: sheet_shaders::Player, thumbs: Option<PathBuf>) -> Home {
+        Home { designs: Vec::new(), archived: false, by_name: false, list_view: false, previews: HashMap::new(), error: None, images, player, hovered: None, pending_delete: None, confirm_delete: None, thumbs }
     }
 
     pub fn listing(&self) -> Listing {
@@ -119,6 +125,9 @@ impl Home {
             self.pending_delete = None;
         }
         self.previews.remove(id);
+        if let Some(dir) = &self.thumbs {
+            remove_thumbs(dir, id, None);
+        }
         Ok(())
     }
 
@@ -144,7 +153,7 @@ impl Home {
     /// Whether some listed file has no thumbnail, or one drawn before images it shows arrived.
     pub fn previews_pending(&self) -> bool {
         let generation = self.images.generation();
-        self.designs.iter().any(|d| self.previews.get(&d.id).is_none_or(|t| t.revision != d.revision || t.images != generation))
+        self.designs.iter().any(|d| self.previews.get(&d.id).is_none_or(|t| t.revision != d.revision || t.awaiting.is_some_and(|g| g != generation)))
     }
 
     /// Draws missing (then image-stale) thumbnails, newest first, for about `budget` of wall
@@ -157,30 +166,42 @@ impl Home {
             .designs
             .iter()
             .filter_map(|d| match self.previews.get(&d.id) {
-                Some(t) if t.revision == d.revision => (t.images != generation).then(|| (true, d.id.clone(), d.revision)),
+                Some(t) if t.revision == d.revision => t.awaiting.is_some_and(|g| g != generation).then(|| (true, d.id.clone(), d.revision)),
                 _ => Some((false, d.id.clone(), d.revision)),
             })
             .collect();
         // Missing ones first; `sort_by_key` is stable, so newest first within each group.
         todo.sort_by_key(|(stale, ..)| *stale);
         let mut built = false;
-        for (_, id, revision) in todo {
+        for (stale, id, revision) in todo {
             if built && start.elapsed() > budget {
                 break;
             }
-            let preview = db.get(&id).ok().and_then(|rec| {
-                let (styled, layout) = sheet_render::lay_out(&rec.document, &None, &self.images);
-                match sheet_render::thumbnail(Rc::new(rec.document), styled, layout, THUMB, THUMB_PAD, 2.0, &self.images) {
-                    Ok(Some(px)) => Some(Rc::new(Preview::Image(px))),
-                    Ok(None) => Some(Rc::new(Preview::Empty)),
-                    Err(e) => {
-                        eprintln!("[sheet] the thumbnail of design {id} could not be drawn ({e}); its tile stays empty");
-                        None
-                    }
-                }
-            });
-            self.previews.insert(id, Thumb { revision, images: generation, preview });
             built = true;
+            // One kept from an earlier launch decodes in a millisecond or two; drawing one
+            // lays out and paints the whole design.
+            if !stale && let Some(preview) = self.thumbs.as_deref().and_then(|dir| read_thumb(dir, &id, revision)) {
+                self.previews.insert(id, Thumb { revision, awaiting: None, preview: Some(Rc::new(preview)) });
+                continue;
+            }
+            let (preview, awaiting) = sheet_render::Images::awaiting(|| {
+                db.get(&id).ok().and_then(|rec| {
+                    let (styled, layout) = sheet_render::lay_out(&rec.document, &None, &self.images);
+                    match sheet_render::thumbnail(Rc::new(rec.document), styled, layout, THUMB, THUMB_PAD, 2.0, &self.images) {
+                        Ok(Some(px)) => Some(Preview::Image(px)),
+                        Ok(None) => Some(Preview::Empty),
+                        Err(e) => {
+                            eprintln!("[sheet] the thumbnail of design {id} could not be drawn ({e}); its tile stays empty");
+                            None
+                        }
+                    }
+                })
+            });
+            if !awaiting && let (Some(dir), Some(preview)) = (&self.thumbs, &preview) {
+                write_thumb(dir, &id, revision, preview);
+            }
+            let awaiting = awaiting.then_some(generation);
+            self.previews.insert(id, Thumb { revision, awaiting, preview: preview.map(Rc::new) });
         }
         built
     }
@@ -188,6 +209,55 @@ impl Home {
     /// Thumbnails are images; the file list runs no live shaders, so the player stops.
     pub fn sync_shaders(&mut self) {
         self.player.set_jobs(Vec::new());
+    }
+}
+
+/// A kept thumbnail's file. Design ids are generated (`design_…`); any other id keeps none.
+fn thumb_path(dir: &Path, id: &str, revision: i64) -> Option<PathBuf> {
+    id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-').then(|| dir.join(format!("{id}@{revision}.png")))
+}
+
+/// The thumbnail kept for `id` at `revision`; an empty file is a page that draws nothing.
+fn read_thumb(dir: &Path, id: &str, revision: i64) -> Option<Preview> {
+    let bytes = std::fs::read(thumb_path(dir, id, revision)?).ok()?;
+    if bytes.is_empty() {
+        return Some(Preview::Empty);
+    }
+    sheet_render::capture::decode_png(&bytes).ok().map(Preview::Image)
+}
+
+/// Keeps `preview` for the next launch and drops the design's older ones. A cache: when it
+/// can't be written, the next launch draws this thumbnail again.
+fn write_thumb(dir: &Path, id: &str, revision: i64, preview: &Preview) {
+    let Some(path) = thumb_path(dir, id, revision) else { return };
+    let bytes = match preview {
+        Preview::Empty => Vec::new(),
+        Preview::Image(px) => match sheet_render::capture::encode_png(px) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                eprintln!("[sheet] the thumbnail of design {id} could not be encoded ({e}); it draws again next launch");
+                return;
+            }
+        },
+    };
+    if let Err(e) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&path, bytes)) {
+        eprintln!("[sheet] the thumbnail of design {id} could not be saved to {} ({e}); it draws again next launch", path.display());
+        return;
+    }
+    remove_thumbs(dir, id, Some(revision));
+}
+
+/// Removes the thumbnails kept for `id`, except the one for `keep`.
+fn remove_thumbs(dir: &Path, id: &str, keep: Option<i64>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let prefix = format!("{id}@");
+    let kept = keep.map(|r| format!("{id}@{r}.png"));
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with(&prefix) && Some(name) != kept.as_deref() {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -558,7 +628,7 @@ mod tests {
     use super::*;
 
     fn home_with(db: &sheet_db::Db) -> Home {
-        let mut home = Home::new(sheet_render::Images::default(), sheet_shaders::Player::spawn());
+        let mut home = Home::new(sheet_render::Images::default(), sheet_shaders::Player::spawn(), None);
         home.refresh(db);
         home
     }
@@ -627,13 +697,49 @@ mod tests {
     }
 
     #[test]
+    fn kept_thumbnails_load_by_revision_and_replace_older_ones() {
+        let dir = std::env::temp_dir().join(format!("sheet-thumbs-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let px = rune::Pixels::from_rgba(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 128]);
+        write_thumb(&dir, "design_a", 1, &Preview::Image(px));
+        write_thumb(&dir, "design_b", 4, &Preview::Empty);
+        let Some(Preview::Image(back)) = read_thumb(&dir, "design_a", 1) else { panic!("kept image") };
+        assert_eq!(back.to_rgba(), Some((2, 1, vec![255, 0, 0, 255, 0, 0, 255, 128])));
+        assert!(matches!(read_thumb(&dir, "design_b", 4), Some(Preview::Empty)));
+        assert!(read_thumb(&dir, "design_a", 2).is_none(), "another revision draws again");
+
+        write_thumb(&dir, "design_a", 2, &Preview::Empty);
+        assert!(read_thumb(&dir, "design_a", 1).is_none(), "a newer thumbnail replaces the older");
+        remove_thumbs(&dir, "design_a", None);
+        assert!(read_thumb(&dir, "design_a", 2).is_none());
+        assert!(read_thumb(&dir, "design_b", 4).is_some(), "other designs keep theirs");
+        assert!(thumb_path(&dir, "../x", 1).is_none(), "ids that aren't generated keep none");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_thumbnails_awaiting_images_draw_again_when_one_arrives() {
+        let Ok(db) = sheet_db::Db::in_memory() else { panic!("db") };
+        let (Ok(a), Ok(b)) = (db.create("A"), db.create("B")) else { panic!("create") };
+        let mut home = home_with(&db);
+        let generation = home.images.generation();
+        home.previews.insert(a.id.clone(), Thumb { revision: a.revision, awaiting: None, preview: None });
+        home.previews.insert(b.id.clone(), Thumb { revision: b.revision, awaiting: Some(generation), preview: None });
+        assert!(!home.previews_pending());
+        home.previews.insert(b.id.clone(), Thumb { revision: b.revision, awaiting: Some(generation.wrapping_sub(1)), preview: None });
+        assert!(home.previews_pending(), "an image arrived since B was drawn");
+        home.previews.insert(b.id.clone(), Thumb { revision: b.revision, awaiting: None, preview: None });
+        assert!(!home.previews_pending(), "settled thumbnails ignore images other designs load");
+    }
+
+    #[test]
     fn thumbnails_stay_until_their_design_changes() {
         let Ok(db) = sheet_db::Db::in_memory() else { panic!("db") };
         let (Ok(a), Ok(b)) = (db.create("A"), db.create("B")) else { panic!("create") };
         let mut home = home_with(&db);
         for d in [&a, &b] {
             let Ok(rec) = db.get(&d.id) else { panic!("get") };
-            home.previews.insert(d.id.clone(), Thumb { revision: rec.summary.revision, images: home.images.generation(), preview: None });
+            home.previews.insert(d.id.clone(), Thumb { revision: rec.summary.revision, awaiting: None, preview: None });
         }
         assert!(home.archive(&db, &b.id).is_ok() && matches!(home.undo_delete(&db), Ok(true)));
         home.refresh(&db);

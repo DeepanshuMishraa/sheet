@@ -81,6 +81,8 @@ pub struct App {
     /// The file browser while a design is open, kept with its laid-out thumbnails so going
     /// back is instant and only changed files lay out again.
     parked_home: Option<Home>,
+    /// Where the file list keeps thumbnails between launches (`Home::thumbs`).
+    thumbs: Option<std::path::PathBuf>,
     /// The open menu, if any (`menu.rs`).
     pub menu: Option<menu::Menu>,
     pub paint_picker: Option<inspector::PaintPicker>,
@@ -135,7 +137,8 @@ impl App {
         let onboarding = (!headless && (onboarding::ALWAYS || !prefs.onboarded)).then(|| onboarding::Onboarding::new());
         let images = sheet_render::Images::new(asset_source(path.clone()), true);
         let player = sheet_shaders::Player::spawn();
-        let mut home = Home::new(images.clone(), player.clone());
+        let thumbs = (path.as_os_str() != ":memory:").then(|| path.with_file_name("thumbnails"));
+        let mut home = Home::new(images.clone(), player.clone(), thumbs.clone());
         match &db {
             Ok(db) => {
                 home.refresh(db);
@@ -163,6 +166,7 @@ impl App {
             space_held: false,
             screen: Screen::Home(home),
             parked_home: None,
+            thumbs,
             menu: None,
             paint_picker: None,
             theme_choice: prefs.theme,
@@ -317,7 +321,7 @@ impl App {
     pub fn close_editor(&mut self) {
         self.menu = None;
         self.with_editor(|e, db| e.save_cameras(db));
-        let mut home = self.parked_home.take().unwrap_or_else(|| Home::new(self.images.clone(), self.player.clone()));
+        let mut home = self.parked_home.take().unwrap_or_else(|| Home::new(self.images.clone(), self.player.clone(), self.thumbs.clone()));
         if let Ok(db) = &self.db {
             home.refresh(db);
             home.build_previews(db, std::time::Duration::from_millis(12));
