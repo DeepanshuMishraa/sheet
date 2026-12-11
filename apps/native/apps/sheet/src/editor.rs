@@ -1803,7 +1803,7 @@ impl Editor {
             page_id: self.page.clone(),
             selection: self.selected.iter().cloned().collect(),
         };
-        if db.set_editor_focus(&focus).is_ok() {
+        if db.try_set_editor_focus(&focus).is_ok() {
             self.published_focus = Some(focus);
         }
     }

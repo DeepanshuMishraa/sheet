@@ -198,6 +198,8 @@ pub struct Db {
     shared: Arc<snapshots::Shared>,
 }
 
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS `user` (`id` text PRIMARY KEY NOT NULL, `name` text NOT NULL, `email` text NOT NULL, `created_at` integer NOT NULL, `updated_at` integer NOT NULL);
 CREATE TABLE IF NOT EXISTS `design` (`id` text NOT NULL, `user_id` text NOT NULL, `name` text NOT NULL, `shapes` text NOT NULL, `pages` text NOT NULL, `canvas_version` integer DEFAULT 1 NOT NULL, `canvas_document` text, `revision` integer DEFAULT 0 NOT NULL, `archived_at` integer, `created_at` integer NOT NULL, `updated_at` integer NOT NULL, PRIMARY KEY(`id`, `user_id`), FOREIGN KEY (`user_id`) REFERENCES `user`(`id`) ON UPDATE no action ON DELETE cascade);
@@ -270,7 +272,7 @@ impl Db {
     }
 
     fn configure(conn: &Connection) -> Result<(), DbError> {
-        conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(sql("set busy timeout"))?;
+        conn.busy_timeout(BUSY_TIMEOUT).map_err(sql("set busy timeout"))?;
         // In WAL mode NORMAL skips the fsync on every commit (checkpoints still sync), so
         // agents' many small writes stay fast. A crash cannot corrupt the file; at worst a
         // power loss drops the last commits.
@@ -331,7 +333,7 @@ impl Db {
             Listing::Active => "archived_at IS NULL",
             Listing::Archived => "archived_at IS NOT NULL",
         };
-        let q = format!("SELECT id, name, revision, created_at, updated_at FROM design WHERE user_id = ?1 AND {filter} ORDER BY updated_at DESC");
+        let q = format!("SELECT id, name, revision, created_at, updated_at FROM design INDEXED BY design_head_idx WHERE user_id = ?1 AND {filter} ORDER BY updated_at DESC");
         let mut stmt = self.conn.prepare_cached(&q).map_err(sql("list design heads"))?;
         let rows = stmt
             .query_map(params![LOCAL_USER], |r| Ok(DesignHead { id: r.get(0)?, name: r.get(1)?, revision: r.get(2)?, created_at: r.get(3)?, updated_at: r.get(4)? }))
@@ -348,23 +350,13 @@ impl Db {
 
     /// Read the row metadata even on a hit: renaming and archiving do not bump the revision.
     pub fn current_design(&self, id: &str) -> Result<(DesignSummary, Arc<Document>), DbError> {
-        let head = self.conn.prepare_cached(
-            "SELECT name, revision, archived_at, created_at, updated_at FROM design WHERE id = ?1 AND user_id = ?2",
-        ).and_then(|mut stmt| stmt.query_row(params![id, LOCAL_USER], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        }).optional()).map_err(sql("read design head"))?;
-        let Some((name, revision, archived_at, created_at, updated_at)) = head else {
-            return Err(DbError::NotFound { design: id.into() });
+        let cached = self.shared.latest(id, None);
+        let candidate = cached.as_ref().map(|(rev, _)| *rev);
+        let (summary, doc) = self.read_design(id, cached)?;
+        let doc = if candidate == Some(summary.revision) { doc } else {
+            self.shared.remember(id, None, summary.revision, doc)
         };
-        if let Some(doc) = self.shared.get(id, None, revision) {
-            let summary = DesignSummary { id: id.into(), name, revision, archived_at, created_at, updated_at, node_count: doc.node_count() };
-            return Ok((summary, doc));
-        }
-        // Another connection may have committed since the head query. Use the
-        // revision and metadata from the same row as the document we just read.
-        let rec = self.get(id)?;
-        let doc = self.shared.remember(id, None, rec.summary.revision, Arc::new(rec.document));
-        Ok((rec.summary, doc))
+        Ok((summary, doc))
     }
 
     pub fn design_name(&self, id: &str) -> Result<String, DbError> {
@@ -374,25 +366,36 @@ impl Db {
     }
 
     pub fn get(&self, id: &str) -> Result<DesignRecord, DbError> {
-        let row: Option<(String, i64, Option<i64>, i64, i64, Option<String>)> = self
-            .conn
-            .query_row(
-                "SELECT name, revision, archived_at, created_at, updated_at, canvas_document FROM design WHERE id = ?1 AND user_id = ?2",
-                params![id, LOCAL_USER],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-            )
-            .optional()
-            .map_err(sql("read design"))?;
-        let Some((name, revision, archived_at, created_at, updated_at, doc)) = row else {
+        let (summary, doc) = self.read_design(id, None)?;
+        Ok(DesignRecord { summary, document: Arc::unwrap_or_clone(doc) })
+    }
+
+    /// Check the candidate and read the row in one SQLite snapshot. CASE keeps
+    /// SQLite from materializing the canvas JSON on a hit, even on large designs.
+    fn read_design(&self, id: &str, cached: Option<(i64, Arc<Document>)>) -> Result<(DesignSummary, Arc<Document>), DbError> {
+        let candidate = cached.as_ref().map(|(rev, _)| *rev);
+        let row = self.conn.prepare_cached(
+            "SELECT name, revision, archived_at, created_at, updated_at,
+             CASE WHEN revision = ?3 THEN NULL ELSE
+                 (SELECT canvas_document FROM design WHERE id = ?1 AND user_id = ?2) END
+             FROM design INDEXED BY design_head_idx WHERE id = ?1 AND user_id = ?2",
+        ).and_then(|mut stmt| stmt.query_row(params![id, LOCAL_USER, candidate], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get::<_, Option<String>>(5)?))
+        }).optional()).map_err(sql("read design"))?;
+        let Some((name, revision, archived_at, created_at, updated_at, json)) = row else {
             return Err(DbError::NotFound { design: id.into() });
         };
-        let json = doc.ok_or_else(|| DbError::NoDocument { design: id.into() })?;
-        let document = Document::parse(&json).map_err(|source| DbError::Document { design: id.into(), source })?;
-        let node_count = document.node_count();
-        Ok(DesignRecord {
-            summary: DesignSummary { id: id.into(), name, revision, archived_at, created_at, updated_at, node_count },
-            document,
-        })
+        let document = match cached {
+            Some((rev, doc)) if rev == revision => doc,
+            _ => {
+                let json = json.ok_or_else(|| DbError::NoDocument { design: id.into() })?;
+                Arc::new(Document::parse(&json).map_err(|source| DbError::Document { design: id.into(), source })?)
+            }
+        };
+        let summary = DesignSummary {
+            id: id.into(), name, revision, archived_at, created_at, updated_at, node_count: document.node_count(),
+        };
+        Ok((summary, document))
     }
 
     pub fn create(&self, name: &str) -> Result<DesignSummary, DbError> {
@@ -634,6 +637,16 @@ impl Db {
         Ok(())
     }
 
+    /// Focus is transient. An editor frame must never sleep behind a write,
+    /// including one by a standalone MCP process. The next poll retries with
+    /// the latest selection. This connection is exclusively owned by the UI.
+    pub fn try_set_editor_focus(&self, focus: &EditorFocus) -> Result<(), DbError> {
+        self.conn.busy_timeout(std::time::Duration::ZERO).map_err(sql("set focus timeout"))?;
+        let result = self.set_editor_focus(focus);
+        self.conn.busy_timeout(BUSY_TIMEOUT).map_err(sql("restore busy timeout"))?;
+        result
+    }
+
     /// What the person last had open and selected, if an editor has said.
     pub fn editor_focus(&self) -> Result<Option<(EditorFocus, i64)>, DbError> {
         let row: Option<(String, Option<String>, Option<String>, String, i64)> = self
@@ -657,10 +670,11 @@ impl Db {
     /// Applies `tx` to the stored document if it is still at `expected`, logging it for
     /// idempotency: a retry with the same transaction id reports the revision it made.
     pub fn apply(&self, design: &str, expected: i64, tx: &sheet_model::Transaction, author: &str) -> Result<Applied, DbError> {
+        let writer = self.shared.writer();
         let write = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate).map_err(sql("begin design edit"))?;
         let applied = self.apply_main_locked(design, expected, tx, author)?;
         write.commit().map_err(sql("commit design edit"))?;
-        self.shared.publish(design, None, &applied);
+        self.shared.publish(writer, design, None, &applied);
         Ok(applied)
     }
 
@@ -668,6 +682,7 @@ impl Db {
     /// transaction cannot leave asset rows behind. Large content-addressed blobs are safe
     /// to reuse even if the database write that staged one was rolled back.
     pub fn apply_import(&self, design: &str, branch: Option<&str>, expected: i64, tx: &sheet_model::Transaction, assets: &[ImportAsset<'_>]) -> Result<Applied, DbError> {
+        let writer = self.shared.writer();
         let write = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate).map_err(sql("begin import"))?;
         let applied = match branch {
             Some(branch) => self.apply_draft_locked(design, branch, expected, tx),
@@ -681,7 +696,7 @@ impl Db {
                 }
             }
             write.commit().map_err(sql("commit import"))?;
-            self.shared.publish(design, branch, &applied);
+            self.shared.publish(writer, design, branch, &applied);
             Ok(applied)
         })();
         if result.is_err() && !files.is_empty() {
@@ -763,20 +778,19 @@ impl Db {
 
     /// The current revision alone, cheap enough to poll.
     pub fn revision(&self, design: &str) -> Result<Option<i64>, DbError> {
-        self.conn.prepare_cached("SELECT revision FROM design WHERE id = ?1 AND user_id = ?2")
+        self.conn.prepare_cached("SELECT revision FROM design INDEXED BY design_head_idx WHERE id = ?1 AND user_id = ?2")
             .and_then(|mut stmt| stmt.query_row(params![design, LOCAL_USER], |r| r.get(0)).optional())
             .map_err(sql("read revision"))
     }
 
     pub fn live_design_revision(&self, design: &str, draft: Option<&str>) -> Result<Option<i64>, DbError> {
-        self.conn.query_row(
+        self.conn.prepare_cached(
             "SELECT CASE WHEN ?3 IS NULL THEN d.revision ELSE b.revision END
-             FROM design d LEFT JOIN design_draft b ON b.design_id = d.id AND b.user_id = d.user_id AND b.id = ?3
+             FROM design d INDEXED BY design_head_idx LEFT JOIN design_draft b INDEXED BY draft_revision_idx ON b.design_id = d.id AND b.user_id = d.user_id AND b.id = ?3
              WHERE d.id = ?1 AND d.user_id = ?2 AND d.archived_at IS NULL
              AND (?3 IS NULL OR b.status IN ('active', 'proposed'))",
-            params![design, LOCAL_USER, draft],
-            |row| row.get(0),
-        ).optional().map_err(sql("read live design revision"))
+        ).and_then(|mut stmt| stmt.query_row(params![design, LOCAL_USER, draft], |row| row.get(0)).optional())
+            .map_err(sql("read live design revision"))
     }
 
     pub const MAX_ASSET_BYTES: usize = 1024 * 1024 * 1024;
@@ -875,7 +889,7 @@ impl Db {
     pub fn read_asset_at(path: &Path, id: &str) -> Result<Option<(String, Vec<u8>)>, DbError> {
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|source| DbError::Open { path: path.into(), source })?;
-        conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(sql("set busy timeout"))?;
+        conn.busy_timeout(BUSY_TIMEOUT).map_err(sql("set busy timeout"))?;
         Db { conn, asset_dir: Some(path.with_file_name("assets")), shared: Arc::default() }.asset_bytes(id)
     }
 
@@ -913,6 +927,27 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_selection_skips_busy_writer_and_restores_normal_save_timeout() {
+        let dir = tempfile::tempdir().expect("directory");
+        let path = dir.path().join("test.db");
+        let editor = Db::open(&path).expect("open");
+        let agent = Db::open(&path).expect("agent");
+        let focus = EditorFocus {
+            design_id: editor.create("Canvas").expect("create").id,
+            draft_id: None, page_id: None, selection: vec!["first".into()],
+        };
+        agent.conn.execute_batch("BEGIN IMMEDIATE").expect("reserve writer");
+        assert!(editor.try_set_editor_focus(&focus).is_err());
+        let timeout: u64 = editor.conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).expect("timeout");
+        assert_eq!(u128::from(timeout), BUSY_TIMEOUT.as_millis());
+        agent.conn.execute_batch("ROLLBACK").expect("release writer");
+        assert!(agent.editor_focus().expect("unpublished").is_none());
+        let latest = EditorFocus { selection: vec!["latest".into()], ..focus };
+        editor.try_set_editor_focus(&latest).expect("retry");
+        assert_eq!(agent.editor_focus().expect("focus").expect("selection").0, latest);
+    }
 
     #[test]
     fn committed_snapshots_are_shared_per_file_target_and_revision() {

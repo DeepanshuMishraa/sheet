@@ -119,24 +119,24 @@ impl Db {
 
     /// A branch's working document. Only merges and comparisons need the base as well.
     pub fn current_draft(&self, design: &str, id: &str) -> Result<(Draft, Arc<Document>), DbError> {
-        let query = format!("SELECT {COLUMNS}, canvas_document FROM design_draft WHERE id = ?1 AND design_id = ?2 AND user_id = ?3");
+        let cached = self.shared.latest(design, Some(id));
+        let revision = cached.as_ref().map(|(rev, _)| *rev);
+        let query = format!("SELECT {COLUMNS}, CASE WHEN revision = ?4 THEN NULL ELSE canvas_document END
+            FROM design_draft WHERE id = ?1 AND design_id = ?2 AND user_id = ?3");
         let found = self.conn.prepare_cached(&query).and_then(|mut stmt| {
-            stmt.query_row(params![id, design, LOCAL_USER], |r| {
-                let draft = row(r)?;
-                let doc = match self.shared.get(design, Some(id), draft.revision) {
-                    Some(doc) => Ok(doc),
-                    None => parse(design, r.get(11)?).map(|doc| self.shared.remember(design, Some(id), draft.revision, Arc::new(doc))),
-                };
-                Ok((draft, doc))
-            }).optional()
+            stmt.query_row(params![id, design, LOCAL_USER, revision], |r| Ok((row(r)?, r.get(11)?))).optional()
         }).map_err(sql("read current branch"))?;
-        let (draft, doc) = found.ok_or_else(|| DbError::NotFound { design: format!("{design} branch {id}") })?;
-        Ok((draft, doc?))
+        let (draft, json) = found.ok_or_else(|| DbError::NotFound { design: format!("{design} branch {id}") })?;
+        let doc = match cached {
+            Some((rev, doc)) if rev == draft.revision => doc,
+            _ => self.shared.remember(design, Some(id), draft.revision, Arc::new(parse(design, json)?)),
+        };
+        Ok((draft, doc))
     }
 
     /// The branch's revision alone, cheap enough to poll.
     pub fn draft_revision(&self, design: &str, id: &str) -> Result<Option<i64>, DbError> {
-        self.conn.prepare_cached("SELECT revision FROM design_draft WHERE id = ?1 AND design_id = ?2 AND user_id = ?3")
+        self.conn.prepare_cached("SELECT revision FROM design_draft INDEXED BY draft_revision_idx WHERE id = ?1 AND design_id = ?2 AND user_id = ?3")
             .and_then(|mut stmt| stmt.query_row(params![id, design, LOCAL_USER], |r| r.get(0)).optional())
             .map_err(sql("read branch revision"))
     }
@@ -230,10 +230,11 @@ impl Db {
 
     /// Applies `tx` to an active branch at `expected` (the branch's own revision).
     pub fn apply_draft_tx(&self, design: &str, id: &str, expected: i64, tx: &Transaction) -> Result<Applied, DbError> {
+        let writer = self.shared.writer();
         let write = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate).map_err(sql("begin branch edit"))?;
         let applied = self.apply_draft_locked(design, id, expected, tx)?;
         write.commit().map_err(sql("commit branch edit"))?;
-        self.shared.publish(design, Some(id), &applied);
+        self.shared.publish(writer, design, Some(id), &applied);
         Ok(applied)
     }
 

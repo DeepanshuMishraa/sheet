@@ -2,7 +2,7 @@
 //! The database still decides which revision is current, including after a write
 //! by a different process.
 
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use sheet_model::Document;
@@ -21,6 +21,7 @@ struct Snapshot {
 #[derive(Default)]
 pub(super) struct Shared {
     recent: Mutex<Vec<Snapshot>>,
+    writer: Mutex<()>,
     changed: Condvar,
     generation: Mutex<u64>,
     wake: Mutex<Option<Wake>>,
@@ -44,11 +45,17 @@ impl Shared {
         shared
     }
 
-    pub(super) fn get(&self, design: &str, draft: Option<&str>, revision: i64) -> Option<Arc<Document>> {
+    /// Pin the candidate until the SQLite query finishes. A newer commit may
+    /// replace this entry between the query and decoding its result.
+    pub(super) fn latest(&self, design: &str, draft: Option<&str>) -> Option<(i64, Arc<Document>)> {
         let recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
         recent.iter().rev().find(|s| {
-            s.revision == revision && s.design == design && s.draft.as_deref() == draft
-        }).map(|s| s.document.clone())
+            s.design == design && s.draft.as_deref() == draft
+        }).map(|s| (s.revision, s.document.clone()))
+    }
+
+    pub(super) fn get(&self, design: &str, draft: Option<&str>, revision: i64) -> Option<Arc<Document>> {
+        self.latest(design, draft).and_then(|(rev, doc)| (rev == revision).then_some(doc))
     }
 
     pub(super) fn remember(&self, design: &str, draft: Option<&str>, revision: i64, document: Arc<Document>) -> Arc<Document> {
@@ -73,10 +80,18 @@ impl Shared {
         document
     }
 
+    /// SQLite serializes writers anyway. Queue in-process edits here so a
+    /// burst of clients doesn't spin through SQLite's escalating busy sleeps.
+    /// SQLite still arbitrates other processes and validates the CAS.
+    pub(super) fn writer(&self) -> MutexGuard<'_, ()> {
+        self.writer.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Call only after SQLite has committed both the document and its transaction log.
-    pub(super) fn publish(&self, design: &str, draft: Option<&str>, applied: &Applied) {
+    pub(super) fn publish(&self, writer: MutexGuard<'_, ()>, design: &str, draft: Option<&str>, applied: &Applied) {
         let Applied::Applied { revision, document, .. } = applied else { return };
         self.remember(design, draft, *revision, document.clone());
+        drop(writer); // Never hold the write lock during a callback.
         let mut generation = self.generation.lock().unwrap_or_else(|e| e.into_inner());
         *generation = generation.wrapping_add(1);
         drop(generation);
@@ -89,6 +104,12 @@ impl Shared {
 }
 
 impl Db {
+    /// A previously read revision, if it is still resident. This is only an
+    /// identity hint for derived data. It says nothing about the current revision.
+    pub fn snapshot_at(&self, design: &str, draft: Option<&str>, revision: i64) -> Option<Arc<Document>> {
+        self.shared.get(design, draft, revision)
+    }
+
     /// Wake the local editor on a committed edit. A wake is only a hint to check SQLite.
     pub fn on_edit(&self, wake: impl Fn() + Send + Sync + 'static) {
         *self.shared.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(wake));
