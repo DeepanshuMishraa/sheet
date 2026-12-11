@@ -119,6 +119,31 @@ fn badges_ignore_claims_but_notice_tool_changes_expiry_and_disconnects() {
 }
 
 #[test]
+fn disconnects_reuse_the_first_free_label_without_renaming_active_sessions() {
+    use crate::{AgentKind, Sessions};
+    let mut sessions = Sessions::default();
+    for i in 0..128 {
+        sessions.add(&i.to_string(), AgentKind::Codex);
+    }
+    sessions.add("other", AgentKind::Claude);
+    sessions.remove("3");
+    sessions.remove("0");
+    sessions.remove("0");
+    sessions.add("a", AgentKind::Codex);
+    sessions.add("b", AgentKind::Codex);
+    assert_eq!(sessions.active["a"].1.name, "Codex");
+    assert_eq!(sessions.active["b"].1.name, "Codex 4");
+    assert_eq!(sessions.active["127"].1.name, "Codex 128");
+    assert_eq!(sessions.active["other"].1.name, "Claude");
+    let names: std::collections::HashSet<_> = sessions.active.values().map(|(_, a)| &a.name).collect();
+    assert_eq!(names.len(), 129);
+    for id in sessions.active.keys().cloned().collect::<Vec<_>>() {
+        sessions.remove(&id);
+    }
+    assert!(sessions.labels.values().all(|n| n.last == 0 && n.free.is_empty()));
+}
+
+#[test]
 fn racing_sessions_have_one_cas_winner_and_idempotent_retries() {
     let dir = tempfile::tempdir().expect("test directory");
     let addr = crate::spawn("127.0.0.1:0", dir.path().join("db"), Default::default()).expect("server");

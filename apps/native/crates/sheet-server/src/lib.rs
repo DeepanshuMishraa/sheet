@@ -49,17 +49,56 @@ impl std::fmt::Display for ServeError {
 
 impl std::error::Error for ServeError {}
 
+#[derive(Default)]
+struct Numbers {
+    last: usize,
+    free: std::collections::BTreeSet<usize>,
+}
+
+#[derive(Default)]
+struct Sessions {
+    active: HashMap<String, (usize, Arc<Agent>)>,
+    labels: HashMap<AgentKind, Numbers>,
+}
+
+impl Sessions {
+    /// Reuse the lowest free number without scanning or formatting every
+    /// active name while other requests are waiting on the session lock.
+    fn add(&mut self, sid: &str, kind: AgentKind) {
+        let labels = self.labels.entry(kind).or_default();
+        let number = labels.free.pop_first().unwrap_or_else(|| {
+            labels.last += 1;
+            labels.last
+        });
+        let name = if number == 1 { kind.label().to_owned() } else { format!("{} {number}", kind.label()) };
+        let agent = Arc::new(Agent { session: sid.to_owned(), kind, name });
+        self.active.insert(sid.to_owned(), (number, agent));
+    }
+
+    fn remove(&mut self, sid: &str) {
+        let Some((number, agent)) = self.active.remove(sid) else { return };
+        let labels = self.labels.entry(agent.kind).or_default();
+        labels.free.insert(number);
+        while labels.last > 0 && labels.free.remove(&labels.last) {
+            labels.last -= 1;
+        }
+        if self.active.capacity() > self.active.len().saturating_mul(4).max(64) {
+            self.active.shrink_to_fit();
+        }
+    }
+}
+
 struct Shared {
     pages: canvas_layout::PageCache,
     db_path: PathBuf,
     presence: Presence,
-    sessions: Mutex<HashMap<String, Agent>>,
+    sessions: Mutex<Sessions>,
     tools: Value,
 }
 
 impl Shared {
     fn new(db_path: PathBuf, presence: Presence) -> Shared {
-        Shared { db_path, presence, pages: Default::default(), sessions: Mutex::new(HashMap::new()), tools: serde_json::from_str(TOOLS_JSON).unwrap_or(Value::Array(Vec::new())) }
+        Shared { db_path, presence, pages: Default::default(), sessions: Mutex::default(), tools: serde_json::from_str(TOOLS_JSON).unwrap_or(Value::Array(Vec::new())) }
     }
 }
 
@@ -276,12 +315,10 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-fn agent_for(shared: &Shared, session: Option<&str>) -> Agent {
-    let sessions = match shared.sessions.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    session.and_then(|s| sessions.get(s).cloned()).unwrap_or_else(|| Agent { session: session.unwrap_or("anonymous").to_owned(), kind: AgentKind::Other, name: "Agent".into() })
+fn agent_for(shared: &Shared, session: Option<&str>) -> Arc<Agent> {
+    let sessions = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+    session.and_then(|s| sessions.active.get(s)).map(|(_, agent)| agent.clone())
+        .unwrap_or_else(|| Arc::new(Agent { session: session.unwrap_or("anonymous").to_owned(), kind: AgentKind::Other, name: "Agent".into() }))
 }
 
 /// One JSON-RPC message (or batch). Returns the HTTP status, the response (none for
@@ -302,19 +339,7 @@ fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<String>) -> (u16, O
                 let client = params.pointer("/clientInfo/name").and_then(Value::as_str).unwrap_or("agent");
                 let sid = sheet_model::new_id("mcp");
                 let kind = AgentKind::from_client(client);
-                let mut sessions = match shared.sessions.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                // A disconnected session can leave a gap in the numbering.
-                let used: std::collections::HashSet<_> = sessions.values().filter(|a| a.kind == kind).map(|a| a.name.as_str()).collect();
-                let mut name = kind.label().to_owned();
-                let mut n = 2;
-                while used.contains(name.as_str()) {
-                    name = format!("{} {n}", kind.label());
-                    n += 1;
-                }
-                sessions.insert(sid.clone(), Agent { session: sid.clone(), kind, name });
+                shared.sessions.lock().unwrap_or_else(|e| e.into_inner()).add(&sid, kind);
                 new_session = Some(sid);
                 let version = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("2025-06-18");
                 json!({ "jsonrpc": "2.0", "id": id, "result": {
