@@ -178,6 +178,10 @@ pub struct Editor {
     pub images_seen: u64,
     /// The current layout asked for an image still loading: its arrival changes sizes.
     layout_awaits: bool,
+    /// The last committed layout and the document it was made from. A commit splices one
+    /// frame into it only while it is still the layout shown (or the gesture's base), diffing
+    /// against that document; a preview's layout never becomes a splice base.
+    laid: Option<(Rc<Document>, Rc<Layout>)>,
     /// A frame painted while an image it shows was loading: its arrival repaints the canvas.
     pub paint_awaits: std::cell::Cell<bool>,
     /// The page and component lists of the document they were read from; see [`Editor::lists`].
@@ -679,7 +683,18 @@ fn changed_frame(old: &Document, new: &Document, page: &PageId, layout: &Layout)
     for id in old.nodes.keys().filter(|id| !new.nodes.contains_key(*id)) {
         note(top_of(old, id))?;
     }
-    frame
+    // A frame without an inset on each axis takes its static position from the siblings
+    // before it, which a layout of the frame alone doesn't have.
+    let frame = frame?;
+    (placed(old, &frame) && placed(new, &frame)).then_some(frame)
+}
+
+/// Whether `id` has an inset on both axes in its own styles, so it sits where they say
+/// whatever its siblings are. Insets from rules aren't read: such frames lay the page out.
+fn placed(doc: &Document, id: &str) -> bool {
+    let Some(Node::Element(e)) = doc.nodes.get(id) else { return false };
+    let set = |k: &str| e.styles.get(k).is_some_and(|v| !v.trim().is_empty() && v.trim() != "auto");
+    set("inset") || ((set("top") || set("bottom")) && (set("left") || set("right")))
 }
 
 pub(crate) fn fmt_px(v: f32) -> String {
@@ -690,14 +705,16 @@ pub(crate) fn fmt_px(v: f32) -> String {
 impl Editor {
     pub fn open(design: DesignSummary, doc: Document, player: sheet_shaders::Player, images: sheet_render::Images) -> Editor {
         let page = None;
-        let (styled, layout) = lay_out(&doc, &page, &images);
+        let ((styled, layout), layout_awaits) = sheet_render::Images::awaiting(|| lay_out(&doc, &page, &images));
         let stage_edit = TextEdit::new(doc.stage_color(&page).unwrap_or(""));
+        let (doc, layout) = (Rc::new(doc), Rc::new(layout));
         let mut ed = Editor {
             design,
-            doc: Rc::new(doc),
+            laid: Some((doc.clone(), layout.clone())),
+            doc,
             page,
             styled: Rc::new(styled),
-            layout: Rc::new(layout),
+            layout,
             version: 1,
             selected: None,
             hovered: None,
@@ -728,7 +745,7 @@ impl Editor {
             player,
             shader_frames: sheet_render::Frames::default(),
             images_seen: images.generation(),
-            layout_awaits: false,
+            layout_awaits,
             paint_awaits: std::cell::Cell::new(false),
             lists: std::cell::RefCell::new(None),
             images,
@@ -1009,6 +1026,8 @@ impl Editor {
     /// The file the Export tab makes: its bytes and a file name.
     pub fn export_file(&self) -> Result<(Vec<u8>, String), String> {
         let web_doc = &self.doc;
+        // Exports need every image now; the shared store would leave decoding ones out.
+        let images = self.images.synchronous();
         let base = slug(&self.design.name);
         let root = if self.export_selection { self.selected.clone().or_else(|| self.page.clone()) } else { self.page.clone() };
         let name = |ext: &str| format!("{base}.{ext}");
@@ -1024,16 +1043,16 @@ impl Editor {
             }
             ExportFormat::Json => serde_json::to_vec_pretty(&*self.doc).map(|b| (b, name("json"))).map_err(|e| e.to_string()),
             ExportFormat::Svg => {
-                let opts = sheet_render::CaptureOptions { root: root.as_deref(), width: 1440.0, pixel_ratio: self.export_scale, format: sheet_render::ImageFormat::Png, images: &self.images };
+                let opts = sheet_render::CaptureOptions { root: root.as_deref(), width: 1440.0, pixel_ratio: self.export_scale, format: sheet_render::ImageFormat::Png, images: &images };
                 sheet_render::vector::svg(self.doc.clone(), &opts).map(|v| (v.svg.into_bytes(), name("svg"))).map_err(|e| e.to_string())
             }
             ExportFormat::Pdf => {
-                let opts = sheet_render::CaptureOptions { root: root.as_deref(), width: 1440.0, pixel_ratio: self.export_scale, format: sheet_render::ImageFormat::Jpeg, images: &self.images };
+                let opts = sheet_render::CaptureOptions { root: root.as_deref(), width: 1440.0, pixel_ratio: self.export_scale, format: sheet_render::ImageFormat::Jpeg, images: &images };
                 sheet_render::vector::pdf(self.doc.clone(), &opts).map(|bytes| (bytes, name("pdf"))).map_err(|e| e.to_string())
             }
             f @ (ExportFormat::Png | ExportFormat::Jpg) => {
                 let format = if f == ExportFormat::Png { sheet_render::ImageFormat::Png } else { sheet_render::ImageFormat::Jpeg };
-                let opts = sheet_render::CaptureOptions { root: root.as_deref(), width: 1440.0, pixel_ratio: self.export_scale, format, images: &self.images };
+                let opts = sheet_render::CaptureOptions { root: root.as_deref(), width: 1440.0, pixel_ratio: self.export_scale, format, images: &images };
                 sheet_render::capture(self.doc.clone(), &opts).map(|c| (c.bytes, name(f.ext()))).map_err(|e| e.to_string())
             }
         }
@@ -1090,9 +1109,10 @@ impl Editor {
         if !dupes.is_empty() {
             return Err(format!("Two presets would both write {}. Give one a different suffix.", dupes.join(", ")));
         }
+        let images = self.images.synchronous();
         presets.iter().map(|p| {
             let format = if p.format == PresetFormat::Png || p.format == PresetFormat::Svg { sheet_render::ImageFormat::Png } else { sheet_render::ImageFormat::Jpeg };
-            let opts = sheet_render::CaptureOptions { root: Some(id), width: 1440.0, pixel_ratio: f32::from(p.scale.get()), format, images: &self.images };
+            let opts = sheet_render::CaptureOptions { root: Some(id), width: 1440.0, pixel_ratio: f32::from(p.scale.get()), format, images: &images };
             let bytes = match p.format {
                 PresetFormat::Png | PresetFormat::Jpg => sheet_render::capture(self.doc.clone(), &opts).map(|c| c.bytes),
                 PresetFormat::Svg => sheet_render::vector::svg(self.doc.clone(), &opts).map(|v| v.svg.into_bytes()),
@@ -1249,26 +1269,32 @@ impl Editor {
         self.paint_awaits.set(false);
         self.styled = Rc::new(styled);
         self.layout = Rc::new(layout);
+        self.laid = Some((self.doc.clone(), self.layout.clone()));
         self.canvas_gen += 1;
         self.frame_gens.clear();
         self.laid_out();
     }
 
-    /// Lays out only the top-level frame that changed from `old` to the current document, when
-    /// one free-placed frame holds every change; true when it did. On a page of many frames
-    /// an edit then costs one frame's layout and repaint instead of the page's.
-    fn layout_changed_frame(&mut self, old: &Document) -> bool {
+    /// Lays out only the top-level frame that changed since the last committed layout, when
+    /// one placed frame holds every change; true when it did. On a page of many frames an
+    /// edit then costs one frame's layout and repaint instead of the page's.
+    fn layout_changed_frame(&mut self) -> bool {
         if self.playing.is_some() || self.motion_frame.is_some() {
             return false;
         }
-        // A gesture's preview spliced into the press-time layout, which matches `old`.
+        // A gesture's preview spliced into the press-time layout; otherwise the one shown.
         let (styled, layout) = self.live_base.clone().unwrap_or_else(|| (self.styled.clone(), self.layout.clone()));
-        let Some(frame) = changed_frame(old, &self.doc, &self.page, &layout) else { return false };
+        let Some((base_doc, base_layout)) = self.laid.clone() else { return false };
+        if !Rc::ptr_eq(&layout, &base_layout) {
+            return false;
+        }
+        let Some(frame) = changed_frame(&base_doc, &self.doc, &self.page, &layout) else { return false };
         let (relaid, awaits) = sheet_render::Images::awaiting(|| sheet_render::relayout_root(&self.doc, &self.page, &self.images, &styled, &layout, &frame));
         let Some((styled, layout)) = relaid else { return false };
         self.layout_awaits |= awaits;
         self.styled = Rc::new(styled);
         self.layout = Rc::new(layout);
+        self.laid = Some((self.doc.clone(), self.layout.clone()));
         self.frame_gens.insert(frame, next_frame_gen());
         self.laid_out();
         true
@@ -2254,10 +2280,10 @@ impl Editor {
     }
 
     fn accept_document(&mut self, document: Document) {
-        let old = std::mem::replace(&mut self.doc, Rc::new(document));
+        self.doc = Rc::new(document);
         if self.page.as_ref().is_some_and(|id| !self.doc.is_page_node(id)) {
             self.set_play_page(None);
-        } else if !self.layout_changed_frame(&old) {
+        } else if !self.layout_changed_frame() {
             self.relayout();
         }
     }
@@ -5532,6 +5558,28 @@ mod tests {
         // A new frame changes the page's roots: the page lays out in full.
         ed.add_frame(&db, 50.0, 50.0, "D");
         assert!(ed.canvas_gen > before, "a new frame changes the page's roots");
+    }
+
+    #[test]
+    fn a_commit_never_splices_into_a_preview_layout_or_an_unplaced_frame() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 200.0, 100.0, "A");
+        let a = ed.selected.clone().unwrap_or_default();
+        ed.add_frame(&db, 120.0, 80.0, "B");
+        let b = ed.selected.clone().unwrap_or_default();
+        // A preview's layout left showing after its document was put back (a failed save).
+        let base = ed.doc.clone();
+        let Some(op) = style_operation(&base, &a, BTreeMap::from([("width".to_owned(), Some("300px".to_owned()))])) else { panic!("a style op") };
+        let Ok(preview) = base.apply(&Transaction::new("Preview", vec![op])) else { panic!("preview") };
+        ed.layout = Rc::new(lay_out(&preview.document, &ed.page, &ed.images).1);
+        ed.doc = base;
+        ed.patch_styles(&db, &b, BTreeMap::from([("width".to_owned(), Some("130px".to_owned()))]), "Resize");
+        assert_same_as_full_layout(&ed);
+        // A frame with no insets sits after the flow before it, which it can't see alone.
+        ed.patch_styles(&db, &a, BTreeMap::from([("position".to_owned(), Some("relative".to_owned()))]), "Flow");
+        ed.patch_styles(&db, &b, BTreeMap::from([("left".to_owned(), None), ("top".to_owned(), None)]), "Unplace");
+        ed.patch_styles(&db, &b, BTreeMap::from([("background".to_owned(), Some("#ff0000".to_owned()))]), "Fill");
+        assert_same_as_full_layout(&ed);
     }
 
     #[test]

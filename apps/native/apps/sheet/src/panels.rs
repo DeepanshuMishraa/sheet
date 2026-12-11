@@ -134,7 +134,7 @@ fn image_preview(ed: &Editor, root: Option<&str>) -> Result<rune::Pixels, String
         width: 1440.0,
         pixel_ratio: 1.0,
         format: sheet_render::ImageFormat::Png,
-        images: &ed.images,
+        images: &ed.images.synchronous(),
     };
     let capture = sheet_render::capture(ed.doc.clone(), &opts).map_err(|e| e.to_string())?;
     let rgba = image::load_from_memory(&capture.bytes).map_err(|e| e.to_string())?.into_rgba8();

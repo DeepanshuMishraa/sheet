@@ -507,7 +507,9 @@ impl Editor {
         } else {
             proposed
         };
-        let [before, after_crop] = review_crops(&main.document, &after, &c.anchor, &self.images)
+        // Review crops need every image decoded now, not on a later frame.
+        let images = self.images.synchronous();
+        let [before, after_crop] = review_crops(&main.document, &after, &c.anchor, &images)
             .ok_or_else(|| "This comment has no area to preview.".to_owned())?;
         let capture = |doc, crop: ReviewCrop| {
             let cap = sheet_render::capture::capture_region(
@@ -515,7 +517,7 @@ impl Editor {
                 &crop.page,
                 crop.rect,
                 &[],
-                &self.images,
+                &images,
             )
             .map_err(|e| e.to_string())?;
             let rgba = image::load_from_memory(&cap.bytes)
