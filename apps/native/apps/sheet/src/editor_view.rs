@@ -466,11 +466,11 @@ fn pages(t: &Theme, ed: &Editor) -> El {
     // Only the rows in view are built: a file of a thousand pages lists as fast as one of five.
     let list = col().key("page-rows").w_full().growth(GrowthSpec::default())
         .virtual_rows(
-            ed.pages.len(),
+            ed.lists().pages.len(),
             LAYER_ROW + 1.0,
             |s: &App, i| {
-                let id = s.editor().and_then(|e| e.pages.get(i)).and_then(|p| p.id.as_deref());
-                std::borrow::Cow::Owned(format!("page-row/{}", id.unwrap_or("main")))
+                let id = s.editor().and_then(|e| e.lists().pages.get(i).and_then(|p| p.id.clone()));
+                std::borrow::Cow::Owned(format!("page-row/{}", id.as_deref().unwrap_or("main")))
             },
             |s: &App, i| match s.editor() {
                 Some(e) => page_row(&s.view_theme.get(), e, i),
@@ -485,8 +485,9 @@ fn pages(t: &Theme, ed: &Editor) -> El {
 
 /// Row `i` of the pages list: the page, or its name field while it is renamed.
 fn page_row(t: &Theme, ed: &Editor, i: usize) -> El {
-    let deletable = ed.pages.len() > 1;
-    let Some(page) = ed.pages.get(i) else { return el() };
+    let lists = ed.lists();
+    let deletable = lists.pages.len() > 1;
+    let Some(page) = lists.pages.get(i) else { return el() };
     let on = page.id == ed.page;
     let id = page.id.clone();
     let key = format!("page/{}", page.id.as_deref().unwrap_or("main"));
@@ -613,9 +614,9 @@ fn components(t: &Theme, ed: &Editor, height: f32) -> El {
         list = list.child(
             col().key("component-rows").w_full().growth(GrowthSpec::default())
                 .virtual_rows(
-                    ed.component_ids.len(),
+                    ed.lists().components.len(),
                     LAYER_ROW + 1.0,
-                    |s: &App, i| std::borrow::Cow::Owned(format!("component-row/{}", s.editor().and_then(|e| e.component_ids.get(i)).map_or("none", String::as_str))),
+                    |s: &App, i| std::borrow::Cow::Owned(format!("component-row/{}", s.editor().and_then(|e| e.lists().components.get(i).cloned()).as_deref().unwrap_or("none"))),
                     |s: &App, i| match s.editor() {
                         Some(e) => component_row(&s.view_theme.get(), e, i),
                         None => el(),
@@ -667,7 +668,7 @@ fn components(t: &Theme, ed: &Editor, height: f32) -> El {
 
 /// Row `i` of the components list: the component, or its name field while it is renamed.
 fn component_row(t: &Theme, ed: &Editor, i: usize) -> El {
-    let Some(c) = ed.component_ids.get(i).and_then(|id| ed.doc.components.get(id)) else { return el() };
+    let Some(c) = ed.lists().components.get(i).and_then(|id| ed.doc.components.get(id)) else { return el() };
     if let Some((editing, edit)) = &ed.component_edit
         && *editing == c.id
     {
@@ -1973,6 +1974,33 @@ mod tests {
         }
         for c in &components {
             step(&mut rt, &format!("component {c}"), &|app| app.with_editor(|e, db| e.go_to_component(db, c)));
+        }
+    }
+
+    /// A design opened fresh lists its pages and components at once, before any edit.
+    #[test]
+    fn a_reopened_design_lists_its_pages_and_components() {
+        let mut app = crate::App::init_at(":memory:".into(), true);
+        app.create();
+        let (mut page, mut component) = (None, String::new());
+        app.with_editor(|ed, db| {
+            ed.add_frame(db, 400.0, 300.0, "Card");
+            ed.define_component(db);
+            component = ed.doc.components.keys().next().cloned().expect("a component");
+            ed.add_page(db);
+            page = ed.page.clone();
+        });
+        let Some(page) = page else { panic!("an added page") };
+        let Ok(db) = &app.db else { panic!("db") };
+        let Some(id) = app.editor().map(|e| e.design.id.clone()) else { panic!("an open design") };
+        let Ok(rec) = db.get(&id) else { panic!("the saved design") };
+        let fresh = crate::editor::Editor::open(rec.summary, rec.document, sheet_shaders::Player::spawn(), app.images.clone());
+        app.screen = crate::Screen::Editor(Box::new(fresh));
+        let mut rt = rune::Runtime::new(app, crate::view, (1100.0, 760.0), rune::Env::default());
+        rt.frame(0.0);
+        let keys: Vec<String> = rt.accessibility_tree().nodes.into_iter().filter_map(|(_, n)| n.author_id().map(str::to_owned)).collect();
+        for key in ["page/main".to_owned(), format!("page/{page}"), format!("component/{component}")] {
+            assert!(keys.contains(&key), "{key} is not listed");
         }
     }
 

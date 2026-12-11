@@ -180,10 +180,8 @@ pub struct Editor {
     layout_awaits: bool,
     /// A frame painted while an image it shows was loading: its arrival repaints the canvas.
     pub paint_awaits: std::cell::Cell<bool>,
-    /// The document's pages as of the last layout, so the pages list reads a row in O(1).
-    pub pages: Vec<sheet_model::Page>,
-    /// Component ids in list order as of the last layout, for the same reason.
-    pub component_ids: Vec<String>,
+    /// The page and component lists of the document they were read from; see [`Editor::lists`].
+    lists: std::cell::RefCell<Option<(std::rc::Weak<Document>, Rc<Lists>)>>,
     pub assets: Vec<AssetItem>,
     /// Lists every design's uploads instead of this design's (Settings → Shared assets).
     pub global_assets: bool,
@@ -569,6 +567,12 @@ pub fn slug(name: &str) -> String {
     if s.is_empty() { "design".into() } else { s }
 }
 
+/// What the pages and components lists show, read from one document.
+pub struct Lists {
+    pub pages: Vec<sheet_model::Page>,
+    pub components: Vec<String>,
+}
+
 /// An uploaded image in the Assets tab.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AssetItem {
@@ -726,8 +730,7 @@ impl Editor {
             images_seen: images.generation(),
             layout_awaits: false,
             paint_awaits: std::cell::Cell::new(false),
-            pages: Vec::new(),
-            component_ids: Vec::new(),
+            lists: std::cell::RefCell::new(None),
             images,
             assets: Vec::new(),
             global_assets: false,
@@ -1203,6 +1206,20 @@ impl Editor {
     }
 
     /// Catches up with images that arrived since the last look; true when the view changes.
+    /// The current document's pages and component ids in list order. Read once per document
+    /// (any replacement of `doc` is a new one), so a list row costs O(1) however long the list.
+    pub fn lists(&self) -> Rc<Lists> {
+        let mut cached = self.lists.borrow_mut();
+        if let Some((doc, lists)) = cached.as_ref()
+            && std::ptr::eq(doc.as_ptr(), Rc::as_ptr(&self.doc))
+        {
+            return lists.clone();
+        }
+        let lists = Rc::new(Lists { pages: self.doc.pages(), components: self.doc.components.keys().cloned().collect() });
+        *cached = Some((Rc::downgrade(&self.doc), lists.clone()));
+        lists
+    }
+
     /// Only a layout that waited on one lays out again, and only a canvas that painted
     /// without one repaints: an asset tile's preview arriving leaves the canvas alone.
     pub fn images_arrived(&mut self) -> bool {
@@ -1260,8 +1277,6 @@ impl Editor {
     /// What follows a new layout of the current document, whole or one frame.
     fn laid_out(&mut self) {
         self.version += 1;
-        self.pages = self.doc.pages();
-        self.component_ids = self.doc.components.keys().cloned().collect();
         self.live_base = None;
         self.live_root = None;
         self.sync_dirty();
