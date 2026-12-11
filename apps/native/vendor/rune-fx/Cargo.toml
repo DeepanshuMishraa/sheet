@@ -10,8 +10,8 @@ description = "Rune's special-effects layers: glow, pulses, electricity, fire, m
 autotests = false
 
 [dependencies]
-rune-motion = { git = "https://github.com/anomalyco/rune", rev = "7274b98b2fe4f1314069422274be8d58fa3ca46d" }
-rune-staging = { git = "https://github.com/anomalyco/rune", rev = "7274b98b2fe4f1314069422274be8d58fa3ca46d" }
+rune-motion = { git = "https://github.com/anomalyco/rune", rev = "9370c30d3881308676793cd5ddfd90aba18a63eb" }
+rune-staging = { git = "https://github.com/anomalyco/rune", rev = "9370c30d3881308676793cd5ddfd90aba18a63eb" }
 wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 

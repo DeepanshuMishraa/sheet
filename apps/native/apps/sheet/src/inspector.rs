@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 
 use rune::{Align, Color, Cursor, El, Side, TextStyle, Tx, col, el, row, text_input};
-use rune_kit::syntax::{Syntax, SyntaxTheme};
-use rune_kit::{CodeEditor, ColorPicker, Hsv, Kit};
+use rune_kit_core::syntax::{Syntax, SyntaxTheme};
+use rune_kit_core::{CodeEditor, ColorPicker, Hsv, Kit};
 use sheet_model::Node;
 use sheet_render::SvgPaintKind;
 
