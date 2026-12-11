@@ -5667,7 +5667,7 @@ mod tests {
         ed.transact(&db, Transaction::new("Insert image", vec![Operation::NodeInsert { node }]));
 
         crate::panels::draw_export_preview(&mut ed, Some(frame.clone()));
-        let Some(first) = ed.export_preview.as_ref().filter(|p| p.awaiting).and_then(|p| p.pixels.to_rgba()) else { panic!("a preview drawn while the image loads") };
+        let Some(first) = ed.export_preview.as_ref().filter(|p| p.images == crate::panels::ImagesShown::Loading).and_then(|p| p.pixels.to_rgba()) else { panic!("a preview drawn while the image loads") };
         let _ = release.send(());
         let start = std::time::Instant::now();
         while !ed.images_arrived() {
@@ -5676,7 +5676,7 @@ mod tests {
         }
         ed.refresh_awaiting_previews(&db);
         let Some(preview) = ed.export_preview.as_ref() else { panic!("preview kept") };
-        assert!(!preview.awaiting, "nothing left to wait for");
+        assert_eq!(preview.images, crate::panels::ImagesShown::All, "nothing left to wait for");
         assert_ne!(preview.pixels.to_rgba(), Some(first), "the image is drawn in");
     }
 }
