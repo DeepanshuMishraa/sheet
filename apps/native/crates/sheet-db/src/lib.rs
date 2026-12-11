@@ -662,16 +662,24 @@ impl Db {
     }
 
     pub fn assets(&self, scope: AssetScope<'_>) -> Result<Vec<(String, String, String, i64)>, DbError> {
-        let design = match scope {
-            AssetScope::Design(design) => Some(design),
-            AssetScope::All => None,
+        // Each filter and the order come from an index: `design_id` and `created_at` sit after
+        // the image bytes in the row, so a scan reading them reads every image.
+        let read = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
+        let rows = match scope {
+            AssetScope::Design(design) => self
+                .conn
+                .prepare_cached(
+                    "SELECT id, name, media_type, size, created_at FROM asset WHERE user_id = ?1 AND design_id = ?2
+                     UNION ALL SELECT id, name, media_type, size, created_at FROM asset WHERE user_id = ?1 AND design_id IS NULL
+                     ORDER BY created_at DESC",
+                )
+                .and_then(|mut stmt| stmt.query_map(params![LOCAL_USER, design], read)?.collect::<Result<Vec<_>, _>>()),
+            AssetScope::All => self
+                .conn
+                .prepare_cached("SELECT id, name, media_type, size FROM asset WHERE user_id = ?1 ORDER BY created_at DESC")
+                .and_then(|mut stmt| stmt.query_map(params![LOCAL_USER], read)?.collect::<Result<Vec<_>, _>>()),
         };
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, name, media_type, size FROM asset WHERE user_id = ?1 AND (?2 IS NULL OR design_id IS NULL OR design_id = ?2) ORDER BY created_at DESC")
-            .map_err(sql("list assets"))?;
-        let rows = stmt.query_map(params![LOCAL_USER, design], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map_err(sql("list assets"))?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(sql("read assets"))
+        rows.map_err(sql("list assets"))
     }
 
     /// The current revision alone, cheap enough to poll.
