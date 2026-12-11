@@ -2,6 +2,7 @@
 """Exercise a release sheet-mcp over loopback. See LATENCY.md for the workload."""
 
 import argparse
+import base64
 import csv
 import hashlib
 import http.client
@@ -74,7 +75,97 @@ def contended_writes(tool, design, revision, root, nodes, cycles):
                     out.writerow((cycle, lane, attempts, us, batch))
 
 
-def run(port, frames, cycles, rate, editor, burst, writers):
+def screenshots(tool, design, revision, roots, text, cycles):
+    """Exercise changed and unchanged captures plus independent crops under load."""
+    out = csv.writer(sys.stdout)
+    out.writerow(("cycle", "lane", "capture", "completion_us", "batch_us"))
+    previous = None
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for cycle in range(cycles + 8):
+            _, applied = tool(0, "setText", designId=design, nodeId=text, text=f"Updated {cycle}.")
+            revision += 1
+            assert applied["applied"] and applied["revision"] == revision
+            for kind in ("changed", "repeat", "distinct"):
+                start = None
+
+                def release():
+                    nonlocal start
+                    start = time.perf_counter()
+
+                barrier = threading.Barrier(8, action=release)
+
+                def capture(lane):
+                    # Vary the width for independent crops to include a cold draw
+                    # even when a frame was the target of the preceding burst.
+                    distinct = kind == "distinct"
+                    root = roots[lane if distinct else 0]
+                    barrier.wait(timeout=10)
+                    end, (meta, digest) = tool(lane, "getWebScreenshot", designId=design,
+                                               rootId=root, width=1441 if distinct else 1440)
+                    assert meta["revision"] == revision and meta["target"]["rootId"] == root
+                    assert (meta["width"], meta["height"]) == (960, 800)
+                    return round((end - start) * 1e6), digest
+
+                rows = list(pool.map(capture, range(8)))
+                hashes = {digest for _, digest in rows}
+                if kind == "changed":
+                    assert len(hashes) == 1 and hashes != previous
+                    previous = hashes
+                elif kind == "repeat":
+                    assert hashes == previous
+                else:
+                    assert len(hashes) == 8
+                if cycle >= 8:
+                    batch = max(us for us, _ in rows)
+                    for lane, (us, _) in enumerate(rows):
+                        out.writerow((cycle, lane, kind, us, batch))
+
+
+def motion(binary, data, env, design):
+    """Exercise actual wheel and magnification events, including offscreen rendering."""
+    from pathlib import Path
+
+    script = Path(data) / "events.json"
+    trace = Path(data) / "trace.jsonl"
+    events = []
+    for i in range(288):
+        # Pan in both axes, then zoom around the middle of the viewport and back.
+        event = dict(t=(i + 0.5) / 60, x=710, y=365)
+        if i < 168:
+            event.update(type="wheel", dx=12 * math.cos(i / 21), dy=6 * math.sin(i / 13))
+        else:
+            event.update(type="magnify", delta=0.025 if i < 228 else 1 / 1.025 - 1)
+        events.append(event)
+    script.write_text(json.dumps(events))
+    subprocess.run([
+        binary, "--snap", str(Path(data) / "last.png"), "--scene", "editor",
+        "--frames", "288", "--fps", "60", "--size", "1440x900", "--scale", "2",
+        "--script", str(script), "--trace", str(trace),
+    ], env=dict(env, SHEET_SCENE_DESIGN=design), check=True, timeout=120, stdout=sys.stderr)
+    out = csv.writer(sys.stdout)
+    out.writerow(("tick", "gesture", "frame_us"))
+    camera = None
+    poses = {"pan": set(), "zoom": set()}
+    tick = 0
+    with trace.open() as rows:
+        for row in rows:
+            frame = json.loads(row)
+            if "quality" not in frame:
+                continue
+            for node in frame.get("m", []):
+                if node["nm"].endswith("/canvas/camera"):
+                    camera = node["id"]
+            if tick >= 48:
+                gesture = "pan" if tick < 168 else "zoom"
+                for change in frame.get("e", []):
+                    if change[0] == camera:
+                        poses[gesture].add(tuple(change[1:5]))
+                out.writerow((tick, gesture, round(frame["quality"]["cpu_ms"] * 1000)))
+            tick += 1
+    assert tick == 288 and all(len(v) > 60 for v in poses.values()), (tick, {k: len(v) for k, v in poses.items()})
+
+
+def run(port, frames, cycles, rate, editor, burst, writers, shots, seed_only):
     def rpc(method, params, session=None):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
         headers = {"Content-Type": "application/json", "Connection": "close"}
@@ -91,6 +182,13 @@ def run(port, frames, cycles, rate, editor, burst, writers):
             if not session:
                 return response.getheader("Mcp-Session-Id")
             assert not result["isError"], result["content"][0]["text"][:250]
+            if result["content"][0]["type"] == "image":
+                png = base64.b64decode(result["content"][0]["data"], validate=True)
+                assert png.startswith(b"\x89PNG\r\n\x1a\n")
+                meta = json.loads(result["content"][1]["text"])
+                assert int.from_bytes(png[16:20], "big") == meta["width"]
+                assert int.from_bytes(png[20:24], "big") == meta["height"]
+                return end, (meta, hashlib.sha256(png).digest())
             return end, json.loads(result["content"][0]["text"])
         finally:
             conn.close()
@@ -118,6 +216,10 @@ def run(port, frames, cycles, rate, editor, burst, writers):
     ids = [k for _, k in cards[:20]]
     print(f"{len(nodes)} nodes, html sha256={hashlib.sha256(html.encode()).hexdigest()}", file=sys.stderr)
 
+    if seed_only:
+        return design
+    if shots:
+        return screenshots(tool, design, seed["revision"], seed["rootIds"], text, cycles)
     if writers:
         return contended_writes(tool, design, seed["revision"], root, nodes, cycles)
 
@@ -186,13 +288,19 @@ def main():
     parser.add_argument("binary")
     parser.add_argument("--cycles", type=int, default=200)
     parser.add_argument("--rate", type=int, default=160)
+    parser.add_argument("--motion", metavar="SHEET_TOOLING", help="replay wheel and magnification events in a tooling build")
+    parser.add_argument("--screenshots", action="store_true", help="issue batches of eight identical or distinct PNG requests")
     parser.add_argument("--writers", action="store_true", help="race eight writers per cycle, including CAS retries")
     parser.add_argument("--burst", action="store_true", help="issue all eight clients together each cycle at the same average rate")
     parser.add_argument("--frames", type=int, default=24)
     parser.add_argument("--editor-trace", metavar="CSV", help="run the Sheet test binary with the editor open and save frame times")
     args = parser.parse_args()
-    if args.writers and (args.burst or args.editor_trace):
-        parser.error("--writers uses its own barrier and cannot run with --burst or --editor-trace")
+    if args.motion and (args.writers or args.screenshots or args.burst or args.editor_trace):
+        parser.error("--motion needs a standalone seed server and no other workload")
+    if args.screenshots and (args.writers or args.frames < 8):
+        parser.error("--screenshots needs at least eight frames and cannot run with --writers")
+    if (args.writers or args.screenshots) and (args.burst or args.editor_trace):
+        parser.error("barrier workloads cannot run with --burst or --editor-trace")
     if not 1 <= args.frames <= 40 or not math.isfinite(args.rate) or args.rate <= 0 or args.cycles <= 0:
         parser.error("Use 1–40 frames and positive cycles and rate")
     with tempfile.TemporaryDirectory() as data:
@@ -209,7 +317,9 @@ def main():
                 if not match:
                     raise RuntimeError(line)
                 print(f"server pid={server.pid}", file=sys.stderr, flush=True)
-                run(int(match[1]), args.frames, args.cycles, args.rate, server if args.editor_trace else None, args.burst, args.writers)
+                design = run(int(match[1]), args.frames, args.cycles, args.rate,
+                             server if args.editor_trace else None, args.burst, args.writers,
+                             args.screenshots, args.motion)
             finally:
                 if server.poll() is None:
                     server.terminate()
@@ -218,9 +328,13 @@ def main():
                     except subprocess.TimeoutExpired:
                         server.kill()
                         server.wait()
+        if args.motion:
+            motion(args.motion, data, env, design)
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     mib = usage.ru_maxrss / (1024 ** 2 if sys.platform == "darwin" else 1024)
     target = "editor + server" if args.editor_trace else "server"
+    if args.motion:
+        target = "seed server + tooling"
     print(f"{target} CPU {usage.ru_utime + usage.ru_stime:.3f} s, peak RSS {mib:.1f} MiB", file=sys.stderr)
 
 
