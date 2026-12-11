@@ -25,8 +25,9 @@ thread_local! {
     /// This worker's last page layout, with the shared document it lays out (held, so that
     /// address can't name another document while the entry lives). Documents come from the
     /// revision-checked cache in `load`, so outline and style reads of an unchanged design
-    /// lay out nothing. One entry: a large page's layout runs to megabytes.
-    static LAID: RefCell<Option<(Arc<Document>, Option<NodeId>, Laid)>> = const { RefCell::new(None) };
+    /// lay out nothing. Keyed on the asset table's stamp too: an image deleted or added
+    /// changes sizes without a new revision. One entry: a large page's layout runs to megabytes.
+    static LAID: RefCell<Option<(Arc<Document>, Option<NodeId>, i64, Laid)>> = const { RefCell::new(None) };
 }
 
 /// Layouts per page, computed on first use.
@@ -55,13 +56,15 @@ impl<'d> Boxes<'d> {
         if let Some(laid) = self.pages.get(page) {
             return laid.clone();
         }
+        // Without a stamp, nothing is reused.
+        let stamp = self.db.asset_stamp().ok();
         let kept = LAID.with_borrow(|kept| {
-            kept.as_ref().filter(|(doc, p, _)| Arc::ptr_eq(doc, self.doc) && p == page).map(|(.., laid)| laid.clone())
+            kept.as_ref().filter(|(doc, p, s, _)| Arc::ptr_eq(doc, self.doc) && p == page && Some(*s) == stamp).map(|(.., laid)| laid.clone())
         });
         let laid = kept.unwrap_or_else(|| {
             let images = self.images.get_or_insert_with(|| design_images(self.db, self.doc));
             let laid = Rc::new(sheet_render::lay_out(self.doc, page, images));
-            LAID.set(Some((self.doc.clone(), page.clone(), laid.clone())));
+            LAID.set(stamp.map(|s| (self.doc.clone(), page.clone(), s, laid.clone())));
             laid
         });
         self.pages.insert(page.clone(), laid.clone());

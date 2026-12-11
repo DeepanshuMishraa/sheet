@@ -682,12 +682,23 @@ impl Db {
         rows.map_err(sql("list assets"))
     }
 
-    /// The current revision alone, cheap enough to poll.
+    /// A number that changes when assets are added, removed or replaced. Caches of what was
+    /// drawn with them (thumbnails, layouts) key on it, since none of that moves a design's
+    /// revision. Reads only the columns before the image bytes.
+    pub fn asset_stamp(&self) -> Result<i64, DbError> {
+        self.conn
+            .prepare_cached("SELECT count(*), coalesce(max(created_at), 0), coalesce(sum(size), 0) FROM asset WHERE user_id = ?1")
+            .and_then(|mut stmt| stmt.query_row(params![LOCAL_USER], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))))
+            .map(|(count, newest, bytes)| count.wrapping_mul(1_000_003).wrapping_add(newest).wrapping_mul(1_000_003).wrapping_add(bytes))
+            .map_err(sql("read asset stamp"))
+    }
+
     /// The database file, or `None` for one in memory. Caches of what was read key on it.
     pub fn file(&self) -> Option<&str> {
         self.conn.path().filter(|p| !p.is_empty())
     }
 
+    /// The current revision alone, cheap enough to poll.
     pub fn revision(&self, design: &str) -> Result<Option<i64>, DbError> {
         self.conn
             .query_row("SELECT revision FROM design WHERE id = ?1 AND user_id = ?2", params![design, LOCAL_USER], |r| r.get(0))
