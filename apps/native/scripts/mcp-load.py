@@ -6,6 +6,7 @@ import csv
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import resource
@@ -16,7 +17,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 
-def run(port, frames, cycles, rate):
+def run(port, frames, cycles, rate, editor):
     def rpc(method, params, session=None):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
         headers = {"Content-Type": "application/json", "Connection": "close"}
@@ -92,6 +93,13 @@ def run(port, frames, cycles, rate):
                 assert result["document"]["nodes"][text]["text"] == marker
         return cycle, lane, name, round((sent - due) * 1e6), round((end - due) * 1e6)
 
+    if editor:
+        ticks = max(1, int((cycles + 8) * 8 / rate * 60))
+        print(design, ticks, sep="\n", file=editor.stdin, flush=True)
+        line = editor.stderr.readline()
+        if line.strip() != "editor ready":
+            raise RuntimeError(line or "Editor exited during setup")
+
     # Issue calls on a fixed clock. A slow reply must not delay scheduling the next one.
     with ThreadPoolExecutor(max_workers=32) as pool:
         start = time.perf_counter()
@@ -107,6 +115,10 @@ def run(port, frames, cycles, rate):
             row = job.result()
             if row[0] >= 8:
                 out.writerow(row)
+    if editor:
+        print(seed["revision"] + cycles + 8, file=editor.stdin, flush=True)
+        if editor.wait(timeout=60):
+            raise RuntimeError(editor.stderr.read())
 
 
 def main():
@@ -115,25 +127,37 @@ def main():
     parser.add_argument("--cycles", type=int, default=200)
     parser.add_argument("--rate", type=int, default=160)
     parser.add_argument("--frames", type=int, default=24)
+    parser.add_argument("--editor-trace", metavar="CSV", help="run the Sheet test binary with the editor open and save frame times")
     args = parser.parse_args()
-    if not 1 <= args.frames <= 40 or args.rate <= 0 or args.cycles <= 0:
+    if not 1 <= args.frames <= 40 or not math.isfinite(args.rate) or args.rate <= 0 or args.cycles <= 0:
         parser.error("Use 1–40 frames and positive cycles and rate")
     with tempfile.TemporaryDirectory() as data:
         env = dict(os.environ, SHEET_DATA_DIR=data, SHEET_MCP_ADDR="127.0.0.1:0")
-        with subprocess.Popen([args.binary], env=env, stderr=subprocess.PIPE, text=True) as server:
+        command = [args.binary]
+        if args.editor_trace:
+            command.extend(["benchmarks::editor_during_mcp", "--exact", "--ignored", "--nocapture"])
+            env["SHEET_BENCH_TRACE"] = os.path.abspath(args.editor_trace)
+        with subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE, text=True) as server:
             try:
                 line = server.stderr.readline()
                 match = re.search(r"http://127\.0\.0\.1:(\d+)/mcp", line)
                 if not match:
                     raise RuntimeError(line)
                 print(f"server pid={server.pid}", file=sys.stderr, flush=True)
-                run(int(match[1]), args.frames, args.cycles, args.rate)
+                run(int(match[1]), args.frames, args.cycles, args.rate, server if args.editor_trace else None)
             finally:
-                server.terminate()
-                server.wait(timeout=10)
+                if server.poll() is None:
+                    server.terminate()
+                    try:
+                        server.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        server.kill()
+                        server.wait()
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     mib = usage.ru_maxrss / (1024 ** 2 if sys.platform == "darwin" else 1024)
-    print(f"server CPU {usage.ru_utime + usage.ru_stime:.3f} s, peak RSS {mib:.1f} MiB", file=sys.stderr)
+    target = "editor + server" if args.editor_trace else "server"
+    print(f"{target} CPU {usage.ru_utime + usage.ru_stime:.3f} s, peak RSS {mib:.1f} MiB", file=sys.stderr)
 
 
 if __name__ == "__main__":

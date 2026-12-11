@@ -133,3 +133,75 @@ fn editor_latency() {
     }
     println!("action,action_us,through_frame_us\n{log}");
 }
+
+/// Driven by scripts/mcp-load.py against a private loopback server. Keep the
+/// frame schedule independent of request completions, including missed deadlines.
+#[test]
+#[ignore = "run via mcp-load.py --editor-trace"]
+fn editor_during_mcp() {
+    use std::time::Duration;
+
+    let Ok(trace) = std::env::var("SHEET_BENCH_TRACE") else {
+        return;
+    };
+    let dir = tempfile::tempdir().expect("benchmark directory");
+    let path = dir.path().join("sheet.db");
+    let mut app = App::init_at(path.clone(), true);
+    let addr = sheet_server::spawn("127.0.0.1:0", path, app.presence.clone()).expect("server");
+    eprintln!("http://{addr}/mcp");
+    let receive = || {
+        let mut line = String::new();
+        assert!(std::io::stdin().read_line(&mut line).expect("driver") > 0);
+        line.trim().to_owned()
+    };
+    let design = receive();
+    let ticks: u32 = receive().parse().expect("tick count");
+    app.open(&design);
+    let root = app.editor().expect("open editor").doc.roots[0].clone();
+    let mut rt = rune::Runtime::new(app, crate::view, (1440.0, 900.0), rune::Env::default());
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let mut log = String::from("tick,delay_us,work_us,revision\n");
+    eprintln!("editor ready");
+    let epoch = Instant::now();
+    let mut previous = 1;
+    for i in 0..ticks {
+        let due = Duration::from_secs_f64(f64::from(i) / 60.0);
+        std::thread::sleep(due.saturating_sub(epoch.elapsed()));
+        let start = epoch.elapsed();
+        let mut revision = 0;
+        rt.update(|app, tx| {
+            crate::poll(app, start.as_secs_f64(), tx);
+            app.with_editor(|ed, _| {
+                revision = ed.revision();
+                let angle = i as f32 * 0.05;
+                ed.set_camera(
+                    [70.0 * angle.cos(), 60.0 * angle.sin()],
+                    0.8 + 0.1 * angle.sin(),
+                );
+                if i % 30 == 0 {
+                    ed.select((i % 60 == 0).then(|| root.clone()));
+                }
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        let elapsed = epoch.elapsed();
+        assert!(revision >= previous, "editor moved back a revision");
+        previous = revision;
+        writeln!(
+            log,
+            "{i},{},{},{revision}",
+            (start - due).as_micros(),
+            (elapsed - start).as_micros()
+        )
+        .expect("log frame");
+    }
+    let expected = receive().parse::<i64>().expect("final revision");
+    rt.update(|app, tx| {
+        crate::poll(app, epoch.elapsed().as_secs_f64() + 1.0, tx);
+        assert_eq!(app.editor().expect("open").revision(), expected);
+    });
+    std::fs::write(trace, log).expect("write frame timings");
+}
