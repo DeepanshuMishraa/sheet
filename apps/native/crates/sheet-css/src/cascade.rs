@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
-use sheet_model::{Condition, Document, Node, NodeId};
+use sheet_model::{Condition, Document, Index, Node, NodeId};
 
 use crate::container::{Container, ContainerQuery, ContainerSizes};
 use crate::selector::{Element, Selector, Specificity, matches, parse_list};
@@ -144,12 +144,18 @@ impl RuleIndex {
         }
         let mut add = |list: Option<&Vec<usize>>| out.extend(list.into_iter().flatten().copied());
         add(e.id().and_then(|id| self.by_id.get(id)));
-        if let Some(classes) = e.attr("class") {
+        if !self.by_class.is_empty() && let Some(classes) = e.attr("class") {
             // Each class once: `class="a a a"` would copy the same bucket again per repeat.
-            let mut seen: HashSet<&str> = HashSet::new();
-            for class in classes.split_ascii_whitespace() {
-                if seen.insert(class) {
-                    add(self.by_class.get(class));
+            let mut classes = classes.split_ascii_whitespace();
+            if let Some(first) = classes.next() {
+                add(self.by_class.get(first));
+                if let Some(second) = classes.next() {
+                    let mut seen = HashSet::from([first]);
+                    for class in std::iter::once(second).chain(classes) {
+                        if seen.insert(class) {
+                            add(self.by_class.get(class));
+                        }
+                    }
                 }
             }
         }
@@ -411,25 +417,30 @@ pub struct DynamicState<'a> {
 
 impl StyledTree {
     pub fn build_live(doc: &Document, roots: &[NodeId], env: Env, sizes: &ContainerSizes, state: DynamicState<'_>) -> StyledTree {
-        Self::build_inner(doc, roots, env, sizes, state, None)
+        Self::build_live_indexed(doc, &doc.index(), roots, env, sizes, state)
+    }
+
+    /// Reuse an index of this document across layout passes and frame previews.
+    pub fn build_live_indexed(doc: &Document, index: &Index, roots: &[NodeId], env: Env, sizes: &ContainerSizes, state: DynamicState<'_>) -> StyledTree {
+        Self::build_inner(doc, index, roots, env, sizes, state, None)
     }
 
     pub fn live_declarations(doc: &Document, roots: &[NodeId], env: Env, sizes: &ContainerSizes, state: DynamicState<'_>, ids: &HashSet<NodeId>) -> HashMap<NodeId, BTreeMap<String, String>> {
         let mut declarations = HashMap::new();
-        Self::build_inner(doc, roots, env, sizes, state, Some(("", ids, &mut declarations)));
+        Self::build_inner(doc, &doc.index(), roots, env, sizes, state, Some(("", ids, &mut declarations)));
         declarations
     }
 
     /// Styles `roots` (one page's top-level nodes) under the document scope.
     /// No `@container` rule applies here; see [`StyledTree::build_in`].
     pub fn build(doc: &Document, roots: &[NodeId], env: Env) -> StyledTree {
-        Self::build_inner(doc, roots, env, &ContainerSizes::new(), DynamicState::default(), None)
+        Self::build_inner(doc, &doc.index(), roots, env, &ContainerSizes::new(), DynamicState::default(), None)
     }
 
     /// [`StyledTree::build`] with the containers measured by a layout of an earlier pass, so
     /// `@container` rules apply where their container's size matches.
     pub fn build_in(doc: &Document, roots: &[NodeId], env: Env, sizes: &ContainerSizes) -> StyledTree {
-        Self::build_inner(doc, roots, env, sizes, DynamicState::default(), None)
+        Self::build_inner(doc, &doc.index(), roots, env, sizes, DynamicState::default(), None)
     }
 
     /// CSS overrides for declarations that change when a subtree is reparented.
@@ -468,8 +479,13 @@ impl StyledTree {
     /// cascade order, shorthands expanded and `var()` resolved (what devtools calls computed,
     /// before units are resolved).
     pub fn matched_declarations(doc: &Document, page: &sheet_model::PageId, env: Env, ids: &HashSet<NodeId>, sizes: &ContainerSizes) -> HashMap<NodeId, BTreeMap<String, String>> {
+        Self::matched_declarations_indexed(doc, &doc.index(), page, env, ids, sizes)
+    }
+
+    /// The inspector and MCP already have this revision's ordered children.
+    pub fn matched_declarations_indexed(doc: &Document, index: &Index, page: &sheet_model::PageId, env: Env, ids: &HashSet<NodeId>, sizes: &ContainerSizes) -> HashMap<NodeId, BTreeMap<String, String>> {
         let mut declarations = HashMap::new();
-        Self::build_inner(doc, &doc.visible_roots(page), env, sizes, DynamicState::default(), Some(("", ids, &mut declarations)));
+        Self::build_inner(doc, index, &doc.visible_roots(page), env, sizes, DynamicState::default(), Some(("", ids, &mut declarations)));
         declarations
     }
 
@@ -480,8 +496,9 @@ impl StyledTree {
         let roots = doc.visible_roots(page);
         let mut rest = HashMap::new();
         let mut hovered = HashMap::new();
-        let rest_tree = Self::build_inner(doc, &roots, env, sizes, DynamicState::default(), Some(("", &ids, &mut rest)));
-        let hover_tree = Self::build_inner(doc, &roots, env, sizes, DynamicState { hovered: Some(id), ..DynamicState::default() }, Some(("", &ids, &mut hovered)));
+        let index = doc.index();
+        let rest_tree = Self::build_inner(doc, &index, &roots, env, sizes, DynamicState::default(), Some(("", &ids, &mut rest)));
+        let hover_tree = Self::build_inner(doc, &index, &roots, env, sizes, DynamicState { hovered: Some(id), ..DynamicState::default() }, Some(("", &ids, &mut hovered)));
         let colors = |tree: &StyledTree, mut values: BTreeMap<String, String>| {
             if let Some(&i) = tree.by_id.get(id) {
                 let (value, important) = values.get("color").map_or_else(|| (String::new(), false), |v| split_important(v));
@@ -497,12 +514,13 @@ impl StyledTree {
 
     fn subtree_declarations(doc: &Document, page: &sheet_model::PageId, env: Env, root: &str, ids: &HashSet<NodeId>, sizes: &ContainerSizes) -> HashMap<NodeId, BTreeMap<String, String>> {
         let mut declarations = HashMap::new();
-        Self::build_inner(doc, &doc.visible_roots(page), env, sizes, DynamicState::default(), Some((root, ids, &mut declarations)));
+        Self::build_inner(doc, &doc.index(), &doc.visible_roots(page), env, sizes, DynamicState::default(), Some((root, ids, &mut declarations)));
         declarations
     }
 
     fn build_inner(
         doc: &Document,
+        index: &Index,
         roots: &[NodeId],
         env: Env,
         sizes: &ContainerSizes,
@@ -511,21 +529,39 @@ impl StyledTree {
     ) -> StyledTree {
         let sheets = Sheets::compile(doc, env.viewport);
         let container_queries = sheets.rules.iter().any(|r| !r.containers.is_empty());
-        let sibling_selectors = roots.len() > 1
-            && sheets.rules.iter().flat_map(|r| &r.selectors).any(Selector::uses_siblings);
-        let index = doc.index();
+        let uses_siblings = sheets.rules.iter().flat_map(|r| &r.selectors).any(Selector::uses_siblings);
+        let sibling_selectors = roots.len() > 1 && uses_siblings;
+
+        // A declaration read needs the requested elements and their ancestors
+        // (inheritance, variables, query containers and dynamic state). Preserve
+        // sibling positions for combinators and :nth-child, and read :empty from
+        // the full index even where descendants are pruned.
+        let paths = capture.as_ref().filter(|(_, ids, _)| ids.len() < doc.nodes.len() / 2).map(|(_, ids, _)| {
+            let mut paths = HashSet::new();
+            for target in ids.iter().map(String::as_str).chain([state.hovered, state.active, state.focus].into_iter().flatten()) {
+                let mut at = Some(target);
+                while let Some(id) = at {
+                    if !paths.insert(id) { break; }
+                    at = doc.nodes.get(id).and_then(Node::parent_id);
+                }
+            }
+            paths
+        });
+        let on_path = |id: &str| paths.as_ref().is_none_or(|path| path.contains(id));
 
         // Flatten: scope first, then depth-first in document order.
         let mut order: Vec<(Option<&Node>, Option<usize>)> = vec![(None, None)];
         let mut children_of: Vec<Vec<usize>> = vec![Vec::new()];
         let mut stack: Vec<(&str, usize)> = roots.iter().rev().map(|r| (r.as_str(), 0usize)).collect();
         while let Some((id, parent)) = stack.pop() {
+            let visit = on_path(id);
+            if !visit && !uses_siblings { continue; }
             let Some(node) = doc.nodes.get(id) else { continue };
             let i = order.len();
             order.push((Some(node), Some(parent)));
             children_of.push(Vec::new());
             children_of[parent].push(i);
-            if let Node::Element(_) = node {
+            if visit && matches!(node, Node::Element(_)) {
                 for child in index.children(id).iter().rev() {
                     stack.push((child, i));
                 }
@@ -575,23 +611,32 @@ impl StyledTree {
             }
         }
         for (i, kids) in children_of.iter().enumerate() {
-            shape.has_children[i] = !kids.is_empty();
-            let elements: Vec<usize> = kids.iter().copied().filter(|k| matches!(order[*k].0, Some(Node::Element(_)))).collect();
-            for w in elements.windows(2) {
-                shape.next[w[0]] = Some(w[1]);
-                shape.prev[w[1]] = Some(w[0]);
+            shape.has_children[i] = if paths.is_some() {
+                order[i].0.map_or(!roots.is_empty(), |node| !index.children(node.id()).is_empty())
+            } else {
+                !kids.is_empty()
+            };
+            let mut prev = None;
+            for &child in kids {
+                if !matches!(order[child].0, Some(Node::Element(_))) { continue; }
+                if let Some(p) = prev {
+                    shape.next[p] = Some(child);
+                    shape.prev[child] = Some(p);
+                }
+                prev = Some(child);
             }
         }
 
         let mut nodes: Vec<Styled> = Vec::with_capacity(n);
         let mut vars: Vec<Rc<HashMap<String, Rc<str>>>> = Vec::with_capacity(n);
         let mut container_properties: Vec<[Option<String>; 2]> = Vec::with_capacity(n);
-        let mut by_id = HashMap::new();
+        let mut by_id = HashMap::with_capacity(n.saturating_sub(1));
+        let root_style = ComputedStyle::root();
         let mut candidates = Vec::new();
         let mut rem = 16.0;
         for i in 0..n {
             let (node, parent) = order[i];
-            let parent_style = parent.map(|p| nodes[p].style.clone()).unwrap_or_else(ComputedStyle::root);
+            let parent_style = parent.map_or(&root_style, |p| &nodes[p].style);
             let parent_vars = parent.map(|p| vars[p].clone()).unwrap_or_default();
             let mut container_values = [None, None];
             let (source, attributes, style, own_vars, uses, container) = match node {
@@ -644,27 +689,24 @@ impl StyledTree {
                     }
                     decls.sort_by_key(|a| a.0);
 
-                    let mut own: HashMap<String, Rc<str>> = (*parent_vars).clone();
-                    let mut has_custom = false;
+                    // Most descendants simply inherit the same variables.
+                    let mut own_vars = parent_vars;
+                    let mut uses_vars = false;
                     for (_, k, v) in &decls {
                         if k.starts_with("--") {
-                            own.insert((*k).to_owned(), Rc::from(*v));
-                            has_custom = true;
+                            Rc::make_mut(&mut own_vars).insert((*k).to_owned(), Rc::from(*v));
+                        } else {
+                            uses_vars |= v.contains("var(");
                         }
                     }
-                    let own_vars = if has_custom { Rc::new(own) } else { parent_vars.clone() };
-
-                    // The winning value of each property (decls are sorted, later wins), for
-                    // the variables this node uses.
-                    let mut winners: HashMap<&str, &str> = HashMap::new();
-                    for (_, k, v) in &decls {
-                        if !k.starts_with("--") {
-                            winners.insert(k, v);
+                    let mut refs = Vec::new();
+                    if uses_vars {
+                        let mut seen = HashSet::new();
+                        for &(_, k, v) in decls.iter().rev() {
+                            if !k.starts_with("--") && seen.insert(k) {
+                                var_refs(v, &mut refs);
+                            }
                         }
-                    }
-                    let mut refs: Vec<&str> = Vec::new();
-                    for v in winners.values().filter(|v| v.contains("var(")) {
-                        var_refs(v, &mut refs);
                     }
                     refs.sort_unstable();
                     refs.dedup();
@@ -704,7 +746,7 @@ impl StyledTree {
                         }
                         container_values[slot] = declared.get(key).cloned();
                     }
-                    let mut style = compute(&declared, &parent_style, rem, env.viewport);
+                    let mut style = compute(&declared, parent_style, rem, env.viewport);
                     let container = node.and_then(|_| Container::from_declared(&declared));
                     let (source, attributes) = match node {
                         Some(Node::Element(e)) => {
@@ -735,7 +777,7 @@ impl StyledTree {
                 Some(Node::Text(t)) => {
                     let mut style = parent_style.inherit();
                     style.display = crate::style::Display::Inline;
-                    (Source::Text { id: t.id.clone(), text: t.text.clone() }, BTreeMap::new(), style, parent_vars.clone(), Vec::new(), None)
+                    (Source::Text { id: t.id.clone(), text: t.text.clone() }, BTreeMap::new(), style, parent_vars, Vec::new(), None)
                 }
             };
             if let Some(id) = match &source {
@@ -746,7 +788,7 @@ impl StyledTree {
             }
             vars.push(own_vars);
             container_properties.push(container_values);
-            nodes.push(Styled { source, parent, children: children_of[i].clone(), style, attributes, uses, container });
+            nodes.push(Styled { source, parent, children: std::mem::take(&mut children_of[i]), style, attributes, uses, container });
         }
         StyledTree { nodes, by_id, container_queries, sibling_selectors }
     }

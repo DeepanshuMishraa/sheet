@@ -35,6 +35,30 @@ fn styled() -> StyledTree {
 }
 
 #[test]
+fn focused_declarations_match_the_full_cascade() {
+    use std::collections::HashSet;
+    let mut d = doc();
+    let env = Env { viewport: (1440.0, 900.0) };
+    let index = d.index();
+    for selector in [
+        ".card > .btn",
+        "h2:not(:empty) + .btn:last-child",
+        "h2:empty ~ button",
+        "button:is(:nth-child(2), :first-child)",
+        ".card:empty > .btn",
+    ] {
+        d.stylesheets.get_mut("s").expect("sheet").rules.get_mut("r3").expect("rule").selector = selector.into();
+        let all: HashSet<_> = d.nodes.keys().cloned().collect();
+        let expected = StyledTree::matched_declarations(&d, &None, env, &all, &Default::default());
+        for id in ["card", "btn", "title", "t", "missing"] {
+            let wanted = HashSet::from([id.to_owned()]);
+            let actual = StyledTree::matched_declarations_indexed(&d, &index, &None, env, &wanted, &Default::default());
+            assert_eq!(actual.get(id), expected.get(id), "{selector} at {id}");
+        }
+    }
+}
+
+#[test]
 fn cascade_vars_and_inheritance() {
     let t = styled();
     let card = &t.nodes[t.by_id["card"]].style;
