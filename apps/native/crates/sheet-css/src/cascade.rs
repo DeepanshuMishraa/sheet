@@ -146,10 +146,9 @@ impl RuleIndex {
         add(e.id().and_then(|id| self.by_id.get(id)));
         if let Some(classes) = e.attr("class") {
             // Each class once: `class="a a a"` would copy the same bucket again per repeat.
-            let mut seen: Vec<&str> = Vec::new();
+            let mut seen: HashSet<&str> = HashSet::new();
             for class in classes.split_ascii_whitespace() {
-                if !seen.contains(&class) {
-                    seen.push(class);
+                if seen.insert(class) {
                     add(self.by_class.get(class));
                 }
             }
