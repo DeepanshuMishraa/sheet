@@ -1,37 +1,88 @@
-# Play and MCP latency
+# Native latency and resource use
 
-Run from `apps/native` with the pinned Rust toolchain.
+These fixtures run against temporary catalogs. They use the local Rust toolchain,
+Python 3.9 or newer, SQLite, and a GPU for rendering. They use no personal designs.
+Run the commands below from `apps/native` on macOS or Linux with a clean checkout.
+
+## Reproduce the comparison
 
 ```sh
-cargo test --workspace --locked play_and_mcp_latency -- --ignored --nocapture
+out=$(mktemp -d)
+python3 scripts/build-bench.py "$out" --motion
+python3 scripts/bench-native.py "$out/base" "$out/head" "$out/results" --motion
 ```
 
-The benchmark opens a loopback server on an ephemeral port with a fresh SQLite database in a temporary directory. It creates four linked screens with 60 cards each over MCP. It opens the signed Play URL, warms the routes and database with eight iterations, then measures 60 iterations. Set `SHEET_BENCH_SAMPLES` to an integer from 10 to 1,000 to change the measured count.
+The builder exports [08d9b59](https://github.com/DeepanshuMishraa/sheet/commit/08d9b59063939791aad3e2c1ed5ebd4477bf2fab)
+from Git into a temporary directory. That revision already includes the previous
+performance pass and the browser capture change. Only the ignored editor tests
+and their `tempfile` dev dependency are added to the baseline. Both builds
+use their own Cargo lockfile, `--release` and the same test code. The driver's
+`--motion` option needs a separate build with Rune's `tooling` feature. Omit the
+flag on **both** commands for a quicker run without gesture replay.
 
-| Metric | Measured interval |
+The driver alternates which version runs first across cases and rounds. By default
+it saves three rounds. To narrow the run, pass `--only editor burst writers`
+and use a fresh output directory. Pass `--summarize` with the original case
+selection to regenerate the CSVs without rerunning the workloads.
+
+- `results/<round>/<version>/` holds the per-case logs and timings.
+- `rounds.csv` reports each run separately. Millisecond columns use nearest-rank
+  percentiles. CPU, peak RSS and late frames have one value per run.
+- `summary.csv` reports the median of each column's three run values and the
+  worst maximum across all runs. Percentiles describe the sampled workloads.
+  Use the individual rounds to check their variability.
+
+### Editor and rendering
+
+The main catalog is a 24-frame grid of 2,904 nodes, including 576 cards. Each
+frame is 960 × 800 CSS pixels. The editor uses a 1,440 × 900 window. Where a
+case has both an `action` row and a bare action name, the first times the state
+update alone and the second includes the following headless Rune frame.
+The two timers start together. These intervals exclude display presentation.
+
+| Case | Measured work |
 | --- | --- |
-| Play shell HTTP | Local TCP connect through receipt of the complete preview shell |
-| HTML frame HTTP | Local TCP connect through receipt of the generated HTML frame |
-| React frame HTTP | Local TCP connect through receipt of the HTML served to React Play. Bundle transfer is outside this interval. |
-| MCP write acknowledgment | Start of a compare-and-swap text edit through its successful MCP response |
-| MCP write to SSE event | Start of the edit through receipt of the exact committed revision on an open event stream |
-| MCP write to updated HTML | Start of the edit through the revision event and receipt of HTML containing the new text |
+| `editor_latency` | Select a frame, preview resizing, commit a resize, reload a text edit from another SQLite connection, open Assets and Layers, and switch to a small document and back. The agent's write precedes the reload timer. |
+| `editing` | Change pan and zoom, hit-test and select, enter text editing, replace the text buffer, commit, undo, redo. The buffer replacement excludes keyboard and IME latency. |
+| `library` | Refresh 100 designs of 968 nodes each, then open the command palette. The catalog is seeded after application startup. This measures warm navigation, excluding import and cold thumbnail creation. |
+| `shader_frames` | Submit a 640 × 360 mesh gradient and, separately, the entire gallery at 104 × 78 points and 2×. Timings include synchronous readback and alpha conversion. Frame hashes are compared between builds outside the timed interval. |
+| `motion` | Replay wheel and magnify events through the tooling executable at 2×. Discard 48 warmup frames and take 120 frames each of pan and zoom. The trace must show camera movement for both gestures. The reported Rune CPU timings include offscreen render preparation and submission. The clock advances at a virtual 60 Hz. |
 
-Times use a monotonic clock. The server checks for new revisions every 100 ms while the event stream is open. Results report the median, 95th percentile, and maximum in milliseconds. The fixture and timings cover the server, SQLite writes, and loopback transport. Browser startup, React execution, visual rendering, graphics performance, and real-world project sizes need separate measurements.
+The first four cases run eight warmups and 100 measured iterations. For a quick
+standalone check, use `cargo test --locked --release -p sheet benchmarks::editing -- --ignored --exact --nocapture`.
 
-## Local reference run
+### Loopback and concurrency
 
-Apple M4, 16 GiB RAM, macOS 27.0, Rust 1.99.1. The pinned development server was measured over loopback with the same 1,232-layer fixture, eight warmups, and 60 measured iterations.
+The load driver starts a fresh server on an ephemeral port. It checks response
+contents and revisions, and rejects unexpected errors. The HTTP workloads warm
+up for eight cycles. The reported process CPU is user plus system time in seconds.
+Peak RSS is the process high-water mark in MiB. Both include setup and warmups,
+exclude the Python load generator, and do not account for all GPU allocations.
+For motion, CPU covers the seed server and tooling process and RSS is the larger
+of the two peaks.
 
-| Metric | p50 | p95 | Max |
-| --- | ---: | ---: | ---: |
-| Play shell HTTP | 2.14 ms | 8.96 ms | 19.05 ms |
-| HTML frame HTTP | 3.54 ms | 16.78 ms | 32.53 ms |
-| React frame HTTP | 3.76 ms | 8.60 ms | 23.75 ms |
-| MCP write acknowledgment | 3.81 ms | 8.13 ms | 12.32 ms |
-| MCP write to SSE event | 91.06 ms | 95.13 ms | 105.74 ms |
-| MCP write to updated HTML | 94.94 ms | 102.00 ms | 118.85 ms |
+| Case | Measured work per round |
+| --- | --- |
+| `play` | Four linked screens with 1,232 layers. After eight warmups, time 100 loopback Play shell and HTML loads, compare-and-swap writes, delivery of the matching revision via SSE, and receipt of HTML containing the change. Event and updated HTML times start at the write. |
+| `server` | Eight MCP sessions, 200 cycles of eight calls each at 160 scheduled requests/s. One text edit, a scoped outline, two 20-node style reads, a scoped document, the design list, a deep outline and the page list. |
+| `editor` | Same traffic with an open editor in the server process. Each tick polls for edits, pans, zooms, changes selection every 30 ticks and advances a Rune frame. The observed revision must never go backwards and must catch up after the last edit. |
+| `burst` | Same editor and request rate with eight clients scheduled together every 50 ms. |
+| `writers` | 100 synchronized batches of eight writers editing separate text nodes from the same revision. Each writer retries its own transaction on a stale revision. Verify all eight commits, idempotent replay, and final text after every batch. |
+| `sessions` | 100 waves of 16 new clients over four designs of 968 nodes. Each client initializes, edits or reads once, then disconnects. Timings include all three requests. Readers verify they received the right design at the reported revision. |
+| `screenshots` | Eight frames, 968 nodes. Each of 72 cycles requests eight PNGs of a freshly edited frame, eight repeats and eight distinct frames. Check dimensions, revision, target and image hashes. |
 
-The reference run used an independent HTTP client against the built `sheet-mcp` process. The test command above runs the same fixture against the server started in the test process. Sequential edits in this fixture tend to begin soon after the preceding revision check, so event latencies cluster near the 100 ms check interval.
+Client latency starts at the scheduled send time, including client delay. The
+driver also records that delay separately. The single writer issues its edits
+in order, so any backlog counts towards latency. Readers can overlap. For synchronized writes and captures
+it starts at barrier release and includes retries. `frame work` measures the
+editor update and headless frame. `frame completion` adds scheduling delay.
+A late frame finishes more than 16.67 ms after its scheduled tick. This is a
+CPU deadline count over 600 frames. Actual display delivery is outside this test.
+Play's in-process edits signal the event stream after commit. A 100 ms timed
+check still covers writes made by standalone processes.
 
-The checked-in benchmark also passed on the same machine. It measured 5.89 ms median and 7.71 ms p95 for the MCP write acknowledgment. Updated HTML arrived in 89.16 ms median and 99.44 ms p95. The slowest updated-HTML sample took 502.69 ms.
+```sh
+cargo test --workspace --locked
+cargo test --release --locked -p sheet-server play_and_mcp_latency -- --ignored --nocapture
+python3 scripts/mcp-load.py "$out/head/sheet-mcp" --writers --cycles 100 > "$out/writes.csv"
+```
