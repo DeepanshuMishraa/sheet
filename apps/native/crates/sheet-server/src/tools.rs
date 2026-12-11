@@ -72,17 +72,17 @@ pub(crate) fn load(db: &Db, design: &str, draft: Option<&str>) -> Result<(Arc<Do
     })
 }
 
-/// Applies `tx` to the target at `expected`.
-fn apply_target(db: &Db, design: &str, draft: Option<&str>, expected: i64, tx: &Transaction, author: &str) -> Result<Applied, ToolError> {
-    Ok(match draft {
-        None => db.apply(design, expected, tx, author)?,
-        Some(id) => db.apply_draft_tx(design, id, expected, tx)?,
-    })
-}
-
 /// A result carrying this key is sent as these MCP content blocks (an image, then text)
 /// rather than as one JSON text block.
 pub const CONTENT_KEY: &str = "$content";
+
+/// Large documents are already serializable. Building a second tree of JSON
+/// values before encoding it duplicates every key, style and string.
+fn document_block(value: &impl serde::Serialize) -> Out {
+    let mut out = json!({ CONTENT_KEY: [{ "type": "text" }] });
+    out[CONTENT_KEY][0]["text"] = Value::String(serde_json::to_string(value)?);
+    Ok(out)
+}
 
 /// A file name from a design name, as the TS export names its downloads.
 fn slug(name: &str) -> String {
@@ -192,29 +192,48 @@ fn draft_json(d: &Draft) -> Value {
     })
 }
 
-/// Applies `ops` to the target as one transaction at `expected`, the revision the caller
-/// read the document at (so a write never parses the document a second time up front).
-pub(crate) fn apply_ops(db: &Db, design: &str, draft: Option<&str>, expected: i64, label: &str, ops: Vec<Operation>, author: &str) -> Result<(i64, Vec<String>), ToolError> {
-    match apply_target(db, design, draft, expected, &Transaction::new(label, ops), author)? {
-        Applied::Applied { revision, changed, .. } => Ok((revision, changed)),
-        Applied::Stale { revision } => Err(ToolError(format!("The design changed (now at revision {revision}) so nothing was applied. Read it again and retry."))),
-        Applied::Duplicate { revision } => Ok((revision, Vec::new())),
-    }
-}
-
 fn describe(a: &Activity, now: i64) -> String {
-    let nodes = if a.node_ids.is_empty() { String::new() } else { format!(" on {}", a.node_ids.iter().take(8).cloned().collect::<Vec<_>>().join(", ")) };
+    let nodes = if a.node_ids.is_empty() { String::new() } else { format!(" on {}", a.node_ids.iter().take(8).map(String::as_str).collect::<Vec<_>>().join(", ")) };
     let state = if a.working { format!("{} now", a.tool) } else { format!("last active {}s ago ({})", (now - a.at_ms) / 1000, a.tool) };
     format!("{}: {state}{nodes}", a.agent.name)
 }
 
 pub struct Ctx<'a> {
+    pub(super) pages: &'a crate::canvas_layout::PageCache,
     pub db: &'a Db,
     pub agent: &'a Agent,
     pub presence: &'a Presence,
 }
 
 impl Ctx<'_> {
+    /// Applies `tx` to the target at `expected`.
+    fn apply_target(&self, design: &str, draft: Option<&str>, expected: i64, tx: &Transaction) -> Result<Applied, ToolError> {
+        let db = self.db;
+        let before = if tx.operations.iter().all(|op| matches!(op, Operation::NodePatch { .. })) {
+            db.snapshot_at(design, draft, expected)
+        } else {
+            None
+        };
+        let applied = match draft {
+            None => db.apply(design, expected, tx, &self.agent.name)?,
+            Some(id) => db.apply_draft_tx(design, id, expected, tx)?,
+        };
+        if let (Some(before), Applied::Applied { document, changed, .. }) = (before, &applied) {
+            self.pages.inherit_frame(&before, document, changed);
+        }
+        Ok(applied)
+    }
+
+    /// Applies `ops` to the target as one transaction at `expected`, the revision the caller
+    /// read the document at (so a write never parses the document a second time up front).
+    pub(crate) fn apply_ops(&self, design: &str, draft: Option<&str>, expected: i64, label: &str, ops: Vec<Operation>) -> Result<(i64, Vec<String>), ToolError> {
+        match self.apply_target(design, draft, expected, &Transaction::new(label, ops))? {
+            Applied::Applied { revision, changed, .. } => Ok((revision, changed)),
+            Applied::Stale { revision } => Err(ToolError(format!("The design changed (now at revision {revision}) so nothing was applied. Read it again and retry."))),
+            Applied::Duplicate { revision } => Ok((revision, Vec::new())),
+        }
+    }
+
     /// The note appended to a design-scoped result while another agent is there.
     pub fn company(&self, design: &str, tool: &str, nodes: &[String]) -> Option<String> {
         let now = now_ms();
@@ -277,7 +296,7 @@ impl Ctx<'_> {
             at: left.zip(top),
         });
         let id = node.id().to_owned();
-        let (revision, changed) = apply_ops(db, design, draft, read_at, &format!("Insert {name} shader"), vec![Operation::NodeInsert { node }], &self.agent.name)?;
+        let (revision, changed) = self.apply_ops(design, draft, read_at, &format!("Insert {name} shader"), vec![Operation::NodeInsert { node }])?;
         Ok(json!({ "nodeId": id, "result": { "applied": true, "revision": revision, "changedNodeIds": changed } }))
     }
 
@@ -305,7 +324,7 @@ impl Ctx<'_> {
         };
         let id = nodes[0].id().to_owned();
         let ops = nodes.into_iter().map(|node| Operation::NodeInsert { node }).collect();
-        let (revision, changed) = apply_ops(db, design, draft, read_at, &format!("Insert {name} icon"), ops, &self.agent.name)?;
+        let (revision, changed) = self.apply_ops(design, draft, read_at, &format!("Insert {name} icon"), ops)?;
         Ok(json!({ "nodeId": id, "result": { "applied": true, "revision": revision, "changedNodeIds": changed } }))
     }
 
@@ -334,7 +353,7 @@ impl Ctx<'_> {
         let nodes = sheet_icons::svg::custom_nodes(&root, name, &opts);
         let id = nodes.first().map(|n| n.id().to_owned()).unwrap_or_default();
         let ops = nodes.into_iter().map(|node| Operation::NodeInsert { node }).collect();
-        let (revision, changed) = apply_ops(db, design, draft, read_at, &format!("Insert {name} icon"), ops, &self.agent.name)?;
+        let (revision, changed) = self.apply_ops(design, draft, read_at, &format!("Insert {name} icon"), ops)?;
         Ok(json!({ "nodeId": id, "result": { "applied": true, "revision": revision, "changedNodeIds": changed } }))
     }
 
@@ -406,7 +425,7 @@ impl Ctx<'_> {
         if ops.is_empty() {
             return Ok(json!({ "applied": false, "revision": read_at, "variables": doc.variables(), "modes": modes_json(&doc), "reason": "Nothing changed." }));
         }
-        let (revision, _) = apply_ops(db, design, draft, read_at, "Set variables", ops, &self.agent.name)?;
+        let (revision, _) = self.apply_ops(design, draft, read_at, "Set variables", ops)?;
         let (after, _) = load(db, design, draft)?;
         Ok(json!({ "applied": true, "revision": revision, "variables": after.variables(), "modes": modes_json(&after) }))
     }
@@ -421,7 +440,7 @@ impl Ctx<'_> {
                 Ok(Value::Array(
                     list.into_iter()
                         .map(|d| {
-                            let agents: Vec<String> = self.presence.in_design(&d.id, now).into_iter().filter(|a| a.agent.session != self.agent.session).map(|a| a.agent.name).collect();
+                            let agents: Vec<String> = self.presence.in_design(&d.id, now).into_iter().filter(|a| a.agent.session != self.agent.session).map(|a| a.agent.name.clone()).collect();
                             json!({ "id": d.id, "name": d.name, "revision": d.revision, "updatedAt": iso(d.updated_at), "openUrl": app_url(&d.id), "agents": agents })
                         })
                         .collect(),
@@ -444,7 +463,16 @@ impl Ctx<'_> {
                     Some(root) => Arc::new(subtree(&document, root)?),
                     None => document,
                 };
-                Ok(json!({ "status": "ready", "designId": id, "name": name, "revision": revision, "document": &*document }))
+                #[derive(serde::Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Ready<'a> {
+                    status: &'static str,
+                    design_id: &'a str,
+                    name: String,
+                    revision: i64,
+                    document: &'a Document,
+                }
+                document_block(&Ready { status: "ready", design_id: id, name, revision, document: &document })
             }
             "getWebHTML" => {
                 let (document, revision) = load(db, str_arg(args, "designId")?, opt_str(args, "draftId"))?;
@@ -571,7 +599,7 @@ impl Ctx<'_> {
                 let height = args.get("height").and_then(Value::as_f64).unwrap_or(sheet_model::pages::DEFAULT_PAGE_HEIGHT);
                 let node = page_node(PageSpec { name, order: doc.next_order(None), width, height, background: opt_str(args, "background"), open: false });
                 let id = node.id().to_owned();
-                let (revision, changed) = apply_ops(db, design, draft, read_at, "Create page", vec![Operation::NodeInsert { node }], &self.agent.name)?;
+                let (revision, changed) = self.apply_ops(design, draft, read_at, "Create page", vec![Operation::NodeInsert { node }])?;
                 Ok(json!({ "pageId": id, "name": name, "revision": revision, "changedNodeIds": changed }))
             }
             "listFramePresets" => Ok(Value::Array(
@@ -618,7 +646,7 @@ impl Ctx<'_> {
                     top: args.get("top").and_then(Value::as_f64).unwrap_or(fy),
                 }, device);
                 let id = node.id().to_owned();
-                let (revision, changed) = apply_ops(db, design, draft, read_at, "Create frame", vec![Operation::NodeInsert { node }], &self.agent.name)?;
+                let (revision, changed) = self.apply_ops(design, draft, read_at, "Create frame", vec![Operation::NodeInsert { node }])?;
                 let mut result = json!({ "frameId": id, "name": name, "width": width, "height": height, "revision": revision, "changedNodeIds": changed });
                 if let Some(device) = device {
                     result["device"] = device_json(device, scale);
@@ -721,7 +749,7 @@ impl Ctx<'_> {
                     stroke_width: args.get("strokeWidth").and_then(Value::as_f64),
                 };
                 let op = sheet_icons::style_operation(node, &style).ok_or_else(|| ToolError("Pass at least one of color, size or strokeWidth. Nothing was changed.".into()))?;
-                let (revision, changed) = apply_ops(db, design, draft, read_at, "Style icon", vec![op], &self.agent.name)?;
+                let (revision, changed) = self.apply_ops(design, draft, read_at, "Style icon", vec![op])?;
                 Ok(json!({ "applied": true, "revision": revision, "changedNodeIds": changed }))
             }
             "listShaders" => Ok(Value::Array(
@@ -739,7 +767,7 @@ impl Ctx<'_> {
                 let size = |k: &str| args.get(k).and_then(Value::as_f64).filter(|v| *v > 0.0 && *v <= 8192.0);
                 let op = sheet_shaders::patch_operation(doc.nodes.get(node), args.get("params"), size("width"), size("height"))
                     .ok_or_else(|| ToolError("Pass at least one of params, width or height. Nothing was changed.".into()))?;
-                let (revision, changed) = apply_ops(db, design, draft, read_at, "Style shader", vec![op], &self.agent.name)?;
+                let (revision, changed) = self.apply_ops(design, draft, read_at, "Style shader", vec![op])?;
                 Ok(json!({ "applied": true, "revision": revision, "changedNodeIds": changed }))
             }
             "writeHtml" => self.write_html(args),
@@ -771,7 +799,7 @@ impl Ctx<'_> {
         }
         let expected = args.get("expectedRevision").and_then(Value::as_i64).unwrap_or(revision);
         let operation = Operation::InteractionSet { id: node.into(), interactions: interactions.clone() };
-        let (revision, changed) = apply_ops(self.db, design, draft, expected, "Set interactions", vec![operation], &self.agent.name)?;
+        let (revision, changed) = self.apply_ops(design, draft, expected, "Set interactions", vec![operation])?;
         Ok(json!({ "applied": true, "revision": revision, "changedNodeIds": changed, "interactions": interactions }))
     }
 
@@ -794,7 +822,7 @@ impl Ctx<'_> {
             changed.sort();
             return Ok(json!({ "applied": false, "dryRun": true, "valid": true, "checked": "syntax and document", "revision": revision, "changedNodeIds": changed }));
         }
-        match apply_target(self.db, design, draft, expected, &tx, &self.agent.name)? {
+        match self.apply_target(design, draft, expected, &tx)? {
             Applied::Applied { revision, changed, document, .. } => {
                 let mut out = json!({ "applied": true, "revision": revision, "changedNodeIds": changed });
                 if args.get("verbose").and_then(Value::as_bool) == Some(true) {

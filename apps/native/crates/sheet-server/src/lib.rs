@@ -50,6 +50,7 @@ impl std::fmt::Display for ServeError {
 impl std::error::Error for ServeError {}
 
 struct Shared {
+    pages: canvas_layout::PageCache,
     db_path: PathBuf,
     presence: Presence,
     sessions: Mutex<HashMap<String, Agent>>,
@@ -58,7 +59,7 @@ struct Shared {
 
 impl Shared {
     fn new(db_path: PathBuf, presence: Presence) -> Shared {
-        Shared { db_path, presence, sessions: Mutex::new(HashMap::new()), tools: serde_json::from_str(TOOLS_JSON).unwrap_or(Value::Array(Vec::new())) }
+        Shared { db_path, presence, pages: Default::default(), sessions: Mutex::new(HashMap::new()), tools: serde_json::from_str(TOOLS_JSON).unwrap_or(Value::Array(Vec::new())) }
     }
 }
 
@@ -330,7 +331,7 @@ fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<String>) -> (u16, O
                 let empty = Value::Object(Default::default());
                 let args = params.get("arguments").unwrap_or(&empty);
                 let agent = agent_for(shared, session.as_deref().or(new_session.as_deref()));
-                let ctx = tools::Ctx { db, agent: &agent, presence: &shared.presence };
+                let ctx = tools::Ctx { db, pages: &shared.pages, agent: &agent, presence: &shared.presence };
                 let started = std::time::Instant::now();
                 let result = ctx.call(name, args);
                 let is_error = result.is_err();

@@ -2,7 +2,7 @@
 //! request workers. A styled tree, decoded images and a full layout are needed
 //! only for the duration of a miss.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use sheet_db::Db;
@@ -11,7 +11,11 @@ use sheet_render::Images;
 
 use crate::tools::design_images;
 
+#[derive(Clone)]
 pub(super) struct Geometry {
+    #[cfg(test)]
+    pub patched: bool,
+    independent: HashSet<NodeId>,
     rects: HashMap<NodeId, [f32; 4]>,
     pub sizes: sheet_css::ContainerSizes,
 }
@@ -24,31 +28,130 @@ impl Geometry {
 
 type Slot = Arc<OnceLock<(Arc<Geometry>, bool)>>;
 
+struct Previous {
+    root: NodeId,
+    geometry: Arc<Geometry>,
+}
+
+fn independent(s: &sheet_css::ComputedStyle) -> bool {
+    use sheet_css::style::Position;
+    let set = |v| matches!(v, sheet_css::Length::Calc { .. });
+    matches!(s.position, Position::Absolute | Position::Fixed)
+        && (set(s.inset.left) || set(s.inset.right))
+        && (set(s.inset.top) || set(s.inset.bottom))
+}
+
 struct Entry {
     doc: Weak<Document>,
     page: PageId,
     stamp: i64,
     slot: Slot,
+    previous: Option<Previous>,
 }
 
-static RECENT: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+/// Owned by one server, shared by its request workers, and released with it.
+#[derive(Default)]
+pub(super) struct PageCache {
+    recent: Mutex<Vec<Entry>>,
+}
 
-/// Give concurrent reads of the same revision a common initializer. Different
-/// pages never hold the directory lock while loading assets or running layout.
-fn slot(doc: &Arc<Document>, page: &PageId, stamp: i64) -> Slot {
-    const MAX_PAGES: usize = 4;
-    let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
-    let key = Arc::downgrade(doc);
-    recent.retain(|e| e.doc.strong_count() > 0 && (!e.doc.ptr_eq(&key) || e.stamp == stamp));
-    if let Some(hit) = recent.iter().find(|e| e.doc.ptr_eq(&key) && &e.page == page) {
-        return hit.slot.clone();
+impl PageCache {
+    /// After a committed node patch, offer the previous page to the next reader.
+    /// Never do layout on the writer. The old document is not kept alive, and an
+    /// asset change, an intervening edit, or a concurrent cold read can discard the hint.
+    pub(super) fn inherit_frame(
+        &self,
+        before: &Arc<Document>,
+        after: &Arc<Document>,
+        changed: &[NodeId],
+    ) {
+        if before.roots.len() < 2
+            || !before.components.is_empty()
+            || !before.instances.is_empty()
+            || changed.is_empty()
+        {
+            return;
+        }
+        let key = Arc::downgrade(before);
+        let next = Arc::downgrade(after);
+        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(i) = recent
+            .iter()
+            .position(|e| e.doc.ptr_eq(&key) && e.page.is_none())
+        else {
+            return;
+        };
+        let Some((geometry, true)) = recent[i].slot.get() else {
+            return;
+        };
+        if geometry.independent.is_empty()
+            || recent.iter().any(|e| e.doc.ptr_eq(&next))
+            || !Arc::ptr_eq(&before.index(), &after.index())
+        {
+            return;
+        }
+        // Parent links and order are unchanged. Every touched node must belong
+        // to one previously free-positioned frame that still draws on Page 1.
+        let mut root = None;
+        for id in changed {
+            let mut at = id.as_str();
+            while let Some(parent) = after.nodes.get(at).and_then(|n| n.parent_id()) {
+                at = parent;
+            }
+            if !geometry.independent.contains(at)
+                || root.is_some_and(|r| r != at)
+                || after.is_page_node(at)
+            {
+                return;
+            }
+            root = Some(at);
+        }
+        let Some(root) = root else { return };
+        let previous = Previous {
+            root: root.to_owned(),
+            geometry: geometry.clone(),
+        };
+        let stamp = recent[i].stamp;
+        let old = std::mem::replace(
+            &mut recent[i],
+            Entry {
+                doc: next,
+                page: None,
+                stamp,
+                slot: Slot::default(),
+                previous: Some(previous),
+            },
+        );
+        drop(recent);
+        drop(old);
     }
-    if recent.len() == MAX_PAGES {
-        recent.remove(0);
+
+    /// Give concurrent reads of the same revision a common initializer. Different
+    /// pages never hold the directory lock while loading assets or running layout.
+    fn slot(&self, doc: &Arc<Document>, page: &PageId, stamp: i64) -> Slot {
+        const MAX_PAGES: usize = 4;
+        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        let key = Arc::downgrade(doc);
+        recent.retain(|e| e.doc.strong_count() > 0 && (!e.doc.ptr_eq(&key) || e.stamp == stamp));
+        if let Some(hit) = recent
+            .iter()
+            .find(|e| e.doc.ptr_eq(&key) && &e.page == page)
+        {
+            return hit.slot.clone();
+        }
+        if recent.len() == MAX_PAGES {
+            recent.remove(0);
+        }
+        let slot = Slot::default();
+        recent.push(Entry {
+            doc: key,
+            page: page.clone(),
+            stamp,
+            slot: slot.clone(),
+            previous: None,
+        });
+        slot
     }
-    let slot = Slot::default();
-    recent.push(Entry { doc: key, page: page.clone(), stamp, slot: slot.clone() });
-    slot
 }
 
 /// A single request can span multiple pages. Its images and geometry stay
@@ -56,13 +159,20 @@ fn slot(doc: &Arc<Document>, page: &PageId, stamp: i64) -> Slot {
 pub(super) struct Boxes<'d> {
     doc: &'d Arc<Document>,
     db: &'d Db,
+    cache: &'d PageCache,
     images: Option<(Option<i64>, Images)>,
     pages: HashMap<PageId, Arc<Geometry>>,
 }
 
 impl<'d> Boxes<'d> {
-    pub fn new(doc: &'d Arc<Document>, db: &'d Db) -> Self {
-        Self { doc, db, images: None, pages: HashMap::new() }
+    pub fn new(doc: &'d Arc<Document>, db: &'d Db, cache: &'d PageCache) -> Self {
+        Self {
+            doc,
+            db,
+            cache,
+            images: None,
+            pages: HashMap::new(),
+        }
     }
 
     pub fn rect(&mut self, id: &str) -> Option<[f32; 4]> {
@@ -70,27 +180,113 @@ impl<'d> Boxes<'d> {
     }
 
     pub fn page(&mut self, page: &PageId) -> &Arc<Geometry> {
-        let Self { doc, db, images, pages } = self;
+        let Self {
+            doc,
+            db,
+            cache,
+            images,
+            pages,
+        } = self;
         pages.entry(page.clone()).or_insert_with(|| {
             let stamp = db.asset_stamp().ok();
-            let cell = stamp.map_or_else(Slot::default, |s| slot(doc, page, s));
+            let cell = stamp.map_or_else(Slot::default, |s| cache.slot(doc, page, s));
             let (geometry, reusable) = cell.get_or_init(|| {
                 if images.as_ref().is_some_and(|(s, _)| *s != stamp) {
                     *images = None;
                 }
                 let (_, images) = images.get_or_insert_with(|| (stamp, design_images(db, doc)));
-                let (((styled, layout), external), failed) = Images::failing(|| Images::external(|| {
-                    sheet_render::lay_out(doc, page, images)
-                }));
-                let sizes = sheet_render::container_sizes(&styled, &layout);
-                let rects = std::rc::Rc::unwrap_or_clone(layout.by_node).into_iter().map(|(id, i)| (id, layout.boxes[i].rect.map(f32::round))).collect();
-                let reusable = !external && !failed && stamp.is_some() && stamp == db.asset_stamp().ok();
-                (Arc::new(Geometry { rects, sizes }), reusable)
+                let mut previous = cache
+                    .recent
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter_mut()
+                    .find(|e| Arc::ptr_eq(&e.slot, &cell))
+                    .and_then(|e| e.previous.take());
+                let (((styled, layout), external), failed) = Images::failing(|| {
+                    Images::external(|| {
+                        if let Some(prev) = &previous {
+                            let roots = std::slice::from_ref(&prev.root);
+                            let (styled, layout) = sheet_render::lay_out_roots(
+                                doc,
+                                roots,
+                                sheet_render::page_box(doc, page),
+                                images,
+                            );
+                            if layout.by_node.contains_key(&prev.root)
+                                && styled
+                                    .by_id
+                                    .get(&prev.root)
+                                    .is_some_and(|&i| independent(&styled.nodes[i].style))
+                            {
+                                return (styled, layout);
+                            }
+                            // It left absolute positioning, disappeared, or now
+                            // participates in flow. Sibling positions can change.
+                            previous = None;
+                        }
+                        sheet_render::lay_out(doc, page, images)
+                    })
+                });
+                let mut geometry = match previous {
+                    Some(prev) => {
+                        let mut g = Arc::unwrap_or_clone(prev.geometry);
+                        #[cfg(test)]
+                        { g.patched = true; }
+                        // Removed boxes (e.g. display:none) must not survive the splice.
+                        for id in doc.descendants(&doc.index(), &prev.root) {
+                            g.rects.remove(&id);
+                            g.sizes.remove(&id);
+                        }
+                        g.sizes.remove(&prev.root);
+                        g.sizes
+                            .extend(sheet_render::container_sizes(&styled, &layout));
+                        g
+                    }
+                    None => {
+                        let mut free = HashSet::new();
+                        if page.is_none()
+                            && !styled.sibling_selectors
+                            && !styled.container_queries
+                            && let Some(root) =
+                                layout.boxes.first().filter(|b| b.children.len() > 1)
+                        {
+                            for &i in &root.children {
+                                let b = &layout.boxes[i];
+                                let node = &styled.nodes[b.styled];
+                                if !b.anonymous
+                                    && independent(&node.style)
+                                    && let Some(id) = node.node_id()
+                                {
+                                    free.insert(id.to_owned());
+                                }
+                            }
+                        }
+                        Geometry {
+                            #[cfg(test)]
+                            patched: false,
+                            independent: free,
+                            rects: HashMap::with_capacity(layout.by_node.len()),
+                            sizes: sheet_render::container_sizes(&styled, &layout),
+                        }
+                    }
+                };
+                let ids = std::rc::Rc::unwrap_or_clone(layout.by_node);
+                geometry.rects.extend(
+                    ids.into_iter()
+                        .map(|(id, i)| (id, layout.boxes[i].rect.map(f32::round))),
+                );
+                let reusable =
+                    !external && !failed && stamp.is_some() && stamp == db.asset_stamp().ok();
+                (Arc::new(geometry), reusable)
             });
             // File/URL contents can change without a database write. A failure
             // must also be retryable on the next request.
             if !reusable && stamp.is_some() {
-                RECENT.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| !Arc::ptr_eq(&e.slot, &cell));
+                cache
+                    .recent
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|e| !Arc::ptr_eq(&e.slot, &cell));
             }
             geometry.clone()
         })

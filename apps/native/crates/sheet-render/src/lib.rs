@@ -30,11 +30,16 @@ pub fn lay_out(doc: &Document, page: &PageId, images: &Images) -> (StyledTree, L
 
 /// [`lay_out`] in a viewport of `size`, as a capture at a chosen width lays Page 1 out.
 pub fn lay_out_in(doc: &Document, page: &PageId, size: (f32, f32), images: &Images) -> (StyledTree, Layout) {
+    lay_out_roots(doc, &doc.visible_roots(page), size, images)
+}
+
+/// Lay out an independent set of roots at the original viewport. Callers must
+/// rule out flow and cross-root selector dependencies before taking a subset.
+pub fn lay_out_roots(doc: &Document, roots: &[String], size: (f32, f32), images: &Images) -> (StyledTree, Layout) {
     fonts::register();
-    let roots = doc.visible_roots(page);
     let natural = |src: &str| images.get(src).map(|(_, s)| s);
     let mut host = RuneHost { images: &natural };
-    style_and_lay_out(doc, &roots, size, &mut host, Default::default())
+    style_and_lay_out(doc, roots, size, &mut host, Default::default())
 }
 
 /// Resolve container queries against the same content boxes that layout produced.

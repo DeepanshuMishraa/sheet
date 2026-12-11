@@ -2,7 +2,9 @@
 //! selected, a compact outline instead of the whole document, the styles that actually apply,
 //! a text change without a transaction, components with their props, and code out.
 
-use std::collections::{BTreeMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write;
 
 use serde_json::{Value, json};
 use sheet_db::now_ms;
@@ -11,15 +13,15 @@ use sheet_model::html::Target;
 use sheet_model::{Document, Node, NodeId, Operation, Override, PropKind, PropValue};
 
 use crate::canvas_layout::Boxes;
-use crate::tools::{Ctx, Out, ToolError, apply_ops, iso, load, opt_str, str_arg};
+use crate::tools::{Ctx, Out, ToolError, iso, load, opt_str, str_arg};
 
 const MAX_OUTLINE_LINES: usize = 1_500;
 const MAX_STYLE_NODES: usize = 20;
 
-fn clip(s: &str, n: usize) -> String {
+fn clip(s: &str, n: usize) -> Cow<'_, str> {
     match s.char_indices().nth(n) {
-        Some((end, _)) => format!("{}…", &s[..end]),
-        None => s.to_owned(),
+        Some((end, _)) => Cow::Owned(format!("{}…", &s[..end])),
+        None => Cow::Borrowed(s),
     }
 }
 
@@ -50,7 +52,7 @@ impl Ctx<'_> {
         };
         let plan = doc.import_html(html, target).map_err(ToolError)?;
         let label = opt_str(args, "label").unwrap_or("Write HTML");
-        let (revision, changed) = apply_ops(self.db, design, draft, read_at, label, plan.operations, &self.agent.name)?;
+        let (revision, changed) = self.apply_ops(design, draft, read_at, label, plan.operations)?;
         Ok(json!({
             "applied": true, "revision": revision, "rootIds": plan.roots,
             "nodes": plan.node_count, "rules": plan.rule_count, "changedNodes": changed.len(),
@@ -76,7 +78,7 @@ impl Ctx<'_> {
                 (d, r, None)
             }
         };
-        let mut boxes = Boxes::new(&doc, self.db);
+        let mut boxes = Boxes::new(&doc, self.db, self.pages);
         let nodes: Vec<Value> = focus
             .selection
             .iter()
@@ -113,84 +115,106 @@ impl Ctx<'_> {
             None => doc.visible_roots(&None),
         };
         let index = doc.index();
-        let mut boxes = Boxes::new(&doc, self.db);
+        let mut boxes = Boxes::new(&doc, self.db, self.pages);
         let page = opt_str(args, "rootId").and_then(|root| sheet_render::page_of(&doc, root));
         let geometry = (!roots.is_empty()).then(|| boxes.page(&page));
-        let bound = doc.bound_index();
         let slots = doc.live_slots();
-        let mut lines = Vec::new();
+        let mut instances = HashMap::with_capacity(doc.instances.len());
+        let mut bound = HashSet::new();
+        for inst in doc.instances.values() {
+            instances.entry(inst.root_id.as_str()).or_insert(inst);
+            if !slots.is_empty() {
+                bound.extend(inst.bindings.keys().map(String::as_str));
+            }
+        }
+        // Borrow ids from the document index and write directly to the final
+        // buffer. A wide tree need not allocate one string per child or line.
+        let mut outline = String::new();
+        let mut lines = 0;
         let mut truncated = false;
-        // (id, depth); instance content is summarized by its props, slot content stays visible.
-        let mut stack: Vec<(NodeId, usize)> = roots.iter().rev().map(|r| (r.clone(), 0)).collect();
+        let mut stack: Vec<_> = roots.iter().rev().map(|r| (r.as_str(), 0usize)).collect();
         while let Some((id, d)) = stack.pop() {
-            if lines.len() >= MAX_OUTLINE_LINES {
+            if lines >= MAX_OUTLINE_LINES {
                 truncated = true;
                 break;
             }
-            let pad = "  ".repeat(d);
-            let size = geometry.and_then(|g| g.rect(&id)).map(|r| format!(" {}×{}", r[2], r[3])).unwrap_or_default();
-            match doc.nodes.get(&id) {
-                Some(Node::Text(t)) => lines.push(format!("{pad}\"{}\" #{id}", clip(t.text.trim(), 60))),
-                Some(Node::Element(e)) => {
-                    if let Some(inst) = doc.instance_rooted_at(&id) {
-                        let cname = doc.components.get(&inst.component_id).map_or("?", |c| c.name.as_str());
-                        let props: Vec<String> = inst.props.iter().map(|(k, v)| match v {
-                            PropValue::Bool(b) => format!("{k}={b}"),
-                            PropValue::Text(s) => format!("{k}=\"{}\"", clip(s, 30)),
-                        }).collect();
-                        lines.push(format!("{pad}<{cname}{}> #{id}{size} (instance)", if props.is_empty() { String::new() } else { format!(" {}", props.join(" ")) }));
-                        // Only slot content is the instance's own.
-                        let mut todo = vec![id.clone()];
-                        let mut slot_kids = Vec::new();
-                        while let Some(n) = todo.pop() {
-                            for k in index.children(&n) {
-                                if slots.contains(k) {
-                                    slot_kids.push(k.clone());
-                                } else if bound.contains_key(k) {
-                                    todo.push(k.clone());
-                                }
-                            }
-                        }
-                        if d + 1 < depth {
-                            for s in slot_kids.iter().rev() {
-                                lines.push(format!("{pad}  [slot] #{s}"));
-                                for k in index.children(s).iter().rev() {
-                                    stack.push((k.clone(), d + 2));
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    let name = e.attributes.get(sheet_model::NAME_ATTRIBUTE).or_else(|| e.attributes.get(sheet_model::PAGE_ATTRIBUTE)).map(|n| format!(" \"{n}\"")).unwrap_or_default();
-                    let class = e.attributes.get("class").map(|c| format!(".{}", c.split_whitespace().collect::<Vec<_>>().join("."))).unwrap_or_default();
-                    let layout = match (e.styles.get("display").map(String::as_str), e.styles.get("flex-direction").map(String::as_str)) {
-                        (Some("flex" | "inline-flex"), Some("column")) => " flex-col",
-                        (Some("flex" | "inline-flex"), _) => " flex-row",
-                        (Some("grid"), _) => " grid",
-                        _ => "",
-                    };
-                    let kids = index.children(&id);
-                    // An element holding one text shows it inline.
-                    let inline_text = match kids {
-                        [only] => match doc.nodes.get(only) {
-                            Some(Node::Text(t)) => Some(format!(" \"{}\"", clip(t.text.trim(), 60))),
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-                    let more = if d + 1 >= depth && !kids.is_empty() && inline_text.is_none() { format!(" (+{} children)", kids.len()) } else { String::new() };
-                    lines.push(format!("{pad}<{}{class}>{name} #{id}{size}{layout}{}{more}", e.tag, inline_text.as_deref().unwrap_or_default()));
-                    if inline_text.is_none() && d + 1 < depth {
-                        for k in kids.iter().rev() {
-                            stack.push((k.clone(), d + 1));
-                        }
+            let Some(node) = doc.nodes.get(id) else { continue };
+            if lines != 0 { outline.push('\n'); }
+            lines += 1;
+            write!(outline, "{:width$}", "", width = d * 2)?;
+            let Node::Element(e) = node else {
+                if let Node::Text(t) = node {
+                    write!(outline, "\"{}\" #{id}", clip(t.text.trim(), 60))?;
+                }
+                continue;
+            };
+            let size = geometry.and_then(|g| g.rect(id));
+            if let Some(inst) = instances.get(id) {
+                let cname = doc.components.get(&inst.component_id).map_or("?", |c| c.name.as_str());
+                write!(outline, "<{cname}")?;
+                for (key, value) in &inst.props {
+                    match value {
+                        PropValue::Bool(b) => write!(outline, " {key}={b}")?,
+                        PropValue::Text(s) => write!(outline, " {key}=\"{}\"", clip(s, 30))?,
                     }
                 }
-                None => {}
+                write!(outline, "> #{id}")?;
+                if let Some([_, _, w, h]) = size { write!(outline, " {w}×{h}")?; }
+                outline.push_str(" (instance)");
+                // Only slot content is the instance's own.
+                if d + 1 < depth && !slots.is_empty() {
+                    let mut todo = vec![id];
+                    let mut slot_kids = Vec::new();
+                    while let Some(n) = todo.pop() {
+                        for k in index.children(n) {
+                            if slots.contains(k) {
+                                slot_kids.push(k.as_str());
+                            } else if bound.contains(k.as_str()) {
+                                todo.push(k);
+                            }
+                        }
+                    }
+                    for slot in slot_kids.into_iter().rev() {
+                        write!(outline, "\n{:width$}[slot] #{slot}", "", width = (d + 1) * 2)?;
+                        lines += 1;
+                        stack.extend(index.children(slot).iter().rev().map(|k| (k.as_str(), d + 2)));
+                    }
+                }
+                continue;
+            }
+            write!(outline, "<{}", e.tag)?;
+            if let Some(classes) = e.attributes.get("class") {
+                outline.push('.');
+                for (i, class) in classes.split_whitespace().enumerate() {
+                    if i != 0 { outline.push('.'); }
+                    outline.push_str(class);
+                }
+            }
+            outline.push('>');
+            if let Some(name) = e.attributes.get(sheet_model::NAME_ATTRIBUTE).or_else(|| e.attributes.get(sheet_model::PAGE_ATTRIBUTE)) {
+                write!(outline, " \"{name}\"")?;
+            }
+            write!(outline, " #{id}")?;
+            if let Some([_, _, w, h]) = size { write!(outline, " {w}×{h}")?; }
+            outline.push_str(match (e.styles.get("display").map(String::as_str), e.styles.get("flex-direction").map(String::as_str)) {
+                (Some("flex" | "inline-flex"), Some("column")) => " flex-col",
+                (Some("flex" | "inline-flex"), _) => " flex-row",
+                (Some("grid"), _) => " grid",
+                _ => "",
+            });
+            let kids = index.children(id);
+            if let [only] = kids && let Some(Node::Text(t)) = doc.nodes.get(only) {
+                write!(outline, " \"{}\"", clip(t.text.trim(), 60))?;
+            } else if d + 1 < depth {
+                stack.extend(kids.iter().rev().map(|k| (k.as_str(), d + 1)));
+            } else if !kids.is_empty() {
+                write!(outline, " (+{} children)", kids.len())?;
             }
         }
         let pages: Vec<Value> = doc.pages().into_iter().map(|p| json!({ "pageId": p.id, "name": p.name })).collect();
-        Ok(json!({ "revision": revision, "outline": lines.join("\n"), "truncated": truncated, "pages": pages }))
+        let mut result = json!({ "revision": revision, "truncated": truncated, "pages": pages });
+        result["outline"] = Value::String(outline);
+        Ok(result)
     }
 
     pub fn get_computed_styles(&self, args: &Value) -> Out {
@@ -207,7 +231,7 @@ impl Ctx<'_> {
             }
             by_page.entry(sheet_render::page_of(&doc, id)).or_default().insert(id.clone());
         }
-        let mut boxes = Boxes::new(&doc, self.db);
+        let mut boxes = Boxes::new(&doc, self.db, self.pages);
         let mut out = serde_json::Map::new();
         for (page, set) in by_page {
             let viewport = sheet_render::page_box(&doc, &page);
@@ -250,7 +274,7 @@ impl Ctx<'_> {
                 }
             }
         };
-        let (revision, changed) = apply_ops(self.db, design, draft, read_at, "Set text", vec![op], &self.agent.name)?;
+        let (revision, changed) = self.apply_ops(design, draft, read_at, "Set text", vec![op])?;
         Ok(json!({ "applied": true, "revision": revision, "textNodeId": target, "changedNodeIds": changed }))
     }
 

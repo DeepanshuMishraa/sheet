@@ -4,6 +4,62 @@ use std::net::TcpStream;
 use serde_json::{Value, json};
 
 #[test]
+fn incremental_geometry_matches_a_cold_read_and_falls_back_when_frames_interact() {
+    use crate::canvas_layout::{Boxes, PageCache};
+    use sheet_model::{Node, Operation, Transaction, html::Target, ops::NodePatch};
+
+    for (css, independent) in [
+        ("", true),
+        ("<style>main:first-child { width:90px }</style>", false),
+        ("<style>main { container-type:inline-size } @container (min-width:20px) { p { height:30px } }</style>", false),
+    ] {
+        let db = sheet_db::Db::in_memory().expect("db");
+        let id = db.create("Multiple frames").expect("design").id;
+        let blank = db.get(&id).expect("read design").document;
+        let body = "<main style='width:140px'><p>Short</p><div style='height:40px'>Details</div></main>".repeat(3);
+        let plan = blank.import_html(&format!("{css}{body}"), Target::Append { parent: None }).expect("import");
+        let middle = plan.roots[1].clone();
+        db.apply(&id, 0, &Transaction::new("Import", plan.operations), "agent").expect("write");
+        let (_, doc) = db.current_design(&id).expect("read");
+        let index = doc.index();
+        let children = index.children(&middle);
+        let paragraph = &children[0];
+        let text = &index.children(paragraph)[0];
+        assert!(matches!(doc.nodes.get(text), Some(Node::Text(_))));
+        let pages = PageCache::default();
+        let agent = crate::Agent { session: "s".into(), kind: crate::AgentKind::Other, name: "Agent".into() };
+        let ctx = crate::tools::Ctx { db: &db, agent: &agent, presence: &Default::default(), pages: &pages };
+        let initial = Boxes::new(&doc, &db, &pages).page(&None).clone();
+        let patch = |id: &str, key: &str, value: &str| Operation::NodePatch {
+            id: id.to_owned(),
+            patch: NodePatch::Element { tag: None, attributes: Default::default(), styles: [(key.to_owned(), Some(value.to_owned()))].into() },
+        };
+        let mut revision = 1;
+        for (ops, eligible) in [
+            (vec![Operation::NodePatch { id: text.clone(), patch: NodePatch::Text { text: "Long enough to wrap ".repeat(10) } }], independent),
+            (vec![patch(paragraph, "display", "none")], independent),
+            (vec![patch(&middle, "width", "180px"), patch(&plan.roots[2], "top", "88px")], false),
+            (vec![patch(&middle, "position", "static")], false),
+        ] {
+            ctx.apply_ops(&id, None, revision, "Patch", ops).unwrap_or_else(|e| panic!("{}", e.0));
+            revision += 1;
+            let (_, updated) = db.current_design(&id).expect("updated");
+            let live = Boxes::new(&updated, &db, &pages).page(&None).clone();
+            let fresh = Boxes::new(&updated, &db, &PageCache::default()).page(&None).clone();
+            assert_eq!(live.patched, eligible, "revision {revision} with {css}");
+            assert_eq!(live.sizes, fresh.sizes);
+            for node in updated.nodes.keys() {
+                assert_eq!(live.rect(node), fresh.rect(node), "{node} at revision {revision}");
+            }
+            if revision == 3 {
+                assert!(live.rect(paragraph).is_none(), "a hidden box disappeared");
+                assert!(initial.rect(paragraph).is_some(), "an earlier reader still sees its own revision");
+            }
+        }
+    }
+}
+
+#[test]
 fn concurrent_geometry_reads_share_work_until_the_revision_or_assets_change() {
     use crate::canvas_layout::Boxes;
     use sheet_db::Db;
@@ -19,15 +75,16 @@ fn concurrent_geometry_reads_share_work_until_the_revision_or_assets_change() {
     let root = plan.roots[0].clone();
     db.apply(&id, 0, &Transaction::new("Frame", plan.operations), "agent").expect("write");
     let (_, doc) = db.current_design(&id).expect("current");
+    let pages = crate::canvas_layout::PageCache::default();
     let start = Barrier::new(4);
     let connections = (0..4).map(|_| Db::open_worker(&path).expect("worker")).collect::<Vec<_>>();
     let views = std::thread::scope(|scope| {
         let readers: Vec<_> = connections.into_iter().map(|worker| {
-            let (start, id) = (&start, &id);
+            let (start, id, pages) = (&start, &id, &pages);
             scope.spawn(move || {
                 start.wait();
                 let (_, snapshot) = worker.current_design(id).expect("current");
-                Boxes::new(&snapshot, &worker).page(&None).clone()
+                Boxes::new(&snapshot, &worker, pages).page(&None).clone()
             })
         }).collect();
         readers.into_iter().map(|reader| reader.join().expect("reader")).collect::<Vec<_>>()
@@ -36,12 +93,12 @@ fn concurrent_geometry_reads_share_work_until_the_revision_or_assets_change() {
     assert!(views.iter().all(|v| Arc::ptr_eq(v, first)));
     assert_eq!(first.rect(&root).expect("frame")[2], 120.0);
     db.create_asset(Some(&id), "a.png", "image/png", b"image").expect("asset");
-    let after_asset = Boxes::new(&doc, &db).page(&None).clone();
+    let after_asset = Boxes::new(&doc, &db, &pages).page(&None).clone();
     assert!(!Arc::ptr_eq(&after_asset, first));
     let resize = Transaction::new("Page", vec![Operation::PageResize { width: 800.0, height: 600.0 }]);
     db.apply(&id, 1, &resize, "agent").expect("edit");
     let (_, updated) = db.current_design(&id).expect("read");
-    assert!(!Arc::ptr_eq(&after_asset, Boxes::new(&updated, &db).page(&None)));
+    assert!(!Arc::ptr_eq(&after_asset, Boxes::new(&updated, &db, &pages).page(&None)));
 }
 
 #[test]
@@ -59,6 +116,55 @@ fn badges_ignore_claims_but_notice_tool_changes_expiry_and_disconnects() {
     assert!(presence.refresh_badges("d", 200, &mut badges));
     assert!(presence.refresh_badges("d", IDLE_MS + 200, &mut badges));
     assert!(badges.is_empty());
+}
+
+#[test]
+fn racing_sessions_have_one_cas_winner_and_idempotent_retries() {
+    let dir = tempfile::tempdir().expect("test directory");
+    let addr = crate::spawn("127.0.0.1:0", dir.path().join("db"), Default::default()).expect("server");
+    let sessions: Vec<_> = (0..8).map(|_| {
+        post(addr, None, &json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"codex"}}})).0
+    }).collect();
+    let design = call(addr, &sessions[0], "createDesign", json!({"name":"Race"})).0["id"].clone();
+    let (frame, err) = call(addr, &sessions[0], "createFrame", json!({"designId": design, "width": 300, "height": 200}));
+    assert!(!err);
+    let id = &frame["frameId"];
+    let revision = frame["revision"].as_i64().expect("revision");
+    let args = |i: usize| json!({
+        "designId": design, "expectedRevision": revision,
+        "transaction": {"id": format!("tx-{i}"), "label": "Resize", "operations": [{
+            "type": "node.patch", "id": id, "patch": {"kind": "element", "styles": {"width": format!("{}px", 301 + i)}}
+        }]},
+    });
+    let go = std::sync::Barrier::new(sessions.len());
+    let replies = std::thread::scope(|scope| {
+        let requests: Vec<_> = sessions.iter().enumerate().map(|(i, sid)| {
+            let (go, args) = (&go, args(i));
+            scope.spawn(move || {
+                go.wait();
+                call(addr, sid, "applyWebTransaction", args)
+            })
+        }).collect();
+        requests.into_iter().map(|r| r.join().expect("writer")).collect::<Vec<_>>()
+    });
+    let mut winner = None;
+    for (i, (reply, err)) in replies.iter().enumerate() {
+        assert!(!err, "{reply}");
+        assert_eq!(reply["revision"], revision + 1);
+        if reply["applied"] == true {
+            assert!(winner.replace(i).is_none(), "two sessions saved the same revision");
+        } else {
+            assert_eq!(reply["reason"], "stale");
+        }
+    }
+    let i = winner.expect("a successful write");
+    let (retry, err) = call(addr, &sessions[i], "applyWebTransaction", args(i));
+    assert!(!err && retry["duplicate"] == true && retry["revision"] == revision + 1);
+    for sid in &sessions {
+        let (read, err) = call(addr, sid, "getWebDocument", json!({"designId": design, "rootId": id}));
+        assert!(!err && read["revision"] == revision + 1);
+        assert_eq!(read["document"]["nodes"][id.as_str().expect("frame id")]["styles"]["width"], format!("{}px", 301 + i));
+    }
 }
 
 #[test]
@@ -348,7 +454,7 @@ fn every_listed_tool_is_served() {
     let db = sheet_db::Db::in_memory().unwrap_or_else(|e| panic!("db: {e}"));
     let agent = crate::Agent { session: "s".into(), kind: crate::AgentKind::Other, name: "Agent".into() };
     let presence = crate::Presence::default();
-    let ctx = crate::tools::Ctx { db: &db, agent: &agent, presence: &presence };
+    let ctx = crate::tools::Ctx { db: &db, pages: &Default::default(), agent: &agent, presence: &presence };
     for tool in &tools {
         let name = tool["name"].as_str().unwrap_or("");
         assert!(tool["inputSchema"]["type"] == json!("object"), "{name} has an object schema");
