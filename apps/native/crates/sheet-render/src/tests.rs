@@ -363,10 +363,13 @@ fn a_root_splice_removes_hidden_boxes_and_keeps_other_roots() {
     let mut after = before.clone();
     let Some(sheet_model::Node::Element(child)) = after.nodes.get_mut("b") else { panic!("fixture child") };
     child.styles.insert("display".into(), "none".into());
-    let (_, sampled) = relayout_root(&after, &None, no_images(), &styled, &layout, "f").unwrap();
+    let (sampled_styled, sampled) = relayout_root(&after, &None, no_images(), &styled, &layout, "f").unwrap();
     assert!(layout.by_node.contains_key("b"));
     assert!(!sampled.by_node.contains_key("b"));
-    assert_eq!(sampled.by_node["p"], layout.by_node["p"]);
+    // The splice renumbers boxes in preorder, so the other root keeps its box, not its index.
+    let (old, new) = (&layout.boxes[layout.by_node["p"]], &sampled.boxes[sampled.by_node["p"]]);
+    assert_eq!(new.rect, old.rect);
+    assert_eq!(sampled_styled.nodes[new.styled].node_id(), Some("p"));
 }
 
 #[test]
