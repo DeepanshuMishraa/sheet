@@ -201,7 +201,7 @@ impl Home {
                 self.previews.insert(id, Thumb { revision, awaiting: None, preview: Some(Rc::new(preview)) });
                 continue;
             }
-            let ((preview, failed), awaiting) = sheet_render::Images::awaiting(|| sheet_render::Images::failing(|| {
+            let (((preview, external), failed), awaiting) = sheet_render::Images::awaiting(|| sheet_render::Images::failing(|| sheet_render::Images::external(|| {
                 db.get(&id).ok().and_then(|rec| {
                     let (styled, layout) = sheet_render::lay_out(&rec.document, &None, &self.images);
                     match sheet_render::thumbnail(Rc::new(rec.document), styled, layout, THUMB, THUMB_PAD, 2.0, &self.images) {
@@ -213,9 +213,10 @@ impl Home {
                         }
                     }
                 })
-            }));
-            // One drawn without an image it shows (still loading, or broken) isn't kept.
-            if !awaiting && !failed && let (Some((dir, stamp)), Some(preview)) = (kept, &preview) {
+            })));
+            // One drawn without an image it shows (still loading, or broken) isn't kept, nor one
+            // showing a file or URL: that can change with no new revision or asset stamp.
+            if !awaiting && !failed && !external && let (Some((dir, stamp)), Some(preview)) = (kept, &preview) {
                 write_thumb(dir, &id, revision, stamp, preview);
             }
             let awaiting = awaiting.then_some(generation);
@@ -260,25 +261,39 @@ fn write_thumb(dir: &Path, id: &str, revision: i64, stamp: i64, preview: &Previe
         },
     };
     // Written aside then renamed, so a crash mid-write never leaves a truncated (or empty,
-    // which reads as a blank page) thumbnail under the real name.
-    let tmp = path.with_extension("png.tmp");
-    let saved = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&tmp, bytes)).and_then(|()| std::fs::rename(&tmp, &path));
+    // which reads as a blank page) thumbnail under the real name. Each writer creates its
+    // own temp file, so two processes saving the same thumbnail never truncate each other's.
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return };
+    let tmp = dir.join(format!("{name}.{}-{n}{TMP}", std::process::id()));
+    let saved = std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp))
+        .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes))
+        .and_then(|()| std::fs::rename(&tmp, &path));
     if let Err(e) = saved {
         let _ = std::fs::remove_file(&tmp);
         eprintln!("[sheet] the thumbnail of design {id} could not be saved to {} ({e}); it draws again next launch", path.display());
         return;
     }
-    remove_thumbs(dir, id, path.file_name().and_then(|n| n.to_str()));
+    remove_thumbs(dir, id, Some(name));
 }
 
-/// Removes the thumbnails kept for `id`, except the file named `keep`.
+/// The ending of a thumbnail still being written.
+const TMP: &str = ".tmp";
+
+/// Removes the thumbnails kept for `id`, except the file named `keep`. Another writer's temp
+/// file is left alone unless it is old enough to be one a crash left behind.
 fn remove_thumbs(dir: &Path, id: &str, keep: Option<&str>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let prefix = format!("{id}@");
+    let abandoned = |entry: &std::fs::DirEntry| {
+        entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(3600))
+    };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if name.starts_with(&prefix) && Some(name) != keep {
+        if name.starts_with(&prefix) && Some(name) != keep && (!name.ends_with(TMP) || abandoned(&entry)) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -816,7 +831,7 @@ mod tests {
         assert!(matches!(read_thumb(&dir, "design_b", 4, 7), Some(Preview::Empty)));
         assert!(read_thumb(&dir, "design_a", 2, 7).is_none(), "another revision draws again");
         assert!(read_thumb(&dir, "design_a", 1, 8).is_none(), "changed assets draw again");
-        assert!(!dir.join("design_a@1-7.png.tmp").exists(), "no temp file is left behind");
+        assert!(std::fs::read_dir(&dir).into_iter().flatten().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(TMP)), "no temp file is left behind");
 
         write_thumb(&dir, "design_a", 2, 7, &Preview::Empty);
         assert!(read_thumb(&dir, "design_a", 1, 7).is_none(), "a newer thumbnail replaces the older");
