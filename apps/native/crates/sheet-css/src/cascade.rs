@@ -94,6 +94,71 @@ struct CompiledRule {
 /// Stylesheets parsed once per document revision.
 pub struct Sheets {
     rules: Vec<CompiledRule>,
+    index: RuleIndex,
+}
+
+/// Rules by the key a non-scope element must have for their subject compound to match it
+/// (its id, else its first class, else its tag), as browsers bucket them. An element tests
+/// only the rules under its own id, classes and tag, and the rules with no key, instead of
+/// every rule in the document. Each list is in rule order.
+#[derive(Default)]
+struct RuleIndex {
+    by_id: HashMap<String, Vec<usize>>,
+    by_class: HashMap<String, Vec<usize>>,
+    /// Lowercase: tags match without regard to ASCII case.
+    by_tag: HashMap<String, Vec<usize>>,
+    rest: Vec<usize>,
+}
+
+impl RuleIndex {
+    fn build(rules: &[CompiledRule]) -> RuleIndex {
+        let mut index = RuleIndex::default();
+        for (r, rule) in rules.iter().enumerate() {
+            for selector in &rule.selectors {
+                let Some((subject, _)) = selector.parts.first() else { continue };
+                let list = if let Some(id) = &subject.id {
+                    index.by_id.entry(id.clone()).or_default()
+                } else if let Some(class) = subject.classes.first() {
+                    index.by_class.entry(class.clone()).or_default()
+                } else if let Some(tag) = subject.tag.as_deref().filter(|t| *t != "*") {
+                    index.by_tag.entry(tag.to_ascii_lowercase()).or_default()
+                } else {
+                    &mut index.rest
+                };
+                // Rules arrive in order, so a repeat can only be the last entry.
+                if list.last() != Some(&r) {
+                    list.push(r);
+                }
+            }
+        }
+        index
+    }
+
+    /// The rules that may match element `e`, in rule order, into `out`. The scope gets every
+    /// rule: `:root`, `html` and `body` reach it whatever their tag says.
+    fn candidates(&self, e: El<'_, '_>, rules: usize, out: &mut Vec<usize>) {
+        out.clear();
+        if e.is_scope() {
+            out.extend(0..rules);
+            return;
+        }
+        let mut add = |list: Option<&Vec<usize>>| out.extend(list.into_iter().flatten().copied());
+        add(e.id().and_then(|id| self.by_id.get(id)));
+        if let Some(classes) = e.attr("class") {
+            for class in classes.split_ascii_whitespace() {
+                add(self.by_class.get(class));
+            }
+        }
+        let tag = e.tag();
+        if tag.bytes().any(|b| b.is_ascii_uppercase()) {
+            add(self.by_tag.get(&tag.to_ascii_lowercase()));
+        } else {
+            add(self.by_tag.get(tag));
+        }
+        out.extend_from_slice(&self.rest);
+        out.sort_unstable();
+        out.dedup();
+    }
 }
 
 fn split_important(v: &str) -> (String, bool) {
@@ -205,7 +270,8 @@ impl Sheets {
                 rules.push(CompiledRule { selectors, declarations, containers });
             }
         }
-        Sheets { rules }
+        let index = RuleIndex::build(&rules);
+        Sheets { rules, index }
     }
 }
 
@@ -517,6 +583,7 @@ impl StyledTree {
         let mut vars: Vec<Rc<HashMap<String, Rc<str>>>> = Vec::with_capacity(n);
         let mut container_properties: Vec<[Option<String>; 2]> = Vec::with_capacity(n);
         let mut by_id = HashMap::new();
+        let mut candidates = Vec::new();
         let mut rem = 16.0;
         for i in 0..n {
             let (node, parent) = order[i];
@@ -539,11 +606,15 @@ impl StyledTree {
                             }
                         }
                     }
-                    for rule in &sheets.rules {
-                        if !rule.containers.iter().all(|q| container_holds(q, &nodes, &shape.parent, i, sizes, crate::length::Units { em: rem, rem, vw: env.viewport.0, vh: env.viewport.1 })) {
+                    sheets.index.candidates(el, sheets.rules.len(), &mut candidates);
+                    for &r in &candidates {
+                        let rule = &sheets.rules[r];
+                        // Selectors first: they rule out most candidates far more cheaply
+                        // than a container query, which walks up to the nearest container.
+                        let best = rule.selectors.iter().filter(|s| matches(s, el)).map(|s| s.specificity).max();
+                        if best.is_some() && !rule.containers.iter().all(|q| container_holds(q, &nodes, &shape.parent, i, sizes, crate::length::Units { em: rem, rem, vw: env.viewport.0, vh: env.viewport.1 })) {
                             continue;
                         }
-                        let best = rule.selectors.iter().filter(|s| matches(s, el)).map(|s| s.specificity).max();
                         if let Some(spec) = best {
                             for (k, v, imp) in &rule.declarations {
                                 decls.push(((*imp, 0, spec, seq), k, v));
