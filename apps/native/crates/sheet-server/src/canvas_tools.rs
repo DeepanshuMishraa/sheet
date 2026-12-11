@@ -68,10 +68,11 @@ impl<'d> Boxes<'d> {
                 self.images = Some((stamp, design_images(self.db, self.doc)));
             }
             let images = self.images.as_ref().map(|(_, images)| images.clone()).unwrap_or_default();
-            let (laid, failed) = sheet_render::Images::failing(|| sheet_render::lay_out(self.doc, page, &images));
+            let ((laid, external), failed) = sheet_render::Images::failing(|| sheet_render::Images::external(|| sheet_render::lay_out(self.doc, page, &images)));
             let laid = Rc::new(laid);
-            // A layout missing an image that failed to read isn't kept: the next read retries.
-            LAID.set(stamp.filter(|_| !failed).map(|s| (self.doc.clone(), page.clone(), s, laid.clone())));
+            // Kept only when it rests on the database alone: not when an image failed to read
+            // (the next read retries) or came from a file or URL (it can change unseen).
+            LAID.set(stamp.filter(|_| !failed && !external).map(|s| (self.doc.clone(), page.clone(), s, laid.clone())));
             laid
         });
         self.pages.insert(page.clone(), laid.clone());
