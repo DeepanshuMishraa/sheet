@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use rune::{Color, Cx, El, Runtime, el};
@@ -82,7 +83,7 @@ impl std::fmt::Display for CaptureError {
 impl std::error::Error for CaptureError {}
 
 pub(crate) struct Scene {
-    pub(crate) doc: Rc<Document>,
+    pub(crate) doc: Arc<Document>,
     pub(crate) styled: StyledTree,
     pub(crate) layout: Layout,
     /// Isolate a mobile screen from other canvas layers in its design.
@@ -109,7 +110,7 @@ impl crate::Media for Frames {
 /// Page 1 of `doc` (already laid out as `styled`/`layout`) fitted into a `size` box with
 /// `pad` CSS px around it, drawn once at `ratio` device pixels per px: an image the file list
 /// shows in place of thousands of live elements. `None` when the page draws nothing.
-pub fn thumbnail(doc: Rc<Document>, styled: StyledTree, layout: Layout, size: (f32, f32), pad: f32, ratio: f32, images: &crate::Images) -> Result<Option<rune::Pixels>, CaptureError> {
+pub fn thumbnail(doc: Arc<Document>, styled: StyledTree, layout: Layout, size: (f32, f32), pad: f32, ratio: f32, images: &crate::Images) -> Result<Option<rune::Pixels>, CaptureError> {
     let Some(b) = content_bounds(&layout) else { return Ok(None) };
     let (w, h) = size;
     let k = ((w - pad * 2.0) / b[2].max(1.0)).min((h - pad * 2.0) / b[3].max(1.0)).min(1.0);
@@ -174,7 +175,7 @@ fn gpu() -> Result<Rc<Gpu>, CaptureError> {
 }
 
 /// The region and background a capture of `opts.root` shows, with the layout it comes from.
-pub(crate) fn scene(doc: Rc<Document>, opts: &CaptureOptions<'_>) -> Result<Scene, CaptureError> {
+pub(crate) fn scene(doc: Arc<Document>, opts: &CaptureOptions<'_>) -> Result<Scene, CaptureError> {
     let page = match opts.root {
         Some(id) if !doc.nodes.contains_key(id) => return Err(CaptureError::MissingNode(id.to_owned())),
         Some(id) => page_of(&doc, id),
@@ -211,12 +212,12 @@ pub(crate) fn scene(doc: Rc<Document>, opts: &CaptureOptions<'_>) -> Result<Scen
 }
 
 /// Renders `opts.root` (or Page 1) of `doc` to an encoded image.
-pub fn capture(doc: Rc<Document>, opts: &CaptureOptions<'_>) -> Result<Captured, CaptureError> {
+pub fn capture(doc: Arc<Document>, opts: &CaptureOptions<'_>) -> Result<Captured, CaptureError> {
     draw(scene(doc, opts)?, opts.pixel_ratio.clamp(1.0, 3.0), opts.format)
 }
 
 /// Captures a frame from a browser preview document already scoped to that frame.
-pub fn capture_play(doc: Rc<Document>, root: &str, viewport: (f32, f32), images: &crate::Images) -> Result<Captured, CaptureError> {
+pub fn capture_play(doc: Arc<Document>, root: &str, viewport: (f32, f32), images: &crate::Images) -> Result<Captured, CaptureError> {
     let (styled, layout) = lay_out_in(&doc, &None, viewport, images);
     let screen = *layout.by_node.get(root).ok_or_else(|| CaptureError::NotDrawn(root.into()))?;
     let [x, y, width, height] = layout.boxes[screen].rect;
@@ -252,7 +253,7 @@ pub fn capture_surface(doc: &Document, id: &str, viewport: (f32, f32), images: &
 }
 
 /// Capture an explicit page crop with optional review markup.
-pub fn capture_region(doc: Rc<Document>, page: &PageId, region: [f32; 4], markup: &[Markup], images: &crate::Images) -> Result<Captured, CaptureError> {
+pub fn capture_region(doc: Arc<Document>, page: &PageId, region: [f32; 4], markup: &[Markup], images: &crate::Images) -> Result<Captured, CaptureError> {
     if region.iter().any(|v| !v.is_finite()) || region[2] <= 0.0 || region[3] <= 0.0 {
         return Err(CaptureError::NotDrawn("review crop".into()));
     }

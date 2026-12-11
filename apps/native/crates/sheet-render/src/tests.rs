@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::*;
 
@@ -44,7 +44,7 @@ fn near(p: &image::Rgba<u8>, want: [u8; 3]) -> bool {
 
 /// GPU tests skip on machines without an adapter, as Rune's own do.
 fn capture_or_skip(doc: Document, o: &CaptureOptions<'_>) -> Option<Captured> {
-    match capture(Rc::new(doc), o) {
+    match capture(Arc::new(doc), o) {
         Ok(c) => Some(c),
         Err(CaptureError::Gpu(e)) if std::env::var("RUNE_ALLOW_NO_GPU").is_ok() => {
             eprintln!("skipping: no GPU ({e})");
@@ -127,7 +127,7 @@ fn jpeg_encodes() {
 
 #[test]
 fn a_missing_node_is_an_error_not_an_image() {
-    assert!(matches!(capture(Rc::new(doc()), &opts(Some("nope"), 1.0)), Err(CaptureError::MissingNode(_))));
+    assert!(matches!(capture(Arc::new(doc()), &opts(Some("nope"), 1.0)), Err(CaptureError::MissingNode(_))));
 }
 
 #[test]
@@ -206,6 +206,33 @@ fn an_asynchronous_store_decodes_off_the_caller_and_previews_at_their_size() {
     assert_eq!(small.size(), (40, 10), "a preview fits its side and keeps its shape");
     store.forget("/api/asset/wide");
     assert!(store.is_empty(), "forgetting an image drops its previews too");
+}
+
+#[test]
+fn concurrent_image_misses_queue_one_decode_and_wake_once() {
+    use std::sync::{Barrier, atomic::{AtomicUsize, Ordering}, mpsc};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let reads = calls.clone();
+    let store = Images::new(Arc::new(move |_| {
+        reads.fetch_add(1, Ordering::Relaxed);
+        None
+    }), true);
+    let (ready, rx) = mpsc::channel();
+    store.on_ready(move || { let _ = ready.send(()); });
+    let start = Barrier::new(12);
+    std::thread::scope(|threads| {
+        for _ in 0..12 {
+            threads.spawn(|| {
+                start.wait();
+                assert!(store.get("asset:missing").is_none());
+            });
+        }
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(5)).expect("image resolved");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(store.generation(), 1);
+    assert!(store.error("asset:missing").is_some());
+    assert!(rx.try_recv().is_err());
 }
 
 #[test]
@@ -418,7 +445,7 @@ fn svg_export_draws_boxes_borders_gradients_and_wrapped_text_as_vectors() {
     let html = r#"<div style="position:absolute;left:0;top:0;width:240px;padding:12px;background:linear-gradient(90deg,#ff0000,#0000ff);border:2px solid #00ff00;border-radius:8px"><p style="margin:0;font-size:16px;color:#111111">A headline long enough to wrap onto a second line &amp; more</p></div>"#;
     let import = doc.import_html(html, sheet_model::html::Target::Append { parent: None }).unwrap();
     let doc = doc.apply(&sheet_model::Transaction::new("Fixture", import.operations)).unwrap().document;
-    let out = crate::vector::svg(Rc::new(doc), &opts(None, 1.0)).unwrap();
+    let out = crate::vector::svg(Arc::new(doc), &opts(None, 1.0)).unwrap();
     assert!(out.svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""), "{}", out.svg);
     assert!(out.svg.contains("<linearGradient"), "the gradient is a vector gradient");
     assert!(out.svg.contains("stroke=\"#00ff00\""), "the border is a stroke");
@@ -429,7 +456,7 @@ fn svg_export_draws_boxes_borders_gradients_and_wrapped_text_as_vectors() {
 
 #[test]
 fn svg_export_of_a_missing_node_says_so() {
-    let err = crate::vector::svg(Rc::new(doc()), &opts(Some("nope"), 1.0)).unwrap_err();
+    let err = crate::vector::svg(Arc::new(doc()), &opts(Some("nope"), 1.0)).unwrap_err();
     assert!(matches!(err, CaptureError::MissingNode(_)));
 }
 
@@ -481,7 +508,7 @@ fn css_matrix_reaches_raster_and_vector_exports() {
     node.styles.insert("transform-origin".into(), "0 0".into());
 
     let options = opts(Some("f"), 1.0);
-    let svg = crate::vector::svg(Rc::new(d.clone()), &options).expect("SVG export");
+    let svg = crate::vector::svg(Arc::new(d.clone()), &options).expect("SVG export");
     assert!(svg.svg.contains("matrix(1 0 0.5 1 40 10)"));
     let Some(capture) = capture_or_skip(d.clone(), &options) else { return };
     let image = decode(&capture);
@@ -489,7 +516,7 @@ fn css_matrix_reaches_raster_and_vector_exports() {
     assert!(near(image.get_pixel(65, 30), [0, 0, 255]), "the transformed child paints at its new location");
 
     let selection = opts(Some("b"), 1.0);
-    let svg = crate::vector::svg(Rc::new(d.clone()), &selection).expect("SVG selection");
+    let svg = crate::vector::svg(Arc::new(d.clone()), &selection).expect("SVG selection");
     assert_eq!((svg.width, svg.height), (60.0, 40.0));
     let Some(capture) = capture_or_skip(d, &selection) else { return };
     assert_eq!((capture.width, capture.height), (60, 40));

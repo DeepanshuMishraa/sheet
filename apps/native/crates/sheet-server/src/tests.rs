@@ -4,6 +4,89 @@ use std::net::TcpStream;
 use serde_json::{Value, json};
 
 #[test]
+fn concurrent_geometry_reads_share_work_until_the_revision_or_assets_change() {
+    use crate::canvas_layout::Boxes;
+    use sheet_db::Db;
+    use sheet_model::{Operation, Transaction, html::Target};
+    use std::sync::{Arc, Barrier};
+
+    let dir = tempfile::tempdir().expect("benchmark directory");
+    let path = dir.path().join("sheet.db");
+    let db = Db::open(&path).expect("open");
+    let id = db.create("Layout").expect("design").id;
+    let blank = db.get(&id).expect("design").document;
+    let plan = blank.import_html("<div style='width:120px;height:80px'></div>", Target::Append { parent: None }).expect("import");
+    let root = plan.roots[0].clone();
+    db.apply(&id, 0, &Transaction::new("Frame", plan.operations), "agent").expect("write");
+    let (_, doc) = db.current_design(&id).expect("current");
+    let start = Barrier::new(4);
+    let connections = (0..4).map(|_| Db::open_worker(&path).expect("worker")).collect::<Vec<_>>();
+    let views = std::thread::scope(|scope| {
+        let readers: Vec<_> = connections.into_iter().map(|worker| {
+            let (start, id) = (&start, &id);
+            scope.spawn(move || {
+                start.wait();
+                let (_, snapshot) = worker.current_design(id).expect("current");
+                Boxes::new(&snapshot, &worker).page(&None).clone()
+            })
+        }).collect();
+        readers.into_iter().map(|reader| reader.join().expect("reader")).collect::<Vec<_>>()
+    });
+    let first = &views[0];
+    assert!(views.iter().all(|v| Arc::ptr_eq(v, first)));
+    assert_eq!(first.rect(&root).expect("frame")[2], 120.0);
+    db.create_asset(Some(&id), "a.png", "image/png", b"image").expect("asset");
+    let after_asset = Boxes::new(&doc, &db).page(&None).clone();
+    assert!(!Arc::ptr_eq(&after_asset, first));
+    let resize = Transaction::new("Page", vec![Operation::PageResize { width: 800.0, height: 600.0 }]);
+    db.apply(&id, 1, &resize, "agent").expect("edit");
+    let (_, updated) = db.current_design(&id).expect("read");
+    assert!(!Arc::ptr_eq(&after_asset, Boxes::new(&updated, &db).page(&None)));
+}
+
+#[test]
+fn badges_ignore_claims_but_notice_tool_changes_expiry_and_disconnects() {
+    use crate::presence::*;
+    let presence = Presence::default();
+    let mut badges = vec![];
+    let agent = Agent { name: "Codex".into(), kind: AgentKind::Codex, session: "1".into() };
+    presence.touch("d", &agent, "writeHtml", &["one".into()], 0, true);
+    assert!(presence.refresh_badges("d", 0, &mut badges));
+    presence.touch("d", &agent, "writeHtml", &["two".into()], 100, true);
+    assert!(!presence.refresh_badges("d", 100, &mut badges));
+    assert_eq!(presence.in_design("d", 100)[0].node_ids, ["two"]);
+    presence.touch("d", &agent, "setText", &[], 200, true);
+    assert!(presence.refresh_badges("d", 200, &mut badges));
+    assert!(presence.refresh_badges("d", IDLE_MS + 200, &mut badges));
+    assert!(badges.is_empty());
+}
+
+#[test]
+fn closing_a_session_releases_presence_and_keeps_other_agent_names_unique() {
+    let dir = tempfile::tempdir().expect("test directory");
+    let presence = crate::Presence::default();
+    let addr = crate::spawn("127.0.0.1:0", dir.path().join("db"), presence.clone()).expect("server");
+    let init = || post(addr, None, &json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"codex"}}})).0;
+    let first = init();
+    let second = init();
+    let design = call(addr, &first, "createDesign", json!({"name":"File"})).0["id"].as_str().expect("design").to_owned();
+    let visit = |session: &str| assert!(!call(addr, session, "listPages", json!({"designId": design})).1);
+    visit(&first);
+    visit(&second);
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    write!(stream, "DELETE /mcp HTTP/1.1\r\nHost: x\r\nMcp-Session-Id: {first}\r\nConnection: close\r\n\r\n").expect("send");
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).expect("response");
+    assert!(reply.starts_with("HTTP/1.1 200"));
+    assert_eq!(presence.in_design(&design, sheet_db::now_ms()).len(), 1);
+    visit(&init());
+    let agents = presence.in_design(&design, sheet_db::now_ms());
+    assert_eq!(agents.len(), 2);
+    assert_ne!(agents[0].agent.name, agents[1].agent.name);
+    assert_eq!(agents[0].agent.session, second);
+}
+
+#[test]
 fn presence_distinguishes_vs_code_from_github_copilot() {
     use crate::AgentKind;
 

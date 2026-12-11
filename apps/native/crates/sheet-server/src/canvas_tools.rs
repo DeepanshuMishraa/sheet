@@ -2,86 +2,25 @@
 //! selected, a compact outline instead of the whole document, the styles that actually apply,
 //! a text change without a transaction, components with their props, and code out.
 
-use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::rc::Rc;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Value, json};
 use sheet_db::now_ms;
-use sheet_layout::Layout;
 use sheet_model::code::{Lang, Styling};
 use sheet_model::html::Target;
 use sheet_model::{Document, Node, NodeId, Operation, Override, PropKind, PropValue};
 
-use crate::tools::{Ctx, Out, ToolError, apply_ops, design_images, iso, load, opt_str, str_arg};
+use crate::canvas_layout::Boxes;
+use crate::tools::{Ctx, Out, ToolError, apply_ops, iso, load, opt_str, str_arg};
 
 const MAX_OUTLINE_LINES: usize = 1_500;
 const MAX_STYLE_NODES: usize = 20;
 
-type Laid = Rc<(sheet_css::StyledTree, Layout)>;
-
-thread_local! {
-    /// This worker's last page layout, with the shared document it lays out (held, so that
-    /// address can't name another document while the entry lives). Documents come from the
-    /// revision-checked cache in `load`, so outline and style reads of an unchanged design
-    /// lay out nothing. Keyed on the asset table's stamp too: an image deleted or added
-    /// changes sizes without a new revision. One entry: a large page's layout runs to megabytes.
-    static LAID: RefCell<Option<(Arc<Document>, Option<NodeId>, i64, Laid)>> = const { RefCell::new(None) };
-}
-
-/// Layouts per page, computed on first use.
-struct Boxes<'d> {
-    doc: &'d Arc<Document>,
-    db: &'d sheet_db::Db,
-    /// Images read for this request, with the asset stamp they were read under.
-    images: Option<(Option<i64>, sheet_render::Images)>,
-    pages: HashMap<Option<NodeId>, Laid>,
-}
-
-impl<'d> Boxes<'d> {
-    fn new(doc: &'d Arc<Document>, db: &'d sheet_db::Db) -> Self {
-        Boxes { doc, db, images: None, pages: HashMap::new() }
-    }
-
-    /// `[x, y, width, height]` of `id`'s border box, rounded to the pixel.
-    fn rect(&mut self, id: &str) -> Option<[f32; 4]> {
-        let page = sheet_render::page_of(self.doc, id);
-        let laid = self.page(&page);
-        let layout = &laid.1;
-        let b = layout.by_node.get(id).and_then(|i| layout.boxes.get(*i))?;
-        Some(b.rect.map(f32::round))
-    }
-
-    fn page(&mut self, page: &Option<NodeId>) -> Laid {
-        if let Some(laid) = self.pages.get(page) {
-            return laid.clone();
-        }
-        // Without a stamp, nothing is reused.
-        let stamp = self.db.asset_stamp().ok();
-        let kept = LAID.with_borrow(|kept| {
-            kept.as_ref().filter(|(doc, p, s, _)| Arc::ptr_eq(doc, self.doc) && p == page && Some(*s) == stamp).map(|(.., laid)| laid.clone())
-        });
-        let laid = kept.unwrap_or_else(|| {
-            // Images read under another stamp may show a deleted or replaced asset.
-            if self.images.as_ref().is_none_or(|(s, _)| *s != stamp) {
-                self.images = Some((stamp, design_images(self.db, self.doc)));
-            }
-            let images = self.images.as_ref().map(|(_, images)| images.clone()).unwrap_or_default();
-            let ((laid, external), failed) = sheet_render::Images::failing(|| sheet_render::Images::external(|| sheet_render::lay_out(self.doc, page, &images)));
-            let laid = Rc::new(laid);
-            // Kept only when it rests on the database alone: not when an image failed to read
-            // (the next read retries) or came from a file or URL (it can change unseen).
-            LAID.set(stamp.filter(|_| !failed && !external).map(|s| (self.doc.clone(), page.clone(), s, laid.clone())));
-            laid
-        });
-        self.pages.insert(page.clone(), laid.clone());
-        laid
-    }
-}
-
 fn clip(s: &str, n: usize) -> String {
-    if s.chars().count() <= n { s.to_owned() } else { format!("{}…", s.chars().take(n).collect::<String>()) }
+    match s.char_indices().nth(n) {
+        Some((end, _)) => format!("{}…", &s[..end]),
+        None => s.to_owned(),
+    }
 }
 
 /// The instance `id` is the root of, as an agent reads it: component and prop values.
@@ -156,7 +95,7 @@ impl Ctx<'_> {
                 })
             })
             .collect();
-        let name = self.db.get(&focus.design_id).map(|r| r.summary.name).unwrap_or_default();
+        let name = self.db.design_name(&focus.design_id).unwrap_or_default();
         let secs = (now_ms() - at) / 1000;
         Ok(json!({
             "open": true, "designId": focus.design_id, "name": name, "draftId": draft, "pageId": focus.page_id,
@@ -173,8 +112,10 @@ impl Ctx<'_> {
             Some(r) => return Err(ToolError(format!("Node \"{r}\" is not in this design; omit rootId for Page 1, or pass a pageId or frame id."))),
             None => doc.visible_roots(&None),
         };
-        let index = doc.index();
+        let index = self.db.document_index(&doc);
         let mut boxes = Boxes::new(&doc, self.db);
+        let page = opt_str(args, "rootId").and_then(|root| sheet_render::page_of(&doc, root));
+        let geometry = (!roots.is_empty()).then(|| boxes.page(&page));
         let bound = doc.bound_index();
         let slots = doc.live_slots();
         let mut lines = Vec::new();
@@ -187,7 +128,7 @@ impl Ctx<'_> {
                 break;
             }
             let pad = "  ".repeat(d);
-            let size = boxes.rect(&id).map(|r| format!(" {}×{}", r[2], r[3])).unwrap_or_default();
+            let size = geometry.and_then(|g| g.rect(&id)).map(|r| format!(" {}×{}", r[2], r[3])).unwrap_or_default();
             match doc.nodes.get(&id) {
                 Some(Node::Text(t)) => lines.push(format!("{pad}\"{}\" #{id}", clip(t.text.trim(), 60))),
                 Some(Node::Element(e)) => {
@@ -238,7 +179,7 @@ impl Ctx<'_> {
                         _ => None,
                     };
                     let more = if d + 1 >= depth && !kids.is_empty() && inline_text.is_none() { format!(" (+{} children)", kids.len()) } else { String::new() };
-                    lines.push(format!("{pad}<{}{class}>{name} #{id}{size}{layout}{}{more}", e.tag, inline_text.clone().unwrap_or_default()));
+                    lines.push(format!("{pad}<{}{class}>{name} #{id}{size}{layout}{}{more}", e.tag, inline_text.as_deref().unwrap_or_default()));
                     if inline_text.is_none() && d + 1 < depth {
                         for k in kids.iter().rev() {
                             stack.push((k.clone(), d + 1));
@@ -267,14 +208,14 @@ impl Ctx<'_> {
             by_page.entry(sheet_render::page_of(&doc, id)).or_default().insert(id.clone());
         }
         let mut boxes = Boxes::new(&doc, self.db);
+        let index = self.db.document_index(&doc);
         let mut out = serde_json::Map::new();
         for (page, set) in by_page {
             let viewport = sheet_render::page_box(&doc, &page);
             let laid = boxes.page(&page);
-            let sizes = sheet_render::container_sizes(&laid.0, &laid.1);
-            let matched = sheet_css::StyledTree::matched_declarations(&doc, &page, sheet_css::Env { viewport }, &set, &sizes);
+            let matched = sheet_css::StyledTree::matched_declarations_indexed(&doc, &index, &page, sheet_css::Env { viewport }, &set, &laid.sizes);
             for id in set {
-                out.insert(id.clone(), json!({ "styles": matched.get(&id), "box": boxes.rect(&id), "inline": doc.element(&id).map(|e| &e.styles) }));
+                out.insert(id.clone(), json!({ "styles": matched.get(&id), "box": laid.rect(&id), "inline": doc.element(&id).map(|e| &e.styles) }));
             }
         }
         Ok(json!({ "revision": revision, "nodes": out }))
@@ -290,7 +231,7 @@ impl Ctx<'_> {
         let target = match doc.nodes.get(node) {
             Some(Node::Text(_)) => node.to_owned(),
             Some(Node::Element(_)) => {
-                let index = doc.index();
+                let index = self.db.document_index(&doc);
                 match index.children(node) {
                     [only] if matches!(doc.nodes.get(only), Some(Node::Text(_))) => only.clone(),
                     _ => return Err(ToolError(format!("\"{node}\" holds more than one text or other layers; pass the text node's id (getTreeSummary shows it). Nothing was changed."))),

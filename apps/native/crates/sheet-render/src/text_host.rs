@@ -232,7 +232,7 @@ fn with_box_layout<T>(
         line_widgets: &[], line_layouts: &[], no_wrap_ranges: &[], span_styles: &[], element_features: &[],
         mono_tab_columns: text::DEFAULT_MONO_TAB_COLUMNS, line_height_mode: text::LineHeightMode::Relative,
         text_indent: 0.0, hanging_indent: text::HangingIndent::None, shape_key: None, wrap_anywhere: false,
-        pretty: false, total_fit: false, redacted: false, by_line: false, by_paragraph: false,
+        pretty: false, total_fit: false, redacted: false, masked_display: false, by_line: false, by_paragraph: false,
         dir: text::TextDir::Auto,
     };
     TEXT.with_borrow_mut(|system| {

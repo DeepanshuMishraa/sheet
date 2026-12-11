@@ -204,7 +204,7 @@ impl Home {
             let (((preview, external), failed), awaiting) = sheet_render::Images::awaiting(|| sheet_render::Images::failing(|| sheet_render::Images::external(|| {
                 db.get(&id).ok().and_then(|rec| {
                     let (styled, layout) = sheet_render::lay_out(&rec.document, &None, &self.images);
-                    match sheet_render::thumbnail(Rc::new(rec.document), styled, layout, THUMB, THUMB_PAD, 2.0, &self.images) {
+                    match sheet_render::thumbnail(std::sync::Arc::new(rec.document), styled, layout, THUMB, THUMB_PAD, 2.0, &self.images) {
                         Ok(Some(px)) => Some(Preview::Image(px)),
                         Ok(None) => Some(Preview::Empty),
                         Err(e) => {

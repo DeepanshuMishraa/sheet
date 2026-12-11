@@ -10,7 +10,7 @@
 //! editable vectors.
 
 use std::fmt::Write as _;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use sheet_css::Rgba;
 use sheet_css::paint::Image;
@@ -33,7 +33,7 @@ pub struct VectorExport {
 
 /// `opts.root` (or Page 1) as an SVG. `opts.format` and `opts.pixel_ratio` only affect the
 /// images embedded in it.
-pub fn svg(doc: Rc<Document>, opts: &CaptureOptions<'_>) -> Result<VectorExport, CaptureError> {
+pub fn svg(doc: Arc<Document>, opts: &CaptureOptions<'_>) -> Result<VectorExport, CaptureError> {
     let scene = scene(doc, opts)?;
     let [rx, ry, w, h] = scene.region;
     if w <= 0.0 || h <= 0.0 {
@@ -76,7 +76,7 @@ pub fn svg(doc: Rc<Document>, opts: &CaptureOptions<'_>) -> Result<VectorExport,
 
 /// `opts.root` (or Page 1) as a one-page PDF holding the capture as a JPEG. The page is the
 /// region's size in points (1 CSS px = 0.75 pt).
-pub fn pdf(doc: Rc<Document>, opts: &CaptureOptions<'_>) -> Result<Vec<u8>, CaptureError> {
+pub fn pdf(doc: Arc<Document>, opts: &CaptureOptions<'_>) -> Result<Vec<u8>, CaptureError> {
     let shot = crate::capture::capture(doc, &CaptureOptions { format: ImageFormat::Jpeg, ..opts.clone() })?;
     let ratio = opts.pixel_ratio.clamp(1.0, 3.0);
     let (pw, ph) = (shot.width as f32 / ratio * 0.75, shot.height as f32 / ratio * 0.75);
@@ -573,7 +573,7 @@ mod tests {
         ).expect("layers");
         let mut operations = import.operations;
         operations.push(sheet_model::Operation::PageSetStage { page_id: None, color: Some("#808080".into()) });
-        let doc = Rc::new(doc.apply(&sheet_model::Transaction::new("Create", operations)).expect("design").document);
+        let doc = Arc::new(doc.apply(&sheet_model::Transaction::new("Create", operations)).expect("design").document);
         let images = crate::Images::default();
         let export = svg(doc, &CaptureOptions { root: None, width: 1440.0, pixel_ratio: 1.0, format: ImageFormat::Png, images: &images })
             .expect("SVG");

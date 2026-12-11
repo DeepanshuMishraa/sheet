@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+mod canvas_layout;
 pub mod canvas_tools;
 mod comment_tools;
 mod capture;
@@ -88,7 +89,8 @@ pub fn serve_stdio(db_path: PathBuf, presence: Presence, input: impl std::io::Bu
 /// Starts the server on its own threads; returns the bound address.
 pub fn spawn(addr: &str, db_path: PathBuf, presence: Presence) -> Result<SocketAddr, ServeError> {
     // Open once up front so a bad path fails here, not on the first request.
-    Db::open(&db_path).map_err(ServeError::Db)?;
+    let first = Db::open(&db_path).map_err(ServeError::Db)?;
+    let idle = Arc::new(Mutex::new(vec![first]));
     let server = Server::http(addr).map_err(|e| ServeError::Bind { addr: addr.into(), detail: e.to_string() })?;
     let bound = server.server_addr().to_ip().ok_or_else(|| ServeError::Bind { addr: addr.into(), detail: "not an IP socket".into() })?;
     let shared = Arc::new(Shared::new(db_path, presence));
@@ -98,17 +100,27 @@ pub fn spawn(addr: &str, db_path: PathBuf, presence: Presence) -> Result<SocketA
     for _ in 0..WORKERS {
         let server = server.clone();
         let shared = shared.clone();
+        let idle = idle.clone();
         std::thread::spawn(move || {
-            // One connection per worker: rusqlite connections are not shared across threads.
-            let db = match Db::open(&shared.db_path) {
-                Ok(db) => db,
-                Err(e) => {
-                    eprintln!("[sheet-mcp] worker could not open the database: {e}");
-                    return;
-                }
-            };
+            // Serial requests can reuse one connection, prepared statements and
+            // SQLite page cache even when they land on different workers. Borrow
+            // exclusively and never hold the pool lock across a request or open.
+            const MAX_IDLE: usize = 4;
             for request in server.incoming_requests() {
+                let available = idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                let db = match available.map_or_else(|| Db::open_worker(&shared.db_path), Ok) {
+                    Ok(db) => db,
+                    Err(e) => {
+                        eprintln!("[sheet-mcp] worker could not open the database: {e}");
+                        respond(request, 503, "null".into(), Vec::new());
+                        continue;
+                    }
+                };
                 handle(&shared, &db, bound, request);
+                let mut pool = idle.lock().unwrap_or_else(|e| e.into_inner());
+                if pool.len() < MAX_IDLE {
+                    pool.push(db);
+                }
             }
         });
     }
@@ -195,7 +207,14 @@ fn handle(shared: &Shared, db: &Db, bound: SocketAddr, mut request: Request) {
             }
         }
         (Method::Get, "/mcp") => respond(request, 405, json!({ "error": "This server answers POST /mcp with JSON; it opens no event stream." }).to_string(), Vec::new()),
-        (Method::Delete, "/mcp") => respond(request, 200, "{}".into(), Vec::new()),
+        (Method::Delete, "/mcp") => {
+            if let Some(session) = request.headers().iter().find(|h| h.field.equiv("Mcp-Session-Id")) {
+                let id = session.value.as_str();
+                shared.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+                shared.presence.disconnect(id);
+            }
+            respond(request, 200, "{}".into(), Vec::new());
+        }
         (Method::Get, p) if p.starts_with("/api/asset/") => {
             serve_asset(request, db, &p["/api/asset/".len()..], false);
         }
@@ -261,7 +280,7 @@ fn agent_for(shared: &Shared, session: Option<&str>) -> Agent {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    session.and_then(|s| sessions.get(s).cloned()).unwrap_or(Agent { session: session.unwrap_or("anonymous").to_owned(), kind: AgentKind::Other, name: "Agent".into() })
+    session.and_then(|s| sessions.get(s).cloned()).unwrap_or_else(|| Agent { session: session.unwrap_or("anonymous").to_owned(), kind: AgentKind::Other, name: "Agent".into() })
 }
 
 /// One JSON-RPC message (or batch). Returns the HTTP status, the response (none for
@@ -275,19 +294,25 @@ fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<String>) -> (u16, O
     let mut one = |msg: &Value| -> Option<Value> {
         let id = msg.get("id").cloned();
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
-        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        let params = msg.get("params").unwrap_or(&Value::Null);
         let id = id?;
         Some(match method {
             "initialize" => {
-                let client = params.pointer("/clientInfo/name").and_then(Value::as_str).unwrap_or("agent").to_owned();
+                let client = params.pointer("/clientInfo/name").and_then(Value::as_str).unwrap_or("agent");
                 let sid = sheet_model::new_id("mcp");
-                let kind = AgentKind::from_client(&client);
+                let kind = AgentKind::from_client(client);
                 let mut sessions = match shared.sessions.lock() {
                     Ok(g) => g,
                     Err(p) => p.into_inner(),
                 };
-                let same_kind = sessions.values().filter(|a| a.kind == kind).count();
-                let name = if same_kind == 0 { kind.label().to_owned() } else { format!("{} {}", kind.label(), same_kind + 1) };
+                // A disconnected session can leave a gap in the numbering.
+                let used: std::collections::HashSet<_> = sessions.values().filter(|a| a.kind == kind).map(|a| a.name.as_str()).collect();
+                let mut name = kind.label().to_owned();
+                let mut n = 2;
+                while used.contains(name.as_str()) {
+                    name = format!("{} {n}", kind.label());
+                    n += 1;
+                }
                 sessions.insert(sid.clone(), Agent { session: sid.clone(), kind, name });
                 new_session = Some(sid);
                 let version = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("2025-06-18");
@@ -302,28 +327,37 @@ fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<String>) -> (u16, O
             "tools/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": shared.tools } }),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                let empty = Value::Object(Default::default());
+                let args = params.get("arguments").unwrap_or(&empty);
                 let agent = agent_for(shared, session.as_deref().or(new_session.as_deref()));
                 let ctx = tools::Ctx { db, agent: &agent, presence: &shared.presence };
                 let started = std::time::Instant::now();
-                let result = ctx.call(name, &args);
-                let mut content = match &result {
-                    Ok(v) => match v.get(tools::CONTENT_KEY).and_then(Value::as_array) {
-                        Some(blocks) => blocks.clone(),
-                        None => vec![json!({ "type": "text", "text": v.to_string() })],
+                let result = ctx.call(name, args);
+                let is_error = result.is_err();
+                let text_block = |text: String| {
+                    let mut block = json!({ "type": "text" });
+                    block["text"] = Value::String(text);
+                    block
+                };
+                let mut content = match result {
+                    Ok(mut v) => match v.get_mut(tools::CONTENT_KEY) {
+                        Some(Value::Array(blocks)) => std::mem::take(blocks),
+                        _ => vec![text_block(v.to_string())],
                     },
-                    Err(e) => vec![json!({ "type": "text", "text": e.0 })],
+                    Err(e) => vec![text_block(e.0)],
                 };
                 if let Some(design) = args.get("designId").and_then(Value::as_str)
                     && name != "finishWork"
-                    && let Some(note) = ctx.company(design, name, &tools::touched_nodes(name, &args))
+                    && let Some(note) = ctx.company(design, name, &tools::touched_nodes(name, args))
                 {
-                    content.push(json!({ "type": "text", "text": note }));
+                    content.push(text_block(note));
                 }
                 if started.elapsed().as_millis() > 2_000 {
                     eprintln!("[sheet-mcp] slow tool {name} took {}ms", started.elapsed().as_millis());
                 }
-                json!({ "jsonrpc": "2.0", "id": id, "result": { "content": content, "isError": result.is_err() } })
+                let mut reply = json!({ "jsonrpc": "2.0", "id": id, "result": { "isError": is_error } });
+                reply["result"]["content"] = Value::Array(content);
+                reply
             }
             "resources/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "resources": [] } }),
             "prompts/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "prompts": [] } }),

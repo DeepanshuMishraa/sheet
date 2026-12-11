@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use rune::{Live, TextEdit};
 use crate::motion::Motion;
@@ -60,14 +61,14 @@ pub enum Gesture {
     /// `start` is the box in page points at the press, `origin` its authored left/top when it
     /// is free-positioned, `base` the document the preview is drawn from, and `content_box`
     /// whether its width and height exclude padding and borders at the press.
-    Resizing { id: NodeId, handle: [i8; 2], start: [f32; 4], origin: Option<(f32, f32)>, content_box: bool, base: Rc<Document>, styles: BTreeMap<String, Option<String>> },
+    Resizing { id: NodeId, handle: [i8; 2], start: [f32; 4], origin: Option<(f32, f32)>, content_box: bool, base: Arc<Document>, styles: BTreeMap<String, Option<String>> },
     /// Drawing a rectangle from `start` to `now`, both in page points.
     Drawing { start: [f32; 2], now: [f32; 2] },
     /// A pen press that placed a point; dragging pulls out its handle.
     Pen,
     /// A control (a slider) restyling `id` live from `base`; release saves `styles` once.
-    Styling { id: NodeId, base: Rc<Document>, operations: Vec<Operation> },
-    Variable { name: String, base: Rc<Document>, value: String },
+    Styling { id: NodeId, base: Arc<Document>, operations: Vec<Operation> },
+    Variable { name: String, base: Arc<Document>, value: String },
 }
 
 /// A flow layer's landing place: its new parent and order, and the drop line (page points).
@@ -132,7 +133,7 @@ pub struct PropField {
 
 pub struct Editor {
     pub design: DesignSummary,
-    pub doc: Rc<Document>,
+    pub doc: Arc<Document>,
     pub page: PageId,
     pub styled: Rc<StyledTree>,
     pub layout: Rc<Layout>,
@@ -160,7 +161,7 @@ pub struct Editor {
     pub name_edit: Option<TextEdit>,
     pub status: Option<String>,
     /// Agents working in this design now, from the server's presence.
-    pub agents: Vec<sheet_server::Activity>,
+    pub agents: Vec<sheet_server::presence::Badge>,
     /// The branch being edited, or `None` for Main.
     pub branch: Option<Draft>,
     /// Open branches of this design (active or proposed).
@@ -181,11 +182,11 @@ pub struct Editor {
     /// The last committed layout and the document it was made from. A commit splices one
     /// frame into it only while it is still the layout shown (or the gesture's base), diffing
     /// against that document; a preview's layout never becomes a splice base.
-    laid: Option<(Rc<Document>, Rc<Layout>)>,
+    laid: Option<(Arc<Document>, Rc<Layout>)>,
     /// A frame painted while an image it shows was loading: its arrival repaints the canvas.
     pub paint_awaits: std::cell::Cell<bool>,
     /// The page and component lists of the document they were read from; see [`Editor::lists`].
-    lists: std::cell::RefCell<Option<(std::rc::Weak<Document>, Rc<Lists>)>>,
+    lists: std::cell::RefCell<Option<(std::sync::Weak<Document>, Rc<Lists>)>>,
     pub assets: Vec<AssetItem>,
     /// Lists every design's uploads instead of this design's (Settings → Shared assets).
     pub global_assets: bool,
@@ -300,7 +301,7 @@ pub struct Editor {
     /// The selection's motion playing on the canvas, previewed each frame and never saved.
     pub playing: Option<crate::playback::Playback>,
     pub(crate) prototype: Option<Box<crate::prototype::Prototype>>,
-    pub(crate) motion_frame: Option<(Rc<Document>, Rc<StyledTree>, Rc<Layout>)>,
+    pub(crate) motion_frame: Option<(Arc<Document>, Rc<StyledTree>, Rc<Layout>)>,
     motion_sample: Option<BTreeMap<String, Option<String>>>,
     pub(crate) motion_root: Option<NodeId>,
     pub(crate) motion_gen: u64,
@@ -703,13 +704,14 @@ pub(crate) fn fmt_px(v: f32) -> String {
 }
 
 impl Editor {
-    pub fn open(design: DesignSummary, doc: Document, player: sheet_shaders::Player, images: sheet_render::Images) -> Editor {
+    pub fn open(design: DesignSummary, doc: impl Into<Arc<Document>>, player: sheet_shaders::Player, images: sheet_render::Images) -> Editor {
+        let doc = doc.into();
         let page = None;
         // Read before laying out: an image finishing during layout still counts as news.
         let images_seen = images.generation();
         let ((styled, layout), layout_awaits) = sheet_render::Images::awaiting(|| lay_out(&doc, &page, &images));
         let stage_edit = TextEdit::new(doc.stage_color(&page).unwrap_or(""));
-        let (doc, layout) = (Rc::new(doc), Rc::new(layout));
+        let layout = Rc::new(layout);
         let mut ed = Editor {
             design,
             laid: Some((doc.clone(), layout.clone())),
@@ -923,7 +925,7 @@ impl Editor {
     /// Whether the document differs from the last commit. Unknown (no head read) counts as
     /// changed, so Commit is never wrongly disabled.
     fn sync_dirty(&mut self) {
-        self.dirty = self.head.as_ref().is_none_or(|h| !h.diff(&self.doc).is_empty());
+        self.dirty = self.head.as_ref().is_none_or(|h| h.differs(&self.doc));
     }
 
     /// Commits the current document to what is open (Main or the branch) under the typed
@@ -984,7 +986,7 @@ impl Editor {
                     Some(b) => b.revision = revision,
                     None => self.design.revision = revision,
                 }
-                self.doc = Rc::new(doc);
+                self.doc = doc.into();
                 // The restore replaced the document wholesale; old inverses no longer apply.
                 self.undo.clear();
                 self.redo.clear();
@@ -1233,12 +1235,12 @@ impl Editor {
     pub fn lists(&self) -> Rc<Lists> {
         let mut cached = self.lists.borrow_mut();
         if let Some((doc, lists)) = cached.as_ref()
-            && std::ptr::eq(doc.as_ptr(), Rc::as_ptr(&self.doc))
+            && std::ptr::eq(doc.as_ptr(), Arc::as_ptr(&self.doc))
         {
             return lists.clone();
         }
         let lists = Rc::new(Lists { pages: self.doc.pages(), components: self.doc.components.keys().cloned().collect() });
-        *cached = Some((Rc::downgrade(&self.doc), lists.clone()));
+        *cached = Some((Arc::downgrade(&self.doc), lists.clone()));
         lists
     }
 
@@ -1314,8 +1316,8 @@ impl Editor {
         {
             self.select(None);
         }
-        self.sync_fields();
         self.refresh_rows();
+        self.sync_fields();
     }
 
     /// Rebuilds the cached index and layer rows.
@@ -1753,16 +1755,25 @@ impl Editor {
 
     /// Writes the open design, branch, page and selection for agents' `getSelection`, when
     /// they changed since the last write. A failed write keeps the old one and tries again.
+    /// Another tab may have replaced the shared selection while this one was parked.
+    pub fn reactivated(&mut self) {
+        self.published_focus = None;
+    }
+
     pub fn publish_focus(&mut self, db: &Db) {
+        if self.published_focus.as_ref().is_some_and(|old| {
+            old.design_id == self.design.id && old.page_id == self.page
+                && old.draft_id.as_ref() == self.branch.as_ref().map(|b| &b.id)
+                && old.selection == self.selected.as_slice()
+        }) {
+            return;
+        }
         let focus = sheet_db::EditorFocus {
             design_id: self.design.id.clone(),
             draft_id: self.branch.as_ref().map(|b| b.id.clone()),
             page_id: self.page.clone(),
             selection: self.selected.iter().cloned().collect(),
         };
-        if self.published_focus.as_ref() == Some(&focus) {
-            return;
-        }
         if db.set_editor_focus(&focus).is_ok() {
             self.published_focus = Some(focus);
         }
@@ -1884,8 +1895,7 @@ impl Editor {
         match self.doc.nodes.get(&id) {
             Some(Node::Element(_)) => {
                 // A text-only element edits its text in place, as the text layer does.
-                let index = self.doc.index();
-                if let [only] = index.children(&id)
+                if let [only] = self.index.children(&id)
                     && let Some(Node::Text(t)) = self.doc.nodes.get(only)
                 {
                     self.text_edit = Some(TextEdit::new(t.text.clone()));
@@ -1977,12 +1987,12 @@ impl Editor {
         self.preview_operations(id, base, operations);
     }
 
-    fn preview_operations(&mut self, id: NodeId, base: Rc<Document>, operations: Vec<Operation>) {
+    fn preview_operations(&mut self, id: NodeId, base: Arc<Document>, operations: Vec<Operation>) {
         if operations.is_empty() && self.gesture.is_idle() { return; }
         let tx = Transaction::new("Preview style", operations.clone());
         if let Ok(result) = base.apply(&tx) {
             self.gesture = Gesture::Styling { id: id.clone(), base, operations };
-            self.doc = Rc::new(result.document);
+            self.doc = Arc::new(result.document);
             self.lay_out_live(&id);
         }
     }
@@ -2002,12 +2012,12 @@ impl Editor {
     /// Reads what styles `target`: its matching rules, and the declarations that win at rest.
     fn sync_declared(&mut self, target: &str) {
         let viewport = sheet_render::page_box(&self.doc, &self.page);
-        let mut rules = sheet_css::rules::rules_for(&self.doc, viewport, target);
+        let mut rules = sheet_css::rules::rules_for_indexed(&self.doc, &self.index, viewport, target);
         // Tailwind's preflight resets every element it covers; listing it would bury the rest.
         rules.retain(|r| r.sheet != sheet_model::tailwind::BASE_STYLESHEET);
         let sizes = sheet_render::container_sizes(&self.styled, &self.layout);
-        let mut matched = StyledTree::matched_declarations(
-            &self.doc, &self.page, sheet_css::Env { viewport }, &HashSet::from([target.to_owned()]), &sizes,
+        let mut matched = StyledTree::matched_declarations_indexed(
+            &self.doc, &self.index, &self.page, sheet_css::Env { viewport }, &HashSet::from([target.to_owned()]), &sizes,
         );
         let normal = matched.remove(target).unwrap_or_default();
         // The keyframes the animation plays sit with the rules, so the CSS list shows them.
@@ -2132,7 +2142,7 @@ impl Editor {
             self.stop_motion();
             return true;
         };
-        let doc = Rc::new(result.document);
+        let doc = Arc::new(result.document);
         let root = self.top_root(&self.layout, &id);
         let partial = root.as_deref()
             .filter(|root| *root != id || !styles.contains_key("position"))
@@ -2271,7 +2281,7 @@ impl Editor {
         }
     }
 
-    pub(crate) fn accept_commit(&mut self, db: &Db, revision: i64, document: Document) {
+    pub(crate) fn accept_commit(&mut self, db: &Db, revision: i64, document: Arc<Document>) {
         match &mut self.branch {
             Some(branch) => branch.revision = revision,
             None => self.design.revision = revision,
@@ -2281,8 +2291,8 @@ impl Editor {
         self.remember_comment_positions(db);
     }
 
-    fn accept_document(&mut self, document: Document) {
-        self.doc = Rc::new(document);
+    fn accept_document(&mut self, document: Arc<Document>) {
+        self.doc = document;
         if self.page.as_ref().is_some_and(|id| !self.doc.is_page_node(id)) {
             self.set_play_page(None);
         } else if !self.layout_changed_frame() {
@@ -2316,8 +2326,8 @@ impl Editor {
     /// Takes the stored document when it moved (an agent wrote), keeping selection and camera.
     pub fn reload(&mut self, db: &Db) -> bool {
         let fresh = match &self.branch {
-            Some(b) => db.draft(&self.design.id, &b.id).map(|(d, _, doc)| (d.revision != b.revision).then_some((Some(d), None, doc))),
-            None => db.get(&self.design.id).map(|rec| (rec.summary.revision != self.design.revision).then_some((None, Some(rec.summary), rec.document))),
+            Some(b) => db.current_draft(&self.design.id, &b.id).map(|(d, doc)| (d.revision != b.revision).then_some((Some(d), None, doc))),
+            None => db.current_design(&self.design.id).map(|(s, doc)| (s.revision != self.design.revision).then_some((None, Some(s), doc))),
         };
         match fresh {
             Ok(Some((branch, summary, doc))) => {
@@ -2347,16 +2357,16 @@ impl Editor {
     pub fn switch_branch(&mut self, db: &Db, id: Option<&str>) {
         self.stop_prototype();
         let loaded = match id {
-            Some(id) => db.draft(&self.design.id, id).map(|(d, _, doc)| (Some(d), doc)),
-            None => db.get(&self.design.id).map(|rec| {
-                self.design = rec.summary;
-                (None, rec.document)
+            Some(id) => db.current_draft(&self.design.id, id).map(|(d, doc)| (Some(d), doc)),
+            None => db.current_design(&self.design.id).map(|(summary, doc)| {
+                self.design = summary;
+                (None, doc)
             }),
         };
         match loaded {
             Ok((branch, doc)) => {
                 self.branch = branch;
-                self.doc = Rc::new(doc);
+                self.doc = doc;
                 self.undo.clear();
                 self.redo.clear();
                 self.page = None;
@@ -2696,7 +2706,7 @@ impl Editor {
         let Ok(ops) = self.plan_variable(&base, name, Some(value.clone())) else { return };
         let Ok(result) = base.apply(&Transaction::new("Preview variable", ops)) else { return };
         self.gesture = Gesture::Variable { name: name.to_owned(), base, value };
-        self.doc = Rc::new(result.document);
+        self.doc = Arc::new(result.document);
         let (styled, layout) = lay_out(&self.doc, &self.page, &self.images);
         self.styled = Rc::new(styled);
         self.layout = Rc::new(layout);
@@ -3033,7 +3043,7 @@ impl Editor {
         // box would only move on release.
         let Some(op) = style_operation(base, &id, styles.clone()) else { return };
         if let Ok(result) = base.apply(&Transaction::new("Resize", vec![op])) {
-            self.doc = Rc::new(result.document);
+            self.doc = Arc::new(result.document);
             self.lay_out_live(&id);
         }
     }
@@ -3044,7 +3054,10 @@ impl Editor {
     fn lay_out_live(&mut self, id: &str) {
         let base = self.live_base.get_or_insert_with(|| (self.styled.clone(), self.layout.clone())).clone();
         let root = self.top_root(&base.1, id);
-        let partial = root.as_deref().and_then(|r| sheet_render::relayout_root(&self.doc, &self.page, &self.images, &base.0, &base.1, r));
+        let viewport = sheet_render::page_box(&self.doc, &self.page);
+        let partial = root.as_deref().and_then(|r| sheet_render::relayout_root_indexed(
+            &self.doc, &self.index, &self.page, &self.images, &base.0, &base.1, r, viewport, Default::default(),
+        ));
         match (root, partial) {
             (Some(root), Some((styled, layout))) => {
                 self.styled = Rc::new(styled);
@@ -3053,7 +3066,7 @@ impl Editor {
                 self.live_gen += 1;
             }
             _ => {
-                let (styled, layout) = lay_out(&self.doc, &self.page, &self.images);
+                let (styled, layout) = sheet_render::lay_out_indexed(&self.doc, &self.index, &self.page, viewport, &self.images);
                 self.styled = Rc::new(styled);
                 self.layout = Rc::new(layout);
                 self.canvas_gen += 1;

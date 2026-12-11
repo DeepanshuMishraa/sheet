@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rune::{Drag, Key, KeyEvent, Phase, Tx};
@@ -13,7 +14,7 @@ use sheet_model::{Document, Node, NodeId, PageId};
 use crate::{App, editor::Editor, playback::Playback};
 
 type Frame = (
-    Rc<Document>,
+    Arc<Document>,
     Rc<sheet_css::StyledTree>,
     Rc<sheet_layout::Layout>,
 );
@@ -346,7 +347,7 @@ impl Prototype {
         self.transitions
             .retain(|id, _| declarations.contains_key(id));
         self.declarations = declarations;
-        self.basis = Some((Rc::new(doc), Rc::new(styled), Rc::new(layout)));
+        self.basis = Some((Arc::new(doc), Rc::new(styled), Rc::new(layout)));
         self.revision = ed.revision();
         self.canvas_version = ed.version;
         self.sample(ed, clock);
@@ -403,7 +404,7 @@ impl Prototype {
                 .unwrap_or_else(|| {
                     sheet_render::lay_out_live_in(&next, &ed.page, viewport, &ed.images, state)
                 });
-                render = (Rc::new(next), Rc::new(styled), Rc::new(layout));
+                render = (Arc::new(next), Rc::new(styled), Rc::new(layout));
             }
             self.transitions.retain(|_, track| track.running(clock));
         }

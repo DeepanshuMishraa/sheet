@@ -1,7 +1,7 @@
 //! The MCP tools: the same names, inputs and results as the TS server, over the same SQLite.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use sheet_db::branches::{BranchApply, Draft, Status, resolutions};
@@ -64,52 +64,12 @@ pub fn iso(ms: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z", rem / 3600, rem % 3600 / 60, rem % 60, ms.rem_euclid(1000))
 }
 
-/// A parsed document: the database file, design, branch, and the revision it was read at.
-type CachedDoc = (String, String, Option<String>, i64, Arc<Document>);
-
-/// Documents read recently, newest last. Agents read far more than they write, and a large
-/// design takes milliseconds to parse where its revision reads in microseconds; every write
-/// moves the revision, so a document whose revision still stands is current.
-static DOCS: Mutex<Vec<CachedDoc>> = Mutex::new(Vec::new());
-/// A large design parses to several megabytes; agents work in one or two at a time.
-const DOCS_KEPT: usize = 4;
-
-/// The document and revision a call targets: Main, or the branch `draftId` names. Shared:
-/// a caller that edits it takes its own copy (`Arc::unwrap_or_clone`).
+/// Share the same revision-checked snapshots as the editor and the writer.
 pub(crate) fn load(db: &Db, design: &str, draft: Option<&str>) -> Result<(Arc<Document>, i64), ToolError> {
-    let file = db.file().map(str::to_owned);
-    if let Some(file) = &file {
-        let revision = match draft {
-            None => db.revision(design)?,
-            Some(id) => db.draft_revision(design, id)?,
-        };
-        if let Some(revision) = revision
-            && let Ok(docs) = DOCS.lock()
-            && let Some((.., doc)) = docs.iter().rev().find(|(f, d, b, r, _)| f == file && d == design && b.as_deref() == draft && *r == revision)
-        {
-            return Ok((doc.clone(), revision));
-        }
-    }
-    let (doc, revision) = match draft {
-        None => {
-            let rec = db.get(design)?;
-            (Arc::new(rec.document), rec.summary.revision)
-        }
-        Some(id) => {
-            let (d, _, doc) = db.draft(design, id)?;
-            (Arc::new(doc), d.revision)
-        }
-    };
-    if let Some(file) = file
-        && let Ok(mut docs) = DOCS.lock()
-    {
-        docs.retain(|(f, d, b, ..)| !(*f == file && d == design && b.as_deref() == draft));
-        if docs.len() >= DOCS_KEPT {
-            docs.remove(0);
-        }
-        docs.push((file, design.to_owned(), draft.map(str::to_owned), revision, doc.clone()));
-    }
-    Ok((doc, revision))
+    Ok(match draft {
+        None => db.current_design(design).map(|(s, doc)| (doc, s.revision))?,
+        Some(id) => db.current_draft(design, id).map(|(d, doc)| (doc, d.revision))?,
+    })
 }
 
 /// Applies `tx` to the target at `expected`.
@@ -157,12 +117,12 @@ pub(crate) fn design_images(db: &Db, doc: &Document) -> sheet_render::Images {
 }
 
 /// Renders the capture `args` asks for (rootId, width, pixelRatio).
-fn shoot(db: &Db, doc: Document, args: &Value, format: ImageFormat) -> Result<sheet_render::Captured, ToolError> {
+fn shoot(db: &Db, doc: Arc<Document>, args: &Value, format: ImageFormat) -> Result<sheet_render::Captured, ToolError> {
     let width = args.get("width").and_then(Value::as_f64).unwrap_or(1440.0).clamp(200.0, 3840.0) as f32;
     let pixel_ratio = args.get("pixelRatio").and_then(Value::as_f64).unwrap_or(1.0) as f32;
     let images = design_images(db, &doc);
     let opts = CaptureOptions { root: opt_str(args, "rootId"), width, pixel_ratio, format, images: &images };
-    Ok(sheet_render::capture(std::rc::Rc::new(doc), &opts)?)
+    Ok(sheet_render::capture(doc, &opts)?)
 }
 
 /// Where an icon goes: `parentId`, else the `pageId` root, else Page 1's only top-level frame
@@ -202,16 +162,13 @@ fn version_json(v: &VersionSummary) -> Value {
 
 /// The document cut down to `root` and its descendants, so an agent editing one frame
 /// does not read every other frame. Stylesheets, components and instances stay whole.
-fn subtree(mut doc: Document, root: &str) -> Result<Document, ToolError> {
+fn subtree(db: &Db, doc: &Arc<Document>, root: &str) -> Result<Document, ToolError> {
     if !doc.nodes.contains_key(root) {
         return Err(ToolError(format!("Node \"{root}\" is not in this design; omit rootId to read the whole document, or pass a pageId or frame id from it.")));
     }
-    let index = doc.index();
-    let mut keep: std::collections::HashSet<String> = doc.descendants(&index, root).into_iter().collect();
-    keep.insert(root.to_owned());
-    doc.nodes.retain(|id, _| keep.contains(id));
-    doc.roots = vec![root.to_owned()];
-    Ok(doc)
+    let index = db.document_index(doc);
+    let ids = std::iter::once(root.to_owned()).chain(doc.descendants(&index, root));
+    Ok(doc.project(vec![root.to_owned()], ids))
 }
 
 /// Where `exportDesign` may write: an absolute path in a folder that already exists.
@@ -459,7 +416,7 @@ impl Ctx<'_> {
         match name {
             "listDesigns" => {
                 let now = now_ms();
-                let mut list = db.list(Listing::Active)?;
+                let mut list = db.design_heads(Listing::Active)?;
                 list.sort_by_key(|d| d.created_at);
                 Ok(Value::Array(
                     list.into_iter()
@@ -472,16 +429,22 @@ impl Ctx<'_> {
             }
             "getWebDocument" => {
                 let id = str_arg(args, "designId")?;
-                let rec = db.get(id)?;
-                let (document, revision) = match opt_str(args, "draftId") {
-                    Some(draft) => load(db, id, Some(draft))?,
-                    None => (Arc::new(rec.document), rec.summary.revision),
+                let (name, document, revision) = match opt_str(args, "draftId") {
+                    Some(draft) => {
+                        let name = db.design_name(id)?;
+                        let (d, doc) = db.current_draft(id, draft)?;
+                        (name, doc, d.revision)
+                    }
+                    None => {
+                        let (s, doc) = db.current_design(id)?;
+                        (s.name, doc, s.revision)
+                    }
                 };
                 let document = match opt_str(args, "rootId") {
-                    Some(root) => Arc::new(subtree(Arc::unwrap_or_clone(document), root)?),
+                    Some(root) => Arc::new(subtree(db, &document, root)?),
                     None => document,
                 };
-                Ok(json!({ "status": "ready", "designId": id, "name": rec.summary.name, "revision": revision, "document": &*document }))
+                Ok(json!({ "status": "ready", "designId": id, "name": name, "revision": revision, "document": &*document }))
             }
             "getWebHTML" => {
                 let (document, revision) = load(db, str_arg(args, "designId")?, opt_str(args, "draftId"))?;
@@ -527,7 +490,7 @@ impl Ctx<'_> {
                     "json" => ("application/json", serde_json::to_string_pretty(&*document)?.into_bytes(), None),
                     _ => {
                         let image = if format == "png" { ImageFormat::Png } else { ImageFormat::Jpeg };
-                        let shot = shoot(db, Arc::unwrap_or_clone(document), args, image)?;
+                        let shot = shoot(db, document, args, image)?;
                         (image.mime(), shot.bytes, Some((shot.width, shot.height)))
                     }
                 };
@@ -717,7 +680,7 @@ impl Ctx<'_> {
                 let draft = opt_str(args, "draftId");
                 let (document, revision) = load(db, design, draft)?;
                 let root = opt_str(args, "rootId");
-                let shot = shoot(db, Arc::unwrap_or_clone(document), args, ImageFormat::Png)?;
+                let shot = shoot(db, document, args, ImageFormat::Png)?;
                 let meta = json!({
                     "mimeType": "image/png", "width": shot.width, "height": shot.height, "revision": revision,
                     "target": { "designId": design, "draftId": draft, "rootId": root }, "skippedImages": [],

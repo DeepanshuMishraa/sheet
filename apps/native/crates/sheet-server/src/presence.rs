@@ -73,6 +73,14 @@ pub struct Activity {
     pub working: bool,
 }
 
+/// Only what the editor displays. Updating timestamps and node claims shouldn't
+/// rebuild the UI or copy a potentially long list of selected nodes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Badge {
+    pub agent: Agent,
+    pub tool: String,
+}
+
 /// Transient playback state from the focused editor.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -134,8 +142,28 @@ impl Presence {
         self.with(|map| {
             if let Some(list) = map.get_mut(design) {
                 list.retain(|a| a.agent.session != session);
+                if list.is_empty() { map.remove(design); }
             }
         });
+    }
+
+    pub(crate) fn disconnect(&self, session: &str) {
+        self.with(|map| map.retain(|_, list| {
+            list.retain(|a| a.agent.session != session);
+            !list.is_empty()
+        }));
+    }
+
+    pub fn refresh_badges(&self, design: &str, now: i64, badges: &mut Vec<Badge>) -> bool {
+        self.with(|map| {
+            let active = map.get(design).into_iter().flatten().filter(|a| now - a.at_ms < IDLE_MS);
+            if active.clone().map(|a| (&a.agent, &a.tool)).eq(badges.iter().map(|b| (&b.agent, &b.tool))) {
+                return false;
+            }
+            badges.clear();
+            badges.extend(active.map(|a| Badge { agent: a.agent.clone(), tool: a.tool.clone() }));
+            true
+        })
     }
 
     /// Agents present in `design` now.

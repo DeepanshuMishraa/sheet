@@ -77,6 +77,7 @@ pub struct App {
     /// Where agents reach Sheet, or why the server isn't running here.
     pub server: Result<std::net::SocketAddr, String>,
     last_home_poll: f64,
+    last_revision_poll: Option<(u64, f64)>,
     last_press_haptic: Option<f64>,
     space_held: bool,
     pub screen: Screen,
@@ -175,6 +176,7 @@ impl App {
             presence,
             server,
             last_home_poll: 0.0,
+            last_revision_poll: None,
             last_press_haptic: None,
             space_held: false,
             screen: Screen::Home(home),
@@ -291,6 +293,7 @@ impl App {
         let opened = match background.iter().position(|e| e.design.id == id) {
             Some(k) => {
                 let mut ed = background.remove(k);
+                ed.reactivated();
                 // It missed agents' writes and its shaders while it was behind.
                 ed.reload(db);
                 // The player drew another screen meanwhile: hand it this one's plan again.
@@ -299,10 +302,10 @@ impl App {
                 ed.refresh_comments(db);
                 Ok(ed)
             }
-            None => db.get(id).map(|rec| {
+            None => db.current_design(id).map(|(summary, doc)| {
                 // Images only the closed screen used are dropped once the design is laid out.
                 let (player, imgs) = (player.clone(), images.clone());
-                let mut ed = images.sweep(|| Editor::open(rec.summary, rec.document, player, imgs));
+                let mut ed = images.sweep(|| Editor::open(summary, doc, player, imgs));
                 ed.refresh_branches(db);
                 ed.refresh_comments(db);
                 ed.refresh_versions(db);
@@ -493,15 +496,21 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
         changed |= st.arrived();
     }
-    let App { db, screen, last_home_poll, .. } = s;
+    let App { db, screen, last_home_poll, last_revision_poll, .. } = s;
     let Ok(db) = db else { return false };
     match screen {
         Screen::Editor(e) => {
-            if e.gesture.is_idle()
-                && let Ok(Some(rev)) = match &e.branch { Some(b) => db.draft_revision(&e.design.id, &b.id), None => db.revision(&e.design.id) }
-                && rev != e.revision()
-            {
-                changed |= e.reload(db);
+            // Local commits wake Rune immediately. Keep the timed fallback for
+            // standalone writers, without hitting SQLite on every pointer move.
+            // Do not consume the generation while a live preview is in progress.
+            let generation = db.edit_generation();
+            if e.gesture.is_idle() && last_revision_poll.is_none_or(|(seen, at)| seen != generation || clock - at >= 0.4) {
+                *last_revision_poll = Some((generation, clock));
+                if let Ok(Some(rev)) = match &e.branch { Some(b) => db.draft_revision(&e.design.id, &b.id), None => db.revision(&e.design.id) }
+                    && rev != e.revision()
+                {
+                    changed |= e.reload(db);
+                }
             }
             if e.images_arrived() {
                 e.refresh_awaiting_previews(db);
@@ -532,11 +541,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 }
                 (Some(m), _) => e.status_seen = Some((m.clone(), clock)),
             }
-            let agents = presence.in_design(&e.design.id, now);
-            if agents != e.agents {
-                e.agents = agents;
-                changed = true;
-            }
+            changed |= presence.refresh_badges(&e.design.id, now, &mut e.agents);
         }
         Screen::Home(h) => {
             if due_home {
@@ -1473,7 +1478,17 @@ fn main() {
     let app = menu::install_file_menu(app);
     #[cfg(target_os = "macos")]
     let app = window_haptics::install(app);
-    app.run();
+    // Rune coalesces wakeups. Poll still checks for edits from standalone MCP processes.
+    let handle = app.handle();
+    app.init(move || {
+        let state = App::init();
+        if let Ok(db) = &state.db {
+            let edits = handle.clone();
+            db.on_edit(move || edits.wake());
+        }
+        state.images.on_ready(move || handle.wake());
+        state
+    }).run();
 }
 
 /// Remembers where each open design's camera was, so the next launch reopens there.
