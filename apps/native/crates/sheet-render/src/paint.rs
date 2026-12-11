@@ -567,7 +567,8 @@ impl Paint<'_> {
         let s = &node.style;
         !b.anonymous && !matches!(b.content, Content::Text(_))
             && (s.overflow_x != sheet_css::style::Overflow::Visible || s.overflow_y != sheet_css::style::Overflow::Visible)
-            && s.transforms.is_empty() && s.shadows.is_empty() && s.filter_blur == 0.0 && s.backdrop_blur == 0.0
+            && s.transforms.is_empty() && s.shadows.is_empty() && s.drop_shadows.is_empty()
+            && s.filter_blur == 0.0 && s.backdrop_blur == 0.0
             && node.node_id().and_then(|id| self.doc.nodes.get(id)).and_then(sheet_model::frames::DeviceFrame::of).is_none()
     }
 
@@ -589,6 +590,33 @@ impl Paint<'_> {
         let clips = s.overflow_x != sheet_css::style::Overflow::Visible
             || s.overflow_y != sheet_css::style::Overflow::Visible;
         let [x, y, w, h] = b.rect;
+        // Layout has already resolved inline formatting. A plain paragraph needs one
+        // Rune text element after its anonymous run has been positioned.
+        if b.anonymous && s.text_shadows.is_empty() && let Content::Text(run) = &b.content {
+            return Some(text_el(run, w, h, None).absolute(x - parent[0], y - parent[1]));
+        }
+        let media = if b.anonymous { None } else { node.node_id().and_then(|id| self.media.frame(id)) };
+        if let [only] = b.children.as_slice()
+            && !b.anonymous && matches!(b.content, Content::Box)
+            && let child = &self.layout.boxes[*only]
+            && child.anonymous && child.styled == b.styled
+            && let Content::Text(run) = &child.content
+            && let Some(id) = node.node_id()
+            && media.is_none() && !clips && s.visible && s.opacity == 1.0
+            && !s.background_color.is_visible() && s.background_images.is_empty()
+            && s.transforms.is_empty() && s.shadows.is_empty() && s.drop_shadows.is_empty() && s.text_shadows.is_empty()
+            && s.brightness == 1.0 && s.filter_blur == 0.0 && s.backdrop_blur == 0.0
+            && [s.border.top, s.border.right, s.border.bottom, s.border.left].iter().all(|side| side.used_width() == 0.0)
+            && self.doc.nodes.get(id).and_then(sheet_model::frames::DeviceFrame::of).is_none()
+        {
+            let [tx, ty, tw, th] = child.rect;
+            let text = text_el(run, tw, th, None).key(id.to_owned()).absolute(tx - parent[0], ty - parent[1]);
+            let text = wrap(id, [x - parent[0], y - parent[1], w, h], false, text);
+            return Some(match live(id) {
+                Some(wrapper) => wrapper.child(text),
+                None => text,
+            });
+        }
         let mut e = el().absolute(x - parent[0], y - parent[1]).size(w.max(0.0), h.max(0.0));
         if !b.anonymous
             && let Some(id) = node.node_id()
@@ -653,10 +681,7 @@ impl Paint<'_> {
                 }
             }
         }
-        if !b.anonymous
-            && let Some(id) = node.node_id()
-            && let Some(px) = self.media.frame(id)
-        {
+        if let Some(px) = media {
             e = e.child(el().absolute(0.0, 0.0).size(w, h).clip_corners(corners(s, w, h)).child(el().size(w, h).pixels_fit(&px, rune::SurfaceFit::Fill)));
         }
         match &b.content {
