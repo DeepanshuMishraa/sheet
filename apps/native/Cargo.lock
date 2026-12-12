@@ -3961,6 +3961,7 @@ dependencies = [
 name = "sheet-db"
 version = "1.2.0"
 dependencies = [
+ "base64",
  "rusqlite",
  "serde",
  "serde_json",

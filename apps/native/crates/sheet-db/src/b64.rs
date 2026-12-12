@@ -1,29 +1,26 @@
 //! Base64 for asset bodies (stored without a `data:` prefix) and data URLs.
 
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+
 pub fn encode(bytes: &[u8]) -> String {
-    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let n = chunk.iter().enumerate().fold(0u32, |acc, (i, b)| acc | u32::from(*b) << (16 - 8 * i));
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(ABC[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
+    STANDARD.encode(bytes)
 }
 
 /// URL-safe, without padding (base64url), as handoff tokens use.
 pub fn encode_url(bytes: &[u8]) -> String {
-    encode(bytes).trim_end_matches('=').replace('+', "-").replace('/', "_")
+    URL_SAFE_NO_PAD.encode(bytes)
 }
 
 /// Standard or URL-safe alphabet; whitespace and padding are skipped.
 pub fn decode(s: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    // Large embedded images normally use standard padded base64. Keep accepting
+    // the mixed alphabets, optional padding and whitespace of older documents.
+    let mut out = Vec::new();
+    if STANDARD.decode_vec(s, &mut out).is_ok() {
+        return Some(out);
+    }
+    out.clear();
     let mut buf = 0u32;
     let mut bits = 0;
     for c in s.bytes() {
@@ -44,4 +41,17 @@ pub fn decode(s: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[test]
+fn assets_and_handoff_tokens_keep_their_alphabets() {
+    for len in 0..=256 {
+        let data: Vec<_> = (0..len).map(|n| n as u8).collect();
+        assert_eq!(decode(&encode(&data)).as_deref(), Some(data.as_slice()));
+        assert_eq!(decode(&encode_url(&data)).as_deref(), Some(data.as_slice()));
+    }
+    assert_eq!(encode(&[251, 255]), "+/8=");
+    assert_eq!(encode_url(&[251, 255]), "-_8");
+    assert_eq!(decode(" +\r\n_8= "), Some(vec![251, 255]));
+    assert_eq!(decode("AA#A"), None);
 }
