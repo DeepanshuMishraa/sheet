@@ -54,6 +54,7 @@ The two timers start together. These intervals exclude display presentation.
 | `editing` | Change pan and zoom, hit-test and select, enter text editing, replace the text buffer, commit, undo, redo. The buffer replacement excludes keyboard and IME latency. |
 | `library` | Refresh 100 designs of 968 nodes each, then open the command palette. The catalog is seeded after application startup. This measures warm navigation, excluding import and cold thumbnail creation. |
 | `shader_frames` | Submit a 640 × 360 mesh gradient and, separately, the entire gallery at 104 × 78 points and 2×. Timings include synchronous readback and alpha conversion. Frame hashes are compared between builds outside the timed interval. |
+| `switches` | Run PR #6's `bench_switches` in ten fresh processes on a synthetic 1,005-page design. The first six pages each contain three catalog frames and a different component instance. The remaining 999 pages are empty. Time both passes through the first six pages and the last page, plus six component clicks. This fixture has no imported assets. The older test records times to 0.1 ms. |
 | `thumbnails` | Launch ten fresh tooling processes, each with a copy of a catalog containing twelve different 2,048 × 1,536 embedded PNGs and no saved tiles. Time startup through writing a settled Home screenshot. Check that the twelve thumbnail hashes match across runs and builds. This includes PNG encoding and waiting for all tiles. A live window shows the grid before those tiles are ready. |
 | `motion` | Replay wheel and magnify events through the tooling executable at 2×. Discard 48 warmup frames and take 120 frames each of pan and zoom. The trace must show camera movement for both gestures. The reported Rune CPU timings include offscreen render preparation and submission. The clock advances at a virtual 60 Hz. |
 
@@ -67,7 +68,7 @@ contents and revisions, and rejects unexpected errors. The HTTP workloads warm
 up for eight cycles. The reported process CPU is user plus system time in seconds.
 Peak RSS is the process high-water mark in MiB. Both include setup and warmups,
 exclude the Python load generator, and do not account for all GPU allocations.
-For motion and thumbnails, CPU covers the seed server and all tooling processes.
+For motion, switches and thumbnails, CPU covers the seed server and all test or tooling processes.
 RSS is the largest individual peak.
 
 | Case | Measured work per round |

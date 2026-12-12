@@ -278,6 +278,62 @@ def thumbnails(binary, data, env, cycles):
                 out.writerow((i, round(elapsed * 1e6), hashlib.sha256(b"".join(sorted(hashes))).hexdigest()))
 
 
+def seed_switches(tool, html):
+    """Feed the original bench_switches test a public, deterministic stress fixture."""
+    design = tool(0, "createDesign", name="Switches")[1]["id"]
+    pages = [None]
+    for i in range(6):
+        if i:
+            page = tool(0, "createPage", designId=design, name=f"Page {i+1}")[1]["pageId"]
+            pages.append(page)
+        seed = tool(0, "writeHtml", designId=design, html=html, pageId=pages[i])[1]
+
+    def element(key, order, attributes, styles):
+        return dict(kind="element", id=key, parentId=None, order=order, tag="div",
+                    namespace="html", attributes=attributes, styles=styles)
+
+    ops = []
+    for i, page in enumerate(pages):
+        key = f"component_{i}"
+        root = element(f"master_{i}", 0, {}, dict(width="64px", height="40px", background="#7238e8"))
+        component = dict(id=key, name=f"Badge{i}", templateRootIds=[root["id"]])
+        ops.append(dict(type="component.define", component=component, template=[root]))
+        ops.append(dict(type="instance.create", componentId=key, parentId=page, order=10))
+    for i in range(7, 1006):
+        page = element(f"page_{i}", 100 + i, {"data-sheet-page": f"Page {i}"},
+                       dict(position="relative", width="1440px", height="900px", overflow="hidden"))
+        ops.append(dict(type="node.insert", node=page))
+    tx = dict(id="switch-catalog", label="Pages and badges", operations=ops)
+    _, result = tool(0, "applyWebTransaction", designId=design, expectedRevision=seed["revision"], transaction=tx)
+    assert result["applied"]
+    _, doc = tool(0, "getWebDocument", designId=design)
+    nodes = doc["document"]["nodes"]
+    instances = doc["document"]["instances"]
+    assert len(instances) == 6
+    assert {nodes[x["rootId"]].get("parentId") for x in instances.values()} == set(pages)
+    assert sum("data-sheet-page" in node.get("attributes", {}) for node in nodes.values()) == 1004
+    print(f'{len(nodes)} nodes, 1005 pages, six components', file=sys.stderr)
+    return design
+
+
+def switches(binary, data, env, design, cycles):
+    out = csv.writer(sys.stdout)
+    out.writerow(("sample", "gesture", "frame_us"))
+    for i in range(cycles):
+        result = subprocess.run([binary, "editor_view::tests::bench_switches", "--ignored", "--exact", "--nocapture"],
+                                capture_output=True, text=True, timeout=90, check=True,
+                                env=dict(env, SHEET_BENCH_DIR=data, SHEET_BENCH_DESIGN=design))
+        assert "1 passed; 0 failed" in result.stdout
+        steps = re.findall(r"^([^\t\n]+)\t(\d+\.\d+) ms$", result.stderr, re.M)
+        assert len(steps) == 26 and ("page 1005" in dict(steps)), result.stderr[-1200:]
+        for label, ms in steps:
+            if label.startswith("page "):
+                label = "last page" if label.startswith("page 1005") else "page switch"
+            elif label.startswith("component "):
+                label = "component"
+            out.writerow((i, label, round(float(ms) * 1000)))
+
+
 def run(port, args, editor):
     frames, cycles, rate = args.frames, args.cycles, args.rate
 
@@ -314,7 +370,7 @@ def run(port, args, editor):
         finally:
             conn.close()
 
-    count = 1 if args.sessions or args.motion or args.thumbnails else 8
+    count = 1 if args.sessions or args.motion or args.thumbnails or args.switches else 8
     sessions = [rpc("initialize", {"clientInfo": {"name": f"Agent {i}"}}) for i in range(count)]
     assert all(sessions) and len(set(sessions)) == count
 
@@ -331,6 +387,8 @@ def run(port, args, editor):
         for card in range(24):
             html += f"<article><h2>Item {frame}-{card}</h2><p>In stock · {card} units</p></article>"
         html += "</main>"
+    if args.switches:
+        return seed_switches(tool, html)
     if args.sessions:
         return session_churn(rpc, tool, sessions[0], html, cycles)
     design = tool(0, "createDesign", name="Catalog")[1]["id"]
@@ -419,6 +477,7 @@ def main():
     parser.add_argument("--cycles", type=int)
     parser.add_argument("--rate", type=int, default=160)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--switches", metavar="SHEET_TEST", help="time page and component switches on a large catalog")
     mode.add_argument("--thumbnails", metavar="SHEET_TOOLING", help="time isolated cold library snapshots")
     mode.add_argument("--sessions", action="store_true", help="open, use and close 16 sessions per wave on four designs")
     mode.add_argument("--motion", metavar="SHEET_TOOLING", help="replay wheel and magnification events in a tooling build")
@@ -431,8 +490,8 @@ def main():
     if not __debug__:
         parser.error("Run Python without -O to enable response validation")
     if args.cycles is None:
-        args.cycles = 10 if args.thumbnails else 200
-    if (args.sessions or args.motion or args.thumbnails) and (args.burst or args.editor_trace):
+        args.cycles = 10 if args.thumbnails or args.switches else 200
+    if (args.sessions or args.motion or args.thumbnails or args.switches) and (args.burst or args.editor_trace):
         parser.error("session and tooling workloads run on their own")
     if args.screenshots and args.frames < 8:
         parser.error("--screenshots needs at least eight frames")
@@ -467,11 +526,15 @@ def main():
             motion(args.motion, data, env, design)
         if args.thumbnails:
             thumbnails(args.thumbnails, data, env, args.cycles)
+        if args.switches:
+            switches(args.switches, data, env, design, args.cycles)
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     mib = usage.ru_maxrss / (1024 ** 2 if sys.platform == "darwin" else 1024)
     target = "editor + server" if args.editor_trace else "server"
     if args.motion or args.thumbnails:
         target = "seed server + tooling"
+    if args.switches:
+        target = "seed server + editor tests"
     print(f"{target} CPU {usage.ru_utime + usage.ru_stime:.3f} s, peak RSS {mib:.1f} MiB", file=sys.stderr)
 
 

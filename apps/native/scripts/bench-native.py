@@ -17,6 +17,7 @@ ACTIONS = ("editor_latency", "editing", "library", "shader_frames")
 LOAD = {
     "motion": [],
     "thumbnails": [],
+    "switches": ["--frames", "3"],
     "server": [],
     "editor": [],
     "burst": ["--burst"],
@@ -66,6 +67,8 @@ def run(build, output, case):
         command = [sys.executable, str(Path(__file__).with_name("mcp-load.py")), str(build / "sheet-mcp"), *LOAD[case]]
         if case in ("motion", "thumbnails"):
             command.extend(["--" + case, str(build / "sheet-tooling")])
+        if case == "switches":
+            command.extend(["--switches", str(build / "sheet-test")])
         if case in EDITOR:
             command[2] = str(build / "sheet-test")
             command.extend(["--editor-trace", str(frames)])
@@ -110,7 +113,7 @@ def collect(folder, case):
         yield ("peak RSS", "MiB", 1, float(rss), "", "")
         with (folder / (case + ".csv")).open() as data:
             for r in csv.DictReader(data):
-                if case == "motion":
+                if case in ("motion", "switches"):
                     times[r["gesture"]].append(int(r["frame_us"]))
                 elif case == "thumbnails":
                     times["cold snapshot"].append(int(r["snapshot_us"]))
