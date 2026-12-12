@@ -309,7 +309,18 @@ fn draw_pixels(gpu: &Gpu, width: u32, height: u32, rt: &mut Runtime<Scene>) -> V
 /// A drawn thumbnail as PNG bytes, to keep between launches.
 pub fn encode_png(pixels: &rune::Pixels) -> Result<Vec<u8>, CaptureError> {
     let (w, h, rgba) = pixels.to_rgba().ok_or_else(|| CaptureError::Encode("the image holds no pixels".into()))?;
-    encode(&rgba, w, h, ImageFormat::Png)
+    // Persisted thumbnails favor compact files over one-off encoding speed.
+    png_bytes(&rgba, w, h, image::codecs::png::FilterType::Adaptive)
+}
+
+fn png_bytes(rgba: &[u8], w: u32, h: u32, filter: image::codecs::png::FilterType) -> Result<Vec<u8>, CaptureError> {
+    use image::ImageEncoder;
+    use image::codecs::png::{CompressionType, PngEncoder};
+    let mut out = Vec::new();
+    PngEncoder::new_with_quality(&mut out, CompressionType::Fast, filter)
+        .write_image(rgba, w, h, image::ExtendedColorType::Rgba8)
+        .map_err(|e| CaptureError::Encode(e.to_string()))?;
+    Ok(out)
 }
 
 /// PNG bytes from [`encode_png`] as pixels again.
@@ -323,7 +334,9 @@ pub(crate) fn encode(rgba: &[u8], w: u32, h: u32, format: ImageFormat) -> Result
     let mut out = Vec::new();
     let err = |e: image::ImageError| CaptureError::Encode(e.to_string());
     match format {
-        ImageFormat::Png => image::codecs::png::PngEncoder::new(&mut out).write_image(rgba, w, h, image::ExtendedColorType::Rgba8).map_err(err)?,
+        // A fixed Paeth predictor avoids trying every filter for every scanline
+        // of a live screenshot. It changes compression only, including for alpha.
+        ImageFormat::Png => return png_bytes(rgba, w, h, image::codecs::png::FilterType::Paeth),
         ImageFormat::Jpeg => {
             // JPG has no alpha: flatten over white, as a browser export does.
             let rgb: Vec<u8> = rgba

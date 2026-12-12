@@ -55,6 +55,19 @@ fn capture_or_skip(doc: Document, o: &CaptureOptions<'_>) -> Option<Captured> {
 }
 
 #[test]
+fn capture_and_cache_pngs_preserve_all_four_channels() {
+    let raw: Vec<u8> = (0..4 * 127 * 9).map(|i| (i * 31 + i / 7) as u8).collect();
+    let pixels = rune::Pixels::from_rgba(127, 9, raw.clone());
+    let live = capture::encode(&raw, 127, 9, ImageFormat::Png).expect("live PNG");
+    let saved = capture::encode_png(&pixels).expect("thumbnail PNG");
+    for png in [live, saved] {
+        let image = image::load_from_memory(&png).expect("decode").into_rgba8();
+        assert_eq!(image.dimensions(), (127, 9));
+        assert_eq!(image.into_raw(), raw);
+    }
+}
+
+#[test]
 fn page_one_crops_to_its_content() {
     let Some(c) = capture_or_skip(doc(), &opts(None, 1.0)) else { return };
     assert_eq!((c.width, c.height), (200, 120));
