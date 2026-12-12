@@ -384,6 +384,12 @@ impl App {
         } else {
             self.background.iter().position(|e| e.design.id == id).map(|k| self.background.remove(k))
         };
+        if closed.is_some() && let Ok(db) = &self.db {
+            db.release_snapshots(id);
+        }
+        if self.tab_order.is_empty() && matches!(self.screen, Screen::Home(_)) {
+            self.images.release_originals();
+        }
         if let (Some(ed), Ok(db)) = (closed, &self.db)
             && ed.created_here
             && ed.doc.nodes.is_empty()
@@ -1515,6 +1521,29 @@ fn save_cameras_on_quit(app: &mut App, _: &mut Tx) {
     for ed in background.iter_mut() {
         ed.save_cameras(db);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn closing_a_tab_releases_snapshots_and_the_last_one_retires_image_loads() {
+    let mut app = App::init_at(":memory:".into(), true);
+    let db = app.db.as_ref().expect("db");
+    let a = db.create("One").expect("one").id;
+    let b = db.create("Two").expect("two").id;
+    app.open(&a);
+    app.open(&b);
+    let held_by_reader = app.db.as_ref().expect("db").snapshot_at(&a, None, 0).expect("shared");
+    app.images.get("asset:absent");
+    assert!(!app.images.is_empty());
+    app.close_tab(&a);
+    assert!(app.db.as_ref().expect("db").snapshot_at(&a, None, 0).is_none());
+    assert_eq!(held_by_reader.name, "One");
+    assert!(!app.images.is_empty(), "keep the active tab's images");
+    app.close_tab(&b);
+    assert!(app.images.is_empty());
+    assert!(app.db.as_ref().expect("db").snapshot_at(&b, None, 0).is_none());
+    app.open(&a);
+    assert_eq!(app.editor().expect("reopen").design.id, a);
 }
 
 #[cfg(test)]

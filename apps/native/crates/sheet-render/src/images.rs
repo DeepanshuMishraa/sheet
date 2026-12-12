@@ -351,6 +351,19 @@ impl Images {
         }
     }
 
+    /// The last editor closed. Retire full-size originals and pending loads.
+    /// A thumbnail waiting on one of those loads will observe the generation
+    /// change and ask again. Token checks discard a late decoder's result.
+    pub fn release_originals(&self) {
+        let Ok(mut slots) = self.slots.lock() else { return };
+        if !slots.is_empty() {
+            let retired = std::mem::take(&mut *slots);
+            self.generation.fetch_add(1, Ordering::Relaxed);
+            drop(slots);
+            drop(retired);
+        }
+    }
+
     /// Forgets `src` and its previews so the next use loads it again (an asset replaced or deleted).
     pub fn forget(&self, src: &str) {
         let src = src.trim();

@@ -110,6 +110,20 @@ impl Shared {
 }
 
 impl Db {
+    /// Drop the library's reference to this design and its drafts when its
+    /// tab closes. Active readers keep their own immutable snapshots.
+    pub fn release_snapshots(&self, design: &str) {
+        let mut recent = self.shared.recent.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = Vec::new();
+        for index in (0..recent.len()).rev() {
+            if recent[index].design == design {
+                retired.push(recent.remove(index));
+            }
+        }
+        drop(recent);
+        drop(retired);
+    }
+
     /// A previously read revision, if it is still resident. This is only an
     /// identity hint for derived data. It says nothing about the current revision.
     pub fn snapshot_at(&self, design: &str, draft: Option<&str>, revision: i64) -> Option<Arc<Document>> {

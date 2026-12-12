@@ -474,6 +474,7 @@ impl Db {
             Some(None) => Err(DbError::NotArchived { design: id.into() }),
             Some(Some(_)) => {
                 self.conn.execute("DELETE FROM design WHERE id = ?1 AND user_id = ?2", params![id, LOCAL_USER]).map_err(sql("delete design"))?;
+                self.release_snapshots(id);
                 self.signal_if_committed();
                 Ok(())
             }
