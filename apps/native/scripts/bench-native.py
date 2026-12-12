@@ -28,9 +28,10 @@ LOAD = {
     "sessions": ["--sessions", "--frames", "8", "--cycles", "100"],
     "screenshots": ["--screenshots", "--frames", "8", "--cycles", "72"],
     "sustained": ["--cycles", "2400"],
+    "double_rate": ["--cycles", "400", "--rate", "320"],
     "idle": ["--sessions", "--frames", "8", "--cycles", "100"],
 }
-EDITOR = ("editor", "burst", "sustained", "editor_writers")
+EDITOR = ("editor", "burst", "sustained", "editor_writers", "double_rate")
 
 
 def sample_residency(driver, log, path):
@@ -146,7 +147,8 @@ def collect(folder, case, pooled):
                     times[r["lane"] + " " + r["tool"]].append(us)
                     times["client start lag"].append(int(r["send_lag_us"]))
         if case in EDITOR:
-            warmup = 120 if case == "editor_writers" else 24  # Eight cycles at 32 or 160 calls/s.
+            # Eight warmup cycles of eight calls at 32, 160 or 320 calls per second.
+            warmup = {"editor_writers": 120, "double_rate": 12}.get(case, 24)
             with (folder / (case + "-frames.csv")).open() as data:
                 for r in csv.DictReader(data):
                     if int(r["tick"]) >= warmup:
@@ -181,7 +183,7 @@ def main():
     args = parser.parse_args()
     if not __debug__:
         parser.error("Run Python without -O to enable the benchmark assertions")
-    loads = (k for k in LOAD if k not in ("sustained", "idle", "open_tile", "serial") and (k not in ("motion", "thumbnails") or args.motion))
+    loads = (k for k in LOAD if k not in ("sustained", "double_rate", "idle", "open_tile", "serial") and (k not in ("motion", "thumbnails") or args.motion))
     cases = args.only or (*ACTIONS, "play", *loads)
     if args.rounds < 1:
         parser.error("rounds must be positive")

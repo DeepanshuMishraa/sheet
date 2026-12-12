@@ -32,6 +32,7 @@ agents disconnect. Both cases need `ps` on the host. Omit `open_tile` if you bui
 
 ```sh
 python3 scripts/bench-native.py "$out/base" "$out/head" "$out/sustained" --only sustained
+python3 scripts/bench-native.py "$out/base" "$out/head" "$out/double" --only double_rate
 python3 scripts/bench-native.py "$out/base" "$out/head" "$out/extra" --only open_tile serial idle
 ```
 
@@ -106,6 +107,7 @@ RSS is the largest individual peak.
 | `serial` | Repeat the same eight sessions and 1,600 calls as `server`, issuing the next request only after checking the previous response. This isolates each tool from overlapping work and the arrival schedule. |
 | `editor` | Same traffic with an open editor in the server process. Each tick polls for edits, pans, zooms, changes selection every 30 ticks and advances a Rune frame. The observed revision must never go backwards and must catch up after the last edit. |
 | `burst` | Same editor and request rate with eight clients scheduled together every 50 ms. |
+| `double_rate` | Keep the same eight sessions, 2,904 nodes and 600 scheduled editor frames as `editor`. Double the rate to 320 calls per second for 10 seconds, including 40 ordered edits per second. The eight warmup cycles occupy 12 earlier ticks. |
 | `sustained` | Two minutes of staggered editor traffic, 19,200 calls and 7,200 scheduled frames. An external sampler records the editor process's resident memory about once per second. The four RSS values per run are medians of 15-second windows, measured from load driver launch. |
 | `writers` | 100 synchronized batches of eight writers editing separate text nodes from the same revision. Each writer retries its own transaction on a stale revision. Verify all eight commits, idempotent replay, and final text after every batch. |
 | `editor_writers` | Eight writers race on the open editor's design every 250 ms. Measure 40 batches, 320 committed edits and 600 editor frames after eight warmups. Use the same correctness checks as `writers`. Completion times start at the scheduled batch time so retries and backlog count. |
