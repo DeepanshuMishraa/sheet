@@ -959,7 +959,7 @@ fn component(t: &Theme, ed: &Editor, id: &str) -> Option<El> {
     if is_root {
         actions = actions.child(icon_button(t, "instance/delete", "trash", "Delete instance").on_press(|s: &mut App| s.with_editor(|e, db| e.delete_selected(db))));
     }
-    actions = actions.child(icon_button(t, "instance/detach", "link", "Detach: turn this instance into ordinary layers you can move and restyle freely").on_press(|s: &mut App| s.with_editor(|e, db| e.detach_instance(db))));
+    actions = actions.child(icon_button(t, "instance/detach", "instance-detach", "Detach: turn this instance into ordinary layers you can move and restyle freely").on_press(|s: &mut App| s.with_editor(|e, db| e.detach_instance(db))));
     let note = if overridden {
         "This layer overrides the component."
     } else if is_root {
@@ -1177,7 +1177,7 @@ fn constraint_picker(t: &Theme, axis: crate::constraints::Axis, pin: crate::cons
 fn checkbox(t: &Theme, key: &str, text: &str, on: bool, set: impl Fn(&mut App, bool) + 'static) -> El {
     row().w_full().h(26.0).gap(8.0).items_center()
         .child(label(text.to_owned(), ty::SM, t.ink).grow(1.0).min_w(0.0))
-        .child(crate::widgets::switch(t, key, on, move |s, on, _| set(s, on)))
+        .child(crate::widgets::switch(t, key, text, on, move |s, on, _| set(s, on)))
 }
 
 /// Flexbox as auto layout: direction, wrapping, the nine alignment spots, gap and padding.
@@ -1195,7 +1195,7 @@ fn auto_layout(t: &Theme, ed: &Editor) -> El {
     let direction = row().gap(2.0).padding(2.0).radius(8.0).fill(t.well)
         .child(glyph(t, "flex/col".into(), "arrow-down", column, "Vertical").on_press(dir("column")))
         .child(glyph(t, "flex/row".into(), "arrow-right", !column, "Horizontal").on_press(dir("row")))
-        .child(glyph(t, "flex/wrap".into(), "redo", wrap, "Wrap").on_press(move |s: &mut App| {
+        .child(glyph(t, "flex/wrap".into(), "corner-down-left", wrap, "Wrap").on_press(move |s: &mut App| {
             s.with_editor(|e, db| e.set_style(db, "flex-wrap", if wrap { None } else { Some("wrap".into()) }));
         }));
     // Main axis is `justify-content`, cross axis `align-items`; the grid is drawn x by y.

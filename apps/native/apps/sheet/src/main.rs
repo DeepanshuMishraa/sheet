@@ -605,7 +605,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         root = root.child(palette::view(&s.theme(cx), p));
     }
     if let Some(st) = &s.settings {
-        root = root.child(settings::view(&s.theme(cx), s, st));
+        root = root.child(settings::view(&s.theme(cx), s, st, cx.window_size()));
     }
     if let Some(picker) = &s.paint_picker {
         root = root.child(inspector::paint_picker(&s.theme(cx), picker));

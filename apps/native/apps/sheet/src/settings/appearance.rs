@@ -1,0 +1,171 @@
+//! Appearance controls. The welcome flow and Settings use the same live editor previews.
+
+use rune::{Color, El, Key, KeyEvent, Shadow, Tx, col, el, row};
+
+use super::{LIQUID_GLASS_SETTING, Prefs, UI_SCALE, chrome_extension, rule, setting, ui_scale};
+use crate::icons::icon;
+use crate::theme::{Accent, Theme, mo, ty};
+use crate::widgets::{Felt, Slide, label, slider_track, switch};
+use crate::{App, ThemeChoice};
+
+/// A cropped editor, including the actual selection color for this accent and theme.
+/// Drawing both halves from the same coordinates keeps the System preview seamless.
+fn miniature(t: Theme, width: f32, offset: f32) -> El {
+    let k = width / 160.0;
+    let rect = |x: f32, y: f32, w: f32, h: f32, r: f32, fill: Color| {
+        el().absolute(x * k, y * k).size(w * k, h * k).radius(r * k).fill(fill)
+    };
+    let paper = if t.dark { t.surface_2.mix(Color::WHITE, 0.06) } else { t.surface };
+    let canvas = if t.dark { t.surface } else { t.canvas };
+    let muted = t.ink.alpha(if t.dark { 0.32 } else { 0.20 });
+    let shadow = Shadow { x: 0.0, y: 2.0, blur: 5.0, spread: 0.0, color: t.shadow, inset: false };
+    let mut scene = el().absolute(offset, 0.0).size(width, 88.0 * k).fill(canvas)
+        .child(rect(12.0, 12.0, 136.0, 84.0, 8.0, paper).box_shadow(shadow).border(0.8, t.edge))
+        .children([20.0, 26.0, 32.0].map(|x| rect(x, 19.0, 3.5, 3.5, 2.0, muted)))
+        .child(rect(43.0, 19.0, 28.0, 3.0, 1.5, muted))
+        .child(rect(133.0, 18.0, 8.0, 5.0, 2.0, t.selection))
+        .child(rect(13.0, 28.0, 134.0, 1.0, 0.0, t.edge))
+        .child(rect(49.0, 29.0, 98.0, 60.0, 0.0, canvas))
+        .child(rect(17.0, 34.0, 27.0, 8.0, 2.0, t.selection.alpha(0.14)));
+    for (i, len) in [13.0, 10.0, 15.0, 8.0].into_iter().enumerate() {
+        let ink = if i == 0 { t.selection } else { muted };
+        let y = 36.0 + i as f32 * 11.0;
+        scene = scene.child(rect(20.0, y, 4.0, 4.0, 1.0, ink)).child(rect(27.0, y + 1.0, len, 2.0, 1.0, ink));
+    }
+    scene = scene.child(rect(76.0, 40.0, 40.0, 24.0, 1.0, t.selection.alpha(0.12)).border(1.0, t.selection));
+    for (x, y) in [(74.0, 38.0), (113.0, 38.0), (74.0, 61.0), (113.0, 61.0)] {
+        scene = scene.child(rect(x, y, 5.0, 5.0, 1.0, paper).border(1.0, t.selection));
+    }
+    scene.child(icon("pointer", 14.0 * k, t.ink).absolute(104.0 * k, 52.0 * k))
+        .child(rect(76.0, 73.0, 44.0, 12.0, 6.0, paper).box_shadow(shadow))
+        .children([81.0, 91.0, 101.0, 111.0].map(|x| rect(x, 77.0, 4.0, 4.0, 1.5, if x == 81.0 { t.selection } else { muted })))
+}
+
+pub(crate) fn theme_choices(t: &Theme, prefs: &Prefs, key: &str, width: f32) -> El {
+    let w = ((width - 24.0) / 3.0 - 8.0).floor();
+    let h = w * 0.55;
+    let mut choices = row().role("radiogroup").label("Appearance").w(width).justify_between();
+    for (choice, name) in [(ThemeChoice::System, "System"), (ThemeChoice::Light, "Light"), (ThemeChoice::Dark, "Dark")] {
+        let selected = prefs.theme == choice;
+        let scene = |dark, offset| miniature(Theme::of(dark).with_accent(prefs.accent), w, offset);
+        let frame = el().size(w, h).clip_rounded(9.0).radius(9.0).continuous_corners().a11y_hidden();
+        let preview = match choice {
+            ThemeChoice::Light => frame.child(scene(false, 0.0)),
+            ThemeChoice::Dark => frame.child(scene(true, 0.0)),
+            ThemeChoice::System => frame
+                .child(scene(false, 0.0))
+                .child(el().absolute(w / 2.0, 0.0).size(w / 2.0, h).clip_rounded(0.0).child(scene(true, -w / 2.0))),
+        };
+        let ring = el().size(w + 8.0, h + 8.0).center().radius(13.0).continuous_corners()
+            .border(2.0, if selected { t.accent } else { Color::TRANSPARENT })
+            .child(preview.child(el().absolute(0.0, 0.0).size(w, h).radius(9.0).continuous_corners().border(0.75, t.edge)));
+        let caption = row().h(22.0).gap(5.0).items_center()
+            .child(label(name, ty::SM, if selected { t.ink } else { t.muted_fg }).group_color(t.ink))
+            .children(selected.then(|| icon("check", 12.0, t.ink)));
+        choices = choices.child(
+            col().key(format!("{key}/{name}")).role("radio").label(name).checked(selected)
+                .items_center().gap(4.0).hover_group_pointer().focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER)
+                .child(if selected { ring } else { ring.hover(t.hover) }).child(caption)
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    if s.prefs.theme != choice {
+                        s.set_prefs(|p| p.theme = choice);
+                        tx.set_color_scheme(choice.scheme());
+                    }
+                }),
+        );
+    }
+    choices
+}
+
+fn accents(t: &Theme, current: Accent) -> El {
+    row().gap(4.0).role("radiogroup").label("Accent color").children(Accent::ALL.map(|a| {
+        let fill = a.swatch(t.dark);
+        let selected = current == a;
+        el().key(format!("settings/accent/{}", a.id())).size(26.0, 26.0).center().radius(13.0)
+            .role("radio").label(a.id()).checked(selected).focusable(true).felt().help(a.id())
+            .press_scale(0.9).hover_brightness(1.08).motion(mo::HOVER)
+            .border(1.5, if selected { fill } else { Color::TRANSPARENT })
+            .child(el().size(18.0, 18.0).radius(9.0).fill(fill))
+            .on_press(move |s: &mut App| s.set_prefs(|p| p.accent = a))
+    }))
+}
+
+/// Preview the value while dragging. Rescale and persist only once the pointer is released.
+fn interface_size(t: &Theme, app: &App) -> El {
+    let (lo, hi) = UI_SCALE;
+    let draft = app.settings.as_ref().and_then(|st| st.scale_draft);
+    let k = draft.unwrap_or(app.prefs.ui_scale);
+    let fraction = (k - lo) / (hi - lo);
+    let steps = ((hi - lo) / 0.05).round() as i32;
+    let slider = slider_track(t, "settings/ui-scale", "Interface size", fraction, steps, move |s, value, phase, _| {
+        let next = ui_scale(lo + value * (hi - lo));
+        let Some(st) = s.settings.as_mut() else { return };
+        match phase {
+            Slide::Moving => st.scale_draft = Some(next),
+            Slide::Done { cancelled } => {
+                st.scale_draft = None;
+                if !cancelled && s.prefs.ui_scale != next {
+                    s.set_prefs(|p| p.ui_scale = next);
+                }
+            }
+        }
+    })
+        .w(132.0).role("slider")
+        .range_value(f64::from((k * 100.0).round()), f64::from(lo * 100.0), f64::from(hi * 100.0)).range_step(5.0)
+        .on_step(|s: &mut App, by, _| s.set_prefs(|p| p.ui_scale = ui_scale(p.ui_scale + by as f32 * 0.05)))
+        .on_set_value(|s: &mut App, v, _| s.set_prefs(|p| p.ui_scale = ui_scale(v as f32 / 100.0)))
+        .on_key(|s: &mut App, ev: &KeyEvent, _: &mut Tx| {
+            let delta = match ev.key {
+                Key::Left | Key::Down => -0.05,
+                Key::Right | Key::Up => 0.05,
+                _ => return false,
+            };
+            s.set_prefs(|p| p.ui_scale = ui_scale(p.ui_scale + delta));
+            true
+        });
+    let reset = el().key("settings/ui-scale/reset").size(24.0, 24.0).center().radius(7.0)
+        .label("Reset interface size to 100%").help("Reset to 100%").child(icon("reset", 14.0, t.muted_fg));
+    let reset = if k == 1.0 {
+        reset.disabled(true).opacity(0.45)
+    } else {
+        reset.focusable(true).felt().hover(t.hover).press_scale(mo::PRESS).motion(mo::HOVER)
+            .on_press(|s: &mut App| s.set_prefs(|p| p.ui_scale = 1.0))
+    };
+    row().gap(6.0).items_center().child(slider)
+        .child(label(format!("{}%", (k * 100.0).round()), ty::MONO_SM, t.ink).w(38.0).align(rune::Align::Center))
+        .child(reset)
+}
+
+fn set_vibrancy(app: &mut App, on: bool, tx: &mut Tx) {
+    app.set_prefs(|p| p.vibrancy = on);
+    if cfg!(target_os = "macos") {
+        tx.set_window_transparent(on);
+    } else {
+        tx.set_window_backdrop(app.prefs.window_backdrop());
+        // Clearing a backdrop leaves the window transparent until explicitly disabled.
+        if !on {
+            tx.set_window_transparent(false);
+        }
+    }
+}
+
+pub(super) fn general(t: &Theme, app: &App, width: f32) -> El {
+    let prefs = &app.prefs;
+    let vibrancy = switch(t, "settings/vibrancy", "Vibrancy", prefs.vibrancy, set_vibrancy);
+    let shared = switch(t, "settings/global-assets", "Shared assets", prefs.global_assets, |s, on, _| s.set_prefs(|p| p.global_assets = on));
+    let mut body = col().w_full()
+        .child(theme_choices(t, prefs, "settings/theme", width).mb(16.0))
+        .child(setting(t, "Accent color", "", accents(t, prefs.accent)))
+        .child(rule(t))
+        .child(setting(t, "Interface size", "", interface_size(t, app)))
+        .child(rule(t))
+        .child(setting(t, "Vibrancy", "Let the desktop show through panels and toolbars.", vibrancy));
+    if LIQUID_GLASS_SETTING {
+        let glass = switch(t, "settings/liquid-glass", "Liquid Glass", prefs.liquid_glass, |s, on, _| s.set_prefs(|p| p.liquid_glass = on));
+        body = body.child(rule(t)).child(setting(t, "Liquid Glass", "Use glass for tabs, toolbars and controls.", glass));
+    }
+    body.child(rule(t))
+        .child(setting(t, "Shared assets", "Use uploads from any design in the Assets tab.", shared))
+        .child(rule(t))
+        .child(chrome_extension(t, app))
+}

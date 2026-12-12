@@ -1,7 +1,4 @@
-//! Sheet's interface icons, including Glyphwork's 16 pt menu symbols and 24 pt Settings artwork.
-
-use std::cell::RefCell;
-use std::collections::HashMap;
+//! Sheet uses Glyphwork solid for interface symbols and color for Settings navigation.
 
 use rune::{Color, El, Icon};
 
@@ -18,51 +15,116 @@ macro_rules! glyphwork {
     };
 }
 
-glyphwork!(solid,
+// Widgets use action names (e.g. "reset"), while menus take static icons directly.
+// Both paths share the same SVG and inherit Rune's tint, including hover and opacity.
+macro_rules! solid_icons {
+    ($($id:ident => $name:literal $(| $alias:literal)*),* $(,)?) => {
+        glyphwork!(solid, $($id => $name),*);
+
+        pub fn icon(name: &'static str, size: f32, ink: Color) -> El {
+            let glyph = match name {
+                $($name $(| $alias)* => &solid::$id,)*
+                _ => return rune::el().size(size, size),
+            };
+            rune::icon(glyph, size).color(ink)
+        }
+    };
+}
+
+solid_icons! {
+    ALERT_CIRCLE => "alert-circle",
+    ALIGN_BOTTOM => "align-bottom" | "align-b",
+    ALIGN_CENTER => "align-center" | "text-center",
+    ALIGN_END => "align-end" | "align-r",
+    ALIGN_HORIZONTAL_CENTER => "align-horizontal-center" | "align-ch",
+    ALIGN_LEFT => "align-left" | "text-left",
+    ALIGN_RIGHT => "align-right" | "text-right",
+    ALIGN_START => "align-start" | "align-l",
+    ALIGN_TOP => "align-top" | "align-t",
+    ALIGN_VERTICAL_CENTER => "align-vertical-center" | "align-cv",
     ARCHIVE => "archive",
+    ARROW_DOWN => "arrow-down",
+    ARROW_RIGHT => "arrow-right",
     ARROW_UP_RIGHT => "arrow-up-right",
     ATOM => "atom",
     BOOK_OPEN => "book-open",
+    BOT => "bot",
     BRING_FRONT => "bring-front",
     BUG => "bug",
     CHECK => "check",
+    CHEVRON_DOWN => "chevron-down",
+    CHEVRON_RIGHT => "chevron-right",
     CODE_XML => "code-xml",
     COMPONENT => "component",
     COPY => "copy",
     COPY_PLUS => "copy-plus",
+    CORNER_DOWN_LEFT => "corner-down-left",
+    CORNER_RADIUS => "corner-radius" | "corners",
+    CURSOR => "cursor" | "pointer",
+    DOTS_HORIZONTAL => "dots-horizontal" | "more",
+    DROPLET => "droplet",
     EXTERNAL_LINK => "external-link",
+    EYE => "eye",
+    EYE_OFF => "eye-off",
+    FILE => "file",
     FILE_IMPORT => "file-import",
     FILE_PLUS => "file-plus",
+    FOLDER => "folder",
     FOLDER_OPEN => "folder-open",
     FRAME => "frame",
+    GEAR => "gear" | "settings",
+    GIT_BRANCH => "git-branch" | "branch",
     GRID_3X3 => "grid-3x3",
     GROUP => "group",
+    HAND => "hand",
+    HASH => "hash",
     HIGHLIGHTER => "highlighter",
+    HISTORY => "history",
+    HOUSE => "house" | "home",
     IMAGE => "image",
+    IMAGES => "images",
+    INFO_CIRCLE => "info-circle" | "info",
     INSTANCE_DETACH => "instance-detach",
     LAYERS => "layers",
     LINK => "link",
+    MAGNIFIER => "magnifier" | "search",
     MAP_PIN => "map-pin",
-    MESSAGE_SQUARE => "message-square",
+    MESSAGE_SQUARE => "message-square" | "comment",
+    MINUS => "minus",
+    MOON => "moon",
+    PAPER_PLANE => "paper-plane" | "send",
     PASTE => "paste",
     PEN_LINE => "pen-line",
+    PEN_NIB => "pen-nib" | "pen-tool",
     PENCIL => "pencil",
     PENCIL_LINE => "pencil-line",
+    PLAY => "play",
     PLUS => "plus",
-    ROTATE_CCW => "rotate-ccw",
+    REDO => "redo",
+    ROTATE_CCW => "rotate-ccw" | "reset",
+    ROTATE_CW => "rotate-cw" | "rotate",
     RULER => "ruler",
     SEND_BACK => "send-back",
     SHAPES => "shapes",
+    SIDEBAR => "sidebar",
     SIDEBAR_BOTH => "sidebar-both",
+    SLIDERS_HORIZONTAL => "sliders-horizontal" | "sliders",
+    SPARKLES => "sparkles",
     SPLIT_VIEW => "split-view",
     SQUARE => "square",
-    TOGGLE_LEFT => "toggle-left",
+    STOP => "stop",
+    SUN => "sun",
+    TOGGLE_LEFT => "toggle-left" | "toggle",
     TRASH => "trash",
     TYPE => "type",
+    UNDO => "undo",
     UNGROUP => "ungroup",
+    VIEWFINDER => "viewfinder",
+    WARNING_TRIANGLE => "warning-triangle",
     WIND => "wind",
-    WINDOW => "window",
-);
+    WINDOW => "window" | "app-window",
+    X => "x" | "close",
+}
 
 glyphwork!(color,
     GEAR => "gear",
@@ -71,112 +133,25 @@ glyphwork!(color,
     INFO_CIRCLE => "info-circle",
 );
 
-macro_rules! svgs {
-    ($($name:literal),* $(,)?) => {
-        fn source(name: &str) -> Option<&'static str> {
-            match name {
-                $($name => Some(include_str!(concat!("../icons/sheet/", $name, ".svg"))),)*
-                _ => None,
-            }
-        }
-    };
-}
-
-svgs! {
-    "undo",
-    "redo",
-    "settings",
-    "sun",
-    "moon",
-    "search",
-    "send",
-    "type",
-    "shapes",
-    "image",
-    "toggle",
-    "hash",
-    "app-window",
-    "component",
-    "trash",
-    "pointer",
-    "maximize",
-    "layers",
-    "images",
-    "sparkles",
-    "folder",
-    "home",
-    "play",
-    "stop",
-    "archive",
-    "file",
-    "comment",
-    "history",
-    "download",
-    "sliders",
-    "branch",
-    "copy",
-    "appearance",
-    "bot",
-    "keyboard",
-    "info",
-    "zoom-in",
-    "zoom-out",
-    "more",
-    "pencil",
-    "eye",
-    "link",
-    "sidebar",
-    "panel-right",
-    "pen-tool",
-    "square",
-    "rotate",
-    "reset",
-    "arrow-down",
-    "arrow-right",
-    "align-l",
-    "align-ch",
-    "align-r",
-    "align-t",
-    "align-cv",
-    "align-b",
-    "text-left",
-    "text-center",
-    "text-right",
-    "droplet",
-    "eye-off",
-    "corners",
-    "hand",
-    "minus",
-    "check",
-    "chevron-down",
-    "chevron-right",
-    "plus",
-    "back",
-    "close",
-}
-
-fn hex(c: Color) -> String {
-    let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    format!("#{:02x}{:02x}{:02x}", b(c.r), b(c.g), b(c.b))
-}
-
 thread_local! {
-    /// One leaked `Icon` per name and ink: a handful of names times two themes.
-    static TINTED: RefCell<HashMap<(&'static str, String), &'static Icon>> = RefCell::new(HashMap::new());
+    /// The app icon (`icons/icon.png`), decoded once and scaled for onboarding and Settings.
+    static APP_ICON: Option<rune::Pixels> = image::load_from_memory(include_bytes!("../icons/icon.png"))
+        .map(|img| {
+            let rgba = img.thumbnail(512, 512).into_rgba8();
+            rune::Pixels::from_rgba(rgba.width(), rgba.height(), rgba.into_raw())
+        })
+        .inspect_err(|e| eprintln!("Could not decode the bundled app icon ({e}); the icon will be blank."))
+        .ok();
 }
 
-/// The icon `name` in `ink`, `size` points square. An unknown name draws an empty box of the
-/// same size, so a typo shows as a gap rather than a crash.
-pub fn icon(name: &'static str, size: f32, ink: Color) -> El {
-    let Some(svg) = source(name) else { return rune::el().size(size, size) };
-    let ink = hex(ink);
-    let icon = TINTED.with(|cache| {
-        *cache.borrow_mut().entry((name, ink.clone())).or_insert_with(|| {
-            let body: &'static str = Box::leak(svg.replace("currentColor", &ink).into_boxed_str());
-            Box::leak(Box::new(Icon::svg(name, body)))
-        })
-    });
-    rune::icon(icon, size)
+/// Sheet's app icon, `size` points square. The artwork keeps the macOS icon grid's margin:
+/// the tile itself fills about 80% of the image.
+pub fn app_icon(size: f32) -> El {
+    let e = rune::el().size(size, size);
+    APP_ICON.with(|px| match px {
+        Some(px) => e.pixels_fit(px, rune::SurfaceFit::Fit),
+        None => e,
+    })
 }
 
 /// Figma's mark in its own colours.

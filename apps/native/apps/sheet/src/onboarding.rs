@@ -11,11 +11,11 @@ use std::f32::consts::TAU;
 
 use rune::{Color, Cx, El, Key, KeyEvent, Spring, TextStyle, Transition, Tx, col, el, row};
 
-use crate::icons::{agent_logo_color, icon};
+use crate::icons::{agent_logo_color, app_icon, icon};
 use crate::sound::{self, Cue};
 use crate::theme::{Accent, Theme, elevation, gloss, mo, ty};
 use crate::widgets::{Felt, accent_shell, chip_shell, label, solid_sheet, tick};
-use crate::{App, ThemeChoice};
+use crate::App;
 
 /// Plays the welcome on every launch while it is being tuned. `false` shows it once: finishing
 /// or skipping it saves `onboarded` in the prefs.
@@ -164,14 +164,6 @@ impl App {
         }
     }
 
-    fn welcome_theme(&mut self, choice: ThemeChoice, tx: &mut Tx) {
-        if self.prefs.theme != choice {
-            self.set_prefs(|p| p.theme = choice);
-            tx.set_color_scheme(choice.scheme());
-            tick(tx);
-        }
-    }
-
     fn welcome_accent(&mut self, accent: Accent, tx: &mut Tx) {
         if self.prefs.accent != accent {
             self.set_prefs(|p| p.accent = accent);
@@ -268,34 +260,11 @@ fn words(text: &str, style: TextStyle, color: Color, key: &str, delay: f32, stag
     line
 }
 
-/// A macOS-style arrow cursor: black with a white edge, legible on any tile.
+/// Keep the pointer visible over both light and dark tour illustrations.
 fn cursor() -> El {
-    static CURSOR: rune::Icon = rune::Icon::svg(
-        "welcome-cursor",
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M3 1.5v11.2l2.9-2.7 1.9 4.3 1.9-.8-1.9-4.2 4-.2z" fill="#000" stroke="#fff" stroke-width="1.1" stroke-linejoin="round"/></svg>"##,
-    );
-    rune::icon(&CURSOR, 16.0)
-}
-
-thread_local! {
-    /// The app icon (`icons/icon.png`), decoded once and scaled for the sizes the welcome uses.
-    static APP_ICON: Option<rune::Pixels> = image::load_from_memory(include_bytes!("../icons/icon.png"))
-        .map(|img| {
-            let rgba = img.thumbnail(512, 512).into_rgba8();
-            rune::Pixels::from_rgba(rgba.width(), rgba.height(), rgba.into_raw())
-        })
-        .inspect_err(|e| eprintln!("Could not decode the bundled app icon ({e}); the welcome shows it as an empty square."))
-        .ok();
-}
-
-/// Sheet's app icon, `size` points square. The artwork keeps the macOS icon grid's margin:
-/// the tile itself is [`ICON_TILE`] of it.
-fn app_icon(size: f32) -> El {
-    let e = el().size(size, size);
-    APP_ICON.with(|px| match px {
-        Some(px) => e.pixels_fit(px, rune::SurfaceFit::Fit),
-        None => e,
-    })
+    el().size(16.0, 16.0).center()
+        .child(icon("pointer", 18.0, Color::WHITE).absolute(-1.0, -1.0))
+        .child(icon("pointer", 14.0, Color::BLACK))
 }
 
 /// The share of the icon's square its rounded tile fills.
@@ -944,29 +913,7 @@ fn setup(s: &App, t: &Theme, o: &Onboarding) -> El {
         arrive(col().w(W).gap(12.0).child(label(title.to_owned(), MEDIUM, t.ink)).child(body), 0.18 + n as f32 * 0.07)
     };
 
-    // Appearance: three little windows, the choice ringed.
-    let mut looks = row().gap(12.0);
-    for (choice, name) in [(ThemeChoice::System, "System"), (ThemeChoice::Light, "Light"), (ThemeChoice::Dark, "Dark")] {
-        let on = s.prefs.theme == choice;
-        let accent = s.prefs.accent;
-        let preview = match choice {
-            ThemeChoice::Light => mini_window(&Theme::light().with_accent(accent), 0.0),
-            ThemeChoice::Dark => mini_window(&Theme::dark().with_accent(accent), 0.0),
-            ThemeChoice::System => el().size(184.0, 112.0)
-                .child(el().absolute(0.0, 0.0).size(92.0, 112.0).clip_rounded(0.0).child(mini_window(&Theme::light().with_accent(accent), 0.0)))
-                .child(el().absolute(92.0, 0.0).size(92.0, 112.0).clip_rounded(0.0).child(mini_window(&Theme::dark().with_accent(accent), -92.0))),
-        };
-        let [_, contact, ambient] = elevation(t);
-        looks = looks.child(
-            col().key(format!("welcome/look/{name}")).gap(8.0).items_center().focusable(true).label(name).felt().press_scale(mo::PRESS).motion(mo::HOVER)
-                .child(el().size(192.0, 120.0).radius(12.0).continuous_corners().padding(3.0)
-                    .border(2.0, if on { t.accent } else { t.accent.alpha(0.0) }).motion(Spring::new(0.25, 0.0))
-                    .child(el().size(184.0, 112.0).radius(9.0).continuous_corners().clip_rounded(9.0).border(1.0, hairline(t))
-                        .box_shadow(contact).box_shadow(ambient).child(preview)))
-                .child(label(name, SM, if on { t.ink } else { t.muted_fg }))
-                .on_press(move |s: &mut App, tx: &mut Tx| s.welcome_theme(choice, tx)),
-        );
-    }
+    let looks = crate::settings::theme_choices(t, &s.prefs, "welcome/look", W);
 
     // Accent: swatches, the current one ringed.
     let mut swatches = row().gap(10.0).items_center();
@@ -1053,22 +1000,6 @@ fn setup(s: &App, t: &Theme, o: &Onboarding) -> El {
         .child(arrive(row().w(W).items_center().justify_between()
             .child(back_button(t, Page::Tour, "Back"))
             .child(go(t, "welcome/continue", "Continue", |s, tx| s.welcome_page(Page::Welcome, tx))), 0.42))
-}
-
-/// A tiny Sheet window in a theme, drawn `dx` across (to show half of one).
-fn mini_window(t: &Theme, dx: f32) -> El {
-    let lights = [rune::color::hex("#ff5f57"), rune::color::hex("#febc2e"), rune::color::hex("#28c840")];
-    el().absolute(dx, 0.0).size(184.0, 112.0).fill(t.background)
-        .child(el().absolute(0.0, 0.0).w(48.0).h(112.0).fill(t.surface).padding(8.0)
-            .child(col().gap(5.0)
-                .child(row().gap(3.0).children(lights.map(|c| el().size(5.0, 5.0).radius(2.5).fill(c.unwrap_or(Color::WHITE)))))
-                .child(el().mt(6.0).w(28.0).h(4.0).radius(2.0).fill(t.muted_fg.alpha(0.5)))
-                .child(el().w(22.0).h(4.0).radius(2.0).fill(t.accent.alpha(0.8)))
-                .child(el().w(26.0).h(4.0).radius(2.0).fill(t.muted_fg.alpha(0.35)))))
-        .child(el().absolute(60.0, 14.0).w(112.0).h(84.0).radius(5.0).fill(t.canvas).border(1.0, t.line)
-            .child(el().absolute(14.0, 14.0).w(50.0).h(5.0).radius(2.5).fill(t.ink.alpha(0.7)))
-            .child(el().absolute(14.0, 26.0).w(70.0).h(4.0).radius(2.0).fill(t.muted_fg.alpha(0.4)))
-            .child(gloss(t, t.accent, el().absolute(14.0, 52.0).w(40.0).h(14.0).radius(7.0))))
 }
 
 // ---------------------------------------------------------------------------------------

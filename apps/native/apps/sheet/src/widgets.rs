@@ -223,7 +223,7 @@ fn drop_shadow(t: &Theme) -> rune::Shadow {
 /// flips as soon as the drag heads the other way. Each flip ticks the trackpad, and pressing
 /// the key ticks too. `set` runs with the new value only when it changes. While held, the key
 /// swells a touch.
-pub fn switch(t: &Theme, key: &str, on: bool, set: impl Fn(&mut App, bool, &mut Tx) + 'static) -> El {
+pub fn switch(t: &Theme, key: &str, name: &str, on: bool, set: impl Fn(&mut App, bool, &mut Tx) + 'static) -> El {
     const W: f32 = 38.0;
     const H: f32 = 22.0;
     const KNOB_W: f32 = 23.0;
@@ -239,7 +239,6 @@ pub fn switch(t: &Theme, key: &str, on: bool, set: impl Fn(&mut App, bool, &mut 
         .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 2.0, color: Color::WHITE, inset: true })
         .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 1.5, color: Color::BLACK.alpha(if t.dark { 0.45 } else { 0.24 }), inset: false })
         .box_shadow(rune::Shadow { x: 0.0, y: 3.0, blur: 7.0, spread: -1.0, color: Color::BLACK.alpha(if t.dark { 0.5 } else { 0.18 }), inset: false });
-    let held_key = key.to_owned();
     // On: the accent, a shade deeper at the top and lighter at the bottom.
     let track = row().key(key.to_owned()).size(W, H).radius(R).continuous_corners().items_center();
     let track = if on {
@@ -247,15 +246,23 @@ pub fn switch(t: &Theme, key: &str, on: bool, set: impl Fn(&mut App, bool, &mut 
     } else {
         track.fill(if t.dark { Color::WHITE.alpha(0.14) } else { Color::BLACK.alpha(0.1) })
     };
-    // What the switch shows during this gesture, so a drag flips it once per direction.
-    let shown = std::rc::Rc::new(std::cell::Cell::new(on));
-    track.focusable(true).label("Switch")
+    let track = track.label(name.to_owned())
         .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: Color::BLACK.alpha(if on { 0.16 } else if t.dark { 0.3 } else { 0.08 }), inset: true })
-        .animated_changes()
-        .motion(mo::HOVER)
         .child(el().grow(if on { 1.0 } else { 0.0 }))
         .child(knob)
-        .child(el().grow(if on { 0.0 } else { 1.0 }))
+        .child(el().grow(if on { 0.0 } else { 1.0 }));
+    let held_key = key.to_owned();
+    let set = std::rc::Rc::new(set);
+    let activate = set.clone();
+    // Track the displayed value across redraws so each drag flips once per direction.
+    let shown = std::cell::Cell::new(on);
+    track.role("switch").checked(on).focusable(true).animated_changes().motion(mo::HOVER)
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            // Pointer taps are already handled by the drag gesture below.
+            if tx.press_point().is_none() {
+                activate(s, !on, tx);
+            }
+        })
         .on_drag(move |s: &mut App, d: &mut rune::Drag, tx: &mut Tx| {
             hold(&held_key, d.phase);
             let want = match d.phase {
@@ -448,13 +455,21 @@ pub fn modal(t: &Theme, key: &str, panel: El, dismiss: impl Fn(&mut App) + 'stat
     dimmed(t, key, sheet.child(panel), dismiss)
 }
 
-/// A dialog sheet with a touch of the window's vibrancy (Settings): mostly the window's own
-/// surface, with what is under it blurred through faintly. It stays mostly opaque, as anything
-/// clearer shows the screen under it as blotches, and has a hairline edge but no box shadows
-/// (Rune fills those under the box, a haze through a translucent sheet).
-pub fn frosted_modal(t: &Theme, key: &str, panel: El, dismiss: impl Fn(&mut App) + 'static) -> El {
-    let sheet = frosted_sheet(t, col().key(key.to_owned()).clip_rounded(16.0), 16.0, 0.85);
-    dimmed(t, key, sheet.child(panel), dismiss)
+/// Settings keeps the window material behind its sidebar and a quieter reading pane.
+pub fn settings_modal(t: &Theme, panel: El) -> El {
+    let dismiss = |s: &mut App| s.settings = None;
+    let sheet = col().key("settings/dialog").role("dialog").label("Settings").modal(true, dismiss)
+        .radius(20.0).continuous_corners().clip_rounded(20.0).shadow_outside()
+        .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: t.ink.alpha(0.12), inset: false })
+        .box_shadow(rune::Shadow { x: 0.0, y: 3.0, blur: 10.0, spread: -2.0, color: t.shadow, inset: false })
+        .box_shadow(rune::Shadow { x: 0.0, y: 22.0, blur: 56.0, spread: -12.0, color: Color::BLACK.alpha(if t.dark { 0.56 } else { 0.22 }), inset: false });
+    let base = if t.dark { t.float } else { t.background };
+    let sheet = if t.vibrancy {
+        sheet.fill(base.alpha(if t.dark { 0.78 } else { 0.72 })).backdrop_blur(48.0)
+    } else {
+        sheet.fill(base)
+    };
+    dimmed(t, "settings", sheet.child(panel), dismiss)
 }
 
 /// A window-like sheet that lets the window's vibrancy through: the window's own surface at
@@ -530,7 +545,7 @@ pub fn toast_with(t: &Theme, key: &str, message: &str, notice: Notice, action: O
     let (mark, tint) = match notice {
         Notice::Success => ("check", t.success),
         Notice::Info => ("info", t.ink),
-        Notice::Error => ("info", t.destructive),
+        Notice::Error => ("alert-circle", t.destructive),
     };
     let [highlight, contact, ambient] = elevation(t);
     // The mark: a lit, tinted tile with an inner edge, like a key cap.
@@ -601,6 +616,16 @@ pub enum Slide {
 /// The fill shrinks to just its handle at 0 and fills the track at 1. A drag ticks the
 /// trackpad every 5% and bumps at either end.
 pub fn slider(t: &Theme, key: &str, name: &str, readout: String, value: f32, change: impl Fn(&mut App, f32, Slide, &mut Tx) + 'static) -> El {
+    col().w_full().min_w(0.0).gap(6.0)
+        .child(row().w_full().items_center().justify_between()
+            .child(label(name, ty::SM, t.ink))
+            .child(label(readout, ty::MONO_SM, t.muted_fg)))
+        .child(slider_track(t, key, name, value, 20, change))
+}
+
+/// The shared track for sliders with either a stacked or inline readout.
+/// `steps` sets the number of haptic intervals across the full range.
+pub fn slider_track(t: &Theme, key: &str, name: &str, value: f32, steps: i32, change: impl Fn(&mut App, f32, Slide, &mut Tx) + 'static) -> El {
     const H: f32 = 34.0;
     const INSET: f32 = 2.0;
     const R: f32 = 10.0;
@@ -626,9 +651,9 @@ pub fn slider(t: &Theme, key: &str, name: &str, readout: String, value: f32, cha
         .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 0.0, spread: 0.0, color: lit, inset: true })
         .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: Color::BLACK.alpha(if t.dark { 0.3 } else { 0.06 }), inset: false })
         .child(handle);
-    let step = std::rc::Rc::new(std::cell::Cell::new((v * 20.0).round() as i32));
+    let step = std::cell::Cell::new((v * steps as f32).round() as i32);
     let held_key = key.to_owned();
-    let track = row().key(key.to_owned()).w_full().min_w(0.0).h(H).padding(INSET).radius(R).continuous_corners()
+    row().key(key.to_owned()).w_full().min_w(0.0).h(H).padding(INSET).radius(R).continuous_corners()
         .fill(if t.dark { Color::WHITE.alpha(0.035) } else { Color::BLACK.alpha(0.045) })
         .items_center().focusable(true).label(name.to_owned())
         .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: if t.dark { Color::BLACK.alpha(0.5) } else { Color::BLACK.alpha(0.05) }, inset: false })
@@ -640,22 +665,17 @@ pub fn slider(t: &Theme, key: &str, name: &str, readout: String, value: f32, cha
             hold(&held_key, d.phase);
             let span = (d.w - 2.0 * INSET - base).max(1.0);
             let at = ((d.x - INSET - base) / span).clamp(0.0, 1.0);
-            let now = (at * 20.0).round() as i32;
+            let now = (at * steps as f32).round() as i32;
             if now != step.get() {
                 step.set(now);
-                if now == 0 || now == 20 { thud(tx) } else { tick(tx) }
+                if now == 0 || now == steps { thud(tx) } else { tick(tx) }
             }
             let phase = match d.phase {
                 rune::Phase::Up => Slide::Done { cancelled: d.cancelled() },
                 _ => Slide::Moving,
             };
             change(s, at, phase, tx);
-        });
-    col().w_full().min_w(0.0).gap(6.0)
-        .child(row().w_full().items_center().justify_between()
-            .child(label(name, ty::SM, t.ink))
-            .child(label(readout, ty::MONO_SM, t.muted_fg)))
-        .child(track)
+        })
 }
 
 /// A hairline inset from the panel's edges, between groups inside a panel.

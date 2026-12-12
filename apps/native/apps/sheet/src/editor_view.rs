@@ -214,11 +214,11 @@ pub(crate) fn layer_glyph(node: &Node, depth: usize) -> &'static str {
 }
 
 /// A layer's mark. A frame sits on a small tile, so the page's top level reads at a glance;
-/// a plain container uses a hollow square.
+/// a plain container uses corner brackets.
 fn layer_mark(t: &Theme, glyph: &'static str, c: Color, tile: Option<Color>) -> El {
     let mark = match glyph {
         // Corner brackets, as a frame tool draws them: a hollow square read as a checkbox.
-        "app-window" => icon("corners", 11.0, c),
+        "app-window" => icon("viewfinder", 12.0, c),
         "hash" => icon("hash", 11.0, c),
         g => icon(g, 12.0, c),
     };
@@ -695,7 +695,7 @@ fn component_row(t: &Theme, ed: &Editor, i: usize) -> El {
             .help("Click to go to it · right-click to insert, rename, copy or delete")
             .child(el().size(14.0, 14.0).center().child(icon("component", 12.0, t.component)))
             .child(label(c.name.clone(), ty::SM, t.ink).truncate().grow(1.0).min_w(0.0))
-            .children((duplicate || generic).then(|| label("!", ty::SM, t.destructive)
+            .children((duplicate || generic).then(|| icon("warning-triangle", 13.0, t.destructive)
                 .help(if duplicate { "Another component has this name" } else { "Name this component for what it does" })))
             .child(label(format!("{uses}"), ty::MONO_XS, t.muted_fg).px(5.0).h(16.0).radius(5.0).fill(t.field))
             .on_press(move |s: &mut App| s.with_editor(|e, db| e.go_to_component(db, &id)))

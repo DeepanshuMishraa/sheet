@@ -1,16 +1,19 @@
 //! Settings: appearance, agents, shortcuts and updates, kept in `settings.json` beside the
 //! database so they survive restarts.
 
+mod appearance;
+
+pub(crate) use appearance::theme_choices;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use rune::{Color, El, ScrollSpec, col, el, row};
 use serde_json::{Value, json};
 
-use crate::widgets::Felt;
-use crate::icons::{agent_tile, color, icon};
+use crate::icons::{agent_logo_color, app_icon, color, icon};
 use crate::theme::{Accent, Theme, mo, ty};
-use crate::widgets::{Seg, frosted_modal, icon_button, kbd, label, primary, secondary, segmented};
+use crate::widgets::{Felt, icon_button, kbd, label, primary, secondary, settings_modal};
 use crate::{App, ThemeChoice};
 
 pub const RELEASES_API: &str = "https://api.github.com/repos/DeepanshuMishraa/sheet/releases/latest";
@@ -279,66 +282,6 @@ impl App {
     }
 }
 
-/// A page's title and what it is for.
-fn heading(t: &Theme, title: &str, hint: &str) -> El {
-    col().w_full().gap(4.0).pb(18.0).pr(32.0)
-        .child(label(title, rune::TextStyle { size: 20.0, ..ty::TITLE }, t.ink))
-        .child(label(hint, ty::SM, t.muted_fg).wrap().w_full())
-}
-
-/// Rows on one card, split by inset hairlines, as macOS groups its settings.
-fn group(t: &Theme, rows: Vec<El>) -> El {
-    let mut card = col().w_full().radius(12.0).continuous_corners()
-        // White on the light sheet's grey, as System Settings groups; a lifted tint in dark.
-        .fill(if t.dark { Color::WHITE.alpha(0.05) } else { Color::WHITE })
-        .border(1.0, t.edge);
-    let last = rows.len().saturating_sub(1);
-    for (k, r) in rows.into_iter().enumerate() {
-        card = card.child(r);
-        if k != last {
-            card = card.child(el().w_full().px(14.0).child(el().w_full().h(1.0).fill(t.line.alpha(0.7))));
-        }
-    }
-    col().w_full().pb(16.0).child(card)
-}
-
-/// A settings row: what it is on the left, its control on the right.
-fn setting(t: &Theme, title: &str, hint: &str, control: El) -> El {
-    row().w_full().min_h(52.0).px(14.0).py(10.0).gap(16.0).items_center()
-        .child(col().grow(1.0).min_w(0.0).gap(2.0).child(label(title, ty::MEDIUM, t.ink)).child(label(hint, ty::XS, t.muted_fg).wrap().w_full()))
-        .child(control)
-}
-
-/// The interface size: a slider from 80% to 150% and a reset to 100%. While held it shows the
-/// size it will be; the window rescales once, on release.
-fn interface_size(t: &Theme, app: &App) -> El {
-    let (lo, hi) = UI_SCALE;
-    let k = app.settings.as_ref().and_then(|s| s.scale_draft).unwrap_or(app.prefs.ui_scale);
-    let slider = crate::widgets::slider(t, "settings/ui-scale", "Size", format!("{}%", (k * 100.0).round()), (k - lo) / (hi - lo), move |s: &mut App, v, phase, _| {
-        let k = ui_scale(lo + v * (hi - lo));
-        match phase {
-            crate::widgets::Slide::Moving => {
-                if let Some(st) = s.settings.as_mut() {
-                    st.scale_draft = Some(k);
-                }
-            }
-            crate::widgets::Slide::Done { cancelled } => {
-                if let Some(st) = s.settings.as_mut() {
-                    st.scale_draft = None;
-                }
-                if !cancelled {
-                    s.set_prefs(|p| p.ui_scale = k);
-                }
-            }
-        }
-    });
-    let default = (k - 1.0).abs() < 0.001;
-    let reset = crate::widgets::icon_button(t, "settings/ui-scale/reset", "reset", "Reset to 100%")
-        .opacity(if default { 0.35 } else { 1.0 })
-        .on_press(|s: &mut App| s.set_prefs(|p| p.ui_scale = 1.0));
-    row().w(260.0).gap(6.0).items_end().child(el().grow(1.0).min_w(0.0).child(slider)).child(reset)
-}
-
 #[cfg(debug_assertions)]
 fn unpack_extension(dir: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
@@ -365,239 +308,257 @@ fn show_extension(app: &mut App) {
 }
 
 fn chrome_extension(t: &Theme, _app: &App) -> El {
-    static STORE: rune::Icon = rune::Icon::svg("chrome-web-store", include_str!("../icons/chrome-web-store.svg"));
     #[cfg(debug_assertions)]
     let control = secondary(t, "settings/chrome", "Load unpacked…").on_press(show_extension);
     #[cfg(not(debug_assertions))]
     let control = label("Coming soon", ty::SM, t.muted_fg);
-    let info = col().grow(1.0).min_w(0.0).gap(2.0)
-        .child(label("Chrome extension", ty::MEDIUM, t.ink))
-        .child(label("Capture the visible part of a website as editable layers in a new design.", ty::XS, t.muted_fg).wrap().w_full());
+    let extension = setting(t, "Chrome extension", "Capture a webpage as editable layers.", control);
     #[cfg(debug_assertions)]
-    let info = info.children(_app.settings.as_ref().and_then(|s| s.extension_setup.as_ref())
-        .map(|hint| label(hint.clone(), ty::XS, t.muted_fg).wrap().w_full()));
-    row().w_full().min_h(52.0).px(14.0).py(10.0).gap(12.0).items_center()
-        .child(rune::icon(&STORE, 26.0)).child(info).child(control)
+    if let Some(hint) = _app.settings.as_ref().and_then(|s| s.extension_setup.as_ref()) {
+        return col().w_full().child(extension).child(label(hint.clone(), ty::SM, t.muted_fg).wrap().w_full());
+    }
+    extension
 }
 
-fn set_vibrancy(app: &mut App, on: bool, tx: &mut rune::Tx) {
-    app.set_prefs(|p| p.vibrancy = on);
-    if cfg!(target_os = "macos") {
-        tx.set_window_transparent(on);
-    } else {
-        tx.set_window_backdrop(app.prefs.window_backdrop());
-        // Rune enables transparency for supported backdrops, but clearing one leaves it on.
-        if !on {
-            tx.set_window_transparent(false);
-        }
-    }
+fn rule(t: &Theme) -> El {
+    el().w_full().h(1.0).fill(t.edge)
 }
 
-fn general(t: &Theme, app: &App) -> El {
-    let chosen = match app.prefs.theme {
-        ThemeChoice::System => "system",
-        ThemeChoice::Light => "light",
-        ThemeChoice::Dark => "dark",
-    };
-    let themes = el().w(240.0).child(segmented(
-        t,
-        "settings/theme",
-        vec![
-            Seg { id: "system".into(), icon: None, label: "System".into(), help: None },
-            Seg { id: "light".into(), icon: Some("sun"), label: "Light".into(), help: None },
-            Seg { id: "dark".into(), icon: Some("moon"), label: "Dark".into(), help: None },
-        ],
-        chosen,
-        |s: &mut App, id, tx: &mut rune::Tx| {
-            let choice = match id {
-                "light" => ThemeChoice::Light,
-                "dark" => ThemeChoice::Dark,
-                _ => ThemeChoice::System,
-            };
-            s.set_prefs(|p| p.theme = choice);
-            tx.set_color_scheme(choice.scheme());
-        },
-    ));
-    let mut accents = row().gap(8.0);
-    for a in Accent::ALL {
-        let on = app.prefs.accent == a;
-        accents = accents.child(
-            el().key(format!("settings/accent/{}", a.id())).size(22.0, 22.0).radius(12.0).center().focusable(true).felt().press_scale(0.9).motion(mo::HOVER)
-                .fill(a.swatch(t.dark))
-                .border(1.0, t.edge)
-                .help(a.id())
-                .child(if on { icon("check", 12.0, if a == Accent::Mono { t.accent_fg } else { Color::WHITE }) } else { el() })
-                .on_press(move |s: &mut App| s.set_prefs(|p| p.accent = a)),
-        );
-    }
-    let vibrancy = crate::widgets::switch(t, "settings/vibrancy", app.prefs.vibrancy, set_vibrancy)
-        .role("switch").label("Vibrancy").checked(app.prefs.vibrancy)
-        .on_press(|s: &mut App, tx: &mut rune::Tx| {
-            // The switch's drag handler already handles pointer taps.
-            if tx.press_point().is_none() {
-                set_vibrancy(s, !s.prefs.vibrancy, tx);
+fn setting(t: &Theme, title: &str, hint: &str, control: El) -> El {
+    let text = col().grow(1.0).min_w(0.0).gap(3.0)
+        .child(label(title, ty::MEDIUM, t.ink))
+        .children((!hint.is_empty()).then(|| label(hint, ty::SM, t.muted_fg).wrap().w_full()));
+    row().w_full().min_h(if hint.is_empty() { 53.0 } else { 65.0 }).py(10.0).gap(16.0).items_center()
+        .child(text).child(control)
+}
+
+fn copy_button(t: &Theme, key: &str, help: &'static str, text: String) -> El {
+    icon_button(t, key, "copy", help).label(help)
+        .on_press(move |s: &mut App, tx: &mut rune::Tx| {
+            tx.copy_rich(rune::ClipboardContent::new(text.clone()));
+            if let Some(st) = s.settings.as_mut() {
+                st.messages = vec!["Copied to clipboard.".to_owned()];
             }
-        });
-    let mut rows = vec![
-        setting(t, "Appearance", "Light, dark, or follow the system.", themes),
-        setting(t, "Accent", "Marks selection, focus and whatever is live.", accents),
-        setting(t, "Vibrancy", "Turn off for solid backgrounds, panels and toolbars.", vibrancy),
-        setting(t, "Interface size", "Scales every panel, control and label. Applies when you let go.", interface_size(t, app)),
-    ];
-    // Liquid Glass is unfinished: its switch stays hidden until it is (see `LIQUID_GLASS_SETTING`).
-    if LIQUID_GLASS_SETTING {
-        let liquid = app.prefs.liquid_glass;
-        rows.push(setting(t, "Liquid Glass", "Glass toolbars, tabs and controls over the window's vibrancy. Turn off for solid ones.",
-            crate::widgets::switch(t, "settings/liquid-glass", liquid, |s, on, _| s.set_prefs(|p| p.liquid_glass = on))));
-    }
-    let shared = crate::widgets::switch(t, "settings/global-assets", app.prefs.global_assets, |s, on, _| s.set_prefs(|p| p.global_assets = on));
-    let library = group(t, vec![setting(t, "Shared assets", "Show every design's uploads in each design's Assets tab. Off keeps them with the design they were added to.", shared), chrome_extension(t, app)]);
-    col().w_full()
-        .child(heading(t, "General", "How Sheet looks.").pb(12.0))
-        .child(group(t, rows))
-        .child(heading(t, "Assets", "Manage uploads and browser captures.").pb(12.0))
-        .child(library.pb(0.0))
+        })
 }
 
 fn agents(t: &Theme, app: &App) -> El {
     let found = app.settings.as_ref().and_then(|s| s.connected.lock().ok().and_then(|c| *c));
-    let mut list = Vec::new();
-    for (i, agent) in sheet_setup::Agent::ALL.into_iter().enumerate() {
-        let connected = found.map(|f| f[i]);
-        let button = if connected == Some(true) { secondary(t, &format!("settings/agent/{}", agent.id()), "Reconnect") } else { primary(t, &format!("settings/agent/{}", agent.id()), "Connect") };
-        let status = match connected {
-            Some(true) => "Connected",
-            Some(false) => "Not connected",
-            None => "Checking…",
-        };
-        list.push(
-            row().w_full().h(48.0).px(14.0).gap(10.0).items_center()
-                .child(el().size(8.0, 8.0).radius(4.0).fill(if connected == Some(true) { t.success } else { t.input }))
-                .child(agent_tile(agent, 26.0, t.dark))
-                .child(label(agent.label(), ty::MEDIUM, t.ink).grow(1.0))
-                .child(label(status, ty::XS, t.muted_fg))
-                .child(button.on_press(move |s: &mut App| s.connect_agent(agent))),
-        );
-    }
     let server = match &app.server {
-        Ok(addr) => format!("Agents reach Sheet at http://{addr}/mcp while Sheet is open. Connect writes that address into each agent's settings."),
-        Err(e) => format!("Sheet's MCP server is not running here ({e}). Agents can still use one started with `sheet-mcp`."),
+        Ok(_) => {
+            let url = app.mcp_url();
+            row().w_full().h(38.0).pl(13.0).pr(6.0).radius(9.0).continuous_corners().fill(t.field).items_center().gap(8.0)
+                .child(el().size(7.0, 7.0).radius(3.5).fill(t.success))
+                .child(label("Local MCP server", ty::SM, t.ink).grow(1.0))
+                .child(label(url.clone(), ty::MONO_XS, t.muted_fg).truncate().shrink().min_w(0.0).help(url.clone()))
+                .child(copy_button(t, "settings/mcp/copy", "Copy server address", url))
+        }
+        Err(e) => label(format!("Sheet’s MCP server is offline ({e}). Agents can still use a server started with sheet-mcp."), ty::SM, t.destructive).wrap().w_full(),
     };
-    col().w_full()
-        .child(heading(t, "Agents", &server))
-        .child(group(t, list))
-        .child(group(t, vec![setting(t, "Design skill", "Teaches agents how to build and check designs here. Installs into every agent's skills folder on this machine.", secondary(t, "settings/skill", "Install skill").on_press(|s: &mut App| s.install_skill()))]))
+    let mut list = col().w_full().py(8.0);
+    for (i, agent) in sheet_setup::Agent::ALL.into_iter().enumerate() {
+        let key = format!("settings/agent/{}", agent.id());
+        let action = match found.map(|all| all[i]) {
+            Some(true) => {
+                let help = format!("Reconnect {}", agent.label());
+                row().items_center().gap(8.0)
+                    .child(el().size(6.0, 6.0).radius(3.0).fill(t.success))
+                    .child(label("Connected", ty::SM, t.muted_fg))
+                    .child(icon_button(t, &key, "rotate", &help).label(help).on_press(move |s: &mut App| s.connect_agent(agent)))
+            }
+            Some(false) => secondary(t, &key, "Connect")
+                .label(format!("Connect {}", agent.label()))
+                .help(format!("Add Sheet’s MCP address to the {} configuration", agent.label()))
+                .on_press(move |s: &mut App| s.connect_agent(agent)),
+            None => label("Checking…", ty::SM, t.muted_fg),
+        };
+        list = list.child(row().w_full().h(44.0).gap(10.0).items_center()
+            .child(el().size(26.0, 26.0).center().child(agent_logo_color(agent, 20.0, t.ink)))
+            .child(label(agent.label(), ty::MEDIUM, t.ink).grow(1.0))
+            .child(action));
+    }
+    col().w_full().child(server).child(list).child(rule(t))
+        .child(setting(t, "Design skill", "Add Sheet’s design guide to your local agents.",
+            secondary(t, "settings/skill", "Install skill").on_press(|s: &mut App| s.install_skill())))
 }
 
 fn shortcuts(t: &Theme) -> El {
-    let mut list = Vec::new();
-    for (keys, what) in [
-        ("⌘K", "Search designs"),
-        ("⌘S", "Save version"),
-        ("⌘W", "Close the design tab"),
-        ("V", "Select"),
-        ("H", "Hand"),
-        ("F", "Add a frame"),
-        ("⌘Z", "Undo"),
-        ("⇧⌘Z", "Redo"),
-        ("⌘C  ⌘V", "Copy and paste layers, or paste HTML"),
-        ("⌘D", "Duplicate"),
-        ("⌘G  ⇧⌘G", "Group and ungroup"),
-        ("]  [", "Bring forward and send backward"),
-        ("⌫", "Delete the selection"),
-        ("⌘B  ⌘I  ⌘U", "Bold, italic, underline text"),
-        ("⌥⌘L  ⌥⌘T  ⌥⌘R", "Align text left, centre, right"),
-        ("⇧⌘>  ⇧⌘<", "Text size up, down (⌥ for 10)"),
-        ("⌘ right-click", "Pick any layer under the pointer"),
-        ("Esc", "Deselect, or leave text editing"),
-        ("Space", "Hold and drag to pan"),
-        ("⌘+  ⌘-  ⌘0", "Zoom in, out, to fit"),
-        ("⌘,", "Settings"),
-    ] {
-        list.push(
-            row().role("none").w_full().h(36.0).px(14.0).items_center()
-                .child(el().role("term").grow(1.0).child(label(what, ty::SM, t.ink)))
-                .child(kbd(t, keys).role("definition")),
-        );
+    let groups: &[(&str, &[(&str, &str)])] = &[
+        ("Workspace", &[
+            ("⌘K", "Search designs"),
+            ("⌘S", "Save version"),
+            ("⌘W", "Close design tab"),
+            ("⌘,", "Settings"),
+        ]),
+        ("Tools and canvas", &[
+            ("V", "Select"),
+            ("H", "Hand"),
+            ("F", "Frame"),
+            ("R", "Rectangle"),
+            ("P", "Pen"),
+            ("T", "Text"),
+            ("C", "Comment"),
+            ("Space", "Hold and drag to pan"),
+            ("⌘+  ⌘-  ⌘0", "Zoom in, out, or to fit"),
+            ("⌘ right-click", "Pick a layer under the pointer"),
+            ("Esc", "Deselect or leave text editing"),
+        ]),
+        ("Layers", &[
+            ("⌘Z  ⇧⌘Z", "Undo and redo"),
+            ("⌘C  ⌘V", "Copy and paste layers or paste HTML"),
+            ("⌘D", "Duplicate"),
+            ("⌘G  ⇧⌘G", "Group and ungroup"),
+            ("]  [", "Bring forward and send backward"),
+            ("⌫", "Delete selection"),
+        ]),
+        ("Text", &[
+            ("⌘B  ⌘I  ⌘U", "Bold, italic, and underline"),
+            ("⌥⌘L  ⌥⌘T  ⌥⌘R", "Align left, center, or right"),
+            ("⇧⌘>  ⇧⌘<", "Increase or decrease size (⌥ for steps of 10)"),
+        ]),
+    ];
+    let mut body = col().w_full();
+    for (index, &(title, entries)) in groups.iter().enumerate() {
+        let mut list = col().w_full().role("description-list").label(if index == 0 { "Keyboard shortcuts" } else { title });
+        for &(keys, what) in entries {
+            let mut binding = row().role("definition").gap(4.0).items_center();
+            for chord in keys.split("  ") {
+                binding = binding.child(kbd(t, chord).min_w(24.0).h(21.0).px(6.0).justify_center().border(0.5, t.edge));
+            }
+            list = list.child(row().role("none").w_full().min_h(36.0).items_center().gap(12.0)
+                .child(el().role("term").grow(1.0).min_w(0.0).child(label(what, ty::SM, t.ink).wrap().w_full()))
+                .child(binding));
+        }
+        let caption = label(title, ty::MEDIUM, t.muted_fg).role("heading").pb(5.0);
+        body = body.child(if index == 0 { caption } else { caption.pt(20.0) }).child(list);
     }
-    col().w_full()
-        .child(heading(t, "Shortcuts", "Double-click text on the canvas to edit it in place; drag a field's label to scrub its number; right-click a layer for everything else."))
-        .child(group(t, list).role("description-list").label("Keyboard shortcuts"))
+    body.child(rule(t).mt(14.0)).child(label("Double-click text to edit it. Drag a field’s label to adjust its value, or right-click a layer for more actions.", ty::SM, t.muted_fg).wrap().w_full().pt(14.0))
 }
 
 fn about(t: &Theme, app: &App) -> El {
     let state = app.settings.as_ref().and_then(|s| s.update.lock().ok().map(|u| u.clone())).unwrap_or(UpdateState::Idle);
     let line = match &state {
-        UpdateState::Idle => "Not checked yet.".to_owned(),
-        UpdateState::Checking => "Checking…".to_owned(),
-        UpdateState::UpToDate { latest } => format!("Up to date. The latest release is {latest}."),
-        UpdateState::Available { latest, .. } => format!("Sheet {latest} is out."),
+        UpdateState::Idle => "Check GitHub for a newer version of Sheet.".to_owned(),
+        UpdateState::Checking => "Checking for updates…".to_owned(),
+        UpdateState::UpToDate { latest } => format!("You’re up to date. The latest release is {latest}."),
+        UpdateState::Available { latest, .. } => format!("Sheet {latest} is available."),
         UpdateState::Failed(e) => e.clone(),
     };
     let control = match state {
         UpdateState::Available { url, .. } => primary(t, "settings/update/open", "Download").on_press(move |_: &mut App, tx: &mut rune::Tx| {
             let _ = tx.open_url(&url);
         }),
+        UpdateState::Checking => secondary(t, "settings/update/check", "Check now").disabled(true).opacity(0.5),
         _ => secondary(t, "settings/update/check", "Check now").on_press(|s: &mut App| {
             if let Some(st) = &s.settings {
                 check_updates(st.update.clone());
             }
         }),
     };
-    col().w_full()
-        .child(heading(t, "About", &format!("Sheet {}. Your designs live in one SQLite file on this machine.", env!("CARGO_PKG_VERSION"))))
-        .child(group(t, vec![setting(t, "Updates", &line, control), setting(t, "Data", &sheet_db::default_path().display().to_string(), el())]))
+    let path = sheet_db::default_path();
+    let display = path.strip_prefix(home()).map(|tail| PathBuf::from("~").join(tail)).unwrap_or_else(|_| path.clone());
+    let identity = col().w_full().h(230.0).center()
+        .child(app_icon(104.0))
+        .child(label("Sheet", ty::HEADING, t.ink))
+        .child(label(concat!("Version ", env!("CARGO_PKG_VERSION")), ty::SM, t.muted_fg).mt(4.0));
+    let data = col().grow(1.0).min_w(0.0).gap(4.0)
+        .child(label("Local data", ty::MEDIUM, t.ink))
+        .child(label("Your designs live in one SQLite file on this device.", ty::SM, t.muted_fg).wrap().w_full())
+        .child(label(display.display().to_string(), ty::MONO_XS, t.muted_fg).wrap().w_full().mt(3.0));
+    col().w_full().child(identity).child(rule(t))
+        .child(setting(t, "Updates", &line, control)).child(rule(t))
+        .child(row().w_full().gap(12.0).items_center().py(16.0).child(data)
+            .child(copy_button(t, "settings/path/copy", "Copy database path", path.display().to_string())))
 }
 
-pub fn view(t: &Theme, app: &App, s: &Settings) -> El {
-    let mut nav = col().w(204.0).h_full().gap(2.0).padding(10.0).pt(18.0)
-        .fill(if t.dark { Color::WHITE.alpha(0.025) } else { Color::BLACK.alpha(0.025) })
-        .child(label("Settings", ty::LABEL, t.muted_fg).px(8.0).pb(8.0));
-    for (sec, name, glyph) in [
-        (Section::Appearance, "General", &color::GEAR),
-        (Section::Agents, "Agents", &color::BOT),
-        (Section::Shortcuts, "Shortcuts", &color::KEYBOARD),
-        (Section::Updates, "About", &color::INFO_CIRCLE),
-    ] {
-        let on = s.section == sec;
-        let base = row().key(format!("settings/nav/{name}")).w_full().h(32.0).px(6.0).gap(9.0).radius(8.0).continuous_corners().items_center().focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER);
-        let item = if on { base.fill(if t.dark { Color::WHITE.alpha(0.1) } else { Color::BLACK.alpha(0.07) }) } else { base.hover(t.hover) };
-        nav = nav.child(
-            item.child(rune::icon(glyph, 24.0))
-                .child(label(name, ty::MEDIUM, t.ink))
-                .on_press(move |a: &mut App| {
-                    if let Some(st) = a.settings.as_mut() {
-                        st.section = sec;
-                        st.messages.clear();
-                    }
-                }),
-        );
+impl Section {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Appearance => "General",
+            Self::Agents => "Agents",
+            Self::Shortcuts => "Shortcuts",
+            Self::Updates => "About",
+        }
     }
+}
+
+fn sidebar(t: &Theme, current: Section, width: f32) -> El {
+    let nav = col().w(width).h_full().px(12.0).pb(19.0)
+        .child(row().h(73.0).items_center().pl(10.0).child(label("Settings", ty::TITLE, t.ink)));
+    let mut tabs = col().w_full().gap(3.0).role("tablist").label("Settings sections");
+    for (sec, glyph) in [
+        (Section::Appearance, &color::GEAR),
+        (Section::Agents, &color::BOT),
+        (Section::Shortcuts, &color::KEYBOARD),
+        (Section::Updates, &color::INFO_CIRCLE),
+    ] {
+        let name = sec.name();
+        let selected = current == sec;
+        let item = row().key(format!("settings/nav/{name}")).role("tab").label(name).checked(selected)
+            .w_full().h(39.0).px(9.0).gap(9.0).items_center().radius(10.0).continuous_corners()
+            .hover_group_pointer().focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER);
+        let item = if selected {
+            item.fill(if t.dark { Color::WHITE.alpha(0.105) } else { t.surface })
+                .border(0.5, t.edge).shadow_outside()
+                .box_shadow(rune::Shadow { x: 0.0, y: 1.0, blur: 3.0, spread: 0.0, color: Color::BLACK.alpha(0.07), inset: false })
+        } else {
+            item.hover(t.hover)
+        };
+        tabs = tabs.child(item.child(rune::icon(glyph, 24.0))
+            .child(label(name, ty::MEDIUM, if selected { t.ink } else { t.ink.alpha(0.78) }).group_color(t.ink))
+            .on_press(move |a: &mut App| {
+                if let Some(st) = a.settings.as_mut() && st.section != sec {
+                    st.section = sec;
+                    st.messages.clear();
+                }
+            }));
+    }
+    let footer = row().items_center().gap(7.0).pl(8.0)
+        .child(app_icon(30.0))
+        .child(label("Sheet", ty::SM, t.ink))
+        .child(label(env!("CARGO_PKG_VERSION"), ty::SM, t.muted_fg));
+    nav.child(tabs).child(el().grow(1.0)).child(footer)
+}
+
+pub fn view(t: &Theme, app: &App, s: &Settings, window: (f32, f32)) -> El {
+    // Rune reports logical points after interface zoom. Keep the navigation and close
+    // control on screen, even in a minimum-size window at 150%.
+    let width = (window.0 - 32.0).clamp(560.0, 784.0);
+    let height = (window.1 - 32.0).clamp(320.0, 548.0);
+    let nav_w = (width * 0.245).round().clamp(156.0, 192.0);
+    let pad = if width < 710.0 { 22.0 } else { 32.0 };
+    let name = s.section.name();
     let body = match s.section {
-        Section::Appearance => general(t, app),
+        Section::Appearance => appearance::general(t, app, width - nav_w - 2.0 * pad),
         Section::Agents => agents(t, app),
         Section::Shortcuts => shortcuts(t),
         Section::Updates => about(t, app),
     };
-    let mut content = col().w_full().px(24.0).pt(22.0).pb(24.0).child(body);
+    let close = el().key("settings/close").size(26.0, 26.0).radius(13.0).center()
+        .label("Close Settings").help("Close  Esc").hover_group_pointer().focusable(true).felt().press_scale(0.93).motion(mo::HOVER)
+        .fill(t.field).hover(t.ink.alpha(0.11)).child(icon("close", 14.0, t.ink.alpha(0.8)).group_color(t.ink))
+        .on_press(|a: &mut App| a.settings = None);
+    let header = row().w_full().h(73.0).px(pad).items_center().justify_between()
+        .child(label(name, rune::TextStyle { size: 21.0, ..ty::HEADING }, t.ink).role("heading"))
+        .child(close);
+    let mut pane = col().w(width - nav_w).h_full().role("tabpanel").label(name)
+        .fill(if t.vibrancy { t.surface.alpha(0.92) } else { t.surface })
+        .child(header)
+        .child(col().key(format!("settings/body/{name}")).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default())
+            .child(col().w_full().px(pad).pb(24.0).child(body)));
     if !s.messages.is_empty() {
-        let mut notes = col().w_full().gap(4.0).px(12.0).py(10.0).radius(10.0).continuous_corners().fill(t.field).border(1.0, t.field_edge);
-        for m in &s.messages {
-            notes = notes.child(label(m.clone(), ty::XS, t.muted_fg).wrap().w_full());
+        let mut notes = col().w_full().gap(4.0).py(12.0);
+        for message in &s.messages {
+            notes = notes.child(label(message.clone(), ty::SM, t.muted_fg).wrap().w_full());
         }
-        content = content.child(notes);
+        pane = pane.child(col().w_full().px(pad).child(rule(t))
+            .child(col().key("settings/messages").w_full().max_h(height * 0.27).scroll(ScrollSpec::default()).child(notes)));
     }
-    // Switching sections swaps the page at once; only the sheet itself fades in and out. The
-    // dialog sheet (`frosted_modal`) is the surface behind it.
-    let panel = row().w(760.0).h(540.0).instant_changes()
-        .child(nav)
-        .child(el().w(1.0).h_full().fill(t.line))
-        .child(
-            el().grow(1.0).h_full().min_w(0.0)
-                .child(col().key("settings-body").w_full().h_full().scroll(ScrollSpec::default()).child(content))
-                .child(icon_button(t, "settings/close", "close", "Close  Esc").pin(None, Some(6.0), Some(6.0), None).on_press(|a: &mut App| a.settings = None)),
-        );
-    frosted_modal(t, "settings", panel, |a: &mut App| a.settings = None)
+    let panel = row().w(width).h(height).instant_changes()
+        .child(sidebar(t, s.section, nav_w))
+        .child(pane)
+        .child(el().absolute(nav_w, 0.0).w(1.0).h_full().fill(t.edge));
+    settings_modal(t, panel)
 }
 
 #[cfg(test)]
