@@ -4,10 +4,13 @@ import contextlib
 import importlib.util
 import io
 import os
+import re
 import sqlite3
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 def load_script(name):
@@ -18,6 +21,52 @@ def load_script(name):
 
 
 driver = load_script("mcp-load")
+bench = load_script("bench-native")
+
+
+class AggregateTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.rows = ["cycle,lane,tool,send_lag_us,scheduled_to_reply_us\n"]
+        self.rows.extend(f"{cycle},{lane},{tool},10,30\n"
+                         for cycle in range(8, 208) for lane, tool in enumerate(bench.TOOLS))
+        for tag in ("base", "head"):
+            folder = self.root / "1" / tag
+            folder.mkdir(parents=True)
+            (folder / "server.log").write_text("CPU 1.0 s, peak RSS 10.0 MiB\n")
+            (folder / "server.csv").write_text("".join(self.rows))
+
+    def summarize(self):
+        args = ["bench-native.py", "base", "head", str(self.root), "--rounds", "1", "--only", "server", "--summarize"]
+        with patch.object(sys, "argv", args):
+            bench.main()
+
+    def test_truncated_build_does_not_replace_any_prior_aggregate(self):
+        self.summarize()
+        for target in self.root.glob("*.csv"):
+            target.write_text("previous\n")
+        path = self.root / "1" / "head" / "server.csv"
+        path.write_text("".join(self.rows[:-1]))
+        with self.assertRaisesRegex(ValueError, re.escape(str(path)) + ".*1599.*1600"):
+            self.summarize()
+        for name in ("rounds", "tails", "summary"):
+            self.assertEqual((self.root / f"{name}.csv").read_text(), "previous\n")
+
+    def test_equal_truncation_of_both_builds_is_also_invalid(self):
+        for path in self.root.glob("1/*/server.csv"):
+            path.write_text("".join(self.rows[:-1]))
+        with self.assertRaisesRegex(ValueError, r"base.*server\.csv.*1599.*1600"):
+            self.summarize()
+        self.assertFalse(list(self.root.glob("*.csv")))
+
+    def test_replacing_a_missing_sample_with_a_duplicate_is_invalid(self):
+        self.rows[-1] = self.rows[-2]
+        (self.root / "1" / "head" / "server.csv").write_text("".join(self.rows))
+        with self.assertRaisesRegex(AssertionError, r"head.*server\.csv"):
+            self.summarize()
+        self.assertFalse(list(self.root.glob("*.csv")))
 
 
 class CatalogTests(unittest.TestCase):
