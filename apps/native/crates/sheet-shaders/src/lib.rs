@@ -33,7 +33,7 @@ pub const PARAMS_ATTRIBUTE: &str = "data-shader-params";
 const MAX_COLORS: usize = 10;
 const MAX_COLOR_LENGTH: usize = 64;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Param {
     pub key: String,
@@ -71,7 +71,7 @@ pub enum Group {
     Effect,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Shader {
     pub name: String,

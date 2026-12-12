@@ -2,6 +2,7 @@
 //! `ShaderMount` draws it into a canvas: `u_time` is seconds × speed, `u_resolution` the
 //! canvas in device pixels, `u_pixelRatio` the scale it renders at.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen};
@@ -28,6 +29,20 @@ impl std::fmt::Display for RenderError {
 
 impl std::error::Error for RenderError {}
 
+struct CachedProgram {
+    definition: Cow<'static, Shader>,
+    result: Result<Program, String>,
+}
+
+// The registry is immutable. A caller can also supply a mutable definition
+// with the same name, so only borrow a verified registry entry.
+fn definition(shader: &Shader) -> Cow<'static, Shader> {
+    match crate::get(&shader.name) {
+        Some(builtin) if std::ptr::eq(builtin, shader) => Cow::Borrowed(builtin),
+        _ => Cow::Owned(shader.clone()),
+    }
+}
+
 struct Program {
     pipeline: wgpu::RenderPipeline,
     block: Block,
@@ -47,7 +62,7 @@ struct Inputs {
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    programs: HashMap<String, Result<Program, String>>,
+    programs: HashMap<String, CachedProgram>,
     target: Option<Offscreen>,
     noise: Option<(wgpu::TextureView, wgpu::Sampler, f32)>,
 }
@@ -155,7 +170,10 @@ impl Renderer {
             entries.push(wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) });
         }
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("paper"), layout: &layout, entries: &entries });
-        let time = r.block.member("u_time").map(|m| m.offset as u64);
+        // Match exactly the declarations that glsl::pack accepts for a scalar.
+        let time = r.block.member("u_time")
+            .filter(|m| matches!(m.ty, glsl::Ty::Float | glsl::Ty::Bool))
+            .map(|m| m.offset as u64);
         Ok(Program { pipeline, block: r.block, buffer, bind, time, noise_aspect, inputs: None })
     }
 
@@ -169,10 +187,21 @@ impl Renderer {
         }
         let (pw, ph) = (((w * scale).round() as u32).clamp(1, 8192), ((h * scale).round() as u32).clamp(1, 8192));
         let program = match self.programs.get_mut(&shader.name) {
-            Some(p) => p,
-            None => {
-                let p = self.compile(shader);
-                self.programs.entry(shader.name.clone()).or_insert(p)
+            Some(p) if std::ptr::eq(p.definition.as_ref(), shader) => &mut p.result,
+            Some(p) if p.definition.fragment == shader.fragment && p.definition.noise == shader.noise => {
+                // A different parameter table or set of constants can reuse the
+                // pipeline, but the next draw must pack its own uniform block.
+                if p.definition.params != shader.params || p.definition.constants != shader.constants {
+                    p.definition = definition(shader);
+                    if let Ok(program) = &mut p.result {
+                        program.inputs = None;
+                    }
+                }
+                &mut p.result
+            }
+            _ => {
+                let entry = CachedProgram { definition: definition(shader), result: self.compile(shader) };
+                &mut self.programs.entry(shader.name.clone()).insert_entry(entry).into_mut().result
             }
         };
         let program = program.as_mut().map_err(|e| RenderError::Compile { shader: shader.name.clone(), detail: e.clone() })?;

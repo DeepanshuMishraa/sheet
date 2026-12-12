@@ -96,6 +96,31 @@ fn every_shader_draws() {
 }
 
 #[test]
+fn a_reused_program_respects_the_current_definition_and_time_type() {
+    let gpu = match Gpu::try_new(Gpu::instance(), None) {
+        Ok(g) => g,
+        Err(e) if std::env::var("RUNE_ALLOW_NO_GPU").is_ok() => return eprintln!("skipping: no GPU ({e})"),
+        Err(e) => panic!("{e}"),
+    };
+    let mut renderer = Renderer::new(&gpu);
+    let params = get("mesh-gradient").expect("shader").parse_params(&json!({"speed":1.0}));
+    let mut shader = Shader {
+        name: "fixture".into(), label: String::new(), description: String::new(),
+        group: Group::Gradient, params: Vec::new(), constants: Default::default(), noise: false,
+        fragment: "uniform float u_red;\nuniform vec4 u_time;\nout vec4 color;\n\
+                   void main() { color = vec4(u_red, u_time.x, 0.0, 1.0); }".into(),
+    };
+    for red in [0, 0, 1, 1, 0] {
+        shader.constants.insert("u_red".into(), json!(red));
+        let frame = renderer.render(&shader, &params, (8.0, 8.0), 1.0, 1.0).expect("live draw");
+        assert_eq!(&frame.rgba[..4], &[red * 255, 0, 0, 255]);
+    }
+    shader.fragment = "out vec4 color;\nvoid main() { color = vec4(0.0, 0.0, 1.0, 1.0); }".into();
+    let frame = renderer.render(&shader, &params, (8.0, 8.0), 1.0, 1.0).expect("new fragment");
+    assert_eq!(&frame.rgba[..4], &[0, 0, 255, 255]);
+}
+
+#[test]
 fn reused_bindings_and_targets_match_fresh_draws() {
     let gpu = match Gpu::try_new(Gpu::instance(), None) {
         Ok(g) => g,
