@@ -973,6 +973,7 @@ fn with_window_input(app: rune::App<App>) -> rune::App<App> {
             }
             false
         })
+        .on_visibility(|s, visible, _| s.player.set_live_visibility(visible))
         .on_focus(|s, focused, _| {
             s.player.refresh_visibility();
             if !focused {

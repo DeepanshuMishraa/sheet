@@ -13,6 +13,7 @@ use rune::render::Gpu;
 use crate::{Params, Renderer, Shader};
 
 const FRAME: Duration = Duration::from_millis(33);
+const RETRY: Duration = Duration::from_millis(250);
 
 /// Node IDs are authored strings and may include any gallery name or prefix.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -34,15 +35,22 @@ impl Frames {
     }
 
     fn for_slots(slots: &[Slot]) -> Self {
-        let tiles = slots.iter().filter(|s| matches!(s.job.key, JobKey::Gallery(_))).count();
+        let tiles = slots
+            .iter()
+            .filter(|s| matches!(s.job.key, JobKey::Gallery(_)))
+            .count();
         let mut frames = Frames {
             nodes: HashMap::with_capacity(slots.len() - tiles),
             gallery: HashMap::with_capacity(tiles),
         };
         for slot in slots {
             match &slot.job.key {
-                JobKey::Node(id) => { frames.nodes.insert(id.clone(), slot.pixels.clone()); }
-                JobKey::Gallery(name) => { frames.gallery.insert(name, slot.pixels.clone()); }
+                JobKey::Node(id) => {
+                    frames.nodes.insert(id.clone(), slot.pixels.clone());
+                }
+                JobKey::Gallery(name) => {
+                    frames.gallery.insert(name, slot.pixels.clone());
+                }
             }
         }
         frames
@@ -84,13 +92,24 @@ struct Slot {
     drawn: AtomicBool,
 }
 
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(super) struct Probe {
+    pub attempts: usize,
+    pub renderer: std::sync::Weak<()>,
+    fail_next: bool,
+}
+
 #[derive(Default)]
 struct State {
+    #[cfg(test)]
+    probe: Probe,
     jobs: Arc<[Slot]>,
     running: bool,
     stopped: bool,
     window_visible: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     check_window: bool,
+    live_hidden: bool,
 }
 
 type Shared = Arc<(Mutex<State>, Condvar)>;
@@ -129,6 +148,16 @@ impl Player {
     pub fn observe_window(&self, visible: impl Fn() -> bool + Send + Sync + 'static) {
         if let Ok(mut state) = self.0.shared.0.lock() {
             state.window_visible = Some(Arc::new(visible));
+            state.check_window = true;
+        }
+        self.0.shared.1.notify_one();
+    }
+
+    /// Rune reports compositor occlusion even when the native window has no
+    /// minimized flag (notably on Wayland). Only a restore can clear this signal.
+    pub fn set_live_visibility(&self, visible: bool) {
+        if let Ok(mut state) = self.0.shared.0.lock() {
+            state.live_hidden = !visible;
             state.check_window = true;
         }
         self.0.shared.1.notify_one();
@@ -186,12 +215,7 @@ impl Player {
             .collect();
         let out = Frames::for_slots(&next);
         let previous = std::mem::replace(&mut state.jobs, next);
-        if !state.running
-            && state
-                .jobs
-                .iter()
-                .any(|slot| slot.animated || !slot.drawn.load(Ordering::Acquire))
-        {
+        if !state.running && needs_frame(&state.jobs) {
             let worker = shared.clone();
             match std::thread::Builder::new()
                 .name("sheet-shaders".into())
@@ -206,14 +230,45 @@ impl Player {
         drop(previous);
         out
     }
+
+    #[cfg(test)]
+    pub(super) fn probe(&self) -> (bool, Probe) {
+        let state = self.0.shared.0.lock().expect("player state");
+        (state.running, state.probe.clone())
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_next_gpu_start(&self) {
+        self.0
+            .shared
+            .0
+            .lock()
+            .expect("player state")
+            .probe
+            .fail_next = true;
+    }
 }
 
-#[cfg(test)]
-#[test]
-fn an_empty_window_never_spawns_a_worker() {
-    let player = Player::spawn();
-    assert!(player.set_jobs(Vec::new()).is_empty());
-    assert!(!player.0.shared.0.lock().expect("player state").running);
+fn needs_frame(jobs: &[Slot]) -> bool {
+    jobs.iter()
+        .any(|slot| slot.animated || !slot.drawn.load(Ordering::Acquire))
+}
+
+fn create_renderer(_shared: &Shared) -> Result<Renderer, String> {
+    #[cfg(test)]
+    {
+        let mut state = _shared.0.lock().expect("player state");
+        state.probe.attempts += 1;
+        if std::mem::take(&mut state.probe.fail_next) {
+            return Err("simulated device loss".into());
+        }
+    }
+    let renderer = Renderer::new(&Gpu::try_new(Gpu::instance(), None)?);
+    #[cfg(test)]
+    {
+        _shared.0.lock().expect("player state").probe.renderer = Arc::downgrade(&renderer.lifetime);
+    }
+    Ok(renderer)
 }
 
 fn run(shared: Shared) {
@@ -221,9 +276,13 @@ fn run(shared: Shared) {
     let start = Instant::now();
     let mut check_at = start;
     let mut renderer = None;
+    let mut retry = RETRY;
     let Ok(mut state) = lock.lock() else { return };
     loop {
-        if state.stopped || state.jobs.is_empty() {
+        if state.stopped
+            || state.jobs.is_empty()
+            || (renderer.is_none() && !needs_frame(&state.jobs))
+        {
             state.running = false;
             return;
         }
@@ -236,34 +295,57 @@ fn run(shared: Shared) {
         } else {
             None
         };
+        let live_hidden = state.live_hidden;
         let jobs = state.jobs.clone();
         drop(state);
 
-        if visibility.is_some_and(|visible| !visible()) {
-            // Retain the last pixels for restoration, but retire the shader
-            // device and textures. A restore without focus gets a timed check.
+        if live_hidden || visibility.is_some_and(|visible| !visible()) {
+            // Retain the pixels, release the device and textures outside the
+            // lock. A native-only minimize can restore without a focus event.
             renderer = None;
+            retry = RETRY;
             drop(jobs);
             let Ok(current) = lock.lock() else { return };
-            let Ok((s, _)) = cvar.wait_timeout_while(current, Duration::from_secs(1), |s| {
-                !s.stopped && !s.jobs.is_empty() && !s.check_window
-            }) else {
-                return;
+            state = if live_hidden {
+                let Ok(s) = cvar.wait_while(current, |s| {
+                    !s.stopped && !s.jobs.is_empty() && s.live_hidden
+                }) else {
+                    return;
+                };
+                s
+            } else {
+                let Ok((s, _)) = cvar.wait_timeout_while(current, Duration::from_secs(1), |s| {
+                    !s.stopped && !s.jobs.is_empty() && !s.check_window
+                }) else {
+                    return;
+                };
+                s
             };
-            state = s;
             check_at = Instant::now();
             continue;
         }
         let renderer = match renderer {
             Some(ref mut renderer) => renderer,
-            None => match Gpu::try_new(Gpu::instance(), None) {
-                Ok(gpu) => renderer.insert(Renderer::new(&gpu)),
+            None => match create_renderer(&shared) {
+                Ok(device) => {
+                    retry = RETRY;
+                    renderer.insert(device)
+                }
                 Err(e) => {
-                    if let Ok(mut state) = lock.lock() {
-                        state.running = false;
+                    if retry == RETRY {
+                        eprintln!("[sheet] shader GPU unavailable, retrying: {e}");
                     }
-                    eprintln!("[sheet] shaders draw empty: no GPU for them ({e})");
-                    return;
+                    drop(jobs);
+                    let Ok(current) = lock.lock() else { return };
+                    let Ok((s, _)) = cvar.wait_timeout_while(current, retry, |s| {
+                        !s.stopped && !s.live_hidden && !s.check_window && needs_frame(&s.jobs)
+                    }) else {
+                        return;
+                    };
+                    state = s;
+                    check_at = Instant::now();
+                    retry = (retry * 2).min(Duration::from_secs(4));
+                    continue;
                 }
             },
         };
@@ -285,7 +367,7 @@ fn run(shared: Shared) {
             // A new plan can arrive during a draw. Don't spend the remainder
             // of this frame rendering a gallery the user already closed.
             let Ok(current) = lock.lock() else { return };
-            if current.stopped || !Arc::ptr_eq(&current.jobs, &jobs) {
+            if current.stopped || current.live_hidden || !Arc::ptr_eq(&current.jobs, &jobs) {
                 break;
             }
             drop(current);

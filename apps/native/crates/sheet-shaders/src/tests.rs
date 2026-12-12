@@ -193,6 +193,60 @@ fn document_ids_cannot_alias_gallery_pixels_across_plan_changes() {
 }
 
 #[test]
+fn an_empty_window_never_spawns_a_worker() {
+    let player = Player::spawn();
+    assert!(player.set_jobs(Vec::new()).is_empty());
+    assert!(!player.probe().0);
+}
+
+#[test]
+fn hiding_releases_the_renderer_and_restore_retries_without_a_new_plan() {
+    use std::time::{Duration, Instant};
+    fn wait_for(description: &str, mut ready: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !ready() {
+            assert!(start.elapsed() < Duration::from_secs(10), "{description}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    if Gpu::try_new(Gpu::instance(), None).is_err() && std::env::var_os("RUNE_ALLOW_NO_GPU").is_some() {
+        return;
+    }
+    let player = Player::spawn();
+    // On Wayland the window can still report itself shown while occluded.
+    player.observe_window(|| true);
+    let shader = get("mesh-gradient").expect("shader");
+    let frames = player.set_jobs(vec![Job {
+        key: JobKey::Node("live".into()), shader,
+        params: shader.parse_params(&json!({"speed": 1.0})),
+        size: (40.0, 30.0), scale: 1.0, still: false,
+    }]);
+    let generation = || frames.nodes["live"].signature().1;
+    wait_for("initial frame", || generation() > 0);
+    let first = player.probe().1;
+    assert!(first.renderer.upgrade().is_some());
+
+    player.set_live_visibility(false);
+    wait_for("release the original renderer", || first.renderer.upgrade().is_none());
+    let paused = generation();
+    player.refresh_visibility();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(generation(), paused);
+    assert_eq!(player.probe().1.attempts, first.attempts);
+
+    player.fail_next_gpu_start();
+    player.set_live_visibility(true);
+    wait_for("resume without a new job or focus event", || generation() > paused);
+    let restored = player.probe().1;
+    assert!(restored.attempts >= first.attempts + 2);
+    assert!(restored.renderer.upgrade().is_some());
+    assert!(!restored.renderer.ptr_eq(&first.renderer));
+    player.set_jobs(Vec::new());
+    wait_for("retire the empty player", || !player.probe().0 && restored.renderer.upgrade().is_none());
+}
+
+#[test]
 fn the_player_defers_hidden_jobs_and_resumes_with_the_latest_plan() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};

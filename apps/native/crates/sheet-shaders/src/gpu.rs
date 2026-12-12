@@ -60,6 +60,8 @@ struct Inputs {
 }
 
 pub struct Renderer {
+    #[cfg(test)]
+    pub(super) lifetime: std::sync::Arc<()>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     programs: HashMap<String, CachedProgram>,
@@ -76,7 +78,11 @@ pub struct Frame {
 
 impl Renderer {
     pub fn new(gpu: &Gpu) -> Renderer {
-        Renderer { device: gpu.device.clone(), queue: gpu.queue.clone(), programs: HashMap::new(), target: None, noise: None }
+        Renderer {
+            #[cfg(test)]
+            lifetime: Default::default(),
+            device: gpu.device.clone(), queue: gpu.queue.clone(), programs: HashMap::new(), target: None, noise: None,
+        }
     }
 
     fn noise(&mut self) -> &(wgpu::TextureView, wgpu::Sampler, f32) {
