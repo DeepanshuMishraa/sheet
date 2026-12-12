@@ -13,7 +13,19 @@ ROOT = Path(__file__).resolve().parents[1]
 BASE = "08d9b59063939791aad3e2c1ed5ebd4477bf2fab"
 
 
+def require_baseline():
+    check = subprocess.run(
+        ["git", "cat-file", "-e", f"{BASE}^{{commit}}"], cwd=ROOT.parents[1], stderr=subprocess.DEVNULL,
+    )
+    if check.returncode:
+        raise SystemExit(
+            f"Missing baseline commit {BASE}. Fetch the main branch's history "
+            "(for a shallow clone, run git fetch --unshallow origin main) and retry."
+        )
+
+
 def baseline(folder):
+    require_baseline()
     # Keep production code and the pinned dependency graph at the old commit.
     archive = subprocess.check_output([
         "git", "archive", BASE, "apps/native", "skills/sheet-design-guide",

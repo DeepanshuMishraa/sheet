@@ -10,6 +10,10 @@ Run the commands below from `apps/native` on macOS or Linux with a clean checkou
 
 ## Reproduce the comparison
 
+The checkout must contain the baseline commit `08d9b59`. In a shallow clone, run
+`git fetch --unshallow origin main` before building. The builder checks for the
+commit before exporting the fixture.
+
 ```sh
 out=$(mktemp -d)
 python3 scripts/build-bench.py "$out" --motion
