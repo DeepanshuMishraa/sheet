@@ -291,6 +291,69 @@ fn racing_sessions_have_one_cas_winner_and_idempotent_retries() {
     }
 }
 
+fn disconnect(addr: std::net::SocketAddr, session: &str) {
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    write!(stream, "DELETE /mcp HTTP/1.1\r\nHost: x\r\nMcp-Session-Id: {session}\r\nConnection: close\r\n\r\n").expect("send");
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).expect("response");
+    assert!(reply.starts_with("HTTP/1.1 200"));
+}
+
+#[test]
+fn reused_display_names_do_not_inherit_comment_edits_or_reactions() {
+    let dir = tempfile::tempdir().expect("directory");
+    let path = dir.path().join("sheet.db");
+    let db = sheet_db::Db::open(&path).expect("open");
+    let design = db.create("Review").expect("design").id;
+    let addr = crate::spawn("127.0.0.1:0", path, Default::default()).expect("server");
+    let init = || post(addr, None, &json!({"id":1, "method":"initialize", "params":{"clientInfo":{"name":"codex"}}})).0;
+    let first = init();
+    let (root, failed) = call(addr, &first, "createComment", json!({
+        "designId": design, "body": "Original", "anchor": {"kind":"canvas", "pageId":null, "at":[20,40]}
+    }));
+    assert!(!failed, "{root}");
+    let thread = root["id"].as_str().expect("thread");
+    let root_id = root["messages"][0]["id"].as_str().expect("root message");
+    let (reply, failed) = call(addr, &first, "replyToComment", json!({
+        "designId":design, "commentId":thread, "body":"Reply"
+    }));
+    assert!(!failed, "{reply}");
+    assert_eq!(reply["message"]["author"], "Codex");
+    let reply_id = reply["message"]["id"].as_str().expect("reply");
+    let edit = |sid: &str, id: &str, body: &str| call(addr, sid, "editCommentMessage", json!({
+        "designId":design, "commentId":thread, "messageId":id, "body":body
+    })).1;
+    let react = |sid: &str, agree: bool| call(addr, sid, "reactToComment", json!({
+        "designId":design, "commentId":thread, "messageId":reply_id, "agree":agree
+    })).1;
+    let legacy = db.reply_to_comment(&design, thread, "Codex", "Legacy").expect("old client");
+    assert!(edit(&first, &legacy.id, "Overwrite"));
+    assert!(!edit(&first, root_id, "Edited"));
+    assert!(!react(&first, true));
+    disconnect(addr, &first);
+    let next = init();
+    assert_ne!(first, next);
+    assert!(edit(&next, root_id, "Overwrite"));
+    assert!(edit(&next, reply_id, "Overwrite"));
+    assert!(edit(&first, reply_id, "Expired"));
+    assert!(react(&first, false));
+    assert!(react("unregistered", true));
+    assert!(!react(&next, false));
+    let replies = || db.comment(&design, thread).expect("thread").messages;
+    assert_eq!(replies()[1].agreements, ["Codex"]);
+    assert!(!react(&next, true));
+    assert_eq!(replies()[1].agreements, ["Codex", "Codex"]);
+    assert!(!react(&next, false));
+    let messages = replies();
+    assert_eq!(messages[0].body, "Edited");
+    assert_eq!(messages[1].body, "Reply");
+    assert_eq!(messages[2].body, "Legacy");
+    assert_eq!(messages[1].agreements, ["Codex"]);
+    assert!(messages.iter().all(|m| m.author == "Codex"));
+    let events = db.comment_activity(&design, thread).expect("activity");
+    assert!(events.iter().all(|e| e.author == "Codex"));
+}
+
 #[test]
 fn closing_a_session_releases_presence_and_keeps_other_agent_names_unique() {
     let dir = tempfile::tempdir().expect("test directory");
@@ -303,11 +366,7 @@ fn closing_a_session_releases_presence_and_keeps_other_agent_names_unique() {
     let visit = |session: &str| assert!(!call(addr, session, "listPages", json!({"designId": design})).1);
     visit(&first);
     visit(&second);
-    let mut stream = TcpStream::connect(addr).expect("connect");
-    write!(stream, "DELETE /mcp HTTP/1.1\r\nHost: x\r\nMcp-Session-Id: {first}\r\nConnection: close\r\n\r\n").expect("send");
-    let mut reply = String::new();
-    stream.read_to_string(&mut reply).expect("response");
-    assert!(reply.starts_with("HTTP/1.1 200"));
+    disconnect(addr, &first);
     assert_eq!(presence.in_design(&design, sheet_db::now_ms()).len(), 1);
     visit(&init());
     let agents = presence.in_design(&design, sheet_db::now_ms());

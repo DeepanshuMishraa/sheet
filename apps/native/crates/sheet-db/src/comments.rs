@@ -418,6 +418,24 @@ pub struct Activity {
     pub created_at: i64,
 }
 
+/// Keep the existing author keys and reaction primary key. New MCP authors
+/// include a session-specific digest so a recycled display name cannot inherit
+/// ownership. Never store a bearer token in a message or activity event.
+pub fn agent_author(name: &str, session: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("mcp:{:x}:{name}", Sha256::digest(session.as_bytes()))
+}
+
+/// Legacy messages and the local user have always stored plain display names.
+fn display_author(key: String) -> String {
+    match key.strip_prefix("mcp:").and_then(|s| s.split_once(':')) {
+        Some((digest, name)) if digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            name.to_owned()
+        }
+        _ => key,
+    }
+}
+
 pub fn mention(body: &str) -> Option<&'static str> {
     body.split(|c: char| !c.is_ascii_alphanumeric() && c != '@' && c != '-')
         .find_map(|word| {
@@ -534,7 +552,7 @@ impl Db {
             let (sequence, author, event, created_at) = r.map_err(sql("read comment activity"))?;
             Ok(Activity {
                 sequence,
-                author,
+                author: display_author(author),
                 event: decode(&event, id)?,
                 created_at,
             })
@@ -696,11 +714,15 @@ impl Db {
             .query_map(params![id, LOCAL_USER], |r| {
                 Ok(Message {
                     id: r.get(0)?,
-                    author: r.get(1)?,
+                    author: display_author(r.get(1)?),
                     body: r.get(2)?,
                     created_at: r.get(3)?,
                     edited_at: r.get(4)?,
-                    agreements: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
+                    agreements: serde_json::from_str::<Vec<String>>(&r.get::<_, String>(5)?)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(display_author)
+                        .collect(),
                 })
             })
             .map_err(sql("list replies"))?
@@ -753,7 +775,7 @@ impl Db {
     ) -> Result<Message, DbError> {
         let message = Message {
             id: new_id("reply"),
-            author: author.into(),
+            author: display_author(author.into()),
             body: text.into(),
             created_at: at,
             edited_at: None,

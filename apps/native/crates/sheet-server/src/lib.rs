@@ -320,7 +320,8 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
 fn agent_for(shared: &Shared, session: Option<&str>) -> Arc<Agent> {
     let sessions = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
     session.and_then(|s| sessions.active.get(s)).map(|(_, agent)| agent.clone())
-        .unwrap_or_else(|| Arc::new(Agent { session: session.unwrap_or("anonymous").to_owned(), kind: AgentKind::Other, name: "Agent".into() }))
+        // A client-supplied or expired id must not confer ownership of saved comments.
+        .unwrap_or_else(|| Arc::new(Agent { session: String::new(), kind: AgentKind::Other, name: "Agent".into() }))
 }
 
 /// One JSON-RPC message (or batch). Returns the HTTP status, the response (none for
@@ -339,7 +340,11 @@ fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<String>) -> (u16, O
         Some(match method {
             "initialize" => {
                 let client = params.pointer("/clientInfo/name").and_then(Value::as_str).unwrap_or("agent");
-                let sid = sheet_model::new_id("mcp");
+                let mut bytes = [0; 16];
+                if getrandom::getrandom(&mut bytes).is_err() {
+                    return Some(rpc_error(id, -32603, "Unable to open a new session. Retry initialize."));
+                }
+                let sid = format!("mcp_{:032x}", u128::from_be_bytes(bytes));
                 let kind = AgentKind::from_client(client);
                 shared.sessions.lock().unwrap_or_else(|e| e.into_inner()).add(&sid, kind);
                 new_session = Some(sid);
