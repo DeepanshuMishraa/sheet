@@ -4,6 +4,8 @@ import contextlib
 import importlib.util
 import io
 import os
+import sqlite3
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -16,6 +18,28 @@ def load_script(name):
 
 
 driver = load_script("mcp-load")
+
+
+class CatalogTests(unittest.TestCase):
+    def test_warm_home_rejects_missing_empty_and_corrupt_tiles(self):
+        with tempfile.TemporaryDirectory() as data:
+            root = Path(data)
+            with contextlib.closing(sqlite3.connect(root / "sheet.db")) as db:
+                db.executescript("""
+                    CREATE TABLE design(id TEXT, revision INTEGER);
+                    INSERT INTO design VALUES ('demo', 3);
+                    CREATE TABLE asset_clock(id INTEGER, stamp INTEGER);
+                    INSERT INTO asset_clock VALUES (1, 5);
+                """)
+            folder = root / "thumbnails"
+            folder.mkdir()
+            (folder / "demo@2-5.png").touch()
+            tile = folder / "demo@3-5.png"
+            for payload in (None, b"", b"\x89PNG\r\n\x1a\ntruncated"):
+                if payload is not None:
+                    tile.write_bytes(payload)
+                with self.subTest(payload=payload), self.assertRaisesRegex(RuntimeError, tile.name):
+                    driver.warm_thumbnail(root, "demo")
 
 
 class ChildSignalTests(unittest.TestCase):

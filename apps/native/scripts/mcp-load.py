@@ -283,6 +283,46 @@ def thumbnails(binary, data, env, cycles):
                 out.writerow((i, round(elapsed * 1e6), hashlib.sha256(b"".join(sorted(hashes))).hexdigest()))
 
 
+def warm_thumbnail(root, design):
+    """Check the exact 2x RGBA tile that Home will read for this catalog."""
+    from contextlib import closing
+    import sqlite3
+    import struct
+    import zlib
+
+    with closing(sqlite3.connect((root / "sheet.db").as_uri() + "?mode=ro", uri=True)) as db:
+        revision, = db.execute("SELECT revision FROM design WHERE id = ?", (design,)).fetchone()
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'asset_clock'").fetchone():
+            stamp, = db.execute("SELECT stamp FROM asset_clock WHERE id = 1").fetchone()
+        else:
+            # The baseline derived its stamp from count, creation times and sizes.
+            # This fixture has no assets, so all three terms are zero.
+            assert not db.execute("SELECT 1 FROM asset LIMIT 1").fetchone()
+            stamp = 0
+    path = root / "thumbnails" / f"{design}@{revision}-{stamp}.png"
+    try:
+        png = path.read_bytes()
+        assert png.startswith(b"\x89PNG\r\n\x1a\n")
+        assert png[12:29] == b"IHDR" + struct.pack(">IIBBBBB", 768, 496, 8, 6, 0, 0, 0)
+        payload = bytearray()
+        offset = 8
+        while offset < len(png):
+            length, kind = struct.unpack_from(">I4s", png, offset)
+            end = offset + 8 + length
+            crc, = struct.unpack_from(">I", png, end)
+            assert zlib.crc32(png[offset + 4:end]) == crc
+            if kind == b"IDAT":
+                payload.extend(png[offset + 8:end])
+            offset = end + 4
+            if kind == b"IEND":
+                break
+        assert kind == b"IEND" and offset == len(png)
+        assert len(zlib.decompress(payload)) == (768 * 4 + 1) * 496
+    except (OSError, AssertionError, struct.error, zlib.error) as exc:
+        raise RuntimeError(f"Warm Home needs a saved, readable thumbnail at {path}") from exc
+    return path
+
+
 def open_tile(binary, data, env, design, cycles):
     """Time a press on an existing design tile through its first editor frame."""
     from pathlib import Path
@@ -306,8 +346,15 @@ def open_tile(binary, data, env, design, cycles):
         camera = [k for k, frame in enumerate(frames) for n in frame.get("m", [])
                   if n["nm"].endswith("/canvas/camera")]
         assert len(frames) == 11 and camera and camera[0] == 8, (len(frames), camera)
-        if i:  # The first launch creates the thumbnail used by all measured runs.
-            out.writerow((i, "open from Home", round(frames[8]["quality"]["cpu_ms"] * 1000)))
+        if not i:
+            tile = warm_thumbnail(Path(data), design)
+            saved = tile.stat()
+            continue
+        # A decode miss can redraw the thumbnail during a measured launch.
+        current = tile.stat()
+        if not os.path.samestat(saved, current) or current.st_mtime_ns != saved.st_mtime_ns:
+            raise RuntimeError(f"Warm Home unexpectedly regenerated {tile} during sample {i}")
+        out.writerow((i, "open from Home", round(frames[8]["quality"]["cpu_ms"] * 1000)))
 
 
 def seed_switches(tool, html):
@@ -493,6 +540,8 @@ def run(port, args, editor, signals):
             marker = f"Updated {version}." if version >= 0 else "Item 0-0"
             if name == "setText":
                 assert result["applied"] and version == cycle
+            elif name == "listPages":
+                assert result["pages"] == [{"pageId": None, "name": "Page 1", "bounded": False}], result
             elif name == "getTreeSummary":
                 assert marker in result["outline"]
             elif name == "getComputedStyles":
