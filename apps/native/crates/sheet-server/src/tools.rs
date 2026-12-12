@@ -230,11 +230,21 @@ impl Ctx<'_> {
             Applied::Duplicate { revision } => Ok((revision, Vec::new())),
         }
     }
+}
 
+impl crate::Shared {
     /// The note appended to a design-scoped result while another agent is there.
-    pub fn company(&self, design: &str, tool: &str, nodes: &[String]) -> Option<String> {
+    pub(super) fn company(&self, agent: &Agent, design: &str, tool: &str, nodes: &[String]) -> Option<String> {
+        // A long-running tool can outlive its session. Hold the registry lock
+        // through touch, in the same order as disconnect, then format outside it.
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, current) = sessions.active.get(&agent.session)?;
+        if !std::ptr::eq(current.as_ref(), agent) {
+            return None;
+        }
         let now = now_ms();
-        let others = self.presence.touch(design, self.agent, tool, nodes, now, true);
+        let others = self.presence.touch(design, agent, tool, nodes, now, true);
+        drop(sessions);
         if others.is_empty() {
             return None;
         }
@@ -255,7 +265,9 @@ impl Ctx<'_> {
         }
         Some(note)
     }
+}
 
+impl Ctx<'_> {
     fn insert_shader(&self, args: &Value) -> Out {
         let db = self.db;
         let design = str_arg(args, "designId")?;

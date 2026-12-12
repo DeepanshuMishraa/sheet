@@ -355,6 +355,26 @@ fn reused_display_names_do_not_inherit_comment_edits_or_reactions() {
 }
 
 #[test]
+fn a_request_finishing_after_disconnect_cannot_revive_presence() {
+    let shared = crate::Shared::new(Default::default(), Default::default());
+    let register = |sid| {
+        shared.sessions.lock().expect("sessions").add(sid, crate::AgentKind::Codex);
+        crate::agent_for(&shared, Some(sid))
+    };
+    let first = register("one");
+    shared.company(&first, "design", "listPages", &[]);
+    assert_eq!(shared.presence.in_design("design", sheet_db::now_ms()).len(), 1);
+    shared.disconnect("one");
+    let other = register("two");
+    shared.company(&other, "design", "listPages", &[]);
+    // A wait already in progress still has its Arc<Agent> at this point.
+    assert!(shared.company(&first, "design", "waitForComments", &[]).is_none());
+    let current = shared.presence.in_design("design", sheet_db::now_ms());
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].agent.session, "two");
+}
+
+#[test]
 fn closing_a_session_releases_presence_and_keeps_other_agent_names_unique() {
     let dir = tempfile::tempdir().expect("test directory");
     let presence = crate::Presence::default();

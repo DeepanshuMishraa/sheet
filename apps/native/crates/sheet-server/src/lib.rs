@@ -99,6 +99,12 @@ struct Shared {
 }
 
 impl Shared {
+    fn disconnect(&self, sid: &str) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.remove(sid);
+        self.presence.disconnect(sid);
+    }
+
     fn new(db_path: PathBuf, presence: Presence) -> Shared {
         Shared { db_path, presence, pages: Default::default(), screenshots: Default::default(), sessions: Mutex::default(), tools: serde_json::from_str(TOOLS_JSON).unwrap_or(Value::Array(Vec::new())) }
     }
@@ -251,9 +257,7 @@ fn handle(shared: &Shared, db: &Db, bound: SocketAddr, mut request: Request) {
         (Method::Get, "/mcp") => respond(request, 405, json!({ "error": "This server answers POST /mcp with JSON; it opens no event stream." }).to_string(), Vec::new()),
         (Method::Delete, "/mcp") => {
             if let Some(session) = request.headers().iter().find(|h| h.field.equiv("Mcp-Session-Id")) {
-                let id = session.value.as_str();
-                shared.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
-                shared.presence.disconnect(id);
+                shared.disconnect(session.value.as_str());
             }
             respond(request, 200, "{}".into(), Vec::new());
         }
@@ -381,7 +385,7 @@ fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<String>) -> (u16, O
                 };
                 if let Some(design) = args.get("designId").and_then(Value::as_str)
                     && name != "finishWork"
-                    && let Some(note) = ctx.company(design, name, &tools::touched_nodes(name, args))
+                    && let Some(note) = shared.company(&agent, design, name, &tools::touched_nodes(name, args))
                 {
                     content.push(text_block(note));
                 }
