@@ -1,5 +1,9 @@
 # Native latency and resource use
 
+The [12 December 2026 comparison](benchmarks/2026-12-12/README.md) covers 20 workloads,
+including concurrent MCP edits, input replay, Play, memory after disconnect and the
+tradeoffs measured against the previous performance pass.
+
 These fixtures run against temporary catalogs. They use the local Rust toolchain,
 Python 3.9 or newer, SQLite, and a GPU for rendering. They use no personal designs.
 Run the commands below from `apps/native` on macOS or Linux with a clean checkout.
