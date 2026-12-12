@@ -25,6 +25,13 @@ it saves three rounds. To narrow the run, pass `--only editor burst writers`
 and use a fresh output directory. Pass `--summarize` with the original case
 selection to regenerate the CSVs without rerunning the workloads.
 
+For a longer check, use a separate directory. This optional case takes about
+four minutes per pair. It needs `ps` on the host.
+
+```sh
+python3 scripts/bench-native.py "$out/base" "$out/head" "$out/sustained" --only sustained
+```
+
 - `results/<round>/<version>/` holds the per-case logs and timings.
 - `rounds.csv` reports each run separately. Millisecond columns use nearest-rank
   percentiles. CPU, peak RSS and late frames have one value per run.
@@ -67,6 +74,7 @@ of the two peaks.
 | `server` | Eight MCP sessions, 200 cycles of eight calls each at 160 scheduled requests/s. One text edit, a scoped outline, two 20-node style reads, a scoped document, the design list, a deep outline and the page list. |
 | `editor` | Same traffic with an open editor in the server process. Each tick polls for edits, pans, zooms, changes selection every 30 ticks and advances a Rune frame. The observed revision must never go backwards and must catch up after the last edit. |
 | `burst` | Same editor and request rate with eight clients scheduled together every 50 ms. |
+| `sustained` | Two minutes of staggered editor traffic, 19,200 calls and 7,200 scheduled frames. An external sampler records the editor process's resident memory about once per second. The four RSS values per run are medians of 15-second windows, measured from load driver launch. |
 | `writers` | 100 synchronized batches of eight writers editing separate text nodes from the same revision. Each writer retries its own transaction on a stale revision. Verify all eight commits, idempotent replay, and final text after every batch. |
 | `sessions` | 100 waves of 16 new clients over four designs of 968 nodes. Each client initializes, edits or reads once, then disconnects. Timings include all three requests. Readers verify they received the right design at the reported revision. |
 | `screenshots` | Eight frames, 968 nodes. Each of 72 cycles requests eight PNGs of a freshly edited frame, eight repeats and eight distinct frames. Check dimensions, revision, target and image hashes. |
@@ -77,7 +85,7 @@ in order, so any backlog counts towards latency. Readers can overlap. For synchr
 it starts at barrier release and includes retries. `frame work` measures the
 editor update and headless frame. `frame completion` adds scheduling delay.
 A late frame finishes more than 16.67 ms after its scheduled tick. This is a
-CPU deadline count over 600 frames. Actual display delivery is outside this test.
+CPU deadline count over 600 frames, or 7,200 for `sustained`. Actual display delivery is outside this test.
 Play's in-process edits signal the event stream after commit. A 100 ms timed
 check still covers writes made by standalone processes.
 

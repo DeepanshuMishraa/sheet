@@ -9,6 +9,7 @@ import re
 import statistics
 import subprocess
 import sys
+import time
 from collections import defaultdict
 from pathlib import Path
 
@@ -21,7 +22,32 @@ LOAD = {
     "writers": ["--writers", "--cycles", "100"],
     "sessions": ["--sessions", "--frames", "8", "--cycles", "100"],
     "screenshots": ["--screenshots", "--frames", "8", "--cycles", "72"],
+    "sustained": ["--cycles", "2400"],
 }
+EDITOR = ("editor", "burst", "sustained")
+
+
+def sample_residency(driver, log, path):
+    """Observe the editor from outside the load driver so ps stays out of its CPU total."""
+    start = time.monotonic()
+    with path.open("w", newline="") as output:
+        rows = csv.writer(output, lineterminator="\n")
+        rows.writerow(("seconds", "rss_kib"))
+        pid = None
+        while driver.poll() is None:
+            try:
+                driver.wait(timeout=1)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            if pid is None:
+                match = re.search(r"server pid=(\d+)", log.read_text())
+                if not match:
+                    continue
+                pid = match[1]
+            result = subprocess.run(["ps", "-p", pid, "-o", "rss="], capture_output=True, text=True)
+            if result.returncode == 0 and result.stdout.strip():
+                rows.writerow((round(time.monotonic() - start, 3), int(result.stdout)))
 
 
 def quantiles(values):
@@ -39,11 +65,15 @@ def run(build, output, case):
         command = [sys.executable, str(Path(__file__).with_name("mcp-load.py")), str(build / "sheet-mcp"), *LOAD[case]]
         if case == "motion":
             command.extend(["--motion", str(build / "sheet-tooling")])
-        if case in ("editor", "burst"):
+        if case in EDITOR:
             command[2] = str(build / "sheet-test")
             command.extend(["--editor-trace", str(frames)])
         with log.open("w") as err, data.open("w") as out:
-            subprocess.run(command, stdout=out, stderr=err, env=env, check=True)
+            with subprocess.Popen(command, stdout=out, stderr=err, env=env) as driver:
+                if case == "sustained":
+                    sample_residency(driver, log, output / "sustained-rss.csv")
+                if driver.wait():
+                    raise subprocess.CalledProcessError(driver.returncode, command)
     else:
         if case == "play":
             binary = build / "sheet_server-test"
@@ -91,15 +121,23 @@ def collect(folder, case):
                     times["all calls"].append(us)
                     times[r["lane"] + " " + r["tool"]].append(us)
                     times["client start lag"].append(int(r["send_lag_us"]))
-        if case in ("editor", "burst"):
+        if case in EDITOR:
             with (folder / (case + "-frames.csv")).open() as data:
                 for r in csv.DictReader(data):
                     if int(r["tick"]) >= 24:  # 8 warmup cycles at 160 requests/s and 60 Hz
                         times["frame work"].append(int(r["work_us"]))
                         times["frame completion"].append(int(r["delay_us"]) + int(r["work_us"]))
             frames = times["frame completion"]
-            assert len(frames) == 600
-            yield ("missed 60 Hz", "frames", 600, sum(us > 1e6 / 60 for us in frames), "", "")
+            assert len(frames) == (7200 if case == "sustained" else 600)
+            yield ("missed 60 Hz", "frames", len(frames), sum(us > 1e6 / 60 for us in frames), "", "")
+        if case == "sustained":
+            with (folder / "sustained-rss.csv").open() as data:
+                readings = [(float(r["seconds"]), int(r["rss_kib"])) for r in csv.DictReader(data)]
+            # Fixed windows leave startup and process shutdown outside the samples.
+            for start in (10, 40, 70, 100):
+                window = [rss / 1024 for at, rss in readings if start <= at < start + 15]
+                assert len(window) >= 10, (folder, start, len(window))
+                yield (f"RSS at {start}-{start + 15} s", "MiB", 1, round(statistics.median(window), 1), "", "")
         assert times, folder
     for name, values in times.items():
         yield (name, "ms", *quantiles(values))
@@ -116,7 +154,8 @@ def main():
     args = parser.parse_args()
     if not __debug__:
         parser.error("Run Python without -O to enable the benchmark assertions")
-    cases = args.only or (*ACTIONS, "play", *(key for key in LOAD if key != "motion" or args.motion))
+    loads = (k for k in LOAD if k != "sustained" and (k != "motion" or args.motion))
+    cases = args.only or (*ACTIONS, "play", *loads)
     if args.rounds < 1:
         parser.error("rounds must be positive")
     args.output.mkdir(parents=True, exist_ok=True)
