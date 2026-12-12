@@ -880,35 +880,6 @@ fn toolbar(t: &Theme, ed: &Editor) -> El {
         .child(el().w(4.0))
         .child(vdivider(t))
         .child(el().w(4.0))
-        .child(tool(t, "tool/insert", "plus", false).help("Insert").on_press(|s: &mut App| {
-            s.open_menu(Menu::new("tool/insert", |s, id, tx| match id {
-                "image" => {
-                    let title = "Upload image";
-                    tx.open_files(rune::FileDialogOptions { title: title.into(), ..Default::default() }.filter(title, &["png", "jpg", "jpeg", "gif", "webp"]),
-                        |s: &mut App, result, _| match result {
-                            Ok(Some(paths)) => s.with_editor(|e, db| {
-                                e.upload_assets(db, &paths);
-                                e.set_left(LeftTab::Assets);
-                            }),
-                            Ok(None) => {}
-                            Err(err) => {
-                                if let Some(e) = s.editor_mut() {
-                                    e.status = Some(format!("Could not open the file picker ({err})."));
-                                }
-                            }
-                        });
-                }
-                "shader" => s.with_editor(|e, _| e.set_left(LeftTab::Shaders)),
-                "icon" => s.with_editor(|e, _| e.set_left(LeftTab::Icons)),
-                _ => {}
-            })
-            .item(Item::new("shader", "Shader"))
-            .item(Item::new("image", "Image…"))
-            .item(Item::new("icon", "Icon")));
-        }))
-        .child(el().w(4.0))
-        .child(vdivider(t))
-        .child(el().w(4.0))
         .child(tool(t, "tool/comment", "comment", ed.tool == Tool::Comment).help("Comment  C").on_press(|s: &mut App| s.with_editor(|e, db| e.begin_comment_mode(db))))
 }
 

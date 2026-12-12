@@ -207,7 +207,7 @@ impl App {
             ThemeChoice::Light => Theme::light(),
             ThemeChoice::Dark => Theme::dark(),
         };
-        base.with_accent(self.prefs.accent).with_liquid(self.prefs.glass())
+        base.with_accent(self.prefs.accent).with_materials(self.prefs.vibrancy, self.prefs.glass())
     }
 
     pub fn open_settings(&mut self) {
@@ -1468,19 +1468,13 @@ fn main() {
     // The view draws the titlebar (traffic lights over it on macOS); panels sit on the
     // window's vibrancy there, Mica on Windows 11, compositor blur on Wayland. macOS draws its
     // materials only in a transparent window.
-    let backdrop = if cfg!(target_os = "windows") {
-        rune::WindowBackdrop::Mica
-    } else if cfg!(target_os = "linux") {
-        rune::WindowBackdrop::Blur
-    } else {
-        rune::WindowBackdrop::None
-    };
-    let options = rune::WindowOptions::default().transparent(cfg!(target_os = "macos"));
+    let prefs = settings::Prefs::load();
+    let options = rune::WindowOptions::default().transparent(cfg!(target_os = "macos") && prefs.vibrancy);
     let app = with_window_input(rune::App::new(spec))
         .window_options(options)
-        .color_scheme(settings::Prefs::load().theme.scheme())
+        .color_scheme(prefs.theme.scheme())
         .titlebar(rune::Titlebar::new(48.0).traffic_lights(18.0, 17.0))
-        .window_backdrop(backdrop)
+        .window_backdrop(prefs.window_backdrop())
         .on_quit(save_cameras_on_quit)
         // The window's vibrancy and the titlebar capsules.
         .max_native_materials(12);

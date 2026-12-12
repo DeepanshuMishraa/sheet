@@ -9,8 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Whether the screen on show wants the light material, set as the view is built.
 static LIGHT: AtomicBool = AtomicBool::new(false);
 
-/// Records whether the window's screen is light (the native view shows) or dark (Rune's
-/// sidebar material carries it).
+/// The native view is visible only in light mode with vibrancy enabled.
 pub(crate) fn want_light(light: bool) {
     LIGHT.store(light, Ordering::Relaxed);
 }
@@ -26,7 +25,7 @@ pub(crate) struct Material {
 
 #[cfg(target_os = "macos")]
 impl Material {
-    /// Shows the material in light and hides it in dark, installing it in `window` first.
+    /// Install the material when first requested and hide it when no longer needed.
     pub(crate) fn sync(&mut self, window: &objc2_app_kit::NSWindow, number: isize) {
         let light = LIGHT.load(Ordering::Relaxed);
         if let Some((n, view)) = self.installed.as_ref() {
@@ -37,10 +36,12 @@ impl Material {
                 return;
             }
             view.removeFromSuperview();
+            self.installed = None;
         }
-        self.installed = sheet_appkit::material_behind_content(window, objc2_app_kit::NSVisualEffectMaterial::FullScreenUI).map(|view| {
-            view.setHidden(!light);
-            (number, view)
-        });
+        if !light {
+            return;
+        }
+        self.installed = sheet_appkit::material_behind_content(window, objc2_app_kit::NSVisualEffectMaterial::FullScreenUI)
+            .map(|view| (number, view));
     }
 }

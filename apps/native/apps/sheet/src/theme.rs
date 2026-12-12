@@ -27,9 +27,10 @@ pub struct Theme {
     pub selection: Color,
     /// Components and their instances: layer rows, canvas outlines, the component panel.
     pub component: Color,
-    /// The tint laid over the window's vibrancy (macOS sidebar material), or the solid colour
-    /// where there is none.
-    pub vibrancy: Color,
+    /// Whether the interface can use translucent materials.
+    pub vibrancy: bool,
+    /// Tint over the macOS window material.
+    pub vibrancy_tint: Color,
     /// The raised content card the canvas and lists sit in.
     pub card: Color,
     /// Floating chrome over the canvas: toolbars, popovers, toasts.
@@ -40,7 +41,7 @@ pub struct Theme {
     pub field: Color,
     /// The well's edge: transparent at rest (kept so wells keep their shape on focus).
     pub field_edge: Color,
-    /// Liquid glass on floating chrome and controls (Settings › Liquid Glass); off is solid.
+    /// Liquid glass on floating chrome and controls.
     pub liquid: bool,
 }
 
@@ -76,7 +77,8 @@ impl Theme {
             // Light: a thin white lift over the window's full-screen UI material
             // (`window_material`), which runs a little dark on its own; the desktop's colour
             // still comes through. Chrome takes only this colour (see `vibrant_fill`).
-            vibrancy: hex("#ffffff").alpha(0.18),
+            vibrancy: true,
+            vibrancy_tint: hex("#ffffff").alpha(0.18),
             card: hex("#ffffff"),
             float: hex("#ffffff"),
             shadow: Color::BLACK.alpha(0.08),
@@ -109,7 +111,8 @@ impl Theme {
             destructive: hex("#f87171"),
             selection: hex("#4d8dff"),
             component: hex("#c77dff"),
-            vibrancy: hex("#1c1c1c").alpha(0.7),
+            vibrancy: true,
+            vibrancy_tint: hex("#1c1c1c").alpha(0.7),
             card: hex("#212121"),
             float: hex("#262626"),
             shadow: Color::BLACK.alpha(0.4),
@@ -135,15 +138,19 @@ impl Theme {
         self
     }
 
-    pub fn with_liquid(mut self, liquid: bool) -> Theme {
-        self.liquid = liquid;
+    pub fn with_materials(mut self, vibrancy: bool, liquid: bool) -> Theme {
+        self.vibrancy = vibrancy;
+        self.liquid = vibrancy && liquid;
         self
     }
 
-    /// The fill of a pane on the window (the home card, the canvas, the side panels): clear
-    /// on macOS, so the window's vibrancy shows through every pane; `solid` elsewhere.
+    pub fn vibrant_window(&self) -> bool {
+        cfg!(target_os = "macos") && self.vibrancy
+    }
+
+    /// Clear panes let the native window material show through.
     pub fn pane(&self, solid: Color) -> Color {
-        if cfg!(target_os = "macos") { Color::TRANSPARENT } else { solid }
+        if self.vibrant_window() { Color::TRANSPARENT } else { solid }
     }
 
     /// Whether floating chrome draws the refracting liquid-glass lens.
@@ -207,7 +214,7 @@ pub fn wash(t: &Theme) -> Color {
 /// the faint wash on top. No box shadows: Rune fills them under the box, which reads as a haze.
 /// Elsewhere there is no vibrancy, so it is the solid slab.
 pub fn vibrant_chrome(t: &Theme, e: rune::El) -> rune::El {
-    if cfg!(target_os = "macos") { vibrant_fill(t, e).border(1.0, t.edge) } else { solid(t, e) }
+    if t.vibrant_window() { vibrant_fill(t, e).border(1.0, t.edge) } else { solid(t, e) }
 }
 
 /// The window's vibrancy redrawn on `e` over Sheet's own content: what is under it blurred,
@@ -216,7 +223,7 @@ pub fn vibrant_fill(t: &Theme, e: rune::El) -> rune::El {
     let wash = if t.dark { Color::WHITE } else { Color::BLACK };
     // Light stays translucent: the window's material reads through, and the blur still keeps
     // canvas content under it quiet.
-    e.fill(t.vibrancy.mix(wash, if t.dark { 0.06 } else { 0.04 }).alpha(if t.dark { 0.86 } else { 0.3 })).backdrop_blur(30.0)
+    e.fill(t.vibrancy_tint.mix(wash, if t.dark { 0.06 } else { 0.04 }).alpha(if t.dark { 0.86 } else { 0.3 })).backdrop_blur(30.0)
 }
 
 /// Floating chrome with liquid glass off: an opaque float slab, edged and lifted.
@@ -270,7 +277,7 @@ pub fn clear_pane(e: rune::El) -> rune::El {
 /// A panel on the window as an island: clear over the window's vibrancy on macOS (see
 /// `clear_pane`), the surface colour elsewhere. The glass is for the chrome on top.
 pub fn island(t: &Theme, e: rune::El) -> rune::El {
-    if cfg!(target_os = "macos") {
+    if t.vibrant_window() {
         return clear_pane(e);
     }
     let [_, contact, _] = elevation(t);

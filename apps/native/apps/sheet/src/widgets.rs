@@ -223,7 +223,7 @@ fn drop_shadow(t: &Theme) -> rune::Shadow {
 /// flips as soon as the drag heads the other way. Each flip ticks the trackpad, and pressing
 /// the key ticks too. `set` runs with the new value only when it changes. While held, the key
 /// swells a touch.
-pub fn switch(t: &Theme, key: &str, on: bool, set: impl Fn(&mut App, bool) + 'static) -> El {
+pub fn switch(t: &Theme, key: &str, on: bool, set: impl Fn(&mut App, bool, &mut Tx) + 'static) -> El {
     const W: f32 = 38.0;
     const H: f32 = 22.0;
     const KNOB_W: f32 = 23.0;
@@ -278,7 +278,7 @@ pub fn switch(t: &Theme, key: &str, on: bool, set: impl Fn(&mut App, bool) + 'st
             if want != shown.get() {
                 shown.set(want);
                 tick(tx);
-                set(s, want);
+                set(s, want, tx);
             }
         })
 }
@@ -302,8 +302,10 @@ pub fn segmented(t: &Theme, key: &str, segs: Vec<Seg>, chosen: &str, pick: impl 
     let bar = row().key(key.to_owned()).w_full().h(32.0).padding(3.0).gap(0.0).radius(11.0).continuous_corners().animated_changes();
     let mut bar = if t.lens() {
         bar.child(crate::lens::glass_layer(crate::lens::Glass::clear(t.dark), 11.0))
-    } else if cfg!(target_os = "macos") {
+    } else if t.vibrant_window() {
         crate::theme::vibrant_fill(t, bar)
+    } else if !t.vibrancy {
+        bar.fill(t.secondary)
     } else {
         bar.fill(crate::theme::wash(t))
     };
@@ -390,15 +392,14 @@ pub fn segmented(t: &Theme, key: &str, segs: Vec<Seg>, chosen: &str, pick: impl 
 /// A screen over the window's full vibrancy (macOS); solid elsewhere. Only the window wears
 /// the material: panes on it are clear (`Theme::pane`) and chrome is glass (`chrome_glass`).
 pub fn vibrant(t: &Theme, e: El) -> El {
-    if cfg!(target_os = "macos") {
-        // Light shows the window's own full-screen UI material (`window_material`) through a
-        // clear screen; dark wears Rune's sidebar material.
-        crate::window_material::want_light(!t.dark);
-        let screen = el().w_full().h_full().fill(t.vibrancy);
-        if t.dark { screen.system_material(rune::SystemMaterial::Sidebar).child(e) } else { screen.child(e) }
-    } else {
-        e.fill(t.background)
+    // Keep the same parent when switching materials so the screen keeps its scroll and focus.
+    let screen = el().w_full().h_full();
+    crate::window_material::want_light(t.vibrant_window() && !t.dark);
+    if !t.vibrant_window() {
+        return screen.fill(t.background).child(e);
     }
+    let screen = screen.fill(t.vibrancy_tint);
+    if t.dark { screen.system_material(rune::SystemMaterial::Sidebar).child(e) } else { screen.child(e) }
 }
 
 /// The light/dark switch beside Settings: shows where a press goes.
@@ -413,7 +414,7 @@ pub fn theme_toggle(t: &Theme, key: &str) -> El {
 /// The card content sits in: rounded, edged, a soft shadow; clear over the window's vibrancy
 /// on macOS (see `theme::clear_pane`).
 pub fn card(t: &Theme, e: El) -> El {
-    if cfg!(target_os = "macos") {
+    if t.vibrant_window() {
         return crate::theme::clear_pane(e);
     }
     e.fill(t.card)
@@ -461,6 +462,9 @@ pub fn frosted_modal(t: &Theme, key: &str, panel: El, dismiss: impl Fn(&mut App)
 /// the box, a haze through a translucent sheet. Below about 0.7 what is under it shows as
 /// blotches.
 pub fn frosted_sheet(t: &Theme, e: El, radius: f32, opacity: f32) -> El {
+    if !t.vibrancy {
+        return solid_sheet(t, e, radius);
+    }
     let fill = if t.dark { t.float.alpha(opacity) } else { t.background.alpha(opacity) };
     e.radius(radius).continuous_corners()
         .fill(fill).backdrop_blur(48.0)
@@ -554,7 +558,9 @@ pub fn toast_with(t: &Theme, key: &str, message: &str, notice: Notice, action: O
         .items_center();
     // Lens glass on macOS (first, under the content), with no box shadows: Rune fills them
     // under the whole box, a haze through the glass. A frosted card elsewhere.
-    let shell = if t.lens() {
+    let shell = if !t.vibrancy {
+        crate::theme::solid(t, shell)
+    } else if t.lens() {
         shell.child(crate::lens::glass_layer(crate::lens::Glass::panel(t.dark), 14.0))
     } else if cfg!(target_os = "macos") {
         // The window's vibrancy, as the toolbar and the zoom pill wear it, edged by a hairline.

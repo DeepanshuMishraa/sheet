@@ -1177,7 +1177,7 @@ fn constraint_picker(t: &Theme, axis: crate::constraints::Axis, pin: crate::cons
 fn checkbox(t: &Theme, key: &str, text: &str, on: bool, set: impl Fn(&mut App, bool) + 'static) -> El {
     row().w_full().h(26.0).gap(8.0).items_center()
         .child(label(text.to_owned(), ty::SM, t.ink).grow(1.0).min_w(0.0))
-        .child(crate::widgets::switch(t, key, on, set))
+        .child(crate::widgets::switch(t, key, on, move |s, on, _| set(s, on)))
 }
 
 /// Flexbox as auto layout: direction, wrapping, the nine alignment spots, gap and padding.
