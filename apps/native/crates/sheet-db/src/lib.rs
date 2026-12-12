@@ -986,14 +986,16 @@ mod tests {
         assert!(matches!(worker.apply(&id, 0, &Transaction::new("Retry", vec![]), "MCP"), Ok(Applied::Stale { .. })));
         assert_eq!(wake.load(Ordering::Relaxed), 1);
         worker.rename(&id, "New name").expect("rename");
+        assert_eq!(wake.load(Ordering::Relaxed), 2, "rename wakes the library");
         worker.set_archived(&id, true).expect("archive");
+        assert_eq!(wake.load(Ordering::Relaxed), 3, "archive wakes the library");
         let (head, main) = editor.current_design(&id).expect("updated metadata");
         assert_eq!(head.name, "New name");
         assert!(head.archived_at.is_some());
         assert!(Arc::ptr_eq(&document, &main));
         assert!(Arc::ptr_eq(&main.index(), &document.index()));
         let Applied::Applied { document: draft, .. } = worker.apply_draft_tx(&id, &branch.id, 0, &tx).expect("edit branch") else { panic!("draft") };
-        assert_eq!(wake.load(Ordering::Relaxed), 2);
+        assert_eq!(wake.load(Ordering::Relaxed), 4);
         assert!(Arc::ptr_eq(&draft, &editor.current_draft(&id, &branch.id).expect("draft").1));
         assert!(!Arc::ptr_eq(&draft, &main));
         // An independent write has no in-process notification. SQLite still wins.
@@ -1001,7 +1003,7 @@ mod tests {
             "UPDATE design SET canvas_document = ?1, revision = revision + 1 WHERE id = ?2 AND revision = 1",
             params![old.to_json(), id],
         ).expect("external save");
-        assert_eq!(wake.load(Ordering::Relaxed), 2);
+        assert_eq!(wake.load(Ordering::Relaxed), 4);
         let (head, updated) = editor.current_design(&id).expect("external update");
         assert_eq!(head.revision, 2);
         assert!(updated.metadata.page_one_name.is_none());
