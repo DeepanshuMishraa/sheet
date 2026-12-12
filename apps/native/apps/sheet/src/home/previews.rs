@@ -34,26 +34,25 @@ impl Drop for Batch {
 struct Job {
     id: String,
     revision: i64,
-    stale: bool,
+    resume: Option<Images>,
 }
 
 struct Finished {
     id: String,
     revision: i64,
-    awaiting: Option<u64>,
+    awaiting: Option<(u64, Images)>,
     preview: Option<Preview>,
 }
 
 impl Job {
-    fn draw(self, db: &Db, images: &Images, dir: Option<&Path>) -> Finished {
+    fn draw(self, db: &Db, batch: &Images, dir: Option<&Path>) -> Finished {
         let Self {
             id,
             revision,
-            stale,
+            resume,
         } = self;
-        let generation = images.generation();
         let kept = dir.and_then(|dir| db.asset_stamp().ok().map(|s| (dir, s)));
-        if !stale
+        if resume.is_none()
             && let Some(preview) =
                 kept.and_then(|(dir, stamp)| read_thumb(dir, &id, revision, stamp))
         {
@@ -64,6 +63,11 @@ impl Job {
                 preview: Some(preview),
             };
         }
+        // Keep downloaded pixels only until this batch's last tile settles.
+        // Local images are private to one tile and drop after its draw.
+        let remote = resume.as_ref().unwrap_or(batch);
+        let generation = remote.generation();
+        let images = &remote.for_thumbnail();
         let (((preview, external), failed), awaiting) = Images::awaiting(|| {
             Images::failing(|| {
                 Images::external(|| {
@@ -106,7 +110,7 @@ impl Job {
         Finished {
             id,
             revision,
-            awaiting: awaiting.then_some(generation),
+            awaiting: awaiting.then(|| (generation, remote.clone())),
             preview,
         }
     }
@@ -128,11 +132,12 @@ impl Batch {
             .spawn(move || {
                 match Db::open_worker(&path) {
                     Ok(db) => {
+                        let batch = images.thumbnail_batch();
                         for job in jobs {
                             if stop.load(Ordering::Acquire) {
                                 break;
                             }
-                            let result = job.draw(&db, &images.for_thumbnail(), dir.as_deref());
+                            let result = job.draw(&db, &batch, dir.as_deref());
                             if stop.load(Ordering::Acquire) || send.send(Ok(result)).is_err() {
                                 break;
                             }
@@ -173,11 +178,11 @@ impl Home {
             .take(4)
             .map(|d| d.id.clone())
             .collect();
-        self.previews.retain(|id, _| keep.contains(id));
+        self.previews
+            .retain(|id, t| t.awaiting.is_none() && keep.contains(id));
     }
 
     fn jobs(&self) -> Vec<Job> {
-        let generation = self.images.generation();
         let mut jobs: Vec<_> = self
             .preview_designs()
             .filter_map(|d| {
@@ -185,17 +190,18 @@ impl Home {
                     .previews
                     .get(&d.id)
                     .filter(|t| t.revision == d.revision);
-                if existing.is_some_and(|t| t.awaiting.is_none_or(|g| g == generation)) {
+                if existing.is_some_and(|t| !t.needs_redraw()) {
                     return None;
                 }
                 Some(Job {
-                    stale: existing.is_some(),
+                    resume: existing
+                        .and_then(|t| t.awaiting.as_ref().map(|(_, batch)| batch.clone())),
                     id: d.id.clone(),
                     revision: d.revision,
                 })
             })
             .collect();
-        jobs.sort_by_key(|job| job.stale);
+        jobs.sort_by_key(|job| job.resume.is_some());
         jobs
     }
 
@@ -277,8 +283,9 @@ impl Home {
             return changed;
         }
         let start = Instant::now();
+        let batch = self.images.thumbnail_batch();
         for job in jobs {
-            self.install(job.draw(db, &self.images, self.thumbs.as_deref()));
+            self.install(job.draw(db, &batch, self.thumbs.as_deref()));
             if start.elapsed() >= budget {
                 break;
             }

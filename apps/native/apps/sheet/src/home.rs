@@ -30,9 +30,15 @@ pub struct Thumb {
     pub revision: i64,
     /// `None` once it shows every image it asks for (or they failed): images that arrive
     /// for other designs then leave it alone, and it is kept on disk between launches.
-    pub awaiting: Option<u64>,
+    awaiting: Option<(u64, sheet_render::Images)>,
     /// `None` for a file that could not be read or drawn.
     pub preview: Option<Rc<Preview>>,
+}
+
+impl Thumb {
+    fn needs_redraw(&self) -> bool {
+        self.awaiting.as_ref().is_some_and(|(seen, batch)| *seen != batch.generation())
+    }
 }
 
 /// The most recent archive operation, while its shortcut to restore is visible.
@@ -206,8 +212,7 @@ impl Home {
 
     /// Whether some listed file has no thumbnail, or one drawn before images it shows arrived.
     pub fn previews_pending(&self) -> bool {
-        let generation = self.images.generation();
-        self.preview_designs().any(|d| self.previews.get(&d.id).is_none_or(|t| t.revision != d.revision || t.awaiting.is_some_and(|g| g != generation)))
+        self.preview_designs().any(|d| self.previews.get(&d.id).is_none_or(|t| t.revision != d.revision || t.needs_redraw()))
     }
 
     /// Whether some thumbnail was drawn while an image it shows was still decoding.
@@ -906,12 +911,16 @@ mod tests {
         let Ok(db) = sheet_db::Db::in_memory() else { panic!("db") };
         let (Ok(a), Ok(b)) = (db.create("A"), db.create("B")) else { panic!("create") };
         let mut home = home_with(&db);
-        let generation = home.images.generation();
+        let batch = home.images.thumbnail_batch();
+        let generation = batch.generation();
         home.previews.insert(a.id.clone(), Thumb { revision: a.revision, awaiting: None, preview: None });
-        home.previews.insert(b.id.clone(), Thumb { revision: b.revision, awaiting: Some(generation), preview: None });
+        home.previews.insert(b.id.clone(), Thumb { revision: b.revision, awaiting: Some((generation, batch.clone())), preview: None });
         assert!(!home.previews_pending());
-        home.previews.insert(b.id.clone(), Thumb { revision: b.revision, awaiting: Some(generation.wrapping_sub(1)), preview: None });
+        home.previews.insert(b.id.clone(), Thumb { revision: b.revision, awaiting: Some((generation.wrapping_sub(1), batch)), preview: None });
         assert!(home.previews_pending(), "an image arrived since B was drawn");
+        home.park();
+        assert!(home.previews.contains_key(&a.id));
+        assert!(!home.previews.contains_key(&b.id), "parking releases pending downloads");
         home.previews.insert(b.id.clone(), Thumb { revision: b.revision, awaiting: None, preview: None });
         assert!(!home.previews_pending(), "settled thumbnails ignore images other designs load");
     }

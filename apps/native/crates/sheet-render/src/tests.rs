@@ -242,6 +242,38 @@ fn concurrent_image_misses_queue_one_decode_and_wake_once() {
 }
 
 #[test]
+fn remote_tiles_share_a_download_without_filling_the_editor_cache() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::time::Duration;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback");
+    let url = format!("http://{}/icon.png", listener.local_addr().expect("address"));
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("request");
+        socket.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+        for header in BufReader::new(&socket).lines() {
+            if header.expect("header").is_empty() { break }
+        }
+        let png = sheet_db::b64::decode(red_png_data_url().split_once(',').expect("base64").1).expect("png");
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len()).expect("headers");
+        socket.write_all(&png).expect("image");
+    });
+    let editor = Images::new(Arc::new(|_| None), true);
+    let batch = editor.thumbnail_batch();
+    let (send, receive) = std::sync::mpsc::channel();
+    editor.on_ready(move || { let _ = send.send(()); });
+    let (first, waiting) = Images::awaiting(|| batch.for_thumbnail().get(&url));
+    assert!(first.is_none() && waiting);
+    receive.recv_timeout(Duration::from_secs(10)).expect("batch wakes window");
+    let (_, size) = batch.for_thumbnail().get(&url).expect("another tile reuses the download");
+    server.join().expect("remote fixture");
+    assert_eq!(size, (4.0, 2.0));
+    assert_eq!(batch.generation(), 1);
+    assert_eq!(editor.generation(), 0);
+    assert!(editor.is_empty());
+}
+
+#[test]
 fn a_sweep_keeps_only_the_images_the_new_screen_uses() {
     let store = Images::default();
     let red = red_png_data_url();

@@ -239,6 +239,16 @@ impl Images {
         Images { remote_via: Some(Box::new(self.clone())), ..self.synchronous() }
     }
 
+    /// One visible batch can share background downloads without keeping remote
+    /// originals in the editor. Its last waiting tile releases the entire cache.
+    pub fn thumbnail_batch(&self) -> Images {
+        Images {
+            wake: self.wake.clone(),
+            embedded_only: self.embedded_only,
+            ..Images::new(self.assets.clone(), self.background)
+        }
+    }
+
     /// A background thumbnail only needs local originals for this one tile.
     /// Keep the full natural dimensions and decode once per tile. Remote fetches
     /// still share the window's bounded decoder pool and wake it on completion.
@@ -246,7 +256,7 @@ impl Images {
         Images {
             embedded_only: self.embedded_only,
             remote_via: Some(Box::new(self.clone())),
-            // A tile waiting on an HTTP image observes the window's generation.
+            // A tile waiting on an HTTP image observes the batch's generation.
             generation: self.generation.clone(),
             ..Images::new(self.assets.clone(), false)
         }
@@ -352,8 +362,7 @@ impl Images {
     }
 
     /// The last editor closed. Retire full-size originals and pending loads.
-    /// A thumbnail waiting on one of those loads will observe the generation
-    /// change and ask again. Token checks discard a late decoder's result.
+    /// Token checks discard a late decoder's result.
     pub fn release_originals(&self) {
         let Ok(mut slots) = self.slots.lock() else { return };
         if !slots.is_empty() {
