@@ -27,10 +27,12 @@ and use a fresh output directory. Pass `--summarize` with the original case
 selection to regenerate the CSVs without rerunning the workloads.
 
 For a longer check, use a separate directory. This optional case takes about
-four minutes per pair. It needs `ps` on the host.
+four minutes per pair. The separate `idle` case lets the server settle after all
+agents disconnect. Both cases need `ps` on the host. Omit `open_tile` if you built without `--motion`.
 
 ```sh
 python3 scripts/bench-native.py "$out/base" "$out/head" "$out/sustained" --only sustained
+python3 scripts/bench-native.py "$out/base" "$out/head" "$out/extra" --only idle open_tile
 ```
 
 - `results/<round>/<version>/` holds the per-case logs and timings.
@@ -55,6 +57,7 @@ The two timers start together. These intervals exclude display presentation.
 | `library` | Refresh 100 designs of 968 nodes each, then open the command palette. The catalog is seeded after application startup. This measures warm navigation, excluding import and cold thumbnail creation. |
 | `shader_frames` | Submit a 640 × 360 mesh gradient and, separately, the entire gallery at 104 × 78 points and 2×. Timings include synchronous readback and alpha conversion. Frame hashes are compared between builds outside the timed interval. |
 | `switches` | Run PR #6's `bench_switches` in ten fresh processes on a synthetic 1,005-page design. The first six pages each contain three catalog frames and a different component instance. The remaining 999 pages are empty. Time both passes through the first six pages and the last page, plus six component clicks. This fixture has no imported assets. The older test records times to 0.1 ms. |
+| `open_tile` | Use the same 1,005-page fixture, this time from an already rendered Home screen. Create its thumbnail in one unmeasured process. In each of 20 fresh tooling processes, render eight Home frames and click the design by its Rune key. Time the frame that handles the click through offscreen submission at 2× and verify that the editor camera first appears in this frame. |
 | `thumbnails` | Launch ten fresh tooling processes, each with a copy of a catalog containing twelve different 2,048 × 1,536 embedded PNGs and no saved tiles. Time startup through writing a settled Home screenshot. Check that the twelve thumbnail hashes match across runs and builds. This includes PNG encoding and waiting for all tiles. A live window shows the grid before those tiles are ready. |
 | `motion` | Replay wheel and magnify events through the tooling executable at 2×. Discard 48 warmup frames and take 120 frames each of pan and zoom. The trace must show camera movement for both gestures. The reported Rune CPU timings include offscreen render preparation and submission. The clock advances at a virtual 60 Hz. |
 
@@ -68,7 +71,7 @@ contents and revisions, and rejects unexpected errors. The HTTP workloads warm
 up for eight cycles. The reported process CPU is user plus system time in seconds.
 Peak RSS is the process high-water mark in MiB. Both include setup and warmups,
 exclude the Python load generator, and do not account for all GPU allocations.
-For motion, switches and thumbnails, CPU covers the seed server and all test or tooling processes.
+For motion, switches, opening a tile and thumbnails, CPU covers the seed server and all test or tooling processes.
 RSS is the largest individual peak.
 
 | Case | Measured work per round |
@@ -81,6 +84,7 @@ RSS is the largest individual peak.
 | `writers` | 100 synchronized batches of eight writers editing separate text nodes from the same revision. Each writer retries its own transaction on a stale revision. Verify all eight commits, idempotent replay, and final text after every batch. |
 | `editor_writers` | Eight writers race on the open editor's design every 250 ms. Measure 40 batches, 320 committed edits and 600 editor frames after eight warmups. Use the same correctness checks as `writers`. Completion times start at the scheduled batch time so retries and backlog count. |
 | `sessions` | 100 waves of 16 new clients over four designs of 968 nodes. Each client initializes, edits or reads once, then disconnects. Timings include all three requests. Readers verify they received the right design at the reported revision. |
+| `idle` | Repeat `sessions` and stop sending traffic. Sample standalone server RSS and cumulative CPU every second for 20 seconds after the last disconnect. Compare the medians at 1–5 and 16–20 seconds. The CPU delta excludes the sampler. `ps` time is quantized to 0.01 seconds on this Mac and can be coarser on Linux. |
 | `screenshots` | Eight frames, 968 nodes. Each of 72 cycles requests eight PNGs of a freshly edited frame, eight repeats and eight distinct frames. Check dimensions, revision, target and image hashes. |
 
 Client latency starts at the scheduled send time, including client delay. The

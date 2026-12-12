@@ -282,6 +282,33 @@ def thumbnails(binary, data, env, cycles):
                 out.writerow((i, round(elapsed * 1e6), hashlib.sha256(b"".join(sorted(hashes))).hexdigest()))
 
 
+def open_tile(binary, data, env, design, cycles):
+    """Time a press on an existing design tile through its first editor frame."""
+    from pathlib import Path
+
+    script = Path(data) / "open.json"
+    trace = Path(data) / "open.jsonl"
+    # Move, down and up between two ticks. The next frame must have the editor camera.
+    script.write_text(json.dumps([
+        dict(t=7.5 / 60, type="click", hold=0.001, key=f"tile/{design}"),
+    ]))
+    out = csv.writer(sys.stdout)
+    out.writerow(("sample", "gesture", "frame_us"))
+    for i in range(cycles + 1):
+        subprocess.run([
+            binary, "--snap", str(Path(data) / "editor.png"), "--scene", "home-light",
+            "--frames", "11", "--fps", "60", "--size", "1440x900", "--scale", "2",
+            "--script", str(script), "--trace", str(trace),
+        ], env=env, check=True, timeout=90, stdout=sys.stderr)
+        with trace.open() as rows:
+            frames = [f for f in map(json.loads, rows) if "quality" in f]
+        camera = [k for k, frame in enumerate(frames) for n in frame.get("m", [])
+                  if n["nm"].endswith("/canvas/camera")]
+        assert len(frames) == 11 and camera and camera[0] == 8, (len(frames), camera)
+        if i:  # The first launch creates the thumbnail used by all measured runs.
+            out.writerow((i, "open from Home", round(frames[8]["quality"]["cpu_ms"] * 1000)))
+
+
 def seed_switches(tool, html):
     """Feed the original bench_switches test a public, deterministic stress fixture."""
     design = tool(0, "createDesign", name="Switches")[1]["id"]
@@ -374,7 +401,7 @@ def run(port, args, editor):
         finally:
             conn.close()
 
-    count = 1 if args.sessions or args.motion or args.thumbnails or args.switches else 8
+    count = 1 if args.sessions or args.motion or args.thumbnails or args.switches or args.open_tile else 8
     sessions = [rpc("initialize", {"clientInfo": {"name": f"Agent {i}"}}) for i in range(count)]
     assert all(sessions) and len(set(sessions)) == count
 
@@ -391,7 +418,7 @@ def run(port, args, editor):
         for card in range(24):
             html += f"<article><h2>Item {frame}-{card}</h2><p>In stock · {card} units</p></article>"
         html += "</main>"
-    if args.switches:
+    if args.switches or args.open_tile:
         return seed_switches(tool, html)
     if args.sessions:
         return session_churn(rpc, tool, sessions[0], html, cycles)
@@ -480,12 +507,35 @@ def run(port, args, editor):
     finish_editor(seed["revision"] + cycles + 8)
 
 
+def sample_idle(server, path):
+    """Measure only the server after all session requests and disconnects complete."""
+    start = time.monotonic()
+    with open(path, "w", newline="") as output:
+        rows = csv.writer(output, lineterminator="\n")
+        rows.writerow(("seconds", "rss_kib", "cpu_seconds"))
+        for second in range(21):
+            time.sleep(max(start + second - time.monotonic(), 0))
+            if server.poll() is not None:
+                raise RuntimeError(f"Server exited before idle sample {second}")
+            rss, cpu = subprocess.check_output(
+                ["ps", "-p", str(server.pid), "-o", "rss=", "-o", "time="], text=True
+            ).split()
+            # MM:SS.cc on macOS and [days-]HH:MM:SS on Linux.
+            days, _, clock = cpu.rpartition("-")
+            seconds = 0
+            for part in clock.split(":"):
+                seconds = seconds * 60 + float(part)
+            rows.writerow((round(time.monotonic() - start, 3), int(rss),
+                           round(int(days or 0) * 86400 + seconds, 3)))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary")
     parser.add_argument("--cycles", type=int)
     parser.add_argument("--rate", type=int, default=160)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--open-tile", metavar="SHEET_TOOLING", help="click the large design in a rendered Home grid")
     mode.add_argument("--switches", metavar="SHEET_TEST", help="time page and component switches on a large catalog")
     mode.add_argument("--thumbnails", metavar="SHEET_TOOLING", help="time isolated cold library snapshots")
     mode.add_argument("--sessions", action="store_true", help="open, use and close 16 sessions per wave on four designs")
@@ -495,12 +545,15 @@ def main():
     parser.add_argument("--burst", action="store_true", help="issue all eight clients together each cycle at the same average rate")
     parser.add_argument("--frames", type=int, default=24)
     parser.add_argument("--editor-trace", metavar="CSV", help="run the Sheet test binary with the editor open and save frame times")
+    parser.add_argument("--idle-trace", metavar="CSV", help="measure the server for 20 seconds after session churn")
     args = parser.parse_args()
+    if args.idle_trace and not args.sessions:
+        parser.error("--idle-trace needs --sessions")
     if not __debug__:
         parser.error("Run Python without -O to enable response validation")
     if args.cycles is None:
-        args.cycles = 10 if args.thumbnails or args.switches else 200
-    if (args.sessions or args.motion or args.thumbnails or args.switches) and (args.burst or args.editor_trace):
+        args.cycles = 10 if args.thumbnails or args.switches or args.open_tile else 200
+    if (args.sessions or args.motion or args.thumbnails or args.switches or args.open_tile) and (args.burst or args.editor_trace):
         parser.error("session and tooling workloads run on their own")
     if args.screenshots and args.frames < 8:
         parser.error("--screenshots needs at least eight frames")
@@ -523,6 +576,9 @@ def main():
                     raise RuntimeError(line)
                 print(f"server pid={server.pid}", file=sys.stderr, flush=True)
                 design = run(int(match[1]), args, server if args.editor_trace else None)
+                if args.idle_trace:
+                    sample_idle(server, args.idle_trace)
+                    return  # The child CPU total would also include the ps invocations.
             finally:
                 if server.poll() is None:
                     server.terminate()
@@ -535,12 +591,14 @@ def main():
             motion(args.motion, data, env, design)
         if args.thumbnails:
             thumbnails(args.thumbnails, data, env, args.cycles)
+        if args.open_tile:
+            open_tile(args.open_tile, data, env, design, args.cycles)
         if args.switches:
             switches(args.switches, data, env, design, args.cycles)
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     mib = usage.ru_maxrss / (1024 ** 2 if sys.platform == "darwin" else 1024)
     target = "editor + server" if args.editor_trace else "server"
-    if args.motion or args.thumbnails:
+    if args.motion or args.thumbnails or args.open_tile:
         target = "seed server + tooling"
     if args.switches:
         target = "seed server + editor tests"

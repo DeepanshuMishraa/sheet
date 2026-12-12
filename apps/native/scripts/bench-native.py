@@ -18,6 +18,7 @@ LOAD = {
     "motion": [],
     "thumbnails": [],
     "switches": ["--frames", "3"],
+    "open_tile": ["--frames", "3", "--cycles", "20"],
     "server": [],
     "editor": [],
     "burst": ["--burst"],
@@ -26,6 +27,7 @@ LOAD = {
     "sessions": ["--sessions", "--frames", "8", "--cycles", "100"],
     "screenshots": ["--screenshots", "--frames", "8", "--cycles", "72"],
     "sustained": ["--cycles", "2400"],
+    "idle": ["--sessions", "--frames", "8", "--cycles", "100"],
 }
 EDITOR = ("editor", "burst", "sustained", "editor_writers")
 
@@ -66,8 +68,10 @@ def run(build, output, case):
     env = dict(os.environ, SHEET_BENCH_SAMPLES="100", SHEET_BENCH_FRAMES="24")
     if case in LOAD:
         command = [sys.executable, str(Path(__file__).with_name("mcp-load.py")), str(build / "sheet-mcp"), *LOAD[case]]
-        if case in ("motion", "thumbnails"):
-            command.extend(["--" + case, str(build / "sheet-tooling")])
+        if case in ("motion", "thumbnails", "open_tile"):
+            command.extend(["--" + case.replace("_", "-"), str(build / "sheet-tooling")])
+        if case == "idle":
+            command.extend(["--idle-trace", str(output / "idle-rss.csv")])
         if case == "switches":
             command.extend(["--switches", str(build / "sheet-test")])
         if case in EDITOR:
@@ -95,6 +99,18 @@ def run(build, output, case):
 def collect(folder, case):
     text = (folder / (case + ".log")).read_text()
     times = defaultdict(list)
+    if case == "idle":
+        with (folder / "idle.csv").open() as data:
+            assert sum(1 for _ in csv.DictReader(data)) == 1600
+        with (folder / "idle-rss.csv").open() as data:
+            readings = list(csv.DictReader(data))
+        assert len(readings) == 21 and float(readings[-1]["seconds"]) >= 20
+        for start in (1, 16):
+            rss = [int(r["rss_kib"]) / 1024 for r in readings[start:start + 5]]
+            yield (f"RSS at {start}-{start + 4} s", "MiB", len(rss), round(statistics.median(rss), 1), "", "")
+        used = float(readings[-1]["cpu_seconds"]) - float(readings[0]["cpu_seconds"])
+        yield ("idle CPU", "s", 1, round(used, 3), "", "")
+        return
     if case == "play":
         rows = re.findall(r"^((?:Play|HTML|MCP).+?)\s+(\d+\.\d+)\s+(\d+\.\d+)\s+(\d+\.\d+)$", text, re.M)
         assert len(rows) == 5, text[-500:]
@@ -114,7 +130,7 @@ def collect(folder, case):
         yield ("peak RSS", "MiB", 1, float(rss), "", "")
         with (folder / (case + ".csv")).open() as data:
             for r in csv.DictReader(data):
-                if case in ("motion", "switches"):
+                if case in ("motion", "switches", "open_tile"):
                     times[r["gesture"]].append(int(r["frame_us"]))
                 elif case == "thumbnails":
                     times["cold snapshot"].append(int(r["snapshot_us"]))
@@ -162,7 +178,7 @@ def main():
     args = parser.parse_args()
     if not __debug__:
         parser.error("Run Python without -O to enable the benchmark assertions")
-    loads = (k for k in LOAD if k != "sustained" and (k not in ("motion", "thumbnails") or args.motion))
+    loads = (k for k in LOAD if k not in ("sustained", "idle", "open_tile") and (k not in ("motion", "thumbnails") or args.motion))
     cases = args.only or (*ACTIONS, "play", *loads)
     if args.rounds < 1:
         parser.error("rounds must be positive")
