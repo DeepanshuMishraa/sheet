@@ -1,0 +1,27 @@
+case,version,metric,samples,p99_ms,p99_9_ms,max_ms,over_1_60_s,over_2_60_s,over_3_60_s
+burst,base,all calls,4800,21.896,27.462,32.988,560,0,0
+burst,base,frame completion,1800,21.457,46.465,49.064,269,4,0
+burst,base,frame work,1800,18.187,27.5,31.442,75,0,0
+burst,head,all calls,4800,13.635,28.585,34.286,24,2,0
+burst,head,frame completion,1800,14.052,16.966,17.254,2,0,0
+burst,head,frame work,1800,9.956,11.929,14.87,0,0,0
+editor,base,all calls,4800,15.27,20.569,22.105,21,0,0
+editor,base,frame completion,1800,27.58,36.362,36.386,282,7,0
+editor,base,frame work,1800,19.835,25.643,26.987,68,0,0
+editor,head,all calls,4800,7.573,24.362,56.875,17,1,1
+editor,head,frame completion,1800,14.318,15.823,16.596,0,0,0
+editor,head,frame work,1800,8.982,10.451,10.774,0,0,0
+editor_writers,base,frame completion,1800,191.038,233.648,235.97,538,275,188
+editor_writers,base,frame work,1800,29.558,41.113,46.763,192,14,0
+editor_writers,head,frame completion,1800,14.415,25.008,34.316,9,1,0
+editor_writers,head,frame work,1800,11.446,16.644,31.965,1,0,0
+server,base,all calls,4800,21.027,32.806,63.569,108,4,1
+server,head,all calls,4800,7.371,24.067,35.83,8,1,0
+sustained,base,all calls,57600,23.669,42.634,107.655,2230,161,30
+sustained,base,frame completion,21600,939.219,1315.332,1367.938,8010,3402,2849
+sustained,base,frame work,21600,32.209,77.253,184.049,2919,188,65
+sustained,head,all calls,57600,8.261,19.957,37.256,110,3,0
+sustained,head,frame completion,21600,14.802,17.324,37.737,40,1,0
+sustained,head,frame work,21600,9.059,11.645,36.47,3,1,0
+serial,base,all calls,4800,16.287,26.881,42.608,45,1,0
+serial,head,all calls,4800,1.466,6.311,10.589,0,0,0
