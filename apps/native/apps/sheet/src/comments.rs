@@ -11,6 +11,7 @@ use sheet_model::{Document, Node, PageId};
 
 use crate::App;
 use crate::editor::{Editor, Gesture, RightTab, Tool};
+use crate::icons::solid;
 use crate::panels::ago;
 use crate::theme::{Theme, mo, ty};
 use crate::widgets::{Seg, field_input, ghost, label, primary, segmented};
@@ -1021,6 +1022,7 @@ pub fn panel(t: &Theme, ed: &Editor) -> El {
         };
         body = body.child(ghost(t, "comments/markup", format!("Markup · {mark}")).on_press(|s: &mut App| {
             use crate::menu::{Item, Menu};
+            let current = s.editor().map(|ed| ed.comment_ui.mark);
             s.open_menu(Menu::new("comments/markup", |s, key, _| {
                 if let Some(ed) = s.editor_mut() {
                     ed.comment_ui.mark = match key {
@@ -1032,17 +1034,18 @@ pub fn panel(t: &Theme, ed: &Editor) -> El {
                     };
                 }
             })
-            .item(Item::new("pin", "Pin / Region"))
-            .item(Item::new("arrow", "Arrow"))
-            .item(Item::new("box", "Box"))
-            .item(Item::new("highlight", "Highlight"))
-            .item(Item::new("freehand", "Freehand")));
+            .item(Item::new("pin", "Pin / Region").icon(&solid::MAP_PIN).checked(current == Some(Mark::Pin)))
+            .item(Item::new("arrow", "Arrow").icon(&solid::ARROW_UP_RIGHT).checked(current == Some(Mark::Arrow)))
+            .item(Item::new("box", "Box").icon(&solid::SQUARE).checked(current == Some(Mark::Box)))
+            .item(Item::new("highlight", "Highlight").icon(&solid::HIGHLIGHTER).checked(current == Some(Mark::Highlight)))
+            .item(Item::new("freehand", "Freehand").icon(&solid::PENCIL_LINE).checked(current == Some(Mark::Freehand))));
         }));
     }
     let count = ed.comment_ui.marked.len();
     if !ed.show_resolved && count > 0 {
         body = body.child(ghost(t, "comments/assign", format!("Send {count} to agent")).on_press(|s: &mut App| {
             use crate::menu::{Item, Menu};
+            use sheet_setup::Agent;
             s.open_menu(Menu::new("comments/assign", |s, agent, _| {
                 s.with_editor(|ed, db| {
                     ed.refresh_comments(db);
@@ -1054,10 +1057,10 @@ pub fn panel(t: &Theme, ed: &Editor) -> El {
                     ed.refresh_comments(db);
                 });
             })
-            .item(Item::new("claude", "Claude Code"))
-            .item(Item::new("codex", "Codex"))
-            .item(Item::new("cursor", "Cursor"))
-            .item(Item::new("opencode", "OpenCode")));
+            .item(Item::agent("claude", Agent::ClaudeCode))
+            .item(Item::agent("codex", Agent::Codex))
+            .item(Item::agent("cursor", Agent::Cursor))
+            .item(Item::agent("opencode", Agent::OpenCode)));
         }));
     }
     let mut any = false;

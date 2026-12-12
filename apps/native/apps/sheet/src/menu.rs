@@ -4,13 +4,12 @@
 
 use std::rc::Rc;
 
-use rune::{Align, El, Side, Transition, Tx, col, el, row};
+use rune::{Align, Color, El, Side, Transition, Tx, col, el, row};
 
-use crate::widgets::Felt;
 use crate::App;
-use crate::icons::icon;
-use crate::theme::{Theme, mo, ty};
-use crate::widgets::{label, solid_sheet};
+use crate::icons::{agent_logo, solid};
+use crate::theme::{Theme, elevation, mo, ty};
+use crate::widgets::{Felt, label};
 
 /// What the menu hangs from.
 #[derive(Clone, Debug, PartialEq)]
@@ -33,46 +32,59 @@ impl From<&str> for Anchor {
     }
 }
 
-/// How an item reads: plain, ticked (the current choice), or destructive (in red).
+/// A command, a choice in a list, or a destructive action.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tone {
     #[default]
     Plain,
-    Checked,
+    Choice(bool),
     Destructive,
+}
+
+/// Commands and layers use solid symbols. Agent names keep their own logos.
+#[derive(Clone, Copy, Debug)]
+enum Mark {
+    Glyph(&'static rune::Icon),
+    Agent(sheet_setup::Agent),
 }
 
 #[derive(Clone, Debug)]
 pub struct Item {
     pub id: String,
     pub label: String,
-    pub icon: Option<&'static str>,
-    pub keys: Option<&'static str>,
+    mark: Option<Mark>,
+    detail: Option<String>,
     pub enabled: bool,
     pub tone: Tone,
 }
 
 impl Item {
     pub fn new(id: impl Into<String>, label: impl Into<String>) -> Item {
-        Item { id: id.into(), label: label.into(), icon: None, keys: None, enabled: true, tone: Tone::Plain }
+        Item { id: id.into(), label: label.into(), mark: None, detail: None, enabled: true, tone: Tone::Plain }
     }
-    pub fn icon(mut self, name: &'static str) -> Item {
-        self.icon = Some(name);
+    pub fn icon(mut self, glyph: &'static rune::Icon) -> Item {
+        self.mark = Some(Mark::Glyph(glyph));
+        self
+    }
+    pub fn agent(id: &'static str, agent: sheet_setup::Agent) -> Item {
+        let mut item = Item::new(id, agent.label());
+        item.mark = Some(Mark::Agent(agent));
+        item
+    }
+    pub fn detail(mut self, text: impl Into<String>) -> Item {
+        self.detail = Some(text.into());
         self
     }
     /// The shortcut shown at the right, as an accelerator (`mod+c`).
-    pub fn keys(mut self, keys: &'static str) -> Item {
-        self.keys = Some(keys);
-        self
+    pub fn keys(self, keys: &'static str) -> Item {
+        self.detail(keys.parse::<rune::Shortcut>().map(|s| s.menu_display()).unwrap_or_else(|_| keys.to_owned()))
     }
     pub fn enabled(mut self, on: bool) -> Item {
         self.enabled = on;
         self
     }
     pub fn checked(mut self, on: bool) -> Item {
-        if on {
-            self.tone = Tone::Checked;
-        }
+        self.tone = Tone::Choice(on);
         self
     }
     pub fn destructive(mut self) -> Item {
@@ -135,8 +147,8 @@ pub fn import_button(t: &Theme) -> El {
                     action(s, tx);
                 }
             });
-            for (id, title, _) in FIGMA_IMPORTS {
-                menu = menu.item(Item::new(id, title));
+            for ((id, title, _), glyph) in FIGMA_IMPORTS.into_iter().zip([&solid::LINK, &solid::FILE_IMPORT]) {
+                menu = menu.item(Item::new(id, title).icon(glyph));
             }
             s.open_menu(menu);
         })
@@ -254,19 +266,19 @@ pub fn file_button(t: &Theme) -> El {
                 action(app, tx);
             }
         })
-        .item(item(NEW_DESIGN))
+        .item(item(NEW_DESIGN).icon(&solid::FILE_PLUS))
         .separator()
-        .item(item(FIGMA_LINK))
-        .item(item(FIGMA_FILE))
-        .item(item(HTML))
+        .item(item(FIGMA_LINK).icon(&solid::LINK))
+        .item(item(FIGMA_FILE).icon(&solid::FILE_IMPORT))
+        .item(item(HTML).icon(&solid::CODE_XML))
         .separator()
-        .item(item(RULERS))
-        .item(item(PIXEL_GRID))
-        .item(item(TOGGLE_UI))
-        .item(item(FRAME_SELECTION))
+        .item(item(RULERS).icon(&solid::RULER))
+        .item(item(PIXEL_GRID).icon(&solid::GRID_3X3))
+        .item(item(TOGGLE_UI).icon(&solid::SIDEBAR_BOTH))
+        .item(item(FRAME_SELECTION).icon(&solid::FRAME))
         .separator()
-        .item(item(DOCS))
-        .item(item(REPORT_BUG)));
+        .item(item(DOCS).icon(&solid::BOOK_OPEN))
+        .item(item(REPORT_BUG).icon(&solid::BUG)));
     })
 }
 
@@ -303,6 +315,23 @@ impl Menu {
 }
 
 const POINT_KEY: &str = "menu/point";
+const RADIUS: f32 = 15.0;
+const INSET: f32 = 6.0;
+const ROW_PAD: f32 = 9.0;
+
+/// Menus can sit over detailed artwork. Blur the canvas under the panel once,
+/// keeping the type and glyphs fully opaque even on a vibrant window.
+fn surface(t: &Theme, panel: El) -> El {
+    let [highlight, contact, ambient] = elevation(t);
+    let panel = panel.radius(RADIUS).continuous_corners().clip_rounded(RADIUS)
+        .border(0.5, if t.dark { Color::WHITE.alpha(0.14) } else { Color::BLACK.alpha(0.11) })
+        .box_shadow(highlight).box_shadow(contact).box_shadow(ambient);
+    if t.vibrancy {
+        panel.fill(t.float.alpha(if t.dark { 0.86 } else { 0.80 })).backdrop_blur(36.0)
+    } else {
+        panel.fill(t.float)
+    }
+}
 
 /// The open menu, drawn over everything: a clear layer that closes it on a press, the point it
 /// hangs from (for a right-click), and the panel.
@@ -311,22 +340,28 @@ pub fn view(t: &Theme, menu: &Menu) -> El {
         Anchor::Key(k) => (k.clone(), None),
         Anchor::Point([x, y]) => (POINT_KEY.to_owned(), Some(el().key(POINT_KEY).absolute(*x, *y).size(1.0, 1.0))),
     };
-    let with_icons = menu.entries.iter().any(|e| matches!(e, Entry::Item(i) if i.icon.is_some() || i.tone == Tone::Checked));
-    let mut list = col().w_full().padding(4.0).gap(1.0);
+    let mut list = col().w_full().padding(INSET);
+    let mut min_width = 178.0;
     for (n, entry) in menu.entries.iter().enumerate() {
         list = list.child(match entry {
-            Entry::Separator => el().w_full().py(4.0).px(6.0).child(el().w_full().h(1.0).fill(t.line)),
-            Entry::Heading(title) => row().w_full().h(24.0).px(8.0).pt(4.0).items_center().child(label(title.clone(), ty::XS, t.muted_fg)),
-            Entry::Item(item) => item_row(t, item, n, with_icons, menu.pick.clone()),
+            Entry::Separator => el().w_full().py(4.0).px(ROW_PAD).child(el().w_full().h(1.0).fill(t.edge)),
+            Entry::Heading(title) => row().w_full().h(24.0).px(ROW_PAD).items_center()
+                .child(label(title.clone(), ty::LABEL, t.muted_fg)),
+            Entry::Item(item) => {
+                if item.mark.is_some() && item.detail.is_some() {
+                    min_width = if cfg!(target_os = "macos") { 232.0 } else { 268.0 };
+                }
+                item_row(t, item, n, menu.pick.clone())
+            }
         });
     }
-    // A plain solid surface on every platform, as the ⌘K palette: no lens glass or frost.
-    let panel = solid_sheet(t, col().key("menu/panel").min_w(200.0).max_w(300.0).clip_rounded(12.0), 12.0)
+    let panel = surface(t, col().key("menu/panel").role("menu").min_w(min_width).max_w(320.0))
         .child(col().key("menu/scroll").w_full().shrink().min_h(0.0).max_h(440.0).scroll(rune::ScrollSpec::default()).child(list))
         .anchored_fit(anchor_key, Side::Bottom, Align::Start, 6.0)
         .animated_changes()
-        .transition(Transition::offset(0.0, -4.0).combined(Transition::opacity()))
+        .transition(Transition::scale(0.98).combined(Transition::opacity()))
         .transition_motion(mo::MENU_IN, mo::MENU_OUT)
+        .enter_in_instant()
         .on_press(|_: &mut App| {});
     let mut layer = el().key("menu/layer").absolute(0.0, 0.0).w_full().h_full().on_press(|s: &mut App| s.menu = None).on_secondary_press(
         |s: &mut App, _p: rune::PointerPress, _tx: &mut Tx| s.menu = None,
@@ -337,31 +372,39 @@ pub fn view(t: &Theme, menu: &Menu) -> El {
     layer.child(panel)
 }
 
-fn item_row(t: &Theme, item: &Item, n: usize, with_icons: bool, pick: Pick) -> El {
-    let ink = match (item.enabled, item.tone) {
-        (false, _) => t.muted_fg.alpha(0.5),
-        (true, Tone::Destructive) => t.destructive,
-        (true, _) => t.ink,
+fn item_row(t: &Theme, item: &Item, n: usize, pick: Pick) -> El {
+    let danger = item.enabled && item.tone == Tone::Destructive;
+    let ink = if danger { t.destructive } else { t.ink };
+    let mut r = row().key(format!("menu/item/{n}/{}", item.id)).w_full().h(30.0)
+        .px(ROW_PAD).gap(9.0).radius(RADIUS - INSET).continuous_corners().items_center();
+    r = match item.tone {
+        Tone::Choice(on) => r.role("menuitemradio").checked(on),
+        _ => r.role("menuitem"),
     };
-    let mut r = row().key(format!("menu/item/{n}/{}", item.id)).w_full().h(28.0).px(8.0).gap(8.0).radius(8.0).items_center();
-    if with_icons {
-        let mark = match (item.tone, item.icon) {
-            (Tone::Checked, _) => icon("check", 14.0, ink),
-            (_, Some(name)) => icon(name, 15.0, if item.tone == Tone::Destructive { ink } else { ink.alpha(0.85) }),
-            (_, None) => el().size(15.0, 15.0),
+    if let Some(mark) = item.mark {
+        let glyph = match mark {
+            Mark::Glyph(symbol) => rune::icon(symbol, 16.0).color(ink),
+            Mark::Agent(agent) => agent_logo(agent, 16.0, ink),
         };
-        r = r.child(el().size(16.0, 16.0).center().child(mark));
+        r = r.child(glyph.opacity(if danger { 1.0 } else { 0.76 }));
     }
-    r = r.child(label(item.label.clone(), ty::SM, ink).truncate().grow(1.0).min_w(0.0));
-    if let Some(k) = item.keys {
-        r = r.child(label(chord(k), ty::MONO_XS, t.muted_fg.alpha(if item.enabled { 1.0 } else { 0.5 })));
+    let style = rune::TextStyle { weight: 475.0, ..ty::MEDIUM };
+    r = r.child(label(item.label.clone(), style, ink)
+        .truncate().help_when_truncated(item.label.clone()).grow(1.0).min_w(0.0));
+    r = if let Some(detail) = &item.detail {
+        r.label(format!("{}, {detail}", item.label)).child(label(detail.clone(), ty::SM, t.ink.alpha(0.64)))
+    } else {
+        r.label(item.label.clone())
+    };
+    if item.tone == Tone::Choice(true) {
+        r = r.child(rune::icon(&solid::CHECK, 16.0).color(t.ink));
     }
     if !item.enabled {
-        return r;
+        return r.disabled(true).opacity(0.4);
     }
-    let hover = if item.tone == Tone::Destructive { t.destructive.alpha(0.12) } else { t.hover };
+    let hover = ink.alpha(if danger { 0.11 } else if t.dark { 0.09 } else { 0.06 });
     let id = item.id.clone();
-    r.felt().hover(hover).press(hover).focusable(true).motion(mo::HOVER).on_press(move |s: &mut App, tx: &mut Tx| {
+    r.felt().hover(hover).press(ink.alpha(0.15)).focusable(true).motion(mo::HOVER).on_press(move |s: &mut App, tx: &mut Tx| {
         s.menu = None;
         pick(s, &id, tx);
     })
@@ -372,11 +415,4 @@ impl App {
     pub fn open_menu(&mut self, menu: Menu) {
         self.menu = Some(menu);
     }
-}
-
-/// A shortcut as menus show it.
-fn chord(accel: &str) -> String {
-    let mac = cfg!(target_os = "macos");
-    let s = accel.replace("mod+", if mac { "⌘" } else { "Ctrl+" }).replace("alt+", if mac { "⌥" } else { "Alt+" }).replace("shift+", if mac { "⇧" } else { "Shift+" });
-    s.to_uppercase()
 }

@@ -1,11 +1,75 @@
-//! Sheet's own icons (`icons/sheet/<name>.svg`), drawn on a 16pt grid in one tone: solid glyphs
-//! with knocked-out details (masks) for objects, 1.5pt round strokes for marks and arrows. Each
-//! SVG paints `currentColor`, replaced with the ink at load, so one file serves both themes.
+//! Sheet's interface icons, including Glyphwork's 16 pt menu symbols and 24 pt Settings artwork.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 
 use rune::{Color, El, Icon};
+
+// Keep the optical masters intact. Rune tints currentColor paths at draw time
+// and renders the color set with its own gradients.
+macro_rules! glyphwork {
+    ($style:ident, $($id:ident => $name:literal),* $(,)?) => {
+        pub mod $style {
+            $(pub static $id: rune::Icon = rune::Icon::svg(
+                concat!("glyphwork/", stringify!($style), "/", $name),
+                include_str!(concat!("../icons/glyphwork/", stringify!($style), "/", $name, ".svg")),
+            );)*
+        }
+    };
+}
+
+glyphwork!(solid,
+    ARCHIVE => "archive",
+    ARROW_UP_RIGHT => "arrow-up-right",
+    ATOM => "atom",
+    BOOK_OPEN => "book-open",
+    BRING_FRONT => "bring-front",
+    BUG => "bug",
+    CHECK => "check",
+    CODE_XML => "code-xml",
+    COMPONENT => "component",
+    COPY => "copy",
+    COPY_PLUS => "copy-plus",
+    EXTERNAL_LINK => "external-link",
+    FILE_IMPORT => "file-import",
+    FILE_PLUS => "file-plus",
+    FOLDER_OPEN => "folder-open",
+    FRAME => "frame",
+    GRID_3X3 => "grid-3x3",
+    GROUP => "group",
+    HIGHLIGHTER => "highlighter",
+    IMAGE => "image",
+    INSTANCE_DETACH => "instance-detach",
+    LAYERS => "layers",
+    LINK => "link",
+    MAP_PIN => "map-pin",
+    MESSAGE_SQUARE => "message-square",
+    PASTE => "paste",
+    PEN_LINE => "pen-line",
+    PENCIL => "pencil",
+    PENCIL_LINE => "pencil-line",
+    PLUS => "plus",
+    ROTATE_CCW => "rotate-ccw",
+    RULER => "ruler",
+    SEND_BACK => "send-back",
+    SHAPES => "shapes",
+    SIDEBAR_BOTH => "sidebar-both",
+    SPLIT_VIEW => "split-view",
+    SQUARE => "square",
+    TOGGLE_LEFT => "toggle-left",
+    TRASH => "trash",
+    TYPE => "type",
+    UNGROUP => "ungroup",
+    WIND => "wind",
+    WINDOW => "window",
+);
+
+glyphwork!(color,
+    GEAR => "gear",
+    BOT => "bot",
+    KEYBOARD => "keyboard",
+    INFO_CIRCLE => "info-circle",
+);
 
 macro_rules! svgs {
     ($($name:literal),* $(,)?) => {

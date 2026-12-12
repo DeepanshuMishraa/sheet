@@ -11,7 +11,7 @@ use sheet_css::style::Overflow;
 use sheet_model::interactions::{Action, Transition, Trigger, web_url};
 use sheet_model::{Document, Node, NodeId, PageId};
 
-use crate::{App, editor::Editor, playback::Playback};
+use crate::{App, editor::Editor, icons::solid, playback::Playback};
 
 type Frame = (
     Arc<Document>,
@@ -1385,8 +1385,8 @@ pub(crate) fn play_bar(t: &crate::theme::Theme, ed: &Editor) -> rune::El {
                 };
                 s.prototype_browser(&frame, mode, tx);
             })
-            .item(crate::menu::Item::new("browser", "Open in browser"))
-            .item(crate::menu::Item::new("compare", "Compare")));
+            .item(crate::menu::Item::new("browser", "Open in browser").icon(&solid::EXTERNAL_LINK))
+            .item(crate::menu::Item::new("compare", "Compare").icon(&solid::SPLIT_VIEW)));
         })))
         .pin(None, Some(16.0), Some(16.0), None);
     let mut bar = el().w_full().h_full().child(exit).child(previews);

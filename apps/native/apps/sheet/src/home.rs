@@ -12,6 +12,7 @@ use rune::{Color, Cx, El, ScrollSpec, Shadow, col, el, row};
 use sheet_db::{DesignHead, Listing};
 
 use crate::App;
+use crate::icons::solid;
 use crate::menu::{Anchor, Item, Menu};
 use crate::theme::{Theme, mo, ty};
 use crate::widgets::{Felt, card, chrome_glass, icon_button, kbd, label, theme_toggle, vibrant};
@@ -319,10 +320,10 @@ fn ago(ms: i64) -> String {
 
 fn file_menu(anchor: Anchor, id: String) -> Menu {
     Menu::new(anchor, move |s: &mut App, action, _| s.file_action(&id, action))
-        .item(Item::new("open", "Open").icon("file"))
-        .item(Item::new("archive", "Archive").icon("archive"))
+        .item(Item::new("open", "Open").icon(&solid::FOLDER_OPEN))
+        .item(Item::new("archive", "Archive").icon(&solid::ARCHIVE))
         .separator()
-        .item(Item::new("delete", "Delete\u{2026}").icon("trash").destructive())
+        .item(Item::new("delete", "Delete\u{2026}").icon(&solid::TRASH).destructive())
 }
 
 impl App {

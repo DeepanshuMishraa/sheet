@@ -8,7 +8,7 @@ use rune::{Color, El, ScrollSpec, col, el, row};
 use serde_json::{Value, json};
 
 use crate::widgets::Felt;
-use crate::icons::{agent_tile, icon};
+use crate::icons::{agent_tile, color, icon};
 use crate::theme::{Accent, Theme, mo, ty};
 use crate::widgets::{Seg, frosted_modal, icon_button, kbd, label, primary, secondary, segmented};
 use crate::{App, ThemeChoice};
@@ -550,25 +550,20 @@ fn about(t: &Theme, app: &App) -> El {
 }
 
 pub fn view(t: &Theme, app: &App, s: &Settings) -> El {
-    // A sidebar, as System Settings has: part of the sheet, a shade apart and split from the page
-    // by a hairline. Each page wears a coloured glossy tile; the page on screen sits on a quiet
-    // selection fill.
-    let tint = |hex: &str| rune::color::hex(hex).unwrap_or(t.accent);
     let mut nav = col().w(204.0).h_full().gap(2.0).padding(10.0).pt(18.0)
         .fill(if t.dark { Color::WHITE.alpha(0.025) } else { Color::BLACK.alpha(0.025) })
         .child(label("Settings", ty::LABEL, t.muted_fg).px(8.0).pb(8.0));
-    for (sec, name, glyph, hue) in [
-        (Section::Appearance, "General", "appearance", "#8e8e93"),
-        (Section::Agents, "Agents", "bot", "#7c5cff"),
-        (Section::Shortcuts, "Shortcuts", "keyboard", "#30a46c"),
-        (Section::Updates, "About", "info", "#0a84ff"),
+    for (sec, name, glyph) in [
+        (Section::Appearance, "General", &color::GEAR),
+        (Section::Agents, "Agents", &color::BOT),
+        (Section::Shortcuts, "Shortcuts", &color::KEYBOARD),
+        (Section::Updates, "About", &color::INFO_CIRCLE),
     ] {
         let on = s.section == sec;
         let base = row().key(format!("settings/nav/{name}")).w_full().h(32.0).px(6.0).gap(9.0).radius(8.0).continuous_corners().items_center().focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER);
         let item = if on { base.fill(if t.dark { Color::WHITE.alpha(0.1) } else { Color::BLACK.alpha(0.07) }) } else { base.hover(t.hover) };
-        let tile = crate::theme::gloss(t, tint(hue), el().size(22.0, 22.0).radius(6.0).continuous_corners().center()).child(icon(glyph, 13.0, Color::WHITE));
         nav = nav.child(
-            item.child(tile)
+            item.child(rune::icon(glyph, 24.0))
                 .child(label(name, ty::MEDIUM, t.ink))
                 .on_press(move |a: &mut App| {
                     if let Some(st) = a.settings.as_mut() {

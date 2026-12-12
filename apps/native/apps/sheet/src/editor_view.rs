@@ -12,7 +12,7 @@ use sheet_setup::Agent;
 use crate::widgets::Felt;
 use crate::App;
 use crate::editor::{Editor, Gesture, IconFilter, LeftTab, RightTab, Tool};
-use crate::icons::{agent_tile, icon};
+use crate::icons::{agent_tile, icon, solid};
 use crate::menu::{Item, Menu};
 use crate::theme::{Theme, mo, ty};
 use crate::widgets::{Notice, Seg, card, inset_rule, empty, field_input, ghost, icon_button, label, modal, primary, section, segmented, toast, tool, vdivider, vibrant};
@@ -551,9 +551,9 @@ fn page_menu(page: &sheet_model::PageId, deletable: bool, at: crate::menu::Ancho
         "delete" => s.with_editor(|e, db| e.delete_page(db, &page)),
         _ => {}
     })
-    .item(Item::new("rename", "Rename"))
+    .item(Item::new("rename", "Rename").icon(&solid::PENCIL))
     .separator()
-    .item(Item::new("delete", "Delete page").icon("trash").enabled(deletable).destructive())
+    .item(Item::new("delete", "Delete page").icon(&solid::TRASH).enabled(deletable).destructive())
 }
 
 fn layers(t: &Theme, ed: &Editor) -> El {
@@ -632,8 +632,8 @@ fn components(t: &Theme, ed: &Editor, height: f32) -> El {
             "selection" => s.with_editor(|e, db| e.define_component(db)),
             _ => {}
         })
-        .item(Item::new("blank", "New component").icon("component"))
-        .item(Item::new("selection", "From selection").icon("layers").enabled(selected));
+        .item(Item::new("blank", "New component").icon(&solid::COMPONENT))
+        .item(Item::new("selection", "From selection").icon(&solid::LAYERS).enabled(selected));
         s.open_menu(m);
     });
     // The rule above is the grip: drag it to give the components or the layers more room.
@@ -728,11 +728,11 @@ fn component_menu(id: &str, at: crate::menu::Anchor) -> Menu {
         "delete" => s.with_editor(|e, db| e.delete_component(db, &id)),
         _ => {}
     })
-    .item(Item::new("insert", "Insert instance").icon("plus"))
-    .item(Item::new("rename", "Rename"))
-    .item(Item::new("code", "Copy as HTML").icon("copy"))
+    .item(Item::new("insert", "Insert instance").icon(&solid::PLUS))
+    .item(Item::new("rename", "Rename").icon(&solid::PENCIL))
+    .item(Item::new("code", "Copy as HTML").icon(&solid::CODE_XML))
     .separator()
-    .item(Item::new("delete", "Delete component").icon("trash").destructive())
+    .item(Item::new("delete", "Delete component").icon(&solid::TRASH).destructive())
 }
 
 fn left_panel(t: &Theme, ed: &Editor, components_h: f32) -> El {
@@ -850,12 +850,12 @@ fn frame_menu() -> Menu {
             None => e.add_frame(db, 1440.0, 900.0, "Desktop"),
         });
     })
-    .item(Item::new("quick:Desktop", "Desktop  1440 × 900"))
-    .item(Item::new(format!("quick:{}", phone.name), format!("{}  {} × {}", phone.name, phone.width, phone.height)));
+    .item(Item::new("quick:Desktop", "Desktop").detail("1440 × 900"))
+    .item(Item::new(format!("quick:{}", phone.name), phone.name).detail(format!("{} × {}", phone.width, phone.height)));
     for g in sheet_model::frames::FRAME_PRESET_GROUPS {
         m = m.separator().heading(g.label);
         for p in g.presets {
-            m = m.item(Item::new(format!("frame:{}", p.name), format!("{}  {} × {}", p.name, p.width, p.height)));
+            m = m.item(Item::new(format!("frame:{}", p.name), p.name).detail(format!("{} × {}", p.width, p.height)));
         }
     }
     m
@@ -897,6 +897,7 @@ fn zoom_pill(t: &Theme, ed: &Editor) -> El {
                 .label("Zoom")
                 .child(label(pct, ty::MONO_SM, t.ink))
                 .on_press(|s: &mut App| {
+                    let percent = s.editor().map(|e| (e.zoom * 100.0).round() as i32);
                     let menu = Menu::new("zoom/menu", |s: &mut App, picked, _| {
                         let Some(e) = s.editor_mut() else { return };
                         if picked == "fit" {
@@ -908,9 +909,9 @@ fn zoom_pill(t: &Theme, ed: &Editor) -> El {
                     })
                     .item(Item::new("fit", "Zoom to fit").keys("mod+0"))
                     .separator()
-                    .item(Item::new("0.5", "50%"))
-                    .item(Item::new("1", "100%"))
-                    .item(Item::new("2", "200%"));
+                    .item(Item::new("0.5", "50%").checked(percent == Some(50)))
+                    .item(Item::new("1", "100%").checked(percent == Some(100)))
+                    .item(Item::new("2", "200%").checked(percent == Some(200)));
                     s.open_menu(menu);
                 }),
         )
@@ -922,27 +923,26 @@ fn zoom_pill(t: &Theme, ed: &Editor) -> El {
         }))
 }
 
-/// The layer menu (right-click on the canvas or a layer), as the screenshot's menus: icons,
-/// shortcuts, groups split by rules, the destructive action last.
+/// Shared by the canvas and the layer list.
 pub fn layer_menu(ed: &Editor, at: rune::PointerPress) -> Menu {
     let any = ed.selected.is_some();
     Menu::new(at, |s: &mut App, id, tx| s.layer_action(id, tx))
-        .item(Item::new("copy", "Copy").icon("copy").keys("mod+c").enabled(any))
-        .item(Item::new("paste", "Paste").icon("file").keys("mod+v"))
-        .item(Item::new("react", "Copy as React").icon("copy"))
-        .item(Item::new("tailwind", "Copy as Tailwind").icon("copy"))
-        .item(Item::new("duplicate", "Duplicate").icon("plus").keys("mod+d").enabled(any))
+        .item(Item::new("copy", "Copy").icon(&solid::COPY).keys("mod+c").enabled(any))
+        .item(Item::new("paste", "Paste").icon(&solid::PASTE).keys("mod+v"))
+        .item(Item::new("react", "Copy as React").icon(&solid::ATOM))
+        .item(Item::new("tailwind", "Copy as Tailwind").icon(&solid::WIND))
+        .item(Item::new("duplicate", "Duplicate").icon(&solid::COPY_PLUS).keys("mod+d").enabled(any))
         .separator()
-        .item(Item::new("group", "Group").icon("layers").keys("mod+g").enabled(any))
-        .item(Item::new("ungroup", "Ungroup").keys("mod+shift+g").enabled(any))
-        .item(Item::new("forward", "Bring forward").keys("]").enabled(any))
-        .item(Item::new("backward", "Send backward").keys("[").enabled(any))
+        .item(Item::new("group", "Group").icon(&solid::GROUP).keys("mod+g").enabled(any))
+        .item(Item::new("ungroup", "Ungroup").icon(&solid::UNGROUP).keys("mod+shift+g").enabled(any))
+        .item(Item::new("forward", "Bring forward").icon(&solid::BRING_FRONT).keys("bracketright").enabled(any))
+        .item(Item::new("backward", "Send backward").icon(&solid::SEND_BACK).keys("bracketleft").enabled(any))
         .separator()
-        .item(Item::new("component", "Create component").icon("component").keys("mod+alt+k").enabled(any))
-        .item(Item::new("detach", "Detach instance").enabled(ed.selected.as_ref().is_some_and(|s| ed.in_instance.contains(s))))
-        .item(Item::new("comment", "Comment").icon("comment").enabled(any))
+        .item(Item::new("component", "Create component").icon(&solid::COMPONENT).keys("mod+alt+k").enabled(any))
+        .item(Item::new("detach", "Detach instance").icon(&solid::INSTANCE_DETACH).enabled(ed.selected.as_ref().is_some_and(|s| ed.in_instance.contains(s))))
+        .item(Item::new("comment", "Comment").icon(&solid::MESSAGE_SQUARE).enabled(any))
         .separator()
-        .item(Item::new("delete", "Delete").icon("trash").keys("⌫").enabled(any).destructive())
+        .item(Item::new("delete", "Delete").icon(&solid::TRASH).keys("backspace").enabled(any).destructive())
 }
 
 impl App {
@@ -966,7 +966,14 @@ impl App {
             }
         });
         for id in &hits {
-            let glyph = e.doc.nodes.get(id).map(|n| layer_glyph(n, 1)).unwrap_or("app-window");
+            let glyph = match e.doc.nodes.get(id).map(|n| layer_glyph(n, 1)) {
+                Some("type") => &solid::TYPE,
+                Some("shapes") => &solid::SHAPES,
+                Some("image") => &solid::IMAGE,
+                Some("link") => &solid::LINK,
+                Some("toggle") => &solid::TOGGLE_LEFT,
+                _ => &solid::WINDOW,
+            };
             m = m.item(Item::new(id, e.doc.layer_name(id)).icon(glyph).checked(e.selected.as_deref() == Some(id.as_str())));
         }
         self.open_menu(m);

@@ -14,7 +14,7 @@ use sheet_render::SvgPaintKind;
 use crate::widgets::Felt;
 use crate::App;
 use crate::editor::{Editor, Gesture, covered};
-use crate::icons::icon;
+use crate::icons::{icon, solid};
 use crate::menu::{Item, Menu};
 use crate::motion::Motion;
 use crate::props::{Paint, ShadowLayer, dimension, replace_drop_shadow, shadow_parts};
@@ -393,12 +393,12 @@ fn variable_menu(name: &str, value: &str, resettable: bool, at: rune::PointerPre
         "delete" => s.with_editor(|e, db| e.delete_variable(db, &name)),
         _ => {}
     });
-    let m = if resettable { m.item(Item::new("reset", "Reset to default")) } else { m };
-    m.item(Item::new("edit", "Edit value").icon("pencil"))
-    .item(Item::new("rename", "Rename"))
-    .item(Item::new("copy", "Copy var()").icon("copy"))
+    let m = if resettable { m.item(Item::new("reset", "Reset to default").icon(&solid::ROTATE_CCW)) } else { m };
+    m.item(Item::new("edit", "Edit value").icon(&solid::PEN_LINE))
+    .item(Item::new("rename", "Rename").icon(&solid::PENCIL))
+    .item(Item::new("copy", "Copy var()").icon(&solid::COPY))
     .separator()
-    .item(Item::new("delete", "Delete variable").icon("trash").destructive())
+    .item(Item::new("delete", "Delete variable").icon(&solid::TRASH).destructive())
 }
 
 fn mode_name(e: &mut Editor) -> Option<&mut rune::TextEdit> {
