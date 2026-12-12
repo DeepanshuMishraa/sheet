@@ -119,10 +119,18 @@ impl Db {
 
     /// A branch's working document. Only merges and comparisons need the base as well.
     pub fn current_draft(&self, design: &str, id: &str) -> Result<(Draft, Arc<Document>), DbError> {
+        self.read_current_draft(design, id, false)
+    }
+
+    pub(super) fn read_current_draft(&self, design: &str, id: &str, live: bool) -> Result<(Draft, Arc<Document>), DbError> {
         let cached = self.shared.latest(design, Some(id));
         let revision = cached.as_ref().map(|(rev, _)| *rev);
+        let filter = if live {
+            "AND status IN ('active', 'proposed') AND EXISTS (
+                SELECT 1 FROM design WHERE id = ?2 AND user_id = ?3 AND archived_at IS NULL)"
+        } else { "" };
         let query = format!("SELECT {COLUMNS}, CASE WHEN revision = ?4 THEN NULL ELSE canvas_document END
-            FROM design_draft WHERE id = ?1 AND design_id = ?2 AND user_id = ?3");
+            FROM design_draft WHERE id = ?1 AND design_id = ?2 AND user_id = ?3 {filter}");
         let found = self.conn.prepare_cached(&query).and_then(|mut stmt| {
             stmt.query_row(params![id, design, LOCAL_USER, revision], |r| Ok((row(r)?, r.get(11)?))).optional()
         }).map_err(sql("read current branch"))?;

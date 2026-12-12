@@ -798,6 +798,20 @@ impl Db {
             .map_err(sql("read revision"))
     }
 
+    /// Read a preview's revision, liveness and document from one SQLite snapshot,
+    /// including when the document itself is already cached.
+    pub fn live_document(&self, design: &str, draft: Option<&str>) -> Result<(i64, Arc<Document>), DbError> {
+        if let Some(id) = draft {
+            let (branch, doc) = self.read_current_draft(design, id, true)?;
+            return Ok((branch.revision, doc));
+        }
+        let (summary, doc) = self.current_design(design)?;
+        if summary.archived_at.is_some() {
+            return Err(DbError::NotFound { design: design.into() });
+        }
+        Ok((summary.revision, doc))
+    }
+
     pub fn live_design_revision(&self, design: &str, draft: Option<&str>) -> Result<Option<i64>, DbError> {
         self.conn.prepare_cached(
             "SELECT CASE WHEN ?3 IS NULL THEN d.revision ELSE b.revision END
@@ -962,6 +976,30 @@ mod tests {
         let latest = EditorFocus { selection: vec!["latest".into()], ..focus };
         editor.try_set_editor_focus(&latest).expect("retry");
         assert_eq!(agent.editor_focus().expect("focus").expect("selection").0, latest);
+    }
+
+    #[test]
+    fn a_cached_preview_still_checks_the_design_and_branch_in_the_snapshot_read() {
+        use crate::branches::Status;
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let path = dir.path().join("sheet.db");
+        let editor = Db::open(&path).expect("editor");
+        let reader = Db::open_worker(&path).expect("worker");
+        let id = editor.create("Preview").expect("design").id;
+        let branch = editor.create_draft(&id, "Review").expect("branch").id;
+        let draft = Some(branch.as_str());
+        let (revision, warm) = reader.live_document(&id, draft).expect("live");
+        assert_eq!(reader.live_design_revision(&id, draft).expect("check"), Some(revision));
+        editor.set_archived(&id, true).expect("archive");
+        for target in [None, draft] {
+            assert!(matches!(reader.live_document(&id, target), Err(DbError::NotFound { .. })));
+        }
+        assert!(Arc::ptr_eq(&warm, &reader.current_draft(&id, &branch).expect("editor access").1));
+        editor.set_archived(&id, false).expect("restore");
+        editor.transition_draft(&id, &branch, &[Status::Active], Status::Proposed, None).expect("propose");
+        assert_eq!(reader.live_document(&id, draft).expect("proposed").0, revision);
+        editor.transition_draft(&id, &branch, &[Status::Proposed], Status::Closed, None).expect("close");
+        assert!(matches!(reader.live_document(&id, draft), Err(DbError::NotFound { .. })));
     }
 
     #[test]

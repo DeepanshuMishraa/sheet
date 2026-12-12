@@ -82,18 +82,6 @@ pub fn url(
     Ok(format!("http://{addr}/api/play/{token}"))
 }
 
-fn document(db: &Db, claims: &Claims) -> Option<Arc<Document>> {
-    // `serve` checked that the target is still live. The shell only needs a
-    // borrowed frame, and a draft preview never needs the merge base.
-    if let Some(draft) = &claims.draft {
-        use sheet_db::branches::Status;
-        let (branch, doc) = db.current_draft(&claims.design, draft).ok()?;
-        return matches!(branch.status, Status::Active | Status::Proposed).then_some(doc);
-    }
-    let (summary, doc) = db.current_design(&claims.design).ok()?;
-    summary.archived_at.is_none().then_some(doc)
-}
-
 fn is_frame(doc: &Document, id: &str) -> bool {
     doc.element(id).is_some_and(|element| {
         !doc.is_page_node(id)
@@ -499,12 +487,15 @@ pub(super) fn serve(request: Request, db: &Db, db_path: &Path, bound: SocketAddr
     else {
         return missing(request);
     };
-    let revision = match db.live_design_revision(&claims.design, claims.draft.as_deref()) {
-        Ok(Some(revision)) => revision,
-        Ok(None) => return missing(request),
-        Err(_) => return crate::respond(request, 503, "null".into(), Vec::new()),
-    };
-    if route == "revision" {
+    if matches!(route, "revision" | "events") {
+        let revision = match db.live_design_revision(&claims.design, claims.draft.as_deref()) {
+            Ok(Some(revision)) => revision,
+            Ok(None) => return missing(request),
+            Err(_) => return crate::respond(request, 503, "null".into(), Vec::new()),
+        };
+        if route == "events" {
+            return events(request, db_path.to_owned(), claims);
+        }
         return crate::respond(
             request,
             200,
@@ -514,13 +505,12 @@ pub(super) fn serve(request: Request, db: &Db, db_path: &Path, bound: SocketAddr
                 .collect(),
         );
     }
-    if route == "events" {
-        return events(request, db_path.to_owned(), claims);
-    }
-    let asset_path = format!("/api/play/{token}/asset/");
-    let Some(doc) = document(db, &claims) else {
-        return missing(request);
+    let (revision, doc) = match db.live_document(&claims.design, claims.draft.as_deref()) {
+        Ok(snapshot) => snapshot,
+        Err(sheet_db::DbError::NotFound { .. }) => return missing(request),
+        Err(_) => return crate::respond(request, 503, "null".into(), Vec::new()),
     };
+    let asset_path = format!("/api/play/{token}/asset/");
     if let Some(asset) = route.strip_prefix("asset/") {
         if scope(&doc, &doc.index(), &claims.root, "/api/asset/").is_some_and(|doc| {
             sheet_render::asset_ids_in(&doc)
