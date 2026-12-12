@@ -266,6 +266,9 @@ impl Db {
     pub fn open_worker(path: &Path) -> Result<Db, DbError> {
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(|source| DbError::Open { path: path.into(), source })?;
+        if conn.path().is_none_or(str::is_empty) {
+            return Err(DbError::Invalid("A worker needs the path of an initialized database file.".into()));
+        }
         Self::configure(&conn)?;
         let shared = snapshots::Shared::for_file(conn.path());
         Ok(Db { conn, asset_dir: Some(path.with_file_name("assets")), shared })

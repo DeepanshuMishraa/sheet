@@ -355,6 +355,20 @@ fn reused_display_names_do_not_inherit_comment_edits_or_reactions() {
 }
 
 #[test]
+fn http_workers_require_a_file_but_stdio_supports_memory() {
+    let error = crate::spawn("127.0.0.1:0", ":memory:".into(), Default::default()).expect_err("private db");
+    assert!(matches!(error, crate::ServeError::Db(_)));
+    assert!(error.to_string().contains("SHEET_SQLITE_PATH"));
+    assert!(sheet_db::Db::open_worker(std::path::Path::new(":memory:")).is_err());
+
+    let input = b"{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"listDesigns\"}}\n";
+    let mut output = Vec::new();
+    crate::serve_stdio(":memory:".into(), Default::default(), &input[..], &mut output).expect("stdio");
+    let response: Value = serde_json::from_slice(&output).expect("response");
+    assert_eq!(response["result"]["isError"], false);
+}
+
+#[test]
 fn a_request_finishing_after_disconnect_cannot_revive_presence() {
     let shared = crate::Shared::new(Default::default(), Default::default());
     let register = |sid| {

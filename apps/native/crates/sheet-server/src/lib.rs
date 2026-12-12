@@ -138,6 +138,13 @@ pub fn serve_stdio(db_path: PathBuf, presence: Presence, input: impl std::io::Bu
 pub fn spawn(addr: &str, db_path: PathBuf, presence: Presence) -> Result<SocketAddr, ServeError> {
     // Open once up front so a bad path fails here, not on the first request.
     let first = Db::open(&db_path).map_err(ServeError::Db)?;
+    // A private in-memory database cannot be shared by the pool or Play's
+    // event connections. Single-connection stdio still supports it.
+    if first.file().is_none() {
+        return Err(ServeError::Db(sheet_db::DbError::Invalid(
+            "HTTP workers need a shared database. Set SHEET_SQLITE_PATH to a file or use --stdio.".into(),
+        )));
+    }
     let idle = Arc::new(Mutex::new(vec![first]));
     let server = Server::http(addr).map_err(|e| ServeError::Bind { addr: addr.into(), detail: e.to_string() })?;
     let bound = server.server_addr().to_ip().ok_or_else(|| ServeError::Bind { addr: addr.into(), detail: "not an IP socket".into() })?;
