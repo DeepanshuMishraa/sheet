@@ -16,6 +16,7 @@ from pathlib import Path
 ACTIONS = ("editor_latency", "editing", "library", "shader_frames")
 LOAD = {
     "motion": [],
+    "thumbnails": [],
     "server": [],
     "editor": [],
     "burst": ["--burst"],
@@ -63,8 +64,8 @@ def run(build, output, case):
     env = dict(os.environ, SHEET_BENCH_SAMPLES="100", SHEET_BENCH_FRAMES="24")
     if case in LOAD:
         command = [sys.executable, str(Path(__file__).with_name("mcp-load.py")), str(build / "sheet-mcp"), *LOAD[case]]
-        if case == "motion":
-            command.extend(["--motion", str(build / "sheet-tooling")])
+        if case in ("motion", "thumbnails"):
+            command.extend(["--" + case, str(build / "sheet-tooling")])
         if case in EDITOR:
             command[2] = str(build / "sheet-test")
             command.extend(["--editor-trace", str(frames)])
@@ -111,6 +112,8 @@ def collect(folder, case):
             for r in csv.DictReader(data):
                 if case == "motion":
                     times[r["gesture"]].append(int(r["frame_us"]))
+                elif case == "thumbnails":
+                    times["cold snapshot"].append(int(r["snapshot_us"]))
                 elif case in ("writers", "screenshots", "sessions"):
                     name = r.get("capture", case)
                     times[name + " call"].append(int(r["completion_us"]))
@@ -149,12 +152,12 @@ def main():
         parser.add_argument(arg, type=Path)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--only", nargs="+", choices=(*ACTIONS, "play", *LOAD))
-    parser.add_argument("--motion", action="store_true", help="include offscreen input replay (needs the tooling builds)")
+    parser.add_argument("--motion", action="store_true", help="include offscreen input replay and cold image catalogs (needs the tooling builds)")
     parser.add_argument("--summarize", action="store_true", help="regenerate the summary from saved logs")
     args = parser.parse_args()
     if not __debug__:
         parser.error("Run Python without -O to enable the benchmark assertions")
-    loads = (k for k in LOAD if k != "sustained" and (k != "motion" or args.motion))
+    loads = (k for k in LOAD if k != "sustained" and (k not in ("motion", "thumbnails") or args.motion))
     cases = args.only or (*ACTIONS, "play", *loads)
     if args.rounds < 1:
         parser.error("rounds must be positive")
@@ -175,6 +178,14 @@ def main():
             if case == "shader_frames":
                 hashes = [re.findall(r"hash (\w+)", (args.output / str(i+1) / tag / (case + ".log")).read_text()) for tag in order]
                 assert len(hashes[0]) == 2 and hashes[0] == hashes[1], hashes
+            if case == "thumbnails":
+                digests = set()
+                for tag in order:
+                    with (args.output / str(i+1) / tag / "thumbnails.csv").open() as data:
+                        samples = [r["tiles_sha256"] for r in csv.DictReader(data)]
+                        assert len(samples) == 10
+                        digests.update(samples)
+                assert len(digests) == 1, digests
 
     with (args.output / "rounds.csv").open("w", newline="") as out:
         table = csv.writer(out, lineterminator="\n")

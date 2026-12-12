@@ -18,7 +18,8 @@ performance pass and the browser capture change. Only the ignored editor tests
 and their `tempfile` dev dependency are added to the baseline. Both builds
 use their own Cargo lockfile, `--release` and the same test code. The driver's
 `--motion` option needs a separate build with Rune's `tooling` feature. Omit the
-flag on **both** commands for a quicker run without gesture replay.
+flag on **both** commands for a quicker run without gesture replay or the
+cold image catalog.
 
 The driver alternates which version runs first across cases and rounds. By default
 it saves three rounds. To narrow the run, pass `--only editor burst writers`
@@ -53,6 +54,7 @@ The two timers start together. These intervals exclude display presentation.
 | `editing` | Change pan and zoom, hit-test and select, enter text editing, replace the text buffer, commit, undo, redo. The buffer replacement excludes keyboard and IME latency. |
 | `library` | Refresh 100 designs of 968 nodes each, then open the command palette. The catalog is seeded after application startup. This measures warm navigation, excluding import and cold thumbnail creation. |
 | `shader_frames` | Submit a 640 × 360 mesh gradient and, separately, the entire gallery at 104 × 78 points and 2×. Timings include synchronous readback and alpha conversion. Frame hashes are compared between builds outside the timed interval. |
+| `thumbnails` | Launch ten fresh tooling processes, each with a copy of a catalog containing twelve different 2,048 × 1,536 embedded PNGs and no saved tiles. Time startup through writing a settled Home screenshot. Check that the twelve thumbnail hashes match across runs and builds. This includes PNG encoding and waiting for all tiles. A live window shows the grid before those tiles are ready. |
 | `motion` | Replay wheel and magnify events through the tooling executable at 2×. Discard 48 warmup frames and take 120 frames each of pan and zoom. The trace must show camera movement for both gestures. The reported Rune CPU timings include offscreen render preparation and submission. The clock advances at a virtual 60 Hz. |
 
 The first four cases run eight warmups and 100 measured iterations. For a quick
@@ -65,8 +67,8 @@ contents and revisions, and rejects unexpected errors. The HTTP workloads warm
 up for eight cycles. The reported process CPU is user plus system time in seconds.
 Peak RSS is the process high-water mark in MiB. Both include setup and warmups,
 exclude the Python load generator, and do not account for all GPU allocations.
-For motion, CPU covers the seed server and tooling process and RSS is the larger
-of the two peaks.
+For motion and thumbnails, CPU covers the seed server and all tooling processes.
+RSS is the largest individual peak.
 
 | Case | Measured work per round |
 | --- | --- |

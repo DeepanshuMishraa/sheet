@@ -227,7 +227,60 @@ def motion(binary, data, env, design):
     assert tick == 288 and all(len(v) > 60 for v in poses.values()), (tick, {k: len(v) for k, v in poses.items()})
 
 
-def run(port, frames, cycles, rate, editor, burst, writers, shots, seed_only, churn=False):
+def seed_thumbnails(tool):
+    """Twelve distinct 2048 × 1536 RGB PNGs, with no network or image library."""
+    import struct
+    import zlib
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    width, height = 2048, 1536
+    header = chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+    for i in range(12):
+        rows = (b"\0" + bytes((i * 21, y // 8, 192 - y // 8)) * width for y in range(height))
+        pixels = chunk(b"IDAT", zlib.compress(b"".join(rows), level=1))
+        png = b"\x89PNG\r\n\x1a\n" + header + pixels + chunk(b"IEND", b"")
+        src = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+        design = tool(0, "createDesign", name=f"Picture {i}")[1]["id"]
+        html = ('<main style="width:960px;height:720px;overflow:hidden">'
+                f'<img src="{src}" style="display:block;width:960px;height:720px"></main>')
+        _, seed = tool(0, "writeHtml", designId=design, html=html)
+        assert seed["revision"] == 1
+
+
+def thumbnails(binary, data, env, cycles):
+    """Start a fresh tooling process per sample with no on-disk thumbnails."""
+    from contextlib import closing
+    from pathlib import Path
+    import sqlite3
+
+    out = csv.writer(sys.stdout)
+    out.writerow(("sample", "snapshot_us", "tiles_sha256"))
+    with closing(sqlite3.connect(Path(data) / "sheet.db")) as source:
+        for i in range(cycles):
+            with tempfile.TemporaryDirectory() as copy:
+                root = Path(copy)
+                with closing(sqlite3.connect(root / "sheet.db")) as db:
+                    source.backup(db)
+                snap = root / "home.png"
+                start = time.perf_counter()
+                subprocess.run([binary, "--snap", str(snap), "--scene", "home-light", "--settle"],
+                               env=dict(env, SHEET_DATA_DIR=copy), check=True, timeout=90, stdout=sys.stderr)
+                elapsed = time.perf_counter() - start
+                assert snap.stat().st_size > 0
+                hashes = set()
+                for tile in (root / "thumbnails").glob("*.png"):
+                    png = tile.read_bytes()
+                    assert png.startswith(b"\x89PNG\r\n\x1a\n")
+                    hashes.add(hashlib.sha256(png).digest())
+                assert len(hashes) == 12, f"expected twelve distinct thumbnails, got {len(hashes)}"
+                out.writerow((i, round(elapsed * 1e6), hashlib.sha256(b"".join(sorted(hashes))).hexdigest()))
+
+
+def run(port, args, editor):
+    frames, cycles, rate = args.frames, args.cycles, args.rate
+
     def rpc(method, params, session=None):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
         headers = {"Content-Type": "application/json", "Connection": "close"}
@@ -261,12 +314,15 @@ def run(port, frames, cycles, rate, editor, burst, writers, shots, seed_only, ch
         finally:
             conn.close()
 
-    count = 1 if churn or seed_only else 8
+    count = 1 if args.sessions or args.motion or args.thumbnails else 8
     sessions = [rpc("initialize", {"clientInfo": {"name": f"Agent {i}"}}) for i in range(count)]
     assert all(sessions) and len(set(sessions)) == count
 
     def tool(index, method, **arguments):
         return rpc("tools/call", dict(name=method, arguments=arguments), sessions[index])
+
+    if args.thumbnails:
+        return seed_thumbnails(tool)
 
     html = "<style>main{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}" \
            "article{background:#efefef;padding:8px}h2{font-size:16px}</style>"
@@ -275,7 +331,7 @@ def run(port, frames, cycles, rate, editor, burst, writers, shots, seed_only, ch
         for card in range(24):
             html += f"<article><h2>Item {frame}-{card}</h2><p>In stock · {card} units</p></article>"
         html += "</main>"
-    if churn:
+    if args.sessions:
         return session_churn(rpc, tool, sessions[0], html, cycles)
     design = tool(0, "createDesign", name="Catalog")[1]["id"]
     seed = tool(0, "writeHtml", designId=design, html=html)[1]
@@ -287,11 +343,11 @@ def run(port, frames, cycles, rate, editor, burst, writers, shots, seed_only, ch
     ids = [k for _, k in cards[:20]]
     print(f"{len(nodes)} nodes, html sha256={hashlib.sha256(html.encode()).hexdigest()}", file=sys.stderr)
 
-    if seed_only:
+    if args.motion:
         return design
-    if shots:
+    if args.screenshots:
         return screenshots(tool, design, seed["revision"], seed["rootIds"], text, cycles)
-    if writers:
+    if args.writers:
         return contended_writes(tool, design, seed["revision"], root, nodes, cycles)
 
     def request(i, due):
@@ -340,7 +396,7 @@ def run(port, frames, cycles, rate, editor, burst, writers, shots, seed_only, ch
         start = time.perf_counter()
         jobs = []
         for i in range((cycles + 8) * 8):
-            due = start + (i // 8 * 8 if burst else i) / rate
+            due = start + (i // 8 * 8 if args.burst else i) / rate
             while (remaining := due - time.perf_counter()) > 0:
                 time.sleep(min(remaining, 0.001))
             pool = writer if i % 8 == 0 else readers
@@ -360,24 +416,26 @@ def run(port, frames, cycles, rate, editor, burst, writers, shots, seed_only, ch
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary")
-    parser.add_argument("--cycles", type=int, default=200)
+    parser.add_argument("--cycles", type=int)
     parser.add_argument("--rate", type=int, default=160)
-    parser.add_argument("--sessions", action="store_true", help="open, use and close 16 sessions per wave on four designs")
-    parser.add_argument("--motion", metavar="SHEET_TOOLING", help="replay wheel and magnification events in a tooling build")
-    parser.add_argument("--screenshots", action="store_true", help="issue batches of eight identical or distinct PNG requests")
-    parser.add_argument("--writers", action="store_true", help="race eight writers per cycle, including CAS retries")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--thumbnails", metavar="SHEET_TOOLING", help="time isolated cold library snapshots")
+    mode.add_argument("--sessions", action="store_true", help="open, use and close 16 sessions per wave on four designs")
+    mode.add_argument("--motion", metavar="SHEET_TOOLING", help="replay wheel and magnification events in a tooling build")
+    mode.add_argument("--screenshots", action="store_true", help="issue batches of eight identical or distinct PNG requests")
+    mode.add_argument("--writers", action="store_true", help="race eight writers per cycle, including CAS retries")
     parser.add_argument("--burst", action="store_true", help="issue all eight clients together each cycle at the same average rate")
     parser.add_argument("--frames", type=int, default=24)
     parser.add_argument("--editor-trace", metavar="CSV", help="run the Sheet test binary with the editor open and save frame times")
     args = parser.parse_args()
     if not __debug__:
         parser.error("Run Python without -O to enable response validation")
-    if args.sessions and (args.writers or args.screenshots or args.burst or args.editor_trace or args.motion):
-        parser.error("--sessions runs on its own")
-    if args.motion and (args.writers or args.screenshots or args.burst or args.editor_trace):
-        parser.error("--motion needs a standalone seed server and no other workload")
-    if args.screenshots and (args.writers or args.frames < 8):
-        parser.error("--screenshots needs at least eight frames and cannot run with --writers")
+    if args.cycles is None:
+        args.cycles = 10 if args.thumbnails else 200
+    if (args.sessions or args.motion or args.thumbnails) and (args.burst or args.editor_trace):
+        parser.error("session and tooling workloads run on their own")
+    if args.screenshots and args.frames < 8:
+        parser.error("--screenshots needs at least eight frames")
     if (args.writers or args.screenshots) and (args.burst or args.editor_trace):
         parser.error("barrier workloads cannot run with --burst or --editor-trace")
     if not 1 <= args.frames <= 40 or not math.isfinite(args.rate) or args.rate <= 0 or args.cycles <= 0:
@@ -396,9 +454,7 @@ def main():
                 if not match:
                     raise RuntimeError(line)
                 print(f"server pid={server.pid}", file=sys.stderr, flush=True)
-                design = run(int(match[1]), args.frames, args.cycles, args.rate,
-                             server if args.editor_trace else None, args.burst, args.writers,
-                             args.screenshots, args.motion, args.sessions)
+                design = run(int(match[1]), args, server if args.editor_trace else None)
             finally:
                 if server.poll() is None:
                     server.terminate()
@@ -409,10 +465,12 @@ def main():
                         server.wait()
         if args.motion:
             motion(args.motion, data, env, design)
+        if args.thumbnails:
+            thumbnails(args.thumbnails, data, env, args.cycles)
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     mib = usage.ru_maxrss / (1024 ** 2 if sys.platform == "darwin" else 1024)
     target = "editor + server" if args.editor_trace else "server"
-    if args.motion:
+    if args.motion or args.thumbnails:
         target = "seed server + tooling"
     print(f"{target} CPU {usage.ru_utime + usage.ru_stime:.3f} s, peak RSS {mib:.1f} MiB", file=sys.stderr)
 
