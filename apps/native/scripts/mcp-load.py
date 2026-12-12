@@ -19,7 +19,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 
-def contended_writes(tool, design, revision, root, nodes, cycles):
+def contended_writes(tool, design, revision, root, nodes, cycles, period=None):
     """Eight sessions start from the same revision and edit disjoint text nodes.
 
     Each client retries only its own stable transaction against the returned CAS
@@ -29,8 +29,12 @@ def contended_writes(tool, design, revision, root, nodes, cycles):
     ids = [targets[f"Item 0-{lane}"] for lane in range(8)]
     out = csv.writer(sys.stdout)
     out.writerow(("cycle", "lane", "attempts", "completion_us", "batch_us"))
+    epoch = time.perf_counter()
     with ThreadPoolExecutor(max_workers=8) as pool:
         for cycle in range(cycles + 8):
+            due = epoch + cycle * period if period is not None else None
+            if due is not None:
+                time.sleep(max(0, due - time.perf_counter()))
             txs = [dict(id=f"bench-{cycle}-{lane}", label="Edit item", operations=[{
                 "type": "node.patch", "id": node,
                 "patch": {"kind": "text", "text": f"Updated {cycle}-{lane}."},
@@ -39,7 +43,7 @@ def contended_writes(tool, design, revision, root, nodes, cycles):
 
             def release():
                 nonlocal start
-                start = time.perf_counter()
+                start = due if due is not None else time.perf_counter()
 
             barrier = threading.Barrier(8, action=release)
 
@@ -405,8 +409,6 @@ def run(port, args, editor):
         return design
     if args.screenshots:
         return screenshots(tool, design, seed["revision"], seed["rootIds"], text, cycles)
-    if args.writers:
-        return contended_writes(tool, design, seed["revision"], root, nodes, cycles)
 
     def request(i, due):
         lane = i % 8
@@ -447,6 +449,16 @@ def run(port, args, editor):
         if line.strip() != "editor ready":
             raise RuntimeError(line or "Editor exited during setup")
 
+    def finish_editor(revision):
+        if editor:
+            print(revision, file=editor.stdin, flush=True)
+            if editor.wait(timeout=60):
+                raise RuntimeError(editor.stderr.read())
+
+    if args.writers:
+        contended_writes(tool, design, seed["revision"], root, nodes, cycles, 8 / rate if editor else None)
+        return finish_editor(seed["revision"] + 8 * (cycles + 8))
+
     # The one writer issues edits in order even when it falls behind. Keep
     # the scheduled send times so that backlog still counts towards latency.
     # Readers remain independent. The writers case exercises CAS collisions.
@@ -465,10 +477,7 @@ def run(port, args, editor):
             row = job.result()
             if row[0] >= 8:
                 out.writerow(row)
-    if editor:
-        print(seed["revision"] + cycles + 8, file=editor.stdin, flush=True)
-        if editor.wait(timeout=60):
-            raise RuntimeError(editor.stderr.read())
+    finish_editor(seed["revision"] + cycles + 8)
 
 
 def main():
@@ -495,8 +504,8 @@ def main():
         parser.error("session and tooling workloads run on their own")
     if args.screenshots and args.frames < 8:
         parser.error("--screenshots needs at least eight frames")
-    if (args.writers or args.screenshots) and (args.burst or args.editor_trace):
-        parser.error("barrier workloads cannot run with --burst or --editor-trace")
+    if (args.writers and args.burst) or (args.screenshots and (args.burst or args.editor_trace)):
+        parser.error("barrier workloads already issue bursts and screenshots need a standalone server")
     if not 1 <= args.frames <= 40 or not math.isfinite(args.rate) or args.rate <= 0 or args.cycles <= 0:
         parser.error("Use 1–40 frames and positive cycles and rate")
     with tempfile.TemporaryDirectory() as data:

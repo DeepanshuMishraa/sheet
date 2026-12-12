@@ -22,11 +22,12 @@ LOAD = {
     "editor": [],
     "burst": ["--burst"],
     "writers": ["--writers", "--cycles", "100"],
+    "editor_writers": ["--writers", "--cycles", "40", "--rate", "32"],
     "sessions": ["--sessions", "--frames", "8", "--cycles", "100"],
     "screenshots": ["--screenshots", "--frames", "8", "--cycles", "72"],
     "sustained": ["--cycles", "2400"],
 }
-EDITOR = ("editor", "burst", "sustained")
+EDITOR = ("editor", "burst", "sustained", "editor_writers")
 
 
 def sample_residency(driver, log, path):
@@ -117,8 +118,8 @@ def collect(folder, case):
                     times[r["gesture"]].append(int(r["frame_us"]))
                 elif case == "thumbnails":
                     times["cold snapshot"].append(int(r["snapshot_us"]))
-                elif case in ("writers", "screenshots", "sessions"):
-                    name = r.get("capture", case)
+                elif case in ("writers", "editor_writers", "screenshots", "sessions"):
+                    name = r.get("capture", "writers" if case == "editor_writers" else case)
                     times[name + " call"].append(int(r["completion_us"]))
                     if r["lane"] == "0":
                         times[name + " batch"].append(int(r["batch_us"]))
@@ -128,9 +129,10 @@ def collect(folder, case):
                     times[r["lane"] + " " + r["tool"]].append(us)
                     times["client start lag"].append(int(r["send_lag_us"]))
         if case in EDITOR:
+            warmup = 120 if case == "editor_writers" else 24  # Eight cycles at 32 or 160 calls/s.
             with (folder / (case + "-frames.csv")).open() as data:
                 for r in csv.DictReader(data):
-                    if int(r["tick"]) >= 24:  # 8 warmup cycles at 160 requests/s and 60 Hz
+                    if int(r["tick"]) >= warmup:
                         times["frame work"].append(int(r["work_us"]))
                         times["frame completion"].append(int(r["delay_us"]) + int(r["work_us"]))
             frames = times["frame completion"]

@@ -79,13 +79,14 @@ RSS is the largest individual peak.
 | `burst` | Same editor and request rate with eight clients scheduled together every 50 ms. |
 | `sustained` | Two minutes of staggered editor traffic, 19,200 calls and 7,200 scheduled frames. An external sampler records the editor process's resident memory about once per second. The four RSS values per run are medians of 15-second windows, measured from load driver launch. |
 | `writers` | 100 synchronized batches of eight writers editing separate text nodes from the same revision. Each writer retries its own transaction on a stale revision. Verify all eight commits, idempotent replay, and final text after every batch. |
+| `editor_writers` | Eight writers race on the open editor's design every 250 ms. Measure 40 batches, 320 committed edits and 600 editor frames after eight warmups. Use the same correctness checks as `writers`. Completion times start at the scheduled batch time so retries and backlog count. |
 | `sessions` | 100 waves of 16 new clients over four designs of 968 nodes. Each client initializes, edits or reads once, then disconnects. Timings include all three requests. Readers verify they received the right design at the reported revision. |
 | `screenshots` | Eight frames, 968 nodes. Each of 72 cycles requests eight PNGs of a freshly edited frame, eight repeats and eight distinct frames. Check dimensions, revision, target and image hashes. |
 
 Client latency starts at the scheduled send time, including client delay. The
 driver also records that delay separately. The single writer issues its edits
-in order, so any backlog counts towards latency. Readers can overlap. For synchronized writes and captures
-it starts at barrier release and includes retries. `frame work` measures the
+in order, so any backlog counts towards latency. Readers can overlap. For standalone synchronized
+writes and captures, timing starts at barrier release and includes retries. `frame work` measures the
 editor update and headless frame. `frame completion` adds scheduling delay.
 A late frame finishes more than 16.67 ms after its scheduled tick. This is a
 CPU deadline count over 600 frames, or 7,200 for `sustained`. Actual display delivery is outside this test.
