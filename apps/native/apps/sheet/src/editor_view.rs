@@ -1219,7 +1219,7 @@ fn shaders(t: &Theme, ed: &Editor) -> El {
     for shader in sheet_shaders::all() {
         let name = shader.name.clone();
         let mut tile = el().size(w, h).radius(8.0).clip_rounded(8.0).fill(t.well);
-        if let Some(px) = ed.shader_frames.0.get(&format!("gallery/{}", shader.name)) {
+        if let Some(px) = ed.shader_frames.gallery.get(shader.name.as_str()) {
             tile = tile.child(el().size(w, h).pixels_fit(px, rune::SurfaceFit::Fill));
         }
         grid = grid.child(

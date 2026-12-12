@@ -3,7 +3,6 @@
 //! shows what the person sees.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
@@ -97,13 +96,11 @@ pub(crate) struct Scene {
     markup: Vec<Markup>,
 }
 
-/// Pixels by node id.
-#[derive(Default)]
-pub struct Frames(pub HashMap<String, rune::Pixels>);
+pub use sheet_shaders::Frames;
 
 impl crate::Media for Frames {
     fn frame(&self, node: &str) -> Option<rune::Pixels> {
-        self.0.get(node).cloned()
+        self.nodes.get(node).cloned()
     }
 }
 
@@ -138,7 +135,7 @@ fn surface_stills(gpu: &Gpu, doc: &Document, styled: &StyledTree, layout: &Layou
         let Some((shader, params)) = sheet_shaders::info(doc.nodes.get(id)) else { continue };
         let renderer = shaders.get_or_insert_with(|| sheet_shaders::Renderer::new(gpu));
         if let Ok(f) = renderer.render(shader, &params, (b.rect[2], b.rect[3]), scale, sheet_shaders::STILL_SECONDS) {
-            out.0.insert(id.to_owned(), rune::Pixels::from_rgba(f.width, f.height, f.rgba));
+            out.nodes.insert(id.to_owned(), rune::Pixels::from_rgba(f.width, f.height, f.rgba));
         }
     }
     out
@@ -258,7 +255,7 @@ pub fn capture_surface(doc: &Document, id: &str, viewport: (f32, f32), images: &
     let single = Layout { boxes: vec![laid], by_node: Rc::default(), size: layout.size };
     let device = gpu()?;
     let pixels = surface_stills(&device, doc, &styled, &single, scale)
-        .0.remove(id).ok_or_else(|| CaptureError::NotDrawn(id.into()))?;
+        .nodes.remove(id).ok_or_else(|| CaptureError::NotDrawn(id.into()))?;
     let (width, height) = pixels.size();
     let format = ImageFormat::Png;
     encode(&pixels.rgba(), width, height, format).map(|bytes| Captured { bytes, width, height, format })

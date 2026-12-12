@@ -14,11 +14,46 @@ use crate::{Params, Renderer, Shader};
 
 const FRAME: Duration = Duration::from_millis(33);
 
+/// Node IDs are authored strings and may include any gallery name or prefix.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum JobKey {
+    Node(String),
+    Gallery(&'static str),
+}
+
+/// Keep both lookups allocation-free while painting.
+#[derive(Default)]
+pub struct Frames {
+    pub nodes: HashMap<String, Pixels>,
+    pub gallery: HashMap<&'static str, Pixels>,
+}
+
+impl Frames {
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty() && self.gallery.is_empty()
+    }
+
+    fn for_slots(slots: &[Slot]) -> Self {
+        let tiles = slots.iter().filter(|s| matches!(s.job.key, JobKey::Gallery(_))).count();
+        let mut frames = Frames {
+            nodes: HashMap::with_capacity(slots.len() - tiles),
+            gallery: HashMap::with_capacity(tiles),
+        };
+        for slot in slots {
+            match &slot.job.key {
+                JobKey::Node(id) => { frames.nodes.insert(id.clone(), slot.pixels.clone()); }
+                JobKey::Gallery(name) => { frames.gallery.insert(name, slot.pixels.clone()); }
+            }
+        }
+        frames
+    }
+}
+
 /// One shader box the view shows.
 #[derive(Clone, Debug)]
 pub struct Job {
     /// Stable per box (a node id, or a gallery slot).
-    pub key: String,
+    pub key: JobKey,
     pub shader: &'static Shader,
     pub params: Params,
     /// CSS px.
@@ -110,14 +145,14 @@ impl Player {
 
     /// Preserve pixel handles across plan changes. A still image need only be
     /// rendered again when an input changed or the last draw never finished.
-    pub fn set_jobs(&self, jobs: Vec<Job>) -> HashMap<String, Pixels> {
+    pub fn set_jobs(&self, jobs: Vec<Job>) -> Frames {
         let shared = &self.0.shared;
         let (lock, cvar) = &**shared;
         let Ok(mut state) = lock.lock() else {
-            return HashMap::new();
+            return Frames::default();
         };
         if jobs.is_empty() && state.jobs.is_empty() {
-            return HashMap::new();
+            return Frames::default();
         }
         // A document edit can replace a layout without touching any shaders.
         // Keep the worker drawing its current frame across such edits.
@@ -127,26 +162,20 @@ impl Player {
                 job.key == slot.job.key && job.still == slot.job.still && job.same_frame(&slot.job)
             })
         {
-            return state
-                .jobs
-                .iter()
-                .map(|s| (s.job.key.clone(), s.pixels.clone()))
-                .collect();
+            return Frames::for_slots(&state.jobs);
         }
         let old: HashMap<_, _> = state
             .jobs
             .iter()
-            .map(|slot| (slot.job.key.as_str(), slot))
+            .map(|slot| (&slot.job.key, slot))
             .collect();
-        let mut out = HashMap::with_capacity(jobs.len());
         let next: Arc<[Slot]> = jobs
             .into_iter()
             .map(|job| {
-                let prior = old.get(job.key.as_str());
+                let prior = old.get(&job.key);
                 let pixels = prior.map(|s| s.pixels.clone()).unwrap_or_default();
                 let ready = prior
                     .is_some_and(|s| s.drawn.load(Ordering::Acquire) && s.job.same_frame(&job));
-                out.insert(job.key.clone(), pixels.clone());
                 Slot {
                     animated: job.animated(),
                     job,
@@ -155,6 +184,7 @@ impl Player {
                 }
             })
             .collect();
+        let out = Frames::for_slots(&next);
         let previous = std::mem::replace(&mut state.jobs, next);
         if !state.running
             && state

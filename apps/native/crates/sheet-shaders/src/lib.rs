@@ -22,7 +22,7 @@ use sheet_model::ops::NodePatch;
 use sheet_model::{ElementNode, Namespace, Node, NodeId, Operation};
 
 pub use gpu::{RenderError, Renderer};
-pub use player::{Job, Player};
+pub use player::{Frames, Job, JobKey, Player};
 
 /// Seconds into a shader's animation a still frame shows (captures, still shaders), as the
 /// TS gallery's thumbnails do.

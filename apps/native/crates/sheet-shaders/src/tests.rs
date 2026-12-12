@@ -173,6 +173,26 @@ fn contact_sheet() {
 }
 
 #[test]
+fn document_ids_cannot_alias_gallery_pixels_across_plan_changes() {
+    let player = Player::spawn();
+    player.observe_window(|| false);
+    let shader = get("mesh-gradient").expect("registered shader");
+    let id = "gallery/mesh-gradient";
+    let node = Job {
+        key: JobKey::Node(id.into()), shader, params: shader.defaults(),
+        size: (40.0, 30.0), scale: 1.0, still: true,
+    };
+    let tile = Job { key: JobKey::Gallery(&shader.name), ..node.clone() };
+    let first = player.set_jobs(vec![node.clone(), tile.clone()]);
+    let next = player.set_jobs(vec![tile, Job { size: (80.0, 60.0), ..node }]);
+    let canvas = first.nodes[id].signature().0;
+    let gallery = first.gallery[shader.name.as_str()].signature().0;
+    assert_ne!(canvas, gallery);
+    assert_eq!(next.nodes[id].signature().0, canvas);
+    assert_eq!(next.gallery[shader.name.as_str()].signature().0, gallery);
+}
+
+#[test]
 fn the_player_defers_hidden_jobs_and_resumes_with_the_latest_plan() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -191,7 +211,7 @@ fn the_player_defers_hidden_jobs_and_resumes_with_the_latest_plan() {
     });
     let shader = get("mesh-gradient").expect("registered shader");
     let job = Job {
-        key: "mesh".into(),
+        key: JobKey::Node("mesh".into()),
         shader,
         params: shader.defaults(),
         size: (80.0, 60.0),
@@ -203,7 +223,7 @@ fn the_player_defers_hidden_jobs_and_resumes_with_the_latest_plan() {
     let resized = player.set_jobs(vec![Job { size: (40.0, 30.0), ..job }]);
     player.refresh_visibility();
     assert!(!checks.recv_timeout(Duration::from_secs(5)).expect("recheck while minimized"));
-    assert_eq!(pixels["mesh"].size().0, 0, "no draw while minimized");
+    assert_eq!(pixels.nodes["mesh"].size().0, 0, "no draw while minimized");
 
     if Gpu::try_new(Gpu::instance(), None).is_err() {
         return;
@@ -211,11 +231,11 @@ fn the_player_defers_hidden_jobs_and_resumes_with_the_latest_plan() {
     visible.store(true, Ordering::Release);
     player.refresh_visibility();
     let started = Instant::now();
-    while resized["mesh"].size().0 == 0 && started.elapsed() < Duration::from_secs(10) {
+    while resized.nodes["mesh"].size().0 == 0 && started.elapsed() < Duration::from_secs(10) {
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(resized["mesh"].size(), (40, 30));
-    assert_eq!(pixels["mesh"].size(), (40, 30), "the view keeps its original pixel handle");
+    assert_eq!(resized.nodes["mesh"].size(), (40, 30));
+    assert_eq!(pixels.nodes["mesh"].size(), (40, 30), "the view keeps its original pixel handle");
 }
 
 /// Supply the same visibility signal as the native window and count published
@@ -242,14 +262,14 @@ fn bench_player_visibility() {
     });
     let shader = get("mesh-gradient").expect("registered shader");
     let frames = player.set_jobs(vec![Job {
-        key: "live".into(),
+        key: JobKey::Node("live".into()),
         shader,
         params: shader.parse_params(&json!({ "speed": 1.0 })),
         size: (640.0, 360.0),
         scale: 1.0,
         still: false,
     }]);
-    let generation = || frames["live"].signature().1;
+    let generation = || frames.nodes["live"].signature().1;
     let wait_for_frame = |before| {
         let start = Instant::now();
         while generation() == before {
@@ -286,8 +306,8 @@ fn the_player_fills_every_job() {
         return;
     }
     let player = Player::spawn();
-    let jobs: Vec<Job> = all().iter().map(|s| Job { key: s.name.clone(), shader: s, params: s.defaults(), size: (104.0, 78.0), scale: 2.0, still: false }).collect();
-    let px = player.set_jobs(jobs.clone());
+    let jobs: Vec<Job> = all().iter().map(|s| Job { key: JobKey::Node(s.name.clone()), shader: s, params: s.defaults(), size: (104.0, 78.0), scale: 2.0, still: false }).collect();
+    let px = player.set_jobs(jobs.clone()).nodes;
     let started = std::time::Instant::now();
     while px.values().any(|p| p.size().0 == 0) && started.elapsed().as_secs() < 20 {
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -296,6 +316,6 @@ fn the_player_fills_every_job() {
     assert!(empty.is_empty(), "never drawn after {:?}: {empty:?}", started.elapsed());
     eprintln!("all drawn in {:?}", started.elapsed());
     // A second set with the same keys keeps the same pixels.
-    let again = player.set_jobs(jobs);
+    let again = player.set_jobs(jobs).nodes;
     assert!(again.iter().all(|(k, p)| p.size() == px[k].size()));
 }

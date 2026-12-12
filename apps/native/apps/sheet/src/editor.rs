@@ -895,15 +895,15 @@ impl Editor {
         let plan: Vec<_> = boxes.iter().map(|(_, rect, ..)| quality(*rect)).collect();
         let mut jobs = Vec::with_capacity(boxes.len() + if gallery { sheet_shaders::all().len() } else { 0 });
         for ((id, [_, _, w, h], shader, params), &(scale, still)) in boxes.iter().zip(&plan) {
-            jobs.push(sheet_shaders::Job { key: id.clone(), shader, params: params.clone(), size: (*w, *h), scale, still });
+            jobs.push(sheet_shaders::Job { key: sheet_shaders::JobKey::Node(id.clone()), shader, params: params.clone(), size: (*w, *h), scale, still });
         }
         if gallery {
             for shader in sheet_shaders::all() {
-                jobs.push(sheet_shaders::Job { key: format!("gallery/{}", shader.name), shader, params: shader.defaults(), size: GALLERY_TILE, scale: 2.0, still: false });
+                jobs.push(sheet_shaders::Job { key: sheet_shaders::JobKey::Gallery(&shader.name), shader, params: shader.defaults(), size: GALLERY_TILE, scale: 2.0, still: false });
             }
         }
         self.shader_plan = Some((self.version, gallery, plan));
-        self.shader_frames = sheet_render::Frames(self.player.set_jobs(jobs));
+        self.shader_frames = self.player.set_jobs(jobs);
     }
 
     pub fn set_left(&mut self, tab: LeftTab) {
@@ -1799,7 +1799,7 @@ impl Editor {
     pub fn park(&mut self) {
         self.parked = true;
         self.shader_plan = None;
-        if !self.shader_frames.0.is_empty() {
+        if !self.shader_frames.is_empty() {
             self.shader_frames = sheet_render::Frames::default();
             self.canvas_gen += 1;
         }
@@ -4997,14 +4997,14 @@ mod tests {
         ed.set_camera([-1.0e6, -1.0e6], 1.0);
         assert_eq!(plan(&ed)[0], (0.25, true), "off screen holds a low-resolution still");
         let epoch = ed.canvas_gen;
-        assert!(!ed.shader_frames.0.is_empty());
+        assert!(!ed.shader_frames.is_empty());
         ed.park();
         ed.sync_shaders();
-        assert!(ed.shader_frames.0.is_empty());
+        assert!(ed.shader_frames.is_empty());
         assert!(ed.canvas_gen > epoch);
         ed.reactivated();
         ed.sync_shaders();
-        assert_eq!(ed.shader_frames.0.len(), 1);
+        assert_eq!(ed.shader_frames.nodes.len(), 1);
     }
 
     #[test]
