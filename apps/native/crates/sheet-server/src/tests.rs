@@ -309,11 +309,47 @@ fn racing_sessions_have_one_cas_winner_and_idempotent_retries() {
 }
 
 fn disconnect(addr: std::net::SocketAddr, session: &str) {
-    let mut stream = TcpStream::connect(addr).expect("connect");
-    write!(stream, "DELETE /mcp HTTP/1.1\r\nHost: x\r\nMcp-Session-Id: {session}\r\nConnection: close\r\n\r\n").expect("send");
-    let mut reply = String::new();
-    stream.read_to_string(&mut reply).expect("response");
-    assert!(reply.starts_with("HTTP/1.1 200"));
+    assert_eq!(mcp_http(addr, "DELETE", Some(session), "").0, 200);
+}
+
+#[test]
+fn unknown_http_sessions_require_reinitialization_before_any_tool_runs() {
+    let dir = tempfile::tempdir().expect("directory");
+    let path = dir.path().join("sheet.db");
+    let db = sheet_db::Db::open(&path).expect("open");
+    let addr = crate::spawn("127.0.0.1:0", path, Default::default()).expect("server");
+    let init = json!({"id":1, "method":"initialize", "params":{"clientInfo":{"name":"codex"}}});
+    let first = post(addr, None, &init).0;
+    assert!(!first.is_empty());
+    let read = json!({"id":2, "method":"tools/call", "params":{"name":"listDesigns"}});
+    let write = json!({"id":3, "method":"tools/call", "params":{
+        "name":"createDesign", "arguments":{"name":"Session test"}
+    }});
+    assert_eq!(post(addr, None, &read).1["result"]["isError"], false);
+    assert_eq!(post(addr, Some(&first), &read).1["result"]["isError"], false);
+    assert_eq!(mcp_http(addr, "GET", Some(&first), "").0, 405);
+    disconnect(addr, &first);
+
+    for sid in [first.as_str(), "unknown"] {
+        for body in [&read, &write, &json!([read, write])] {
+            let (status, opened, reply) = mcp_http(addr, "POST", Some(sid), &body.to_string());
+            assert_eq!(status, 404, "{reply}");
+            assert!(opened.is_empty());
+            assert!(reply["error"]["message"].as_str().is_some_and(|m| m.contains("initialize")));
+        }
+        for method in ["GET", "DELETE"] {
+            assert_eq!(mcp_http(addr, method, Some(sid), "").0, 404);
+        }
+    }
+    assert!(db.list(sheet_db::Listing::Active).expect("designs").is_empty());
+    let (fresh, batch) = post(addr, None, &json!([init, {
+        "id":4, "method":"tools/call", "params":{"name":"listAgents", "arguments":{"designId":"x"}}
+    }]));
+    assert!(!fresh.is_empty() && fresh != first);
+    let agents: Value = serde_json::from_str(batch[1]["result"]["content"][0]["text"].as_str().expect("agents")).expect("JSON");
+    assert_eq!(agents["you"], "Codex");
+    assert_eq!(post(addr, Some(&fresh), &write).1["result"]["isError"], false);
+    assert_eq!(db.list(sheet_db::Listing::Active).expect("designs").len(), 1);
 }
 
 #[test]
@@ -388,10 +424,7 @@ fn http_workers_require_a_file_but_stdio_supports_memory() {
 #[test]
 fn a_request_finishing_after_disconnect_cannot_revive_presence() {
     let shared = crate::Shared::new(Default::default(), Default::default());
-    let register = |sid| {
-        shared.sessions.lock().expect("sessions").add(sid, crate::AgentKind::Codex);
-        crate::agent_for(&shared, Some(sid))
-    };
+    let register = |sid| shared.sessions.lock().expect("sessions").add(sid, crate::AgentKind::Codex);
     let first = register("one");
     shared.company(&first, "design", "listPages", &[]);
     assert_eq!(shared.presence.in_design("design", sheet_db::now_ms()).len(), 1);
@@ -437,19 +470,20 @@ fn presence_distinguishes_vs_code_from_github_copilot() {
 }
 
 fn post(addr: std::net::SocketAddr, session: Option<&str>, body: &Value) -> (String, Value) {
-    let body = body.to_string();
-    let mut s = match TcpStream::connect(addr) {
-        Ok(s) => s,
-        Err(e) => panic!("connect: {e}"),
-    };
+    let (_, opened, reply) = mcp_http(addr, "POST", session, &body.to_string());
+    (opened, reply)
+}
+
+fn mcp_http(addr: std::net::SocketAddr, method: &str, session: Option<&str>, body: &str) -> (u16, String, Value) {
+    let mut s = TcpStream::connect(addr).expect("connect");
     let sid = session.map(|s| format!("Mcp-Session-Id: {s}\r\n")).unwrap_or_default();
-    let req = format!("POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n{sid}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-    let _ = s.write_all(req.as_bytes());
+    write!(s, "{method} /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n{sid}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).expect("send");
     let mut raw = String::new();
-    let _ = s.read_to_string(&mut raw);
-    let (head, payload) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+    s.read_to_string(&mut raw).expect("receive");
+    let (head, payload) = raw.split_once("\r\n\r\n").expect("HTTP response");
+    let status = head.split_ascii_whitespace().nth(1).expect("status").parse().expect("HTTP status");
     let session = head.lines().find_map(|l| l.strip_prefix("Mcp-Session-Id: ").or_else(|| l.strip_prefix("mcp-session-id: "))).unwrap_or("").to_owned();
-    (session, serde_json::from_str(payload).unwrap_or(Value::Null))
+    (status, session, serde_json::from_str(payload).unwrap_or(Value::Null))
 }
 
 fn call(addr: std::net::SocketAddr, sid: &str, name: &str, args: Value) -> (Value, bool) {

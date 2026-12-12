@@ -65,7 +65,7 @@ struct Sessions {
 impl Sessions {
     /// Reuse the lowest free number without scanning or formatting every
     /// active name while other requests are waiting on the session lock.
-    fn add(&mut self, sid: &str, kind: AgentKind) {
+    fn add(&mut self, sid: &str, kind: AgentKind) -> Arc<Agent> {
         let labels = self.labels.entry(kind).or_default();
         let number = labels.free.pop_first().unwrap_or_else(|| {
             labels.last += 1;
@@ -73,11 +73,12 @@ impl Sessions {
         });
         let name = if number == 1 { kind.label().to_owned() } else { format!("{} {number}", kind.label()) };
         let agent = Arc::new(Agent { session: sid.to_owned(), kind, name });
-        self.active.insert(sid.to_owned(), (number, agent));
+        self.active.insert(sid.to_owned(), (number, agent.clone()));
+        agent
     }
 
-    fn remove(&mut self, sid: &str) {
-        let Some((number, agent)) = self.active.remove(sid) else { return };
+    fn remove(&mut self, sid: &str) -> bool {
+        let Some((number, agent)) = self.active.remove(sid) else { return false };
         let labels = self.labels.entry(agent.kind).or_default();
         labels.free.insert(number);
         while labels.last > 0 && labels.free.remove(&labels.last) {
@@ -86,6 +87,7 @@ impl Sessions {
         if self.active.capacity() > self.active.len().saturating_mul(4).max(64) {
             self.active.shrink_to_fit();
         }
+        true
     }
 }
 
@@ -99,10 +101,18 @@ struct Shared {
 }
 
 impl Shared {
-    fn disconnect(&self, sid: &str) {
+    fn agent(&self, sid: &str) -> Option<Arc<Agent>> {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.active.get(sid).map(|(_, agent)| agent.clone())
+    }
+
+    fn disconnect(&self, sid: &str) -> bool {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        sessions.remove(sid);
+        if !sessions.remove(sid) {
+            return false;
+        }
         self.presence.disconnect(sid);
+        true
     }
 
     fn new(db_path: PathBuf, presence: Presence) -> Shared {
@@ -115,13 +125,13 @@ impl Shared {
 pub fn serve_stdio(db_path: PathBuf, presence: Presence, input: impl std::io::BufRead, mut output: impl std::io::Write) -> Result<(), ServeError> {
     let db = Db::open(&db_path).map_err(ServeError::Db)?;
     let shared = Shared::new(db_path, presence);
-    let mut session: Option<String> = None;
+    let mut session = None;
     for line in input.lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
             continue;
         }
-        let (_, reply, opened) = mcp(&shared, &db, &line, session.clone());
+        let (_, reply, opened) = mcp(&shared, &db, &line, session.as_deref());
         if opened.is_some() {
             session = opened;
         }
@@ -216,6 +226,15 @@ fn foreign_origin(request: &Request) -> bool {
     })
 }
 
+fn session_id(request: &Request) -> Option<&str> {
+    request.headers().iter().find(|h| h.field.equiv("Mcp-Session-Id")).map(|h| h.value.as_str())
+}
+
+fn unknown_session(request: Request) {
+    let error = rpc_error(Value::Null, -32000, "Unknown or expired MCP session. Send initialize without Mcp-Session-Id.");
+    respond(request, 404, error.to_string(), Vec::new());
+}
+
 fn handle(shared: &Shared, db: &Db, bound: SocketAddr, mut request: Request) {
     let url = request.url().to_owned();
     let path = url.split('?').next().unwrap_or("");
@@ -247,9 +266,17 @@ fn handle(shared: &Shared, db: &Db, bound: SocketAddr, mut request: Request) {
                 respond(request, 413, rpc_error(Value::Null, -32600, "The request body is not UTF-8 JSON under 8 MiB.").to_string(), Vec::new());
                 return;
             }
-            let session = request.headers().iter().find(|h| h.field.equiv("Mcp-Session-Id")).map(|h| h.value.as_str().to_owned());
-            let (status, out, new_session) = mcp(shared, db, &body, session);
-            let extra = new_session.and_then(|s| header("Mcp-Session-Id", &s)).into_iter().collect();
+            // Resolve once before dispatching any part of a batch. A client with
+            // a stale ID needs a 404 to reconnect after a server restart.
+            let session = match session_id(&request) {
+                None => None,
+                Some(id) => {
+                    let Some(agent) = shared.agent(id) else { return unknown_session(request) };
+                    Some(agent)
+                }
+            };
+            let (status, out, opened) = mcp(shared, db, &body, session.as_deref());
+            let extra = opened.and_then(|a| header("Mcp-Session-Id", &a.session)).into_iter().collect();
             match out {
                 Some(v) => respond(request, status, v.to_string(), extra),
                 None => {
@@ -261,10 +288,15 @@ fn handle(shared: &Shared, db: &Db, bound: SocketAddr, mut request: Request) {
                 }
             }
         }
-        (Method::Get, "/mcp") => respond(request, 405, json!({ "error": "This server answers POST /mcp with JSON; it opens no event stream." }).to_string(), Vec::new()),
+        (Method::Get, "/mcp") => {
+            if session_id(&request).is_some_and(|id| shared.agent(id).is_none()) {
+                return unknown_session(request);
+            }
+            respond(request, 405, json!({ "error": "This server answers POST /mcp with JSON; it opens no event stream." }).to_string(), Vec::new());
+        }
         (Method::Delete, "/mcp") => {
-            if let Some(session) = request.headers().iter().find(|h| h.field.equiv("Mcp-Session-Id")) {
-                shared.disconnect(session.value.as_str());
+            if session_id(&request).is_some_and(|id| !shared.disconnect(id)) {
+                return unknown_session(request);
             }
             respond(request, 200, "{}".into(), Vec::new());
         }
@@ -328,16 +360,12 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-fn agent_for(shared: &Shared, session: Option<&str>) -> Arc<Agent> {
-    let sessions = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
-    session.and_then(|s| sessions.active.get(s)).map(|(_, agent)| agent.clone())
-        // A client-supplied or expired id must not confer ownership of saved comments.
-        .unwrap_or_else(|| Arc::new(Agent { session: String::new(), kind: AgentKind::Other, name: "Agent".into() }))
-}
-
 /// One JSON-RPC message (or batch). Returns the HTTP status, the response (none for
-/// notifications), and a new session id after `initialize`.
-fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<String>) -> (u16, Option<Value>, Option<String>) {
+/// notifications), and the new session after `initialize`.
+fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<&Agent>) -> (u16, Option<Value>, Option<Arc<Agent>>) {
+    static ANONYMOUS: std::sync::LazyLock<Agent> = std::sync::LazyLock::new(|| Agent {
+        session: String::new(), kind: AgentKind::Other, name: "Agent".into(),
+    });
     let parsed: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(e) => return (400, Some(rpc_error(Value::Null, -32700, &format!("The body is not JSON: {e}"))), None),
@@ -357,8 +385,7 @@ fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<String>) -> (u16, O
                 }
                 let sid = format!("mcp_{:032x}", u128::from_be_bytes(bytes));
                 let kind = AgentKind::from_client(client);
-                shared.sessions.lock().unwrap_or_else(|e| e.into_inner()).add(&sid, kind);
-                new_session = Some(sid);
+                new_session = Some(shared.sessions.lock().unwrap_or_else(|e| e.into_inner()).add(&sid, kind));
                 let version = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("2025-06-18");
                 json!({ "jsonrpc": "2.0", "id": id, "result": {
                     "protocolVersion": version,
@@ -373,8 +400,8 @@ fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<String>) -> (u16, O
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let empty = Value::Object(Default::default());
                 let args = params.get("arguments").unwrap_or(&empty);
-                let agent = agent_for(shared, session.as_deref().or(new_session.as_deref()));
-                let ctx = tools::Ctx { db, pages: &shared.pages, screenshots: &shared.screenshots, agent: &agent, presence: &shared.presence };
+                let agent = session.or(new_session.as_deref()).unwrap_or_else(|| &ANONYMOUS);
+                let ctx = tools::Ctx { db, pages: &shared.pages, screenshots: &shared.screenshots, agent, presence: &shared.presence };
                 let started = std::time::Instant::now();
                 let result = ctx.call(name, args);
                 let is_error = result.is_err();
@@ -390,9 +417,10 @@ fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<String>) -> (u16, O
                     },
                     Err(e) => vec![text_block(e.0)],
                 };
-                if let Some(design) = args.get("designId").and_then(Value::as_str)
+                if !agent.session.is_empty()
+                    && let Some(design) = args.get("designId").and_then(Value::as_str)
                     && name != "finishWork"
-                    && let Some(note) = shared.company(&agent, design, name, &tools::touched_nodes(name, args))
+                    && let Some(note) = shared.company(agent, design, name, &tools::touched_nodes(name, args))
                 {
                     content.push(text_block(note));
                 }
