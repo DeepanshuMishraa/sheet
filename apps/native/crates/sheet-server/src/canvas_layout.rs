@@ -33,14 +33,6 @@ struct Previous {
     geometry: Arc<Geometry>,
 }
 
-fn independent(s: &sheet_css::ComputedStyle) -> bool {
-    use sheet_css::style::Position;
-    let set = |v| matches!(v, sheet_css::Length::Calc { .. });
-    matches!(s.position, Position::Absolute | Position::Fixed)
-        && (set(s.inset.left) || set(s.inset.right))
-        && (set(s.inset.top) || set(s.inset.bottom))
-}
-
 struct Entry {
     doc: Weak<Document>,
     page: PageId,
@@ -224,7 +216,7 @@ impl<'d> Boxes<'d> {
                                 && styled
                                     .by_id
                                     .get(&prev.root)
-                                    .is_some_and(|&i| independent(&styled.nodes[i].style))
+                                    .is_some_and(|&i| sheet_render::anchored_root(&styled.nodes[i].style))
                             {
                                 return (styled, layout);
                             }
@@ -265,7 +257,7 @@ impl<'d> Boxes<'d> {
                                 let b = &layout.boxes[i];
                                 let node = &styled.nodes[b.styled];
                                 if !b.anonymous
-                                    && independent(&node.style)
+                                    && sheet_render::anchored_root(&node.style)
                                     && let Some(id) = node.node_id()
                                 {
                                     free.insert(id.to_owned());

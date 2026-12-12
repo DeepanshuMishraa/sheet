@@ -81,6 +81,16 @@ fn style_and_lay_out_in(doc: &Document, roots: &[String], size: (f32, f32), view
     (styled, layout)
 }
 
+/// Isolating an absolute box with both insets auto on either axis would
+/// discard its static position, which can depend on preceding siblings.
+pub fn anchored_root(s: &sheet_css::ComputedStyle) -> bool {
+    use sheet_css::style::Position;
+    let set = |v| matches!(v, sheet_css::Length::Calc { .. });
+    matches!(s.position, Position::Absolute | Position::Fixed)
+        && (set(s.inset.left) || set(s.inset.right))
+        && (set(s.inset.top) || set(s.inset.bottom))
+}
+
 /// Lays out again only the top-level box `root` and splices it into `styled`/`layout`, which
 /// lay out the same page of an earlier `doc`: a live resize redoes one frame, not the page.
 ///
@@ -103,8 +113,7 @@ pub fn relayout_root_live(doc: &Document, page: &PageId, images: &Images, styled
         return None;
     }
     let old_styled = *styled.by_id.get(root)?;
-    use sheet_css::style::Position;
-    if !matches!(styled.nodes[old_styled].style.position, Position::Absolute | Position::Fixed) {
+    if !anchored_root(&styled.nodes[old_styled].style) {
         return None;
     }
     let size = page_box(doc, page);
@@ -118,8 +127,8 @@ pub fn relayout_root_live(doc: &Document, page: &PageId, images: &Images, styled
     let (mut one_styled, mut one) = style_and_lay_out_in(doc, &[root.to_owned()], size, viewport, &mut host, state);
     let new_box = *one.by_node.get(root)?;
     let new_styled = *one_styled.by_id.get(root)?;
-    // A root that stops being free-placed moves its siblings: that takes the whole page.
-    if !matches!(one_styled.nodes[new_styled].style.position, Position::Absolute | Position::Fixed) {
+    // An edit can remove an inset or put the root back into normal flow.
+    if !anchored_root(&one_styled.nodes[new_styled].style) {
         return None;
     }
 

@@ -480,6 +480,25 @@ fn a_nested_inline_box_keeps_one_outer_ring_across_the_text() {
 }
 
 #[test]
+fn a_root_without_vertical_insets_needs_its_preceding_sibling() {
+    let blank = Document::empty("d", "Flow", 0.0);
+    let html = "<section style='position:static;height:60px'></section>\
+                <article style='position:absolute;left:0;top:0;width:100px;height:80px'>Hi</article>";
+    let plan = blank.import_html(html, sheet_model::html::Target::Append { parent: None }).expect("import");
+    let root = &plan.roots[1];
+    let mut doc = blank.apply(&sheet_model::Transaction::new("fixture", plan.operations)).expect("apply").document;
+    let (styled, layout) = lay_out(&doc, &None, no_images());
+    assert!(relayout_root(&doc, &None, no_images(), &styled, &layout, root).is_some());
+
+    let Some(sheet_model::Node::Element(el)) = doc.nodes.get_mut(root) else { panic!("frame") };
+    el.styles.remove("top");
+    assert!(relayout_root(&doc, &None, no_images(), &styled, &layout, root).is_none());
+    let (styled, layout) = lay_out(&doc, &None, no_images());
+    assert_eq!(layout.boxes[layout.by_node[root]].rect[1], 60.0);
+    assert!(relayout_root(&doc, &None, no_images(), &styled, &layout, root).is_none());
+}
+
+#[test]
 fn repeated_middle_frame_edits_share_unchanged_boxes_and_match_full_layout() {
     let blank = Document::empty("d", "Three frames", 0.0);
     let html = "<main style='position:absolute;left:20px;top:30px;width:200px;height:140px'><p>Hello</p></main>".repeat(3);
