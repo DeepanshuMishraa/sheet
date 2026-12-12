@@ -235,6 +235,30 @@ The workspace passed 338 tests with 15 ignored. The optimized app, server and sh
 - The [five app scenes](scenes.csv) were 2,880 × 1,800. Between 19 and 1,561 of 5,184,000 pixels changed per scene. The largest change was 2 out of 255 in any channel. The shader and thumbnail benchmarks compared hashes between builds.
 - Every contested write test checked all eight commits per batch, the final text, and a second submission of an already applied transaction. Editor runs checked for monotonic revisions and verified the expected revision after the last scheduled frame. When several edits land between frames, the editor draws the latest revision. With eight competing writers, each run committed all 320 timed edits. The 600 timed ticks showed 243–249 distinct revisions before and 78–84 after. All runs reached the same final revision.
 
+## Review verification
+
+After the snapshot fix, we repeated the Play test on [`d6abb4d`](https://github.com/DeepanshuMishraa/sheet/commit/d6abb4d0630c7b39bef7c96c604e513416e41295) against the same [`08d9b59`](https://github.com/DeepanshuMishraa/sheet/commit/08d9b59063939791aad3e2c1ed5ebd4477bf2fab) baseline. The [six release runs](review-play.csv) alternated build order and each covered four linked frames with 1,232 layers, eight warmups and 100 measured samples per operation. Values are the medians of each build’s three p50 and p95 measurements in milliseconds.
+
+| Play operation | Before p50 / p95 | After p50 / p95 |
+| --- | ---: | ---: |
+| Open Play | 3.96 / 5.70 | 0.72 / 0.82 |
+| Fetch HTML frame | 6.72 / 9.91 | 1.69 / 1.79 |
+| Confirm MCP write | 4.70 / 6.44 | 0.86 / 0.97 |
+| MCP write to revision event | 86.63 / 103.16 | 0.83 / 0.94 |
+| MCP write to updated HTML | 97.23 / 106.19 | 2.54 / 2.73 |
+
+The [baseline server test executable](builds.csv) retained its symbols. The new release server test executable was stripped (SHA-256 `849bc3213216f62e1324613d1ae441a8a21feb1dc16de982ee4fa8fca1679dee`). Timings start after startup. These runs verify Play separately and leave the original 20-workload comparison unchanged.
+
+We also replayed the editor workloads on the same commit to check revision ordering, write retries and final state. The disk filled while linking the updated release editor and shader tests, so these checks used the optimized development profile. Each row is a single run on 2,904 nodes. The two-minute run covers 7,200 measured ticks and the others cover 600 each. CPU and peak RSS cover the editor and server process, including setup.
+
+| Workload | Measured operations | Final revision | Late ticks | CPU (s) | Peak RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Eight clients at 160 calls/s | 19,200 calls | 2,409 | 39 | 55.26 | 97.9 |
+| Eight clients at 320 calls/s | 3,200 calls | 409 | 0 | 5.53 | 105.7 |
+| Eight concurrent writers | 320 edits in 1,314 attempts | 385 | 1 | 5.39 | 91.2 |
+
+Revisions include warmup edits. All three runs reached the expected final revision without moving backward. The workspace passed 347 tests with 15 ignored, the release server passed 34 with two ignored and six Python driver tests passed.
+
 ## Rune updates
 
 This build moves from [4ea92d0 to 4bc140b](https://github.com/anomalyco/rune/compare/4ea92d0092fa1d66170972f195e9e79dc9bad460...4bc140b2710847b29f66b175ecc4600e63d363f1) with 796 intervening commits. We removed the temporary frame latency override because Rune now [keeps three Metal drawables on 60 Hz macOS windows](https://github.com/anomalyco/rune/commit/e6beda393b1d478d8d1e9c448df796ebd52bda0c). The dependency also includes [incremental image uploads](https://github.com/anomalyco/rune/commit/235bd0b1f95ba84b9982e5062fdf6c3ab01f4557), [scroll updates](https://github.com/anomalyco/rune/commit/16f02685e875a707d0e72101943b43cb04d819ed) and [GPU reclamation](https://github.com/anomalyco/rune/commit/386995af3ec3495e8a0aacd69f60d6b0a72396cf). Sheet now uses [Rune’s minimized-window state](https://github.com/anomalyco/rune/commit/53699b843cde8ac790d3693d36ad5758c3eb02bf) to stop background shader rendering when the platform can report it.
