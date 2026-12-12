@@ -97,7 +97,7 @@ def run(build, output, case):
         assert "1 passed; 0 failed" in log.read_text(), f"fixture missing in {log}"
 
 
-def collect(folder, case):
+def collect(folder, case, pooled):
     text = (folder / (case + ".log")).read_text()
     times = defaultdict(list)
     if case == "idle":
@@ -165,6 +165,8 @@ def collect(folder, case):
                 yield (f"RSS at {start}-{start + 15} s", "MiB", 1, round(statistics.median(window), 1), "", "")
         assert times, folder
     for name, values in times.items():
+        if name in ("frame work", "frame completion", "all calls"):
+            pooled[name].extend(values)
         yield (name, "ms", *quantiles(values))
 
 
@@ -185,6 +187,7 @@ def main():
         parser.error("rounds must be positive")
     args.output.mkdir(parents=True, exist_ok=True)
     rows = []
+    tails = defaultdict(lambda: defaultdict(list))
     for i in range(args.rounds):
         for j, case in enumerate(cases):
             order = ["base", "head"]
@@ -195,7 +198,7 @@ def main():
                 if not args.summarize:
                     print(f"Round {i+1} {case} {tag}", flush=True)
                     run(getattr(args, tag).resolve(), folder, case)
-                for metric in collect(folder, case):
+                for metric in collect(folder, case, tails[case, tag]):
                     rows.append((i+1, tag, case, *metric))
             if case == "shader_frames":
                 hashes = [re.findall(r"hash (\w+)", (args.output / str(i+1) / tag / (case + ".log")).read_text()) for tag in order]
@@ -213,6 +216,19 @@ def main():
         table = csv.writer(out, lineterminator="\n")
         table.writerow(("round", "version", "case", "metric", "unit", "samples", "p50_or_value", "p95", "max"))
         table.writerows(sorted(rows))
+
+    with (args.output / "tails.csv").open("w", newline="") as out:
+        table = csv.writer(out, lineterminator="\n")
+        table.writerow(("case", "version", "metric", "samples", "p99_ms", "p99_9_ms", "max_ms",
+                        "over_1_60_s", "over_2_60_s", "over_3_60_s"))
+        for (case, tag), metrics in sorted(tails.items()):
+            for name, samples in sorted(metrics.items()):
+                samples.sort()
+                n = len(samples)
+                p99 = samples[math.ceil(n * .99) - 1] / 1000
+                p999 = samples[math.ceil(n * .999) - 1] / 1000 if n >= 1000 else ""
+                counts = (sum(us * 60 > k * 1_000_000 for us in samples) for k in (1, 2, 3))
+                table.writerow((case, tag, name, n, p99, p999, samples[-1] / 1000, *counts))
 
     by_metric = defaultdict(lambda: defaultdict(list))
     for _, tag, case, name, unit, n, *values in rows:

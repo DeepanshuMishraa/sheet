@@ -41,6 +41,10 @@ python3 scripts/bench-native.py "$out/base" "$out/head" "$out/extra" --only open
 - `summary.csv` reports the median of each column's three run values and the
   worst maximum across all runs. Percentiles describe the sampled workloads.
   Use the individual rounds to check their variability.
+- `tails.csv` pools individual frame and mixed-call samples from all rounds for
+  each build. It gives p99, p99.9 (at least 1,000 samples), worst case and
+  counts over 1/60, 2/60 and 3/60 of a second. These thresholds correspond
+  to roughly 16.67, 33.33 and 50 ms. Only frame completion is a frame deadline.
 
 ### Editor and rendering
 
