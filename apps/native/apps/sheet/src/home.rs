@@ -14,7 +14,7 @@ use sheet_db::{DesignHead, Listing};
 use crate::App;
 use crate::menu::{Anchor, Item, Menu};
 use crate::theme::{Theme, mo, ty};
-use crate::widgets::{Felt, card, chip_shell, chrome_glass, icon_button, kbd, label, theme_toggle, vibrant};
+use crate::widgets::{Felt, card, chrome_glass, icon_button, kbd, label, theme_toggle, vibrant};
 
 /// A file's thumbnail, drawn once into an image: one element per tile instead of the
 /// design's thousands, so the file list commits, lays out and scrolls cheaply.
@@ -57,17 +57,23 @@ pub struct ConfirmDelete {
     pub name: String,
 }
 
-/// The thumbnail box in a tile, in points, and its margin around the page.
-const THUMB: (f32, f32) = (384.0, 248.0);
-const THUMB_PAD: f32 = 12.0;
+/// A widescreen cover at 2×. Other page shapes get room around the artwork.
+const THUMB: (f32, f32) = (384.0, 216.0);
+const THUMB_PAD: f32 = 16.0;
+const INSET: f32 = 6.0;
+const RADIUS: f32 = 18.0;
+const CAPTION_H: f32 = 56.0;
 /// The grid's widest measure and its side margin inside the card.
 const MAX_W: f32 = 1240.0;
 const PAD_X: f32 = 48.0;
 const GUTTER: f32 = 10.0;
 /// Space between tiles, and the narrowest a column gets.
-const GAP: f32 = 28.0;
+const GAP: f32 = 24.0;
 const MIN_COL: f32 = 220.0;
-const RADIUS: f32 = 14.0;
+
+fn tile_height(width: f32) -> f32 {
+    INSET + (width - 2.0 * INSET) * THUMB.1 / THUMB.0 + CAPTION_H
+}
 
 pub struct Home {
     pub designs: Vec<DesignHead>,
@@ -84,7 +90,7 @@ pub struct Home {
     pub pending_delete: Option<PendingDelete>,
     /// The design "Delete" is asking about, while its confirmation shows.
     pub confirm_delete: Option<ConfirmDelete>,
-    /// Where thumbnails are kept between launches (`<design id>@<revision>.png`), so the file
+    /// Where thumbnails are kept between launches, so the file
     /// list shows without laying out and drawing every design again; `None` keeps none.
     pub thumbs: Option<PathBuf>,
     /// Row order and the viewport of a virtual grid. The New design tile is excluded.
@@ -122,7 +128,7 @@ impl Home {
     }
 
     /// Draw the visible rows and keep nearby pictures for scrolling back.
-    /// Each decoded 2x thumbnail costs nearly 1.5 MiB, even on a cache hit.
+    /// Each decoded 2× thumbnail costs about 1.3 MiB, even on a cache hit.
     fn visible_rows(&mut self, rows: std::ops::Range<usize>, columns: usize) {
         let count = self.designs.len();
         let cell = |row: usize| (row * columns).saturating_sub(1).min(count);
@@ -229,7 +235,9 @@ impl Home {
 /// A kept thumbnail's file, by the design's revision and the asset `stamp` it was drawn
 /// with. Design ids are generated (`design_…`); any other id keeps none.
 fn thumb_path(dir: &Path, id: &str, revision: i64, stamp: i64) -> Option<PathBuf> {
-    id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-').then(|| dir.join(format!("{id}@{revision}-{stamp}.png")))
+    // The original thumbnails have opaque black margins. Replace them lazily
+    // as each design comes into view, using the same per-design cleanup.
+    id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-').then(|| dir.join(format!("{id}@v2-{revision}-{stamp}.png")))
 }
 
 /// The thumbnail kept for `id` at `revision` and `stamp`; an empty file is a page that draws nothing.
@@ -309,13 +317,6 @@ fn ago(ms: i64) -> String {
     }
 }
 
-fn preview(t: &Theme, p: &Preview) -> El {
-    match p {
-        Preview::Empty => el().w_full().h_full().center().child(label("Nothing drawn yet", ty::XS, t.muted_fg)),
-        Preview::Image(px) => el().w_full().h_full().pixels(px),
-    }
-}
-
 fn file_menu(anchor: Anchor, id: String) -> Menu {
     Menu::new(anchor, move |s: &mut App, action, _| s.file_action(&id, action))
         .item(Item::new("open", "Open").icon("file"))
@@ -377,21 +378,79 @@ impl App {
     }
 }
 
-/// The frame a tile's picture sits in. It rises a few points toward the pointer with a deeper
-/// shadow under it, as a card picked up off a table.
-fn frame(t: &Theme, lifted: bool) -> El {
-    let (edge, edge_hover) = if t.dark { (Color::WHITE.alpha(0.07), Color::WHITE.alpha(0.16)) } else { (Color::BLACK.alpha(0.07), Color::BLACK.alpha(0.13)) };
-    let depth = if t.dark { 0.5 } else { 0.14 };
-    let shadow = if lifted {
-        Shadow { x: 0.0, y: 14.0, blur: 28.0, spread: -10.0, color: Color::BLACK.alpha(depth), inset: false }
+/// The artwork and caption lift together, leaving the pointer target in place.
+fn frame(t: &Theme, lifted: bool, picture: El, caption: El) -> El {
+    let radius = RADIUS - INSET;
+    let well = el().w_full().aspect_ratio(THUMB.0 / THUMB.1)
+        .radius(radius).continuous_corners().clip_rounded(radius)
+        .fill(t.pane(t.canvas)).center()
+        .on_hover_change_any(|on: bool, tx: &mut rune::Tx| {
+            if on {
+                crate::widgets::tick(tx);
+            }
+        })
+        .child(picture);
+    let shell = col().w_full().min_w(0.0).pt(INSET).px(INSET)
+        .radius(RADIUS).continuous_corners();
+    let shell = if t.vibrant_window() {
+        // The window already supplies the blur. Rune paints outer shadows under
+        // the whole card, so use a light-catching rim instead on clear surfaces.
+        let (rest, raised, rim) = if t.dark { (0.055, 0.09, 0.14) } else { (0.26, 0.36, 0.48) };
+        shell.fill(Color::WHITE.alpha(if lifted { raised } else { rest }))
+            .border(0.5, Color::WHITE.alpha(rim))
     } else {
-        Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: Color::BLACK.alpha(depth * 0.25), inset: false }
+        let (y, blur, spread) = if lifted { (8.0, 18.0, -5.0) } else { (3.0, 8.0, -3.0) };
+        shell.fill(if t.dark { t.surface_2 } else { t.surface })
+            .box_shadow(Shadow { x: 0.0, y, blur, spread, color: t.shadow, inset: false })
+            .box_shadow(Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: t.shadow.alpha(if t.dark { 0.22 } else { 0.045 }), inset: false })
+            .box_shadow(Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: t.edge, inset: false })
     };
-    el().w_full().aspect_ratio(THUMB.0 / THUMB.1).radius(RADIUS).continuous_corners().clip_rounded(RADIUS)
-        .border(1.0, edge).hover_border(edge_hover)
-        .box_shadow(shadow)
-        .offset(0.0, if lifted { -3.0 } else { 0.0 }).offset_motion(mo::LIFT)
+    shell.offset(0.0, if lifted { -3.0 } else { 0.0 }).offset_motion(mo::LIFT)
         .motion(mo::HOVER)
+        .child(well)
+        .child(caption)
+}
+
+fn caption(t: &Theme, title: &str, detail: String, action: El) -> El {
+    let name = rune::TextStyle { weight: 550.0, tracking: -0.25, ..ty::MEDIUM };
+    let secondary = if t.vibrant_window() { t.ink.alpha(0.72) } else if t.dark { t.muted_fg } else { t.muted_fg.alpha(0.88) };
+    row().w_full().h(CAPTION_H).pl(8.0).pr(6.0).gap(6.0).items_center()
+        .child(col().grow(1.0).min_w(0.0).gap(2.0)
+            .child(label(title.to_owned(), name, t.ink).truncate_fade().help_when_truncated(title))
+            .child(label(detail, ty::SM, secondary).truncate()))
+        .child(action)
+}
+
+/// Reuse a single 2× dot tile across all blank canvases.
+fn blank_canvas(t: &Theme) -> El {
+    static DOT: std::sync::OnceLock<rune::Pixels> = std::sync::OnceLock::new();
+    let dot = DOT.get_or_init(|| {
+        let mut rgba = vec![0; 24 * 24 * 4];
+        for y in 11..=12 {
+            for x in 11..=12 {
+                rgba[(y * 24 + x) * 4 + 3] = 255;
+            }
+        }
+        rune::Pixels::from_rgba(24, 24, rgba)
+    });
+    let paper = if t.dark { t.well } else { t.surface_2 };
+    el().w_full().h_full().center().fill(if t.vibrant_window() { paper.alpha(0.32) } else { paper })
+        .pixels_tile(dot, [12.0, 12.0]).pixels_tint(t.ink.alpha(0.17))
+}
+
+/// Two loose sheets fan apart as the pointer approaches the plus.
+fn new_picture(t: &Theme, hovered: bool) -> El {
+    let paper = |fill| el().size(36.0, 44.0).radius(7.0).continuous_corners().center()
+        .fill(fill)
+        .box_shadow(Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: t.edge, inset: false })
+        .box_shadow(Shadow { x: 0.0, y: 2.0, blur: 5.0, spread: -1.0, color: t.shadow, inset: false })
+        .rotate_motion(mo::LIFT);
+    let front = if t.dark { t.input.mix(t.ink, 0.04) } else { t.surface };
+    blank_canvas(t).child(el().size(44.0, 48.0)
+        .child(paper(if t.dark { t.input } else { t.surface_2 })
+            .absolute(0.0, 1.0).rotate(if hovered { -0.34 } else { -0.21 }))
+        .child(paper(front).absolute(8.0, 3.0).rotate(if hovered { 0.12 } else { 0.0 })
+            .child(crate::icons::icon("plus", 18.0, t.ink))))
 }
 
 /// Fades a tile in a beat after the one before it, so the grid settles in reading order.
@@ -401,17 +460,12 @@ fn arrive(e: El, order: usize) -> El {
         .enter_delay(order.min(12) as f32 * 0.03)
 }
 
-/// The first tile: a blank canvas. Its plus turns a quarter on hover, a small promise that
-/// something starts here.
+/// The first tile starts a new design.
 fn new_tile(t: &Theme, hovered: bool) -> El {
     const KEY: &str = "home/new";
-    let well = if t.dark { Color::WHITE.alpha(if hovered { 0.05 } else { 0.03 }) } else { Color::BLACK.alpha(if hovered { 0.035 } else { 0.022 }) };
-    let plus = chip_shell(t, el().size(44.0, 44.0).radius(22.0).center(), 22.0)
-        .scale(if hovered { 1.08 } else { 1.0 }).scale_motion(mo::LIFT)
-        .rotate(if hovered { std::f32::consts::FRAC_PI_2 } else { 0.0 }).rotate_motion(mo::LIFT)
-        .child(crate::icons::icon("plus", 18.0, t.ink));
+    let footer = caption(t, "New design", "Blank canvas".into(), kbd(t, "⌘N"));
     arrive(
-        col().key(KEY).w_full().min_w(0.0).gap(12.0)
+        col().key(KEY).w_full().min_w(0.0).radius(RADIUS)
             .hover_group_pointer()
             .focusable(true).label("New design")
             .felt().press_scale(0.985).motion(mo::HOVER)
@@ -420,70 +474,42 @@ fn new_tile(t: &Theme, hovered: bool) -> El {
                 s.create();
                 crate::tabs::reveal_active(s, tx);
             })
-            .child(frame(t, hovered).fill(well).center()
-                // A tick as the pointer enters the card, as on every design tile.
-                .on_hover_change_any(|on: bool, tx: &mut rune::Tx| {
-                    if on {
-                        crate::widgets::tick(tx);
-                    }
-                })
-                .child(plus))
-            .child(
-                row().w_full().pl(2.0).gap(6.0).items_center()
-                    .child(col().grow(1.0).min_w(0.0).gap(2.0)
-                        .child(label("New design", ty::MEDIUM, t.ink))
-                        .child(label("Blank canvas", ty::XS, t.muted_fg)))
-                    .child(kbd(t, "⌘N").group_opacity(0.0, 1.0).motion(mo::HOVER)),
-            ),
+            .child(frame(t, hovered, new_picture(t, hovered), footer)),
         0,
     )
 }
 
-/// One design: its picture, which lifts and leans in a little under the pointer, then its name
-/// and when it last changed. The menu button shows on hover (or focus) and stays while its
-/// menu is open.
-fn tile(t: &Theme, d: &DesignHead, p: Option<&Rc<Preview>>, hovered: bool, menu_key: Option<&str>, order: usize) -> El {
+/// Keep the menu visible and the card raised while its menu is open.
+fn tile(t: &Theme, d: &DesignHead, thumb: Option<&Thumb>, hovered: bool, menu_key: Option<&str>, order: usize) -> El {
     let key = format!("tile/{}", d.id);
     let (id_open, id_menu, id_more, hover_key) = (d.id.clone(), d.id.clone(), d.id.clone(), key.clone());
     let more_key = format!("more/{}", d.id);
     let menu_open = menu_key == Some(more_key.as_str());
     let lifted = hovered || menu_open;
-    let picture = match p {
-        Some(p) => preview(t, p),
-        None => el().w_full().h_full(),
-    }
-    // Inside the frame's clip, so the zoom stays within the rounded corners.
-    .scale(if lifted { 1.025 } else { 1.0 }).scale_motion(mo::LEAN);
-    let more = el().key(more_key.clone()).size(26.0, 26.0).radius(8.0).center().hover(t.hover).focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER)
+    let picture = match thumb.map(|t| t.preview.as_deref()) {
+        Some(Some(Preview::Image(px))) => el().w_full().h_full().pixels(px)
+            .scale(if lifted { 1.02 } else { 1.0 }).scale_motion(mo::LEAN),
+        Some(Some(Preview::Empty)) => blank_canvas(t).child(label("Blank canvas", ty::SM, t.muted_fg)),
+        Some(None) => label("Preview unavailable", ty::SM, t.muted_fg),
+        None => el(),
+    };
+    let more = el().key(more_key.clone()).size(28.0, 28.0).radius(9.0).center().hover(t.hover).focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER)
         .fill(if menu_open { t.hover } else { Color::TRANSPARENT })
-        .group_opacity(if menu_open { 1.0 } else { 0.0 }, 1.0)
-        .label("More")
+        .group_opacity(if menu_open { 0.9 } else { 0.54 }, 0.9)
+        .label(format!("More options for {}", d.name))
         .help("More")
-        .child(crate::icons::icon("more", 15.0, t.muted_fg))
+        .child(crate::icons::icon("more", 16.0, t.ink))
         .on_press(move |s: &mut App| s.open_file_menu(id_more.clone(), Anchor::Key(more_key.clone())));
+    let footer = caption(t, &d.name, format!("Edited {}", ago(d.updated_at)), more);
     arrive(
-        col().key(key).w_full().min_w(0.0).gap(12.0)
+        col().key(key).w_full().min_w(0.0).radius(RADIUS)
             .hover_group_pointer()
             .focusable(true).label(d.name.clone())
             .felt().press_scale(0.985).motion(mo::HOVER)
             .on_hover_change(move |s: &mut App, on: bool, _tx: &mut rune::Tx| s.hover_tile(&hover_key, on))
             .on_press(move |s: &mut App| s.open(&id_open))
             .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut rune::Tx| s.open_file_menu(id_menu.clone(), p.into()))
-            // A tick as the pointer enters the picture, as on the New design card.
-            .child(frame(t, lifted).fill(t.canvas)
-                .on_hover_change_any(|on: bool, tx: &mut rune::Tx| {
-                    if on {
-                        crate::widgets::tick(tx);
-                    }
-                })
-                .child(picture))
-            .child(
-                row().w_full().pl(2.0).gap(6.0).items_center()
-                    .child(col().grow(1.0).min_w(0.0).gap(2.0)
-                        .child(label(d.name.clone(), ty::MEDIUM, t.ink).truncate())
-                        .child(label(format!("Edited {}", ago(d.updated_at)), ty::XS, t.muted_fg).truncate()))
-                    .child(more),
-            ),
+            .child(frame(t, lifted, picture, footer)),
         order,
     )
 }
@@ -559,7 +585,7 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
     } else {
         let mut grid = col().w_full().gap(6.0);
         if !list {
-            grid = grid.grid_columns(&vec![rune::GridTrack::new(0.0, 1.0); columns]).gaps(GAP + 8.0, GAP)
+            grid = grid.grid_columns(&vec![rune::GridTrack::new(0.0, 1.0); columns]).gaps(GAP, GAP)
                 .animated_changes().child(new_tile(t, home.hovered.as_deref() == Some("home/new")));
         }
         for (order, d) in (0..home.designs.len()).filter_map(|i| home.design_at(i)).enumerate() {
@@ -578,15 +604,16 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
     }
     main = main
         .child(col().w_full().gap(10.0).pb(36.0)
-            .child(row().w_full().items_center().gap(8.0)
+            .child(row().w_full().items_center().gap(8.0).flex_wrap()
                 // A line to the person, not a label: the mono line below already counts designs.
-                .child(label(if home.archived { "Archived, not forgotten.".to_owned() } else { greeting() }, ty::DISPLAY, t.ink).grow(1.0).min_w(0.0))
-                .child(crate::widgets::ghost(t, "home/archive", if home.archived { "Designs" } else { "Archived" })
-                    .on_press(|s: &mut App| s.with_home(|home, db| {
-                        home.archived = !home.archived;
-                        home.refresh(db);
-                    })))
-                .children((!home.archived).then(|| crate::menu::import_button(t))))
+                .child(label(if home.archived { "Archived, not forgotten.".to_owned() } else { greeting() }, ty::DISPLAY, t.ink).grow(1.0).min_w(0.0).wrap())
+                .child(row().items_center().gap(8.0)
+                    .child(crate::widgets::ghost(t, "home/archive", if home.archived { "Designs" } else { "Archived" })
+                        .on_press(|s: &mut App| s.with_home(|home, db| {
+                            home.archived = !home.archived;
+                            home.refresh(db);
+                        })))
+                    .children((!home.archived).then(|| crate::menu::import_button(t)))))
             // The count and last edit as a quiet mono line; the empty hint stays a sentence.
             .child(if home.designs.is_empty() {
                 label(summary(&home.designs), ty::SM, t.muted_fg).wrap()
@@ -648,7 +675,7 @@ fn design_cell(t: &Theme, s: &App, home: &Home, d: &DesignHead, order: usize) ->
         _ => None,
     };
     let lifted = home.hovered.as_deref().is_some_and(|k| k.strip_prefix("tile/") == Some(d.id.as_str()));
-    tile(t, d, home.previews.get(&d.id).and_then(|t| t.preview.as_ref()), lifted, menu_key, order)
+    tile(t, d, home.previews.get(&d.id), lifted, menu_key, order)
 }
 
 /// The grid of a large library: only rows in view are built. A grid row holds `columns`
@@ -657,7 +684,7 @@ fn virtual_grid(home: &Home, columns: usize, cell_w: f32) -> El {
     let list = home.list_view || home.archived;
     let per_row = if list { 1 } else { columns };
     let cells = home.designs.len() + usize::from(!list);
-    let row_h = if list { 40.0 } else { cell_w * THUMB.1 / THUMB.0 + 12.0 + 40.0 + GAP + 8.0 };
+    let row_h = if list { 40.0 } else { tile_height(cell_w) + GAP };
     col().key("home/rows").w_full().growth(rune::GrowthSpec::default())
         .virtual_rows(
             cells.div_ceil(per_row),
@@ -666,7 +693,7 @@ fn virtual_grid(home: &Home, columns: usize, cell_w: f32) -> El {
             move |s: &App, i| {
                 let crate::Screen::Home(home) = &s.screen else { return el() };
                 let t = &s.view_theme.get();
-                let mut cells_row = row().w_full().gap(GAP).pb(if list { 6.0 } else { GAP + 8.0 });
+                let mut cells_row = row().w_full().gap(GAP).pb(if list { 6.0 } else { GAP });
                 for at in i * per_row..((i + 1) * per_row).min(cells) {
                     let cell = match at.checked_sub(usize::from(!list)) {
                         None => new_tile(t, home.hovered.as_deref() == Some("home/new")),
@@ -718,6 +745,34 @@ mod tests {
 
     fn listed(home: &Home) -> Vec<&str> {
         home.designs.iter().map(|d| d.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_long_title_keeps_the_file_menu_inside_the_card_and_independently_clickable() {
+        let mut app = crate::App::init_at(":memory:".into(), true);
+        let design = app.db.as_ref().expect("db").create(&"Collection ".repeat(12)).expect("design");
+        app.with_home(|home, db| home.refresh(db));
+        let mut rt = rune::Runtime::new(app, crate::view, (824.0, 620.0), rune::Env::default());
+        rt.frame(0.0);
+        rt.frame(1.0);
+        let card = format!("tile/{}", design.id);
+        let menu = format!("more/{}", design.id);
+        let nodes = rt.accessibility_tree().nodes;
+        let bounds = |key: &str| nodes.iter().find(|(_, n)| n.author_id() == Some(key))
+            .and_then(|(_, n)| n.bounds()).unwrap_or_else(|| panic!("no bounds for {key}"));
+        let tile = bounds(&card);
+        let more = bounds(&menu);
+        assert!(more.x1 <= tile.x1 && more.y1 <= tile.y1 && more.x0 >= tile.x0 && more.y0 >= tile.y0);
+        assert!((tile.height() as f32 - tile_height(tile.width() as f32)).abs() <= 1.0,
+            "regular and virtual cards must have the same height: {tile:?}");
+        let (x, y) = rt.find(&menu).expect("file menu");
+        rt.pointer_move(x, y);
+        rt.frame(1.4);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.5);
+        assert!(matches!(&rt.state.screen, crate::Screen::Home(_)));
+        assert!(matches!(rt.state.menu.as_ref().map(|m| &m.anchor), Some(Anchor::Key(k)) if k == &menu));
     }
 
     /// A large library builds the tiles in view and draws thumbnails only for those.
@@ -887,8 +942,13 @@ mod tests {
     fn kept_thumbnails_load_by_revision_and_replace_older_ones() {
         let dir = std::env::temp_dir().join(format!("sheet-thumbs-{}-{:?}", std::process::id(), std::thread::current().id()));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("thumbnail directory");
+        let old = dir.join("design_a@1-7.png");
+        std::fs::write(&old, []).expect("old cache entry");
+        assert!(read_thumb(&dir, "design_a", 1, 7).is_none(), "old thumbnails must be redrawn");
         let px = rune::Pixels::from_rgba(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 128]);
         write_thumb(&dir, "design_a", 1, 7, &Preview::Image(px));
+        assert!(!old.exists(), "writing a new thumbnail clears the old format");
         write_thumb(&dir, "design_b", 4, 7, &Preview::Empty);
         let Some(Preview::Image(back)) = read_thumb(&dir, "design_a", 1, 7) else { panic!("kept image") };
         assert_eq!(back.to_rgba(), Some((2, 1, vec![255, 0, 0, 255, 0, 0, 255, 128])));

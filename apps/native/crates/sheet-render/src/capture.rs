@@ -85,7 +85,7 @@ pub(crate) struct Scene {
     pub(crate) doc: Arc<Document>,
     pub(crate) styled: StyledTree,
     pub(crate) layout: Layout,
-    /// Isolate a mobile screen from other canvas layers in its design.
+    /// Isolate one device screen or cover frame from the rest of the canvas.
     screen: Option<usize>,
     /// The region captured, in page CSS px.
     pub(crate) region: [f32; 4],
@@ -104,33 +104,87 @@ impl crate::Media for Frames {
     }
 }
 
-/// Page 1 of `doc` (already laid out as `styled`/`layout`) fitted into a `size` box with
-/// `pad` CSS px around it, drawn once at `ratio` device pixels per px: an image the file list
-/// shows in place of thousands of live elements. `None` when the page draws nothing.
+/// Prefer a single artboard when fitting the whole page would make it tiny.
+/// Keep groups of loose layers and overlapping compositions together.
+fn thumbnail_frame(styled: &StyledTree, layout: &Layout, page: [f32; 4], size: (f32, f32)) -> Option<usize> {
+    let roots = &layout.boxes.first()?.children;
+    if roots.len() < 2 {
+        return None;
+    }
+    // Look at the largest root, keeping the first in document order on ties.
+    let area = |i: usize| {
+        let [_, _, w, h] = layout.boxes[i].rect;
+        w * h
+    };
+    let &frame = roots.iter().rev().max_by(|&&a, &&b| area(a).total_cmp(&area(b)))?;
+    let b = &layout.boxes[frame];
+    let style = &styled.nodes[b.styled].style;
+    let fit = |[_, _, w, h]: [f32; 4]| (size.0 / w).min(size.1 / h).min(1.0);
+    if b.anonymous || b.children.is_empty() || !style.visible || style.opacity == 0.0
+        || style.position != sheet_css::style::Position::Absolute || !style.transforms.is_empty()
+        || (!style.background_color.is_visible() && style.background_images.is_empty())
+        || fit(b.rect) < 1.5 * fit(page)
+    {
+        return None;
+    }
+    let [x, y, w, h] = b.rect;
+    let overlaps = roots.iter().any(|&i| {
+        let [l, t, width, height] = layout.boxes[i].rect;
+        i != frame && width > 0.0 && height > 0.0
+            && l < x + w && l + width > x && t < y + h && t + height > y
+    });
+    (!overlaps).then_some(frame)
+}
+
+/// Page 1 fitted into a file tile. A matching cover runs to the edge. Other
+/// page shapes keep `pad` points around the artwork. Empty pages draw nothing.
 pub fn thumbnail(doc: Arc<Document>, styled: StyledTree, layout: Layout, size: (f32, f32), pad: f32, ratio: f32, images: &crate::Images) -> Result<Option<rune::Pixels>, CaptureError> {
-    let Some(b) = content_bounds(&layout) else { return Ok(None) };
+    let Some(page) = content_bounds(&layout) else { return Ok(None) };
+    let screen = thumbnail_frame(&styled, &layout, page, size);
+    let b = screen.map_or(page, |i| layout.boxes[i].rect);
     let (w, h) = size;
+    let fit = (w / b[2]).min(h / b[3]);
+    let pad = if fit <= 1.0 && (w - b[2] * fit).max(h - b[3] * fit) < 1.0 { 0.0 } else { pad };
     let k = ((w - pad * 2.0) / b[2].max(1.0)).min((h - pad * 2.0) / b[3].max(1.0)).min(1.0);
     // The page's own coordinates that land at the thumbnail's top-left corner, at scale `k`.
     let region = [b[0] - ((w - b[2] * k) / 2.0) / k, b[1] - ((h - b[3] * k) / 2.0) / k, w / k, h / k];
     let stage = doc.stage_color(&None).and_then(parse_color).map(|c| color(c.resolve(sheet_css::Rgba::BLACK)));
     let gpu = gpu()?;
-    let shaders = surface_stills(&gpu, &doc, &styled, &layout, (k * ratio).clamp(0.25, 2.0));
-    let scene = Scene { doc, styled, layout, screen: None, region, background: stage.unwrap_or(Color::TRANSPARENT), shaders, images: images.clone(), markup: Vec::new() };
+    let shaders = surface_stills(&gpu, &doc, &styled, &layout, (k * ratio).clamp(0.25, 2.0), screen);
+    let scene = Scene { doc, styled, layout, screen, region, background: stage.unwrap_or(Color::TRANSPARENT), shaders, images: images.clone(), markup: Vec::new() };
     let (pw, ph) = ((w * ratio).ceil() as u32, (h * ratio).ceil() as u32);
     // The scene lays out at page size and the device scale shrinks it into the thumbnail.
     let mut rt = Runtime::new(scene, view, (region[2], region[3]), rune::Env::new(false, k * ratio));
+    // An unset stage lets the card's own canvas show through in either theme.
+    rt.set_transparent(true);
     let (pw, ph) = (pw.max(1), ph.max(1));
-    let pixels = draw_pixels(&gpu, pw, ph, &mut rt);
+    let mut pixels = draw_pixels(&gpu, pw, ph, &mut rt);
+    // Rune blends into RGBA8 with premultiplied sRGB. Pixels and the saved PNG
+    // expect straight alpha, including at the edges of text and soft shadows.
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let a = u32::from(pixel[3]);
+        if (1..255).contains(&a) {
+            for c in &mut pixel[..3] {
+                *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
     Ok(Some(rune::Pixels::from_rgba(pw, ph, pixels)))
 }
 
-fn surface_stills(gpu: &Gpu, doc: &Document, styled: &StyledTree, layout: &Layout, scale: f32) -> Frames {
+fn surface_stills(gpu: &Gpu, doc: &Document, styled: &StyledTree, layout: &Layout, scale: f32, screen: Option<usize>) -> Frames {
     let mut out = Frames::default();
     let mut shaders: Option<sheet_shaders::Renderer> = None;
     for b in layout.boxes.iter().filter(|b| !b.anonymous) {
         let node = &styled.nodes[b.styled];
         if !node.attributes.contains_key(sheet_shaders::NAME_ATTRIBUTE) { continue; }
+        // Only the isolated frame's shaders need a still at its larger scale.
+        if let Some(root) = screen
+            && !std::iter::successors(Some(b.styled), |&i| styled.nodes[i].parent)
+                .any(|i| i == layout.boxes[root].styled)
+        {
+            continue;
+        }
         let Some(id) = node.node_id() else { continue };
         let Some((shader, params)) = sheet_shaders::info(doc.nodes.get(id)) else { continue };
         let renderer = shaders.get_or_insert_with(|| sheet_shaders::Renderer::new(gpu));
@@ -254,7 +308,7 @@ pub fn capture_surface(doc: &Document, id: &str, viewport: (f32, f32), images: &
     let scale = (1_200.0 / laid.rect[2].max(laid.rect[3])).min(1.0);
     let single = Layout { boxes: vec![laid], by_node: Rc::default(), size: layout.size };
     let device = gpu()?;
-    let pixels = surface_stills(&device, doc, &styled, &single, scale)
+    let pixels = surface_stills(&device, doc, &styled, &single, scale, None)
         .nodes.remove(id).ok_or_else(|| CaptureError::NotDrawn(id.into()))?;
     let (width, height) = pixels.size();
     let format = ImageFormat::Png;
@@ -281,7 +335,7 @@ fn draw(mut scene: Scene, ratio: f32, format: ImageFormat) -> Result<Captured, C
     }
     let (pw, ph) = (pw.max(1), ph.max(1));
     let gpu = gpu()?;
-    scene.shaders = surface_stills(&gpu, &scene.doc, &scene.styled, &scene.layout, ratio.max(2.0));
+    scene.shaders = surface_stills(&gpu, &scene.doc, &scene.styled, &scene.layout, ratio.max(2.0), scene.screen);
     let mut rt = Runtime::new(scene, view, (w, h), rune::Env::new(false, ratio));
     // A large readback can be hundreds of MiB. Finish encoding it before
     // allocating another large one, even when many agents export at once.

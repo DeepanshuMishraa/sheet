@@ -67,6 +67,56 @@ fn capture_and_cache_pngs_preserve_all_four_channels() {
     }
 }
 
+fn thumbnail_or_skip(sample: Document, size: (f32, f32)) -> Option<Vec<u8>> {
+    let (styled, layout) = lay_out(&sample, &None, no_images());
+    match thumbnail(Arc::new(sample), styled, layout, size, 8.0, 1.0, no_images()) {
+        Ok(Some(px)) => Some(px.rgba()),
+        Ok(None) => panic!("expected visible artwork"),
+        Err(CaptureError::Gpu(_)) if std::env::var_os("RUNE_ALLOW_NO_GPU").is_some() => None,
+        Err(e) => panic!("thumbnail: {e}"),
+    }
+}
+
+#[test]
+fn thumbnails_keep_stage_transparency_and_fit_the_artwork() {
+    // The 200 × 120 frame fills a matching tile, with no band at either edge.
+    let Some(cover) = thumbnail_or_skip(doc(), (100.0, 60.0)) else { return };
+    assert_eq!(&cover[..4], &[0, 0, 255, 255]);
+    assert_eq!(&cover[cover.len() - 4..], &[255, 0, 0, 255]);
+
+    let framed = thumbnail_or_skip(doc(), (100.0, 100.0)).expect("square tile");
+    assert_eq!(framed[3], 0, "unset stage must not add a black mat");
+    let mut sample = doc();
+    sample.metadata.stage_colors.get_or_insert_with(Default::default)
+        .insert("main".into(), "rgba(255, 0, 0, 0.5)".into());
+    let tinted = thumbnail_or_skip(sample, (100.0, 100.0)).expect("tinted stage");
+    assert_eq!(&tinted[..3], &[255, 0, 0], "straight-alpha red");
+    assert!(tinted[3].abs_diff(128) <= 1);
+}
+
+#[test]
+fn thumbnails_focus_a_separate_frame_but_keep_overlapping_layers_together() {
+    let size = (100.0, 60.0);
+    let Some(cover) = thumbnail_or_skip(doc(), size) else { return };
+    let mut page = doc();
+    let mut sibling = page.element("f").expect("frame").clone();
+    sibling.id = "second".into();
+    sibling.order = 3.0;
+    sibling.styles.insert("left".into(), "800px".into());
+    page.roots.push(sibling.id.clone());
+    page.nodes.insert(sibling.id.clone(), sheet_model::Node::Element(sibling.clone()));
+    assert_eq!(thumbnail_or_skip(page.clone(), size).expect("two frames"), cover);
+
+    sibling.id = "overlay".into();
+    sibling.styles.insert("left".into(), "130px".into());
+    sibling.styles.insert("background".into(), "lime".into());
+    page.roots.push(sibling.id.clone());
+    page.nodes.insert(sibling.id.clone(), sheet_model::Node::Element(sibling));
+    let overview = thumbnail_or_skip(page, size).expect("overlapping artwork");
+    assert_eq!(overview[3], 0, "the wider page is fitted with margins");
+    assert!(overview.chunks_exact(4).any(|p| p == [0, 255, 0, 255]), "overlay remains visible");
+}
+
 #[test]
 fn independent_draws_read_back_their_own_pixels() {
     let Some(reference) = capture_or_skip(doc(), &opts(Some("b"), 1.0)) else { return };
