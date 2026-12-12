@@ -52,7 +52,7 @@ impl View {
     }
 }
 
-type Slot = Arc<OnceLock<(Result<Arc<Captured>, String>, bool)>>;
+type Slot = Arc<OnceLock<Result<Arc<Captured>, String>>>;
 
 struct Shot {
     doc: Weak<Document>,
@@ -62,7 +62,15 @@ struct Shot {
 }
 
 #[derive(Default)]
-pub(super) struct Screenshots(Mutex<Vec<Shot>>);
+struct Directory {
+    // Pending draws are bounded by the number of request workers, independently
+    // of the byte and count limits on retained, compressed images.
+    pending: Vec<Shot>,
+    recent: Vec<Shot>,
+}
+
+#[derive(Default)]
+pub(super) struct Screenshots(Mutex<Directory>);
 
 impl Screenshots {
     pub fn png(
@@ -91,15 +99,16 @@ impl Screenshots {
         let key = Arc::downgrade(doc);
         let slot = {
             let mut shots = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            shots.retain(|s| s.doc.strong_count() > 0 && s.stamp == stamp);
-            if let Some(hit) = shots.iter().find(|s| s.doc.ptr_eq(&key) && s.view == view) {
+            shots.recent.retain(|s| s.doc.strong_count() > 0 && s.stamp == stamp);
+            // An initializer that unwound without waiters left only the directory's Arc.
+            shots.pending.retain(|s| Arc::strong_count(&s.slot) > 1);
+            let hit = shots.recent.iter().chain(&shots.pending)
+                .find(|s| s.stamp == stamp && s.doc.ptr_eq(&key) && s.view == view);
+            if let Some(hit) = hit {
                 hit.slot.clone()
             } else {
-                if shots.len() == MAX_ITEMS {
-                    shots.remove(0);
-                }
                 let slot = Slot::default();
-                shots.push(Shot {
+                shots.pending.push(Shot {
                     doc: key,
                     stamp,
                     view: view.clone(),
@@ -110,7 +119,8 @@ impl Screenshots {
         };
         // The lock protects only the directory. Waiters for this exact shot
         // share its result while other requests can resolve their own assets.
-        let (shot, keep) = slot.get_or_init(|| {
+        let mut publish = None;
+        let shot = slot.get_or_init(|| {
             let (((result, external), failed), awaiting) =
                 Images::awaiting(|| Images::failing(|| Images::external(|| draw(&view))));
             let reusable = !external
@@ -120,13 +130,21 @@ impl Screenshots {
                     .as_ref()
                     .is_ok_and(|s| s.bytes.capacity() <= MAX_BYTES_PER_ITEM)
                 && db.asset_stamp().ok() == Some(stamp);
-            (result.map(Arc::new).map_err(|e| e.0), reusable)
+            publish = Some(reusable);
+            result.map(Arc::new).map_err(|e| e.0)
         });
-        if !keep {
-            self.0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|s| !Arc::ptr_eq(&slot, &s.slot));
+        // Only the initializer moves the published slot. Hits never lock twice.
+        if let Some(keep) = publish {
+            let mut shots = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(index) = shots.pending.iter().position(|s| Arc::ptr_eq(&slot, &s.slot)) {
+                let finished = shots.pending.swap_remove(index);
+                if keep {
+                    if shots.recent.len() == MAX_ITEMS {
+                        shots.recent.remove(0);
+                    }
+                    shots.recent.push(finished);
+                }
+            }
         }
         shot.clone().map_err(ToolError)
     }

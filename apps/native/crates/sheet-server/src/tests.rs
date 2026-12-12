@@ -24,12 +24,15 @@ fn concurrent_screenshots_share_one_draw_until_any_input_changes() {
     let get = |db: &sheet_db::Db, doc: &Arc<sheet_model::Document>, args| {
         cache.get_or_draw(db, doc, View::from_args(&args), draw).unwrap_or_else(|e| panic!("{}", e.0))
     };
+    let connections = (0..8).map(|_| sheet_db::Db::open_worker(&path).expect("worker")).collect::<Vec<_>>();
     std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..8).map(|_| scope.spawn(|| {
-            let worker = sheet_db::Db::open_worker(&path).expect("worker");
-            barrier.wait();
-            get(&worker, &doc, json!({}))
-        })).collect();
+        let threads: Vec<_> = connections.into_iter().map(|worker| {
+            let (get, barrier, doc) = (&get, &barrier, &doc);
+            scope.spawn(move || {
+                barrier.wait();
+                get(&worker, doc, json!({}))
+            })
+        }).collect();
         let frames: Vec<_> = threads.into_iter().map(|t| t.join().expect("shot")).collect();
         assert!(frames.iter().all(|f| Arc::ptr_eq(&frames[0], f)));
     });
@@ -65,6 +68,20 @@ fn concurrent_screenshots_share_one_draw_until_any_input_changes() {
         assert!(shot.is_ok(), "draw a placeholder");
     }
     assert_eq!(count.load(Ordering::Relaxed), 10, "a placeholder must be retried");
+
+    // Four later completions must not evict a draw that's still running.
+    let slow = json!({"width": 800});
+    let first = cache.get_or_draw(&db, &doc, View::from_args(&slow), |view| {
+        for width in 801..=804 {
+            get(&db, &doc, json!({"width": width}));
+        }
+        draw(view)
+    }).unwrap_or_else(|e| panic!("{}", e.0));
+    assert!(Arc::ptr_eq(&first, &get(&db, &doc, slow)));
+    assert_eq!(count.load(Ordering::Relaxed), 15);
+    // Retention for completed results is still limited to four views.
+    get(&db, &doc, json!({"width": 801}));
+    assert_eq!(count.load(Ordering::Relaxed), 16);
 }
 
 #[test]
