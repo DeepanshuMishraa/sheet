@@ -1,6 +1,6 @@
-# rune-fx at rune 4bc140b with one change: the liquid-glass lens (`shaders/distort.wgsl`,
-# variant 2) keeps its backdrop's alpha instead of writing opaque pixels, so glass over the
-# window's clear vibrancy stays clear. Drop this patch once upstream carries it.
+# rune-fx at rune 4bc140b with two local fixes. Liquid glass preserves the backdrop's
+# alpha in shaders/distort.wgsl variant 2, keeping window vibrancy clear. Lightning
+# reserves the final point count in just the last destination buffer.
 [package]
 name = "rune-fx"
 version = "0.0.1"

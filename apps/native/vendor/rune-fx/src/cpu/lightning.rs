@@ -151,13 +151,17 @@ fn ghost_env(g: f32) -> f32 {
 /// halves each segment and pushes the new midpoint sideways by `amp(level)` x gaussian. Levels
 /// below `memory` follow the channel seed (shared by re-strikes), finer ones the strike's own.
 fn mpd(mut pts: Vec<f32>, periodic: bool, levels: u32, amp: impl Fn(u32) -> f32, channel: u32, strike: u32, memory: u32) -> Vec<f32> {
-    let final_cap = if periodic {
-        pts.len().checked_shl(levels).unwrap_or(pts.len())
-    } else {
-        pts.len().saturating_sub(1).checked_shl(levels).map_or(pts.len(), |n| n + 1)
-    };
-    pts.reserve(final_cap.saturating_sub(pts.len()));
-    let mut next = Vec::with_capacity(final_cap);
+    if levels == 0 {
+        return pts;
+    }
+    // Only the final destination needs the full point count. The other buffer
+    // stops one level earlier. An open path keeps its last endpoint at every level.
+    let end = usize::from(!periodic);
+    let capacity = |level| (pts.len() - end).checked_shl(level).map_or(pts.len(), |n| n + end);
+    let (last, previous) = (capacity(levels), capacity(levels - 1));
+    let (even, odd) = if levels % 2 == 0 { (last, previous) } else { (previous, last) };
+    pts.reserve_exact(even.saturating_sub(pts.len()));
+    let mut next = Vec::with_capacity(odd);
     for lv in 0..levels {
         let m = pts.len();
         let seg = if periodic { m } else { m - 1 };
