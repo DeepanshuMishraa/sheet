@@ -2,6 +2,7 @@
 //! merge, and applied or closed. `active` → `proposed` → `applied` | `closed`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use rusqlite::{OptionalExtension, params};
 use sheet_model::merge::{Conflict, Side, Summary, merge};
@@ -116,11 +117,35 @@ impl Db {
         Ok((draft, parse(design, base)?, parse(design, doc)?))
     }
 
+    /// A branch's working document. Only merges and comparisons need the base as well.
+    pub fn current_draft(&self, design: &str, id: &str) -> Result<(Draft, Arc<Document>), DbError> {
+        self.read_current_draft(design, id, false)
+    }
+
+    pub(super) fn read_current_draft(&self, design: &str, id: &str, live: bool) -> Result<(Draft, Arc<Document>), DbError> {
+        let cached = self.shared.latest(design, Some(id));
+        let revision = cached.as_ref().map(|(rev, _)| *rev);
+        let filter = if live {
+            "AND status IN ('active', 'proposed') AND EXISTS (
+                SELECT 1 FROM design WHERE id = ?2 AND user_id = ?3 AND archived_at IS NULL)"
+        } else { "" };
+        let query = format!("SELECT {COLUMNS}, CASE WHEN revision = ?4 THEN NULL ELSE canvas_document END
+            FROM design_draft WHERE id = ?1 AND design_id = ?2 AND user_id = ?3 {filter}");
+        let found = self.conn.prepare_cached(&query).and_then(|mut stmt| {
+            stmt.query_row(params![id, design, LOCAL_USER, revision], |r| Ok((row(r)?, r.get(11)?))).optional()
+        }).map_err(sql("read current branch"))?;
+        let (draft, json) = found.ok_or_else(|| DbError::NotFound { design: format!("{design} branch {id}") })?;
+        let doc = match cached {
+            Some((rev, doc)) if rev == draft.revision => doc,
+            _ => self.shared.remember(design, Some(id), draft.revision, Arc::new(parse(design, json)?)),
+        };
+        Ok((draft, doc))
+    }
+
     /// The branch's revision alone, cheap enough to poll.
     pub fn draft_revision(&self, design: &str, id: &str) -> Result<Option<i64>, DbError> {
-        self.conn
-            .query_row("SELECT revision FROM design_draft WHERE id = ?1 AND design_id = ?2 AND user_id = ?3", params![id, design, LOCAL_USER], |r| r.get(0))
-            .optional()
+        self.conn.prepare_cached("SELECT revision FROM design_draft INDEXED BY draft_revision_idx WHERE id = ?1 AND design_id = ?2 AND user_id = ?3")
+            .and_then(|mut stmt| stmt.query_row(params![id, design, LOCAL_USER], |r| r.get(0)).optional())
             .map_err(sql("read branch revision"))
     }
 
@@ -171,6 +196,7 @@ impl Db {
         if changed != 1 {
             return Err(DbError::Conflict { design: design.into(), expected, actual: draft.revision });
         }
+        self.signal_if_committed();
         Ok((expected + 1, doc))
     }
 
@@ -213,9 +239,11 @@ impl Db {
 
     /// Applies `tx` to an active branch at `expected` (the branch's own revision).
     pub fn apply_draft_tx(&self, design: &str, id: &str, expected: i64, tx: &Transaction) -> Result<Applied, DbError> {
+        let writer = self.shared.writer();
         let write = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate).map_err(sql("begin branch edit"))?;
         let applied = self.apply_draft_locked(design, id, expected, tx)?;
         write.commit().map_err(sql("commit branch edit"))?;
+        self.shared.publish(writer, design, Some(id), &applied);
         Ok(applied)
     }
 
@@ -227,7 +255,7 @@ impl Db {
         ).optional().map_err(sql("read branch transaction"))? {
             return Ok(Applied::Duplicate { revision });
         }
-        let (draft, _, doc) = self.draft(design, id)?;
+        let (draft, doc) = self.current_draft(design, id)?;
         if draft.status != Status::Active {
             return Err(conflict(design, format!("branch `{}` is {}; only an active branch takes edits (reopen it first)", draft.name, draft.status.as_str())));
         }
@@ -251,7 +279,7 @@ impl Db {
         ).map_err(sql("log branch transaction"))?;
         let mut changed: Vec<String> = result.changed.into_iter().collect();
         changed.sort();
-        Ok(Applied::Applied { revision: expected + 1, changed, document: result.document, inverse: result.inverse })
+        Ok(Applied::Applied { revision: expected + 1, changed, document: Arc::new(result.document), inverse: result.inverse })
     }
 
     pub fn compare_draft(&self, design: &str, id: &str) -> Result<Comparison, DbError> {
@@ -290,6 +318,7 @@ impl Db {
             .map_err(sql("mark branch applied"))?;
         self.finish_branch_comments(design, id, Some(&version_id))?;
         tx.commit().map_err(sql("commit branch apply"))?;
+        self.shared.signal();
         Ok(BranchApply::Applied { revision, version_id, document: merged.document })
     }
 }

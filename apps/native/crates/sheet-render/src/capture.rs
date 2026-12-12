@@ -3,8 +3,8 @@
 //! shows what the person sees.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use rune::{Color, Cx, El, Runtime, el};
@@ -82,7 +82,7 @@ impl std::fmt::Display for CaptureError {
 impl std::error::Error for CaptureError {}
 
 pub(crate) struct Scene {
-    pub(crate) doc: Rc<Document>,
+    pub(crate) doc: Arc<Document>,
     pub(crate) styled: StyledTree,
     pub(crate) layout: Layout,
     /// Isolate a mobile screen from other canvas layers in its design.
@@ -96,20 +96,18 @@ pub(crate) struct Scene {
     markup: Vec<Markup>,
 }
 
-/// Pixels by node id.
-#[derive(Default)]
-pub struct Frames(pub HashMap<String, rune::Pixels>);
+pub use sheet_shaders::Frames;
 
 impl crate::Media for Frames {
     fn frame(&self, node: &str) -> Option<rune::Pixels> {
-        self.0.get(node).cloned()
+        self.nodes.get(node).cloned()
     }
 }
 
 /// Page 1 of `doc` (already laid out as `styled`/`layout`) fitted into a `size` box with
 /// `pad` CSS px around it, drawn once at `ratio` device pixels per px: an image the file list
 /// shows in place of thousands of live elements. `None` when the page draws nothing.
-pub fn thumbnail(doc: Rc<Document>, styled: StyledTree, layout: Layout, size: (f32, f32), pad: f32, ratio: f32, images: &crate::Images) -> Result<Option<rune::Pixels>, CaptureError> {
+pub fn thumbnail(doc: Arc<Document>, styled: StyledTree, layout: Layout, size: (f32, f32), pad: f32, ratio: f32, images: &crate::Images) -> Result<Option<rune::Pixels>, CaptureError> {
     let Some(b) = content_bounds(&layout) else { return Ok(None) };
     let (w, h) = size;
     let k = ((w - pad * 2.0) / b[2].max(1.0)).min((h - pad * 2.0) / b[3].max(1.0)).min(1.0);
@@ -122,22 +120,22 @@ pub fn thumbnail(doc: Rc<Document>, styled: StyledTree, layout: Layout, size: (f
     let (pw, ph) = ((w * ratio).ceil() as u32, (h * ratio).ceil() as u32);
     // The scene lays out at page size and the device scale shrinks it into the thumbnail.
     let mut rt = Runtime::new(scene, view, (region[2], region[3]), rune::Env::new(false, k * ratio));
-    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let target = Offscreen::new(&gpu.device, pw.max(1), ph.max(1));
-    rt.frame(0.0);
-    draw_scene(&gpu, &target, &mut renderer, &mut rt);
-    Ok(Some(rune::Pixels::from_rgba(pw.max(1), ph.max(1), target.read(&gpu.device))))
+    let (pw, ph) = (pw.max(1), ph.max(1));
+    let pixels = draw_pixels(&gpu, pw, ph, &mut rt);
+    Ok(Some(rune::Pixels::from_rgba(pw, ph, pixels)))
 }
 
 fn surface_stills(gpu: &Gpu, doc: &Document, styled: &StyledTree, layout: &Layout, scale: f32) -> Frames {
     let mut out = Frames::default();
     let mut shaders: Option<sheet_shaders::Renderer> = None;
     for b in layout.boxes.iter().filter(|b| !b.anonymous) {
-        let Some(id) = styled.nodes[b.styled].node_id() else { continue };
+        let node = &styled.nodes[b.styled];
+        if !node.attributes.contains_key(sheet_shaders::NAME_ATTRIBUTE) { continue; }
+        let Some(id) = node.node_id() else { continue };
         let Some((shader, params)) = sheet_shaders::info(doc.nodes.get(id)) else { continue };
         let renderer = shaders.get_or_insert_with(|| sheet_shaders::Renderer::new(gpu));
         if let Ok(f) = renderer.render(shader, &params, (b.rect[2], b.rect[3]), scale, sheet_shaders::STILL_SECONDS) {
-            out.0.insert(id.to_owned(), rune::Pixels::from_rgba(f.width, f.height, f.rgba));
+            out.nodes.insert(id.to_owned(), rune::Pixels::from_rgba(f.width, f.height, f.rgba));
         }
     }
     out
@@ -147,7 +145,10 @@ fn view(s: &Scene, _: &mut Cx<Scene>) -> El {
     let paint = Paint { layout: &s.layout, styled: &s.styled, doc: &s.doc, media: &s.shaders, images: &s.images, skip: None };
     let world = match s.screen {
         Some(i) => el().child(paint.boxed(i, [0.0, 0.0], &|_| None).unwrap_or_else(el)),
-        None => paint.world(None, &|_| None),
+        None => {
+            let [x, y, w, h] = s.region;
+            paint.world_in(None, &|_| None, Some([x, y, x + w, y + h]))
+        }
     }.absolute(-s.region[0], -s.region[1]);
     let mut crop = el().size(s.region[2], s.region[3]).fill(s.background).clip_rounded(0.0).child(world);
     for mark in &s.markup {
@@ -156,25 +157,34 @@ fn view(s: &Scene, _: &mut Cx<Scene>) -> El {
     crop
 }
 
-thread_local! {
-    /// One GPU per thread: creating a device costs far more than a render.
-    static GPU: RefCell<Option<Rc<Gpu>>> = const { RefCell::new(None) };
-}
-
-fn gpu() -> Result<Rc<Gpu>, CaptureError> {
-    GPU.with(|slot| {
+// Capture threads share Rune's device and immutable pipeline cache. A thumbnail
+// worker can exit and release the last reference without a permanent global GPU.
+fn gpu() -> Result<Arc<Gpu>, CaptureError> {
+    static SHARED: Mutex<Weak<Gpu>> = Mutex::new(Weak::new());
+    thread_local! {
+        static LOCAL: RefCell<Option<Arc<Gpu>>> = const { RefCell::new(None) };
+    }
+    LOCAL.with(|slot| {
         let mut slot = slot.borrow_mut();
-        if let Some(g) = slot.as_ref() {
+        if let Some(g) = slot.as_ref().filter(|g| !g.is_lost()) {
             return Ok(g.clone());
         }
-        let g = Rc::new(Gpu::try_new(Gpu::instance(), None).map_err(CaptureError::Gpu)?);
-        *slot = Some(g.clone());
-        Ok(g)
+        let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = match shared.upgrade().filter(|g| !g.is_lost()) {
+            Some(g) => g,
+            None => {
+                let g = Arc::new(Gpu::try_new(Gpu::instance(), None).map_err(CaptureError::Gpu)?);
+                *shared = Arc::downgrade(&g);
+                g
+            }
+        };
+        *slot = Some(gpu.clone());
+        Ok(gpu)
     })
 }
 
 /// The region and background a capture of `opts.root` shows, with the layout it comes from.
-pub(crate) fn scene(doc: Rc<Document>, opts: &CaptureOptions<'_>) -> Result<Scene, CaptureError> {
+pub(crate) fn scene(doc: Arc<Document>, opts: &CaptureOptions<'_>) -> Result<Scene, CaptureError> {
     let page = match opts.root {
         Some(id) if !doc.nodes.contains_key(id) => return Err(CaptureError::MissingNode(id.to_owned())),
         Some(id) => page_of(&doc, id),
@@ -211,12 +221,12 @@ pub(crate) fn scene(doc: Rc<Document>, opts: &CaptureOptions<'_>) -> Result<Scen
 }
 
 /// Renders `opts.root` (or Page 1) of `doc` to an encoded image.
-pub fn capture(doc: Rc<Document>, opts: &CaptureOptions<'_>) -> Result<Captured, CaptureError> {
+pub fn capture(doc: Arc<Document>, opts: &CaptureOptions<'_>) -> Result<Captured, CaptureError> {
     draw(scene(doc, opts)?, opts.pixel_ratio.clamp(1.0, 3.0), opts.format)
 }
 
 /// Captures a frame from a browser preview document already scoped to that frame.
-pub fn capture_play(doc: Rc<Document>, root: &str, viewport: (f32, f32), images: &crate::Images) -> Result<Captured, CaptureError> {
+pub fn capture_play(doc: Arc<Document>, root: &str, viewport: (f32, f32), images: &crate::Images) -> Result<Captured, CaptureError> {
     let (styled, layout) = lay_out_in(&doc, &None, viewport, images);
     let screen = *layout.by_node.get(root).ok_or_else(|| CaptureError::NotDrawn(root.into()))?;
     let [x, y, width, height] = layout.boxes[screen].rect;
@@ -242,17 +252,17 @@ pub fn capture_surface(doc: &Document, id: &str, viewport: (f32, f32), images: &
         .filter(|b| b.rect[2] > 0.0 && b.rect[3] > 0.0)
         .ok_or_else(|| CaptureError::NotDrawn(id.into()))?;
     let scale = (1_200.0 / laid.rect[2].max(laid.rect[3])).min(1.0);
-    let single = Layout { boxes: vec![laid], by_node: HashMap::new(), size: layout.size };
+    let single = Layout { boxes: vec![laid], by_node: Rc::default(), size: layout.size };
     let device = gpu()?;
     let pixels = surface_stills(&device, doc, &styled, &single, scale)
-        .0.remove(id).ok_or_else(|| CaptureError::NotDrawn(id.into()))?;
+        .nodes.remove(id).ok_or_else(|| CaptureError::NotDrawn(id.into()))?;
     let (width, height) = pixels.size();
     let format = ImageFormat::Png;
     encode(&pixels.rgba(), width, height, format).map(|bytes| Captured { bytes, width, height, format })
 }
 
 /// Capture an explicit page crop with optional review markup.
-pub fn capture_region(doc: Rc<Document>, page: &PageId, region: [f32; 4], markup: &[Markup], images: &crate::Images) -> Result<Captured, CaptureError> {
+pub fn capture_region(doc: Arc<Document>, page: &PageId, region: [f32; 4], markup: &[Markup], images: &crate::Images) -> Result<Captured, CaptureError> {
     if region.iter().any(|v| !v.is_finite()) || region[2] <= 0.0 || region[3] <= 0.0 {
         return Err(CaptureError::NotDrawn("review crop".into()));
     }
@@ -273,22 +283,68 @@ fn draw(mut scene: Scene, ratio: f32, format: ImageFormat) -> Result<Captured, C
     let gpu = gpu()?;
     scene.shaders = surface_stills(&gpu, &scene.doc, &scene.styled, &scene.layout, ratio.max(2.0));
     let mut rt = Runtime::new(scene, view, (w, h), rune::Env::new(false, ratio));
-    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let target = Offscreen::new(&gpu.device, pw, ph);
-    rt.frame(0.0);
-    draw_scene(&gpu, &target, &mut renderer, &mut rt);
-    let rgba = target.read(&gpu.device);
+    // A large readback can be hundreds of MiB. Finish encoding it before
+    // allocating another large one, even when many agents export at once.
+    static LARGE: Mutex<()> = Mutex::new(());
+    let _large = (pw * ph > 2_000_000).then(|| LARGE.lock().unwrap_or_else(|e| e.into_inner()));
+    let rgba = draw_pixels(&gpu, pw, ph, &mut rt);
     encode(&rgba, pw, ph, format).map(|bytes| Captured { bytes, width: pw, height: ph, format })
 }
 
-fn draw_scene(gpu: &Gpu, target: &Offscreen, renderer: &mut Renderer, rt: &mut Runtime<Scene>) {
-    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, target, rt);
+// Bound the combined targets, staging buffers and renderers while allowing
+// independent small screenshots to keep the GPU busy during readback.
+struct DrawSlots(u32);
+
+const SLOTS: u32 = 3;
+static IN_USE: Mutex<u32> = Mutex::new(0);
+static FREED: Condvar = Condvar::new();
+
+impl DrawSlots {
+    fn acquire(width: u32, height: u32) -> Self {
+        // Only the request at the front waits on the condition. A stream of
+        // small screenshots cannot keep overtaking a waiting large export.
+        static ADMIT: Mutex<()> = Mutex::new(());
+        let _admit = ADMIT.lock().unwrap_or_else(|e| e.into_inner());
+        let slots = width.saturating_mul(height).div_ceil(1_000_000).clamp(1, SLOTS);
+        let used = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut used = FREED.wait_while(used, |n| *n + slots > SLOTS).unwrap_or_else(|e| e.into_inner());
+        *used += slots;
+        Self(slots)
+    }
+}
+
+impl Drop for DrawSlots {
+    fn drop(&mut self) {
+        *IN_USE.lock().unwrap_or_else(|e| e.into_inner()) -= self.0;
+        FREED.notify_one();
+    }
+}
+
+fn draw_pixels(gpu: &Gpu, width: u32, height: u32, rt: &mut Runtime<Scene>) -> Vec<u8> {
+    // Resolve images and build the frame before reserving GPU capacity.
+    rt.frame(0.0);
+    let _draw = DrawSlots::acquire(width, height);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, width, height);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, rt);
+    target.read(&gpu.device)
 }
 
 /// A drawn thumbnail as PNG bytes, to keep between launches.
 pub fn encode_png(pixels: &rune::Pixels) -> Result<Vec<u8>, CaptureError> {
     let (w, h, rgba) = pixels.to_rgba().ok_or_else(|| CaptureError::Encode("the image holds no pixels".into()))?;
-    encode(&rgba, w, h, ImageFormat::Png)
+    // Persisted thumbnails favor compact files over one-off encoding speed.
+    png_bytes(&rgba, w, h, image::codecs::png::FilterType::Adaptive)
+}
+
+fn png_bytes(rgba: &[u8], w: u32, h: u32, filter: image::codecs::png::FilterType) -> Result<Vec<u8>, CaptureError> {
+    use image::ImageEncoder;
+    use image::codecs::png::{CompressionType, PngEncoder};
+    let mut out = Vec::new();
+    PngEncoder::new_with_quality(&mut out, CompressionType::Fast, filter)
+        .write_image(rgba, w, h, image::ExtendedColorType::Rgba8)
+        .map_err(|e| CaptureError::Encode(e.to_string()))?;
+    Ok(out)
 }
 
 /// PNG bytes from [`encode_png`] as pixels again.
@@ -302,7 +358,9 @@ pub(crate) fn encode(rgba: &[u8], w: u32, h: u32, format: ImageFormat) -> Result
     let mut out = Vec::new();
     let err = |e: image::ImageError| CaptureError::Encode(e.to_string());
     match format {
-        ImageFormat::Png => image::codecs::png::PngEncoder::new(&mut out).write_image(rgba, w, h, image::ExtendedColorType::Rgba8).map_err(err)?,
+        // A fixed Paeth predictor avoids trying every filter for every scanline
+        // of a live screenshot. It changes compression only, including for alpha.
+        ImageFormat::Png => return png_bytes(rgba, w, h, image::codecs::png::FilterType::Paeth),
         ImageFormat::Jpeg => {
             // JPG has no alpha: flatten over white, as a browser export does.
             let rgb: Vec<u8> = rgba

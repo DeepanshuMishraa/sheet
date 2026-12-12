@@ -1,6 +1,6 @@
 //! Canvas review gestures, anchored threads and the proposed-fix preview.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use rune::{Color, Drag, El, Phase, ScrollSpec, TextEdit, Tx, col, el, row, text_input};
 use sheet_db::{
@@ -524,7 +524,7 @@ impl Editor {
         let images = self.images.preview();
         let capture = |doc, crop: ReviewCrop| {
             let cap = sheet_render::capture::capture_region(
-                Rc::new(doc),
+                Arc::new(doc),
                 &crop.page,
                 crop.rect,
                 &[],

@@ -888,7 +888,7 @@ mod tests {
             .id()
             .to_owned();
         let captured = capture(
-            std::rc::Rc::new(document),
+            std::sync::Arc::new(document),
             &CaptureOptions {
                 root: Some(&frame),
                 width: 320.0,

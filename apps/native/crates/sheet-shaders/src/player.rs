@@ -3,6 +3,7 @@
 //! view draws from. Setting pixels wakes the window, so the view never polls.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,12 +13,55 @@ use rune::render::Gpu;
 use crate::{Params, Renderer, Shader};
 
 const FRAME: Duration = Duration::from_millis(33);
+const RETRY: Duration = Duration::from_millis(250);
+
+/// Node IDs are authored strings and may include any gallery name or prefix.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum JobKey {
+    Node(String),
+    Gallery(&'static str),
+}
+
+/// Keep both lookups allocation-free while painting.
+#[derive(Default)]
+pub struct Frames {
+    pub nodes: HashMap<String, Pixels>,
+    pub gallery: HashMap<&'static str, Pixels>,
+}
+
+impl Frames {
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty() && self.gallery.is_empty()
+    }
+
+    fn for_slots(slots: &[Slot]) -> Self {
+        let tiles = slots
+            .iter()
+            .filter(|s| matches!(s.job.key, JobKey::Gallery(_)))
+            .count();
+        let mut frames = Frames {
+            nodes: HashMap::with_capacity(slots.len() - tiles),
+            gallery: HashMap::with_capacity(tiles),
+        };
+        for slot in slots {
+            match &slot.job.key {
+                JobKey::Node(id) => {
+                    frames.nodes.insert(id.clone(), slot.pixels.clone());
+                }
+                JobKey::Gallery(name) => {
+                    frames.gallery.insert(name, slot.pixels.clone());
+                }
+            }
+        }
+        frames
+    }
+}
 
 /// One shader box the view shows.
 #[derive(Clone, Debug)]
 pub struct Job {
     /// Stable per box (a node id, or a gallery slot).
-    pub key: String,
+    pub key: JobKey,
     pub shader: &'static Shader,
     pub params: Params,
     /// CSS px.
@@ -29,8 +73,11 @@ pub struct Job {
 }
 
 impl Job {
-    fn signature(&self) -> String {
-        format!("{}|{}|{:.1}x{:.1}@{:.2}", self.shader.name, self.params.to_json_string(), self.size.0, self.size.1, self.scale)
+    fn same_frame(&self, other: &Job) -> bool {
+        std::ptr::eq(self.shader, other.shader)
+            && self.params == other.params
+            && self.size == other.size
+            && self.scale == other.scale
     }
 
     fn animated(&self) -> bool {
@@ -38,28 +85,50 @@ impl Job {
     }
 }
 
+struct Slot {
+    job: Job,
+    pixels: Pixels,
+    animated: bool,
+    drawn: AtomicBool,
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(super) struct Probe {
+    pub attempts: usize,
+    pub renderer: std::sync::Weak<()>,
+    fail_next: bool,
+}
+
 #[derive(Default)]
 struct State {
-    jobs: Vec<(Job, Pixels)>,
-    generation: u64,
+    #[cfg(test)]
+    probe: Probe,
+    jobs: Arc<[Slot]>,
+    running: bool,
     stopped: bool,
+    window_visible: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    check_window: bool,
+    live_hidden: bool,
 }
 
-/// A handle to the player thread; clones share it. The thread ends with the last handle.
+type Shared = Arc<(Mutex<State>, Condvar)>;
+
+/// Allocate a device and a thread only while a screen has shader jobs.
 #[derive(Clone)]
-pub struct Player {
-    shared: Arc<(Mutex<State>, Condvar)>,
-    _owner: Arc<Owner>,
-}
+pub struct Player(Arc<Owner>);
 
-struct Owner(Arc<(Mutex<State>, Condvar)>);
+#[derive(Default)]
+struct Owner {
+    shared: Shared,
+}
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        if let Ok(mut s) = self.0.0.lock() {
-            s.stopped = true;
+        if let Ok(mut state) = self.shared.0.lock() {
+            state.stopped = true;
         }
-        self.0.1.notify_all();
+        self.shared.1.notify_one();
     }
 }
 
@@ -71,80 +140,267 @@ impl Default for Player {
 
 impl Player {
     pub fn spawn() -> Player {
-        let shared = Arc::new((Mutex::new(State::default()), Condvar::new()));
-        let thread_shared = shared.clone();
-        let _ = std::thread::Builder::new().name("sheet-shaders".into()).spawn(move || run(thread_shared));
-        Player { shared: shared.clone(), _owner: Arc::new(Owner(shared)) }
+        Player(Arc::default())
     }
 
-    /// Replaces what the view shows; returns each job's pixels by key. A box that keeps its
-    /// key keeps its pixels, so its last frame stays up until the next one is drawn.
-    pub fn set_jobs(&self, jobs: Vec<Job>) -> HashMap<String, Pixels> {
-        let (lock, cvar) = &*self.shared;
-        let Ok(mut state) = lock.lock() else { return HashMap::new() };
-        let mut old: HashMap<String, Pixels> = state.jobs.drain(..).map(|(j, p)| (j.key.clone(), p)).collect();
-        let mut out = HashMap::new();
-        for job in jobs {
-            let px = old.remove(&job.key).unwrap_or_default();
-            out.insert(job.key.clone(), px.clone());
-            state.jobs.push((job, px));
+    /// The desktop renderer can stop polling when minimized, but this player
+    /// owns an independent device. Check visibility from its worker as well.
+    pub fn observe_window(&self, visible: impl Fn() -> bool + Send + Sync + 'static) {
+        if let Ok(mut state) = self.0.shared.0.lock() {
+            state.window_visible = Some(Arc::new(visible));
+            state.check_window = true;
         }
-        state.generation += 1;
-        cvar.notify_all();
+        self.0.shared.1.notify_one();
+    }
+
+    /// Rune reports compositor occlusion even when the native window has no
+    /// minimized flag (notably on Wayland). Only a restore can clear this signal.
+    pub fn set_live_visibility(&self, visible: bool) {
+        if let Ok(mut state) = self.0.shared.0.lock() {
+            state.live_hidden = !visible;
+            state.check_window = true;
+        }
+        self.0.shared.1.notify_one();
+    }
+
+    /// A focus change is a hint to check immediately. An unfocused window
+    /// can still be visible and should continue playing.
+    pub fn refresh_visibility(&self) {
+        if let Ok(mut state) = self.0.shared.0.lock() {
+            state.check_window = true;
+        }
+        self.0.shared.1.notify_one();
+    }
+
+    /// Preserve pixel handles across plan changes. A still image need only be
+    /// rendered again when an input changed or the last draw never finished.
+    pub fn set_jobs(&self, jobs: Vec<Job>) -> Frames {
+        let shared = &self.0.shared;
+        let (lock, cvar) = &**shared;
+        let Ok(mut state) = lock.lock() else {
+            return Frames::default();
+        };
+        if jobs.is_empty() && state.jobs.is_empty() {
+            return Frames::default();
+        }
+        // A document edit can replace a layout without touching any shaders.
+        // Keep the worker drawing its current frame across such edits.
+        if state.running
+            && jobs.len() == state.jobs.len()
+            && jobs.iter().zip(&*state.jobs).all(|(job, slot)| {
+                job.key == slot.job.key && job.still == slot.job.still && job.same_frame(&slot.job)
+            })
+        {
+            return Frames::for_slots(&state.jobs);
+        }
+        let old: HashMap<_, _> = state
+            .jobs
+            .iter()
+            .map(|slot| (&slot.job.key, slot))
+            .collect();
+        let next: Arc<[Slot]> = jobs
+            .into_iter()
+            .map(|job| {
+                let prior = old.get(&job.key);
+                let pixels = prior.map(|s| s.pixels.clone()).unwrap_or_default();
+                let ready = prior
+                    .is_some_and(|s| s.drawn.load(Ordering::Acquire) && s.job.same_frame(&job));
+                Slot {
+                    animated: job.animated(),
+                    job,
+                    pixels,
+                    drawn: AtomicBool::new(ready),
+                }
+            })
+            .collect();
+        let out = Frames::for_slots(&next);
+        let previous = std::mem::replace(&mut state.jobs, next);
+        if !state.running && needs_frame(&state.jobs) {
+            let worker = shared.clone();
+            match std::thread::Builder::new()
+                .name("sheet-shaders".into())
+                .spawn(move || run(worker))
+            {
+                Ok(_) => state.running = true,
+                Err(e) => eprintln!("[sheet] could not start the shader player: {e}"),
+            }
+        }
+        drop(state);
+        cvar.notify_one();
+        drop(previous);
         out
+    }
+
+    #[cfg(test)]
+    pub(super) fn probe(&self) -> (bool, Probe) {
+        let state = self.0.shared.0.lock().expect("player state");
+        (state.running, state.probe.clone())
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_next_gpu_start(&self) {
+        self.0
+            .shared
+            .0
+            .lock()
+            .expect("player state")
+            .probe
+            .fail_next = true;
     }
 }
 
-fn run(shared: Arc<(Mutex<State>, Condvar)>) {
-    let gpu = match Gpu::try_new(Gpu::instance(), None) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("[sheet] shaders draw empty: no GPU for them ({e})");
+fn needs_frame(jobs: &[Slot]) -> bool {
+    jobs.iter()
+        .any(|slot| slot.animated || !slot.drawn.load(Ordering::Acquire))
+}
+
+fn create_renderer(_shared: &Shared) -> Result<Renderer, String> {
+    #[cfg(test)]
+    {
+        let mut state = _shared.0.lock().expect("player state");
+        state.probe.attempts += 1;
+        if std::mem::take(&mut state.probe.fail_next) {
+            return Err("simulated device loss".into());
+        }
+    }
+    let renderer = Renderer::new(&Gpu::try_new(Gpu::instance(), None)?);
+    #[cfg(test)]
+    {
+        _shared.0.lock().expect("player state").probe.renderer = Arc::downgrade(&renderer.lifetime);
+    }
+    Ok(renderer)
+}
+
+fn run(shared: Shared) {
+    let (lock, cvar) = &*shared;
+    let start = Instant::now();
+    let mut check_at = start;
+    let mut renderer = None;
+    let mut retry = RETRY;
+    let Ok(mut state) = lock.lock() else { return };
+    loop {
+        if state.stopped
+            || state.jobs.is_empty()
+            || (renderer.is_none() && !needs_frame(&state.jobs))
+        {
+            state.running = false;
             return;
         }
-    };
-    let mut renderer = Renderer::new(&gpu);
-    let start = Instant::now();
-    let mut drawn: HashMap<String, String> = HashMap::new();
-    let mut seen = u64::MAX;
-    loop {
-        let (jobs, generation) = {
-            let (lock, cvar) = &*shared;
-            let Ok(mut state) = lock.lock() else { return };
-            // Sleep until there is something to draw: a change, or a moving shader's next frame.
-            let moving = state.jobs.iter().any(|(j, _)| j.animated());
-            if !moving && state.generation == seen && !state.stopped {
-                state = match cvar.wait_timeout(state, Duration::from_millis(500)) {
-                    Ok((s, _)) => s,
-                    Err(_) => return,
-                };
-            }
-            if state.stopped {
-                return;
-            }
-            (state.jobs.clone(), state.generation)
+        // X11 can need a server round trip. Keep it off the UI thread and
+        // outside the jobs lock, and don't ask on every draw.
+        let visibility = if state.check_window || Instant::now() >= check_at {
+            state.check_window = false;
+            check_at = Instant::now() + Duration::from_millis(150);
+            state.window_visible.clone()
+        } else {
+            None
         };
-        if generation != seen {
-            seen = generation;
-            drawn.retain(|k, _| jobs.iter().any(|(j, _)| &j.key == k));
+        let live_hidden = state.live_hidden;
+        let jobs = state.jobs.clone();
+        drop(state);
+
+        if live_hidden || visibility.is_some_and(|visible| !visible()) {
+            // Retain the pixels, release the device and textures outside the
+            // lock. A native-only minimize can restore without a focus event.
+            renderer = None;
+            retry = RETRY;
+            drop(jobs);
+            let Ok(current) = lock.lock() else { return };
+            state = if live_hidden {
+                let Ok(s) = cvar.wait_while(current, |s| {
+                    !s.stopped && !s.jobs.is_empty() && s.live_hidden
+                }) else {
+                    return;
+                };
+                s
+            } else {
+                let Ok((s, _)) = cvar.wait_timeout_while(current, Duration::from_secs(1), |s| {
+                    !s.stopped && !s.jobs.is_empty() && !s.check_window
+                }) else {
+                    return;
+                };
+                s
+            };
+            check_at = Instant::now();
+            continue;
         }
+        let renderer = match renderer {
+            Some(ref mut renderer) => renderer,
+            None => match create_renderer(&shared) {
+                Ok(device) => {
+                    retry = RETRY;
+                    renderer.insert(device)
+                }
+                Err(e) => {
+                    if retry == RETRY {
+                        eprintln!("[sheet] shader GPU unavailable, retrying: {e}");
+                    }
+                    drop(jobs);
+                    let Ok(current) = lock.lock() else { return };
+                    let Ok((s, _)) = cvar.wait_timeout_while(current, retry, |s| {
+                        !s.stopped && !s.live_hidden && !s.check_window && needs_frame(&s.jobs)
+                    }) else {
+                        return;
+                    };
+                    state = s;
+                    check_at = Instant::now();
+                    retry = (retry * 2).min(Duration::from_secs(4));
+                    continue;
+                }
+            },
+        };
         let frame_start = Instant::now();
-        let t = start.elapsed().as_secs_f32();
-        for (job, px) in &jobs {
-            let sig = job.signature();
-            let animated = job.animated();
-            if !animated && drawn.get(&job.key) == Some(&sig) {
+        let t = start.elapsed().as_secs_f32() + crate::STILL_SECONDS;
+        let mut moving = false;
+        for slot in &*jobs {
+            moving |= slot.animated;
+            if !slot.animated && slot.drawn.load(Ordering::Acquire) {
                 continue;
             }
-            let at = if animated { t + crate::STILL_SECONDS } else { crate::STILL_SECONDS };
-            match renderer.render(job.shader, &job.params, job.size, job.scale, at) {
-                Ok(f) => px.set(f.width, f.height, f.rgba),
+            let job = &slot.job;
+            let at = if slot.animated {
+                t
+            } else {
+                crate::STILL_SECONDS
+            };
+            let rendered = renderer.render(job.shader, &job.params, job.size, job.scale, at);
+            // A new plan can arrive during a draw. Don't spend the remainder
+            // of this frame rendering a gallery the user already closed.
+            let Ok(current) = lock.lock() else { return };
+            if current.stopped || current.live_hidden || !Arc::ptr_eq(&current.jobs, &jobs) {
+                break;
+            }
+            drop(current);
+            match rendered {
+                Ok(f) => {
+                    slot.pixels.set(f.width, f.height, f.rgba);
+                    slot.drawn.store(true, Ordering::Release);
+                }
                 Err(e) => eprintln!("[sheet] {e}"),
             }
-            drawn.insert(job.key.clone(), sig);
         }
-        if let Some(rest) = FRAME.checked_sub(frame_start.elapsed()) {
-            std::thread::sleep(rest);
-        }
+        let Ok(current) = lock.lock() else { return };
+        let unchanged =
+            |s: &mut State| !s.stopped && !s.check_window && Arc::ptr_eq(&s.jobs, &jobs);
+        state = if moving {
+            let rest = FRAME.saturating_sub(frame_start.elapsed());
+            let Ok((s, _)) = cvar.wait_timeout_while(current, rest, unchanged) else {
+                return;
+            };
+            s
+        } else {
+            // Let a short burst of edits share a device, then release it.
+            // The already drawn pixels live with the slots.
+            let Ok((mut s, timeout)) =
+                cvar.wait_timeout_while(current, Duration::from_secs(2), unchanged)
+            else {
+                return;
+            };
+            if timeout.timed_out() && unchanged(&mut s) {
+                s.running = false;
+                return;
+            }
+            s
+        };
     }
 }

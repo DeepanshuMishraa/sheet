@@ -237,7 +237,12 @@ fn remove_subtree(doc: &mut Document, root: &str, inverse: &mut Vec<Operation>, 
 impl Document {
     /// Applies `tx` to a copy of this document. Either every operation lands or none does.
     pub fn apply(&self, tx: &Transaction) -> Result<TransactionResult, ApplyError> {
-        let mut doc = self.clone();
+        self.clone().apply_owned(tx)
+    }
+
+    /// Consume a private working copy. An error drops the partial result as usual.
+    pub fn apply_owned(self, tx: &Transaction) -> Result<TransactionResult, ApplyError> {
+        let mut doc = self;
         let mut inverse: Vec<Operation> = Vec::new();
         let mut changed = HashSet::new();
         // Undo rebuilds deleted instance subtrees with inserts under bound parents; only the
@@ -319,10 +324,10 @@ impl Document {
                     inverse.push(Operation::NodeDelete { id: node.id().into() });
                 }
                 Operation::NodePatch { id, patch } => {
-                    if doc.bound_index().contains_key(id) {
+                    if doc.is_bound(id) {
                         return Err(ApplyError::BoundToComponent { id: id.clone() });
                     }
-                    let current = doc.nodes.get_mut(id).ok_or_else(|| ApplyError::MissingNode { id: id.clone(), op: "node.patch" })?;
+                    let current = doc.nodes.content_mut(id).ok_or_else(|| ApplyError::MissingNode { id: id.clone(), op: "node.patch" })?;
                     match (current, patch) {
                         (Node::Text(t), NodePatch::Text { text }) => {
                             let prev = std::mem::replace(&mut t.text, text.clone());
@@ -348,7 +353,7 @@ impl Document {
                 | Operation::InteractionAdd { id, .. }
                 | Operation::InteractionUpdate { id, .. }
                 | Operation::InteractionRemove { id, .. } => {
-                    if doc.bound_index().contains_key(id) {
+                    if doc.is_bound(id) {
                         return Err(ApplyError::BoundToComponent { id: id.clone() });
                     }
                     let failure = |reason| ApplyError::Interaction { reason };
@@ -389,7 +394,7 @@ impl Document {
                             }
                         }
                     }
-                    let node = doc.nodes.get_mut(id).ok_or_else(|| ApplyError::MissingNode { id: id.clone(), op: "interaction" })?;
+                    let node = doc.nodes.content_mut(id).ok_or_else(|| ApplyError::MissingNode { id: id.clone(), op: "interaction" })?;
                     let Node::Element(element) = node else {
                         return Err(ApplyError::PatchKindMismatch { id: id.clone() });
                     };
@@ -473,7 +478,7 @@ impl Document {
                     inverse.push(Operation::NodeMove { id: id.clone(), parent_id: prev_parent, order: prev_order });
                 }
                 Operation::NodeDelete { id } => {
-                    if doc.bound_index().contains_key(id) {
+                    if doc.is_bound(id) {
                         return Err(ApplyError::BoundToComponent { id: id.clone() });
                     }
                     if !doc.nodes.contains_key(id) {
@@ -888,7 +893,19 @@ fn fill_slot(doc: &mut Document, component: &Component, inst: &str, name: &str, 
 
 /// Roots are the parentless nodes outside every component template.
 fn sync_roots(doc: &mut Document) {
-    let templates = doc.template_members();
+    // Only parentless nodes can be roots, so there is no need to walk the
+    // ancestors of every layer to identify members of a component template.
+    let templates: HashSet<&str> = doc.components.values().flat_map(|c| c.template_root_ids.iter().map(String::as_str)).collect();
+    // Patches preserve identity, parents and order. If the UI or another
+    // reader already indexed the tree, reuse its parentless nodes too.
+    if let Some(roots) = doc.nodes.indexed_roots() {
+        if templates.is_empty() {
+            doc.roots.clone_from(roots);
+        } else {
+            doc.roots = roots.iter().filter(|id| !templates.contains(id.as_str())).cloned().collect();
+        }
+        return;
+    }
     let mut roots: Vec<(f64, NodeId)> = doc
         .nodes
         .values()

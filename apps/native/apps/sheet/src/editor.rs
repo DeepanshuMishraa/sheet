@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use rune::{Live, TextEdit};
 use crate::motion::Motion;
@@ -60,14 +61,14 @@ pub enum Gesture {
     /// `start` is the box in page points at the press, `origin` its authored left/top when it
     /// is free-positioned, `base` the document the preview is drawn from, and `content_box`
     /// whether its width and height exclude padding and borders at the press.
-    Resizing { id: NodeId, handle: [i8; 2], start: [f32; 4], origin: Option<(f32, f32)>, content_box: bool, base: Rc<Document>, styles: BTreeMap<String, Option<String>> },
+    Resizing { id: NodeId, handle: [i8; 2], start: [f32; 4], origin: Option<(f32, f32)>, content_box: bool, base: Arc<Document>, styles: BTreeMap<String, Option<String>> },
     /// Drawing a rectangle from `start` to `now`, both in page points.
     Drawing { start: [f32; 2], now: [f32; 2] },
     /// A pen press that placed a point; dragging pulls out its handle.
     Pen,
     /// A control (a slider) restyling `id` live from `base`; release saves `styles` once.
-    Styling { id: NodeId, base: Rc<Document>, operations: Vec<Operation> },
-    Variable { name: String, base: Rc<Document>, value: String },
+    Styling { id: NodeId, base: Arc<Document>, operations: Vec<Operation> },
+    Variable { name: String, base: Arc<Document>, value: String },
 }
 
 /// A flow layer's landing place: its new parent and order, and the drop line (page points).
@@ -132,7 +133,7 @@ pub struct PropField {
 
 pub struct Editor {
     pub design: DesignSummary,
-    pub doc: Rc<Document>,
+    pub doc: Arc<Document>,
     pub page: PageId,
     pub styled: Rc<StyledTree>,
     pub layout: Rc<Layout>,
@@ -152,6 +153,8 @@ pub struct Editor {
     pub drag_live: Live<[f32; 2]>,
     pub drag_screen: Live<[f32; 2]>,
     pub viewport: [f32; 4],
+    /// Page-space edges covered by the retained canvas, or None if it includes every root.
+    pub paint_bounds: std::cell::Cell<Option<[f32; 4]>>,
     pub fitted: bool,
     pub collapsed: HashSet<NodeId>,
     pub fields: Vec<PropField>,
@@ -160,7 +163,7 @@ pub struct Editor {
     pub name_edit: Option<TextEdit>,
     pub status: Option<String>,
     /// Agents working in this design now, from the server's presence.
-    pub agents: Vec<sheet_server::Activity>,
+    pub agents: Vec<sheet_server::presence::Badge>,
     /// The branch being edited, or `None` for Main.
     pub branch: Option<Draft>,
     /// Open branches of this design (active or proposed).
@@ -181,11 +184,11 @@ pub struct Editor {
     /// The last committed layout and the document it was made from. A commit splices one
     /// frame into it only while it is still the layout shown (or the gesture's base), diffing
     /// against that document; a preview's layout never becomes a splice base.
-    laid: Option<(Rc<Document>, Rc<Layout>)>,
+    laid: Option<(Arc<Document>, Rc<Layout>)>,
     /// A frame painted while an image it shows was loading: its arrival repaints the canvas.
     pub paint_awaits: std::cell::Cell<bool>,
     /// The page and component lists of the document they were read from; see [`Editor::lists`].
-    lists: std::cell::RefCell<Option<(std::rc::Weak<Document>, Rc<Lists>)>>,
+    lists: std::cell::RefCell<Option<(std::sync::Weak<Document>, Rc<Lists>)>>,
     pub assets: Vec<AssetItem>,
     /// Lists every design's uploads instead of this design's (Settings → Shared assets).
     pub global_assets: bool,
@@ -209,9 +212,10 @@ pub struct Editor {
     pub export_tailwind: bool,
     /// Text being edited in place on the canvas.
     pub canvas_text: Option<CanvasText>,
+    parked: bool,
     /// What the shader player was last told (layout version, gallery open, each box's scale and
     /// stillness); `sync_shaders` skips repeats. `None` makes the next call send it again.
-    pub shader_plan: Option<(u64, bool, Vec<(f32, bool)>)>,
+    shader_plan: Option<(u64, bool, Vec<(f32, bool)>)>,
     /// Bumped on every full layout; the canvas memoizes each top-level frame on it. Starts at
     /// a value no other editor used, so a reopened design never matches an old memo.
     pub canvas_gen: u64,
@@ -240,7 +244,7 @@ pub struct Editor {
     pub rows_gen: u64,
     /// The document's parent→children index and the layers panel's rows, rebuilt when the
     /// document, page or folding changes rather than on every frame.
-    pub index: Rc<sheet_model::Index>,
+    pub index: Arc<sheet_model::Index>,
     pub rows: Rc<Vec<(NodeId, usize)>>,
     /// Nodes that belong to a component instance (roots and bound clones), drawn in the
     /// component colour in the layers panel and on the canvas. Rebuilt with `rows`.
@@ -300,7 +304,7 @@ pub struct Editor {
     /// The selection's motion playing on the canvas, previewed each frame and never saved.
     pub playing: Option<crate::playback::Playback>,
     pub(crate) prototype: Option<Box<crate::prototype::Prototype>>,
-    pub(crate) motion_frame: Option<(Rc<Document>, Rc<StyledTree>, Rc<Layout>)>,
+    pub(crate) motion_frame: Option<(Arc<Document>, Rc<StyledTree>, Rc<Layout>)>,
     motion_sample: Option<BTreeMap<String, Option<String>>>,
     pub(crate) motion_root: Option<NodeId>,
     pub(crate) motion_gen: u64,
@@ -670,9 +674,9 @@ fn changed_frame(old: &Document, new: &Document, page: &PageId, layout: &Layout)
             }
         }
     };
-    for (id, node) in &new.nodes {
+    for (id, node) in new.nodes.iter() {
         match old.nodes.get(id) {
-            Some(before) if before == node => {}
+            Some(before) if std::ptr::eq(before, node) || before == node => {}
             Some(_) => {
                 note(top_of(old, id))?;
                 note(top_of(new, id))?;
@@ -680,8 +684,10 @@ fn changed_frame(old: &Document, new: &Document, page: &PageId, layout: &Layout)
             None => note(top_of(new, id))?,
         }
     }
-    for id in old.nodes.keys().filter(|id| !new.nodes.contains_key(*id)) {
-        note(top_of(old, id))?;
+    if !Arc::ptr_eq(&old.index(), &new.index()) {
+        for id in old.nodes.keys().filter(|id| !new.nodes.contains_key(*id)) {
+            note(top_of(old, id))?;
+        }
     }
     // A frame without an inset on each axis takes its static position from the siblings
     // before it, which a layout of the frame alone doesn't have.
@@ -703,13 +709,14 @@ pub(crate) fn fmt_px(v: f32) -> String {
 }
 
 impl Editor {
-    pub fn open(design: DesignSummary, doc: Document, player: sheet_shaders::Player, images: sheet_render::Images) -> Editor {
+    pub fn open(design: DesignSummary, doc: impl Into<Arc<Document>>, player: sheet_shaders::Player, images: sheet_render::Images) -> Editor {
+        let doc = doc.into();
         let page = None;
         // Read before laying out: an image finishing during layout still counts as news.
         let images_seen = images.generation();
         let ((styled, layout), layout_awaits) = sheet_render::Images::awaiting(|| lay_out(&doc, &page, &images));
         let stage_edit = TextEdit::new(doc.stage_color(&page).unwrap_or(""));
-        let (doc, layout) = (Rc::new(doc), Rc::new(layout));
+        let layout = Rc::new(layout);
         let mut ed = Editor {
             design,
             laid: Some((doc.clone(), layout.clone())),
@@ -731,6 +738,7 @@ impl Editor {
             drag_live: Live::new([0.0, 0.0]),
             drag_screen: Live::new([0.0, 0.0]),
             viewport: [0.0, 0.0, 0.0, 0.0],
+            paint_bounds: std::cell::Cell::new(None),
             fitted: false,
             collapsed: HashSet::new(),
             fields: Vec::new(),
@@ -769,6 +777,7 @@ impl Editor {
             export_selection: false,
             export_tailwind: false,
             canvas_text: None,
+            parked: false,
             shader_plan: None,
             canvas_gen: next_canvas_epoch(),
             frame_gens: HashMap::new(),
@@ -783,7 +792,7 @@ impl Editor {
             stage_alpha_edit: TextEdit::new("100"),
             quick: Vec::new(),
             rows_gen: 0,
-            index: Rc::new(sheet_model::Index::default()),
+            index: Arc::default(),
             rows: Rc::new(Vec::new()),
             in_instance: Rc::new(Default::default()),
             instance_roots: Rc::new(Default::default()),
@@ -843,20 +852,16 @@ impl Editor {
     pub fn sync_shaders(&mut self) {
         /// Device pixels the moving shaders may draw per frame, together.
         const MOVING_BUDGET: f32 = 2.5e6;
+        if self.parked { return; }
         let zoom_scale = (2.0 * self.zoom).log2().ceil().exp2().clamp(0.25, 2.0);
-        let [_, _, vw, vh] = self.viewport;
-        let view = (vw > 0.0 && vh > 0.0).then(|| {
-            let [x0, y0] = self.to_page([0.0, 0.0]);
-            let [x1, y1] = self.to_page([vw, vh]);
-            // A quarter screen of margin, so a box starts moving before it scrolls in.
-            let (mx, my) = ((x1 - x0) * 0.25, (y1 - y0) * 0.25);
-            [x0 - mx, y0 - my, x1 + mx, y1 + my]
-        });
+        let view = self.padded_view();
         // The shader boxes change only with the layout; the camera moves far more often.
         if self.shader_boxes.0 != self.version {
             let mut boxes = Vec::new();
             for b in self.layout.boxes.iter().filter(|b| !b.anonymous) {
-                let Some(id) = self.styled.nodes[b.styled].node_id() else { continue };
+                let node = &self.styled.nodes[b.styled];
+                if !node.attributes.contains_key(sheet_shaders::NAME_ATTRIBUTE) { continue; }
+                let Some(id) = node.node_id() else { continue };
                 if let Some((shader, params)) = sheet_shaders::info(self.doc.nodes.get(id)) {
                     boxes.push((id.to_owned(), b.rect, shader, params));
                 }
@@ -866,30 +871,39 @@ impl Editor {
         let on_screen = |[x, y, w, h]: [f32; 4]| {
             view.is_none_or(|[x0, y0, x1, y1]| x + w >= x0 && x <= x1 && y + h >= y0 && y <= y1)
         };
-        let mut jobs = Vec::new();
-        for (id, [x, y, w, h], shader, params) in &self.shader_boxes.1 {
-            jobs.push(sheet_shaders::Job { key: id.clone(), shader, params: params.clone(), size: (*w, *h), scale: zoom_scale, still: !on_screen([*x, *y, *w, *h]) });
-        }
-        let moving: f32 = jobs.iter().filter(|j| !j.still).map(|j| j.size.0 * j.size.1 * j.scale * j.scale).sum();
-        if moving > MOVING_BUDGET {
+        let boxes = &self.shader_boxes.1;
+        let gallery = self.left == LeftTab::Shaders;
+        let moving: f32 = boxes.iter().filter(|(_, rect, ..)| on_screen(*rect))
+            .map(|(_, [_, _, w, h], ..)| w * h * zoom_scale * zoom_scale).sum();
+        let active_scale = if moving > MOVING_BUDGET {
             // Snap the shared factor to eighths so small layout changes don't redraw everything.
             let factor = ((MOVING_BUDGET / moving).sqrt() * 8.0).floor().max(1.0) / 8.0;
-            for j in jobs.iter_mut().filter(|j| !j.still) {
-                j.scale = (j.scale * factor).max(0.25);
-            }
-        }
-        if self.left == LeftTab::Shaders {
-            for shader in sheet_shaders::all() {
-                jobs.push(sheet_shaders::Job { key: format!("gallery/{}", shader.name), shader, params: shader.defaults(), size: GALLERY_TILE, scale: 2.0, still: false });
-            }
-        }
-        // Keys, sizes and params follow the layout version; the camera only moves scale and still.
-        let plan = (self.version, self.left == LeftTab::Shaders, jobs.iter().map(|j| (j.scale, j.still)).collect());
-        if self.shader_plan.as_ref() == Some(&plan) {
+            (zoom_scale * factor).max(0.25)
+        } else {
+            zoom_scale
+        };
+        // Offscreen frames only serve as a placeholder until the camera reaches them.
+        let quality = |rect| if on_screen(rect) { (active_scale, false) } else { (0.25, true) };
+        // Keys, sizes and params follow the layout version. Camera moves usually keep
+        // this plan, including gallery defaults, entirely unchanged.
+        if let Some((version, show_gallery, plan)) = &self.shader_plan
+            && *version == self.version && *show_gallery == gallery
+            && plan.iter().copied().eq(boxes.iter().map(|(_, rect, ..)| quality(*rect)))
+        {
             return;
         }
-        self.shader_plan = Some(plan);
-        self.shader_frames = sheet_render::Frames(self.player.set_jobs(jobs));
+        let plan: Vec<_> = boxes.iter().map(|(_, rect, ..)| quality(*rect)).collect();
+        let mut jobs = Vec::with_capacity(boxes.len() + if gallery { sheet_shaders::all().len() } else { 0 });
+        for ((id, [_, _, w, h], shader, params), &(scale, still)) in boxes.iter().zip(&plan) {
+            jobs.push(sheet_shaders::Job { key: sheet_shaders::JobKey::Node(id.clone()), shader, params: params.clone(), size: (*w, *h), scale, still });
+        }
+        if gallery {
+            for shader in sheet_shaders::all() {
+                jobs.push(sheet_shaders::Job { key: sheet_shaders::JobKey::Gallery(&shader.name), shader, params: shader.defaults(), size: GALLERY_TILE, scale: 2.0, still: false });
+            }
+        }
+        self.shader_plan = Some((self.version, gallery, plan));
+        self.shader_frames = self.player.set_jobs(jobs);
     }
 
     pub fn set_left(&mut self, tab: LeftTab) {
@@ -923,7 +937,7 @@ impl Editor {
     /// Whether the document differs from the last commit. Unknown (no head read) counts as
     /// changed, so Commit is never wrongly disabled.
     fn sync_dirty(&mut self) {
-        self.dirty = self.head.as_ref().is_none_or(|h| !h.diff(&self.doc).is_empty());
+        self.dirty = self.head.as_ref().is_none_or(|h| h.differs(&self.doc));
     }
 
     /// Commits the current document to what is open (Main or the branch) under the typed
@@ -984,7 +998,7 @@ impl Editor {
                     Some(b) => b.revision = revision,
                     None => self.design.revision = revision,
                 }
-                self.doc = Rc::new(doc);
+                self.doc = doc.into();
                 // The restore replaced the document wholesale; old inverses no longer apply.
                 self.undo.clear();
                 self.redo.clear();
@@ -1233,12 +1247,12 @@ impl Editor {
     pub fn lists(&self) -> Rc<Lists> {
         let mut cached = self.lists.borrow_mut();
         if let Some((doc, lists)) = cached.as_ref()
-            && std::ptr::eq(doc.as_ptr(), Rc::as_ptr(&self.doc))
+            && std::ptr::eq(doc.as_ptr(), Arc::as_ptr(&self.doc))
         {
             return lists.clone();
         }
         let lists = Rc::new(Lists { pages: self.doc.pages(), components: self.doc.components.keys().cloned().collect() });
-        *cached = Some((Rc::downgrade(&self.doc), lists.clone()));
+        *cached = Some((Arc::downgrade(&self.doc), lists.clone()));
         lists
     }
 
@@ -1274,7 +1288,7 @@ impl Editor {
         self.laid = Some((self.doc.clone(), self.layout.clone()));
         self.canvas_gen += 1;
         self.frame_gens.clear();
-        self.laid_out();
+        self.laid_out(false);
     }
 
     /// Lays out only the top-level frame that changed since the last committed layout, when
@@ -1298,12 +1312,15 @@ impl Editor {
         self.layout = Rc::new(layout);
         self.laid = Some((self.doc.clone(), self.layout.clone()));
         self.frame_gens.insert(frame, next_frame_gen());
-        self.laid_out();
+        // changed_frame verified that roots, components, instances and CSS
+        // are unchanged. An identical index also guarantees the same hierarchy.
+        let same_tree = Arc::ptr_eq(&self.index, &self.doc.index());
+        self.laid_out(same_tree);
         true
     }
 
     /// What follows a new layout of the current document, whole or one frame.
-    fn laid_out(&mut self) {
+    fn laid_out(&mut self, same_tree: bool) {
         self.version += 1;
         self.live_base = None;
         self.live_root = None;
@@ -1314,13 +1331,19 @@ impl Editor {
         {
             self.select(None);
         }
+        if same_tree {
+            // A patch can still change SVG attributes or variable references.
+            self.icons_used = Rc::new(self.icons_in_use());
+            self.sync_selection_vars();
+        } else {
+            self.refresh_rows();
+        }
         self.sync_fields();
-        self.refresh_rows();
     }
 
     /// Rebuilds the cached index and layer rows.
     pub fn refresh_rows(&mut self) {
-        self.index = Rc::new(self.doc.index());
+        self.index = self.doc.index();
         self.instance_roots = Rc::new(self.doc.instances.values().map(|i| i.root_id.clone()).collect());
         self.rows = Rc::new(self.layer_rows());
         self.rows_gen += 1;
@@ -1499,6 +1522,26 @@ impl Editor {
         [(p[0] - self.pan[0]) / self.zoom, (p[1] - self.pan[1]) / self.zoom]
     }
 
+    /// Page-space edges with a quarter screen of overscan on each side.
+    pub fn padded_view(&self) -> Option<[f32; 4]> {
+        let [_, _, w, h] = self.viewport;
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        let [left, top] = self.to_page([-0.25 * w, -0.25 * h]);
+        let [right, bottom] = self.to_page([1.25 * w, 1.25 * h]);
+        Some([left, top, right, bottom])
+    }
+
+    /// A live offset alone is enough until a previously omitted frame could become visible.
+    pub fn pan_is_covered(&self) -> bool {
+        self.paint_bounds.get().is_none_or(|[left, top, right, bottom]| {
+            let [x, y] = self.to_page([0.0, 0.0]);
+            let [r, b] = self.to_page([self.viewport[2], self.viewport[3]]);
+            x >= left && y >= top && r <= right && b <= bottom
+        })
+    }
+
     /// Zooms by `factor` keeping canvas point `about` still.
     pub fn zoom_about(&mut self, about: [f32; 2], factor: f32) {
         let before = self.to_page(about);
@@ -1573,7 +1616,7 @@ impl Editor {
             if clips && !inside {
                 return None;
             }
-            sheet_render::paint::in_paint_order(l, st, &b.children).into_iter().rev()
+            sheet_render::paint::in_paint_order(l, st, &b.children).iter().rev().copied()
                 .find_map(|child| walk(l, st, child, p, preview))
                 .or_else(|| (inside && !b.anonymous && i != 0).then_some(i))
         }
@@ -1751,19 +1794,40 @@ impl Editor {
             .collect()
     }
 
+    /// Parked tabs keep their editable state. The player belongs to the visible
+    /// screen, which will produce fresh pixel handles when the tab is restored.
+    pub fn park(&mut self) {
+        self.parked = true;
+        self.shader_plan = None;
+        if !self.shader_frames.is_empty() {
+            self.shader_frames = sheet_render::Frames::default();
+            self.canvas_gen += 1;
+        }
+    }
+
+    /// Another tab may have replaced the shared selection while this one was parked.
+    pub fn reactivated(&mut self) {
+        self.parked = false;
+        self.published_focus = None;
+    }
+
     /// Writes the open design, branch, page and selection for agents' `getSelection`, when
     /// they changed since the last write. A failed write keeps the old one and tries again.
     pub fn publish_focus(&mut self, db: &Db) {
+        if self.published_focus.as_ref().is_some_and(|old| {
+            old.design_id == self.design.id && old.page_id == self.page
+                && old.draft_id.as_ref() == self.branch.as_ref().map(|b| &b.id)
+                && old.selection == self.selected.as_slice()
+        }) {
+            return;
+        }
         let focus = sheet_db::EditorFocus {
             design_id: self.design.id.clone(),
             draft_id: self.branch.as_ref().map(|b| b.id.clone()),
             page_id: self.page.clone(),
             selection: self.selected.iter().cloned().collect(),
         };
-        if self.published_focus.as_ref() == Some(&focus) {
-            return;
-        }
-        if db.set_editor_focus(&focus).is_ok() {
+        if db.try_set_editor_focus(&focus).is_ok() {
             self.published_focus = Some(focus);
         }
     }
@@ -1884,8 +1948,7 @@ impl Editor {
         match self.doc.nodes.get(&id) {
             Some(Node::Element(_)) => {
                 // A text-only element edits its text in place, as the text layer does.
-                let index = self.doc.index();
-                if let [only] = index.children(&id)
+                if let [only] = self.index.children(&id)
                     && let Some(Node::Text(t)) = self.doc.nodes.get(only)
                 {
                     self.text_edit = Some(TextEdit::new(t.text.clone()));
@@ -1977,12 +2040,12 @@ impl Editor {
         self.preview_operations(id, base, operations);
     }
 
-    fn preview_operations(&mut self, id: NodeId, base: Rc<Document>, operations: Vec<Operation>) {
+    fn preview_operations(&mut self, id: NodeId, base: Arc<Document>, operations: Vec<Operation>) {
         if operations.is_empty() && self.gesture.is_idle() { return; }
         let tx = Transaction::new("Preview style", operations.clone());
         if let Ok(result) = base.apply(&tx) {
             self.gesture = Gesture::Styling { id: id.clone(), base, operations };
-            self.doc = Rc::new(result.document);
+            self.doc = Arc::new(result.document);
             self.lay_out_live(&id);
         }
     }
@@ -2132,7 +2195,7 @@ impl Editor {
             self.stop_motion();
             return true;
         };
-        let doc = Rc::new(result.document);
+        let doc = Arc::new(result.document);
         let root = self.top_root(&self.layout, &id);
         let partial = root.as_deref()
             .filter(|root| *root != id || !styles.contains_key("position"))
@@ -2271,7 +2334,7 @@ impl Editor {
         }
     }
 
-    pub(crate) fn accept_commit(&mut self, db: &Db, revision: i64, document: Document) {
+    pub(crate) fn accept_commit(&mut self, db: &Db, revision: i64, document: Arc<Document>) {
         match &mut self.branch {
             Some(branch) => branch.revision = revision,
             None => self.design.revision = revision,
@@ -2281,8 +2344,8 @@ impl Editor {
         self.remember_comment_positions(db);
     }
 
-    fn accept_document(&mut self, document: Document) {
-        self.doc = Rc::new(document);
+    fn accept_document(&mut self, document: Arc<Document>) {
+        self.doc = document;
         if self.page.as_ref().is_some_and(|id| !self.doc.is_page_node(id)) {
             self.set_play_page(None);
         } else if !self.layout_changed_frame() {
@@ -2316,8 +2379,8 @@ impl Editor {
     /// Takes the stored document when it moved (an agent wrote), keeping selection and camera.
     pub fn reload(&mut self, db: &Db) -> bool {
         let fresh = match &self.branch {
-            Some(b) => db.draft(&self.design.id, &b.id).map(|(d, _, doc)| (d.revision != b.revision).then_some((Some(d), None, doc))),
-            None => db.get(&self.design.id).map(|rec| (rec.summary.revision != self.design.revision).then_some((None, Some(rec.summary), rec.document))),
+            Some(b) => db.current_draft(&self.design.id, &b.id).map(|(d, doc)| (d.revision != b.revision).then_some((Some(d), None, doc))),
+            None => db.current_design(&self.design.id).map(|(s, doc)| (s.revision != self.design.revision).then_some((None, Some(s), doc))),
         };
         match fresh {
             Ok(Some((branch, summary, doc))) => {
@@ -2347,16 +2410,16 @@ impl Editor {
     pub fn switch_branch(&mut self, db: &Db, id: Option<&str>) {
         self.stop_prototype();
         let loaded = match id {
-            Some(id) => db.draft(&self.design.id, id).map(|(d, _, doc)| (Some(d), doc)),
-            None => db.get(&self.design.id).map(|rec| {
-                self.design = rec.summary;
-                (None, rec.document)
+            Some(id) => db.current_draft(&self.design.id, id).map(|(d, doc)| (Some(d), doc)),
+            None => db.current_design(&self.design.id).map(|(summary, doc)| {
+                self.design = summary;
+                (None, doc)
             }),
         };
         match loaded {
             Ok((branch, doc)) => {
                 self.branch = branch;
-                self.doc = Rc::new(doc);
+                self.doc = doc;
                 self.undo.clear();
                 self.redo.clear();
                 self.page = None;
@@ -2696,7 +2759,7 @@ impl Editor {
         let Ok(ops) = self.plan_variable(&base, name, Some(value.clone())) else { return };
         let Ok(result) = base.apply(&Transaction::new("Preview variable", ops)) else { return };
         self.gesture = Gesture::Variable { name: name.to_owned(), base, value };
-        self.doc = Rc::new(result.document);
+        self.doc = Arc::new(result.document);
         let (styled, layout) = lay_out(&self.doc, &self.page, &self.images);
         self.styled = Rc::new(styled);
         self.layout = Rc::new(layout);
@@ -3033,7 +3096,7 @@ impl Editor {
         // box would only move on release.
         let Some(op) = style_operation(base, &id, styles.clone()) else { return };
         if let Ok(result) = base.apply(&Transaction::new("Resize", vec![op])) {
-            self.doc = Rc::new(result.document);
+            self.doc = Arc::new(result.document);
             self.lay_out_live(&id);
         }
     }
@@ -3698,9 +3761,8 @@ impl Editor {
                 return;
             }
             let kids = index.children(id);
-            let element_kids = kids.iter().filter(|k| matches!(ed.doc.nodes.get(*k), Some(Node::Element(_)))).count();
-            // A text node that is an element's only child is that element's label, not a layer.
-            if element_kids == 0 && kids.len() == 1 {
+            // A text node that is an element's only child is its label.
+            if let [only] = kids && !matches!(ed.doc.nodes.get(only), Some(Node::Element(_))) {
                 return;
             }
             if collapse && ed.collapsed.contains(id) {
@@ -4185,7 +4247,8 @@ mod tests {
         assert!(ed.versions.is_empty(), "a new branch has its own history");
         // Back on A, checking out its commit restores it after a delete.
         ed.switch_branch(&db, Some(&a));
-        ed.select(ed.doc.nodes.keys().next().cloned());
+        let selection = ed.doc.nodes.keys().next().cloned();
+        ed.select(selection);
         ed.delete_selected(&db);
         assert_eq!(ed.doc.node_count(), 0);
         let c = ed.versions[0].id.clone();
@@ -4932,7 +4995,16 @@ mod tests {
         ed.set_camera([0.0, 0.0], 0.25);
         assert!(plan(&ed)[0].0 < full, "zoomed out draws fewer pixels");
         ed.set_camera([-1.0e6, -1.0e6], 1.0);
-        assert!(plan(&ed)[0].1, "off screen holds a still frame");
+        assert_eq!(plan(&ed)[0], (0.25, true), "off screen holds a low-resolution still");
+        let epoch = ed.canvas_gen;
+        assert!(!ed.shader_frames.is_empty());
+        ed.park();
+        ed.sync_shaders();
+        assert!(ed.shader_frames.is_empty());
+        assert!(ed.canvas_gen > epoch);
+        ed.reactivated();
+        ed.sync_shaders();
+        assert_eq!(ed.shader_frames.nodes.len(), 1);
     }
 
     #[test]
@@ -5545,11 +5617,13 @@ mod tests {
         let b = ed.selected.clone().unwrap_or_default();
         ed.add_frame(&db, 90.0, 60.0, "C");
         let before = ed.canvas_gen;
+        let rows = ed.rows.clone();
         // Commit after commit in the middle frame, then one in the first: each splices.
         for (id, width) in [(&b, "130px"), (&b, "140px"), (&a, "210px")] {
             ed.patch_styles(&db, id, BTreeMap::from([("width".to_owned(), Some(width.to_owned()))]), "Resize");
             assert_eq!(style(&ed, id, "width").as_deref(), Some(width));
             assert_eq!(ed.canvas_gen, before, "one frame, not the page");
+            assert!(Rc::ptr_eq(&rows, &ed.rows), "a style edit preserves the layer hierarchy");
             assert_same_as_full_layout(&ed);
         }
         assert_eq!(ed.layout.boxes.len(), lay_out(&ed.doc, &ed.page, &ed.images).1.boxes.len(), "no stale boxes pile up");

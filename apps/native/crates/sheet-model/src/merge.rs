@@ -150,7 +150,7 @@ fn rules_of(doc: &Value, sheet: &str) -> Map<String, Value> {
 /// Nodes added, removed and changed from `a` to `b`.
 pub fn summary(a: &Document, b: &Document) -> Summary {
     let mut s = Summary::default();
-    for (id, node) in &b.nodes {
+    for (id, node) in b.nodes.iter() {
         match a.nodes.get(id) {
             None => s.added += 1,
             Some(old) if old != node => s.changed += 1,

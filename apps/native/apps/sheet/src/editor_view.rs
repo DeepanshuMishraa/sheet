@@ -1219,7 +1219,7 @@ fn shaders(t: &Theme, ed: &Editor) -> El {
     for shader in sheet_shaders::all() {
         let name = shader.name.clone();
         let mut tile = el().size(w, h).radius(8.0).clip_rounded(8.0).fill(t.well);
-        if let Some(px) = ed.shader_frames.0.get(&format!("gallery/{}", shader.name)) {
+        if let Some(px) = ed.shader_frames.gallery.get(shader.name.as_str()) {
             tile = tile.child(el().size(w, h).pixels_fit(px, rune::SurfaceFit::Fill));
         }
         grid = grid.child(
@@ -1606,21 +1606,34 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
     };
     let selected_root = selected.as_deref().and_then(|s| ed.top_root(&layout, s));
     let lifted_root = lifted.and_then(|id| ed.top_root(&layout, id));
+    let playing = ed.prototype.as_ref().map(|play| ed.top_root(&layout, &play.current));
+    // Keep selected and lifted subtrees mounted throughout live drags. Prototype and
+    // animation previews have their own transforms and may move without another view.
+    let view = if playing.is_none() && ed.motion_frame.is_none() { ed.padded_view() } else { None };
+    let mut culled = false;
     let mut world = el().size(layout.size.0, layout.size.1);
-    for (n, r) in paint.roots().into_iter().enumerate() {
-        let id = styled.nodes[layout.boxes[r].styled].node_id().map(str::to_owned);
-        let live_gen = if id.is_some() && id == ed.live_root { ed.live_gen } else { 0 };
-        let motion_gen = if id.is_some() && id == ed.motion_root { ed.motion_gen } else { 0 };
-        let holds_selection = if id.is_some() && id == selected_root { selected.clone() } else { None };
-        let key = format!("root/{}", id.as_deref().map_or_else(|| n.to_string(), str::to_owned));
-        if ed.prototype.as_ref().is_some_and(|play| ed.top_root(&layout, &play.current) != id) {
+    for (n, &r) in paint.roots().iter().enumerate() {
+        let id = styled.nodes[layout.boxes[r].styled].node_id();
+        if playing.as_ref().is_some_and(|root| root.as_deref() != id) {
             continue;
         }
+        let holds_selection = id.is_some() && id == selected_root.as_deref();
+        let lifting = if id.is_some() && id == lifted_root.as_deref() { lifted } else { None };
+        if !holds_selection && lifting.is_none() && view.is_some_and(|bounds| paint.clipped_outside(r, bounds)) {
+            culled = true;
+            continue;
+        }
+        let live_gen = if id.is_some() && id == ed.live_root.as_deref() { ed.live_gen } else { 0 };
+        let motion_gen = if id.is_some() && id == ed.motion_root.as_deref() { ed.motion_gen } else { 0 };
+        let holds_selection = if holds_selection { selected.as_deref() } else { None };
+        let key = match id {
+            Some(id) => format!("root/{id}"),
+            None => format!("root/{n}"),
+        };
         let (paint, live, wrap) = (&paint, &live, &wrap);
-        let lifting = if id.is_some() && id == lifted_root { lifted } else { None };
         // Duplicated designs share node IDs, and Rune keeps these memos across tabs. A commit
         // inside one frame bumps that frame's generation only, so the rest keep their memo.
-        let frame_gen = id.as_ref().and_then(|id| ed.frame_gens.get(id)).copied().unwrap_or(0);
+        let frame_gen = id.and_then(|id| ed.frame_gens.get(id)).copied().unwrap_or(0);
         let version = (&ed.design.id, ed.canvas_gen, frame_gen, live_gen, motion_gen, holds_selection, t.dark, lifting);
         let paint_awaits = &ed.paint_awaits;
         world = world.child(memo(key.clone(), version, move || {
@@ -1631,6 +1644,7 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
             painted.unwrap_or_else(el).key(key)
         }));
     }
+    ed.paint_bounds.set(if culled { view } else { None });
     if let Some(i) = lifted.and_then(|id| layout.by_node.get(id))
         && let Some(preview) = (Paint { skip: None, ..paint }).boxed_with(*i, [0.0, 0.0], &|_| None, &wrap)
     {
@@ -1703,7 +1717,7 @@ fn canvas(t: &Theme, ed: &Editor) -> El {
                 // fingers under natural scrolling), and the pan is the content's offset, so
                 // they add. Guides need fresh geometry as the viewport crosses ticks.
                 ed.set_camera([ed.pan[0] + e.dx, ed.pan[1] + e.dy], ed.zoom);
-                if !ed.rulers && !(ed.pixel_grid && ed.zoom >= PIXEL_GRID_ZOOM) {
+                if !ed.rulers && !(ed.pixel_grid && ed.zoom >= PIXEL_GRID_ZOOM) && ed.pan_is_covered() {
                     tx.live_only();
                 }
             }
@@ -1873,7 +1887,7 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx, sp
             Gesture::Panning { pan_at_press } => {
                 let p = *pan_at_press;
                 ed.set_camera([p[0] + d.dx, p[1] + d.dy], ed.zoom);
-                if !ed.rulers && !(ed.pixel_grid && ed.zoom >= PIXEL_GRID_ZOOM) {
+                if !ed.rulers && !(ed.pixel_grid && ed.zoom >= PIXEL_GRID_ZOOM) && ed.pan_is_covered() {
                     tx.live_only();
                 }
             }
@@ -1975,6 +1989,39 @@ mod tests {
         for c in &components {
             step(&mut rt, &format!("component {c}"), &|app| app.with_editor(|e, db| e.go_to_component(db, c)));
         }
+    }
+
+    #[test]
+    fn pan_brings_back_culled_frames_but_never_drops_live_or_overflowing_content() {
+        let mut app = crate::App::init_at(":memory:".into(), true);
+        app.create();
+        app.with_editor(|ed, db| {
+            ed.add_frame(db, 100.0, 100.0, "Frame");
+            let id = ed.selected.clone().expect("frame");
+            let [x, y, ..] = ed.displayed_rect(&id).expect("frame rect");
+            ed.viewport = [80.0, 60.0, 600.0, 400.0];
+            ed.set_camera([-x - 2000.0, -y], 1.0);
+            let theme = crate::theme::Theme::light();
+            let _ = super::canvas(&theme, ed);
+            assert!(ed.paint_bounds.get().is_none(), "selection must be ready to drag into view");
+            ed.select(None);
+            let _ = super::canvas(&theme, ed);
+            assert!(ed.paint_bounds.get().is_some(), "offscreen clipped frame");
+            ed.set_camera([-x - 1900.0, -y], 1.0);
+            assert!(ed.pan_is_covered(), "nearby pan uses the live offset");
+            ed.set_camera([-x, -y], 1.0);
+            assert!(!ed.pan_is_covered(), "crossing the margin requires a new view");
+            let _ = super::canvas(&theme, ed);
+            assert!(ed.paint_bounds.get().is_none(), "back in view");
+
+            ed.set_camera([-x - 2000.0, -y], 1.0);
+            for (prop, value) in [("box-shadow", "2000px 0 2px black"), ("transform", "translateX(2000px)"), ("overflow", "visible")] {
+                ed.patch_styles(db, &id, [(prop.into(), Some(value.into()))].into(), "Decorate");
+                let _ = super::canvas(&theme, ed);
+                assert!(ed.paint_bounds.get().is_none(), "{prop} can draw outside the frame");
+                ed.patch_styles(db, &id, [(prop.into(), None)].into(), "Reset");
+            }
+        });
     }
 
     /// A design opened fresh lists its pages and components at once, before any edit.

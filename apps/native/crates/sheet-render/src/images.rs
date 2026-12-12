@@ -2,8 +2,8 @@
 //!
 //! Sources: `/api/asset/<id>` (and `asset:<id>`) from the design's own asset table, `data:` URLs,
 //! `http(s)://` URLs, and local paths or `file:` URLs. A store that is asynchronous (the editor)
-//! decodes off the UI thread: remote images each on a thread, the rest on a few shared decoders
-//! that take the newest request first, so the screen just opened loads before one left behind.
+//! decodes off the UI thread. Separate bounded pools for remote and local sources take
+//! the newest request first, so the screen just opened loads before one left behind.
 //! `generation` moves when one arrives so the view lays out again. A synchronous store
 //! (captures, the MCP server) decodes inline.
 
@@ -23,7 +23,7 @@ const MAX_SIDE: u32 = 4096;
 /// Asset bytes by id, from whichever database the caller has open.
 pub type AssetSource = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
 
-type Job = Box<dyn FnOnce() + Send>;
+type Job = Box<dyn FnOnce(bool) + Send>;
 
 /// Decodes waiting for a decoder, run newest first.
 #[derive(Default)]
@@ -34,16 +34,18 @@ struct Decoders {
 }
 
 impl Decoders {
-    fn shared() -> &'static Decoders {
-        static DECODERS: OnceLock<Decoders> = OnceLock::new();
-        DECODERS.get_or_init(Decoders::default)
+    fn shared(remote: bool) -> &'static Decoders {
+        // Network waits cannot starve local assets, and a page full of URLs
+        // cannot create a new OS thread for every image.
+        static LOCAL: OnceLock<Decoders> = OnceLock::new();
+        static REMOTE: OnceLock<Decoders> = OnceLock::new();
+        let pool = if remote { &REMOTE } else { &LOCAL };
+        pool.get_or_init(Decoders::default)
     }
 
-    /// Queues `job`, starting another decoder while there are fewer than the cores leave room for.
-    /// With no decoder running and none able to start, runs the queue here, so no request
-    /// is left loading for good.
+    /// A job passed false must settle without fetching or decoding on the caller.
     fn run(&'static self, job: Job) {
-        let Ok(mut jobs) = self.jobs.lock() else { return job() };
+        let Ok(mut jobs) = self.jobs.lock() else { return job(false) };
         jobs.push(job);
         drop(jobs);
         let most = std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(1).clamp(1, 4)) as u64;
@@ -52,7 +54,7 @@ impl Decoders {
             let left = self.threads.fetch_sub(1, Ordering::Relaxed) - 1;
             if left == 0 {
                 let queued = self.jobs.lock().map(|mut jobs| std::mem::take(&mut *jobs)).unwrap_or_default();
-                queued.into_iter().rev().for_each(|job| job());
+                queued.into_iter().rev().for_each(|job| job(false));
                 return;
             }
         }
@@ -74,7 +76,7 @@ impl Decoders {
             };
             let Some(job) = job else { break };
             // Jobs settle their own slot even when decoding panics; this keeps the decoder.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(true)));
         }
         self.threads.fetch_sub(1, Ordering::Relaxed);
     }
@@ -107,9 +109,13 @@ struct Entry {
     used: u64,
 }
 
+// Group by decode side so even thumbnail lookups can borrow a long data URL.
+type Slots = HashMap<u32, HashMap<Arc<str>, Entry>>;
+
 #[derive(Clone)]
 pub struct Images {
-    slots: Arc<Mutex<HashMap<String, Entry>>>,
+    slots: Arc<Mutex<Slots>>,
+    wake: Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>,
     assets: AssetSource,
     generation: Arc<AtomicU64>,
     /// Moves at each [`Images::sweep`]; a slot not used since is dropped.
@@ -130,7 +136,12 @@ impl Default for Images {
 impl Images {
     /// `background`: load remote images on a thread instead of inline.
     pub fn new(assets: AssetSource, background: bool) -> Images {
-        Images { slots: Arc::default(), assets, generation: Arc::default(), epoch: Arc::default(), background, embedded_only: false, remote_via: None }
+        Images { slots: Arc::default(), wake: Arc::default(), assets, generation: Arc::default(), epoch: Arc::default(), background, embedded_only: false, remote_via: None }
+    }
+
+    /// Wake the UI when an asynchronous result is ready. Rune coalesces wakes.
+    pub fn on_ready(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let _ = self.wake.set(Box::new(wake));
     }
 
     /// Browser preview captures can read embedded and stored assets through their resolver.
@@ -150,8 +161,11 @@ impl Images {
         let epoch = self.epoch.fetch_add(1, Ordering::Relaxed) + 1;
         let out = f();
         if let Ok(mut slots) = self.slots.lock() {
-            slots.retain(|_, e| e.used >= epoch || matches!(e.slot, Slot::Loading(_)));
-            slots.shrink_to_fit();
+            slots.retain(|_, entries| {
+                entries.retain(|_, e| e.used >= epoch || matches!(e.slot, Slot::Loading(_)));
+                if entries.capacity() > entries.len().saturating_mul(4) { entries.shrink_to_fit(); }
+                !entries.is_empty()
+            });
         }
         out
     }
@@ -160,24 +174,20 @@ impl Images {
     /// background for this store). Decoded and loading ones stay.
     pub fn retry_failed(&self) {
         if let Ok(mut slots) = self.slots.lock() {
-            slots.retain(|_, e| !matches!(e.slot, Slot::Failed(_)));
+            slots.retain(|_, entries| {
+                entries.retain(|_, e| !matches!(e.slot, Slot::Failed(_)));
+                !entries.is_empty()
+            });
         }
     }
 
     /// How many images are held, decoded or not.
     pub fn len(&self) -> usize {
-        self.slots.lock().map(|s| s.len()).unwrap_or(0)
+        self.slots.lock().map(|s| s.values().map(HashMap::len).sum()).unwrap_or(0)
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    fn insert(&self, src: String, slot: Slot) {
-        let used = self.epoch.load(Ordering::Relaxed);
-        if let Ok(mut slots) = self.slots.lock() {
-            slots.insert(src, Entry { slot, used });
-        }
     }
 
     /// Moves each time an image finishes loading (or fails), so a view can lay out again.
@@ -214,7 +224,10 @@ impl Images {
     pub fn synchronous(&self) -> Images {
         let warm = Images { embedded_only: self.embedded_only, ..Images::new(self.assets.clone(), false) };
         if let (Ok(mine), Ok(mut theirs)) = (self.slots.lock(), warm.slots.lock()) {
-            theirs.extend(mine.iter().filter(|(_, e)| matches!(e.slot, Slot::Ready { .. })).map(|(k, e)| (k.clone(), Entry { slot: e.slot.clone(), used: 0 })));
+            for (&side, entries) in mine.iter() {
+                let ready = entries.iter().filter(|(_, e)| matches!(e.slot, Slot::Ready { .. }));
+                theirs.entry(side).or_default().extend(ready.map(|(k, e)| (k.clone(), Entry { slot: e.slot.clone(), used: 0 })));
+            }
         }
         warm
     }
@@ -224,6 +237,29 @@ impl Images {
     /// left out (reported by [`Images::awaiting`] or [`Images::failing`]) rather than waited for.
     pub fn preview(&self) -> Images {
         Images { remote_via: Some(Box::new(self.clone())), ..self.synchronous() }
+    }
+
+    /// One visible batch can share background downloads without keeping remote
+    /// originals in the editor. Its last waiting tile releases the entire cache.
+    pub fn thumbnail_batch(&self) -> Images {
+        Images {
+            wake: self.wake.clone(),
+            embedded_only: self.embedded_only,
+            ..Images::new(self.assets.clone(), self.background)
+        }
+    }
+
+    /// A background thumbnail only needs local originals for this one tile.
+    /// Keep the full natural dimensions and decode once per tile. Remote fetches
+    /// still share the window's bounded decoder pool and wake it on completion.
+    pub fn for_thumbnail(&self) -> Images {
+        Images {
+            embedded_only: self.embedded_only,
+            remote_via: Some(Box::new(self.clone())),
+            // A tile waiting on an HTTP image observes the batch's generation.
+            generation: self.generation.clone(),
+            ..Images::new(self.assets.clone(), false)
+        }
     }
 
     /// The image `src` names and its natural size in px, starting a load when it is new.
@@ -246,60 +282,62 @@ impl Images {
         if asset_id(src).is_none() && !src.starts_with("data:") {
             EXTERNAL.set(true);
         }
-        let slot_key = if side == MAX_SIDE { src.to_owned() } else { format!("{src}{THUMB}{side}") };
-        {
-            let mut slots = self.slots.lock().ok()?;
-            if let Some(e) = slots.get_mut(&slot_key) {
-                e.used = self.epoch.load(Ordering::Relaxed);
-                return match &e.slot {
-                    Slot::Ready { pixels, size } => Some((pixels.clone(), *size)),
-                    Slot::Loading(_) => {
-                        AWAITED.set(true);
-                        None
-                    }
-                    Slot::Failed(_) => {
-                        FAILED.set(true);
-                        None
-                    }
-                };
-            }
+        let mut slots = self.slots.lock().ok()?;
+        let entries = slots.entry(side).or_default();
+        let used = self.epoch.load(Ordering::Relaxed);
+        if let Some(e) = entries.get_mut(src) {
+            e.used = used;
+            return match &e.slot {
+                Slot::Ready { pixels, size } => Some((pixels.clone(), *size)),
+                Slot::Loading(_) => {
+                    AWAITED.set(true);
+                    None
+                }
+                Slot::Failed(_) => {
+                    FAILED.set(true);
+                    None
+                }
+            };
         }
         if remote && let Some(via) = &self.remote_via {
+            drop(slots);
             return via.fetch(src, side);
         }
         if self.background {
+            // Reserve under the lookup lock so concurrent first reads queue one decode.
             let token = LOADS.fetch_add(1, Ordering::Relaxed);
-            self.insert(slot_key.clone(), Slot::Loading(token));
-            let fail_key = slot_key.clone();
-            let me = self.clone();
-            let owned = src.to_owned();
-            let job = move || {
-                let slot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(&owned, &me.assets, side)))
-                    .unwrap_or_else(|_| Slot::Failed(format!("decoding {} stopped unexpectedly", short(&owned))));
-                // Only into the slot this load was started for: a forgotten one stays gone.
-                if let Ok(mut slots) = me.slots.lock()
-                    && let Some(e) = slots.get_mut(&slot_key)
-                    && matches!(e.slot, Slot::Loading(t) if t == token)
-                {
-                    e.slot = slot;
+            let key: Arc<str> = Arc::from(src);
+            entries.insert(key.clone(), Entry { slot: Slot::Loading(token), used });
+            drop(slots);
+            let store = Arc::downgrade(&self.slots);
+            let assets = Arc::downgrade(&self.assets);
+            let generation = self.generation.clone();
+            let wake = self.wake.clone();
+            Decoders::shared(remote).run(Box::new(move |started| {
+                let (Some(store), Some(assets)) = (store.upgrade(), assets.upgrade()) else { return };
+                let pending = |e: &Entry| matches!(e.slot, Slot::Loading(t) if t == token);
+                if !store.lock().is_ok_and(|slots| slots.get(&side).and_then(|m| m.get(&key)).is_some_and(pending)) {
+                    return;
                 }
-                me.generation.fetch_add(1, Ordering::Relaxed);
-            };
-            // A fetch waits on the network, so it takes a thread rather than a decoder.
-            if remote {
-                if let Err(e) = std::thread::Builder::new().name("sheet-image-fetch".into()).spawn(job) {
-                    // Settled now, not pending: nothing would ever finish it.
-                    self.insert(fail_key, Slot::Failed(format!("could not start fetching {}: {e}", short(src))));
-                    self.generation.fetch_add(1, Ordering::Relaxed);
-                    FAILED.set(true);
-                    return None;
-                }
-            } else {
-                Decoders::shared().run(Box::new(job));
-            }
+                let slot = if started {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(&key, &assets, side)))
+                        .unwrap_or_else(|_| Slot::Failed(format!("decoding {} stopped unexpectedly", short(&key))))
+                } else {
+                    Slot::Failed(format!("could not start an image worker for {}", short(&key)))
+                };
+                // A forgotten (or replaced) image must not return or wake a view.
+                let Ok(mut slots) = store.lock() else { return };
+                let Some(e) = slots.get_mut(&side).and_then(|m| m.get_mut(&key)) else { return };
+                if !pending(e) { return; }
+                e.slot = slot;
+                drop(slots);
+                generation.fetch_add(1, Ordering::Relaxed);
+                if let Some(wake) = wake.get() { wake(); }
+            }));
             AWAITED.set(true);
             return None;
         }
+        drop(slots);
         let slot = load(src, &self.assets, side);
         let out = match &slot {
             Slot::Ready { pixels, size } => Some((pixels.clone(), *size)),
@@ -309,15 +347,29 @@ impl Images {
             }
             Slot::Loading(_) => None,
         };
-        self.insert(slot_key, slot);
+        if let Ok(mut slots) = self.slots.lock() {
+            slots.entry(side).or_default().insert(Arc::from(src), Entry { slot, used });
+        }
         out
     }
 
     /// Why `src` did not load, when it failed.
     pub fn error(&self, src: &str) -> Option<String> {
-        match self.slots.lock().ok()?.get(src.trim()).map(|e| &e.slot) {
+        match self.slots.lock().ok()?.get(&MAX_SIDE)?.get(src.trim()).map(|e| &e.slot) {
             Some(Slot::Failed(e)) => Some(e.clone()),
             _ => None,
+        }
+    }
+
+    /// The last editor closed. Retire full-size originals and pending loads.
+    /// Token checks discard a late decoder's result.
+    pub fn release_originals(&self) {
+        let Ok(mut slots) = self.slots.lock() else { return };
+        if !slots.is_empty() {
+            let retired = std::mem::take(&mut *slots);
+            self.generation.fetch_add(1, Ordering::Relaxed);
+            drop(slots);
+            drop(retired);
         }
     }
 
@@ -325,7 +377,10 @@ impl Images {
     pub fn forget(&self, src: &str) {
         let src = src.trim();
         if let Ok(mut slots) = self.slots.lock() {
-            slots.retain(|k, _| k != src && !k.strip_prefix(src).is_some_and(|rest| rest.starts_with(THUMB)));
+            slots.retain(|_, entries| {
+                entries.remove(src);
+                !entries.is_empty()
+            });
         }
     }
 }
@@ -378,9 +433,6 @@ pub(crate) fn percent_decode(s: &str) -> Vec<u8> {
     }
     out
 }
-
-/// Between a source and the side a preview of it fits, in a slot's key. Not valid in a URL.
-const THUMB: &str = "\u{0}thumb";
 
 /// Decodes `src`, scaled down to fit `side` px a side.
 fn load(src: &str, assets: &AssetSource, side: u32) -> Slot {

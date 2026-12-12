@@ -73,6 +73,14 @@ pub struct Activity {
     pub working: bool,
 }
 
+/// Only what the editor displays. Updating timestamps and node claims shouldn't
+/// rebuild the UI or copy a potentially long list of selected nodes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Badge {
+    pub agent: Agent,
+    pub tool: String,
+}
+
 /// Transient playback state from the focused editor.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,10 +92,18 @@ pub struct PlayState {
     pub focused_node_id: Option<String>,
 }
 
+type Activities = HashMap<String, Vec<Arc<Activity>>>;
+
+#[derive(Default)]
+struct Active {
+    designs: Activities,
+    sweep_at: i64,
+}
+
 /// Shared between the server threads and the editor.
 #[derive(Clone, Default)]
 pub struct Presence {
-    inner: Arc<Mutex<HashMap<String, Vec<Activity>>>>,
+    inner: Arc<Mutex<Active>>,
     play: Arc<Mutex<Option<PlayState>>>,
 }
 
@@ -100,46 +116,76 @@ impl Presence {
         self.play.lock().unwrap_or_else(|poison| poison.into_inner()).clone()
     }
 
-    fn with<R>(&self, f: impl FnOnce(&mut HashMap<String, Vec<Activity>>) -> R) -> R {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        f(&mut guard)
+    fn with<R>(&self, now: Option<i64>, f: impl FnOnce(&mut Activities) -> R) -> R {
+        let mut active = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Clients can disappear without a DELETE. Reclaim old claims even if
+        // nobody opens that design again, without a cleanup thread or timer.
+        if let Some(now) = now && now >= active.sweep_at {
+            active.designs.retain(|_, list| {
+                list.retain(|a| now - a.at_ms < IDLE_MS);
+                !list.is_empty()
+            });
+            active.sweep_at = now.saturating_add(CLAIM_MS);
+        }
+        f(&mut active.designs)
     }
 
-    /// Records `agent` calling `tool` on `design`, touching `nodes`. Returns `(joined, others)`:
-    /// whether another agent is new to this agent here, and every other present agent.
-    pub fn touch(&self, design: &str, agent: &Agent, tool: &str, nodes: &[String], now: i64, working: bool) -> Vec<Activity> {
-        self.with(|map| {
-            let list = map.entry(design.to_owned()).or_default();
+    /// Snapshot the other agents' activity under the lock. Formatting their
+    /// notes outside the lock must not copy all the node ids on every call.
+    pub fn touch(&self, design: &str, agent: &Agent, tool: &str, nodes: &[String], now: i64, working: bool) -> Vec<Arc<Activity>> {
+        self.with(Some(now), |map| {
+            let list = match map.get_mut(design) {
+                Some(list) => list,
+                None => map.entry(design.to_owned()).or_default(),
+            };
             list.retain(|a| now - a.at_ms < IDLE_MS);
-            let others: Vec<Activity> = list.iter().filter(|a| a.agent.session != agent.session).cloned().collect();
+            let others = list.iter().filter(|a| a.agent.session != agent.session).cloned().collect();
             match list.iter_mut().find(|a| a.agent.session == agent.session) {
                 Some(a) => {
-                    a.tool = tool.to_owned();
+                    let a = Arc::make_mut(a);
+                    tool.clone_into(&mut a.tool);
                     if !nodes.is_empty() {
-                        a.node_ids = nodes.to_vec();
+                        nodes.clone_into(&mut a.node_ids);
                     }
                     a.at_ms = now;
                     a.working = working;
                 }
-                None => list.push(Activity { agent: agent.clone(), tool: tool.to_owned(), node_ids: nodes.to_vec(), at_ms: now, working }),
+                None => list.push(Arc::new(Activity { agent: agent.clone(), tool: tool.to_owned(), node_ids: nodes.to_vec(), at_ms: now, working })),
             }
             others
         })
     }
 
     pub fn finish(&self, design: &str, session: &str) {
-        self.with(|map| {
+        self.with(None, |map| {
             if let Some(list) = map.get_mut(design) {
                 list.retain(|a| a.agent.session != session);
+                if list.is_empty() { map.remove(design); }
             }
         });
     }
 
+    pub(crate) fn disconnect(&self, session: &str) {
+        self.with(None, |map| map.retain(|_, list| {
+            list.retain(|a| a.agent.session != session);
+            !list.is_empty()
+        }));
+    }
+
+    pub fn refresh_badges(&self, design: &str, now: i64, badges: &mut Vec<Badge>) -> bool {
+        self.with(Some(now), |map| {
+            let active = map.get(design).into_iter().flatten().filter(|a| now - a.at_ms < IDLE_MS);
+            if active.clone().map(|a| (&a.agent, &a.tool)).eq(badges.iter().map(|b| (&b.agent, &b.tool))) {
+                return false;
+            }
+            badges.clear();
+            badges.extend(active.map(|a| Badge { agent: a.agent.clone(), tool: a.tool.clone() }));
+            true
+        })
+    }
+
     /// Agents present in `design` now.
-    pub fn in_design(&self, design: &str, now: i64) -> Vec<Activity> {
-        self.with(|map| map.get(design).map(|l| l.iter().filter(|a| now - a.at_ms < IDLE_MS).cloned().collect()).unwrap_or_default())
+    pub fn in_design(&self, design: &str, now: i64) -> Vec<Arc<Activity>> {
+        self.with(Some(now), |map| map.get(design).map(|l| l.iter().filter(|a| now - a.at_ms < IDLE_MS).cloned().collect()).unwrap_or_default())
     }
 }

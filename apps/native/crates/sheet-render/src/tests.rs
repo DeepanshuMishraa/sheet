@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::*;
 
@@ -44,7 +44,7 @@ fn near(p: &image::Rgba<u8>, want: [u8; 3]) -> bool {
 
 /// GPU tests skip on machines without an adapter, as Rune's own do.
 fn capture_or_skip(doc: Document, o: &CaptureOptions<'_>) -> Option<Captured> {
-    match capture(Rc::new(doc), o) {
+    match capture(Arc::new(doc), o) {
         Ok(c) => Some(c),
         Err(CaptureError::Gpu(e)) if std::env::var("RUNE_ALLOW_NO_GPU").is_ok() => {
             eprintln!("skipping: no GPU ({e})");
@@ -52,6 +52,42 @@ fn capture_or_skip(doc: Document, o: &CaptureOptions<'_>) -> Option<Captured> {
         }
         Err(e) => panic!("capture: {e}"),
     }
+}
+
+#[test]
+fn capture_and_cache_pngs_preserve_all_four_channels() {
+    let raw: Vec<u8> = (0..4 * 127 * 9).map(|i| (i * 31 + i / 7) as u8).collect();
+    let pixels = rune::Pixels::from_rgba(127, 9, raw.clone());
+    let live = capture::encode(&raw, 127, 9, ImageFormat::Png).expect("live PNG");
+    let saved = capture::encode_png(&pixels).expect("thumbnail PNG");
+    for png in [live, saved] {
+        let image = image::load_from_memory(&png).expect("decode").into_rgba8();
+        assert_eq!(image.dimensions(), (127, 9));
+        assert_eq!(image.into_raw(), raw);
+    }
+}
+
+#[test]
+fn independent_draws_read_back_their_own_pixels() {
+    let Some(reference) = capture_or_skip(doc(), &opts(Some("b"), 1.0)) else { return };
+    let blue = decode(&reference);
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|threads| {
+        for i in 0..8 {
+            let (start, blue) = (&start, &blue);
+            threads.spawn(move || {
+                let mut sample = doc();
+                let color = [17 + i * 20, 48 + i * 17, 255 - i * 11];
+                let Some(sheet_model::Node::Element(node)) = sample.nodes.get_mut("b") else { panic!("box") };
+                node.styles.insert("background".into(), format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2]));
+                start.wait();
+                let shot = capture(Arc::new(sample), &opts(Some("b"), 1.0)).expect("concurrent capture");
+                let image = decode(&shot);
+                assert_eq!(image.dimensions(), blue.dimensions());
+                assert!(image.pixels().all(|pixel| near(pixel, color)));
+            });
+        }
+    });
 }
 
 #[test]
@@ -127,7 +163,7 @@ fn jpeg_encodes() {
 
 #[test]
 fn a_missing_node_is_an_error_not_an_image() {
-    assert!(matches!(capture(Rc::new(doc()), &opts(Some("nope"), 1.0)), Err(CaptureError::MissingNode(_))));
+    assert!(matches!(capture(Arc::new(doc()), &opts(Some("nope"), 1.0)), Err(CaptureError::MissingNode(_))));
 }
 
 #[test]
@@ -206,6 +242,71 @@ fn an_asynchronous_store_decodes_off_the_caller_and_previews_at_their_size() {
     assert_eq!(small.size(), (40, 10), "a preview fits its side and keeps its shape");
     store.forget("/api/asset/wide");
     assert!(store.is_empty(), "forgetting an image drops its previews too");
+}
+
+#[test]
+fn concurrent_image_misses_queue_one_decode_and_wake_once() {
+    use std::sync::{Barrier, atomic::{AtomicUsize, Ordering}, mpsc};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let reads = calls.clone();
+    let store = Images::new(Arc::new(move |_| {
+        reads.fetch_add(1, Ordering::Relaxed);
+        None
+    }), true);
+    let (ready, rx) = mpsc::channel();
+    store.on_ready(move || { let _ = ready.send(()); });
+    let start = Barrier::new(12);
+    std::thread::scope(|threads| {
+        for _ in 0..12 {
+            threads.spawn(|| {
+                start.wait();
+                assert!(store.get("asset:missing").is_none());
+            });
+        }
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(5)).expect("image resolved");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(store.generation(), 1);
+    let tile = store.for_thumbnail();
+    assert_eq!(tile.generation(), store.generation());
+    let src = red_png_data_url();
+    assert!(tile.get(&src).is_some());
+    assert_eq!(tile.len(), 1);
+    assert_eq!(store.len(), 1, "a tile's embedded originals stay out of the window cache");
+    assert!(store.error("asset:missing").is_some());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn remote_tiles_share_a_download_without_filling_the_editor_cache() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::time::Duration;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback");
+    let url = format!("http://{}/icon.png", listener.local_addr().expect("address"));
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("request");
+        socket.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+        for header in BufReader::new(&socket).lines() {
+            if header.expect("header").is_empty() { break }
+        }
+        let png = sheet_db::b64::decode(red_png_data_url().split_once(',').expect("base64").1).expect("png");
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len()).expect("headers");
+        socket.write_all(&png).expect("image");
+    });
+    let editor = Images::new(Arc::new(|_| None), true);
+    let batch = editor.thumbnail_batch();
+    let (send, receive) = std::sync::mpsc::channel();
+    editor.on_ready(move || { let _ = send.send(()); });
+    let (first, waiting) = Images::awaiting(|| batch.for_thumbnail().get(&url));
+    assert!(first.is_none() && waiting);
+    receive.recv_timeout(Duration::from_secs(10)).expect("batch wakes window");
+    let (_, size) = batch.for_thumbnail().get(&url).expect("another tile reuses the download");
+    server.join().expect("remote fixture");
+    assert_eq!(size, (4.0, 2.0));
+    assert_eq!(batch.generation(), 1);
+    assert_eq!(editor.generation(), 0);
+    assert!(editor.is_empty());
 }
 
 #[test]
@@ -379,6 +480,56 @@ fn a_nested_inline_box_keeps_one_outer_ring_across_the_text() {
 }
 
 #[test]
+fn a_root_without_vertical_insets_needs_its_preceding_sibling() {
+    let blank = Document::empty("d", "Flow", 0.0);
+    let html = "<section style='position:static;height:60px'></section>\
+                <article style='position:absolute;left:0;top:0;width:100px;height:80px'>Hi</article>";
+    let plan = blank.import_html(html, sheet_model::html::Target::Append { parent: None }).expect("import");
+    let root = &plan.roots[1];
+    let mut doc = blank.apply(&sheet_model::Transaction::new("fixture", plan.operations)).expect("apply").document;
+    let (styled, layout) = lay_out(&doc, &None, no_images());
+    assert!(relayout_root(&doc, &None, no_images(), &styled, &layout, root).is_some());
+
+    let Some(sheet_model::Node::Element(el)) = doc.nodes.get_mut(root) else { panic!("frame") };
+    el.styles.remove("top");
+    assert!(relayout_root(&doc, &None, no_images(), &styled, &layout, root).is_none());
+    let (styled, layout) = lay_out(&doc, &None, no_images());
+    assert_eq!(layout.boxes[layout.by_node[root]].rect[1], 60.0);
+    assert!(relayout_root(&doc, &None, no_images(), &styled, &layout, root).is_none());
+}
+
+#[test]
+fn repeated_middle_frame_edits_share_unchanged_boxes_and_match_full_layout() {
+    let blank = Document::empty("d", "Three frames", 0.0);
+    let html = "<main style='position:absolute;left:20px;top:30px;width:200px;height:140px'><p>Hello</p></main>".repeat(3);
+    let plan = blank.import_html(&html, sheet_model::html::Target::Append { parent: None }).expect("plan");
+    let (first, middle, last) = (&plan.roots[0], &plan.roots[1], &plan.roots[2]);
+    let mut doc = blank.apply(&sheet_model::Transaction::new("fixture", plan.operations)).expect("apply").document;
+    let (mut styled, mut layout) = lay_out(&doc, &None, no_images());
+    for width in ["300px", "100px", "40px"] {
+        let Some(sheet_model::Node::Element(frame)) = doc.nodes.get_mut(middle) else { panic!("middle") };
+        frame.styles.insert("width".into(), width.into());
+        let (next, fresh) = relayout_root(&doc, &None, no_images(), &styled, &layout, middle).expect("free frame");
+        let (full, reference) = lay_out(&doc, &None, no_images());
+        assert!(Rc::ptr_eq(&next.by_id, &styled.by_id));
+        assert!(Rc::ptr_eq(&fresh.by_node, &layout.by_node));
+        for id in [first, last] {
+            assert!(Rc::ptr_eq(&next.nodes[next.by_id[id]], &styled.nodes[styled.by_id[id]]));
+            assert!(Rc::ptr_eq(&fresh.boxes[fresh.by_node[id]], &layout.boxes[layout.by_node[id]]));
+        }
+        assert_eq!(full.by_id, next.by_id);
+        assert_eq!(reference.by_node, fresh.by_node);
+        for (a, b) in full.nodes.iter().zip(&next.nodes) {
+            assert_eq!((a.parent, &a.children), (b.parent, &b.children));
+        }
+        for (a, b) in reference.boxes.iter().zip(&fresh.boxes) {
+            assert_eq!((a.styled, &a.children, a.rect), (b.styled, &b.children, b.rect));
+        }
+        (styled, layout) = (next, fresh);
+    }
+}
+
+#[test]
 fn a_root_splice_removes_hidden_boxes_and_keeps_other_roots() {
     let mut before = doc();
     let Some(sheet_model::Node::Element(other)) = before.nodes.get_mut("p") else { panic!("fixture page") };
@@ -418,7 +569,7 @@ fn svg_export_draws_boxes_borders_gradients_and_wrapped_text_as_vectors() {
     let html = r#"<div style="position:absolute;left:0;top:0;width:240px;padding:12px;background:linear-gradient(90deg,#ff0000,#0000ff);border:2px solid #00ff00;border-radius:8px"><p style="margin:0;font-size:16px;color:#111111">A headline long enough to wrap onto a second line &amp; more</p></div>"#;
     let import = doc.import_html(html, sheet_model::html::Target::Append { parent: None }).unwrap();
     let doc = doc.apply(&sheet_model::Transaction::new("Fixture", import.operations)).unwrap().document;
-    let out = crate::vector::svg(Rc::new(doc), &opts(None, 1.0)).unwrap();
+    let out = crate::vector::svg(Arc::new(doc), &opts(None, 1.0)).unwrap();
     assert!(out.svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""), "{}", out.svg);
     assert!(out.svg.contains("<linearGradient"), "the gradient is a vector gradient");
     assert!(out.svg.contains("stroke=\"#00ff00\""), "the border is a stroke");
@@ -429,7 +580,7 @@ fn svg_export_draws_boxes_borders_gradients_and_wrapped_text_as_vectors() {
 
 #[test]
 fn svg_export_of_a_missing_node_says_so() {
-    let err = crate::vector::svg(Rc::new(doc()), &opts(Some("nope"), 1.0)).unwrap_err();
+    let err = crate::vector::svg(Arc::new(doc()), &opts(Some("nope"), 1.0)).unwrap_err();
     assert!(matches!(err, CaptureError::MissingNode(_)));
 }
 
@@ -481,7 +632,7 @@ fn css_matrix_reaches_raster_and_vector_exports() {
     node.styles.insert("transform-origin".into(), "0 0".into());
 
     let options = opts(Some("f"), 1.0);
-    let svg = crate::vector::svg(Rc::new(d.clone()), &options).expect("SVG export");
+    let svg = crate::vector::svg(Arc::new(d.clone()), &options).expect("SVG export");
     assert!(svg.svg.contains("matrix(1 0 0.5 1 40 10)"));
     let Some(capture) = capture_or_skip(d.clone(), &options) else { return };
     let image = decode(&capture);
@@ -489,7 +640,7 @@ fn css_matrix_reaches_raster_and_vector_exports() {
     assert!(near(image.get_pixel(65, 30), [0, 0, 255]), "the transformed child paints at its new location");
 
     let selection = opts(Some("b"), 1.0);
-    let svg = crate::vector::svg(Rc::new(d.clone()), &selection).expect("SVG selection");
+    let svg = crate::vector::svg(Arc::new(d.clone()), &selection).expect("SVG selection");
     assert_eq!((svg.width, svg.height), (60.0, 40.0));
     let Some(capture) = capture_or_skip(d, &selection) else { return };
     assert_eq!((capture.width, capture.height), (60, 40));

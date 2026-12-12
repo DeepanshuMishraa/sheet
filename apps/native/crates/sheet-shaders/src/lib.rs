@@ -22,7 +22,7 @@ use sheet_model::ops::NodePatch;
 use sheet_model::{ElementNode, Namespace, Node, NodeId, Operation};
 
 pub use gpu::{RenderError, Renderer};
-pub use player::{Job, Player};
+pub use player::{Frames, Job, JobKey, Player};
 
 /// Seconds into a shader's animation a still frame shows (captures, still shaders), as the
 /// TS gallery's thumbnails do.
@@ -33,7 +33,7 @@ pub const PARAMS_ATTRIBUTE: &str = "data-shader-params";
 const MAX_COLORS: usize = 10;
 const MAX_COLOR_LENGTH: usize = 64;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Param {
     pub key: String,
@@ -71,7 +71,7 @@ pub enum Group {
     Effect,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Shader {
     pub name: String,

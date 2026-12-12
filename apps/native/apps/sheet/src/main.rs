@@ -5,6 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod benchmarks;
 mod code_clipboard;
 mod figma_import;
 mod component_props;
@@ -75,6 +77,8 @@ pub struct App {
     /// Where agents reach Sheet, or why the server isn't running here.
     pub server: Result<std::net::SocketAddr, String>,
     last_home_poll: f64,
+    last_library_change: u64,
+    last_revision_poll: Option<(u64, f64)>,
     last_press_haptic: Option<f64>,
     space_held: bool,
     pub screen: Screen,
@@ -147,16 +151,11 @@ impl App {
         match &db {
             Ok(db) => {
                 home.refresh(db);
-                // The window shows first; `poll` lays the thumbnails out a few per frame.
+                // The window shows first. A live window schedules thumbnails from poll.
                 // A snapshot has no frames after the first, so it lays them all out now and
                 // waits (up to a limit) for the images they show to decode.
                 if headless {
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                    home.build_previews(db, std::time::Duration::MAX);
-                    while (home.previews_pending() || home.previews_awaiting()) && std::time::Instant::now() < deadline {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                        home.build_previews(db, std::time::Duration::MAX);
-                    }
+                    home.settle_previews(db);
                 }
             }
             Err(e) => home.error = Some(e.clone()),
@@ -173,6 +172,8 @@ impl App {
             presence,
             server,
             last_home_poll: 0.0,
+            last_library_change: 0,
+            last_revision_poll: None,
             last_press_haptic: None,
             space_held: false,
             screen: Screen::Home(home),
@@ -289,18 +290,18 @@ impl App {
         let opened = match background.iter().position(|e| e.design.id == id) {
             Some(k) => {
                 let mut ed = background.remove(k);
+                ed.reactivated();
                 // It missed agents' writes and its shaders while it was behind.
                 ed.reload(db);
                 // The player drew another screen meanwhile: hand it this one's plan again.
-                ed.shader_plan = None;
                 ed.sync_shaders();
                 ed.refresh_comments(db);
                 Ok(ed)
             }
-            None => db.get(id).map(|rec| {
+            None => db.current_design(id).map(|(summary, doc)| {
                 // Images only the closed screen used are dropped once the design is laid out.
                 let (player, imgs) = (player.clone(), images.clone());
-                let mut ed = images.sweep(|| Editor::open(rec.summary, rec.document, player, imgs));
+                let mut ed = images.sweep(|| Editor::open(summary, doc, player, imgs));
                 ed.refresh_branches(db);
                 ed.refresh_comments(db);
                 ed.refresh_versions(db);
@@ -316,8 +317,14 @@ impl App {
                     self.tab_order.push(id.to_owned());
                 }
                 match std::mem::replace(&mut self.screen, Screen::Editor(ed)) {
-                    Screen::Home(h) => self.parked_home = Some(h),
-                    Screen::Editor(prev) => self.background.push(prev),
+                    Screen::Home(mut h) => {
+                        h.park();
+                        self.parked_home = Some(h);
+                    }
+                    Screen::Editor(mut prev) => {
+                        prev.park();
+                        self.background.push(prev);
+                    }
                 }
             }
             Err(e) => match &mut self.screen {
@@ -339,7 +346,8 @@ impl App {
         }
         // The editor's shader jobs replaced the thumbnails' stills; ask for them again.
         home.sync_shaders();
-        if let Screen::Editor(ed) = std::mem::replace(&mut self.screen, Screen::Home(home)) {
+        if let Screen::Editor(mut ed) = std::mem::replace(&mut self.screen, Screen::Home(home)) {
+            ed.park();
             self.background.push(ed);
         }
         self.publish_play();
@@ -376,6 +384,12 @@ impl App {
         } else {
             self.background.iter().position(|e| e.design.id == id).map(|k| self.background.remove(k))
         };
+        if closed.is_some() && let Ok(db) = &self.db {
+            db.release_snapshots(id);
+        }
+        if self.tab_order.is_empty() && matches!(self.screen, Screen::Home(_)) {
+            self.images.release_originals();
+        }
         if let (Some(ed), Ok(db)) = (closed, &self.db)
             && ed.created_here
             && ed.doc.nodes.is_empty()
@@ -474,8 +488,7 @@ impl App {
 /// Watches the store: an agent's write reloads the open design, and the file list follows
 /// new, renamed and removed designs.
 fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
-    // The editor follows agents' writes closely; the file list only looks every two seconds,
-    // so it wakes the app half as often.
+    // Timed fallbacks cover writes by standalone processes and missed wakes.
     let every = if matches!(s.screen, Screen::Editor(_)) { 400 } else { 1000 };
     tx.wake_after(std::time::Duration::from_millis(every));
     let now = sheet_db::now_ms();
@@ -491,15 +504,21 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
         changed |= st.arrived();
     }
-    let App { db, screen, last_home_poll, .. } = s;
+    let App { db, screen, last_home_poll, last_library_change, last_revision_poll, .. } = s;
     let Ok(db) = db else { return false };
     match screen {
         Screen::Editor(e) => {
-            if e.gesture.is_idle()
-                && let Ok(Some(rev)) = match &e.branch { Some(b) => db.draft_revision(&e.design.id, &b.id), None => db.revision(&e.design.id) }
-                && rev != e.revision()
-            {
-                changed |= e.reload(db);
+            // Local commits wake Rune immediately. Keep the timed fallback for
+            // standalone writers, without hitting SQLite on every pointer move.
+            // Do not consume the generation while a live preview is in progress.
+            let generation = db.edit_generation();
+            if e.gesture.is_idle() && last_revision_poll.is_none_or(|(seen, at)| seen != generation || clock - at >= 0.4) {
+                *last_revision_poll = Some((generation, clock));
+                if let Ok(Some(rev)) = match &e.branch { Some(b) => db.draft_revision(&e.design.id, &b.id), None => db.revision(&e.design.id) }
+                    && rev != e.revision()
+                {
+                    changed |= e.reload(db);
+                }
             }
             if e.images_arrived() {
                 e.refresh_awaiting_previews(db);
@@ -530,21 +549,22 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 }
                 (Some(m), _) => e.status_seen = Some((m.clone(), clock)),
             }
-            let agents = presence.in_design(&e.design.id, now);
-            if agents != e.agents {
-                e.agents = agents;
-                changed = true;
-            }
+            changed |= presence.refresh_badges(&e.design.id, now, &mut e.agents);
         }
         Screen::Home(h) => {
-            if due_home {
+            // A local write wakes Rune. Coalesce a stream of edits without
+            // postponing library refresh indefinitely, even while agents type.
+            let generation = db.edit_generation();
+            let notified = generation != *last_library_change;
+            if notified && clock - *last_home_poll < 0.1 {
+                tx.wake_after(std::time::Duration::from_millis(100));
+            } else if due_home || notified {
                 *last_home_poll = clock;
+                *last_library_change = generation;
                 // Heads only: loading every document every two seconds read megabytes on the UI thread.
                 if let Ok(heads) = db.design_heads(h.listing()) {
-                    let same = heads.len() == h.designs.len()
-                        && heads.iter().zip(&h.designs).all(|(a, b)| a.id == b.id && a.revision == b.revision && a.name == b.name);
-                    if !same {
-                        h.refresh(db);
+                    if heads != h.designs {
+                        h.replace_designs(db, heads);
                         changed = true;
                     }
                 }
@@ -555,13 +575,9 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 tx.wake_after(left.max(std::time::Duration::from_millis(16)));
                 changed |= h.expire_undo(std::time::Instant::now());
             }
-            // Thumbnails lay out a few per frame (about 8 ms of each), newest first.
-            if h.previews_pending() {
-                changed |= h.build_previews(db, std::time::Duration::from_millis(8));
-                if h.previews_pending() {
-                    tx.wake_after(std::time::Duration::from_millis(1));
-                }
-            }
+            // A completed thumbnail wakes Rune. Only headless and synchronous
+            // fallbacks use the time budget here.
+            changed |= h.build_previews(db, std::time::Duration::from_millis(8));
         }
     }
     s.publish_play();
@@ -957,7 +973,9 @@ fn with_window_input(app: rune::App<App>) -> rune::App<App> {
             }
             false
         })
+        .on_visibility(|s, visible, _| s.player.set_live_visibility(visible))
         .on_focus(|s, focused, _| {
+            s.player.refresh_visibility();
             if !focused {
                 s.space_held = false;
             }
@@ -1230,7 +1248,10 @@ fn scene_editor(s: &mut App) {
         .designs
         .iter()
         .find(|d| want.as_deref().is_some_and(|w| d.id == w || d.name == w))
-        .or_else(|| h.designs.iter().find(|d| d.node_count > 0))
+        .or_else(|| {
+            let db = s.db.as_ref().ok()?;
+            h.designs.iter().find(|d| db.current_design(&d.id).is_ok_and(|(_, doc)| !doc.nodes.is_empty()))
+        })
         .map(|d| d.id.clone());
     if let Some(id) = pick {
         s.open(&id);
@@ -1336,7 +1357,7 @@ fn scene_settings(s: &mut App) {
 fn scene_palette(s: &mut App) {
     scene_editor(s);
     let designs = match &s.db {
-        Ok(db) => db.list(sheet_db::Listing::Active).unwrap_or_default(),
+        Ok(db) => db.design_heads(sheet_db::Listing::Active).unwrap_or_default(),
         Err(_) => Vec::new(),
     };
     s.palette = Some(palette::Palette { query: rune::TextEdit::new(""), at: 0, designs });
@@ -1461,10 +1482,6 @@ fn main() {
         .titlebar(rune::Titlebar::new(48.0).traffic_lights(18.0, 17.0))
         .window_backdrop(backdrop)
         .on_quit(save_cameras_on_quit)
-        // Three drawables on every display. Rune 4ea92d0 defaults 60 Hz macOS windows to two,
-        // which stalls `nextDrawable()` and drops panning and animations to 30 fps. Rune fixed
-        // that in e6beda393; drop this line once the pin includes it.
-        .frame_latency(2)
         // The window's vibrancy and the titlebar capsules.
         .max_native_materials(12);
     #[cfg(target_os = "linux")]
@@ -1475,7 +1492,25 @@ fn main() {
     let app = menu::install_file_menu(app);
     #[cfg(target_os = "macos")]
     let app = window_haptics::install(app);
-    app.run();
+    // Rune coalesces wakeups. Poll still checks for edits from standalone MCP processes.
+    let handle = app.handle();
+    app.init(move || {
+        let mut state = App::init();
+        if !state.headless {
+            let window = handle.clone();
+            state.player.observe_window(move || window.is_visible() && window.is_minimized() != Some(true));
+            if let Screen::Home(home) = &mut state.screen {
+                let thumbnails = handle.clone();
+                home.on_previews_ready(move || thumbnails.wake());
+            }
+        }
+        if let Ok(db) = &state.db {
+            let edits = handle.clone();
+            db.on_edit(move || edits.wake());
+        }
+        state.images.on_ready(move || handle.wake());
+        state
+    }).run();
 }
 
 /// Remembers where each open design's camera was, so the next launch reopens there.
@@ -1492,6 +1527,54 @@ fn save_cameras_on_quit(app: &mut App, _: &mut Tx) {
     for ed in background.iter_mut() {
         ed.save_cameras(db);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn closing_a_tab_releases_snapshots_and_the_last_one_retires_image_loads() {
+    let mut app = App::init_at(":memory:".into(), true);
+    let db = app.db.as_ref().expect("db");
+    let a = db.create("One").expect("one").id;
+    let b = db.create("Two").expect("two").id;
+    app.open(&a);
+    app.open(&b);
+    let held_by_reader = app.db.as_ref().expect("db").snapshot_at(&a, None, 0).expect("shared");
+    app.images.get("asset:absent");
+    assert!(!app.images.is_empty());
+    app.close_tab(&a);
+    assert!(app.db.as_ref().expect("db").snapshot_at(&a, None, 0).is_none());
+    assert_eq!(held_by_reader.name, "One");
+    assert!(!app.images.is_empty(), "keep the active tab's images");
+    app.close_tab(&b);
+    assert!(app.images.is_empty());
+    assert!(app.db.as_ref().expect("db").snapshot_at(&b, None, 0).is_none());
+    app.open(&a);
+    assert_eq!(app.editor().expect("reopen").design.id, a);
+}
+
+#[cfg(test)]
+#[test]
+fn the_library_follows_agent_edits_without_waiting_for_the_cross_process_poll() {
+    let dir = tempfile::tempdir().expect("catalog");
+    let path = dir.path().join("sheet.db");
+    let app = App::init_at(path.clone(), true);
+    let agent = Db::open_worker(&path).expect("agent");
+    let mut rt = rune::Runtime::new(app, view, (960.0, 620.0), rune::Env::default());
+    let design = agent.create("Original").expect("new design");
+    rt.update(|app, tx| {
+        assert!(poll(app, 0.2, tx));
+        let Screen::Home(home) = &app.screen else { panic!("library") };
+        assert_eq!(home.designs[0].name, "Original");
+    });
+    agent.rename(&design.id, "Renamed").expect("rename");
+    rt.update(|app, tx| {
+        poll(app, 0.21, tx);
+        let Screen::Home(home) = &app.screen else { panic!("library") };
+        assert_eq!(home.designs[0].name, "Original", "coalesce a burst");
+        assert!(poll(app, 0.32, tx));
+        let Screen::Home(home) = &app.screen else { panic!("library") };
+        assert_eq!(home.designs[0].name, "Renamed");
+    });
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@
 //! `ShaderMount` draws it into a canvas: `u_time` is seconds × speed, `u_resolution` the
 //! canvas in device pixels, `u_pixelRatio` the scale it renders at.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen};
@@ -28,17 +29,43 @@ impl std::fmt::Display for RenderError {
 
 impl std::error::Error for RenderError {}
 
+struct CachedProgram {
+    definition: Cow<'static, Shader>,
+    result: Result<Program, String>,
+}
+
+// The registry is immutable. A caller can also supply a mutable definition
+// with the same name, so only borrow a verified registry entry.
+fn definition(shader: &Shader) -> Cow<'static, Shader> {
+    match crate::get(&shader.name) {
+        Some(builtin) if std::ptr::eq(builtin, shader) => Cow::Borrowed(builtin),
+        _ => Cow::Owned(shader.clone()),
+    }
+}
+
 struct Program {
     pipeline: wgpu::RenderPipeline,
-    layout: wgpu::BindGroupLayout,
     block: Block,
-    noise: bool,
+    buffer: wgpu::Buffer,
+    bind: wgpu::BindGroup,
+    time: Option<u64>,
+    noise_aspect: f32,
+    inputs: Option<Inputs>,
+}
+
+struct Inputs {
+    params: Params,
+    size: (u32, u32),
+    scale: f32,
 }
 
 pub struct Renderer {
+    #[cfg(test)]
+    pub(super) lifetime: std::sync::Arc<()>,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    programs: HashMap<String, Result<Program, String>>,
+    programs: HashMap<String, CachedProgram>,
+    target: Option<Offscreen>,
     noise: Option<(wgpu::TextureView, wgpu::Sampler, f32)>,
 }
 
@@ -51,7 +78,11 @@ pub struct Frame {
 
 impl Renderer {
     pub fn new(gpu: &Gpu) -> Renderer {
-        Renderer { device: gpu.device.clone(), queue: gpu.queue.clone(), programs: HashMap::new(), noise: None }
+        Renderer {
+            #[cfg(test)]
+            lifetime: Default::default(),
+            device: gpu.device.clone(), queue: gpu.queue.clone(), programs: HashMap::new(), target: None, noise: None,
+        }
     }
 
     fn noise(&mut self) -> &(wgpu::TextureView, wgpu::Sampler, f32) {
@@ -87,8 +118,10 @@ impl Renderer {
         })
     }
 
-    fn compile(device: &wgpu::Device, shader: &Shader) -> Result<Program, String> {
+    fn compile(&mut self, shader: &Shader) -> Result<Program, String> {
         let r = glsl::rewrite(crate::vertex_source(), &shader.fragment).map_err(|e| e.to_string())?;
+        let noise_aspect = if r.samples_noise || shader.noise { self.noise().2 } else { 1.0 };
+        let device = &self.device;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let vs_src = to_wgsl(&r.vertex, naga::ShaderStage::Vertex).map_err(|e| format!("vertex: {e}"))?;
         let fs_src = to_wgsl(&r.fragment, naga::ShaderStage::Fragment)?;
@@ -131,7 +164,23 @@ impl Renderer {
         if let Some(e) = pollster_block(scope.pop()) {
             return Err(e.to_string());
         }
-        Ok(Program { pipeline, layout, block: r.block, noise: r.samples_noise })
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("paper uniforms"),
+            size: r.block.size as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }];
+        if let Some((view, sampler, _)) = self.noise.as_ref().filter(|_| r.samples_noise) {
+            entries.push(wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(view) });
+            entries.push(wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) });
+        }
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("paper"), layout: &layout, entries: &entries });
+        // Match exactly the declarations that glsl::pack accepts for a scalar.
+        let time = r.block.member("u_time")
+            .filter(|m| matches!(m.ty, glsl::Ty::Float | glsl::Ty::Bool))
+            .map(|m| m.offset as u64);
+        Ok(Program { pipeline, block: r.block, buffer, bind, time, noise_aspect, inputs: None })
     }
 
     /// Draws `shader` with `params` into a box of `size` CSS px at `scale` device pixels per px
@@ -143,30 +192,46 @@ impl Renderer {
             scale = (MAX_PIXELS / (w * h)).sqrt();
         }
         let (pw, ph) = (((w * scale).round() as u32).clamp(1, 8192), ((h * scale).round() as u32).clamp(1, 8192));
-        let noise_aspect = if shader.noise { self.noise().2 } else { 1.0 };
-        let device = self.device.clone();
-        let program = self.programs.entry(shader.name.clone()).or_insert_with(|| Self::compile(&device, shader));
-        let program = program.as_ref().map_err(|e| RenderError::Compile { shader: shader.name.clone(), detail: e.clone() })?;
-
-        let mut values = shader.uniforms(params);
-        values.insert("u_time".into(), Uniform::Float(seconds * params.number("speed") as f32));
-        values.insert("u_resolution".into(), Uniform::Vec2([pw as f32, ph as f32]));
-        values.insert("u_pixelRatio".into(), Uniform::Float(scale));
-        values.insert("u_noiseTextureAspectRatio".into(), Uniform::Float(noise_aspect));
-        let bytes = glsl::pack(&program.block, &values);
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("paper uniforms"), size: bytes.len() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        self.queue.write_buffer(&buffer, 0, &bytes);
-        let (layout, pipeline, uses_noise) = (program.layout.clone(), program.pipeline.clone(), program.noise);
-        let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }];
-        if uses_noise {
-            self.noise();
+        let program = match self.programs.get_mut(&shader.name) {
+            Some(p) if std::ptr::eq(p.definition.as_ref(), shader) => &mut p.result,
+            Some(p) if p.definition.fragment == shader.fragment && p.definition.noise == shader.noise => {
+                // A different parameter table or set of constants can reuse the
+                // pipeline, but the next draw must pack its own uniform block.
+                if p.definition.params != shader.params || p.definition.constants != shader.constants {
+                    p.definition = definition(shader);
+                    if let Ok(program) = &mut p.result {
+                        program.inputs = None;
+                    }
+                }
+                &mut p.result
+            }
+            _ => {
+                let entry = CachedProgram { definition: definition(shader), result: self.compile(shader) };
+                &mut self.programs.entry(shader.name.clone()).insert_entry(entry).into_mut().result
+            }
+        };
+        let program = program.as_mut().map_err(|e| RenderError::Compile { shader: shader.name.clone(), detail: e.clone() })?;
+        let time = seconds * params.number("speed") as f32;
+        // Readback finishes each submission before the next render. A program
+        // can keep its bindings and most animation frames only update u_time.
+        if program.inputs.as_ref().is_some_and(|i| i.size == (pw, ph) && i.scale == scale && &i.params == params) {
+            if let Some(offset) = program.time {
+                self.queue.write_buffer(&program.buffer, offset, &time.to_le_bytes());
+            }
+        } else {
+            let mut values = shader.uniforms(params);
+            values.insert("u_time".into(), Uniform::Float(time));
+            values.insert("u_resolution".into(), Uniform::Vec2([pw as f32, ph as f32]));
+            values.insert("u_pixelRatio".into(), Uniform::Float(scale));
+            values.insert("u_noiseTextureAspectRatio".into(), Uniform::Float(program.noise_aspect));
+            let bytes = glsl::pack(&program.block, &values);
+            self.queue.write_buffer(&program.buffer, 0, &bytes);
+            program.inputs = Some(Inputs { params: params.clone(), size: (pw, ph), scale });
         }
-        if let Some((view, sampler, _)) = self.noise.as_ref().filter(|_| uses_noise) {
-            entries.push(wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(view) });
-            entries.push(wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) });
-        }
-        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("paper"), layout: &layout, entries: &entries });
-        let target = Offscreen::new(&self.device, pw, ph);
+        // Keep a single target. Switching dimensions drops the old allocation
+        // before creating a new one, including during a sequence of resizes.
+        let target = self.target.take().filter(|t| (t.width, t.height) == (pw, ph))
+            .unwrap_or_else(|| Offscreen::new(&self.device, pw, ph));
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -182,13 +247,17 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind, &[]);
+            pass.set_pipeline(&program.pipeline);
+            pass.set_bind_group(0, &program.bind, &[]);
             pass.draw(0..6, 0..1);
         }
         target.copy(&mut encoder);
         self.queue.submit([encoder.finish()]);
         let mut rgba = target.read(&self.device);
+        // Don't hold oversized export targets (texture plus staging buffer).
+        if pw * ph <= 2_500_000 {
+            self.target = Some(target);
+        }
         unpremultiply(&mut rgba);
         Ok(Frame { width: pw, height: ph, rgba })
     }

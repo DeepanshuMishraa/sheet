@@ -1,7 +1,5 @@
 //! MCP review tools. A claim is a short lease, and fixes wait on Sheet's existing branch review.
 
-use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -163,10 +161,17 @@ fn crop_area(
 }
 
 impl Ctx<'_> {
+    fn comment_author(&self) -> String {
+        sheet_db::comments::agent_author(&self.agent.name, &self.agent.session)
+    }
+
     pub(crate) fn comments_tool(&self, name: &str, args: &Value) -> Out {
         let design = str_arg(args, "designId")?;
         match name {
             "listComments" | "waitForComments" => return self.comments_list(name, design, args),
+            _ if self.agent.session.is_empty() && name != "getCommentContext" => {
+                return Err(ToolError("Initialize a new MCP session before changing comments.".into()));
+            }
             "createComment" => return self.create_comment(design, args),
             "claimComment" if args.get("commentIds").is_some() => {
                 let ids = ids(args, "commentIds", "commentId")?;
@@ -200,7 +205,7 @@ impl Ctx<'_> {
                 let reply = self.db.reply_to_comment(
                     design,
                     id,
-                    &self.agent.name,
+                    &self.comment_author(),
                     str_arg(args, "body")?,
                 )?;
                 Ok(json!({ "commentId": id, "message": reply }))
@@ -211,7 +216,7 @@ impl Ctx<'_> {
                     design,
                     id,
                     message,
-                    &self.agent.name,
+                    &self.comment_author(),
                     str_arg(args, "body")?,
                 )?;
                 Ok(json!({ "commentId": id, "messageId": message }))
@@ -220,7 +225,7 @@ impl Ctx<'_> {
                 let message = str_arg(args, "messageId")?;
                 let agree = args.get("agree").and_then(Value::as_bool).unwrap_or(true);
                 self.db
-                    .set_comment_agreement(design, id, message, &self.agent.name, agree)?;
+                    .set_comment_agreement(design, id, message, &self.comment_author(), agree)?;
                 Ok(json!({ "commentId": id, "messageId": message, "agree": agree }))
             }
             "claimComment" => {
@@ -383,7 +388,7 @@ impl Ctx<'_> {
                 anchor,
                 label: &label,
                 body: str_arg(args, "body")?,
-                author: &self.agent.name,
+                author: &self.comment_author(),
                 markup,
                 assign: None,
             },
@@ -443,7 +448,7 @@ impl Ctx<'_> {
         };
         markup.extend(c.markup);
         result["crop"] = json!({ "pageId": page_id, "rect": rect });
-        match sheet_render::capture::capture_region(Rc::new(Arc::unwrap_or_clone(doc)), &page_id, rect, &markup, &images)
+        match sheet_render::capture::capture_region(doc, &page_id, rect, &markup, &images)
         {
             Ok(image) => Ok(json!({ (CONTENT_KEY): [
                 { "type": "text", "text": result.to_string() },

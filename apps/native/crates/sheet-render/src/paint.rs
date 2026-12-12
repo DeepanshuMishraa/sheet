@@ -1,5 +1,7 @@
 //! Laid-out boxes → Rune elements: the design drawn the way a browser draws its HTML and CSS.
 
+use std::borrow::Cow;
+
 use rune::{Align, Color, El, LineCap, Shadow, Shape, el, rich};
 use sheet_css::cascade::StyledTree;
 use sheet_css::color::{ColorValue, parse_color};
@@ -532,9 +534,8 @@ fn text_el(run: &TextRun, w: f32, h: f32, tint: Option<Color>) -> El {
 }
 
 /// Paint order among siblings: in-flow boxes, then positioned ones by `z-index`.
-pub fn in_paint_order(layout: &Layout, styled: &StyledTree, kids: &[usize]) -> Vec<usize> {
-    let mut out = kids.to_vec();
-    out.sort_by_key(|&i| {
+pub fn in_paint_order<'a>(layout: &Layout, styled: &StyledTree, kids: &'a [usize]) -> Cow<'a, [usize]> {
+    let layer = |&i: &usize| {
         let b = &layout.boxes[i];
         let style = &styled.nodes[b.styled].style;
         if b.anonymous || style.position == Position::Static {
@@ -542,11 +543,35 @@ pub fn in_paint_order(layout: &Layout, styled: &StyledTree, kids: &[usize]) -> V
         } else {
             style.z_index.map_or(1, |z| if z < 0 { -1 } else { i64::from(z) + 1 })
         }
-    });
-    out
+    };
+    // Hit testing takes this path for every pointer move. Most sibling lists
+    // are already in paint order, especially text runs and in-flow children.
+    if kids.len() < 2 || kids.iter().map(layer).is_sorted() {
+        return Cow::Borrowed(kids);
+    }
+    let mut sorted = kids.to_vec();
+    sorted.sort_by_key(layer);
+    Cow::Owned(sorted)
 }
 
 impl Paint<'_> {
+    /// Only a clipped, undecorated root has a known conservative paint bound.
+    /// A child of an overflow-visible box can be arbitrarily far outside it.
+    pub fn clipped_outside(&self, i: usize, [left, top, right, bottom]: [f32; 4]) -> bool {
+        let b = &self.layout.boxes[i];
+        let [x, y, w, h] = b.rect;
+        if !(x + w.max(0.0) < left || y + h.max(0.0) < top || x > right || y > bottom) {
+            return false;
+        }
+        let node = &self.styled.nodes[b.styled];
+        let s = &node.style;
+        !b.anonymous && !matches!(b.content, Content::Text(_))
+            && (s.overflow_x != sheet_css::style::Overflow::Visible || s.overflow_y != sheet_css::style::Overflow::Visible)
+            && s.transforms.is_empty() && s.shadows.is_empty() && s.drop_shadows.is_empty()
+            && s.filter_blur == 0.0 && s.backdrop_blur == 0.0
+            && node.node_id().and_then(|id| self.doc.nodes.get(id)).and_then(sheet_model::frames::DeviceFrame::of).is_none()
+    }
+
     pub fn boxed(&self, i: usize, parent: [f32; 2], live: &dyn Fn(&str) -> Option<El>) -> Option<El> {
         self.boxed_with(i, parent, live, &|_, _, _, content| content)
     }
@@ -565,6 +590,33 @@ impl Paint<'_> {
         let clips = s.overflow_x != sheet_css::style::Overflow::Visible
             || s.overflow_y != sheet_css::style::Overflow::Visible;
         let [x, y, w, h] = b.rect;
+        // Layout has already resolved inline formatting. A plain paragraph needs one
+        // Rune text element after its anonymous run has been positioned.
+        if b.anonymous && s.text_shadows.is_empty() && let Content::Text(run) = &b.content {
+            return Some(text_el(run, w, h, None).absolute(x - parent[0], y - parent[1]));
+        }
+        let media = if b.anonymous { None } else { node.node_id().and_then(|id| self.media.frame(id)) };
+        if let [only] = b.children.as_slice()
+            && !b.anonymous && matches!(b.content, Content::Box)
+            && let child = &self.layout.boxes[*only]
+            && child.anonymous && child.styled == b.styled
+            && let Content::Text(run) = &child.content
+            && let Some(id) = node.node_id()
+            && media.is_none() && !clips && s.visible && s.opacity == 1.0
+            && !s.background_color.is_visible() && s.background_images.is_empty()
+            && s.transforms.is_empty() && s.shadows.is_empty() && s.drop_shadows.is_empty() && s.text_shadows.is_empty()
+            && s.brightness == 1.0 && s.filter_blur == 0.0 && s.backdrop_blur == 0.0
+            && [s.border.top, s.border.right, s.border.bottom, s.border.left].iter().all(|side| side.used_width() == 0.0)
+            && self.doc.nodes.get(id).and_then(sheet_model::frames::DeviceFrame::of).is_none()
+        {
+            let [tx, ty, tw, th] = child.rect;
+            let text = text_el(run, tw, th, None).key(id.to_owned()).absolute(tx - parent[0], ty - parent[1]);
+            let text = wrap(id, [x - parent[0], y - parent[1], w, h], false, text);
+            return Some(match live(id) {
+                Some(wrapper) => wrapper.child(text),
+                None => text,
+            });
+        }
         let mut e = el().absolute(x - parent[0], y - parent[1]).size(w.max(0.0), h.max(0.0));
         if !b.anonymous
             && let Some(id) = node.node_id()
@@ -629,10 +681,7 @@ impl Paint<'_> {
                 }
             }
         }
-        if !b.anonymous
-            && let Some(id) = node.node_id()
-            && let Some(px) = self.media.frame(id)
-        {
+        if let Some(px) = media {
             e = e.child(el().absolute(0.0, 0.0).size(w, h).clip_corners(corners(s, w, h)).child(el().size(w, h).pixels_fit(&px, rune::SurfaceFit::Fill)));
         }
         match &b.content {
@@ -661,7 +710,7 @@ impl Paint<'_> {
             }
             _ => {}
         }
-        for c in in_paint_order(self.layout, self.styled, &b.children) {
+        for &c in in_paint_order(self.layout, self.styled, &b.children).iter() {
             if let Some(child) = self.boxed_with(c, [x, y], live, wrap) {
                 e = e.child(child);
             }
@@ -683,18 +732,27 @@ impl Paint<'_> {
 
     /// The page's top-level boxes in paint order, for drawing each one on its own (and
     /// rebuilding only the ones that changed).
-    pub fn roots(&self) -> Vec<usize> {
+    pub fn roots(&self) -> Cow<'_, [usize]> {
         self.layout.boxes.first().map(|root| in_paint_order(self.layout, self.styled, &root.children)).unwrap_or_default()
     }
 
     /// The whole page as one element of the page's laid-out size.
     pub fn world(&self, background: Option<Color>, live: &dyn Fn(&str) -> Option<El>) -> El {
+        self.world_in(background, live, None)
+    }
+
+    /// An export sees the same paint order, including any overlapping frames.
+    /// Skip only clipped roots which cannot contribute to the crop.
+    pub(crate) fn world_in(&self, background: Option<Color>, live: &dyn Fn(&str) -> Option<El>, bounds: Option<[f32; 4]>) -> El {
         let Some(root) = self.layout.boxes.first() else { return el() };
         let mut world = el().size(self.layout.size.0, self.layout.size.1);
         if let Some(bg) = background {
             world = world.fill(bg);
         }
-        for c in in_paint_order(self.layout, self.styled, &root.children) {
+        for &c in in_paint_order(self.layout, self.styled, &root.children).iter() {
+            if bounds.is_some_and(|area| self.clipped_outside(c, area)) {
+                continue;
+            }
             if let Some(child) = self.boxed(c, [0.0, 0.0], live) {
                 world = world.child(child);
             }

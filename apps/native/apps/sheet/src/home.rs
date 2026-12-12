@@ -1,13 +1,15 @@
 //! The design browser: one calm grid of designs, led by a blank canvas to start the next one.
 //! A tile lifts toward the pointer; deleting is immediate and undoable for a few seconds.
 
+mod previews;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use rune::{Color, Cx, El, ScrollSpec, Shadow, col, el, row};
-use sheet_db::{DesignSummary, Listing};
+use sheet_db::{DesignHead, Listing};
 
 use crate::App;
 use crate::menu::{Anchor, Item, Menu};
@@ -28,9 +30,15 @@ pub struct Thumb {
     pub revision: i64,
     /// `None` once it shows every image it asks for (or they failed): images that arrive
     /// for other designs then leave it alone, and it is kept on disk between launches.
-    pub awaiting: Option<u64>,
+    awaiting: Option<(u64, sheet_render::Images)>,
     /// `None` for a file that could not be read or drawn.
     pub preview: Option<Rc<Preview>>,
+}
+
+impl Thumb {
+    fn needs_redraw(&self) -> bool {
+        self.awaiting.as_ref().is_some_and(|(seen, batch)| *seen != batch.generation())
+    }
 }
 
 /// The most recent archive operation, while its shortcut to restore is visible.
@@ -62,7 +70,7 @@ const MIN_COL: f32 = 220.0;
 const RADIUS: f32 = 14.0;
 
 pub struct Home {
-    pub designs: Vec<DesignSummary>,
+    pub designs: Vec<DesignHead>,
     pub archived: bool,
     pub by_name: bool,
     pub list_view: bool,
@@ -79,19 +87,56 @@ pub struct Home {
     /// Where thumbnails are kept between launches (`<design id>@<revision>.png`), so the file
     /// list shows without laying out and drawing every design again; `None` keeps none.
     pub thumbs: Option<PathBuf>,
-    /// Designs whose tile has been built. In a large library only these get thumbnails, so
-    /// a thousand designs hold the pictures of the ones scrolled past, not all of them.
-    seen: std::cell::RefCell<std::collections::HashSet<String>>,
+    /// Row order and the viewport of a virtual grid. The New design tile is excluded.
+    by_name_order: std::cell::OnceCell<Vec<usize>>,
+    preview_range: std::ops::Range<usize>,
+    grid_version: u64,
+    loader: previews::Loader,
 }
 
 impl Home {
     pub fn new(images: sheet_render::Images, player: sheet_shaders::Player, thumbs: Option<PathBuf>) -> Home {
-        Home { designs: Vec::new(), archived: false, by_name: false, list_view: false, previews: HashMap::new(), error: None, images, player, hovered: None, pending_delete: None, confirm_delete: None, thumbs, seen: Default::default() }
+        Home { designs: Vec::new(), archived: false, by_name: false, list_view: false, previews: HashMap::new(), error: None, images, player, hovered: None, pending_delete: None, confirm_delete: None, thumbs, by_name_order: Default::default(), preview_range: 0..0, grid_version: 0, loader: Default::default() }
     }
 
-    /// Whether `id` needs a thumbnail: every design in a small library, the ones shown in a large one.
-    fn wanted(&self, id: &str) -> bool {
-        self.designs.len() <= VIRTUAL_FROM || self.seen.borrow().contains(id)
+    fn design_at(&self, i: usize) -> Option<&DesignHead> {
+        let index = if self.by_name {
+            *self.by_name_order.get_or_init(|| {
+                let mut order: Vec<_> = (0..self.designs.len()).collect();
+                order.sort_by_cached_key(|&i| self.designs[i].name.to_lowercase());
+                order
+            }).get(i)?
+        } else { i };
+        self.designs.get(index)
+    }
+
+    fn preview_designs(&self) -> impl Iterator<Item = &DesignHead> {
+        let range = if self.archived || self.list_view {
+            0..0
+        } else if self.designs.len() <= VIRTUAL_FROM {
+            0..self.designs.len()
+        } else {
+            self.preview_range.clone()
+        };
+        range.filter_map(|i| self.design_at(i))
+    }
+
+    /// Draw the visible rows and keep nearby pictures for scrolling back.
+    /// Each decoded 2x thumbnail costs nearly 1.5 MiB, even on a cache hit.
+    fn visible_rows(&mut self, rows: std::ops::Range<usize>, columns: usize) {
+        let count = self.designs.len();
+        let cell = |row: usize| (row * columns).saturating_sub(1).min(count);
+        let range = cell(rows.start)..cell(rows.end);
+        if self.preview_range != range {
+            self.preview_range = range;
+            self.viewport_changed();
+        }
+        let pad = rows.len().max(1);
+        let nearby = cell(rows.start.saturating_sub(pad))..cell(rows.end + pad);
+        if !self.previews.is_empty() {
+            let keep: std::collections::HashSet<_> = nearby.filter_map(|i| self.design_at(i).map(|d| d.id.clone())).collect();
+            self.previews.retain(|id, _| keep.contains(id));
+        }
     }
 
     pub fn listing(&self) -> Listing {
@@ -99,15 +144,22 @@ impl Home {
     }
 
     /// Lists the files again and drops previews that are out of date. The previews themselves
-    /// are built by [`Home::build_previews`] a few per frame, so the window shows at once.
+    /// are built by [`Home::build_previews`] after the window appears.
     pub fn refresh(&mut self, db: &sheet_db::Db) {
-        match db.list(self.listing()) {
-            Ok(list) => {
-                self.designs = list;
-                self.error = None;
-            }
+        match db.design_heads(self.listing()) {
+            Ok(list) => self.replace_designs(db, list),
             Err(e) => self.error = Some(format!("Your designs could not be listed: {e}. Nothing was changed; reopen Sheet to try again.")),
         }
+    }
+
+    pub fn replace_designs(&mut self, db: &sheet_db::Db, designs: Vec<DesignHead>) {
+        if self.designs != designs {
+            self.viewport_changed();
+        }
+        self.designs = designs;
+        self.by_name_order.take();
+        self.grid_version = self.grid_version.wrapping_add(1);
+        self.error = None;
         // Keep thumbnails until their design changes or is permanently deleted, so an undone
         // delete shows its tile again at once.
         if !self.previews.is_empty() && let Ok(revisions) = db.design_revisions() {
@@ -160,69 +212,12 @@ impl Home {
 
     /// Whether some listed file has no thumbnail, or one drawn before images it shows arrived.
     pub fn previews_pending(&self) -> bool {
-        let generation = self.images.generation();
-        self.designs.iter().filter(|d| self.wanted(&d.id)).any(|d| self.previews.get(&d.id).is_none_or(|t| t.revision != d.revision || t.awaiting.is_some_and(|g| g != generation)))
+        self.preview_designs().any(|d| self.previews.get(&d.id).is_none_or(|t| t.revision != d.revision || t.needs_redraw()))
     }
 
     /// Whether some thumbnail was drawn while an image it shows was still decoding.
     pub fn previews_awaiting(&self) -> bool {
-        self.previews.values().any(|t| t.awaiting.is_some())
-    }
-
-    /// Draws missing (then image-stale) thumbnails, newest first, for about `budget` of wall
-    /// time (at least one). Returns whether any was drawn; a stale one stays up until its
-    /// replacement is ready, and a file that can't be read shows an empty tile.
-    pub fn build_previews(&mut self, db: &sheet_db::Db, budget: Duration) -> bool {
-        let start = Instant::now();
-        let generation = self.images.generation();
-        let mut todo: Vec<(bool, String, i64)> = self
-            .designs
-            .iter()
-            .filter(|d| self.wanted(&d.id))
-            .filter_map(|d| match self.previews.get(&d.id) {
-                Some(t) if t.revision == d.revision => t.awaiting.is_some_and(|g| g != generation).then(|| (true, d.id.clone(), d.revision)),
-                _ => Some((false, d.id.clone(), d.revision)),
-            })
-            .collect();
-        // Missing ones first; `sort_by_key` is stable, so newest first within each group.
-        todo.sort_by_key(|(stale, ..)| *stale);
-        // Kept thumbnails also depend on the images they show; without a stamp none are kept.
-        let stamp = if todo.is_empty() { None } else { db.asset_stamp().ok() };
-        let kept = self.thumbs.as_deref().zip(stamp);
-        let mut built = false;
-        for (stale, id, revision) in todo {
-            if built && start.elapsed() > budget {
-                break;
-            }
-            built = true;
-            // One kept from an earlier launch decodes in a millisecond or two; drawing one
-            // lays out and paints the whole design.
-            if !stale && let Some(preview) = kept.and_then(|(dir, stamp)| read_thumb(dir, &id, revision, stamp)) {
-                self.previews.insert(id, Thumb { revision, awaiting: None, preview: Some(Rc::new(preview)) });
-                continue;
-            }
-            let (((preview, external), failed), awaiting) = sheet_render::Images::awaiting(|| sheet_render::Images::failing(|| sheet_render::Images::external(|| {
-                db.get(&id).ok().and_then(|rec| {
-                    let (styled, layout) = sheet_render::lay_out(&rec.document, &None, &self.images);
-                    match sheet_render::thumbnail(Rc::new(rec.document), styled, layout, THUMB, THUMB_PAD, 2.0, &self.images) {
-                        Ok(Some(px)) => Some(Preview::Image(px)),
-                        Ok(None) => Some(Preview::Empty),
-                        Err(e) => {
-                            eprintln!("[sheet] the thumbnail of design {id} could not be drawn ({e}); its tile stays empty");
-                            None
-                        }
-                    }
-                })
-            })));
-            // One drawn without an image it shows (still loading, or broken) isn't kept, nor one
-            // showing a file or URL: that can change with no new revision or asset stamp.
-            if !awaiting && !failed && !external && let (Some((dir, stamp)), Some(preview)) = (kept, &preview) {
-                write_thumb(dir, &id, revision, stamp, preview);
-            }
-            let awaiting = awaiting.then_some(generation);
-            self.previews.insert(id, Thumb { revision, awaiting, preview: preview.map(Rc::new) });
-        }
-        built
+        self.preview_designs().any(|d| self.previews.get(&d.id).is_some_and(|t| t.awaiting.is_some()))
     }
 
     /// Thumbnails are images; the file list runs no live shaders, so the player stops.
@@ -447,7 +442,7 @@ fn new_tile(t: &Theme, hovered: bool) -> El {
 /// One design: its picture, which lifts and leans in a little under the pointer, then its name
 /// and when it last changed. The menu button shows on hover (or focus) and stays while its
 /// menu is open.
-fn tile(t: &Theme, d: &DesignSummary, p: Option<&Rc<Preview>>, hovered: bool, menu_key: Option<&str>, order: usize) -> El {
+fn tile(t: &Theme, d: &DesignHead, p: Option<&Rc<Preview>>, hovered: bool, menu_key: Option<&str>, order: usize) -> El {
     let key = format!("tile/{}", d.id);
     let (id_open, id_menu, id_more, hover_key) = (d.id.clone(), d.id.clone(), d.id.clone(), key.clone());
     let more_key = format!("more/{}", d.id);
@@ -522,7 +517,7 @@ fn first_name() -> Option<&'static str> {
         .as_deref()
 }
 
-fn summary(designs: &[DesignSummary]) -> String {
+fn summary(designs: &[DesignHead]) -> String {
     match designs {
         [] => "Nothing here yet. Start with a blank canvas, or ask your agent to make something.".into(),
         [d] => format!("1 design \u{b7} edited {}", ago(d.updated_at)),
@@ -567,7 +562,7 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
             grid = grid.grid_columns(&vec![rune::GridTrack::new(0.0, 1.0); columns]).gaps(GAP + 8.0, GAP)
                 .animated_changes().child(new_tile(t, home.hovered.as_deref() == Some("home/new")));
         }
-        for (order, d) in ordered(home).into_iter().enumerate() {
+        for (order, d) in (0..home.designs.len()).filter_map(|i| home.design_at(i)).enumerate() {
             grid = grid.child(design_cell(t, s, home, d, order + 1));
         }
         grid
@@ -618,19 +613,10 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
 
 /// Past this many designs the grid builds only the rows in view. Below it every tile is
 /// built, so tiles keep their arrival and reorder animations.
-const VIRTUAL_FROM: usize = 60;
-
-/// The designs in the order the grid shows them.
-fn ordered(home: &Home) -> Vec<&DesignSummary> {
-    let mut designs: Vec<_> = home.designs.iter().collect();
-    if home.by_name {
-        designs.sort_by_cached_key(|design| design.name.to_lowercase());
-    }
-    designs
-}
+const VIRTUAL_FROM: usize = 20;
 
 /// One design in the grid: a tile, or a line in the list and archive views.
-fn design_cell(t: &Theme, s: &App, home: &Home, d: &DesignSummary, order: usize) -> El {
+fn design_cell(t: &Theme, s: &App, home: &Home, d: &DesignHead, order: usize) -> El {
     let id = d.id.clone();
     if home.archived {
         let forget = id.clone();
@@ -661,9 +647,6 @@ fn design_cell(t: &Theme, s: &App, home: &Home, d: &DesignSummary, order: usize)
         Some(Anchor::Key(k)) => Some(k.as_str()),
         _ => None,
     };
-    if !home.seen.borrow().contains(&d.id) {
-        home.seen.borrow_mut().insert(d.id.clone());
-    }
     let lifted = home.hovered.as_deref().is_some_and(|k| k.strip_prefix("tile/") == Some(d.id.as_str()));
     tile(t, d, home.previews.get(&d.id).and_then(|t| t.preview.as_ref()), lifted, menu_key, order)
 }
@@ -675,12 +658,6 @@ fn virtual_grid(home: &Home, columns: usize, cell_w: f32) -> El {
     let per_row = if list { 1 } else { columns };
     let cells = home.designs.len() + usize::from(!list);
     let row_h = if list { 40.0 } else { cell_w * THUMB.1 / THUMB.0 + 12.0 + 40.0 + GAP + 8.0 };
-    let order = {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        ordered(home).iter().for_each(|d| d.id.hash(&mut h));
-        h.finish()
-    };
     col().key("home/rows").w_full().growth(rune::GrowthSpec::default())
         .virtual_rows(
             cells.div_ceil(per_row),
@@ -689,12 +666,11 @@ fn virtual_grid(home: &Home, columns: usize, cell_w: f32) -> El {
             move |s: &App, i| {
                 let crate::Screen::Home(home) = &s.screen else { return el() };
                 let t = &s.view_theme.get();
-                let designs = ordered(home);
                 let mut cells_row = row().w_full().gap(GAP).pb(if list { 6.0 } else { GAP + 8.0 });
                 for at in i * per_row..((i + 1) * per_row).min(cells) {
                     let cell = match at.checked_sub(usize::from(!list)) {
                         None => new_tile(t, home.hovered.as_deref() == Some("home/new")),
-                        Some(k) => match designs.get(k) {
+                        Some(k) => match home.design_at(k) {
                             Some(d) => design_cell(t, s, home, d, 0),
                             None => continue,
                         },
@@ -704,7 +680,16 @@ fn virtual_grid(home: &Home, columns: usize, cell_w: f32) -> El {
                 cells_row
             },
         )
-        .virtual_rows_version((list, columns, order))
+        .virtual_rows_version((list, columns, home.by_name, home.grid_version))
+        .on_visible_rows(move |s: &mut App, rows| {
+            if !list && let crate::Screen::Home(home) = &mut s.screen {
+                home.visible_rows(rows, columns);
+                if s.headless && let Ok(db) = &s.db {
+                    return home.settle_previews(db);
+                }
+            }
+            false
+        })
 }
 
 /// "Delete forever?": names the design and says it cannot come back.
@@ -739,7 +724,7 @@ mod tests {
     #[test]
     fn a_large_library_builds_and_draws_only_the_tiles_in_view() {
         let mut app = crate::App::init_at(":memory:".into(), true);
-        let total = VIRTUAL_FROM * 3;
+        let total = 180;
         app.with_home(|h, db| {
             for n in 0..total {
                 assert!(db.create(&format!("Design {n}")).is_ok());
@@ -748,16 +733,95 @@ mod tests {
         });
         let mut rt = rune::Runtime::new(app, crate::view, (1100.0, 760.0), rune::Env::default());
         rt.frame(0.0);
-        let tiles = rt.accessibility_tree().nodes.into_iter().filter(|(_, n)| n.author_id().is_some_and(|k| k.starts_with("tile/"))).count();
-        assert!(tiles > 0 && tiles < total / 2, "{tiles} of {total} tiles were built");
+        // Rune can build overscan rows beyond the grid's reported range.
+        // Include all visible tiles and at most one extra row of thumbnails.
+        let tiles: Vec<_> = rt.accessibility_tree().nodes.into_iter().filter_map(|(_, n)| {
+            let id = n.author_id()?.strip_prefix("tile/")?;
+            Some((id.to_owned(), n.bounds()?))
+        }).collect();
+        assert!(!tiles.is_empty() && tiles.len() < total / 2, "{} of {total} tiles were built", tiles.len());
         rt.update(|app, _| {
             let crate::Screen::Home(h) = &mut app.screen else { panic!("home") };
-            let Ok(db) = &app.db else { panic!("db") };
-            while h.previews_pending() {
-                h.build_previews(db, Duration::MAX);
+            assert!(!h.previews_pending(), "a snapshot must finish its tiles in the first frame");
+            assert!(!h.previews.is_empty());
+            assert_eq!(h.previews.len(), h.preview_designs().count());
+            let mut visible = 0;
+            for (id, rect) in tiles {
+                if rect.y0 < 760.0 - f64::from(GUTTER) && rect.y1 > 52.0 {
+                    assert!(h.previews.contains_key(&id), "missing tile at {rect:?}");
+                    visible += 1;
+                }
             }
-            assert_eq!(h.previews.len(), tiles, "thumbnails are drawn for the tiles shown, no more");
+            assert!(visible > 0 && h.previews.len() <= visible + 4);
         });
+        rt.wheel_event(rune::WheelEvent::new(0.0, -2400.0).at(500.0, 400.0).precise(true));
+        for frame in 1..=12 {
+            rt.frame(f64::from(frame) / 60.0);
+        }
+        rt.update(|app, _| {
+            let crate::Screen::Home(h) = &mut app.screen else { panic!("home") };
+            assert!(h.preview_range.start > 0, "the grid scrolled");
+            assert!(!h.previews_pending());
+            assert!(h.previews.len() < total / 2, "scrolling keeps only nearby images");
+        });
+    }
+
+    #[test]
+    fn a_worker_result_for_an_old_revision_cannot_replace_a_newer_tile() {
+        let dir = tempfile::tempdir().expect("directory");
+        let db = sheet_db::Db::open(&dir.path().join("sheet.db")).expect("open");
+        let design = db.create("Catalog").expect("create");
+        let mut h = home_with(&db);
+        let (wake, ready) = std::sync::mpsc::channel();
+        h.on_previews_ready(move || { let _ = wake.send(std::thread::current().id()); });
+        assert!(!h.build_previews(&db, Duration::ZERO));
+        let worker = ready.recv_timeout(Duration::from_secs(5)).expect("worker wake");
+        assert_ne!(worker, std::thread::current().id());
+        assert!(h.previews.is_empty(), "publication happens on the UI thread");
+
+        let record = db.get(&design.id).expect("record");
+        db.save(&design.id, &record.document, 0).expect("agent edit");
+        h.refresh(&db);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            h.build_previews(&db, Duration::ZERO);
+            if let Some(thumb) = h.previews.get(&design.id) {
+                assert_eq!(thumb.revision, 1);
+                assert!(matches!(thumb.preview.as_deref(), Some(Preview::Empty)));
+                break;
+            }
+            ready.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("new result");
+        }
+        assert!(!h.previews_pending());
+        h.park();
+    }
+
+    #[test]
+    fn scrolling_a_library_releases_far_thumbnails_and_follows_resorting() {
+        let db = sheet_db::Db::in_memory().expect("db");
+        for i in 0..180 {
+            db.create(&format!("Project {i:03}")).expect("design");
+        }
+        let mut h = home_with(&db);
+        h.by_name = true;
+        let first = h.design_at(0).expect("first").id.clone();
+        for start in 0..58 {
+            h.visible_rows(start..start + 3, 3);
+            let targets: Vec<_> = h.preview_designs().map(|d| (d.id.clone(), d.revision)).collect();
+            assert!(targets.len() <= 9, "only the three visible rows need thumbnails");
+            for (id, revision) in targets {
+                h.previews.insert(id, Thumb { revision, awaiting: None, preview: None });
+            }
+            assert!(!h.previews_pending());
+            assert!(h.previews.len() <= 27, "only the nearby rows are kept");
+        }
+        assert!(!h.previews.contains_key(&first));
+        db.rename(&first, "Zebra").expect("rename");
+        h.refresh(&db);
+        assert_eq!(h.design_at(179).expect("last").id, first);
+        assert!(h.previews_pending());
+        h.list_view = true;
+        assert!(!h.previews_pending(), "a text-only row needs no thumbnail");
     }
 
     #[test]
@@ -847,12 +911,16 @@ mod tests {
         let Ok(db) = sheet_db::Db::in_memory() else { panic!("db") };
         let (Ok(a), Ok(b)) = (db.create("A"), db.create("B")) else { panic!("create") };
         let mut home = home_with(&db);
-        let generation = home.images.generation();
+        let batch = home.images.thumbnail_batch();
+        let generation = batch.generation();
         home.previews.insert(a.id.clone(), Thumb { revision: a.revision, awaiting: None, preview: None });
-        home.previews.insert(b.id.clone(), Thumb { revision: b.revision, awaiting: Some(generation), preview: None });
+        home.previews.insert(b.id.clone(), Thumb { revision: b.revision, awaiting: Some((generation, batch.clone())), preview: None });
         assert!(!home.previews_pending());
-        home.previews.insert(b.id.clone(), Thumb { revision: b.revision, awaiting: Some(generation.wrapping_sub(1)), preview: None });
+        home.previews.insert(b.id.clone(), Thumb { revision: b.revision, awaiting: Some((generation.wrapping_sub(1), batch)), preview: None });
         assert!(home.previews_pending(), "an image arrived since B was drawn");
+        home.park();
+        assert!(home.previews.contains_key(&a.id));
+        assert!(!home.previews.contains_key(&b.id), "parking releases pending downloads");
         home.previews.insert(b.id.clone(), Thumb { revision: b.revision, awaiting: None, preview: None });
         assert!(!home.previews_pending(), "settled thumbnails ignore images other designs load");
     }

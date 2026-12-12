@@ -42,6 +42,82 @@ fn sample() -> Document {
 }
 
 #[test]
+fn indexed_roots_match_rebuilding_after_patches_and_moves() {
+    let mut warm = sample();
+    warm.nodes.get_mut("b").expect("child").set_place(None, 0.5);
+    let cold = warm.clone();
+    // The denormalized list can be incomplete on import. A patch still has
+    // to restore the canonical order even when children were already indexed.
+    assert_eq!(warm.index().children("b"), ["t"]);
+    let patch = Transaction::new("Type", vec![Operation::NodePatch {
+        id: "t".into(), patch: NodePatch::Text { text: "edited".into() },
+    }]);
+    let updated = warm.apply(&patch).expect("patch").document;
+    assert_eq!(updated.roots, ["b", "a"]);
+    assert_eq!(updated, cold.apply(&patch).expect("cold patch").document);
+    let moved = updated.apply(&Transaction::new("Move", vec![Operation::NodeMove {
+        id: "b".into(), parent_id: Some("a".into()), order: 4.0,
+    }])).expect("move").document;
+    assert_eq!(moved.roots, ["a"]);
+    assert_eq!(moved.index().children("a"), ["b"]);
+}
+
+#[test]
+fn patches_share_other_layers_but_moves_and_direct_edits_reindex() {
+    use std::sync::Arc;
+    let original = sample();
+    let index = original.index();
+    let tx = Transaction::new("Patch", vec![Operation::NodePatch {
+        id: "t".into(), patch: NodePatch::Text { text: "new".into() },
+    }]);
+    let edit = original.apply(&tx).expect("patch");
+    let updated = edit.document;
+    assert!(Arc::ptr_eq(&index, &updated.index()));
+    assert!(std::ptr::eq(&original.nodes["b"], &updated.nodes["b"]));
+    assert!(!std::ptr::eq(&original.nodes["t"], &updated.nodes["t"]));
+    assert_eq!(original, updated.apply(&edit.inverse).expect("undo").document);
+    let json = serde_json::to_value(&updated).expect("wire shape");
+    assert_eq!(json["nodes"]["t"]["text"], "new");
+    assert_eq!(json["nodes"].as_object().expect("id map").len(), 3);
+    let reloaded = Document::parse(&updated.to_json()).expect("parse");
+    assert_eq!(reloaded, updated);
+    assert!(!Arc::ptr_eq(&updated.index(), &reloaded.index()));
+
+    let moved = updated.apply(&Transaction::new("Move", vec![Operation::NodeMove {
+        id: "t".into(), parent_id: Some("a".into()), order: 3.0,
+    }])).expect("move").document;
+    assert_eq!(moved.index().children("a"), ["b", "t"]);
+    assert!(moved.index().children("b").is_empty());
+    assert_eq!(index.children("b"), ["t"]);
+    let mut private = moved.clone();
+    private.nodes.get_mut("t").expect("text").set_place(Some("b".into()), 1.0);
+    assert_eq!(private.index().children("b"), ["t"]);
+    assert_eq!(moved.index().children("a"), ["b", "t"]);
+    private.nodes.remove("t");
+    assert!(private.index().children("b").is_empty());
+}
+
+#[test]
+fn read_projections_and_dirty_checks_preserve_transaction_semantics() {
+    let doc = sample();
+    let scope = doc.project(vec!["b".into()], ["b".into(), "t".into()]);
+    assert_eq!(scope.nodes.len(), 2);
+    assert_eq!(scope.nodes["b"].parent_id(), Some("a"));
+    assert_eq!(scope.roots, ["b"]);
+    let tx = Transaction::new("Edit", vec![Operation::NodePatch {
+        id: "t".into(), patch: NodePatch::Text { text: "updated".into() },
+    }]);
+    let edit = doc.clone().apply_owned(&tx).expect("apply");
+    let undo = edit.document.apply(&edit.inverse).expect("undo").document;
+    let mut metadata = doc.clone();
+    metadata.metadata.updated_at = 42.0;
+    for next in [&doc, &scope, &edit.document, &metadata, &undo] {
+        assert_eq!(doc.differs(next), !doc.diff(next).is_empty());
+    }
+    assert_eq!(undo, doc);
+}
+
+#[test]
 fn round_trips_the_ts_shape() {
     let doc = sample();
     let again = match Document::parse(&doc.to_json()) {

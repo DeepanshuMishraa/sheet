@@ -11,6 +11,7 @@ pub mod paint;
 pub mod text_host;
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use sheet_css::{Env, StyledTree};
 use sheet_layout::Layout;
@@ -29,11 +30,16 @@ pub fn lay_out(doc: &Document, page: &PageId, images: &Images) -> (StyledTree, L
 
 /// [`lay_out`] in a viewport of `size`, as a capture at a chosen width lays Page 1 out.
 pub fn lay_out_in(doc: &Document, page: &PageId, size: (f32, f32), images: &Images) -> (StyledTree, Layout) {
+    lay_out_roots(doc, &doc.visible_roots(page), size, images)
+}
+
+/// Lay out an independent set of roots at the original viewport. Callers must
+/// rule out flow and cross-root selector dependencies before taking a subset.
+pub fn lay_out_roots(doc: &Document, roots: &[String], size: (f32, f32), images: &Images) -> (StyledTree, Layout) {
     fonts::register();
-    let roots = doc.visible_roots(page);
     let natural = |src: &str| images.get(src).map(|(_, s)| s);
     let mut host = RuneHost { images: &natural };
-    style_and_lay_out(doc, &roots, size, &mut host, Default::default())
+    style_and_lay_out(doc, roots, size, &mut host, Default::default())
 }
 
 /// Resolve container queries against the same content boxes that layout produced.
@@ -75,6 +81,16 @@ fn style_and_lay_out_in(doc: &Document, roots: &[String], size: (f32, f32), view
     (styled, layout)
 }
 
+/// Isolating an absolute box with both insets auto on either axis would
+/// discard its static position, which can depend on preceding siblings.
+pub fn anchored_root(s: &sheet_css::ComputedStyle) -> bool {
+    use sheet_css::style::Position;
+    let set = |v| matches!(v, sheet_css::Length::Calc { .. });
+    matches!(s.position, Position::Absolute | Position::Fixed)
+        && (set(s.inset.left) || set(s.inset.right))
+        && (set(s.inset.top) || set(s.inset.bottom))
+}
+
 /// Lays out again only the top-level box `root` and splices it into `styled`/`layout`, which
 /// lay out the same page of an earlier `doc`: a live resize redoes one frame, not the page.
 ///
@@ -97,26 +113,66 @@ pub fn relayout_root_live(doc: &Document, page: &PageId, images: &Images, styled
         return None;
     }
     let old_styled = *styled.by_id.get(root)?;
-    use sheet_css::style::Position;
-    if !matches!(styled.nodes[old_styled].style.position, Position::Absolute | Position::Fixed) {
+    if !anchored_root(&styled.nodes[old_styled].style) {
         return None;
     }
     let size = page_box(doc, page);
+    // In-flow siblings may have expanded the containing block. A single
+    // absolute root would lay out against the shorter page box instead.
+    if layout.size != size {
+        return None;
+    }
     let natural = |src: &str| images.get(src).map(|(_, s)| s);
     let mut host = RuneHost { images: &natural };
-    let (one_styled, one) = style_and_lay_out_in(doc, &[root.to_owned()], size, viewport, &mut host, state);
+    let (mut one_styled, mut one) = style_and_lay_out_in(doc, &[root.to_owned()], size, viewport, &mut host, state);
     let new_box = *one.by_node.get(root)?;
     let new_styled = *one_styled.by_id.get(root)?;
-    // A root that stops being free-placed moves its siblings: that takes the whole page.
-    if !matches!(one_styled.nodes[new_styled].style.position, Position::Absolute | Position::Fixed) {
+    // An edit can remove an inset or put the root back into normal flow.
+    if !anchored_root(&one_styled.nodes[new_styled].style) {
         return None;
+    }
+
+    // A resize or text edit usually leaves every id at the same index.
+    // Replace just that range. Comparing sizes alone would miss a reorder or a
+    // formerly hidden box taking another's place.
+    let same_span = |siblings: &[usize], start: usize, len: usize, fresh_len: usize| {
+        siblings.iter().position(|&i| i == start).is_some_and(|pos| {
+            let end = siblings.get(pos + 1).copied().unwrap_or(len);
+            end - start == fresh_len - 1
+        })
+    };
+    if new_styled == 1 && new_box == 1 && one.boxes[0].children == [1]
+        && same_span(&styled.nodes[0].children, old_styled, styled.nodes.len(), one_styled.nodes.len())
+        && same_span(&page_root.children, old_box, layout.boxes.len(), one.boxes.len())
+        && styled.nodes[old_styled..].iter().zip(&one_styled.nodes[1..]).all(|(a, b)| a.node_id() == b.node_id())
+        && layout.boxes[old_box..].iter().zip(&one.boxes[1..]).all(|(a, b)| {
+            a.anonymous == b.anonymous && b.styled > 0 && a.styled == b.styled + old_styled - 1
+        })
+    {
+        let mut st = styled.clone();
+        let mut lay = layout.clone();
+        for (dst, mut node) in st.nodes[old_styled..].iter_mut().zip(one_styled.nodes.drain(1..)) {
+            if old_styled != 1 {
+                let n = Rc::make_mut(&mut node);
+                if let Some(p) = n.parent.as_mut().filter(|p| **p != 0) { *p += old_styled - 1; }
+                for child in &mut n.children { *child += old_styled - 1; }
+            }
+            *dst = node;
+        }
+        for (dst, mut item) in lay.boxes[old_box..].iter_mut().zip(one.boxes.drain(1..)) {
+            let b = Rc::make_mut(&mut item);
+            b.styled += old_styled - 1;
+            for child in &mut b.children { *child += old_box - 1; }
+            *dst = item;
+        }
+        return Some((st, lay));
     }
 
     // Both trees keep preorder, so copying the old ones in order with the new subtree in place
     // of the old one leaves nothing of the old subtree behind: every index stays reachable.
     let mut st = StyledTree {
         nodes: Vec::with_capacity(styled.nodes.len()),
-        by_id: HashMap::with_capacity(styled.by_id.len()),
+        by_id: Rc::new(HashMap::with_capacity(styled.by_id.len())),
         container_queries: styled.container_queries,
         sibling_selectors: styled.sibling_selectors,
     };
@@ -139,14 +195,18 @@ pub fn relayout_root_live(doc: &Document, page: &PageId, images: &Images, styled
     old_s[old_styled] = new_s[new_styled];
     for (n, &fresh) in st.nodes.iter_mut().zip(&from_new_s) {
         let map = if fresh { &new_s } else { &old_s };
+        if n.parent.is_none_or(|p| p == map[p]) && n.children.iter().all(|&c| c == map[c]) {
+            continue;
+        }
+        let n = Rc::make_mut(n);
         n.parent = n.parent.map(|p| map[p]);
         n.children.iter_mut().for_each(|c| *c = map[*c]);
     }
-    st.by_id.extend(styled.by_id.iter().filter(|&(_, &i)| old_s[i] != usize::MAX).map(|(id, &i)| (id.clone(), old_s[i])));
-    st.by_id.extend(one_styled.by_id.iter().filter(|&(_, &i)| i != 0 && new_s[i] != usize::MAX).map(|(id, &i)| (id.clone(), new_s[i])));
+    Rc::make_mut(&mut st.by_id).extend(styled.by_id.iter().filter(|&(_, &i)| old_s[i] != usize::MAX).map(|(id, &i)| (id.clone(), old_s[i])));
+    Rc::make_mut(&mut st.by_id).extend(one_styled.by_id.iter().filter(|&(_, &i)| i != 0 && new_s[i] != usize::MAX).map(|(id, &i)| (id.clone(), new_s[i])));
 
     // Boxes likewise; the page box (0) stays the old one.
-    let mut lay = Layout { boxes: Vec::with_capacity(layout.boxes.len()), by_node: HashMap::with_capacity(layout.by_node.len()), size: layout.size };
+    let mut lay = Layout { boxes: Vec::with_capacity(layout.boxes.len()), by_node: Rc::new(HashMap::with_capacity(layout.by_node.len())), size: layout.size };
     let (mut old_b, mut new_b) = (vec![usize::MAX; layout.boxes.len()], vec![usize::MAX; one.boxes.len()]);
     old_b[0] = 0;
     new_b[0] = 0;
@@ -165,11 +225,15 @@ pub fn relayout_root_live(doc: &Document, page: &PageId, images: &Images, styled
     old_b[old_box] = new_b[new_box];
     for (b, &fresh) in lay.boxes.iter_mut().zip(&from_new_b) {
         let (boxes, styles) = if fresh { (&new_b, &new_s) } else { (&old_b, &old_s) };
+        if b.styled == styles[b.styled] && b.children.iter().all(|&c| c == boxes[c]) {
+            continue;
+        }
+        let b = Rc::make_mut(b);
         b.styled = styles[b.styled];
         b.children.iter_mut().for_each(|c| *c = boxes[*c]);
     }
-    lay.by_node.extend(layout.by_node.iter().filter(|&(_, &j)| old_b[j] != usize::MAX).map(|(id, &j)| (id.clone(), old_b[j])));
-    lay.by_node.extend(one.by_node.iter().filter(|&(_, &j)| j != 0 && new_b[j] != usize::MAX).map(|(id, &j)| (id.clone(), new_b[j])));
+    Rc::make_mut(&mut lay.by_node).extend(layout.by_node.iter().filter(|&(_, &j)| old_b[j] != usize::MAX).map(|(id, &j)| (id.clone(), old_b[j])));
+    Rc::make_mut(&mut lay.by_node).extend(one.by_node.iter().filter(|&(_, &j)| j != 0 && new_b[j] != usize::MAX).map(|(id, &j)| (id.clone(), new_b[j])));
     Some((st, lay))
 }
 

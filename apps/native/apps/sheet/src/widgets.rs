@@ -8,7 +8,7 @@ use crate::App;
 use crate::icons::icon;
 use crate::theme::{Theme, elevation, mo, ty};
 
-pub fn label(s: impl Into<String>, style: TextStyle, c: Color) -> El {
+pub fn label(s: impl rune::IntoTextStr, style: TextStyle, c: Color) -> El {
     text(s).font(style).color(c)
 }
 
@@ -18,7 +18,7 @@ fn pressable(t: &Theme, e: El) -> El {
 
 /// A secondary button: a small chip of clear glass (a solid lit chip with Liquid Glass off),
 /// ink on top.
-pub fn ghost(t: &Theme, key: &str, s: impl Into<String>) -> El {
+pub fn ghost(t: &Theme, key: &str, s: impl rune::IntoTextStr) -> El {
     chip_shell(t, row().key(key.to_owned()).h(28.0).px(11.0).radius(9.0).continuous_corners().items_center().justify_center(), 9.0)
         .child(label(s, ty::SM, t.ink))
 }
@@ -42,12 +42,12 @@ pub fn chip_shell(t: &Theme, e: El, radius: f32) -> El {
 }
 
 /// The filled button: the accent, ink on top.
-pub fn primary(t: &Theme, key: &str, s: impl Into<String>) -> El {
+pub fn primary(t: &Theme, key: &str, s: impl rune::IntoTextStr) -> El {
     accent_shell(t, row().key(key.to_owned()).h(30.0).px(14.0).radius(10.0).continuous_corners().items_center().justify_center()).child(label(s, ty::MEDIUM, t.accent_fg))
 }
 
 /// The filled button with a leading glyph ("+ New design").
-pub fn primary_icon(t: &Theme, key: &str, glyph: &'static str, s: impl Into<String>) -> El {
+pub fn primary_icon(t: &Theme, key: &str, glyph: &'static str, s: impl rune::IntoTextStr) -> El {
     accent_shell(t, row().key(key.to_owned()).h(30.0).pl(10.0).pr(14.0).gap(6.0).radius(10.0).continuous_corners().items_center().justify_center())
         .child(icon(glyph, 14.0, t.accent_fg))
         .child(label(s, ty::MEDIUM, t.accent_fg))
@@ -149,7 +149,7 @@ pub(crate) fn play(pattern: objc2_app_kit::NSHapticFeedbackPattern) {
 }
 
 /// A bordered button for the second choice beside a primary one.
-pub fn secondary(t: &Theme, key: &str, s: impl Into<String>) -> El {
+pub fn secondary(t: &Theme, key: &str, s: impl rune::IntoTextStr) -> El {
     pressable(t, row().key(key.to_owned()).h(28.0).px(12.0).radius(8.0).items_center().justify_center().fill(t.surface_2).border(1.0, t.line))
         .child(label(s, ty::MEDIUM, t.ink))
 }

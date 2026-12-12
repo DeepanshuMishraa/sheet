@@ -4,6 +4,462 @@ use std::net::TcpStream;
 use serde_json::{Value, json};
 
 #[test]
+fn concurrent_screenshots_share_one_draw_until_any_input_changes() {
+    use crate::screenshots::{Screenshots, View};
+    use sheet_render::{Captured, ImageFormat};
+    use std::sync::{Arc, Barrier, atomic::{AtomicUsize, Ordering}};
+
+    let dir = tempfile::tempdir().expect("directory");
+    let path = dir.path().join("sheet.db");
+    let db = sheet_db::Db::open(&path).expect("db");
+    let id = db.create("Shared").expect("design").id;
+    let (_, doc) = db.current_design(&id).expect("snapshot");
+    let cache = Screenshots::default();
+    let barrier = Barrier::new(8);
+    let count = AtomicUsize::new(0);
+    let draw = |_: &View| {
+        count.fetch_add(1, Ordering::Relaxed);
+        Ok(Captured { width: 1, height: 1, format: ImageFormat::Png, bytes: vec![1] })
+    };
+    let get = |db: &sheet_db::Db, doc: &Arc<sheet_model::Document>, args| {
+        cache.get_or_draw(db, doc, View::from_args(&args), draw).unwrap_or_else(|e| panic!("{}", e.0))
+    };
+    let connections = (0..8).map(|_| sheet_db::Db::open_worker(&path).expect("worker")).collect::<Vec<_>>();
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = connections.into_iter().map(|worker| {
+            let (get, barrier, doc) = (&get, &barrier, &doc);
+            scope.spawn(move || {
+                barrier.wait();
+                get(&worker, doc, json!({}))
+            })
+        }).collect();
+        let frames: Vec<_> = threads.into_iter().map(|t| t.join().expect("shot")).collect();
+        assert!(frames.iter().all(|f| Arc::ptr_eq(&frames[0], f)));
+    });
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    get(&db, &doc, json!({"pixelRatio": 1, "width": 1440}));
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    get(&db, &doc, json!({"pixelRatio": 2}));
+    get(&db, &doc, json!({"width": 720}));
+    get(&db, &doc, json!({"rootId": "card"}));
+    assert_eq!(count.load(Ordering::Relaxed), 4);
+    db.create_asset(Some(&id), "red.png", "image/png", b"test").expect("asset");
+    get(&db, &doc, json!({}));
+    get(&db, &Arc::new((*doc).clone()), json!({}));
+    assert_eq!(count.load(Ordering::Relaxed), 6);
+    for _ in 0..2 {
+        let error = cache.get_or_draw(&db, &doc, View::from_args(&json!({"rootId": "failure"})), |_| {
+            Err(crate::tools::ToolError("retry".into()))
+        });
+        assert!(error.is_err());
+    }
+    get(&db, &doc, json!({"rootId": "failure"}));
+    assert_eq!(count.load(Ordering::Relaxed), 7);
+    let large = |_: &View| { Ok(Captured { width: 600, height: 600, format: ImageFormat::Png, bytes: vec![0; 1_048_577] }) };
+    let _ = cache.get_or_draw(&db, &doc, View::from_args(&json!({"rootId": "big"})), large);
+    get(&db, &doc, json!({"rootId": "big"}));
+    assert_eq!(count.load(Ordering::Relaxed), 8);
+    for _ in 0..2 {
+        let missing = View::from_args(&json!({"rootId": "missing image"}));
+        let shot = cache.get_or_draw(&db, &doc, missing, |view| {
+            assert!(sheet_render::Images::default().get("asset:missing").is_none());
+            draw(view)
+        });
+        assert!(shot.is_ok(), "draw a placeholder");
+    }
+    assert_eq!(count.load(Ordering::Relaxed), 10, "a placeholder must be retried");
+
+    // Four later completions must not evict a draw that's still running.
+    let slow = json!({"width": 800});
+    let first = cache.get_or_draw(&db, &doc, View::from_args(&slow), |view| {
+        for width in 801..=804 {
+            get(&db, &doc, json!({"width": width}));
+        }
+        draw(view)
+    }).unwrap_or_else(|e| panic!("{}", e.0));
+    assert!(Arc::ptr_eq(&first, &get(&db, &doc, slow)));
+    assert_eq!(count.load(Ordering::Relaxed), 15);
+    // Retention for completed results is still limited to four views.
+    get(&db, &doc, json!({"width": 801}));
+    assert_eq!(count.load(Ordering::Relaxed), 16);
+}
+
+#[test]
+fn bottom_anchored_frame_keeps_the_flow_height_on_an_incremental_edit() {
+    use crate::canvas_layout::{Boxes, PageCache};
+    use sheet_model::{Operation, Transaction, html::Target, ops::NodePatch};
+
+    let db = sheet_db::Db::in_memory().expect("db");
+    let id = db.create("Mixed flow").expect("design").id;
+    let blank = db.get(&id).expect("design").document;
+    let html = "<main style='position:static;height:1200px'></main>\
+                <div style='position:absolute;left:0;bottom:0;width:100px;height:calc(10% + 10px)'>Before</div>";
+    let plan = blank.import_html(html, Target::Append { parent: None }).expect("import");
+    let frame = &plan.roots[1];
+    db.apply(&id, 0, &Transaction::new("Import", plan.operations), "agent").expect("import");
+    let (_, before) = db.current_design(&id).expect("before");
+    let text = before.index().children(frame)[0].clone();
+    let cache = PageCache::default();
+    let original = Boxes::new(&before, &db, &cache).page(&None).clone();
+    // The second layout pass must resolve 10% against 1,200 px, not the default 900 px.
+    assert_eq!(original.rect(frame).expect("anchored frame")[3], 130.0);
+    let agent = crate::Agent { session: "s".into(), kind: crate::AgentKind::Other, name: "Agent".into() };
+    let ctx = crate::tools::Ctx { db: &db, screenshots: &Default::default(), agent: &agent, presence: &Default::default(), pages: &cache };
+    let patch = Operation::NodePatch { id: text, patch: NodePatch::Text { text: "After".into() } };
+    ctx.apply_ops(&id, None, 1, "Text", vec![patch]).unwrap_or_else(|e| panic!("{}", e.0));
+    let (_, after) = db.current_design(&id).expect("after");
+    let warm = Boxes::new(&after, &db, &cache).page(&None).clone();
+    let cold = Boxes::new(&after, &db, &PageCache::default()).page(&None).clone();
+    for node in after.nodes.keys() {
+        assert_eq!(warm.rect(node), cold.rect(node), "geometry of {node}");
+    }
+
+    let images = sheet_render::Images::default();
+    let (styled, layout) = sheet_render::lay_out(&before, &None, &images);
+    assert!(sheet_render::relayout_root(&after, &None, &images, &styled, &layout, frame).is_none());
+}
+
+#[test]
+fn incremental_geometry_matches_a_cold_read_and_falls_back_when_frames_interact() {
+    use crate::canvas_layout::{Boxes, PageCache};
+    use sheet_model::{Node, Operation, Transaction, html::Target, ops::NodePatch};
+
+    for (css, independent) in [
+        ("", true),
+        ("<style>main:first-child { width:90px }</style>", false),
+        ("<style>main { container-type:inline-size } @container (min-width:20px) { p { height:30px } }</style>", false),
+    ] {
+        let db = sheet_db::Db::in_memory().expect("db");
+        let id = db.create("Multiple frames").expect("design").id;
+        let blank = db.get(&id).expect("read design").document;
+        let body = "<main style='width:140px'><p>Short</p><div style='height:40px'>Details</div></main>".repeat(3);
+        let plan = blank.import_html(&format!("{css}{body}"), Target::Append { parent: None }).expect("import");
+        let middle = plan.roots[1].clone();
+        db.apply(&id, 0, &Transaction::new("Import", plan.operations), "agent").expect("write");
+        let (_, doc) = db.current_design(&id).expect("read");
+        let index = doc.index();
+        let children = index.children(&middle);
+        let paragraph = &children[0];
+        let text = &index.children(paragraph)[0];
+        assert!(matches!(doc.nodes.get(text), Some(Node::Text(_))));
+        let pages = PageCache::default();
+        let agent = crate::Agent { session: "s".into(), kind: crate::AgentKind::Other, name: "Agent".into() };
+        let ctx = crate::tools::Ctx { db: &db, screenshots: &Default::default(), agent: &agent, presence: &Default::default(), pages: &pages };
+        let initial = Boxes::new(&doc, &db, &pages).page(&None).clone();
+        let patch = |id: &str, key: &str, value: &str| Operation::NodePatch {
+            id: id.to_owned(),
+            patch: NodePatch::Element { tag: None, attributes: Default::default(), styles: [(key.to_owned(), Some(value.to_owned()))].into() },
+        };
+        let mut revision = 1;
+        for (ops, eligible) in [
+            (vec![Operation::NodePatch { id: text.clone(), patch: NodePatch::Text { text: "Long enough to wrap ".repeat(10) } }], independent),
+            (vec![patch(paragraph, "display", "none")], independent),
+            (vec![patch(&middle, "width", "180px"), patch(&plan.roots[2], "top", "88px")], false),
+            (vec![patch(&middle, "position", "static")], false),
+        ] {
+            ctx.apply_ops(&id, None, revision, "Patch", ops).unwrap_or_else(|e| panic!("{}", e.0));
+            revision += 1;
+            let (_, updated) = db.current_design(&id).expect("updated");
+            let live = Boxes::new(&updated, &db, &pages).page(&None).clone();
+            let fresh = Boxes::new(&updated, &db, &PageCache::default()).page(&None).clone();
+            assert_eq!(live.patched, eligible, "revision {revision} with {css}");
+            assert_eq!(live.sizes, fresh.sizes);
+            for node in updated.nodes.keys() {
+                assert_eq!(live.rect(node), fresh.rect(node), "{node} at revision {revision}");
+            }
+            if revision == 3 {
+                assert!(live.rect(paragraph).is_none(), "a hidden box disappeared");
+                assert!(initial.rect(paragraph).is_some(), "an earlier reader still sees its own revision");
+            }
+        }
+    }
+}
+
+#[test]
+fn concurrent_geometry_reads_share_work_until_the_revision_or_assets_change() {
+    use crate::canvas_layout::Boxes;
+    use sheet_db::Db;
+    use sheet_model::{Operation, Transaction, html::Target};
+    use std::sync::{Arc, Barrier};
+
+    let dir = tempfile::tempdir().expect("benchmark directory");
+    let path = dir.path().join("sheet.db");
+    let db = Db::open(&path).expect("open");
+    let id = db.create("Layout").expect("design").id;
+    let blank = db.get(&id).expect("design").document;
+    let plan = blank.import_html("<div style='width:120px;height:80px'></div>", Target::Append { parent: None }).expect("import");
+    let root = plan.roots[0].clone();
+    db.apply(&id, 0, &Transaction::new("Frame", plan.operations), "agent").expect("write");
+    let (_, doc) = db.current_design(&id).expect("current");
+    let pages = crate::canvas_layout::PageCache::default();
+    let start = Barrier::new(4);
+    let connections = (0..4).map(|_| Db::open_worker(&path).expect("worker")).collect::<Vec<_>>();
+    let views = std::thread::scope(|scope| {
+        let readers: Vec<_> = connections.into_iter().map(|worker| {
+            let (start, id, pages) = (&start, &id, &pages);
+            scope.spawn(move || {
+                start.wait();
+                let (_, snapshot) = worker.current_design(id).expect("current");
+                Boxes::new(&snapshot, &worker, pages).page(&None).clone()
+            })
+        }).collect();
+        readers.into_iter().map(|reader| reader.join().expect("reader")).collect::<Vec<_>>()
+    });
+    let first = &views[0];
+    assert!(views.iter().all(|v| Arc::ptr_eq(v, first)));
+    assert_eq!(first.rect(&root).expect("frame")[2], 120.0);
+    db.create_asset(Some(&id), "a.png", "image/png", b"image").expect("asset");
+    let after_asset = Boxes::new(&doc, &db, &pages).page(&None).clone();
+    assert!(!Arc::ptr_eq(&after_asset, first));
+    let resize = Transaction::new("Page", vec![Operation::PageResize { width: 800.0, height: 600.0 }]);
+    db.apply(&id, 1, &resize, "agent").expect("edit");
+    let (_, updated) = db.current_design(&id).expect("read");
+    assert!(!Arc::ptr_eq(&after_asset, Boxes::new(&updated, &db, &pages).page(&None)));
+}
+
+#[test]
+fn badges_ignore_claims_but_notice_tool_changes_expiry_and_disconnects() {
+    use crate::presence::*;
+    let presence = Presence::default();
+    let mut badges = vec![];
+    let agent = Agent { name: "Codex".into(), kind: AgentKind::Codex, session: "1".into() };
+    presence.touch("d", &agent, "writeHtml", &["one".into()], 0, true);
+    assert!(presence.refresh_badges("d", 0, &mut badges));
+    presence.touch("d", &agent, "writeHtml", &["two".into()], 100, true);
+    assert!(!presence.refresh_badges("d", 100, &mut badges));
+    assert_eq!(presence.in_design("d", 100)[0].node_ids, ["two"]);
+    presence.touch("d", &agent, "setText", &[], 200, true);
+    assert!(presence.refresh_badges("d", 200, &mut badges));
+    assert!(presence.refresh_badges("d", IDLE_MS + 200, &mut badges));
+    assert!(badges.is_empty());
+}
+
+#[test]
+fn disconnects_reuse_the_first_free_label_without_renaming_active_sessions() {
+    use crate::{AgentKind, Sessions};
+    let mut sessions = Sessions::default();
+    for i in 0..128 {
+        sessions.add(&i.to_string(), AgentKind::Codex);
+    }
+    sessions.add("other", AgentKind::Claude);
+    sessions.remove("3");
+    sessions.remove("0");
+    sessions.remove("0");
+    sessions.add("a", AgentKind::Codex);
+    sessions.add("b", AgentKind::Codex);
+    assert_eq!(sessions.active["a"].1.name, "Codex");
+    assert_eq!(sessions.active["b"].1.name, "Codex 4");
+    assert_eq!(sessions.active["127"].1.name, "Codex 128");
+    assert_eq!(sessions.active["other"].1.name, "Claude");
+    let names: std::collections::HashSet<_> = sessions.active.values().map(|(_, a)| &a.name).collect();
+    assert_eq!(names.len(), 129);
+    for id in sessions.active.keys().cloned().collect::<Vec<_>>() {
+        sessions.remove(&id);
+    }
+    assert!(sessions.labels.values().all(|n| n.last == 0 && n.free.is_empty()));
+}
+
+#[test]
+fn racing_sessions_have_one_cas_winner_and_idempotent_retries() {
+    let dir = tempfile::tempdir().expect("test directory");
+    let addr = crate::spawn("127.0.0.1:0", dir.path().join("db"), Default::default()).expect("server");
+    let sessions: Vec<_> = (0..8).map(|_| {
+        post(addr, None, &json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"codex"}}})).0
+    }).collect();
+    let design = call(addr, &sessions[0], "createDesign", json!({"name":"Race"})).0["id"].clone();
+    let (frame, err) = call(addr, &sessions[0], "createFrame", json!({"designId": design, "width": 300, "height": 200}));
+    assert!(!err);
+    let id = &frame["frameId"];
+    let revision = frame["revision"].as_i64().expect("revision");
+    let args = |i: usize| json!({
+        "designId": design, "expectedRevision": revision,
+        "transaction": {"id": format!("tx-{i}"), "label": "Resize", "operations": [{
+            "type": "node.patch", "id": id, "patch": {"kind": "element", "styles": {"width": format!("{}px", 301 + i)}}
+        }]},
+    });
+    let go = std::sync::Barrier::new(sessions.len());
+    let replies = std::thread::scope(|scope| {
+        let requests: Vec<_> = sessions.iter().enumerate().map(|(i, sid)| {
+            let (go, args) = (&go, args(i));
+            scope.spawn(move || {
+                go.wait();
+                call(addr, sid, "applyWebTransaction", args)
+            })
+        }).collect();
+        requests.into_iter().map(|r| r.join().expect("writer")).collect::<Vec<_>>()
+    });
+    let mut winner = None;
+    for (i, (reply, err)) in replies.iter().enumerate() {
+        assert!(!err, "{reply}");
+        assert_eq!(reply["revision"], revision + 1);
+        if reply["applied"] == true {
+            assert!(winner.replace(i).is_none(), "two sessions saved the same revision");
+        } else {
+            assert_eq!(reply["reason"], "stale");
+        }
+    }
+    let i = winner.expect("a successful write");
+    let (retry, err) = call(addr, &sessions[i], "applyWebTransaction", args(i));
+    assert!(!err && retry["duplicate"] == true && retry["revision"] == revision + 1);
+    for sid in &sessions {
+        let (read, err) = call(addr, sid, "getWebDocument", json!({"designId": design, "rootId": id}));
+        assert!(!err && read["revision"] == revision + 1);
+        assert_eq!(read["document"]["nodes"][id.as_str().expect("frame id")]["styles"]["width"], format!("{}px", 301 + i));
+    }
+}
+
+fn disconnect(addr: std::net::SocketAddr, session: &str) {
+    assert_eq!(mcp_http(addr, "DELETE", Some(session), "").0, 200);
+}
+
+#[test]
+fn unknown_http_sessions_require_reinitialization_before_any_tool_runs() {
+    let dir = tempfile::tempdir().expect("directory");
+    let path = dir.path().join("sheet.db");
+    let db = sheet_db::Db::open(&path).expect("open");
+    let addr = crate::spawn("127.0.0.1:0", path, Default::default()).expect("server");
+    let init = json!({"id":1, "method":"initialize", "params":{"clientInfo":{"name":"codex"}}});
+    let first = post(addr, None, &init).0;
+    assert!(!first.is_empty());
+    let read = json!({"id":2, "method":"tools/call", "params":{"name":"listDesigns"}});
+    let write = json!({"id":3, "method":"tools/call", "params":{
+        "name":"createDesign", "arguments":{"name":"Session test"}
+    }});
+    assert_eq!(post(addr, None, &read).1["result"]["isError"], false);
+    assert_eq!(post(addr, Some(&first), &read).1["result"]["isError"], false);
+    assert_eq!(mcp_http(addr, "GET", Some(&first), "").0, 405);
+    disconnect(addr, &first);
+
+    for sid in [first.as_str(), "unknown"] {
+        for body in [&read, &write, &json!([read, write])] {
+            let (status, opened, reply) = mcp_http(addr, "POST", Some(sid), &body.to_string());
+            assert_eq!(status, 404, "{reply}");
+            assert!(opened.is_empty());
+            assert!(reply["error"]["message"].as_str().is_some_and(|m| m.contains("initialize")));
+        }
+        for method in ["GET", "DELETE"] {
+            assert_eq!(mcp_http(addr, method, Some(sid), "").0, 404);
+        }
+    }
+    assert!(db.list(sheet_db::Listing::Active).expect("designs").is_empty());
+    let (fresh, batch) = post(addr, None, &json!([init, {
+        "id":4, "method":"tools/call", "params":{"name":"listAgents", "arguments":{"designId":"x"}}
+    }]));
+    assert!(!fresh.is_empty() && fresh != first);
+    let agents: Value = serde_json::from_str(batch[1]["result"]["content"][0]["text"].as_str().expect("agents")).expect("JSON");
+    assert_eq!(agents["you"], "Codex");
+    assert_eq!(post(addr, Some(&fresh), &write).1["result"]["isError"], false);
+    assert_eq!(db.list(sheet_db::Listing::Active).expect("designs").len(), 1);
+}
+
+#[test]
+fn reused_display_names_do_not_inherit_comment_edits_or_reactions() {
+    let dir = tempfile::tempdir().expect("directory");
+    let path = dir.path().join("sheet.db");
+    let db = sheet_db::Db::open(&path).expect("open");
+    let design = db.create("Review").expect("design").id;
+    let addr = crate::spawn("127.0.0.1:0", path, Default::default()).expect("server");
+    let init = || post(addr, None, &json!({"id":1, "method":"initialize", "params":{"clientInfo":{"name":"codex"}}})).0;
+    let first = init();
+    let (root, failed) = call(addr, &first, "createComment", json!({
+        "designId": design, "body": "Original", "anchor": {"kind":"canvas", "pageId":null, "at":[20,40]}
+    }));
+    assert!(!failed, "{root}");
+    let thread = root["id"].as_str().expect("thread");
+    let root_id = root["messages"][0]["id"].as_str().expect("root message");
+    let (reply, failed) = call(addr, &first, "replyToComment", json!({
+        "designId":design, "commentId":thread, "body":"Reply"
+    }));
+    assert!(!failed, "{reply}");
+    assert_eq!(reply["message"]["author"], "Codex");
+    let reply_id = reply["message"]["id"].as_str().expect("reply");
+    let edit = |sid: &str, id: &str, body: &str| call(addr, sid, "editCommentMessage", json!({
+        "designId":design, "commentId":thread, "messageId":id, "body":body
+    })).1;
+    let react = |sid: &str, agree: bool| call(addr, sid, "reactToComment", json!({
+        "designId":design, "commentId":thread, "messageId":reply_id, "agree":agree
+    })).1;
+    let legacy = db.reply_to_comment(&design, thread, "Codex", "Legacy").expect("old client");
+    assert!(edit(&first, &legacy.id, "Overwrite"));
+    assert!(!edit(&first, root_id, "Edited"));
+    assert!(!react(&first, true));
+    disconnect(addr, &first);
+    let next = init();
+    assert_ne!(first, next);
+    assert!(edit(&next, root_id, "Overwrite"));
+    assert!(edit(&next, reply_id, "Overwrite"));
+    assert!(edit(&first, reply_id, "Expired"));
+    assert!(react(&first, false));
+    assert!(react("unregistered", true));
+    assert!(!react(&next, false));
+    let replies = || db.comment(&design, thread).expect("thread").messages;
+    assert_eq!(replies()[1].agreements, ["Codex"]);
+    assert!(!react(&next, true));
+    assert_eq!(replies()[1].agreements, ["Codex", "Codex"]);
+    assert!(!react(&next, false));
+    let messages = replies();
+    assert_eq!(messages[0].body, "Edited");
+    assert_eq!(messages[1].body, "Reply");
+    assert_eq!(messages[2].body, "Legacy");
+    assert_eq!(messages[1].agreements, ["Codex"]);
+    assert!(messages.iter().all(|m| m.author == "Codex"));
+    let events = db.comment_activity(&design, thread).expect("activity");
+    assert!(events.iter().all(|e| e.author == "Codex"));
+}
+
+#[test]
+fn http_workers_require_a_file_but_stdio_supports_memory() {
+    let error = crate::spawn("127.0.0.1:0", ":memory:".into(), Default::default()).expect_err("private db");
+    assert!(matches!(error, crate::ServeError::Db(_)));
+    assert!(error.to_string().contains("SHEET_SQLITE_PATH"));
+    assert!(sheet_db::Db::open_worker(std::path::Path::new(":memory:")).is_err());
+
+    let input = b"{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"listDesigns\"}}\n";
+    let mut output = Vec::new();
+    crate::serve_stdio(":memory:".into(), Default::default(), &input[..], &mut output).expect("stdio");
+    let response: Value = serde_json::from_slice(&output).expect("response");
+    assert_eq!(response["result"]["isError"], false);
+}
+
+#[test]
+fn a_request_finishing_after_disconnect_cannot_revive_presence() {
+    let shared = crate::Shared::new(Default::default(), Default::default());
+    let register = |sid| shared.sessions.lock().expect("sessions").add(sid, crate::AgentKind::Codex);
+    let first = register("one");
+    shared.company(&first, "design", "listPages", &[]);
+    assert_eq!(shared.presence.in_design("design", sheet_db::now_ms()).len(), 1);
+    shared.disconnect("one");
+    let other = register("two");
+    shared.company(&other, "design", "listPages", &[]);
+    // A wait already in progress still has its Arc<Agent> at this point.
+    assert!(shared.company(&first, "design", "waitForComments", &[]).is_none());
+    let current = shared.presence.in_design("design", sheet_db::now_ms());
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].agent.session, "two");
+}
+
+#[test]
+fn closing_a_session_releases_presence_and_keeps_other_agent_names_unique() {
+    let dir = tempfile::tempdir().expect("test directory");
+    let presence = crate::Presence::default();
+    let addr = crate::spawn("127.0.0.1:0", dir.path().join("db"), presence.clone()).expect("server");
+    let init = || post(addr, None, &json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"codex"}}})).0;
+    let first = init();
+    let second = init();
+    let design = call(addr, &first, "createDesign", json!({"name":"File"})).0["id"].as_str().expect("design").to_owned();
+    let visit = |session: &str| assert!(!call(addr, session, "listPages", json!({"designId": design})).1);
+    visit(&first);
+    visit(&second);
+    disconnect(addr, &first);
+    assert_eq!(presence.in_design(&design, sheet_db::now_ms()).len(), 1);
+    visit(&init());
+    let agents = presence.in_design(&design, sheet_db::now_ms());
+    assert_eq!(agents.len(), 2);
+    assert_ne!(agents[0].agent.name, agents[1].agent.name);
+    assert_eq!(agents[0].agent.session, second);
+}
+
+#[test]
 fn presence_distinguishes_vs_code_from_github_copilot() {
     use crate::AgentKind;
 
@@ -14,19 +470,20 @@ fn presence_distinguishes_vs_code_from_github_copilot() {
 }
 
 fn post(addr: std::net::SocketAddr, session: Option<&str>, body: &Value) -> (String, Value) {
-    let body = body.to_string();
-    let mut s = match TcpStream::connect(addr) {
-        Ok(s) => s,
-        Err(e) => panic!("connect: {e}"),
-    };
+    let (_, opened, reply) = mcp_http(addr, "POST", session, &body.to_string());
+    (opened, reply)
+}
+
+fn mcp_http(addr: std::net::SocketAddr, method: &str, session: Option<&str>, body: &str) -> (u16, String, Value) {
+    let mut s = TcpStream::connect(addr).expect("connect");
     let sid = session.map(|s| format!("Mcp-Session-Id: {s}\r\n")).unwrap_or_default();
-    let req = format!("POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n{sid}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-    let _ = s.write_all(req.as_bytes());
+    write!(s, "{method} /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n{sid}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).expect("send");
     let mut raw = String::new();
-    let _ = s.read_to_string(&mut raw);
-    let (head, payload) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+    s.read_to_string(&mut raw).expect("receive");
+    let (head, payload) = raw.split_once("\r\n\r\n").expect("HTTP response");
+    let status = head.split_ascii_whitespace().nth(1).expect("status").parse().expect("HTTP status");
     let session = head.lines().find_map(|l| l.strip_prefix("Mcp-Session-Id: ").or_else(|| l.strip_prefix("mcp-session-id: "))).unwrap_or("").to_owned();
-    (session, serde_json::from_str(payload).unwrap_or(Value::Null))
+    (status, session, serde_json::from_str(payload).unwrap_or(Value::Null))
 }
 
 fn call(addr: std::net::SocketAddr, sid: &str, name: &str, args: Value) -> (Value, bool) {
@@ -265,7 +722,7 @@ fn every_listed_tool_is_served() {
     let db = sheet_db::Db::in_memory().unwrap_or_else(|e| panic!("db: {e}"));
     let agent = crate::Agent { session: "s".into(), kind: crate::AgentKind::Other, name: "Agent".into() };
     let presence = crate::Presence::default();
-    let ctx = crate::tools::Ctx { db: &db, agent: &agent, presence: &presence };
+    let ctx = crate::tools::Ctx { db: &db, screenshots: &Default::default(), pages: &Default::default(), agent: &agent, presence: &presence };
     for tool in &tools {
         let name = tool["name"].as_str().unwrap_or("");
         assert!(tool["inputSchema"]["type"] == json!("object"), "{name} has an object schema");
@@ -508,6 +965,12 @@ fn handoff_http_serves_only_assets_referenced_by_its_branch() {
         }]
     })).expect("transaction");
     db.apply_draft_tx(&design, &branch.id, 0, &tx).expect("add branch asset");
+    let (draft_doc, _) = crate::tools::load(&db, &design, Some(&branch.id)).unwrap_or_else(|e| panic!("{}", e.0));
+    let read = crate::tools::design_images(&db, &draft_doc).asset_source();
+    assert!(read(&other).is_none());
+    assert_eq!(read(&asset).as_deref(), Some(b"asset bytes".as_slice()));
+    let (_, main_doc) = db.current_design(&design).expect("main");
+    assert!(crate::tools::design_images(&db, &main_doc).asset_source()(&asset).is_none());
 
     let get = |path: &str| {
         let mut stream = TcpStream::connect(addr).expect("connect");

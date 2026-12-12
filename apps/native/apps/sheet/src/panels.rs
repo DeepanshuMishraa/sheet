@@ -87,7 +87,7 @@ fn segs(options: &[(&str, &str)]) -> Vec<Seg> {
 }
 
 pub struct ExportPreview {
-    doc: std::rc::Weak<sheet_model::Document>,
+    doc: std::sync::Weak<sheet_model::Document>,
     root: Option<String>,
     pub(crate) pixels: rune::Pixels,
     /// Whether it shows every image; one still loading redraws it when it arrives.
@@ -96,7 +96,7 @@ pub struct ExportPreview {
 
 /// The start of the code the Export tab would write, for the settings it was made with.
 pub struct CodePreview {
-    doc: std::rc::Weak<sheet_model::Document>,
+    doc: std::sync::Weak<sheet_model::Document>,
     root: Option<String>,
     format: ExportFormat,
     tailwind: bool,
@@ -115,14 +115,14 @@ impl CodePreview {
         if total > CODE_PREVIEW_LINES {
             shown.push_str(&format!("\n… {} more lines in the file", total - CODE_PREVIEW_LINES));
         }
-        Ok(CodePreview { doc: std::rc::Rc::downgrade(&ed.doc), root: export_root(ed), format: ed.export_format, tailwind: ed.export_tailwind, text: shown })
+        Ok(CodePreview { doc: std::sync::Arc::downgrade(&ed.doc), root: export_root(ed), format: ed.export_format, tailwind: ed.export_tailwind, text: shown })
     }
 
     fn current(&self, ed: &Editor) -> bool {
         self.format == ed.export_format
             && self.tailwind == ed.export_tailwind
             && self.root == export_root(ed)
-            && std::rc::Weak::ptr_eq(&self.doc, &std::rc::Rc::downgrade(&ed.doc))
+            && std::sync::Weak::ptr_eq(&self.doc, &std::sync::Arc::downgrade(&ed.doc))
     }
 }
 
@@ -162,7 +162,7 @@ impl ImagesShown {
 pub(crate) fn draw_export_preview(ed: &mut Editor, root: Option<String>) {
     let ((preview, awaiting), failed) = sheet_render::Images::failing(|| sheet_render::Images::awaiting(|| image_preview(ed, root.as_deref())));
     match preview {
-        Ok(pixels) => ed.export_preview = Some(ExportPreview { doc: std::rc::Rc::downgrade(&ed.doc), root, pixels, images: ImagesShown::of(awaiting, failed) }),
+        Ok(pixels) => ed.export_preview = Some(ExportPreview { doc: std::sync::Arc::downgrade(&ed.doc), root, pixels, images: ImagesShown::of(awaiting, failed) }),
         Err(err) => ed.status = Some(format!("Could not preview the image ({err}).")),
     }
 }
@@ -170,7 +170,7 @@ pub(crate) fn draw_export_preview(ed: &mut Editor, root: Option<String>) {
 /// Redraws a canvas preview drawn while images were loading, if it still shows the design.
 pub fn refresh_awaiting_export_preview(ed: &mut Editor) {
     let Some(preview) = ed.export_preview.as_ref().filter(|p| p.images == ImagesShown::Loading) else { return };
-    if std::rc::Weak::ptr_eq(&preview.doc, &std::rc::Rc::downgrade(&ed.doc)) {
+    if std::sync::Weak::ptr_eq(&preview.doc, &std::sync::Arc::downgrade(&ed.doc)) {
         let root = preview.root.clone();
         draw_export_preview(ed, root);
     }
@@ -288,7 +288,7 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
             draw_export_preview(ed, root);
         }));
         if let Some(preview) = ed.export_preview.as_ref().filter(|preview| {
-            preview.root.as_ref() == root && std::rc::Weak::ptr_eq(&preview.doc, &std::rc::Rc::downgrade(&ed.doc))
+            preview.root.as_ref() == root && std::sync::Weak::ptr_eq(&preview.doc, &std::sync::Arc::downgrade(&ed.doc))
         }) {
             body = body.child(label("Canvas preview", ty::XS, t.muted_fg)).child(el().key("export/image-preview").w_full().h(144.0)
                 .fill(t.well).pixels_fit(&preview.pixels, rune::SurfaceFit::Fit));

@@ -2,7 +2,7 @@
 //! them. Arrows move, Return opens, Escape or a press outside closes.
 
 use rune::{Color, El, Key, KeyEvent, ScrollSpec, TextEdit, Transition, Tx, col, el, row, text_input};
-use sheet_db::{DesignSummary, Listing};
+use sheet_db::{DesignHead, Listing};
 
 use crate::widgets::Felt;
 use crate::App;
@@ -15,13 +15,13 @@ pub struct Palette {
     /// The highlighted row.
     pub at: usize,
     /// Every active design, newest first, as listed when the palette opened.
-    pub designs: Vec<DesignSummary>,
+    pub designs: Vec<DesignHead>,
 }
 
 /// One row the palette offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hit {
-    Design { id: String, name: String, updated_at: i64, layers: usize },
+    Design { id: String, name: String, updated_at: i64 },
     New,
     Settings,
     Welcome,
@@ -34,6 +34,7 @@ impl Palette {
         let q = self.query.text.trim().to_lowercase();
         let words: Vec<&str> = q.split_whitespace().collect();
         let matches = |name: &str| {
+            if words.is_empty() { return true; }
             let n = name.to_lowercase();
             words.iter().all(|w| n.contains(w))
         };
@@ -42,7 +43,7 @@ impl Palette {
             .iter()
             .filter(|d| matches(&d.name))
             .take(50)
-            .map(|d| Hit::Design { id: d.id.clone(), name: d.name.clone(), updated_at: d.updated_at, layers: d.node_count })
+            .map(|d| Hit::Design { id: d.id.clone(), name: d.name.clone(), updated_at: d.updated_at })
             .collect();
         if words.is_empty() || matches("new design") {
             out.push(Hit::New);
@@ -62,7 +63,7 @@ impl App {
     pub fn open_palette(&mut self, tx: &mut Tx) {
         self.menu = None;
         let designs = match &self.db {
-            Ok(db) => db.list(Listing::Active).unwrap_or_default(),
+            Ok(db) => db.design_heads(Listing::Active).unwrap_or_default(),
             Err(_) => Vec::new(),
         };
         self.palette = Some(Palette { query: TextEdit::new(""), at: 0, designs });
@@ -212,8 +213,8 @@ pub fn view(t: &Theme, p: &Palette) -> El {
 mod tests {
     use super::*;
 
-    fn design(id: &str, name: &str) -> DesignSummary {
-        DesignSummary { id: id.into(), name: name.into(), revision: 0, archived_at: None, created_at: 0, updated_at: 0, node_count: 0 }
+    fn design(id: &str, name: &str) -> DesignHead {
+        DesignHead { id: id.into(), name: name.into(), revision: 0, created_at: 0, updated_at: 0 }
     }
 
     #[test]
@@ -221,7 +222,7 @@ mod tests {
         let p = Palette { query: TextEdit::new(""), at: 0, designs: vec![design("a", "Landing page"), design("b", "Pricing card")] };
         assert_eq!(p.hits().len(), 4, "everything with no query");
         let p = Palette { query: TextEdit::new("card pri"), ..p };
-        assert_eq!(p.hits(), vec![Hit::Design { id: "b".into(), name: "Pricing card".into(), updated_at: 0, layers: 0 }]);
+        assert_eq!(p.hits(), vec![Hit::Design { id: "b".into(), name: "Pricing card".into(), updated_at: 0 }]);
         let p = Palette { query: TextEdit::new("new"), ..p };
         assert_eq!(p.hits(), vec![Hit::New]);
     }

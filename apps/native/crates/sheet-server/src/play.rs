@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -82,17 +82,6 @@ pub fn url(
     Ok(format!("http://{addr}/api/play/{token}"))
 }
 
-fn document(db: &Db, claims: &Claims) -> Option<Document> {
-    let main = db.get(&claims.design).ok()?;
-    if main.summary.archived_at.is_some() {
-        return None;
-    }
-    if let Some(draft) = &claims.draft {
-        return db.draft(&claims.design, draft).ok().map(|(_, _, doc)| doc);
-    }
-    Some(main.document)
-}
-
 fn is_frame(doc: &Document, id: &str) -> bool {
     doc.element(id).is_some_and(|element| {
         !doc.is_page_node(id)
@@ -103,19 +92,12 @@ fn is_frame(doc: &Document, id: &str) -> bool {
     })
 }
 
-fn scope(mut doc: Document, root: &str, asset_root: &str) -> Option<Document> {
-    if !is_frame(&doc, root) {
+fn scope(doc: &Document, index: &sheet_model::Index, root: &str, asset_root: &str) -> Option<Document> {
+    if !is_frame(doc, root) {
         return None;
     }
-    let page = sheet_render::page_of(&doc, root);
+    let page = sheet_render::page_of(doc, root);
     let stage = doc.stage_color(&page).map(str::to_owned);
-    if let Some(stage) = stage {
-        doc.metadata
-            .stage_colors
-            .get_or_insert_with(Default::default)
-            .insert(sheet_model::STAGE_MAIN_KEY.into(), stage);
-    }
-    let index = doc.index();
     let mut frames = BTreeSet::new();
     let mut nodes = BTreeSet::new();
     let mut pending = VecDeque::from([root.to_owned()]);
@@ -126,10 +108,10 @@ fn scope(mut doc: Document, root: &str, asset_root: &str) -> Option<Document> {
         if !frames.insert(frame.clone()) {
             continue;
         }
-        for id in std::iter::once(frame.clone()).chain(doc.descendants(&index, &frame)) {
+        for id in std::iter::once(frame.clone()).chain(doc.descendants(index, &frame)) {
             for interaction in doc.interactions(&id) {
                 if let Action::Navigate { frame, .. } = interaction.action
-                    && is_frame(&doc, &frame)
+                    && is_frame(doc, &frame)
                     && !frames.contains(&frame)
                 {
                     pending.push_back(frame);
@@ -138,7 +120,11 @@ fn scope(mut doc: Document, root: &str, asset_root: &str) -> Option<Document> {
             nodes.insert(id);
         }
     }
-    doc.nodes.retain(|id, _| nodes.contains(id));
+    let roots = std::iter::once(root.to_owned()).chain(frames.iter().filter(|id| id.as_str() != root).cloned()).collect();
+    let mut doc = doc.project(roots, nodes);
+    if let Some(stage) = stage {
+        doc.metadata.stage_colors.get_or_insert_with(Default::default).insert(sheet_model::STAGE_MAIN_KEY.into(), stage);
+    }
     let unsafe_nodes: BTreeSet<_> = doc
         .nodes
         .values()
@@ -164,7 +150,7 @@ fn scope(mut doc: Document, root: &str, asset_root: &str) -> Option<Document> {
             (!allowed).then_some(e.id.clone())
         })
         .flat_map(|id| {
-            doc.descendants(&index, &id)
+            doc.descendants(index, &id)
                 .into_iter()
                 .chain(std::iter::once(id))
         })
@@ -173,15 +159,12 @@ fn scope(mut doc: Document, root: &str, asset_root: &str) -> Option<Document> {
     if !doc.nodes.contains_key(root) {
         return None;
     }
-    doc.roots = std::iter::once(root.to_owned())
-        .chain(frames.iter().filter(|id| id.as_str() != root).cloned())
-        .collect();
     let rewrite = |value: &mut String| {
         *value = value
             .replace("/api/asset/", asset_root)
             .replace("asset:", asset_root);
     };
-    for (id, node) in &mut doc.nodes {
+    for (id, node) in doc.nodes.iter_mut() {
         let Node::Element(element) = node else {
             continue;
         };
@@ -321,7 +304,7 @@ fn configure_frames(doc: &mut Document, device: PreviewDevice, still_root: &str)
                 .or_insert_with(|| "0".into());
         }
     }
-    for (id, node) in &mut doc.nodes {
+    for (id, node) in doc.nodes.iter_mut() {
         if sheet_shaders::info(Some(node)).is_some()
             && let Node::Element(element) = node
         {
@@ -376,13 +359,14 @@ fn capture_preview(
     };
     // Resolve only the authorized design's stored assets. Preview screenshots never read file
     // paths or fetch URLs on the server's behalf.
+    let doc = Arc::new(doc);
     let assets =
         sheet_render::Images::embedded(crate::tools::design_images(db, &doc).asset_source());
     let captured = match (kind, material) {
         (CaptureKind::Material, Some(id)) => {
             sheet_render::capture::capture_surface(&doc, id, size, &assets)
         }
-        _ => sheet_render::capture::capture_play(Rc::new(doc), root, size, &assets),
+        _ => sheet_render::capture::capture_play(doc, root, size, &assets),
     };
     drop(_capture);
     let Ok(captured) = captured else {
@@ -429,11 +413,11 @@ fn events(request: Request, db_path: PathBuf, claims: Claims) {
     let Some(slot) = StreamSlot::claim() else {
         return crate::respond(request, 503, "null".into(), Vec::new());
     };
-    // Streaming responses run outside the four request workers, which stay available for
+    // Streaming responses run outside the request workers, which stay available for
     // MCP calls and assets even when several prototypes are open.
     std::thread::spawn(move || {
         let _slot = slot;
-        let Ok(db) = Db::open(&db_path) else {
+        let Ok(db) = Db::open_worker(&db_path) else {
             return crate::respond(request, 503, "null".into(), Vec::new());
         };
         let mut stream = request.into_writer();
@@ -450,6 +434,7 @@ fn events(request: Request, db_path: PathBuf, claims: Claims) {
         let mut last = None;
         let mut heartbeat = Instant::now();
         loop {
+            let seen = db.edit_generation();
             let next = if claims.expires <= now_ms() / 1000 {
                 Ok(None)
             } else {
@@ -474,7 +459,7 @@ fn events(request: Request, db_path: PathBuf, claims: Claims) {
             if sent.is_err() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            db.wait_for_edit(seen, Duration::from_millis(100));
         }
     });
 }
@@ -502,12 +487,15 @@ pub(super) fn serve(request: Request, db: &Db, db_path: &Path, bound: SocketAddr
     else {
         return missing(request);
     };
-    let revision = match db.live_design_revision(&claims.design, claims.draft.as_deref()) {
-        Ok(Some(revision)) => revision,
-        Ok(None) => return missing(request),
-        Err(_) => return crate::respond(request, 503, "null".into(), Vec::new()),
-    };
-    if route == "revision" {
+    if matches!(route, "revision" | "events") {
+        let revision = match db.live_design_revision(&claims.design, claims.draft.as_deref()) {
+            Ok(Some(revision)) => revision,
+            Ok(None) => return missing(request),
+            Err(_) => return crate::respond(request, 503, "null".into(), Vec::new()),
+        };
+        if route == "events" {
+            return events(request, db_path.to_owned(), claims);
+        }
         return crate::respond(
             request,
             200,
@@ -517,15 +505,14 @@ pub(super) fn serve(request: Request, db: &Db, db_path: &Path, bound: SocketAddr
                 .collect(),
         );
     }
-    if route == "events" {
-        return events(request, db_path.to_owned(), claims);
-    }
-    let asset_path = format!("/api/play/{token}/asset/");
-    let Some(doc) = document(db, &claims) else {
-        return missing(request);
+    let (revision, doc) = match db.live_document(&claims.design, claims.draft.as_deref()) {
+        Ok(snapshot) => snapshot,
+        Err(sheet_db::DbError::NotFound { .. }) => return missing(request),
+        Err(_) => return crate::respond(request, 503, "null".into(), Vec::new()),
     };
+    let asset_path = format!("/api/play/{token}/asset/");
     if let Some(asset) = route.strip_prefix("asset/") {
-        if scope(doc, &claims.root, "/api/asset/").is_some_and(|doc| {
+        if scope(&doc, &doc.index(), &claims.root, "/api/asset/").is_some_and(|doc| {
             sheet_render::asset_ids_in(&doc)
                 .iter()
                 .any(|id| id == asset)
@@ -547,7 +534,7 @@ pub(super) fn serve(request: Request, db: &Db, db_path: &Path, bound: SocketAddr
             }
             None => None,
         };
-        let Some(doc) = scope(doc, &claims.root, "/api/asset/") else {
+        let Some(doc) = scope(&doc, &doc.index(), &claims.root, "/api/asset/") else {
             return missing(request);
         };
         let frame = if let Some(material) = selected.as_deref() {
@@ -599,7 +586,7 @@ pub(super) fn serve(request: Request, db: &Db, db_path: &Path, bound: SocketAddr
             );
         }
         "frame" => {
-            let Some(mut doc) = scope(doc, &claims.root, &asset_path) else {
+            let Some(mut doc) = scope(&doc, &doc.index(), &claims.root, &asset_path) else {
                 return missing(request);
             };
             let still_root = format!("/api/play/{token}/still/");
@@ -634,7 +621,7 @@ mod tests {
         let import = empty.import_html(html, sheet_model::html::Target::Append { parent: None }).expect("import");
         let frame = import.roots[0].clone();
         let doc = empty.apply(&sheet_model::Transaction::new("Import", import.operations)).expect("document").document;
-        let preview = scope(doc, &frame, "/api/asset/").expect("scope");
+        let preview = scope(&doc, &doc.index(), &frame, "/api/asset/").expect("scope");
         assert_eq!(sheet_render::asset_ids_in(&preview), ["visible"]);
         assert!(!preview.to_css().contains("/api/asset/private"));
     }
