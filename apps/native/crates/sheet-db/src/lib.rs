@@ -408,6 +408,7 @@ impl Db {
                 params![id, LOCAL_USER, name, doc.to_json(), now],
             )
             .map_err(sql("create design"))?;
+        self.signal_if_committed();
         Ok(DesignSummary { id, name: name.into(), revision: 0, archived_at: None, created_at: now, updated_at: now, node_count: 0 })
     }
 
@@ -422,6 +423,7 @@ impl Db {
             )
             .map_err(sql("save design"))?;
         if changed == 1 {
+            self.signal_if_committed();
             return Ok(expected + 1);
         }
         let actual: Option<i64> = self
@@ -440,7 +442,11 @@ impl Db {
             .conn
             .execute("UPDATE design SET name = ?1, updated_at = ?2 WHERE id = ?3 AND user_id = ?4", params![name, now_ms(), id, LOCAL_USER])
             .map_err(sql("rename design"))?;
-        if n == 0 { Err(DbError::NotFound { design: id.into() }) } else { Ok(()) }
+        if n == 0 {
+            return Err(DbError::NotFound { design: id.into() });
+        }
+        self.signal_if_committed();
+        Ok(())
     }
 
     pub fn set_archived(&self, id: &str, archived: bool) -> Result<(), DbError> {
@@ -449,7 +455,11 @@ impl Db {
             .conn
             .execute("UPDATE design SET archived_at = ?1 WHERE id = ?2 AND user_id = ?3", params![at, id, LOCAL_USER])
             .map_err(sql("archive design"))?;
-        if n == 0 { Err(DbError::NotFound { design: id.into() }) } else { Ok(()) }
+        if n == 0 {
+            return Err(DbError::NotFound { design: id.into() });
+        }
+        self.signal_if_committed();
+        Ok(())
     }
 
     /// The only hard delete, and only for an archived design.
@@ -464,6 +474,7 @@ impl Db {
             Some(None) => Err(DbError::NotArchived { design: id.into() }),
             Some(Some(_)) => {
                 self.conn.execute("DELETE FROM design WHERE id = ?1 AND user_id = ?2", params![id, LOCAL_USER]).map_err(sql("delete design"))?;
+                self.signal_if_committed();
                 Ok(())
             }
         }
@@ -961,8 +972,8 @@ mod tests {
         let other = Db::open(&dir.path().join("other.db")).expect("other");
         let wake = Arc::new(AtomicUsize::new(0));
         let calls = wake.clone();
-        editor.on_edit(move || { calls.fetch_add(1, Ordering::Relaxed); });
         let id = editor.create("Design").expect("design").id;
+        editor.on_edit(move || { calls.fetch_add(1, Ordering::Relaxed); });
         let branch = editor.create_draft(&id, "Draft").expect("branch");
         let (_, old) = editor.current_design(&id).expect("main");
         let tx = Transaction::new("Rename page", vec![Operation::PageSetName { name: Some("Agent".into()) }]);
@@ -986,11 +997,33 @@ mod tests {
         assert!(Arc::ptr_eq(&draft, &editor.current_draft(&id, &branch.id).expect("draft").1));
         assert!(!Arc::ptr_eq(&draft, &main));
         // An independent write has no in-process notification. SQLite still wins.
-        worker.save(&id, &old, 1).expect("external save");
+        worker.conn.execute(
+            "UPDATE design SET canvas_document = ?1, revision = revision + 1 WHERE id = ?2 AND revision = 1",
+            params![old.to_json(), id],
+        ).expect("external save");
+        assert_eq!(wake.load(Ordering::Relaxed), 2);
         let (head, updated) = editor.current_design(&id).expect("external update");
         assert_eq!(head.revision, 2);
         assert!(updated.metadata.page_one_name.is_none());
         assert!(!Arc::ptr_eq(&updated, &main));
+    }
+
+    #[test]
+    fn library_wakes_follow_committed_writes_only() {
+        let db = Db::in_memory().expect("open");
+        let before = db.edit_generation();
+        let id = db.create("Design").expect("create").id;
+        db.rename(&id, "Renamed").expect("rename");
+        let doc = db.get(&id).expect("document").document;
+        db.conn.execute_batch("BEGIN IMMEDIATE").expect("begin");
+        db.save(&id, &doc, 0).expect("pending save");
+        db.conn.execute_batch("ROLLBACK").expect("rollback");
+        assert_eq!(db.edit_generation(), before + 2);
+        db.save(&id, &doc, 0).expect("save");
+        assert!(db.save(&id, &doc, 0).is_err());
+        db.set_archived(&id, true).expect("archive");
+        db.delete(&id).expect("delete");
+        assert_eq!(db.edit_generation(), before + 5);
     }
 
     #[test]

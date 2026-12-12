@@ -77,6 +77,7 @@ pub struct App {
     /// Where agents reach Sheet, or why the server isn't running here.
     pub server: Result<std::net::SocketAddr, String>,
     last_home_poll: f64,
+    last_library_change: u64,
     last_revision_poll: Option<(u64, f64)>,
     last_press_haptic: Option<f64>,
     space_held: bool,
@@ -171,6 +172,7 @@ impl App {
             presence,
             server,
             last_home_poll: 0.0,
+            last_library_change: 0,
             last_revision_poll: None,
             last_press_haptic: None,
             space_held: false,
@@ -480,8 +482,7 @@ impl App {
 /// Watches the store: an agent's write reloads the open design, and the file list follows
 /// new, renamed and removed designs.
 fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
-    // The editor follows agents' writes closely; the file list only looks every two seconds,
-    // so it wakes the app half as often.
+    // Timed fallbacks cover writes by standalone processes and missed wakes.
     let every = if matches!(s.screen, Screen::Editor(_)) { 400 } else { 1000 };
     tx.wake_after(std::time::Duration::from_millis(every));
     let now = sheet_db::now_ms();
@@ -497,7 +498,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
         changed |= st.arrived();
     }
-    let App { db, screen, last_home_poll, last_revision_poll, .. } = s;
+    let App { db, screen, last_home_poll, last_library_change, last_revision_poll, .. } = s;
     let Ok(db) = db else { return false };
     match screen {
         Screen::Editor(e) => {
@@ -545,8 +546,15 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             changed |= presence.refresh_badges(&e.design.id, now, &mut e.agents);
         }
         Screen::Home(h) => {
-            if due_home {
+            // A local write wakes Rune. Coalesce a stream of edits without
+            // postponing library refresh indefinitely, even while agents type.
+            let generation = db.edit_generation();
+            let notified = generation != *last_library_change;
+            if notified && clock - *last_home_poll < 0.1 {
+                tx.wake_after(std::time::Duration::from_millis(100));
+            } else if due_home || notified {
                 *last_home_poll = clock;
+                *last_library_change = generation;
                 // Heads only: loading every document every two seconds read megabytes on the UI thread.
                 if let Ok(heads) = db.design_heads(h.listing()) {
                     if heads != h.designs {
@@ -1507,6 +1515,31 @@ fn save_cameras_on_quit(app: &mut App, _: &mut Tx) {
     for ed in background.iter_mut() {
         ed.save_cameras(db);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn the_library_follows_agent_edits_without_waiting_for_the_cross_process_poll() {
+    let dir = tempfile::tempdir().expect("catalog");
+    let path = dir.path().join("sheet.db");
+    let app = App::init_at(path.clone(), true);
+    let agent = Db::open_worker(&path).expect("agent");
+    let mut rt = rune::Runtime::new(app, view, (960.0, 620.0), rune::Env::default());
+    let design = agent.create("Original").expect("new design");
+    rt.update(|app, tx| {
+        assert!(poll(app, 0.2, tx));
+        let Screen::Home(home) = &app.screen else { panic!("library") };
+        assert_eq!(home.designs[0].name, "Original");
+    });
+    agent.rename(&design.id, "Renamed").expect("rename");
+    rt.update(|app, tx| {
+        poll(app, 0.21, tx);
+        let Screen::Home(home) = &app.screen else { panic!("library") };
+        assert_eq!(home.designs[0].name, "Original", "coalesce a burst");
+        assert!(poll(app, 0.32, tx));
+        let Screen::Home(home) = &app.screen else { panic!("library") };
+        assert_eq!(home.designs[0].name, "Renamed");
+    });
 }
 
 #[cfg(test)]

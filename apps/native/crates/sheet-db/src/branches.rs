@@ -188,6 +188,7 @@ impl Db {
         if changed != 1 {
             return Err(DbError::Conflict { design: design.into(), expected, actual: draft.revision });
         }
+        self.signal_if_committed();
         Ok((expected + 1, doc))
     }
 
@@ -309,6 +310,7 @@ impl Db {
             .map_err(sql("mark branch applied"))?;
         self.finish_branch_comments(design, id, Some(&version_id))?;
         tx.commit().map_err(sql("commit branch apply"))?;
+        self.shared.signal();
         Ok(BranchApply::Applied { revision, version_id, document: merged.document })
     }
 }

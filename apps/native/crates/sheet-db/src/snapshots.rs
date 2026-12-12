@@ -92,6 +92,12 @@ impl Shared {
         let Applied::Applied { revision, document, .. } = applied else { return };
         self.remember(design, draft, *revision, document.clone());
         drop(writer); // Never hold the write lock during a callback.
+        self.signal();
+    }
+
+    /// Other committed writes can invalidate a list or a version without
+    /// producing an Applied transaction to cache.
+    pub(super) fn signal(&self) {
         let mut generation = self.generation.lock().unwrap_or_else(|e| e.into_inner());
         *generation = generation.wrapping_add(1);
         drop(generation);
@@ -108,6 +114,14 @@ impl Db {
     /// identity hint for derived data. It says nothing about the current revision.
     pub fn snapshot_at(&self, design: &str, draft: Option<&str>, revision: i64) -> Option<Arc<Document>> {
         self.shared.get(design, draft, revision)
+    }
+
+    /// Save is also used inside larger transactions. Only their outer commit
+    /// may publish a change, since the rest of the transaction can still fail.
+    pub(super) fn signal_if_committed(&self) {
+        if self.conn.is_autocommit() {
+            self.shared.signal();
+        }
     }
 
     /// Wake the local editor on a committed edit. A wake is only a hint to check SQLite.
