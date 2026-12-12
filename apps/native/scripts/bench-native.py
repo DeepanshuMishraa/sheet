@@ -20,6 +20,7 @@ LOAD = {
     "switches": ["--frames", "3"],
     "open_tile": ["--frames", "3", "--cycles", "20"],
     "server": [],
+    "serial": ["--serial"],
     "editor": [],
     "burst": ["--burst"],
     "writers": ["--writers", "--cycles", "100"],
@@ -178,7 +179,7 @@ def main():
     args = parser.parse_args()
     if not __debug__:
         parser.error("Run Python without -O to enable the benchmark assertions")
-    loads = (k for k in LOAD if k not in ("sustained", "idle", "open_tile") and (k not in ("motion", "thumbnails") or args.motion))
+    loads = (k for k in LOAD if k not in ("sustained", "idle", "open_tile", "serial") and (k not in ("motion", "thumbnails") or args.motion))
     cases = args.only or (*ACTIONS, "play", *loads)
     if args.rounds < 1:
         parser.error("rounds must be positive")

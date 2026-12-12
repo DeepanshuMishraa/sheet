@@ -486,6 +486,15 @@ def run(port, args, editor):
         contended_writes(tool, design, seed["revision"], root, nodes, cycles, 8 / rate if editor else None)
         return finish_editor(seed["revision"] + 8 * (cycles + 8))
 
+    if args.serial:
+        out = csv.writer(sys.stdout)
+        out.writerow(("cycle", "lane", "tool", "send_lag_us", "scheduled_to_reply_us"))
+        for i in range((cycles + 8) * 8):
+            row = request(i, time.perf_counter())
+            if row[0] >= 8:
+                out.writerow(row)
+        return
+
     # The one writer issues edits in order even when it falls behind. Keep
     # the scheduled send times so that backlog still counts towards latency.
     # Readers remain independent. The writers case exercises CAS collisions.
@@ -538,6 +547,7 @@ def main():
     mode.add_argument("--open-tile", metavar="SHEET_TOOLING", help="click the large design in a rendered Home grid")
     mode.add_argument("--switches", metavar="SHEET_TEST", help="time page and component switches on a large catalog")
     mode.add_argument("--thumbnails", metavar="SHEET_TOOLING", help="time isolated cold library snapshots")
+    mode.add_argument("--serial", action="store_true", help="send the same eight lanes in order with only one request in flight")
     mode.add_argument("--sessions", action="store_true", help="open, use and close 16 sessions per wave on four designs")
     mode.add_argument("--motion", metavar="SHEET_TOOLING", help="replay wheel and magnification events in a tooling build")
     mode.add_argument("--screenshots", action="store_true", help="issue batches of eight identical or distinct PNG requests")
@@ -553,8 +563,8 @@ def main():
         parser.error("Run Python without -O to enable response validation")
     if args.cycles is None:
         args.cycles = 10 if args.thumbnails or args.switches or args.open_tile else 200
-    if (args.sessions or args.motion or args.thumbnails or args.switches or args.open_tile) and (args.burst or args.editor_trace):
-        parser.error("session and tooling workloads run on their own")
+    if (args.sessions or args.motion or args.thumbnails or args.switches or args.open_tile or args.serial) and (args.burst or args.editor_trace):
+        parser.error("session, serial and tooling workloads run on their own")
     if args.screenshots and args.frames < 8:
         parser.error("--screenshots needs at least eight frames")
     if (args.writers and args.burst) or (args.screenshots and (args.burst or args.editor_trace)):

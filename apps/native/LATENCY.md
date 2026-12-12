@@ -32,7 +32,7 @@ agents disconnect. Both cases need `ps` on the host. Omit `open_tile` if you bui
 
 ```sh
 python3 scripts/bench-native.py "$out/base" "$out/head" "$out/sustained" --only sustained
-python3 scripts/bench-native.py "$out/base" "$out/head" "$out/extra" --only idle open_tile
+python3 scripts/bench-native.py "$out/base" "$out/head" "$out/extra" --only open_tile serial idle
 ```
 
 - `results/<round>/<version>/` holds the per-case logs and timings.
@@ -78,6 +78,7 @@ RSS is the largest individual peak.
 | --- | --- |
 | `play` | Four linked screens with 1,232 layers. After eight warmups, time 100 loopback Play shell and HTML loads, compare-and-swap writes, delivery of the matching revision via SSE, and receipt of HTML containing the change. Event and updated HTML times start at the write. |
 | `server` | Eight MCP sessions, 200 cycles of eight calls each at 160 scheduled requests/s. One text edit, a scoped outline, two 20-node style reads, a scoped document, the design list, a deep outline and the page list. |
+| `serial` | Repeat the same eight sessions and 1,600 calls as `server`, issuing the next request only after checking the previous response. This isolates each tool from overlapping work and the arrival schedule. |
 | `editor` | Same traffic with an open editor in the server process. Each tick polls for edits, pans, zooms, changes selection every 30 ticks and advances a Rune frame. The observed revision must never go backwards and must catch up after the last edit. |
 | `burst` | Same editor and request rate with eight clients scheduled together every 50 ms. |
 | `sustained` | Two minutes of staggered editor traffic, 19,200 calls and 7,200 scheduled frames. An external sampler records the editor process's resident memory about once per second. The four RSS values per run are medians of 15-second windows, measured from load driver launch. |
