@@ -69,38 +69,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rolled_back_import_reclaims_staged_asset_files() {
-        let dir = std::env::temp_dir().join(sheet_model::new_id("sheet-import-asset-test"));
-        let db = crate::Db::open(&dir.join("sheet.db")).expect("database");
-        let design = db.create("Import").expect("design");
+    fn asset_files_survive_until_their_last_committed_reference_is_removed() {
+        let dir = tempfile::tempdir().expect("asset directory");
+        let path = dir.path().join("sheet.db");
+        let assets = dir.path().join("assets");
         let bytes = vec![42; INLINE_LIMIT + 1];
-        let staged = crate::ImportAsset::new("large.png".into(), "image/png", &bytes);
+        let db = crate::Db::open(&path).expect("database opens");
+        let design = db.create("Import").expect("design");
+        let staged = crate::ImportAsset::new("one.png".into(), "image/png", &bytes);
         let bad = crate::ImportAsset::new("rejected".into(), "application/octet-stream", &[0]);
         let tx = sheet_model::Transaction::new("Import", Vec::new());
         assert!(db.apply_import(&design.id, None, 0, &tx, &[staged, bad]).is_err());
-        assert_eq!(db.revision(&design.id).expect("revision"), Some(0));
-        assert_eq!(fs::read_dir(dir.join("assets")).expect("asset directory").count(), 0);
-        drop(db);
-        fs::remove_dir_all(dir).expect("remove fixture");
-    }
+        assert_eq!(fs::read_dir(&assets).expect("after rollback").count(), 0);
 
-    #[test]
-    fn deduplicated_files_survive_reopening_and_deleting_one_asset() {
-        let dir = std::env::temp_dir().join(sheet_model::new_id("sheet-asset-test"));
-        let path = dir.join("sheet.db");
-        let bytes = vec![42; INLINE_LIMIT + 1];
-        let db = crate::Db::open(&path).expect("database opens");
         let a = db.create_asset(None, "one.png", "image/png", &bytes).expect("store bytes");
         let b = db.create_asset(None, "two.png", "image/png", &bytes).expect("store same bytes");
-        assert_eq!(fs::read_dir(dir.join("assets")).expect("asset dir").count(), 1);
+        assert_eq!(fs::read_dir(&assets).expect("asset dir").count(), 1);
         db.delete_asset(&a).expect("delete one reference");
         drop(db);
         let db = crate::Db::open(&path).expect("reopen");
         assert!(db.asset_reader(&a).expect("query").is_none());
         assert_eq!(db.asset_bytes(&b).expect("read").expect("asset").1, bytes);
         db.delete_asset(&b).expect("delete last reference");
-        assert_eq!(fs::read_dir(dir.join("assets")).expect("asset dir").count(), 0);
-        drop(db);
-        fs::remove_dir_all(dir).expect("remove fixture folder");
+        assert_eq!(fs::read_dir(&assets).expect("asset dir").count(), 0);
     }
 }

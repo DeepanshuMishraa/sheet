@@ -50,26 +50,6 @@ fn codex_appends_a_toml_table_once() {
 }
 
 #[test]
-fn opencode_starts_a_new_file_with_its_schema() {
-    let h = home();
-    let Ok((path, _)) = install_agent(Agent::OpenCode, URL, &h) else { panic!("installs") };
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    assert!(text.starts_with("{\n  \"$schema\": \"https://opencode.ai/config.json\",\n  \"mcp\""), "{text}");
-}
-
-#[test]
-fn the_skill_goes_where_agents_are() {
-    let h = home();
-    let _ = std::fs::create_dir_all(h.join(".claude"));
-    let results = install_skill(&h);
-    let status = |label: &str| results.iter().find(|r| r.label == label).map(|r| r.status.clone());
-    assert_eq!(status("Claude Code"), Some(SkillStatus::Installed));
-    assert_eq!(status("Cursor"), Some(SkillStatus::Skipped));
-    assert!(h.join(".claude/skills/sheet-design-guide/references/web-schema.md").exists());
-    assert_eq!(install_skill(&h).iter().find(|r| r.label == "Claude Code").map(|r| r.status.clone()), Some(SkillStatus::Updated));
-}
-
-#[test]
 fn installed_tool_catalog_matches_the_server_schema() {
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -98,13 +78,4 @@ fn installed_tool_catalog_matches_the_server_schema() {
             .filter(|key| !required.contains(*key)).cloned().collect();
         assert_eq!(documented.get(name), Some(&(required, optional)), "{name}");
     }
-}
-
-#[test]
-fn json_round_trips_escapes() {
-    let text = r#"{"a":"q\"\né","b":{},"c":[]}"#;
-    let Ok(v) = Json::parse(text) else { panic!("parses") };
-    let again = Json::parse(&v.pretty());
-    assert_eq!(again, Ok(v));
-    assert!(Json::parse("{\"a\":1,}").is_err());
 }

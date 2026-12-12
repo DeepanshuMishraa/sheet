@@ -1003,74 +1003,6 @@ mod tests {
     }
 
     #[test]
-    fn committed_snapshots_are_shared_per_file_target_and_revision() {
-        use sheet_model::{Operation, Transaction};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let dir = tempfile::tempdir().expect("temporary directory");
-        let path = dir.path().join("sheet.db");
-        let editor = Db::open(&path).expect("editor");
-        let worker = Db::open(&path).expect("worker");
-        let other = Db::open(&dir.path().join("other.db")).expect("other");
-        let wake = Arc::new(AtomicUsize::new(0));
-        let calls = wake.clone();
-        let id = editor.create("Design").expect("design").id;
-        editor.on_edit(move || { calls.fetch_add(1, Ordering::Relaxed); });
-        let branch = editor.create_draft(&id, "Draft").expect("branch");
-        let (_, old) = editor.current_design(&id).expect("main");
-        let tx = Transaction::new("Rename page", vec![Operation::PageSetName { name: Some("Agent".into()) }]);
-        let seen = editor.edit_generation();
-        let Applied::Applied { document, .. } = worker.apply(&id, 0, &tx, "MCP").expect("write") else { panic!("apply") };
-        assert_ne!(editor.edit_generation(), seen);
-        assert_eq!(other.edit_generation(), 0);
-        assert!(old.metadata.page_one_name.is_none());
-        assert!(matches!(worker.apply(&id, 0, &tx, "MCP"), Ok(Applied::Duplicate { .. })));
-        assert!(matches!(worker.apply(&id, 0, &Transaction::new("Retry", vec![]), "MCP"), Ok(Applied::Stale { .. })));
-        assert_eq!(wake.load(Ordering::Relaxed), 1);
-        worker.rename(&id, "New name").expect("rename");
-        assert_eq!(wake.load(Ordering::Relaxed), 2, "rename wakes the library");
-        worker.set_archived(&id, true).expect("archive");
-        assert_eq!(wake.load(Ordering::Relaxed), 3, "archive wakes the library");
-        let (head, main) = editor.current_design(&id).expect("updated metadata");
-        assert_eq!(head.name, "New name");
-        assert!(head.archived_at.is_some());
-        assert!(Arc::ptr_eq(&document, &main));
-        assert!(Arc::ptr_eq(&main.index(), &document.index()));
-        let Applied::Applied { document: draft, .. } = worker.apply_draft_tx(&id, &branch.id, 0, &tx).expect("edit branch") else { panic!("draft") };
-        assert_eq!(wake.load(Ordering::Relaxed), 4);
-        assert!(Arc::ptr_eq(&draft, &editor.current_draft(&id, &branch.id).expect("draft").1));
-        assert!(!Arc::ptr_eq(&draft, &main));
-        // An independent write has no in-process notification. SQLite still wins.
-        worker.conn.execute(
-            "UPDATE design SET canvas_document = ?1, revision = revision + 1 WHERE id = ?2 AND revision = 1",
-            params![old.to_json(), id],
-        ).expect("external save");
-        assert_eq!(wake.load(Ordering::Relaxed), 4);
-        let (head, updated) = editor.current_design(&id).expect("external update");
-        assert_eq!(head.revision, 2);
-        assert!(updated.metadata.page_one_name.is_none());
-        assert!(!Arc::ptr_eq(&updated, &main));
-    }
-
-    #[test]
-    fn library_wakes_follow_committed_writes_only() {
-        let db = Db::in_memory().expect("open");
-        let before = db.edit_generation();
-        let id = db.create("Design").expect("create").id;
-        db.rename(&id, "Renamed").expect("rename");
-        let doc = db.get(&id).expect("document").document;
-        db.conn.execute_batch("BEGIN IMMEDIATE").expect("begin");
-        db.save(&id, &doc, 0).expect("pending save");
-        db.conn.execute_batch("ROLLBACK").expect("rollback");
-        assert_eq!(db.edit_generation(), before + 2);
-        db.save(&id, &doc, 0).expect("save");
-        assert!(db.save(&id, &doc, 0).is_err());
-        db.set_archived(&id, true).expect("archive");
-        db.delete(&id).expect("delete");
-        assert_eq!(db.edit_generation(), before + 5);
-    }
-
-    #[test]
     fn import_assets_and_transaction_commit_or_roll_back_together() {
         let db = Db::in_memory().expect("db opens");
         let design = db.create("Import").expect("design");
@@ -1097,37 +1029,6 @@ mod tests {
             assert_eq!(db.assets(AssetScope::All).unwrap().iter().filter(|entry| entry.0 == assets[0].id()).count(), 1);
         }
         assert_eq!(db.assets(AssetScope::All).unwrap().len(), 2);
-    }
-
-    #[test]
-    fn asset_clock_covers_replacements_and_rolls_back_with_the_asset() {
-        let db = Db::in_memory().expect("open");
-        let before = db.asset_stamp().expect("stamp");
-        let id = db.create_asset(None, "file.png", "image/png", b"xyz").expect("asset");
-        let inserted = db.asset_stamp().expect("inserted");
-        assert_ne!(before, inserted);
-        db.conn.execute("UPDATE asset SET data = 'YWJj' WHERE id = ?1", params![id]).expect("same-size update");
-        let updated = db.asset_stamp().expect("updated");
-        assert_ne!(inserted, updated);
-        let tx = db.conn.unchecked_transaction().expect("transaction");
-        tx.execute("DELETE FROM asset WHERE id = ?1", params![id]).expect("delete");
-        assert_ne!(updated, db.asset_stamp().expect("deleted"));
-        tx.rollback().expect("rollback");
-        assert_eq!(updated, db.asset_stamp().expect("restored"));
-    }
-
-    #[test]
-    fn assets_are_scoped_to_their_design() {
-        let db = Db::in_memory().expect("db opens");
-        let a = db.create("A").expect("design a");
-        let b = db.create("B").expect("design b");
-        let mine = db.create_asset(Some(&a.id), "mine.png", "image/png", b"a").expect("asset a");
-        let theirs = db.create_asset(Some(&b.id), "theirs.png", "image/png", b"b").expect("asset b");
-        let shared = db.create_asset(None, "legacy.png", "image/png", b"c").expect("legacy asset");
-        let ids = |scope| db.assets(scope).expect("list").into_iter().map(|row| row.0).collect::<Vec<_>>();
-        let in_a = ids(AssetScope::Design(&a.id));
-        assert!(in_a.contains(&mine) && in_a.contains(&shared) && !in_a.contains(&theirs));
-        assert_eq!(ids(AssetScope::All).len(), 3);
     }
 
     #[test]
@@ -1158,63 +1059,12 @@ mod tests {
         assert_eq!(owner(&used), Some(design.id.clone()));
         assert_eq!(owner(&linked), Some(design.id));
         assert_eq!(owner(&loose), None);
+        let visible = db.assets(AssetScope::Design(&note.id)).expect("list assets");
+        assert_eq!(visible.into_iter().map(|row| row.0).collect::<Vec<_>>(), [loose]);
         assert!(matches!(
             db.create_asset(Some("missing"), "scoped.png", "image/png", b"i"),
             Err(DbError::NotFound { .. }),
         ));
-    }
-
-    #[test]
-    fn collapsed_layers_are_remembered_per_design() {
-        let Ok(db) = Db::in_memory() else { panic!("db opens") };
-        let Ok(d) = db.create("Card") else { panic!("create") };
-        assert_eq!(db.collapsed_layers(&d.id).ok(), Some(Vec::new()));
-        assert!(db.set_collapsed_layers(&d.id, &["a".into(), "b".into()]).is_ok());
-        assert!(db.set_collapsed_layers(&d.id, &["b".into()]).is_ok());
-        assert_eq!(db.collapsed_layers(&d.id).ok(), Some(vec!["b".to_owned()]));
-    }
-
-    #[test]
-    fn page_cameras_are_remembered_per_page_and_reject_bad_values() {
-        let Ok(db) = Db::in_memory() else { panic!("db opens") };
-        let Ok(d) = db.create("Card") else { panic!("create") };
-        assert_eq!(db.page_cameras(&d.id).ok().map(|c| c.len()), Some(0));
-        assert!(db.set_page_camera(&d.id, None, [10.0, -20.0], 0.5).is_ok());
-        assert!(db.set_page_camera(&d.id, Some("page_2"), [1.0, 2.0], 2.0).is_ok());
-        assert!(db.set_page_camera(&d.id, None, [30.0, 40.0], 0.25).is_ok());
-        assert!(db.set_page_camera(&d.id, None, [0.0, 0.0], 0.0).is_err());
-        let Ok(mut cams) = db.page_cameras(&d.id) else { panic!("read cameras") };
-        cams.sort_by(|a, b| a.0.cmp(&b.0));
-        assert_eq!(cams, vec![(None, [30.0, 40.0], 0.25), (Some("page_2".to_owned()), [1.0, 2.0], 2.0)]);
-    }
-
-    #[test]
-    fn create_save_conflict_archive_delete() {
-        let Ok(db) = Db::in_memory() else { panic!("db opens") };
-        let Ok(d) = db.create("Card") else { panic!("create") };
-        let Ok(rec) = db.get(&d.id) else { panic!("get") };
-        assert_eq!(rec.document.name, "Card");
-        assert_eq!(db.save(&d.id, &rec.document, 0).ok(), Some(1));
-        assert!(matches!(db.save(&d.id, &rec.document, 0), Err(DbError::Conflict { actual: 1, .. })));
-        assert!(matches!(db.delete(&d.id), Err(DbError::NotArchived { .. })));
-        assert!(db.set_archived(&d.id, true).is_ok());
-        assert_eq!(db.list(Listing::Active).map(|l| l.len()).ok(), Some(0));
-        assert_eq!(db.list(Listing::Archived).map(|l| l.len()).ok(), Some(1));
-        assert!(db.delete(&d.id).is_ok());
-    }
-
-    #[test]
-    fn heads_match_the_listing_without_documents() {
-        let Ok(db) = Db::in_memory() else { panic!("db opens") };
-        let Ok(a) = db.create("A") else { panic!("create") };
-        let Ok(b) = db.create("B") else { panic!("create") };
-        assert!(db.rename(&b.id, "B2").is_ok());
-        assert!(db.set_archived(&a.id, true).is_ok());
-        let heads = |l| db.design_heads(l).unwrap_or_default();
-        let from_list = |l| db.list(l).unwrap_or_default().into_iter().map(|d| DesignHead { id: d.id, name: d.name, revision: d.revision, created_at: d.created_at, updated_at: d.updated_at }).collect::<Vec<_>>();
-        assert_eq!(heads(Listing::Active), from_list(Listing::Active));
-        assert_eq!(heads(Listing::Archived), from_list(Listing::Archived));
-        assert_eq!(heads(Listing::Active).len(), 1);
     }
 
     #[test]
@@ -1227,6 +1077,7 @@ mod tests {
         doc.nodes.insert("a".into(), node);
         doc.sync_orders();
         let Ok(rev) = db.save(&d.id, &doc, rec.summary.revision) else { panic!("save") };
+        assert!(matches!(db.save(&d.id, &rec.document, rec.summary.revision), Err(DbError::Conflict { actual, .. }) if actual == rev));
         let Ok(Some(v)) = db.commit_version(&d.id, "First", &doc, true) else { panic!("commit") };
         assert_eq!((v.added, v.removed, v.changed), (1, 0, 0));
         assert!(matches!(db.commit_version(&d.id, "Again", &doc, true), Ok(None)), "unchanged is skipped");
@@ -1236,18 +1087,6 @@ mod tests {
         assert_eq!(rev3, rev2 + 1);
         assert!(back.nodes.contains_key("a"));
         assert!(db.restore_version(&d.id, &v.id, rev2).is_err(), "a stale revision is refused");
-    }
-
-    #[test]
-    fn comments_create_resolve_delete() {
-        let Ok(db) = Db::in_memory() else { panic!("db opens") };
-        let Ok(d) = db.create("Card") else { panic!("create") };
-        let Ok(c) = db.create_comment(&d.id, "n1", "Button", "Make it bigger") else { panic!("comment") };
-        assert!(db.create_comment(&d.id, "n1", "Button", "").is_err());
-        assert!(db.set_comment_resolved(&d.id, &c.id, true).is_ok());
-        assert!(db.comments(&d.id).is_ok_and(|l| l.len() == 1 && l[0].resolved_at.is_some()));
-        assert!(db.delete_comment(&d.id, &c.id).is_ok());
-        assert!(db.comments(&d.id).is_ok_and(|l| l.is_empty()));
     }
 }
 

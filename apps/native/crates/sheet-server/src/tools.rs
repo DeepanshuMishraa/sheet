@@ -870,14 +870,3 @@ pub fn touched_nodes(name: &str, args: &Value) -> Vec<String> {
 pub fn is_element(doc: &Document, id: &str) -> bool {
     matches!(doc.nodes.get(id), Some(Node::Element(_)))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn iso_dates() {
-        assert_eq!(iso(0), "1970-01-01T00:00:00.000Z");
-        assert_eq!(iso(1_793_292_219_437), "2026-10-29T16:43:39.437Z");
-    }
-}

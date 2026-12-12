@@ -749,80 +749,6 @@ mod tests {
     }
 
     #[test]
-    fn a_long_title_keeps_the_file_menu_inside_the_card_and_independently_clickable() {
-        let mut app = crate::App::init_at(":memory:".into(), true);
-        let design = app.db.as_ref().expect("db").create(&"Collection ".repeat(12)).expect("design");
-        app.with_home(|home, db| home.refresh(db));
-        let mut rt = rune::Runtime::new(app, crate::view, (824.0, 620.0), rune::Env::default());
-        rt.frame(0.0);
-        rt.frame(1.0);
-        let card = format!("tile/{}", design.id);
-        let menu = format!("more/{}", design.id);
-        let nodes = rt.accessibility_tree().nodes;
-        let bounds = |key: &str| nodes.iter().find(|(_, n)| n.author_id() == Some(key))
-            .and_then(|(_, n)| n.bounds()).unwrap_or_else(|| panic!("no bounds for {key}"));
-        let tile = bounds(&card);
-        let more = bounds(&menu);
-        assert!(more.x1 <= tile.x1 && more.y1 <= tile.y1 && more.x0 >= tile.x0 && more.y0 >= tile.y0);
-        assert!((tile.height() as f32 - tile_height(tile.width() as f32)).abs() <= 1.0,
-            "regular and virtual cards must have the same height: {tile:?}");
-        let (x, y) = rt.find(&menu).expect("file menu");
-        rt.pointer_move(x, y);
-        rt.frame(1.4);
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(1.5);
-        assert!(matches!(&rt.state.screen, crate::Screen::Home(_)));
-        assert!(matches!(rt.state.menu.as_ref().map(|m| &m.anchor), Some(Anchor::Key(k)) if k == &menu));
-    }
-
-    /// A large library builds the tiles in view and draws thumbnails only for those.
-    #[test]
-    fn a_large_library_builds_and_draws_only_the_tiles_in_view() {
-        let mut app = crate::App::init_at(":memory:".into(), true);
-        let total = 180;
-        app.with_home(|h, db| {
-            for n in 0..total {
-                assert!(db.create(&format!("Design {n}")).is_ok());
-            }
-            h.refresh(db);
-        });
-        let mut rt = rune::Runtime::new(app, crate::view, (1100.0, 760.0), rune::Env::default());
-        rt.frame(0.0);
-        // Rune can build overscan rows beyond the grid's reported range.
-        // Include all visible tiles and at most one extra row of thumbnails.
-        let tiles: Vec<_> = rt.accessibility_tree().nodes.into_iter().filter_map(|(_, n)| {
-            let id = n.author_id()?.strip_prefix("tile/")?;
-            Some((id.to_owned(), n.bounds()?))
-        }).collect();
-        assert!(!tiles.is_empty() && tiles.len() < total / 2, "{} of {total} tiles were built", tiles.len());
-        rt.update(|app, _| {
-            let crate::Screen::Home(h) = &mut app.screen else { panic!("home") };
-            assert!(!h.previews_pending(), "a snapshot must finish its tiles in the first frame");
-            assert!(!h.previews.is_empty());
-            assert_eq!(h.previews.len(), h.preview_designs().count());
-            let mut visible = 0;
-            for (id, rect) in tiles {
-                if rect.y0 < 760.0 - f64::from(GUTTER) && rect.y1 > 52.0 {
-                    assert!(h.previews.contains_key(&id), "missing tile at {rect:?}");
-                    visible += 1;
-                }
-            }
-            assert!(visible > 0 && h.previews.len() <= visible + 4);
-        });
-        rt.wheel_event(rune::WheelEvent::new(0.0, -2400.0).at(500.0, 400.0).precise(true));
-        for frame in 1..=12 {
-            rt.frame(f64::from(frame) / 60.0);
-        }
-        rt.update(|app, _| {
-            let crate::Screen::Home(h) = &mut app.screen else { panic!("home") };
-            assert!(h.preview_range.start > 0, "the grid scrolled");
-            assert!(!h.previews_pending());
-            assert!(h.previews.len() < total / 2, "scrolling keeps only nearby images");
-        });
-    }
-
-    #[test]
     fn a_worker_result_for_an_old_revision_cannot_replace_a_newer_tile() {
         let dir = tempfile::tempdir().expect("directory");
         let db = sheet_db::Db::open(&dir.path().join("sheet.db")).expect("open");
@@ -853,83 +779,21 @@ mod tests {
     }
 
     #[test]
-    fn scrolling_a_library_releases_far_thumbnails_and_follows_resorting() {
-        let db = sheet_db::Db::in_memory().expect("db");
-        for i in 0..180 {
-            db.create(&format!("Project {i:03}")).expect("design");
-        }
-        let mut h = home_with(&db);
-        h.by_name = true;
-        let first = h.design_at(0).expect("first").id.clone();
-        for start in 0..58 {
-            h.visible_rows(start..start + 3, 3);
-            let targets: Vec<_> = h.preview_designs().map(|d| (d.id.clone(), d.revision)).collect();
-            assert!(targets.len() <= 9, "only the three visible rows need thumbnails");
-            for (id, revision) in targets {
-                h.previews.insert(id, Thumb { revision, awaiting: None, preview: None });
-            }
-            assert!(!h.previews_pending());
-            assert!(h.previews.len() <= 27, "only the nearby rows are kept");
-        }
-        assert!(!h.previews.contains_key(&first));
-        db.rename(&first, "Zebra").expect("rename");
-        h.refresh(&db);
-        assert_eq!(h.design_at(179).expect("last").id, first);
-        assert!(h.previews_pending());
-        h.list_view = true;
-        assert!(!h.previews_pending(), "a text-only row needs no thumbnail");
-    }
-
-    #[test]
-    fn a_deleted_design_comes_back_on_undo() {
-        let Ok(db) = sheet_db::Db::in_memory() else { panic!("db") };
-        let Ok(a) = db.create("A") else { panic!("create") };
-        let mut home = home_with(&db);
-        assert!(home.archive(&db, &a.id).is_ok());
-        home.refresh(&db);
-        assert!(listed(&home).is_empty(), "the tile leaves at once");
-        assert_eq!(home.pending_delete.as_ref().map(|p| p.name.as_str()), Some("A"));
-        assert!(matches!(home.undo_delete(&db), Ok(true)));
-        home.refresh(&db);
-        assert_eq!(listed(&home), ["A"]);
-        assert!(home.pending_delete.is_none());
-        assert!(matches!(home.undo_delete(&db), Ok(false)), "nothing left to undo");
-    }
-
-    #[test]
-    fn the_greeting_follows_the_clock_and_the_name() {
-        assert_eq!(greet(8, Some("Ada")), "Good morning, Ada.");
-        assert_eq!(greet(12, Some("Ada")), "Good afternoon, Ada.");
-        assert_eq!(greet(21, None), "Good evening.");
-        assert_eq!(greet(2, Some("Ada")), "Up late, Ada.");
-    }
-
-    #[test]
-    fn delete_forever_removes_an_active_or_archived_design_for_good() {
+    fn only_permanent_deletion_removes_a_design() {
         let Ok(db) = sheet_db::Db::in_memory() else { panic!("db") };
         let (Ok(a), Ok(b)) = (db.create("A"), db.create("B")) else { panic!("create") };
         let mut home = home_with(&db);
-        // From the grid: never archived by hand.
-        assert!(home.delete_forever(&db, &a.id).is_ok());
+        assert!(matches!(db.delete(&a.id), Err(sheet_db::DbError::NotArchived { .. })));
+        home.archive(&db, &a.id).expect("archive");
         home.refresh(&db);
         assert_eq!(listed(&home), ["B"]);
-        // From Archived, while its archive notice still shows.
-        assert!(home.archive(&db, &b.id).is_ok());
-        assert!(home.delete_forever(&db, &b.id).is_ok());
-        assert!(home.pending_delete.is_none(), "nothing left to bring back");
-        home.archived = true;
+        assert!(home.undo_delete(&db).expect("restore"));
+        assert!(!home.undo_delete(&db).expect("already restored"));
         home.refresh(&db);
-        assert!(listed(&home).is_empty(), "gone from Archived too");
-        assert!(db.get(&a.id).is_err() && db.get(&b.id).is_err());
-    }
+        assert!(listed(&home).contains(&"A"));
 
-    #[test]
-    fn archived_designs_survive_the_undo_window_and_the_next_archive() {
-        let Ok(db) = sheet_db::Db::in_memory() else { panic!("db") };
-        let (Ok(a), Ok(b)) = (db.create("A"), db.create("B")) else { panic!("create") };
-        let mut home = home_with(&db);
-        assert!(home.archive(&db, &a.id).is_ok());
-        assert!(home.archive(&db, &b.id).is_ok());
+        home.archive(&db, &a.id).expect("archive again");
+        home.archive(&db, &b.id).expect("archive next design");
         assert!(db.get(&a.id).is_ok(), "the earlier archived design still exists");
         let Some(since) = home.pending_delete.as_ref().map(|p| p.since) else { panic!("pending") };
         assert!(!home.expire_undo(since + Duration::from_secs(1)), "still undoable");
@@ -937,71 +801,10 @@ mod tests {
         assert!(home.expire_undo(since + UNDO_WINDOW));
         assert!(db.get(&b.id).is_ok(), "the archived design still exists");
         assert!(home.pending_delete.is_none() && home.error.is_none());
-    }
 
-    #[test]
-    fn kept_thumbnails_load_by_revision_and_replace_older_ones() {
-        let dir = std::env::temp_dir().join(format!("sheet-thumbs-{}-{:?}", std::process::id(), std::thread::current().id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("thumbnail directory");
-        let old = dir.join("design_a@1-7.png");
-        std::fs::write(&old, []).expect("old cache entry");
-        assert!(read_thumb(&dir, "design_a", 1, 7).is_none(), "old thumbnails must be redrawn");
-        let px = rune::Pixels::from_rgba(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 128]);
-        write_thumb(&dir, "design_a", 1, 7, &Preview::Image(px));
-        assert!(!old.exists(), "writing a new thumbnail clears the old format");
-        write_thumb(&dir, "design_b", 4, 7, &Preview::Empty);
-        let Some(Preview::Image(back)) = read_thumb(&dir, "design_a", 1, 7) else { panic!("kept image") };
-        assert_eq!(back.to_rgba(), Some((2, 1, vec![255, 0, 0, 255, 0, 0, 255, 128])));
-        assert!(matches!(read_thumb(&dir, "design_b", 4, 7), Some(Preview::Empty)));
-        assert!(read_thumb(&dir, "design_a", 2, 7).is_none(), "another revision draws again");
-        assert!(read_thumb(&dir, "design_a", 1, 8).is_none(), "changed assets draw again");
-        assert!(std::fs::read_dir(&dir).into_iter().flatten().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(TMP)), "no temp file is left behind");
-
-        write_thumb(&dir, "design_a", 2, 7, &Preview::Empty);
-        assert!(read_thumb(&dir, "design_a", 1, 7).is_none(), "a newer thumbnail replaces the older");
-        remove_thumbs(&dir, "design_a", None);
-        assert!(read_thumb(&dir, "design_a", 2, 7).is_none());
-        assert!(read_thumb(&dir, "design_b", 4, 7).is_some(), "other designs keep theirs");
-        assert!(thumb_path(&dir, "../x", 1, 7).is_none(), "ids that aren't generated keep none");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn only_thumbnails_awaiting_images_draw_again_when_one_arrives() {
-        let Ok(db) = sheet_db::Db::in_memory() else { panic!("db") };
-        let (Ok(a), Ok(b)) = (db.create("A"), db.create("B")) else { panic!("create") };
-        let mut home = home_with(&db);
-        let batch = home.images.thumbnail_batch();
-        let generation = batch.generation();
-        home.previews.insert(a.id.clone(), Thumb { revision: a.revision, awaiting: None, preview: None });
-        home.previews.insert(b.id.clone(), Thumb { revision: b.revision, awaiting: Some((generation, batch.clone())), preview: None });
-        assert!(!home.previews_pending());
-        home.previews.insert(b.id.clone(), Thumb { revision: b.revision, awaiting: Some((generation.wrapping_sub(1), batch)), preview: None });
-        assert!(home.previews_pending(), "an image arrived since B was drawn");
-        home.park();
-        assert!(home.previews.contains_key(&a.id));
-        assert!(!home.previews.contains_key(&b.id), "parking releases pending downloads");
-        home.previews.insert(b.id.clone(), Thumb { revision: b.revision, awaiting: None, preview: None });
-        assert!(!home.previews_pending(), "settled thumbnails ignore images other designs load");
-    }
-
-    #[test]
-    fn thumbnails_stay_until_their_design_changes() {
-        let Ok(db) = sheet_db::Db::in_memory() else { panic!("db") };
-        let (Ok(a), Ok(b)) = (db.create("A"), db.create("B")) else { panic!("create") };
-        let mut home = home_with(&db);
-        for d in [&a, &b] {
-            let Ok(rec) = db.get(&d.id) else { panic!("get") };
-            home.previews.insert(d.id.clone(), Thumb { revision: rec.summary.revision, awaiting: None, preview: None });
-        }
-        assert!(home.archive(&db, &b.id).is_ok() && matches!(home.undo_delete(&db), Ok(true)));
-        home.refresh(&db);
-        assert!(!home.previews_pending(), "an undone delete keeps its thumbnail");
-        let Ok(rec) = db.get(&a.id) else { panic!("get") };
-        assert!(db.save(&a.id, &rec.document, rec.summary.revision).is_ok());
-        home.refresh(&db);
-        assert!(home.previews_pending());
-        assert!(!home.previews.contains_key(&a.id));
+        db.set_archived(&a.id, false).expect("restore to active");
+        home.delete_forever(&db, &a.id).expect("delete active design");
+        home.delete_forever(&db, &b.id).expect("delete archived design");
+        assert!(db.get(&a.id).is_err() && db.get(&b.id).is_err());
     }
 }

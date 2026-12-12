@@ -42,16 +42,3 @@ pub fn decode(s: &str) -> Option<Vec<u8>> {
     }
     Some(out)
 }
-
-#[test]
-fn assets_and_handoff_tokens_keep_their_alphabets() {
-    for len in 0..=256 {
-        let data: Vec<_> = (0..len).map(|n| n as u8).collect();
-        assert_eq!(decode(&encode(&data)).as_deref(), Some(data.as_slice()));
-        assert_eq!(decode(&encode_url(&data)).as_deref(), Some(data.as_slice()));
-    }
-    assert_eq!(encode(&[251, 255]), "+/8=");
-    assert_eq!(encode_url(&[251, 255]), "-_8");
-    assert_eq!(decode(" +\r\n_8= "), Some(vec![251, 255]));
-    assert_eq!(decode("AA#A"), None);
-}

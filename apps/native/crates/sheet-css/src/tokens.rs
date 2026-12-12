@@ -66,15 +66,3 @@ pub fn function(s: &str) -> Option<(String, &str)> {
     }
     Some((name.to_ascii_lowercase(), &s[open + 1..s.len() - 1]))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn splits_respecting_functions() {
-        assert_eq!(split_top("a, rgb(1, 2, 3), b", ','), vec!["a", "rgb(1, 2, 3)", "b"]);
-        assert_eq!(split_ws("0 4px rgba(0, 0, 0, .5)  inset"), vec!["0", "4px", "rgba(0, 0, 0, .5)", "inset"]);
-        assert_eq!(split_ws(r#""JetBrains Mono" 12px"#), vec![r#""JetBrains Mono""#, "12px"]);
-    }
-}

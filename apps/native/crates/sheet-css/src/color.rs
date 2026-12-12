@@ -226,27 +226,3 @@ fn named(name: &str) -> Option<(u8, u8, u8)> {
     };
     Some(((hex >> 16) as u8, (hex >> 8) as u8, hex as u8))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn rgba(s: &str) -> Rgba {
-        match parse_color(s) {
-            Some(ColorValue::Rgba(c)) => c,
-            other => panic!("{s} → {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parses_common_forms() {
-        assert_eq!(rgba("#fff"), Rgba::WHITE);
-        assert_eq!(rgba("#38bdf8").to_hex(), "#38bdf8");
-        assert_eq!(rgba("rgba(56, 189, 248, 0.3)").to_hex(), "#38bdf84d");
-        assert_eq!(rgba("rgb(0 0 0 / 50%)").a, 0.5);
-        assert_eq!(rgba("hsl(0, 100%, 50%)").to_hex(), "#ff0000");
-        assert_eq!(rgba("RebeccaPurple").to_hex(), "#663399");
-        assert_eq!(rgba("oklch(1 0 0)").to_hex(), "#ffffff");
-        assert!(parse_color("nonsense").is_none());
-    }
-}

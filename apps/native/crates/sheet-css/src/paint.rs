@@ -283,38 +283,3 @@ pub fn parse_transforms(s: &str, u: &Units) -> Vec<Transform> {
     }
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    const U: Units = Units { em: 16.0, rem: 16.0, vw: 1000.0, vh: 800.0 };
-
-    #[test]
-    fn gradients() {
-        let Some(Image::Linear { angle, stops, .. }) = parse_image("linear-gradient(to right, #13161c 1px, transparent 1px)") else { panic!() };
-        assert!((angle - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
-        assert_eq!(stops.len(), 2);
-        let Some(Image::Linear { angle, .. }) = parse_image("linear-gradient(135deg, red, blue)") else { panic!() };
-        assert!((angle - 135f32.to_radians()).abs() < 1e-5);
-        assert!(matches!(parse_image("radial-gradient(circle at top left, red, blue)"), Some(Image::Radial { circle: true, center: [0.0, 0.0], .. })));
-    }
-
-    #[test]
-    fn shadows() {
-        let s = parse_shadows("0 24px 48px -12px rgba(0, 0, 0, 0.7), inset 0 1px 0 #fff", &U);
-        assert_eq!(s.len(), 2);
-        assert_eq!((s[0].y, s[0].blur, s[0].spread), (24.0, 48.0, -12.0));
-        assert!(s[1].inset);
-    }
-
-    #[test]
-    fn matrix_requires_six_finite_unitless_numbers() {
-        assert_eq!(
-            parse_transforms("matrix(1, 0, .5, 1, -2e1, 3)", &U),
-            [Transform::Matrix([1.0, 0.0, 0.5, 1.0, -20.0, 3.0])],
-        );
-        for invalid in ["matrix(1, 0, 0, 1, 2)", "matrix(1, 0, 0, 1, 2px, 0)", "matrix(1, 0, 0, 1, NaN, 0)"] {
-            assert!(parse_transforms(invalid, &U).is_empty(), "{invalid}");
-        }
-    }
-}

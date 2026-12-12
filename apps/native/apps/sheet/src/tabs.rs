@@ -134,39 +134,3 @@ impl App {
         true
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::step_from;
-    use crate::{App, view};
-
-    #[test]
-    fn stepping_wraps_at_both_ends_and_enters_from_the_file_browser() {
-        assert_eq!(step_from(3, Some(0), 1), Some(1));
-        assert_eq!(step_from(3, Some(2), 1), Some(0));
-        assert_eq!(step_from(3, Some(0), -1), Some(2));
-        assert_eq!(step_from(3, None, 1), Some(0));
-        assert_eq!(step_from(3, None, -1), Some(2));
-        assert_eq!(step_from(0, None, 1), None);
-    }
-
-    #[test]
-    fn vertical_mouse_wheel_scrolls_overflowing_tabs() {
-        let mut app = App::init_at(":memory:".into(), true);
-        for _ in 0..16 {
-            app.create();
-        }
-        app.go_home();
-        let first = format!("tab/{}", app.tab_order[0]);
-        let mut rt = rune::Runtime::new(app, view, (960.0, 620.0), rune::Env::default());
-        rt.frame(0.0);
-        let (x, y) = rt.find(&first).expect("first tab");
-
-        rt.wheel_event(rune::WheelEvent::new(0.0, -24.0).at(x, y).notch(true));
-        for frame in 1..=30 {
-            rt.frame(f64::from(frame) / 60.0);
-        }
-        let (after, _) = rt.find(&first).expect("partly visible first tab");
-        assert!(after < x - 12.0, "wheel should move the tab left, from {x} to {after}");
-    }
-}

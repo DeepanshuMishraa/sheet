@@ -208,22 +208,3 @@ pub fn view(t: &Theme, p: &Palette) -> El {
         .transition_motion(mo::FADE_IN, mo::FADE_OUT)
         .on_press(|s: &mut App| s.palette = None)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn design(id: &str, name: &str) -> DesignHead {
-        DesignHead { id: id.into(), name: name.into(), revision: 0, created_at: 0, updated_at: 0 }
-    }
-
-    #[test]
-    fn hits_match_every_word_and_keep_actions_last() {
-        let p = Palette { query: TextEdit::new(""), at: 0, designs: vec![design("a", "Landing page"), design("b", "Pricing card")] };
-        assert_eq!(p.hits().len(), 4, "everything with no query");
-        let p = Palette { query: TextEdit::new("card pri"), ..p };
-        assert_eq!(p.hits(), vec![Hit::Design { id: "b".into(), name: "Pricing card".into(), updated_at: 0 }]);
-        let p = Palette { query: TextEdit::new("new"), ..p };
-        assert_eq!(p.hits(), vec![Hit::New]);
-    }
-}

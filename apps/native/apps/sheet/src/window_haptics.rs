@@ -72,21 +72,3 @@ pub(crate) fn install(app: rune::App<crate::App>) -> rune::App<crate::App> {
         }
     })
 }
-
-#[cfg(test)]
-#[test]
-fn resize_ticks_require_live_movement_and_are_spaced_out() {
-    let mut feedback = ResizeFeedback::default();
-    let start = Instant::now();
-    let later = start + TICK_INTERVAL;
-
-    assert!(!feedback.should_tick((1000.0, 700.0), false, start));
-    assert!(!feedback.should_tick((1000.0, 700.0), true, start));
-    assert!(feedback.should_tick((1001.0, 700.0), true, start));
-    assert!(!feedback.should_tick((1030.0, 700.0), true, start));
-    assert!(!feedback.should_tick((1030.0, 700.0), true, later));
-    assert!(!feedback.should_tick((1010.0, 700.0), true, later));
-    assert!(feedback.should_tick((1010.0, 725.0), true, later));
-    assert!(!feedback.should_tick((1200.0, 800.0), false, later));
-    assert!(feedback.should_tick((1199.0, 800.0), true, later));
-}

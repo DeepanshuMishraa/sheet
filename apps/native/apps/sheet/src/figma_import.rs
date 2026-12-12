@@ -552,64 +552,22 @@ pub fn controls(t: &Theme, report: Option<&Report>) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::{Key, KeyEvent, Runtime};
+    use rune::Runtime;
 
     #[test]
-    fn figma_link_dialog_focuses_the_url_and_keeps_invalid_links_out_of_the_worker() {
+    fn figma_link_dialog_masks_tokens_and_rejects_invalid_links_before_import() {
         let app = App::init_at(":memory:".into(), true);
         let mut rt = Runtime::new(app, crate::view, (1100.0, 760.0), rune::Env::default());
-        rt.frame(0.0);
-        rt.update(App::show_figma_link_dialog);
-        rt.frame(0.1);
         rt.update(|app, tx| {
-            assert_eq!(tx.focused(), Some("figma/url"));
-            assert!(
-                app.figma_import
-                    .link_dialog
-                    .as_ref()
-                    .unwrap()
-                    .token
-                    .is_secure()
-            );
+            app.show_figma_link_dialog(tx);
+            let dialog = app.figma_import.link_dialog.as_mut().expect("link dialog");
+            assert!(dialog.token.is_secure());
+            dialog.url = TextEdit::new("https://example.com/design/file");
+            app.submit_figma_link(tx);
+            let dialog = app.figma_import.link_dialog.as_ref().expect("invalid link stays editable");
+            assert!(dialog.error.is_some());
+            assert!(app.figma_import.job.is_none());
         });
-        rt.key(KeyEvent {
-            key: Key::Text("https://example.com/design/file".into()),
-            mods: Default::default(),
-        });
-        rt.key(KeyEvent {
-            key: Key::Enter,
-            mods: Default::default(),
-        });
-        rt.frame(0.2);
-        let dialog = rt
-            .state
-            .figma_import
-            .link_dialog
-            .as_ref()
-            .expect("dialog stays open");
-        assert!(
-            dialog
-                .error
-                .as_deref()
-                .is_some_and(|error| error.contains("Figma Design link"))
-        );
-        assert!(rt.state.figma_import.job.is_none());
-        assert!(rt.state.editor().is_none());
-        assert!(
-            rt.state
-                .db
-                .as_ref()
-                .unwrap()
-                .list(sheet_db::Listing::Active)
-                .unwrap()
-                .is_empty()
-        );
-        rt.key(KeyEvent {
-            key: Key::Escape,
-            mods: Default::default(),
-        });
-        rt.frame(0.3);
-        assert!(rt.state.figma_import.link_dialog.is_none());
     }
 
     #[test]

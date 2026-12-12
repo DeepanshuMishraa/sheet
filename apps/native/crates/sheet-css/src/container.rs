@@ -201,33 +201,12 @@ fn px(value: &str, units: &crate::length::Units) -> Option<f32> {
 mod tests {
     use super::*;
 
-    fn declared(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-        pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
-    }
-
-    #[test]
-    fn condition_groups_keep_their_axes_and_unknown_values() {
-        let q = ContainerQuery::parse("((min-width: 400px) or (max-width: 200px)) and (min-height: 100px)");
-        assert!(!q.matches((500.0, 50.0), Axes::Both));
-        assert!(q.matches((500.0, 100.0), Axes::Both));
-        assert!(!ContainerQuery::parse("not (min-height: 10px)").matches((500.0, 0.0), Axes::Inline));
-        assert!(!ContainerQuery::parse("not (unknown: 10px)").matches((500.0, 0.0), Axes::Both));
-    }
-
-    #[test]
-    fn container_type_and_the_shorthand_make_a_container() {
-        assert_eq!(Container::from_declared(&declared(&[])), None);
-        assert_eq!(Container::from_declared(&declared(&[("container-type", "normal")])), None);
-        let c = Container::from_declared(&crate::shorthand::expand("container", "card sidebar / size").into_iter().collect());
-        assert_eq!(c, Some(Container { names: vec!["card".into(), "sidebar".into()], axes: Axes::Both }));
-        let c = Container::from_declared(&declared(&[("container-type", "inline-size"), ("container-name", "card")]));
-        assert!(c.as_ref().is_some_and(|c| c.answers(Some("card")) && c.answers(None) && !c.answers(Some("nav"))));
-    }
-
     #[test]
     fn queries_test_feature_and_range_forms_against_the_size() {
         let q = |s: &str, w: f32| ContainerQuery::parse(s).matches((w, 300.0), Axes::Inline);
-        assert!(q("(min-width: 400px)", 500.0));
+        assert!(q("card (min-width: 400px)", 500.0));
+        assert!(!q("not (unknown: 10px)", 500.0));
+        assert!(!q("not (min-height: 10px)", 500.0));
         assert!(!q("(min-width: 400px)", 300.0));
         assert!(q("(max-width: 25em)", 400.0), "25em is 400px");
         assert!(q("(width > 400px)", 401.0));
@@ -240,13 +219,5 @@ mod tests {
         assert!(q("not (min-width: 400px)", 300.0));
         assert!(!q("(min-height: 10px)", 500.0), "an inline-size container has no height to test");
         assert!(ContainerQuery::parse("(min-height: 10px)").matches((500.0, 300.0), Axes::Both));
-    }
-
-    #[test]
-    fn a_leading_name_is_the_container_asked_for() {
-        let q = ContainerQuery::parse("card (min-width: 400px)");
-        assert_eq!(q.name.as_deref(), Some("card"));
-        assert!(q.matches((500.0, 0.0), Axes::Inline));
-        assert_eq!(ContainerQuery::parse("not (width < 2px)").name, None);
     }
 }

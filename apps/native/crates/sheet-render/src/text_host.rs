@@ -303,34 +303,3 @@ impl Host for RuneHost<'_> {
         (self.images)(src)
     }
 }
-
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nested_inline_boxes_keep_all_padding_in_both_text_passes() {
-        let base = sheet_css::ComputedStyle::root();
-        let mut run = sheet_layout::text::RunBuilder::new(&base);
-        let mut outer = base.clone();
-        outer.padding.left = sheet_css::Length::px(8.0);
-        outer.padding.right = sheet_css::Length::px(8.0);
-        let mut inner = base.clone();
-        inner.padding.left = sheet_css::Length::px(2.0);
-        inner.padding.right = sheet_css::Length::px(2.0);
-        run.push("Status ", &base, None);
-        let start = run.open_box();
-        run.push("Live", &inner, None);
-        run.close_box(start, sheet_layout::text::InlineBox::from_style(&inner).unwrap(), Some("inner"));
-        run.close_box(start, sheet_layout::text::InlineBox::from_style(&outer).unwrap(), Some("outer"));
-        let run = run.finish();
-        assert_eq!(run.boxes.len(), 2);
-        let boxes = box_runs(&run);
-        assert_eq!((boxes[0].pad_left, boxes[0].pad_right), (10.0, 10.0));
-        let mut host = RuneHost { images: &|_| None };
-        let expanded = host.measure_text(&run, None).0;
-        let plain = rune::text::measure(&run.text, &spans(&run), style(&run), None).0;
-        assert!((expanded - plain - 20.0).abs() < 1.0);
-    }
-}

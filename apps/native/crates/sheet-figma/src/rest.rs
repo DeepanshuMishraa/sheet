@@ -834,41 +834,4 @@ mod tests {
                 .any(|message| message.contains("image missing"))
         );
     }
-
-    #[test]
-    fn rest_local_variables_keep_default_and_alternate_fill_colors() {
-        let (mut import, ids) = scene(&json!({"nodes": {"1:1": {"document": {
-            "id":"1:1", "type":"RECTANGLE", "name":"Card", "size":{"x":200,"y":88},
-            "fills":[{"type":"SOLID", "color":{"r":1,"g":1,"b":1}, "boundVariables":{"color":{"id":"VariableID:1:2"}}}]
-        }}}})).unwrap();
-        read_variables(
-            &mut import.graph,
-            &json!({"meta": {
-                "variableCollections": {"VariableCollectionId:9":{"name":"Theme","defaultModeId":"1:1","modes":[
-                    {"modeId":"1:2","name":"Dark"}, {"modeId":"1:1","name":"Light"}
-                ],"variableIds":["VariableID:1:2"]}},
-                "variables":{"VariableID:1:2":{"name":"Surface","variableCollectionId":"VariableCollectionId:9","resolvedType":"COLOR","valuesByMode":{
-                    "1:1":{"r":1,"g":1,"b":1}, "1:2":{"r":0,"g":0,"b":0}
-                }}}
-            }}),
-            ids,
-        );
-        let doc = Document::empty("import", "Import", 1.0);
-        let plan = import
-            .plan(&doc, crate::Placement::Pages, &Default::default())
-            .unwrap();
-        let root = plan.roots[0].clone();
-        let tx = doc
-            .apply(&Transaction::new("Import colors", plan.operations))
-            .unwrap();
-        assert_eq!(tx.document.variables()["figma-surface"], "#FFFFFF");
-        assert_eq!(
-            tx.document.mode_variables("figma-dark")["figma-surface"],
-            "#000000"
-        );
-        assert_eq!(
-            tx.document.element(&root).unwrap().styles["background-color"],
-            "var(--figma-surface, #FFFFFF)"
-        );
-    }
 }

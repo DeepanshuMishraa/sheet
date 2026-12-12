@@ -3953,7 +3953,6 @@ dependencies = [
 name = "sheet-css"
 version = "1.2.0"
 dependencies = [
- "serde_json",
  "sheet-model",
 ]
 
@@ -4018,7 +4017,6 @@ version = "1.2.0"
 dependencies = [
  "image",
  "rune",
- "serde_json",
  "sheet-css",
  "sheet-db",
  "sheet-layout",

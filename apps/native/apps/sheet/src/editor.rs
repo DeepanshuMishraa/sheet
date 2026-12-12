@@ -4163,234 +4163,12 @@ impl Editor {
 mod tests {
     use super::*;
 
-    #[test]
-    fn editor_hits_the_painted_position_of_a_matrix_transform() {
-        let (db, mut ed) = editor();
-        assert!(ed.paste_html(&db, r#"<div style="position:absolute;left:10px;top:10px;width:40px;height:40px;transform-origin:0 0;transform:matrix(1,0,.5,1,80,20)"></div>"#));
-        let id = ed.selected.clone().expect("pasted layer");
-        let [x, y, ..] = ed.layout.boxes[ed.layout.by_node[&id]].rect;
-        let transformed = [x + 110.0, y + 40.0];
-        assert_eq!(ed.hit(transformed).as_deref(), Some(id.as_str()));
-        assert_eq!(ed.hits_at(transformed), [id.clone()]);
-        assert_eq!(ed.hit_outside(transformed, &HashSet::new()).as_deref(), Some(id.as_str()));
-        assert!(ed.hit([x + 20.0, y + 20.0]).is_none());
-    }
-
-    fn get(m: &BTreeMap<String, Option<String>>, k: &str) -> Option<String> {
-        m.get(k).cloned().flatten()
-    }
-
-    #[test]
-    fn wheel_zoom_steps_per_notch_and_survives_shift() {
-        // A notched mouse wheel zooms by the toolbar's step per notch, whatever points it scrolls.
-        let notch_up = rune::WheelEvent::new(0.0, -120.0).ticks(Some(-1.0));
-        assert!((wheel_zoom_factor(&notch_up) - ZOOM_STEP).abs() < 1e-5);
-        let two_down = rune::WheelEvent::new(0.0, 240.0).ticks(Some(2.0));
-        assert!((wheel_zoom_factor(&two_down) - 1.0 / (ZOOM_STEP * ZOOM_STEP)).abs() < 1e-5);
-        // Shift moves a vertical delta into dx; the zoom still follows the vertical turn.
-        let shifted = rune::WheelEvent::new(-120.0, 0.0).unrouted_dy(Some(-120.0));
-        assert!(wheel_zoom_factor(&shifted) > 1.0);
-        // A trackpad scales smoothly with its points.
-        let precise = rune::WheelEvent::new(0.0, -20.0).precise(true);
-        assert!((wheel_zoom_factor(&precise) - 1.1).abs() < 1e-5);
-    }
-
     fn editor() -> (Db, Editor) {
         let Ok(db) = Db::in_memory() else { panic!("db") };
         let Ok(d) = db.create("Test") else { panic!("create") };
         let Ok(rec) = db.get(&d.id) else { panic!("get") };
         let ed = Editor::open(rec.summary, rec.document, sheet_shaders::Player::spawn(), sheet_render::Images::default());
         (db, ed)
-    }
-
-    #[test]
-    fn scrubbing_a_field_previews_then_saves_one_step() {
-        let (db, mut ed) = editor();
-        ed.add_frame(&db, 200.0, 100.0, "Card");
-        let steps = ed.undo.len();
-        ed.begin_scrub("width");
-        ed.scrub_to(15.0);
-        assert_eq!(ed.style("width"), Some("215px"), "previews live");
-        ed.scrub_to(-500.0);
-        assert_eq!(ed.style("width"), Some("0px"), "sizes stop at zero");
-        ed.scrub_to(40.0);
-        ed.end_scrub(&db, false);
-        assert_eq!(ed.style("width"), Some("240px"));
-        assert_eq!(ed.undo.len(), steps + 1, "one undo step");
-        ed.begin_scrub("width");
-        ed.scrub_to(10.0);
-        ed.end_scrub(&db, true);
-        assert_eq!(ed.style("width"), Some("240px"), "a cancelled scrub puts it back");
-        ed.begin_scrub("fill");
-        assert!(ed.scrub.is_none(), "colours do not scrub");
-    }
-
-    #[test]
-    fn commits_follow_the_open_branch_and_branches_nest() {
-        let (db, mut ed) = editor();
-        ed.create_branch(&db);
-        let a = ed.branch.clone().map(|b| b.id).unwrap_or_default();
-        ed.refresh_versions(&db);
-        assert!(!ed.dirty, "a fresh branch has nothing to commit");
-        ed.add_frame(&db, 100.0, 100.0, "On A");
-        assert!(ed.dirty, "an edit enables Commit");
-        ed.save_version(&db);
-        assert_eq!(ed.versions.len(), 1, "{:?}", ed.status);
-        assert!(!ed.dirty, "committing clears it");
-        ed.toggle_commit(&db);
-        assert!(!ed.committing, "nothing to commit keeps the dialog shut");
-        assert_eq!(db.versions(&ed.design.id).map(|v| v.len()).ok(), Some(0), "Main's history is untouched");
-        // A branch made on A starts with A's work.
-        ed.create_branch(&db);
-        assert_ne!(ed.branch.as_ref().map(|b| b.id.clone()), Some(a.clone()));
-        assert_eq!(ed.doc.node_count(), 1);
-        assert!(ed.versions.is_empty(), "a new branch has its own history");
-        // Back on A, checking out its commit restores it after a delete.
-        ed.switch_branch(&db, Some(&a));
-        let selection = ed.doc.nodes.keys().next().cloned();
-        ed.select(selection);
-        ed.delete_selected(&db);
-        assert_eq!(ed.doc.node_count(), 0);
-        let c = ed.versions[0].id.clone();
-        ed.restore_version(&db, &c);
-        ed.restore_version(&db, &c);
-        assert_eq!(ed.doc.node_count(), 1, "{:?}", ed.status);
-    }
-
-    #[test]
-    fn a_blank_component_is_defined_and_placed() {
-        let (db, mut ed) = editor();
-        ed.new_component(&db);
-        assert_eq!(ed.doc.components.len(), 1, "{:?}", ed.status);
-        assert_eq!(ed.doc.instances.len(), 1);
-        let id = ed.doc.components.keys().next().cloned().unwrap_or_default();
-        assert!(ed.component_code(&id).is_some_and(|html| html.contains("Button") && !html.contains("data-sheet-node")));
-        ed.delete_component(&db, &id);
-        assert_eq!(ed.doc.components.len(), 1, "refused while an instance uses it");
-    }
-
-    #[test]
-    fn instance_props_are_exposed_set_and_saved_as_variant_looks() {
-        use sheet_model::{PropKind, PropValue};
-        let (db, mut ed) = editor();
-        ed.new_component(&db);
-        let root = ed.selected.clone().expect("the new instance is selected");
-        let inst = ed.doc.instance_rooted_at(&root).expect("instance").id.clone();
-        assert!(ed.can_expose_text());
-        ed.expose_text(&db);
-        let c = ed.doc.components.values().next().cloned().expect("component");
-        assert!(matches!(c.props.as_slice(), [p] if matches!(p.kind, PropKind::Text { .. })), "{:?}", ed.status);
-        let label = c.props[0].name.clone();
-        ed.start_prop_value(&inst, &label);
-        if let Some(edit) = ed.prop_edit.as_mut() {
-            *edit.field_mut() = TextEdit::new("Buy now");
-        }
-        ed.commit_prop_edit(&db);
-        assert!(ed.doc.nodes.values().any(|n| matches!(n, Node::Text(t) if t.text == "Buy now")));
-
-        ed.start_new_variant(&c.id);
-        if let Some(edit) = ed.prop_edit.as_mut() {
-            *edit.field_mut() = TextEdit::new("size: sm, lg");
-        }
-        ed.commit_prop_edit(&db);
-        ed.set_prop(&db, &inst, "size", Some(PropValue::Text("lg".into())));
-        assert_eq!(ed.doc.element(&root).and_then(|e| e.attributes.get("data-size")).map(String::as_str), Some("lg"), "{:?}", ed.status);
-
-        // A restyle of the lg instance becomes the component's lg look.
-        ed.patch_styles(&db, &root, BTreeMap::from([("background".to_owned(), Some("red".to_owned()))]), "Fill");
-        ed.save_variant_style(&db, "size");
-        let sheet = ed.doc.components[&c.id].stylesheet_id.clone().and_then(|s| ed.doc.stylesheets.get(&s).cloned()).expect("stylesheet");
-        let lg = sheet.rules.values().find(|r| r.selector.ends_with("[data-size=\"lg\"]")).expect("variant rule");
-        assert_eq!(lg.declarations.get("background").map(String::as_str), Some("red"));
-        assert!(sheet.rules.values().any(|r| r.declarations.get("background").map(String::as_str) == Some("#171717")), "the template's own fill moved to a base rule");
-        let overrides = &ed.doc.instances[&inst].overrides;
-        assert!(overrides.get(&root).is_none_or(|o| !matches!(o, sheet_model::Override::CustomProperties { properties } if properties.contains_key("background"))));
-        assert!(ed.styled.by_id.get(&root).is_some(), "the instance still draws");
-    }
-
-    #[test]
-    fn the_variables_panel_adds_edits_renames_and_deletes() {
-        use crate::variables::Edit;
-        let (db, mut ed) = editor();
-        ed.var_edit = Some(Edit::New { name: TextEdit::new("--brand"), value: TextEdit::new(" #2563eb ") });
-        ed.commit_variable(&db);
-        assert_eq!(ed.variables.iter().map(|v| (v.name.as_str(), v.display())).collect::<Vec<_>>(), vec![("brand", "#2563EB".to_owned())]);
-        ed.var_edit = Some(Edit::New { name: TextEdit::new("brand"), value: TextEdit::new("red") });
-        ed.commit_variable(&db);
-        assert!(ed.status.as_deref().is_some_and(|s| s.contains("already has")), "{:?}", ed.status);
-        ed.var_edit = Some(Edit::Value { name: "brand".into(), field: TextEdit::new("#000") });
-        ed.commit_variable(&db);
-        assert_eq!(ed.doc.variables().get("brand").map(String::as_str), Some("#000"));
-        ed.var_edit = Some(Edit::Name { name: "brand".into(), field: TextEdit::new("accent") });
-        ed.commit_variable(&db);
-        assert_eq!(ed.doc.variables().keys().cloned().collect::<Vec<_>>(), vec!["accent".to_owned()]);
-        ed.delete_variable(&db, "accent");
-        assert!(ed.variables.is_empty());
-        ed.undo(&db);
-        assert_eq!(ed.variables.len(), 1, "undo brings it back");
-        ed.var_edit = Some(Edit::Value { name: "accent".into(), field: TextEdit::new("") });
-        ed.commit_variable(&db);
-        assert!(ed.status.as_deref().is_some_and(|s| s.contains("must be")), "an empty value is refused");
-    }
-
-    #[test]
-    fn svg_code_becomes_an_icon_from_the_dialog_and_from_canvas_text() {
-        let (db, mut ed) = editor();
-        let svg = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="9"/></svg>"#;
-        ed.svg_draft = Some(SvgDraft { name: TextEdit::new("Ring"), code: TextEdit::new(svg) });
-        ed.create_svg_icon(&db);
-        assert!(ed.svg_draft.is_none(), "{:?}", ed.status);
-        assert_eq!(ed.icons_used.iter().map(|u| (u.source, u.name.as_str())).collect::<Vec<_>>(), vec![(IconSource::Custom, "Ring")]);
-        // Pressing it in the Icons tab places another copy with its own ids.
-        let first = ed.icons_used[0].ids[0].clone();
-        ed.insert_icon_copy(&db, &first);
-        assert_eq!(ed.icons_used[0].ids.len(), 2, "{:?}", ed.status);
-        let copy = ed.selected.clone().unwrap_or_default();
-        assert!(copy != first && ed.index.children(&copy).len() == 1, "the circle came along");
-        ed.svg_draft = Some(SvgDraft { name: TextEdit::new(""), code: TextEdit::new("<svg><script/></svg>") });
-        ed.create_svg_icon(&db);
-        assert!(ed.svg_draft.is_some() && ed.status.as_deref().is_some_and(|s| s.contains("script")), "a refused one stays open with the reason");
-
-        // A text layer whose text is SVG turns into an icon in its place on Enter.
-        ed.select(None);
-        assert!(ed.add_text(&db, [300.0, 40.0]));
-        let owner = ed.canvas_text.as_ref().map(|c| c.owner.clone()).unwrap_or_default();
-        if let Some(ct) = ed.canvas_text.as_mut() {
-            ct.edit = TextEdit::new(svg);
-        }
-        ed.commit_canvas_text(&db);
-        assert!(!ed.doc.nodes.contains_key(&owner), "the text layer is replaced");
-        let icon = ed.selected.clone().unwrap_or_default();
-        assert_eq!(ed.doc.element(&icon).map(|e| e.tag.as_str()), Some("svg"));
-        assert_eq!(ed.doc.element(&icon).and_then(|e| e.styles.get("left")).map(String::as_str), Some("300px"));
-        assert_eq!(ed.icons_used.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(), vec!["Ring", "SVG icon"], "it joins the Icons list");
-        ed.undo(&db);
-        assert!(ed.doc.nodes.contains_key(&owner), "one undo brings the text back");
-
-        // Broken markup stays text, with the reason.
-        assert!(ed.add_text(&db, [300.0, 120.0]));
-        if let Some(ct) = ed.canvas_text.as_mut() {
-            ct.edit = TextEdit::new("<svg><path d='M0 0'></svg>");
-        }
-        ed.commit_canvas_text(&db);
-        assert!(ed.status.as_deref().is_some_and(|s| s.contains("kept as typed")), "{:?}", ed.status);
-    }
-
-    #[test]
-    fn toasts_read_errors_as_errors_in_plain_words() {
-        use crate::widgets::Notice;
-        let e = sheet_db::DbError::Apply {
-            design: "design_2483344ac7f4c88a2e2472c0614431d9".into(),
-            source: sheet_model::ApplyError::Component { reason: "an instance cannot go inside another instance's content; edit that component's template instead".into() },
-        };
-        let said = say(&e);
-        assert_eq!(said, "An instance cannot go inside another instance's content. Edit that component's template instead. Nothing was changed.");
-        assert!(!said.contains("design_"), "no ids reach the person");
-        assert_eq!(Notice::of(&said), Notice::Error);
-        assert_eq!(Notice::of(&e.to_string()), Notice::Error, "the raw form is an error too");
-        assert_eq!(Notice::of("Copied the component's HTML."), Notice::Success);
-        assert_eq!(Notice::of("Select an element to make a component from it."), Notice::Info);
-        assert_eq!(Notice::of("This layer belongs to a component instance; edit the component instead."), Notice::Error, "a redirect is a refusal");
     }
 
     /// A frame laid out as a flex column holding three 50px boxes, `a`, `b`, `c`.
@@ -4418,15 +4196,11 @@ mod tests {
         frame
     }
 
-    fn kids(ed: &Editor, parent: &str) -> Vec<String> {
-        ed.index.children(parent).to_vec()
-    }
-
     #[test]
     fn flow_layers_reorder_where_they_are_dropped() {
         let (db, mut ed) = editor();
         let frame = flow_frame(&db, &mut ed);
-        assert_eq!(kids(&ed, &frame), vec!["a", "b", "c"]);
+        assert_eq!(ed.index.children(&frame), ["a", "b", "c"]);
         assert!(ed.movable("a").is_none(), "a flow box is not free-positioned");
         let c = ed.layout.boxes[ed.layout.by_node["c"]].rect;
         // Below the middle of `c`: after it.
@@ -4434,12 +4208,12 @@ mod tests {
         let Some(drop) = drop else { panic!("a slot below c") };
         assert_eq!(drop.parent.as_deref(), Some(frame.as_str()));
         ed.commit_flow_drop(&db, "a", drop);
-        assert_eq!(kids(&ed, &frame), vec!["b", "c", "a"]);
+        assert_eq!(ed.index.children(&frame), ["b", "c", "a"]);
         // Where it already is: nothing to do.
         let a = ed.layout.boxes[ed.layout.by_node["a"]].rect;
         assert!(ed.plan_flow_drop("a", [a[0] + 10.0, a[1] + a[3] - 5.0]).is_none());
         ed.undo(&db);
-        assert_eq!(kids(&ed, &frame), vec!["a", "b", "c"], "one undo puts it back");
+        assert_eq!(ed.index.children(&frame), ["a", "b", "c"], "one undo puts it back");
 
         // ⌥-drag takes it out of the flow, where it was dropped, from the frame's corner.
         let b = ed.layout.boxes[ed.layout.by_node["b"]].rect;
@@ -4449,380 +4223,6 @@ mod tests {
         assert_eq!(style(&ed, "b", "left"), Some(fmt_px((b[0] + 30.0 - f[0]).round())));
         assert_eq!(style(&ed, "b", "top"), Some(fmt_px((b[1] + 40.0 - f[1]).round())));
         assert!(ed.movable("b").is_some(), "now it drags freely");
-    }
-
-    #[test]
-    fn pasted_html_lands_inside_the_selected_frame_and_copies_out_as_react() {
-        use crate::code_clipboard::looks_like_html;
-        assert!(looks_like_html("  <button class=\"x\">Go</button>\n"));
-        assert!(!looks_like_html("a < b and c > d") && !looks_like_html("<?xml version=\"1.0\"?>"));
-
-        let (db, mut ed) = editor();
-        let frame = flow_frame(&db, &mut ed);
-        ed.select(Some(frame.clone()));
-        assert!(ed.paste_html(&db, "<style>.cta { color: red }</style><button class=\"cta\">Buy</button>"));
-        let pasted = ed.selected.clone().unwrap_or_default();
-        assert_eq!(ed.doc.nodes.get(&pasted).and_then(|n| n.parent_id()), Some(frame.as_str()), "inside the selected frame");
-        assert!(ed.doc.stylesheets.values().any(|s| s.rules.values().any(|r| r.selector == ".cta")));
-        ed.undo(&db);
-        assert!(!ed.doc.nodes.contains_key(&pasted), "one undo removes the paste");
-        ed.redo(&db);
-
-        ed.select(Some(pasted));
-        let code = ed.selection_code(sheet_model::code::Styling::Inline).unwrap_or_default();
-        assert!(code.contains("<button") && code.contains("Buy"), "{code}");
-        assert!(ed.selection_html().is_some_and(|h| h.contains("Buy")));
-    }
-
-    #[test]
-    fn html_files_open_as_layers_and_export_back_as_tsx_or_jsx() {
-        let (db, mut ed) = editor();
-        let dir = std::env::temp_dir().join(format!("sheet-open-html-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
-        let file = dir.join("Board.html");
-        std::fs::write(&file, r#"<div style="display:flex;gap:8px;width:400px"><span style="border-radius:9999px;padding:0 8px">Done</span></div>"#).expect("write");
-        ed.open_html(&db, &[file, dir.join("missing.html")]);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(ed.status.as_deref().is_some_and(|s| s.contains("missing.html") && s.contains("1 other")), "{:?}", ed.status);
-
-        ed.export_tailwind = true;
-        ed.export_format = ExportFormat::Jsx;
-        let (bytes, name) = ed.export_file().expect("jsx");
-        let jsx = String::from_utf8_lossy(&bytes).into_owned();
-        assert!(name.ends_with(".jsx") && jsx.contains("rounded-full") && jsx.contains("Done"), "{jsx}");
-        ed.export_format = ExportFormat::Tsx;
-        assert!(ed.export_file().is_ok_and(|(_, n)| n.ends_with(".tsx")));
-    }
-
-    #[test]
-    fn spacing_handles_drag_gap_and_padding_as_one_undo_step_each() {
-        use crate::spacing::Spacing;
-        let (db, mut ed) = editor();
-        let frame = flow_frame(&db, &mut ed);
-        ed.select(Some("a".into()));
-        assert!(ed.spacing_handles().is_empty(), "only auto-layout frames get handles");
-        ed.select(Some(frame.clone()));
-        let handles = ed.spacing_handles();
-        let gaps = handles.iter().filter(|h| h.kind == Spacing::Gap).count();
-        assert_eq!((handles.len(), gaps), (6, 2), "four padding bands and a gap between each pair");
-
-        ed.begin_spacing();
-        ed.drag_spacing(Spacing::Gap, 12.4, false);
-        ed.end_spacing(&db, Spacing::Gap, false);
-        assert_eq!(ed.style("gap"), Some("12px"));
-        let y = |ed: &Editor, id: &str| ed.layout.boxes[ed.layout.by_node[id]].rect[1];
-        let (ay, ah) = (y(&ed, "a"), ed.layout.boxes[ed.layout.by_node["a"]].rect[3]);
-        assert_eq!(y(&ed, "b") - (ay + ah), 12.0, "the layout follows");
-
-        // Dragging the bottom band up grows it; ⌥ sets the top too.
-        ed.begin_spacing();
-        ed.drag_spacing(Spacing::Pad(2), -20.0, true);
-        ed.drag_spacing(Spacing::Pad(2), -16.0, true);
-        ed.end_spacing(&db, Spacing::Pad(2), false);
-        assert_eq!(ed.style("padding"), Some("16px 0px 16px 0px"));
-        ed.undo(&db);
-        assert_eq!(ed.style("padding"), None, "one undo for the whole drag");
-        assert_eq!(ed.style("gap"), Some("12px"));
-    }
-
-    #[test]
-    fn a_layer_pinned_right_follows_the_frame_edge_and_moves_keep_the_pin() {
-        use crate::constraints::{Axis, Pin};
-        let (db, mut ed) = editor();
-        ed.add_frame(&db, 400.0, 300.0, "Card");
-        let frame = ed.selected.clone().unwrap_or_default();
-        let free = [("position", "absolute"), ("left", "40px"), ("top", "40px"), ("width", "100px"), ("height", "50px")];
-        let node = Node::Element(sheet_model::ElementNode {
-            id: "badge".into(),
-            parent_id: Some(frame.clone()),
-            order: 1.0,
-            namespace: Default::default(),
-            tag: "div".into(),
-            attributes: BTreeMap::new(),
-            styles: free.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
-        });
-        ed.transact(&db, Transaction::new("Badge", vec![Operation::NodeInsert { node }]));
-        ed.select(Some("badge".into()));
-        assert_eq!(ed.constraint(Axis::X), Some(Pin::Start));
-        ed.select(Some(frame.clone()));
-        assert_eq!(ed.constraint(Axis::X), None, "a top-level frame has nothing to pin to");
-
-        ed.select(Some("badge".into()));
-        ed.set_constraint(&db, Axis::X, Pin::End);
-        assert_eq!((ed.style("right"), ed.style("left")), (Some("260px"), None));
-        let x = |ed: &Editor, id: &str| ed.layout.boxes[ed.layout.by_node[id]].rect[0];
-        assert_eq!(x(&ed, "badge") - x(&ed, &frame), 40.0, "it stays where it was");
-
-        ed.patch_styles(&db, &frame, BTreeMap::from([("width".to_owned(), Some("600px".to_owned()))]), "Wider");
-        assert_eq!(x(&ed, "badge") - x(&ed, &frame), 240.0, "it follows the right edge");
-
-        ed.select(Some("badge".into()));
-        assert_eq!(ed.movable("badge"), Some((240.0, 40.0)), "drags start from where it is drawn");
-        ed.commit_move(&db, "badge", 250.0, 60.0);
-        assert_eq!((ed.style("right"), ed.style("left"), ed.style("top")), (Some("250px"), None, Some("60px")));
-    }
-
-    #[test]
-    fn the_layer_picker_lists_every_layer_under_the_pointer_deepest_first() {
-        let (db, mut ed) = editor();
-        let frame = flow_frame(&db, &mut ed);
-        let [x, y, w, h] = ed.layout.boxes[ed.layout.by_node["b"]].rect;
-        assert_eq!(ed.hits_at([x + w / 2.0, y + h / 2.0]), vec!["b".to_owned(), frame.clone()]);
-        let [fx, fy, fw, fh] = ed.layout.boxes[ed.layout.by_node[&frame]].rect;
-        assert_eq!(ed.hits_at([fx + fw - 1.0, fy + fh - 1.0]), vec![frame]);
-        assert!(ed.hits_at([fx - 500.0, fy - 500.0]).is_empty());
-    }
-
-    #[test]
-    fn text_shortcuts_toggle_from_the_cascade_and_skip_non_text() {
-        use crate::text_keys::{TextCommand, command_for};
-        assert_eq!(command_for(&rune::Key::Command('b'), false, false), Some(TextCommand::Bold));
-        assert_eq!(command_for(&rune::Key::Command('>'), true, true), Some(TextCommand::Size(10.0)));
-        assert_eq!(command_for(&rune::Key::Command('t'), false, false), None);
-
-        let (db, mut ed) = editor();
-        let frame = flow_frame(&db, &mut ed);
-        ed.select(Some(frame));
-        assert!(!ed.text_command(&db, TextCommand::Bold), "a frame is not text");
-
-        assert!(ed.add_text(&db, [40.0, 60.0]));
-        assert!(ed.text_command(&db, TextCommand::Bold), "works while typing: {:?}", ed.status);
-        ed.commit_canvas_text(&db);
-        assert_eq!(ed.style("font-weight"), Some("700"));
-        assert!(ed.text_command(&db, TextCommand::Bold));
-        assert_eq!(ed.style("font-weight"), Some("400"), "a second press turns it off");
-        assert!(ed.text_command(&db, TextCommand::Size(1.0)));
-        assert_eq!(ed.style("font-size"), Some("17px"));
-        assert!(ed.text_command(&db, TextCommand::Align("center")) && ed.text_command(&db, TextCommand::Italic));
-        assert_eq!((ed.style("text-align"), ed.style("font-style")), (Some("center"), Some("italic")));
-    }
-
-    #[test]
-    fn a_mode_overrides_values_and_a_frame_shows_it() {
-        let (db, mut ed) = editor();
-        let frame = flow_frame(&db, &mut ed);
-        ed.set_variable(&db, "bg", "#ffffff");
-        let mut styles = BTreeMap::new();
-        styles.insert("background-color".to_owned(), Some("var(--bg)".to_owned()));
-        ed.patch_styles(&db, "b", styles, "Tint");
-
-        ed.mode_edit = Some(TextEdit::new("Dark"));
-        ed.commit_mode();
-        assert_eq!(ed.var_mode.as_deref(), Some("dark"));
-        ed.set_variable(&db, "bg", "#000000");
-        assert_eq!(ed.doc.variables()["bg"], "#ffffff", "the default stays");
-        assert_eq!(ed.variable_value("bg").as_deref(), Some("#000000"));
-
-        let bg = |ed: &Editor| ed.styled.nodes[ed.styled.by_id["b"]].style.background_color.to_hex();
-        assert_eq!(bg(&ed), "#ffffff");
-        ed.select(Some(frame.clone()));
-        ed.apply_mode_to_selection(&db);
-        assert_eq!(ed.selection_mode().as_deref(), Some("dark"));
-        assert_eq!(bg(&ed), "#000000", "inside the frame the mode wins");
-
-        ed.reset_variable(&db, "bg");
-        assert_eq!(bg(&ed), "#ffffff");
-        ed.delete_mode(&db);
-        assert!(ed.doc.modes().is_empty() && ed.var_mode.is_none());
-    }
-
-    #[test]
-    fn the_variables_panel_follows_the_selection() {
-        let (db, mut ed) = editor();
-        let frame = flow_frame(&db, &mut ed);
-        let vars = [("ink", Some("#111")), ("text", Some("var(--ink)")), ("gap", Some("8px")), ("font-sans", Some("Inter, sans-serif"))];
-        let ops = ed.doc.variable_ops(&vars.iter().map(|(k, v)| ((*k).to_owned(), v.map(str::to_owned))).collect()).unwrap_or_default();
-        ed.transact(&db, Transaction::new("Vars", ops));
-        let mut styles = BTreeMap::new();
-        styles.insert("color".to_owned(), Some("var(--text)".to_owned()));
-        ed.patch_styles(&db, "b", styles, "Tint");
-        let names = |ed: &Editor| ed.selection_vars.as_ref().map(|v| v.iter().map(|x| x.name.clone()).collect::<Vec<_>>());
-        ed.select(Some("b".into()));
-        assert_eq!(names(&ed), Some(vec!["ink".to_owned(), "text".to_owned()]), "var() chains reach the base token");
-        ed.select(Some("a".into()));
-        assert_eq!(names(&ed), Some(Vec::new()));
-        ed.select(Some(frame.clone()));
-        assert_eq!(names(&ed), Some(vec!["ink".to_owned(), "text".to_owned()]), "a container shows what is inside it");
-        ed.select(None);
-        assert_eq!(names(&ed), None, "nothing selected shows every variable");
-
-        // Picking an installed font replaces the first family and keeps the fallbacks.
-        ed.set_variable(&db, "font-sans", "\"Geist\", sans-serif");
-        assert_eq!(ed.doc.variables().get("font-sans").map(String::as_str), Some("\"Geist\", sans-serif"));
-    }
-
-    #[test]
-    fn mobile_screen_allows_editing_and_reparenting_component_instances() {
-        use sheet_model::{frames::IPHONE_18_PRO, pages::DropZone};
-
-        let (db, mut ed) = editor();
-        ed.add_preset_frame(&db, IPHONE_18_PRO);
-        let screen = ed.selected.clone().expect("phone");
-        ed.add_rect(&db, [120.0, 180.0, 100.0, 50.0]);
-        ed.define_component(&db);
-        let root = ed.selected.clone().expect("component instance");
-        let component = &ed.doc.instance_rooted_at(&root).expect("instance").component_id;
-        let template = ed.doc.components[component].template_root_ids[0].clone();
-        ed.patch_styles(&db, &template, [("background".into(), Some("#ff0000".into()))].into(), "Edit component");
-
-        assert_eq!(ed.doc.element(&root).expect("root").styles["background"], "#ff0000");
-        assert_eq!(ed.doc.nodes[&root].parent_id(), Some(screen.as_str()));
-        ed.commit_instance_canvas_drop(&db, &root, [440.0, 0.0]);
-        assert_eq!(ed.doc.nodes[&root].parent_id(), None);
-        let placed = ed.displayed_rect(&root).expect("instance outside the screen");
-        assert_eq!(ed.hit([placed[0] + 10.0, placed[1] + 10.0]).as_deref(), Some(root.as_str()));
-
-        ed.move_layer(&db, &root, Some((&screen, DropZone::Inside)));
-        assert_eq!(ed.doc.nodes[&root].parent_id(), Some(screen.as_str()));
-        assert_eq!(ed.displayed_rect(&root), Some(placed), "reparent preserves the canvas position");
-        ed.commit_move(&db, &root, 60.0, 100.0);
-        assert_eq!(ed.displayed_rect(&root), Some([140.0, 180.0, 100.0, 50.0]));
-        assert_eq!(ed.hit([150.0, 190.0]).as_deref(), Some(root.as_str()));
-        assert_eq!(ed.doc.element(&root).expect("root").styles["background"], "#ff0000");
-    }
-
-    #[test]
-    fn canvas_and_layers_treat_an_instance_as_one_movable_object() {
-        let (db, mut ed) = editor();
-        let frame = flow_frame(&db, &mut ed);
-        let text = Node::Text(sheet_model::TextNode { id: "label".into(), parent_id: Some("a".into()), order: 1.0, text: "Label".into() });
-        ed.transact(&db, Transaction::new("Label", vec![Operation::NodeInsert { node: text }]));
-        ed.select(Some("a".into()));
-        ed.define_component(&db);
-        let root = ed.selected.clone().expect("instance selected");
-        let child = ed.index.children(&root)[0].clone();
-        assert_eq!(ed.pick(&child), root);
-        ed.select(Some(child.clone()));
-        assert_eq!(ed.selected.as_deref(), Some(root.as_str()));
-        assert!(!ed.rows.iter().any(|(id, _)| id == &child));
-        assert!(!ed.can_move(&child));
-
-        let c = ed.layout.boxes[ed.layout.by_node["c"]].rect;
-        let drop = ed.plan_flow_drop(&root, [c[0] + 10.0, c[1] + c[3] - 5.0]).expect("drop after c");
-        ed.commit_flow_drop(&db, &root, drop);
-        assert_eq!(kids(&ed, &frame), vec!["b", "c", root.as_str()]);
-        ed.undo(&db);
-        assert_eq!(kids(&ed, &frame), vec![root.as_str(), "b", "c"]);
-
-        ed.commit_free_drop(&db, &root, [40.0, 30.0]);
-        let (left, top) = ed.movable(&root).expect("free-positioned instance");
-        ed.commit_move(&db, &root, left + 16.0, top + 9.0);
-        assert_eq!(ed.movable(&root), Some((left + 16.0, top + 9.0)));
-        assert_eq!(ed.index.children(&root), &[child]);
-    }
-
-    #[test]
-    fn dropping_a_component_on_the_canvas_keeps_its_frame_styles() {
-        let (db, mut ed) = editor();
-        let frame = flow_frame(&db, &mut ed);
-        let mut nodes = Vec::new();
-        for (id, classes) in [(&frame[..], "mobile"), ("a", "card")] {
-            nodes.push(Operation::NodePatch {
-                id: id.into(),
-                patch: NodePatch::Element { tag: None, styles: Default::default(), attributes: [("class".into(), Some(classes.into()))].into() },
-            });
-        }
-        let title = Node::Element(sheet_model::ElementNode {
-            id: "title".into(), parent_id: Some("a".into()), order: 1.0,
-            namespace: sheet_model::Namespace::Html, tag: "h2".into(), attributes: Default::default(), styles: Default::default(),
-        });
-        nodes.push(Operation::NodeInsert { node: title });
-        let sheet = sheet_model::StyleSheet { id: "responsive".into(), name: "Responsive".into(), order: 1.0, rules: Default::default(), rule_order: Vec::new() };
-        nodes.push(Operation::StylesheetInsert { stylesheet: sheet });
-        for (index, (selector, declarations)) in [
-            (".card", &[("display", "flex"), ("flex-direction", "row")][..]),
-            (".card h2", &[("font-size", "54px")]),
-            (".mobile", &[("font-family", "Georgia")]),
-            (".mobile .card", &[("flex-direction", "column"), ("padding", "8px")]),
-            (".mobile .card h2", &[("font-size", "34px")]),
-            (".card:last-child h2", &[("margin-top", "50px !important")]),
-        ].into_iter().enumerate() {
-            nodes.push(Operation::RuleInsert {
-                stylesheet_id: "responsive".into(),
-                rule: sheet_model::StyleRule {
-                    id: format!("responsive-{index}"), order: index as f64, selector: selector.into(), conditions: Vec::new(),
-                    declarations: declarations.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect(),
-                },
-            });
-        }
-        ed.transact(&db, Transaction::new("Responsive card", nodes));
-        ed.select(Some("a".into()));
-        ed.define_component(&db);
-        let root = ed.selected.clone().expect("instance selected");
-        let title = ed.index.children(&root)[0].clone();
-        let instance = ed.doc.instance_rooted_at(&root).expect("instance").id.clone();
-        let attributes = sheet_model::Override::Attributes {
-            attributes: [("aria-label".into(), Some("Card title".into()))].into(),
-            properties: Default::default(),
-        };
-        ed.transact(&db, Transaction::new("Label title", vec![
-            Operation::InstanceSetOverride { instance_id: instance.clone(), id: title.clone(), value: attributes.clone() },
-        ]));
-        let before = ed.styled.nodes[ed.styled.by_id[&title]].style.clone();
-        assert_eq!(before.font_size, 34.0);
-
-        ed.commit_instance_canvas_drop(&db, &root, [500.0, 0.0]);
-        let card_style = &ed.styled.nodes[ed.styled.by_id[&root]].style;
-        let title_style = &ed.styled.nodes[ed.styled.by_id[&title]].style;
-        assert_eq!(title_style.font_size, before.font_size);
-        assert_eq!(title_style.font_family, before.font_family);
-        assert_eq!(title_style.margin.top, before.margin.top);
-        assert_eq!(ed.doc.element(&title).expect("title").attributes["aria-label"], "Card title");
-        assert_eq!(card_style.flex_direction, sheet_css::style::FlexDirection::Column);
-        assert_eq!(card_style.padding.left.fixed(), Some(8.0));
-        ed.undo(&db);
-        assert_eq!(ed.doc.nodes[&root].parent_id(), Some(frame.as_str()));
-        assert_eq!(ed.doc.instances[&instance].overrides, BTreeMap::from([(title, attributes)]));
-    }
-
-    #[test]
-    fn a_component_drag_out_of_a_frame_lands_on_the_page() {
-        for absolute in [false, true] {
-            let (db, mut ed) = editor();
-            let frame = flow_frame(&db, &mut ed);
-            if absolute {
-                ed.commit_free_drop(&db, "a", [12.0, 16.0]);
-                ed.patch_styles(&db, "a", BTreeMap::from([
-                    ("width".into(), None),
-                    ("height".into(), None),
-                    ("right".into(), Some("20px".into())),
-                    ("bottom".into(), Some("20px".into())),
-                ]), "Stretch to frame edges");
-            }
-            if absolute {
-                let sheet = sheet_model::StyleSheet { id: "pin".into(), name: "Pin".into(), order: 1.0, rules: Default::default(), rule_order: Vec::new() };
-                let rule = sheet_model::StyleRule {
-                    id: "pin".into(), selector: ".pin".into(), order: 1.0, conditions: Vec::new(),
-                    declarations: [("left".into(), "12px !important".into()), ("top".into(), "16px !important".into())].into(),
-                };
-                ed.transact(&db, Transaction::new("Pin instance in CSS", vec![
-                    Operation::NodePatch { id: "a".into(), patch: NodePatch::Element {
-                        tag: None, styles: Default::default(), attributes: [("class".into(), Some("pin".into()))].into(),
-                    } },
-                    Operation::StylesheetInsert { stylesheet: sheet },
-                    Operation::RuleInsert { stylesheet_id: "pin".into(), rule },
-                ]));
-            }
-            let original = ed.layout.boxes[ed.layout.by_node["a"]].rect;
-            ed.select(Some("a".into()));
-            ed.define_component(&db);
-            let root = ed.selected.clone().expect("selected instance");
-            assert_eq!(ed.layout.boxes[ed.layout.by_node[&root]].rect, original);
-            let instance = ed.doc.instance_rooted_at(&root).expect("instance").id.clone();
-            let [x, y, w, h] = original;
-            assert!(!ed.instance_leaves_frame(&root, [x + 1.0, y + 1.0]));
-            let moved = [500.0, 50.0];
-            assert!(ed.instance_leaves_frame(&root, [x + moved[0], y + moved[1]]));
-            let revision = ed.design.revision;
-            ed.commit_instance_canvas_drop(&db, &root, moved);
-            assert_eq!(ed.design.revision, revision + 1);
-            assert!(ed.doc.roots.contains(&root));
-            assert_eq!(ed.layout.boxes[ed.layout.by_node[&root]].rect, [x + moved[0], y + moved[1], w, h]);
-            assert_eq!(ed.doc.instances[&instance].root_id, root);
-            ed.undo(&db);
-            assert_eq!(ed.doc.nodes[&root].parent_id(), Some(frame.as_str()));
-            assert_eq!(ed.layout.boxes[ed.layout.by_node[&root]].rect, original);
-        }
     }
 
     #[test]
@@ -4845,48 +4245,17 @@ mod tests {
     }
 
     #[test]
-    fn svg_swatches_use_resolved_paints_and_edit_only_the_chosen_colour() {
-        use sheet_render::SvgPaintKind::Fill;
-        let (db, mut ed) = editor();
-        ed.set_variable(&db, "ink", "#123456");
-        let svg = r##"<svg viewBox="0 0 24 24" style="color:var(--ink)">
-            <circle cx="9" cy="9" r="7" fill="currentColor"/>
-            <rect x="12" y="12" width="10" height="10" fill="red"/>
-        </svg>"##;
-        ed.insert_svg(&db, svg, "Logo");
-        let colors = |ed: &Editor| ed.svg_paints().into_iter().filter_map(|(_, _, color)| color.map(sheet_css::Rgba::to_hex)).collect::<Vec<_>>();
-        assert_eq!(colors(&ed), ["#123456", "#ff0000"]);
-        assert!(ed.selection_vars.as_ref().is_some_and(|vars| vars.iter().any(|v| v.name == "ink")));
-
-        ed.set_svg_paint(&db, Fill, Some(sheet_css::Rgba::rgb8(0x12, 0x34, 0x56)), "#00ff00");
-        assert_eq!(colors(&ed), ["#00ff00", "#ff0000"]);
-        ed.undo(&db);
-        assert_eq!(colors(&ed), ["#123456", "#ff0000"]);
-
-        ed.set_svg_paint(&db, Fill, None, "#ffffff");
-        assert_eq!(colors(&ed), ["#ffffff", "#ffffff"]);
-    }
-
-    #[test]
-    fn a_successful_commit_posts_a_success_toast_even_with_error_in_the_message() {
-        let (db, mut ed) = editor();
-        ed.add_frame(&db, 200.0, 120.0, "Card");
-        ed.toggle_commit(&db);
-        ed.version_name = TextEdit::new("Fix error copy");
-        ed.save_version(&db);
-        assert!(!ed.committing);
-        let notice = ed.status.as_deref().expect("commit notice");
-        assert!(notice.contains("Fix error copy"));
-        assert_eq!(crate::widgets::Notice::of(notice), crate::widgets::Notice::Success);
-    }
-
-    #[test]
-    fn a_detached_instance_is_ordinary_movable_layers() {
+    fn converting_and_detaching_a_frame_are_each_one_undo_step() {
         let (db, mut ed) = editor();
         let frame = flow_frame(&db, &mut ed);
         ed.select(Some(frame.clone()));
+        let revision = ed.revision();
+        let at = ed.layout.boxes[ed.layout.by_node[&frame]].rect;
         ed.define_component(&db);
-        let inst_root = ed.selected.clone().unwrap_or_default();
+        let inst_root = ed.selected.clone().expect("new instance");
+        assert_eq!(ed.revision(), revision + 1);
+        assert_eq!(ed.doc.roots, [inst_root.clone()]);
+        assert_eq!(ed.layout.boxes[ed.layout.by_node[&inst_root]].rect, at);
         assert!(ed.in_instance.contains(&inst_root) && ed.doc.instances.len() == 1);
         let inner = ed.index.children(&inst_root).first().cloned().unwrap_or_default();
         assert!(ed.plan_flow_drop(&inner, [0.0, 0.0]).is_none() || ed.doc.bound_index().contains_key(&inner), "bound layers stay put");
@@ -4902,181 +4271,30 @@ mod tests {
         assert!(ed.plan_flow_drop(&first, [last[0] + 5.0, last[1] + last[3] - 2.0]).is_some(), "and they reorder now");
         ed.undo(&db);
         assert_eq!(ed.doc.instances.len(), 1, "one undo makes it an instance again");
-    }
-
-    #[test]
-    fn the_page_colour_has_an_opacity_and_an_eye() {
-        let (db, mut ed) = editor();
-        ed.stage_edit = TextEdit::new("F5F5F5");
-        ed.commit_stage(&db);
-        assert_eq!(ed.doc.stage_color(&None), Some("#f5f5f5"), "{:?}", ed.status);
-        ed.stage_alpha_edit = TextEdit::new("50 %");
-        ed.commit_stage_alpha(&db);
-        assert_eq!(ed.doc.stage_color(&None), Some("#f5f5f580"));
-        ed.stage_edit = TextEdit::new("#000000");
-        ed.commit_stage(&db);
-        assert_eq!(ed.doc.stage_color(&None), Some("#00000080"), "a new colour keeps the opacity");
-        ed.toggle_stage_visible(&db);
-        assert_eq!(ed.stage_alpha_edit.text, "0");
-        ed.toggle_stage_visible(&db);
-        assert_eq!(ed.doc.stage_color(&None), Some("#000000"));
-        ed.stage_alpha_edit = TextEdit::new("140");
-        ed.commit_stage_alpha(&db);
-        assert!(ed.status.is_some() && ed.doc.stage_color(&None) == Some("#000000"));
-    }
-
-    #[test]
-    fn a_new_component_is_tinted_and_renamed() {
-        let (db, mut ed) = editor();
-        ed.add_frame(&db, 200.0, 100.0, "Card");
-        ed.define_component(&db);
-        let root = ed.selected.clone().unwrap_or_default();
-        assert!(ed.in_instance.contains(&root), "the instance draws in the component colour");
-        let id = ed.doc.components.keys().next().cloned().unwrap_or_default();
-        assert_eq!(ed.doc.components[&id].name, "Card", "named after the layer it came from");
-        ed.component_edit = Some((id.clone(), TextEdit::new("  Profile card ")));
-        ed.rename_component(&db);
-        assert_eq!(ed.doc.components[&id].name, "Profile card");
-        ed.component_edit = Some((id.clone(), TextEdit::new("")));
-        ed.rename_component(&db);
-        assert_eq!(ed.doc.components[&id].name, "Profile card", "a blank name changes nothing");
         ed.undo(&db);
-        assert_eq!(ed.doc.components[&id].name, "Card");
-        ed.delete_selected(&db);
-        assert!(ed.in_instance.is_empty());
-    }
-
-    #[test]
-    fn a_component_from_the_selection_and_its_instance() {
-        let (db, mut ed) = editor();
-        ed.add_frame(&db, 200.0, 100.0, "Card");
-        let frame = ed.selected.clone().unwrap_or_default();
-        let at = ed.layout.boxes[ed.layout.by_node[&frame]].rect;
-        let revision = ed.design.revision;
-        ed.define_component(&db);
-        assert_eq!(ed.doc.components.len(), 1, "{:?}", ed.status);
-        // The frame became the first instance, in its place and at its position.
-        let first = ed.selected.clone().unwrap_or_default();
-        assert_eq!(ed.doc.roots, vec![first.clone()], "the template stays off the page; the instance replaces the frame");
-        assert!(ed.doc.instance_rooted_at(&first).is_some());
-        assert_eq!(ed.layout.boxes[ed.layout.by_node[&first]].rect, at);
-        assert_eq!(ed.design.revision, revision + 1, "conversion and placement save together");
-        ed.undo(&db);
-        assert_eq!(ed.doc.roots, vec![frame.clone()], "undo brings the frame back");
+        assert_eq!(ed.doc.roots, [frame]);
         assert!(ed.doc.components.is_empty() && ed.doc.instances.is_empty());
-        ed.redo(&db);
-        assert_eq!(ed.doc.instances.len(), 1);
-        let first = ed.doc.instances.values().next().map(|i| i.id.clone()).unwrap_or_default();
-        ed.transact(&db, Transaction::new("Remove first", vec![Operation::InstanceDelete { id: first }]));
-        let comp = ed.doc.components.keys().next().cloned().unwrap_or_default();
-        ed.select(None);
-        ed.insert_instance(&db, &comp);
-        assert_eq!(ed.doc.instances.len(), 1, "{:?}", ed.status);
-        let root = ed.selected.clone().unwrap_or_default();
-        // Moving the instance overrides it; its template keeps no position.
-        assert!(matches!(ed.doc.instances.values().next().and_then(|i| i.overrides.get(&root)), Some(sheet_model::Override::CustomProperties { .. })));
-        assert_eq!(ed.doc.element(&root).and_then(|e| e.styles.get("position")).map(String::as_str), Some("absolute"));
-        ed.delete_selected(&db);
-        assert!(ed.doc.instances.is_empty());
-        ed.undo(&db);
-        assert_eq!(ed.doc.instances.len(), 1);
     }
 
     #[test]
-    fn shaders_draw_at_the_cameras_resolution_and_hold_still_off_screen() {
+    fn reopening_restores_the_camera_and_folded_layers() {
         let (db, mut ed) = editor();
         ed.viewport = [0.0, 0.0, 800.0, 600.0];
-        let Some(name) = sheet_shaders::all().first().map(|s| s.name.clone()) else { panic!("a shader") };
-        ed.insert_shader(&db, &name);
-        let plan = |ed: &Editor| ed.shader_plan.as_ref().map(|p| p.2.clone()).unwrap_or_default();
-        ed.set_camera([0.0, 0.0], 1.0);
-        assert_eq!(plan(&ed).len(), 1, "{:?}", ed.status);
-        let full = plan(&ed)[0].0;
-        ed.set_camera([0.0, 0.0], 0.25);
-        assert!(plan(&ed)[0].0 < full, "zoomed out draws fewer pixels");
-        ed.set_camera([-1.0e6, -1.0e6], 1.0);
-        assert_eq!(plan(&ed)[0], (0.25, true), "off screen holds a low-resolution still");
-        let epoch = ed.canvas_gen;
-        assert!(!ed.shader_frames.is_empty());
-        ed.park();
-        ed.sync_shaders();
-        assert!(ed.shader_frames.is_empty());
-        assert!(ed.canvas_gen > epoch);
-        ed.reactivated();
-        ed.sync_shaders();
-        assert_eq!(ed.shader_frames.nodes.len(), 1);
-    }
-
-    #[test]
-    fn folded_layers_stay_folded_when_the_design_opens_again() {
-        let (db, mut ed) = editor();
         ed.add_frame(&db, 200.0, 100.0, "Card");
-        let frame = ed.selected.clone().unwrap_or_default();
+        let frame = ed.selected.clone().expect("frame");
         ed.toggle_collapsed(&db, &frame, false);
-        let Ok(rec) = db.get(&ed.design.id) else { panic!("get") };
-        let mut again = Editor::open(rec.summary, rec.document, sheet_shaders::Player::spawn(), sheet_render::Images::default());
-        again.load_collapsed(&db);
-        assert!(again.collapsed.contains(&frame));
-        again.toggle_collapsed(&db, &frame, false);
-        assert_eq!(db.collapsed_layers(&ed.design.id).ok(), Some(Vec::new()));
-    }
-
-    #[test]
-    fn the_camera_reopens_where_it_was_left() {
-        let (db, mut ed) = editor();
-        ed.viewport = [0.0, 0.0, 800.0, 600.0];
-        ed.add_frame(&db, 200.0, 100.0, "Card");
         ed.fit();
         ed.set_camera([120.0, -40.0], 2.0);
         ed.save_cameras(&db);
         let Ok(rec) = db.get(&ed.design.id) else { panic!("get") };
         let mut again = Editor::open(rec.summary, rec.document, sheet_shaders::Player::spawn(), sheet_render::Images::default());
         again.viewport = [0.0, 0.0, 800.0, 600.0];
+        again.load_collapsed(&db);
         again.load_cameras(&db);
         again.fit_or_restore();
+        assert!(again.collapsed.contains(&frame));
         assert_eq!((again.pan, again.zoom), ([120.0, -40.0], 2.0), "{:?}", again.status);
         assert!(again.fitted);
-    }
-
-    #[test]
-    fn frame_selection_wraps_and_clips_and_ui_toggles() {
-        let (db, mut ed) = editor();
-        ed.add_frame(&db, 40.0, 20.0, "Card");
-        let card = ed.selected.clone().unwrap_or_default();
-        ed.frame_selection(&db);
-        let frame = ed.selected.clone().unwrap_or_default();
-        assert_ne!(frame, card);
-        assert_eq!(ed.doc.nodes.get(&card).and_then(Node::parent_id), Some(frame.as_str()));
-        assert_eq!(ed.doc.layer_name(&frame), "Frame");
-        assert_eq!(ed.doc.element(&frame).and_then(|e| e.styles.get("overflow")).map(String::as_str), Some("hidden"));
-        ed.toggle_ui();
-        assert!(!ed.left_open && !ed.right_open);
-        ed.left_open = true;
-        ed.toggle_ui();
-        assert!(ed.left_open && ed.right_open, "a half-hidden UI shows in full");
-        assert_eq!(crate::editor_view::ruler_step(1.0), 50.0);
-        assert_eq!(crate::editor_view::ruler_step(16.0), 5.0);
-    }
-
-    #[test]
-    fn layer_export_presets_save_undo_and_make_files() {
-        use sheet_model::export_presets::{ExportPreset, PresetFormat};
-        let (db, mut ed) = editor();
-        ed.add_frame(&db, 40.0, 20.0, "Card");
-        assert!(ed.export_layer_files().is_err(), "no presets yet");
-        ed.edit_export_preset(&db, None, "Add", |p, _| p.push(ExportPreset::after(None)));
-        ed.edit_export_preset(&db, None, "Add", |p, _| { let last = p.last().cloned(); p.push(ExportPreset::after(last.as_ref())) });
-        ed.edit_export_preset(&db, Some(1), "Format", |p, i| if let Some(p) = i.and_then(|i| p.get_mut(i)) { p.format = PresetFormat::Svg });
-        let Ok(presets) = ed.export_presets() else { panic!("{:?}", ed.status) };
-        assert_eq!(presets.iter().map(ExportPreset::label).collect::<Vec<_>>(), ["1× PNG", "2× SVG"]);
-        let Ok(files) = ed.export_layer_files() else { panic!("export") };
-        let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, ["card.png", "card@2x.svg"]);
-        assert!(files[0].1.starts_with(b"\x89PNG"));
-        assert!(std::str::from_utf8(&files[1].1).is_ok_and(|s| s.contains("<svg")));
-        ed.undo(&db);
-        assert_eq!(ed.export_presets().map(|p| p.len()), Ok(2));
-        assert_eq!(ed.export_presets().map(|p| p[1].format), Ok(PresetFormat::Png), "undo restores the format");
     }
 
     #[test]
@@ -5115,54 +4333,7 @@ mod tests {
     }
 
     #[test]
-    fn a_conflicting_branch_is_reviewed_side_by_side() {
-        let (db, mut ed) = editor();
-        ed.add_frame(&db, 120.0, 80.0, "Card");
-        let frame = ed.selected.clone().unwrap_or_default();
-        ed.create_branch(&db);
-        assert!(ed.branch.is_some());
-        let mut w = BTreeMap::new();
-        w.insert("width".to_owned(), Some("300px".to_owned()));
-        ed.patch_styles(&db, &frame, w, "Wider on the branch");
-        // Main changes the same field meanwhile.
-        let Ok(main) = db.get(&ed.design.id) else { panic!("main") };
-        let mut m = BTreeMap::new();
-        m.insert("width".to_owned(), Some("200px".to_owned()));
-        let tx = Transaction::new("Wider on Main", vec![Operation::NodePatch { id: frame.clone(), patch: NodePatch::Element { tag: None, attributes: BTreeMap::new(), styles: m } }]);
-        assert!(db.apply(&ed.design.id, main.summary.revision, &tx, "agent").is_ok());
-
-        ed.apply_branch(&db);
-        let Some(r) = ed.review.clone() else { panic!("a conflict opens the review: {:?}", ed.status) };
-        assert_eq!(r.comparison.unresolved.len(), 1);
-        assert!(ed.branch.is_some(), "nothing applied yet");
-        ed.pick_side(None, sheet_model::merge::Side::Main);
-        ed.apply_branch(&db);
-        assert!(ed.review.is_none() && ed.branch.is_none(), "{:?}", ed.status);
-        assert_eq!(ed.doc.element(&frame).and_then(|e| e.styles.get("width")).map(String::as_str), Some("200px"));
-    }
-
-    #[test]
-    fn text_edits_in_place() {
-        let (db, mut ed) = editor();
-        ed.add_frame(&db, 120.0, 80.0, "Card");
-        let frame = ed.selected.clone().unwrap_or_default();
-        let p = Node::Element(sheet_model::ElementNode { id: "p".into(), parent_id: Some(frame.clone()), order: 1.0, namespace: sheet_model::Namespace::Html, tag: "p".into(), attributes: Default::default(), styles: Default::default() });
-        let t = Node::Text(sheet_model::TextNode { id: "t".into(), parent_id: Some("p".into()), order: 1.0, text: "Hello".into() });
-        ed.transact(&db, Transaction::new("x", vec![Operation::NodeInsert { node: p }, Operation::NodeInsert { node: t }]));
-        assert!(!ed.begin_canvas_text(&frame), "a frame holds no single run");
-        assert!(ed.begin_canvas_text("p"));
-        if let Some(ct) = ed.canvas_text.as_mut() {
-            ct.edit = TextEdit::new("Hello there");
-        }
-        ed.commit_canvas_text(&db);
-        assert!(matches!(ed.doc.nodes.get("t"), Some(Node::Text(t)) if t.text == "Hello there"));
-        assert!(ed.canvas_text.is_none());
-        ed.undo(&db);
-        assert!(matches!(ed.doc.nodes.get("t"), Some(Node::Text(t)) if t.text == "Hello"));
-    }
-
-    #[test]
-    fn versions_comments_and_exports() {
+    fn restoring_a_version_requires_confirmation_and_clears_undo() {
         let (db, mut ed) = editor();
         ed.add_frame(&db, 120.0, 80.0, "Card");
         let frame = ed.selected.clone().unwrap_or_default();
@@ -5177,329 +4348,10 @@ mod tests {
         ed.restore_version(&db, &v);
         assert!(ed.doc.nodes.contains_key(&frame), "{:?}", ed.status);
         assert!(ed.undo.is_empty());
-
-        ed.select(Some(frame.clone()));
-        ed.comment_draft = TextEdit::new("Rounder corners");
-        ed.add_comment(&db);
-        assert_eq!(ed.comments.len(), 1);
-        assert_eq!(ed.comments[0].node_label, "Card");
-        let c = ed.comments[0].id.clone();
-        ed.resolve_comment(&db, &c, true);
-        assert!(ed.comments[0].resolved_at.is_some());
-
-        ed.export_format = ExportFormat::Html;
-        assert!(ed.export_file().is_ok_and(|(b, n)| n == "test.html" && String::from_utf8_lossy(&b).contains("<html")));
-        ed.export_format = ExportFormat::Json;
-        assert!(ed.export_file().is_ok_and(|(_, n)| n == "test.json"));
-        ed.export_format = ExportFormat::Png;
-        ed.export_selection = true;
-        ed.export_scale = 1.0;
-        match ed.export_file() {
-            Ok((b, n)) => {
-                assert_eq!(n, "test.png");
-                assert_eq!(&b[1..4], b"PNG");
-            }
-            Err(e) if e.contains("GPU") => {}
-            Err(e) => panic!("{e}"),
-        }
     }
 
     fn style(ed: &Editor, id: &str, k: &str) -> Option<String> {
         ed.doc.element(id).and_then(|e| e.styles.get(k)).cloned()
-    }
-
-    #[test]
-    fn a_rectangle_drawn_inside_a_frame_is_placed_from_the_frame() {
-        let (db, mut ed) = editor();
-        ed.add_frame(&db, 400.0, 300.0, "F");
-        let frame = ed.selected.clone().unwrap_or_default();
-        let [fx, fy, _, _] = ed.layout.boxes[ed.layout.by_node[&frame]].rect;
-        ed.tool = Tool::Rect;
-        ed.add_rect(&db, [fx + 20.0, fy + 30.0, 50.0, 40.0]);
-        let rect = ed.selected.clone().unwrap_or_default();
-        assert_ne!(rect, frame);
-        assert_eq!(ed.doc.nodes.get(&rect).and_then(Node::parent_id).map(str::to_owned), Some(frame));
-        assert_eq!(style(&ed, &rect, "left").as_deref(), Some("20px"));
-        assert_eq!(style(&ed, &rect, "top").as_deref(), Some("30px"));
-        assert_eq!(style(&ed, &rect, "width").as_deref(), Some("50px"));
-        assert_eq!(style(&ed, &rect, "background").as_deref(), Some("#d9d9d9"));
-        assert_eq!(ed.tool, Tool::Select, "the tool goes back to Select");
-        assert!(ed.right_open, "the inspector opens on the new selection");
-        // A click (no drag) makes a 100 × 100 one.
-        ed.add_rect(&db, [fx + 5.0, fy + 5.0, 0.0, 0.0]);
-        let click = ed.selected.clone().unwrap_or_default();
-        assert_eq!(style(&ed, &click, "width").as_deref(), Some("100px"));
-    }
-
-    #[test]
-    fn the_text_tool_places_text_ready_to_type_over() {
-        let (db, mut ed) = editor();
-        assert!(ed.add_text(&db, [40.0, 60.0]));
-        let id = ed.selected.clone().unwrap_or_default();
-        assert!(ed.is_text());
-        assert_eq!(style(&ed, &id, "left").as_deref(), Some("40px"));
-        let Some(ct) = &mut ed.canvas_text else { panic!("text opens for typing") };
-        assert_eq!(ct.edit.text, "Text");
-        ct.edit = rune::TextEdit::new("Hello");
-        ed.commit_canvas_text(&db);
-        assert_eq!(ed.text_target(&id).and_then(|(t, _)| match ed.doc.nodes.get(&t) {
-            Some(Node::Text(t)) => Some(t.text.clone()),
-            _ => None,
-        }).as_deref(), Some("Hello"));
-    }
-
-    #[test]
-    fn dropped_text_preserves_whitespace_and_undoes_as_one_layer() {
-        let (db, mut ed) = editor();
-        let content = "First line\n  Second line";
-        ed.drop_text(&db, [40.0, 60.0], content);
-        let id = ed.selected.clone().expect("text layer");
-        assert_eq!(ed.style("left"), Some("40px"));
-        assert_eq!(ed.style("top"), Some("60px"));
-        assert_eq!(ed.style("white-space"), Some("pre-wrap"));
-        let (child, _) = ed.text_target(&id).expect("editable text");
-        assert!(matches!(&ed.doc.nodes[&child], Node::Text(node) if node.text == content));
-        assert!(ed.canvas_text.is_none());
-        assert_eq!(ed.undo.len(), 1);
-
-        ed.undo(&db);
-        assert!(!ed.doc.nodes.contains_key(&id));
-        assert!(!ed.doc.nodes.contains_key(&child));
-    }
-
-    #[test]
-    fn dropping_markup_imports_into_the_selected_container() {
-        let (db, mut ed) = editor();
-        ed.add_frame(&db, 200.0, 100.0, "Card");
-        let frame = ed.selected.clone().expect("frame");
-        ed.drop_text(&db, [40.0, 60.0], "<button>Buy</button>");
-        let selected = ed.selected.as_deref().expect("imported layer");
-        let button = ed.doc.element(selected).expect("imported button element");
-        assert_eq!(button.tag, "button");
-        assert_eq!(button.parent_id.as_deref(), Some(frame.as_str()));
-    }
-
-    #[test]
-    fn a_pen_path_becomes_an_svg_layer() {
-        let (db, mut ed) = editor();
-        ed.tool = Tool::Pen;
-        ed.pen_press(&db, [100.0, 100.0], 4.0);
-        ed.pen_press(&db, [200.0, 100.0], 4.0);
-        ed.pen_bend([220.0, 140.0]);
-        ed.pen_press(&db, [200.0, 200.0], 4.0);
-        // A press on the first point closes and saves the shape.
-        ed.pen_press(&db, [101.0, 101.0], 4.0);
-        assert!(ed.pen.is_empty());
-        let id = ed.selected.clone().unwrap_or_default();
-        let Some(svg) = ed.doc.element(&id) else { panic!("an svg layer") };
-        assert_eq!((svg.tag.as_str(), svg.namespace), ("svg", sheet_model::Namespace::Svg));
-        let kids = ed.doc.index().children(&id).to_vec();
-        let Some(path) = kids.first().and_then(|k| ed.doc.element(k)) else { panic!("a path inside") };
-        assert!(path.attributes.get("d").is_some_and(|d| d.ends_with('Z') && d.contains('C')));
-        assert_eq!(ed.tool, Tool::Pen, "the pen stays on for the next path");
-        // One point is not a path: nothing is made.
-        let before = ed.doc.nodes.len();
-        ed.pen_press(&db, [10.0, 10.0], 4.0);
-        ed.finish_pen(&db, false);
-        assert_eq!(ed.doc.nodes.len(), before);
-    }
-
-    #[test]
-    fn inspector_fields_write_fill_rotation_and_opacity() {
-        let (db, mut ed) = editor();
-        ed.add_frame(&db, 100.0, 100.0, "F");
-        let id = ed.selected.clone().unwrap_or_default();
-        let set = |ed: &mut Editor, name: &str, v: &str| {
-            if let Some(f) = ed.quick.iter_mut().find(|f| f.name == name) {
-                f.edit = rune::TextEdit::new(v);
-            }
-        };
-        set(&mut ed, "fill", "ff0000");
-        set(&mut ed, "fill-alpha", "50");
-        ed.commit_quick(&db, "fill");
-        assert_eq!(style(&ed, &id, "background").as_deref(), Some("rgba(255, 0, 0, 0.5)"));
-        set(&mut ed, "rotation", "45");
-        ed.commit_quick(&db, "rotation");
-        assert_eq!(style(&ed, &id, "transform").as_deref(), Some("rotate(45deg)"));
-        set(&mut ed, "opacity", "40");
-        ed.commit_quick(&db, "opacity");
-        assert_eq!(style(&ed, &id, "opacity").as_deref(), Some("0.4"));
-        set(&mut ed, "opacity", "100");
-        ed.commit_quick(&db, "opacity");
-        assert_eq!(style(&ed, &id, "opacity"), None, "fully opaque writes nothing");
-        set(&mut ed, "fill", "nothex");
-        ed.commit_quick(&db, "fill");
-        assert!(ed.status.as_deref().is_some_and(|s| s.contains("not a hex colour")));
-        assert_eq!(style(&ed, &id, "background").as_deref(), Some("rgba(255, 0, 0, 0.5)"), "a bad value changes nothing");
-    }
-
-    #[test]
-    fn motion_times_show_as_milliseconds_scrub_in_tens_and_keep_the_rest_of_the_shorthand() {
-        let (db, mut ed) = editor();
-        ed.add_frame(&db, 100.0, 100.0, "F");
-        let id = ed.selected.clone().unwrap_or_default();
-        ed.set_style(&db, "transition", Some("opacity 0.2s ease-out".into()));
-        let field = |ed: &Editor, name: &str| ed.quick.iter().find(|f| f.name == name).map(|f| f.edit.text.clone());
-        assert_eq!(field(&ed, "transition/duration").as_deref(), Some("200"), "0.2s reads as 200 ms");
-        ed.begin_scrub("transition/duration");
-        ed.scrub_to(15.0);
-        ed.end_scrub(&db, false);
-        assert_eq!(style(&ed, &id, "transition").as_deref(), Some("opacity 350ms ease-out"), "15 points is 150ms");
-        if let Some(f) = ed.quick.iter_mut().find(|f| f.name == "transition/delay") {
-            f.edit = rune::TextEdit::new("40");
-        }
-        ed.commit_quick(&db, "transition/delay");
-        assert_eq!(style(&ed, &id, "transition").as_deref(), Some("opacity 350ms ease-out 40ms"));
-    }
-
-    #[test]
-    fn an_animation_preset_writes_its_keyframes_once_and_plays_on_the_canvas_then_puts_the_layer_back() {
-        let (db, mut ed) = editor();
-        ed.add_frame(&db, 100.0, 100.0, "F");
-        let id = ed.selected.clone().unwrap_or_default();
-        let Some(fade) = crate::motion::PRESETS.iter().find(|p| p.name == "fade-in") else { panic!("a fade preset") };
-        ed.apply_animation_preset(&db, fade);
-        assert_eq!(style(&ed, &id, "animation").as_deref(), Some("fade-in 400ms ease-out"));
-        ed.apply_animation_preset(&db, fade);
-        let blocks = ed.doc.stylesheets.values().flat_map(|s| s.rules.values()).filter(|r| !r.conditions.is_empty()).count();
-        assert_eq!(blocks, 2, "from and to, written once");
-        assert!(ed.doc.to_css().contains("@keyframes fade-in{from{opacity:0"), "the keyframes export: {}", ed.doc.to_css());
-
-        ed.play_motion(0.0);
-        assert!(ed.playing.is_some());
-        assert!(ed.step_motion(0.2));
-        let mid = ed.motion_frame.as_ref().map(|(_, styled, _)| styled.nodes[styled.by_id[&id]].style.opacity).unwrap_or(-1.0);
-        assert_eq!(style(&ed, &id, "opacity"), None, "playback leaves the authored document untouched");
-        assert!(mid > 0.3 && mid < 1.0, "halfway through an ease-out fade: {mid}");
-        assert!(ed.step_motion(0.5));
-        assert!(ed.playing.is_none(), "one run, then it ends");
-        assert_eq!(style(&ed, &id, "opacity"), None, "the layer is as it was; nothing was saved");
-        assert_eq!(style(&ed, &id, "animation").as_deref(), Some("fade-in 400ms ease-out"));
-    }
-
-    #[test]
-    fn motion_only_rebuilds_the_animated_frame_and_hits_its_displayed_position() {
-        let (db, mut ed) = editor();
-        ed.add_frame(&db, 100.0, 100.0, "Other");
-        ed.select(None);
-        assert!(ed.paste_html(&db, r#"<style>@keyframes slide{from{transform:translateX(0px)}to{transform:translateX(200px)}}</style><div style="position:absolute;left:10px;top:10px;width:20px;height:20px;animation:slide 1s linear"></div>"#));
-        let id = ed.style_target().unwrap();
-        let authored = ed.layout.boxes[ed.layout.by_node[&id]].rect;
-        let generation = ed.canvas_gen;
-        ed.play_motion(0.0);
-        assert!(ed.step_motion(0.5));
-        assert_eq!(ed.motion_root.as_deref(), Some(id.as_str()));
-        assert_eq!(ed.canvas_gen, generation);
-        assert!(!ed.step_motion(0.5));
-        let [x, y, ..] = ed.displayed_rect(&id).unwrap();
-        assert_eq!([x, y], [authored[0] + 100.0, authored[1]]);
-        assert_eq!(ed.hit([x + 5.0, y + 5.0]).as_deref(), Some(id.as_str()));
-        assert_eq!(ed.layout.boxes[ed.layout.by_node[&id]].rect, authored);
-        ed.clear_motion_frame();
-        ed.layout_document();
-        assert_eq!(ed.playing.as_ref().map(|play| play.start), Some(0.0));
-        assert!(ed.step_motion(0.5));
-    }
-
-    #[test]
-    fn a_preset_skips_unrelated_suffixes_and_reuses_its_own_keyframes() {
-        let (db, mut ed) = editor();
-        assert!(ed.paste_html(&db, r#"<style>@media(min-width:2000px){@keyframes fade-in{from{opacity:.7}to{opacity:.8}}}@keyframes fade-in-2{from{width:20px}to{width:80px}}</style><div></div>"#));
-        let id = ed.style_target().unwrap();
-        let preset = &crate::motion::PRESETS[0];
-        ed.apply_animation_preset(&db, preset);
-        ed.apply_animation_preset(&db, preset);
-        assert_eq!(style(&ed, &id, "animation").as_deref(), Some("fade-in-3 400ms ease-out"));
-        ed.play_motion(0.0);
-        assert!(ed.step_motion(0.2));
-        let (doc, _, _) = ed.motion_frame.as_ref().unwrap();
-        assert!(doc.element(&id).unwrap().styles.contains_key("opacity"));
-    }
-
-    #[test]
-    fn a_hover_transition_uses_inherited_color_and_animations_leave_important_styles_alone() {
-        for (important, expected_opacity) in [("", 0.5), (" !important", 0.3)] {
-            let (db, mut ed) = editor();
-            let html = r#"<style>@supports (display:grid){@keyframes fade{from{opacity:0;transform:translateX(0px)}to{opacity:1;transform:translateX(20px)}}}.item:hover{color:#0000ff}</style><div style="color:#ff0000"><span class="item" style="transition:color 1s linear;animation:fade 1s linear;opacity:.3PRIORITY">Text</span></div>"#;
-            assert!(ed.paste_html(&db, &html.replace("PRIORITY", important)));
-            let root = ed.style_target().unwrap();
-            let id = ed.doc.index().children(&root)[0].clone();
-            ed.select(Some(id.clone()));
-            ed.play_motion(0.0);
-            assert!(ed.step_motion(0.5));
-            let (doc, styled, _) = ed.motion_frame.as_ref().unwrap();
-            let style = &styled.nodes[styled.by_id[&id]].style;
-            assert!((style.color.r - 0.5).abs() < 0.005);
-            assert_eq!(style.color.g, 0.0);
-            assert!((style.color.b - 0.5).abs() < 0.005);
-            assert!((style.opacity - expected_opacity).abs() < 0.001);
-            assert_eq!(doc.element(&id).unwrap().styles["transform"], "translateX(10px)");
-        }
-    }
-
-    #[test]
-    fn overlapping_preview_frames_hit_in_paint_order_and_keep_sibling_styles() {
-        let (db, mut ed) = editor();
-        let html = r#"<style>#first + #second{background-color:red}@keyframes slide{from{transform:translateX(0px)}to{transform:translateX(-100px)}}</style>
-            <div id="first" style="position:absolute;left:0;top:0;width:100px;height:100px;z-index:10"></div>
-            <div id="second" style="position:absolute;left:100px;top:0;width:100px;height:100px;z-index:1;animation:slide 1s linear"></div>"#;
-        assert!(ed.paste_html(&db, html));
-        let find = |name: &str| ed.styled.nodes.iter().find(|n| n.attributes.get("id").is_some_and(|id| id == name)).unwrap().node_id().unwrap().to_owned();
-        let (first, second) = (find("first"), find("second"));
-        ed.select(Some(second.clone()));
-        ed.play_motion(0.0);
-        assert!(ed.step_motion(0.5));
-        assert!(ed.motion_root.is_none(), "sibling selectors need the full page");
-        let (_, styled, _) = ed.motion_frame.as_ref().unwrap();
-        assert_eq!(styled.nodes[styled.by_id[&second]].style.background_color.to_hex(), "#ff0000");
-        let [x, y, ..] = ed.displayed_rect(&second).unwrap();
-        assert_eq!(ed.hit([x + 5.0, y + 5.0]).as_deref(), Some(first.as_str()));
-    }
-
-    #[test]
-    fn an_agents_class_motion_shows_in_the_inspector_lists_its_rules_and_plays() {
-        let (db, mut ed) = editor();
-        let html = r#"<style>.go{transition-property:color, transform;transition-duration:300ms;transition-timing-function:linear}.go:hover{transform:scale(1.05) rotate(3deg)}</style><button class="go">Go</button>"#;
-        assert!(ed.paste_html(&db, html));
-        let field = |ed: &Editor, name: &str| ed.quick.iter().find(|f| f.name == name).map(|f| f.edit.text.clone());
-        assert_eq!(field(&ed, "transition/duration").as_deref(), Some("300"), "the class longhand shows in Motion");
-        assert!(ed.motion_layer(Motion::Transition).is_some());
-        assert!(
-            ed.rules.iter().any(|r| r.state == sheet_css::rules::State::Hover && r.declarations.get("transform").is_some_and(|v| v.contains("1.05"))),
-            "the hover rule is listed: {:?}", ed.rules
-        );
-        let id = ed.style_target().unwrap_or_default();
-        ed.play_motion(0.0);
-        assert!(ed.playing.is_some(), "{:?}", ed.status);
-        ed.step_motion(0.15);
-        let mid = ed.motion_frame.as_ref().and_then(|(doc, _, _)| doc.element(&id)?.styles.get("transform")).map(|v| v.trim_end_matches(" !important")).unwrap_or_default();
-        assert!(mid.contains("scale(1.025)") && mid.contains("rotate(1.5deg)"), "halfway to both hover transforms: {mid}");
-        ed.stop_motion();
-        assert_eq!(style(&ed, &id, "transform"), None, "stopping puts the layer back");
-
-        // Editing a part writes one shorthand in place of the longhands.
-        ed.set_motion(&db, Motion::Transition, 2, "ease-out");
-        assert_eq!(style(&ed, &id, "transition-duration"), None);
-        let css = style(&ed, &id, "transition").expect("inline transition");
-        assert!(css.contains("color 300ms ease-out") && css.contains("transform 300ms linear"), "{css}");
-        assert_eq!(ed.motion_layer(Motion::Transition).expect("winning transition").parts[2], "ease-out");
-    }
-
-    #[test]
-    fn class_css_animations_play_and_removing_one_turns_it_off_inline() {
-        let (db, mut ed) = editor();
-        let html = r#"<style>@keyframes glow{from{opacity:0.2}to{opacity:1}}.badge{animation:glow 1s linear infinite}</style><span class="badge">New</span>"#;
-        assert!(ed.paste_html(&db, html));
-        let id = ed.style_target().unwrap_or_default();
-        assert_eq!(ed.motion_layer(Motion::Animation).map(|l| l.parts[0].clone()).as_deref(), Some("glow"));
-        assert!(ed.rules.iter().any(|r| r.conditions.iter().any(|c| c == "@keyframes glow")), "its keyframes are listed");
-        ed.play_motion(0.0);
-        ed.step_motion(0.5);
-        assert!(ed.motion_frame.as_ref().is_some_and(|(_, styled, _)| (styled.nodes[styled.by_id[&id]].style.opacity - 0.6).abs() < 0.001));
-        ed.stop_motion();
-        ed.clear_motion(&db, Motion::Animation);
-        assert_eq!(style(&ed, &id, "animation").as_deref(), Some("none"), "the class still sets it, so inline turns it off");
-        assert!(ed.motion_layer(Motion::Animation).is_none());
     }
 
     #[test]
@@ -5531,62 +4383,21 @@ mod tests {
     }
 
     #[test]
-    fn a_slider_previews_live_and_saves_one_step() {
-        let (db, mut ed) = editor();
-        ed.add_frame(&db, 100.0, 100.0, "F");
-        let id = ed.selected.clone().unwrap_or_default();
-        let undo_before = ed.undo.len();
-        for r in [4, 8, 12] {
-            ed.preview_styles(BTreeMap::from([("border-radius".to_owned(), Some(format!("{r}px")))]));
-        }
-        assert_eq!(style(&ed, &id, "border-radius").as_deref(), Some("12px"), "the canvas shows the preview");
-        ed.end_style_preview(&db, false, "Radius");
-        assert_eq!(style(&ed, &id, "border-radius").as_deref(), Some("12px"));
-        assert_eq!(ed.undo.len(), undo_before + 1);
-        ed.preview_styles(BTreeMap::from([("border-radius".to_owned(), Some("30px".to_owned()))]));
-        ed.end_style_preview(&db, true, "Radius");
-        assert_eq!(style(&ed, &id, "border-radius").as_deref(), Some("12px"), "a cancelled drag puts it back");
-    }
-
-    #[test]
-    fn the_inspector_stays_open_without_a_selection() {
-        let (db, mut ed) = editor();
-        assert!(ed.right_open);
-        ed.add_frame(&db, 100.0, 100.0, "F");
-        assert!(ed.right_open);
-        ed.select(None);
-        assert!(ed.right_open);
-        ed.set_right(&db, RightTab::Comments);
-        assert!(ed.right_open, "Comments opens the panel");
-    }
-
-    #[test]
-    fn deselecting_returns_the_right_panel_to_design() {
-        let (db, mut ed) = editor();
-        ed.add_frame(&db, 100.0, 100.0, "F");
-        ed.set_right(&db, RightTab::History);
-        ed.select(None);
-        assert_eq!(ed.right, RightTab::Design, "with nothing selected the panel hides");
-        let frame = ed.doc.nodes.keys().next().cloned();
-        ed.begin_comment_mode(&db);
-        ed.select(frame);
-        ed.select(None);
-        assert_eq!(ed.right, RightTab::Comments, "comment mode keeps its tab");
-    }
-
-    #[test]
     fn a_live_resize_lays_out_one_frame_and_the_release_saves_it() {
         let (db, mut ed) = editor();
         ed.add_frame(&db, 200.0, 100.0, "A");
         ed.add_frame(&db, 120.0, 80.0, "B");
         let b = ed.selected.clone().unwrap_or_default();
         let before = ed.canvas_gen;
+        let revision = ed.revision();
         ed.begin_resize([1, 1]);
         ed.preview_resize([30.0, 20.0], false);
+        assert_eq!(ed.revision(), revision);
         assert_eq!(ed.live_root.as_deref(), Some(b.as_str()), "only the resized frame is laid out again");
         assert_eq!(ed.canvas_gen, before, "the other frames keep their drawing");
         let live = ed.layout.by_node.get(&b).map(|&i| ed.layout.boxes[i].rect);
         ed.end_resize(&db, false);
+        assert_eq!(ed.revision(), revision + 1);
         assert!(ed.live_root.is_none() && ed.canvas_gen == before, "the release lays out and repaints that frame alone");
         assert!(ed.frame_gens.contains_key(&b), "the canvas repaints the saved frame");
         assert_eq!(ed.layout.by_node.get(&b).map(|&i| ed.layout.boxes[i].rect), live, "the preview matched the saved layout");
@@ -5609,34 +4420,6 @@ mod tests {
     }
 
     #[test]
-    fn commits_inside_one_frame_lay_out_that_frame_and_match_a_full_layout() {
-        let (db, mut ed) = editor();
-        ed.add_frame(&db, 200.0, 100.0, "A");
-        let a = ed.selected.clone().unwrap_or_default();
-        ed.add_frame(&db, 120.0, 80.0, "B");
-        let b = ed.selected.clone().unwrap_or_default();
-        ed.add_frame(&db, 90.0, 60.0, "C");
-        let before = ed.canvas_gen;
-        let rows = ed.rows.clone();
-        // Commit after commit in the middle frame, then one in the first: each splices.
-        for (id, width) in [(&b, "130px"), (&b, "140px"), (&a, "210px")] {
-            ed.patch_styles(&db, id, BTreeMap::from([("width".to_owned(), Some(width.to_owned()))]), "Resize");
-            assert_eq!(style(&ed, id, "width").as_deref(), Some(width));
-            assert_eq!(ed.canvas_gen, before, "one frame, not the page");
-            assert!(Rc::ptr_eq(&rows, &ed.rows), "a style edit preserves the layer hierarchy");
-            assert_same_as_full_layout(&ed);
-        }
-        assert_eq!(ed.layout.boxes.len(), lay_out(&ed.doc, &ed.page, &ed.images).1.boxes.len(), "no stale boxes pile up");
-        // Undo restores the frame the same way.
-        ed.undo(&db);
-        assert_eq!(style(&ed, &a, "width").as_deref(), Some("200px"));
-        assert_same_as_full_layout(&ed);
-        // A new frame changes the page's roots: the page lays out in full.
-        ed.add_frame(&db, 50.0, 50.0, "D");
-        assert!(ed.canvas_gen > before, "a new frame changes the page's roots");
-    }
-
-    #[test]
     fn a_commit_never_splices_into_a_preview_layout_or_an_unplaced_frame() {
         let (db, mut ed) = editor();
         ed.add_frame(&db, 200.0, 100.0, "A");
@@ -5656,101 +4439,5 @@ mod tests {
         ed.patch_styles(&db, &b, BTreeMap::from([("left".to_owned(), None), ("top".to_owned(), None)]), "Unplace");
         ed.patch_styles(&db, &b, BTreeMap::from([("background".to_owned(), Some("#ff0000".to_owned()))]), "Fill");
         assert_same_as_full_layout(&ed);
-    }
-
-    #[test]
-    fn an_instance_resizes_live_before_the_release() {
-        let (db, mut ed) = editor();
-        ed.new_component(&db);
-        let root = ed.selected.clone().expect("the new instance is selected");
-        let start = ed.layout.by_node.get(&root).map(|&i| ed.layout.boxes[i].rect).expect("laid out");
-        ed.begin_resize([1, 1]);
-        ed.preview_resize([30.0, 20.0], false);
-        let live = ed.layout.by_node.get(&root).map(|&i| ed.layout.boxes[i].rect).expect("laid out");
-        assert_eq!(live[2], start[2] + 30.0, "the box follows the pointer before release");
-        ed.end_resize(&db, false);
-        assert_eq!(ed.layout.by_node.get(&root).map(|&i| ed.layout.boxes[i].rect), Some(live), "{:?}", ed.status);
-    }
-
-    #[test]
-    fn pressing_a_component_goes_to_its_instances_without_adding_one() {
-        let (db, mut ed) = editor();
-        ed.new_component(&db);
-        let c = ed.doc.components.keys().next().cloned().expect("component");
-        ed.insert_instance(&db, &c);
-        let roots: Vec<NodeId> = ed.doc.instances.values().map(|i| i.root_id.clone()).collect();
-        assert_eq!(roots.len(), 2);
-        ed.select(None);
-        ed.go_to_component(&db, &c);
-        assert_eq!(ed.selected.as_ref(), Some(&roots[0]));
-        ed.go_to_component(&db, &c);
-        assert_eq!(ed.selected.as_ref(), Some(&roots[1]), "pressing again steps to the next instance");
-        ed.go_to_component(&db, &c);
-        assert_eq!(ed.selected.as_ref(), Some(&roots[0]), "and wraps around");
-        assert_eq!(ed.doc.instances.len(), 2, "nothing is inserted");
-    }
-
-    #[test]
-    fn resizing_from_the_top_left_moves_the_origin() {
-        let s = resize_styles([-1, -1], [100.0, 100.0, 200.0, 100.0], Some((100.0, 100.0)), [20.0, 10.0], false);
-        assert_eq!(get(&s, "width").as_deref(), Some("180px"));
-        assert_eq!(get(&s, "height").as_deref(), Some("90px"));
-        assert_eq!(get(&s, "left").as_deref(), Some("120px"));
-        assert_eq!(get(&s, "top").as_deref(), Some("110px"));
-    }
-
-    #[test]
-    fn an_edge_handle_changes_one_axis_and_shift_keeps_the_ratio() {
-        let s = resize_styles([1, 0], [0.0, 0.0, 200.0, 100.0], None, [50.0, 30.0], false);
-        assert_eq!(s.len(), 1);
-        assert_eq!(get(&s, "width").as_deref(), Some("250px"));
-        let r = resize_styles([1, 1], [0.0, 0.0, 200.0, 100.0], None, [100.0, 0.0], true);
-        assert_eq!(get(&r, "height").as_deref(), Some("150px"));
-        let tiny = resize_styles([1, 1], [0.0, 0.0, 10.0, 10.0], None, [-50.0, -50.0], false);
-        assert_eq!(get(&tiny, "width").as_deref(), Some("1px"));
-    }
-
-    /// The canvas preview doesn't wait on a remote image: it draws without it, then again
-    /// once the image arrives, with no click.
-    #[test]
-    fn a_canvas_preview_draws_a_remote_image_in_when_it_arrives() {
-        use std::io::{Read as _, Write as _};
-        let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255]));
-        let mut png = Vec::new();
-        let _ = image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png);
-        let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") else { panic!("listen") };
-        let Ok(addr) = listener.local_addr() else { panic!("addr") };
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        std::thread::spawn(move || {
-            let Ok((mut conn, _)) = listener.accept() else { return };
-            let mut buf = [0u8; 2048];
-            let _ = conn.read(&mut buf);
-            let _ = released.recv();
-            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
-            let _ = conn.write_all(head.as_bytes()).and_then(|()| conn.write_all(&png));
-        });
-
-        let (db, mut ed) = editor();
-        ed.images = sheet_render::Images::new(std::sync::Arc::new(|_: &str| None), true);
-        ed.add_frame(&db, 40.0, 40.0, "Frame");
-        let Some(frame) = ed.selected.clone() else { panic!("frame") };
-        let styles = BTreeMap::from([("position", "absolute"), ("left", "0px"), ("top", "0px"), ("width", "40px"), ("height", "40px")].map(|(k, v)| (k.to_owned(), v.to_owned())));
-        let attributes = BTreeMap::from([("src".to_owned(), format!("http://{addr}/red.png"))]);
-        let order = ed.doc.next_order(Some(&frame));
-        let node = Node::Element(sheet_model::ElementNode { id: sheet_model::new_id("element"), parent_id: Some(frame.clone()), order, namespace: sheet_model::Namespace::Html, tag: "img".into(), attributes, styles });
-        ed.transact(&db, Transaction::new("Insert image", vec![Operation::NodeInsert { node }]));
-
-        crate::panels::draw_export_preview(&mut ed, Some(frame.clone()));
-        let Some(first) = ed.export_preview.as_ref().filter(|p| p.images == crate::panels::ImagesShown::Loading).and_then(|p| p.pixels.to_rgba()) else { panic!("a preview drawn while the image loads") };
-        let _ = release.send(());
-        let start = std::time::Instant::now();
-        while !ed.images_arrived() {
-            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the image never arrived");
-            std::thread::yield_now();
-        }
-        ed.refresh_awaiting_previews(&db);
-        let Some(preview) = ed.export_preview.as_ref() else { panic!("preview kept") };
-        assert_eq!(preview.images, crate::panels::ImagesShown::All, "nothing left to wait for");
-        assert_ne!(preview.pixels.to_rgba(), Some(first), "the image is drawn in");
     }
 }

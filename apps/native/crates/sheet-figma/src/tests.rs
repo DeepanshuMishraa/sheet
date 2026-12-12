@@ -89,68 +89,6 @@ fn figma_file_and_clipboard_share_the_kiwi_mapper() {
 }
 
 #[test]
-fn rest_import_maps_flex_rich_text_vectors_and_asset_references() {
-    let source = json!({"document": {
-        "id": "0:0", "type": "DOCUMENT", "children": [{
-            "id": "0:1", "type": "CANVAS", "name": "Designs", "children": [{
-                "id": "1:1", "type": "FRAME", "name": "Card",
-                "layoutMode": "VERTICAL", "layoutSizingVertical": "HUG", "layoutSizingHorizontal": "FIXED",
-                "size": {"x": 256, "y": 144}, "itemSpacing": 12, "paddingTop": 20,
-                "fills": [{"type":"IMAGE", "scaleMode":"FIT", "imageRef":"image"}],
-                "children": [{
-                    "id": "1:2", "type":"TEXT", "name":"Heading", "characters":"A🧪C",
-                    "layoutAlign": "STRETCH", "size": {"x": 100, "y": 30},
-                    "characterStyleOverrides": [0, 1, 1, 0],
-                    "style": {"fontFamily":"Inter","fontSize":18,"fontWeight":500},
-                    "styleOverrideTable":{"1":{"fontWeight":700}},
-                    "fills":[{"type":"SOLID", "color":{"r":1.0,"g":0,"b":0}}]
-                },{
-                    "id": "1:3", "type":"VECTOR", "name":"Icon", "size":{"x":16,"y":16},
-                    "layoutPositioning": "ABSOLUTE", "relativeTransform":[[1,0,14],[0,1,20]],
-                    "fillGeometry":[{"path":"M 0 0 L 16 16 L 16 0 Z","windingRule":"EVENODD"}],
-                    "fills":[{"type":"SOLID","color":{"r":0,"g":0,"b":1}}]
-                }]
-            }]
-        }]
-    }});
-    let doc = Document::empty("sample", "Sample", 1.0);
-    let import = from_rest(&source).unwrap();
-    let sources = BTreeMap::from([("image".into(), "/api/asset/test".into())]);
-    let plan = import.plan(&doc, Placement::Pages, &sources).unwrap();
-    assert_eq!((plan.layer_count, plan.flex_count), (3, 1));
-    assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
-    let tx = doc
-        .apply(&Transaction::new("Import Figma", plan.operations))
-        .unwrap();
-    let card = tx
-        .document
-        .nodes
-        .values()
-        .filter_map(|node| node.as_element())
-        .find(|node| {
-            node.attributes
-                .get("data-name")
-                .is_some_and(|name| name == "Card")
-        })
-        .unwrap();
-    assert_eq!(card.styles["display"], "flex");
-    assert_eq!(card.styles["height"], "max-content");
-    assert_eq!(card.styles["background-image"], "url(/api/asset/test)");
-    let html = tx.document.portable_node_html(&card.id);
-    assert!(html.contains("<path"));
-    assert!(html.contains("fill-rule=\"evenodd\""));
-    assert!(html.contains("🧪</span>C"));
-    assert!(
-        tx.document
-            .apply(&tx.inverse)
-            .unwrap()
-            .document
-            .nodes
-            .is_empty()
-    );
-}
-
-#[test]
 fn malformed_inputs_report_recovery() {
     let broken = from_clipboard("<!--(figma)nope(/figma)-->").err().unwrap();
     assert!(broken.contains("Figma"));

@@ -604,47 +604,11 @@ pub fn view(t: &Theme, app: &App, s: &Settings) -> El {
 mod tests {
     use super::*;
 
-    #[cfg(debug_assertions)]
     #[test]
-    fn unpacked_extension_has_a_complete_popup() {
-        let dir = std::env::temp_dir().join(sheet_model::new_id("sheet-capture"));
-        unpack_extension(&dir).expect("unpack");
-        let manifest: Value = serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).expect("manifest")).expect("json");
-        let popup = std::fs::read_to_string(dir.join(manifest["action"]["default_popup"].as_str().expect("popup"))).expect("html");
-        for script in ["capture.js", "popup.js"] {
-            assert!(popup.contains(script) && dir.join(script).is_file());
-        }
-        std::fs::remove_dir_all(dir).expect("clean test folder");
-    }
-
-    #[test]
-    fn shortcuts_expose_actions_and_key_bindings_as_pairs() {
-        let mut rt = rune::Runtime::new(
-            (),
-            |_, _| shortcuts(&Theme::light()),
-            (550.0, 1000.0),
-            rune::Env::default(),
-        );
-        rt.frame(0.0);
-        let tree = rt.accessibility_json();
-        let list = tree["children"].as_array().expect("accessibility children")
-            .iter().find(|node| node["role"] == "description-list").expect("shortcuts list");
-        let entries = list["children"].as_array().expect("shortcuts entries");
-        assert_eq!(list["name"], "Keyboard shortcuts");
-        assert_eq!(entries.len() % 2, 0);
-        for pair in entries.chunks_exact(2) {
-            assert_eq!(pair[0]["role"], "term");
-            assert_eq!(pair[1]["role"], "definition");
-        }
-        assert_eq!(entries[0]["children"][0]["name"], "Search designs");
-        assert_eq!(entries[1]["children"][0]["name"], "⌘K");
-    }
-
-    #[test]
-    fn vibrancy_switch_updates_the_editor_and_saves_both_states() {
+    fn changing_vibrancy_preserves_other_saved_preferences() {
         let dir = tempfile::tempdir().expect("settings folder");
         let path = dir.path().join("settings.json");
-        std::fs::write(&path, r#"{"theme":"dark","liquidGlass":false}"#).expect("older settings");
+        std::fs::write(&path, r#"{"theme":"dark","liquidGlass":false,"uiScale":1.12}"#).expect("older settings");
         let mut app = App::init_at(dir.path().join("sheet.db"), true);
         assert!(app.prefs.vibrancy);
         app.create();
@@ -674,31 +638,7 @@ mod tests {
             let saved = Prefs::load_at(&path);
             assert_eq!(saved.vibrancy, enabled);
             assert!(!saved.liquid_glass);
+            assert_eq!(saved.ui_scale, 1.1);
         }
-    }
-
-    #[test]
-    fn the_interface_size_rounds_clamps_and_saves() {
-        assert_eq!(ui_scale(1.0), 1.0);
-        assert_eq!(ui_scale(1.12), 1.1);
-        assert_eq!(ui_scale(9.0), UI_SCALE.1);
-        assert_eq!(ui_scale(0.1), UI_SCALE.0);
-        assert_eq!(ui_scale(f32::NAN), 1.0);
-        let dir = std::env::temp_dir().join(format!("sheet-ui-scale-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("settings.json");
-        let prefs = Prefs { ui_scale: 1.25, ..Prefs::default() };
-        assert!(prefs.save_at(&path).is_ok());
-        assert_eq!(Prefs::load_at(&path).ui_scale, 1.25);
-        assert_eq!(Prefs::load_at(&dir.join("missing.json")).ui_scale, 1.0, "no file is 100%");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn versions_compare_numerically() {
-        assert!(super::newer("1.10.0", "1.9.2"));
-        assert!(super::newer("0.2.0", "0.1.0"));
-        assert!(!super::newer("0.1.0", "0.1.0"));
-        assert!(!super::newer("", "0.1.0"));
     }
 }

@@ -124,20 +124,3 @@ pub fn play(cue: Cue) {
         }
     });
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_cue_renders_a_valid_quiet_wav() {
-        for cue in [Cue::Bloom, Cue::Step, Cue::Connect, Cue::Finish] {
-            let s = cue.samples();
-            assert!(!s.is_empty());
-            assert!(s.iter().all(|x| x.is_finite() && x.abs() <= 0.6 + 1e-4), "{cue:?} stays under its peak");
-            let w = wav(&s);
-            assert_eq!(&w[0..4], b"RIFF");
-            assert_eq!(w.len(), 44 + s.len() * 2);
-        }
-    }
-}

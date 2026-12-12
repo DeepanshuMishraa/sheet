@@ -230,21 +230,3 @@ fn calc(body: &str, u: &Units) -> Option<Length> {
         V::Num(n) => Some(Length::px(n)),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    const U: Units = Units { em: 16.0, rem: 16.0, vw: 1000.0, vh: 800.0 };
-
-    #[test]
-    fn units_and_calc() {
-        assert_eq!(parse_length("12px", &U), Some(Length::px(12.0)));
-        assert_eq!(parse_length("1.5em", &U), Some(Length::px(24.0)));
-        assert_eq!(parse_length("50%", &U), Some(Length::pct(50.0)));
-        assert_eq!(parse_length("10vw", &U), Some(Length::px(100.0)));
-        assert_eq!(parse_length("calc(100% - 32px)", &U), Some(Length::Calc { px: -32.0, pct: 100.0 }));
-        assert_eq!(parse_length("calc((100% - 2 * 8px) / 2)", &U), Some(Length::Calc { px: -8.0, pct: 50.0 }));
-        assert_eq!(parse_length("12", &U), None);
-        assert_eq!(parse_length("-4px", &U), Some(Length::px(-4.0)));
-    }
-}

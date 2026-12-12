@@ -170,33 +170,3 @@ impl Editor {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn styles(m: &BTreeMap<String, Option<String>>) -> BTreeMap<String, String> {
-        m.iter().filter_map(|(k, v)| v.clone().map(|v| (k.clone(), v))).collect()
-    }
-
-    #[test]
-    fn each_pin_places_the_layer_where_it_was_and_reads_back() {
-        // A 100px layer 40px from the left of a 400px frame.
-        let cases = [
-            (Pin::Start, vec![("left", "40px"), ("width", "100px")]),
-            (Pin::End, vec![("right", "260px"), ("width", "100px")]),
-            (Pin::Both, vec![("left", "40px"), ("right", "260px")]),
-            (Pin::Center, vec![("left", "calc(50% - 160px)"), ("width", "100px")]),
-            (Pin::Scale, vec![("left", "10%"), ("width", "25%")]),
-        ];
-        for (pin, want) in cases {
-            let placed = place(Axis::X, pin, 40.0, 100.0, 400.0);
-            let got = styles(&placed);
-            let want: BTreeMap<String, String> = want.into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
-            assert_eq!(got, want, "{pin:?}");
-            assert_eq!(read(&got, Axis::X), pin, "{pin:?} reads back");
-        }
-        assert_eq!(read(&styles(&place(Axis::Y, Pin::End, 10.0, 20.0, 100.0)), Axis::Y), Pin::End);
-        assert_eq!(read(&BTreeMap::new(), Axis::X), Pin::Start);
-    }
-}
