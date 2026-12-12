@@ -46,6 +46,17 @@ python3 scripts/bench-native.py "$out/base" "$out/head" "$out/extra" --only open
   counts over 1/60, 2/60 and 3/60 of a second. These thresholds correspond
   to roughly 16.67, 33.33 and 50 ms. Only frame completion is a frame deadline.
 
+For a process-level comparison, run the following additional command. The default
+is 72 fresh launches per build at each of 1, 8 and 24 frames. This alternates the
+builds and rotates the order of the document sizes. The clock covers launching
+the test binary, setting up the catalog, eight warmup and two measured cycles of
+`editor_latency`, and shutdown. Each cycle performs eight actions. The process
+timer includes all ten cycles. `wait4` reports CPU time and peak RSS per child.
+
+```sh
+python3 scripts/bench-process.py "$out/base" "$out/head" "$out/process.csv"
+```
+
 ### Editor and rendering
 
 The main catalog is a 24-frame grid of 2,904 nodes, including 576 cards. Each
@@ -67,6 +78,16 @@ The two timers start together. These intervals exclude display presentation.
 
 The first four cases run eight warmups and 100 measured iterations. For a quick
 standalone check, use `cargo test --locked --release -p sheet benchmarks::editing -- --ignored --exact --nocapture`.
+
+The shader player has a separate visibility check. The following test needs a GPU.
+It runs a 640 × 360 animated mesh gradient. The test supplies the visibility
+signal normally read from Rune, and counts pixel updates during three two-second
+windows (visible, hidden, restored). Timing the first restored pixel includes
+device initialization. This exercises the player without controlling the OS window.
+
+```sh
+cargo test --release --locked -p sheet-shaders tests::bench_player_visibility -- --exact --ignored --nocapture
+```
 
 ### Loopback and concurrency
 
