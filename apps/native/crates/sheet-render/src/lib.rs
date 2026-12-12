@@ -108,6 +108,11 @@ pub fn relayout_root_live(doc: &Document, page: &PageId, images: &Images, styled
         return None;
     }
     let size = page_box(doc, page);
+    // In-flow siblings may have expanded the containing block. A single
+    // absolute root would lay out against the shorter page box instead.
+    if layout.size != size {
+        return None;
+    }
     let natural = |src: &str| images.get(src).map(|(_, s)| s);
     let mut host = RuneHost { images: &natural };
     let (mut one_styled, mut one) = style_and_lay_out_in(doc, &[root.to_owned()], size, viewport, &mut host, state);

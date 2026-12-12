@@ -68,6 +68,41 @@ fn concurrent_screenshots_share_one_draw_until_any_input_changes() {
 }
 
 #[test]
+fn bottom_anchored_frame_keeps_the_flow_height_on_an_incremental_edit() {
+    use crate::canvas_layout::{Boxes, PageCache};
+    use sheet_model::{Operation, Transaction, html::Target, ops::NodePatch};
+
+    let db = sheet_db::Db::in_memory().expect("db");
+    let id = db.create("Mixed flow").expect("design").id;
+    let blank = db.get(&id).expect("design").document;
+    let html = "<main style='position:static;height:1200px'></main>\
+                <div style='position:absolute;left:0;bottom:0;width:100px;height:calc(10% + 10px)'>Before</div>";
+    let plan = blank.import_html(html, Target::Append { parent: None }).expect("import");
+    let frame = &plan.roots[1];
+    db.apply(&id, 0, &Transaction::new("Import", plan.operations), "agent").expect("import");
+    let (_, before) = db.current_design(&id).expect("before");
+    let text = before.index().children(frame)[0].clone();
+    let cache = PageCache::default();
+    let original = Boxes::new(&before, &db, &cache).page(&None).clone();
+    // The second layout pass must resolve 10% against 1,200 px, not the default 900 px.
+    assert_eq!(original.rect(frame).expect("anchored frame")[3], 130.0);
+    let agent = crate::Agent { session: "s".into(), kind: crate::AgentKind::Other, name: "Agent".into() };
+    let ctx = crate::tools::Ctx { db: &db, screenshots: &Default::default(), agent: &agent, presence: &Default::default(), pages: &cache };
+    let patch = Operation::NodePatch { id: text, patch: NodePatch::Text { text: "After".into() } };
+    ctx.apply_ops(&id, None, 1, "Text", vec![patch]).unwrap_or_else(|e| panic!("{}", e.0));
+    let (_, after) = db.current_design(&id).expect("after");
+    let warm = Boxes::new(&after, &db, &cache).page(&None).clone();
+    let cold = Boxes::new(&after, &db, &PageCache::default()).page(&None).clone();
+    for node in after.nodes.keys() {
+        assert_eq!(warm.rect(node), cold.rect(node), "geometry of {node}");
+    }
+
+    let images = sheet_render::Images::default();
+    let (styled, layout) = sheet_render::lay_out(&before, &None, &images);
+    assert!(sheet_render::relayout_root(&after, &None, &images, &styled, &layout, frame).is_none());
+}
+
+#[test]
 fn incremental_geometry_matches_a_cold_read_and_falls_back_when_frames_interact() {
     use crate::canvas_layout::{Boxes, PageCache};
     use sheet_model::{Node, Operation, Transaction, html::Target, ops::NodePatch};

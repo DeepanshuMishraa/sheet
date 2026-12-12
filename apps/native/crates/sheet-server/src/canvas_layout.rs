@@ -252,7 +252,10 @@ impl<'d> Boxes<'d> {
                     }
                     None => {
                         let mut free = HashSet::new();
+                        // An in-flow sibling can grow the containing block beyond
+                        // the page box. Isolating a bottom-anchored root would move it.
                         if page.is_none()
+                            && layout.size == sheet_render::page_box(doc, page)
                             && !styled.sibling_selectors
                             && !styled.container_queries
                             && let Some(root) =
