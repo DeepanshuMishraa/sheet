@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use rune::{Color, Cx, El, Runtime, el};
@@ -294,12 +294,39 @@ fn draw(mut scene: Scene, ratio: f32, format: ImageFormat) -> Result<Captured, C
     encode(&rgba, pw, ph, format).map(|bytes| Captured { bytes, width: pw, height: ph, format })
 }
 
+// Bound the combined targets, staging buffers and renderers while allowing
+// independent small screenshots to keep the GPU busy during readback.
+struct DrawSlots(u32);
+
+const SLOTS: u32 = 3;
+static IN_USE: Mutex<u32> = Mutex::new(0);
+static FREED: Condvar = Condvar::new();
+
+impl DrawSlots {
+    fn acquire(width: u32, height: u32) -> Self {
+        // Only the request at the front waits on the condition. A stream of
+        // small screenshots cannot keep overtaking a waiting large export.
+        static ADMIT: Mutex<()> = Mutex::new(());
+        let _admit = ADMIT.lock().unwrap_or_else(|e| e.into_inner());
+        let slots = width.saturating_mul(height).div_ceil(1_000_000).clamp(1, SLOTS);
+        let used = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut used = FREED.wait_while(used, |n| *n + slots > SLOTS).unwrap_or_else(|e| e.into_inner());
+        *used += slots;
+        Self(slots)
+    }
+}
+
+impl Drop for DrawSlots {
+    fn drop(&mut self) {
+        *IN_USE.lock().unwrap_or_else(|e| e.into_inner()) -= self.0;
+        FREED.notify_one();
+    }
+}
+
 fn draw_pixels(gpu: &Gpu, width: u32, height: u32, rt: &mut Runtime<Scene>) -> Vec<u8> {
-    // Resolve images and build the frame before entering the shared draw.
-    // Only one renderer, atlas, target and staging buffer need to be resident.
+    // Resolve images and build the frame before reserving GPU capacity.
     rt.frame(0.0);
-    static DRAW: Mutex<()> = Mutex::new(());
-    let _draw = DRAW.lock().unwrap_or_else(|e| e.into_inner());
+    let _draw = DrawSlots::acquire(width, height);
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let target = Offscreen::new(&gpu.device, width, height);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, rt);

@@ -68,6 +68,29 @@ fn capture_and_cache_pngs_preserve_all_four_channels() {
 }
 
 #[test]
+fn independent_draws_read_back_their_own_pixels() {
+    let Some(reference) = capture_or_skip(doc(), &opts(Some("b"), 1.0)) else { return };
+    let blue = decode(&reference);
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|threads| {
+        for i in 0..8 {
+            let (start, blue) = (&start, &blue);
+            threads.spawn(move || {
+                let mut sample = doc();
+                let color = [17 + i * 20, 48 + i * 17, 255 - i * 11];
+                let Some(sheet_model::Node::Element(node)) = sample.nodes.get_mut("b") else { panic!("box") };
+                node.styles.insert("background".into(), format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2]));
+                start.wait();
+                let shot = capture(Arc::new(sample), &opts(Some("b"), 1.0)).expect("concurrent capture");
+                let image = decode(&shot);
+                assert_eq!(image.dimensions(), blue.dimensions());
+                assert!(image.pixels().all(|pixel| near(pixel, color)));
+            });
+        }
+    });
+}
+
+#[test]
 fn page_one_crops_to_its_content() {
     let Some(c) = capture_or_skip(doc(), &opts(None, 1.0)) else { return };
     assert_eq!((c.width, c.height), (200, 120));
