@@ -290,7 +290,11 @@ fn editor_during_mcp() {
     let Ok(trace) = std::env::var("SHEET_BENCH_TRACE") else {
         return;
     };
-    let dir = tempfile::tempdir().expect("benchmark directory");
+    // Keep the isolated catalog under the driver so a killed child leaves no files behind.
+    let dir = match std::env::var_os("SHEET_BENCH_PARENT") {
+        Some(parent) => tempfile::tempdir_in(parent),
+        None => tempfile::tempdir(),
+    }.expect("benchmark directory");
     let path = dir.path().join("sheet.db");
     let mut app = App::init_at(path.clone(), true);
     let addr = sheet_server::spawn("127.0.0.1:0", path, app.presence.clone()).expect("server");

@@ -9,6 +9,7 @@ import http.client
 import json
 import math
 import os
+import queue
 import re
 import resource
 import subprocess
@@ -365,7 +366,38 @@ def switches(binary, data, env, design, cycles):
             out.writerow((i, label, round(float(ms) * 1000)))
 
 
-def run(port, args, editor):
+class ChildSignals:
+    """Drain diagnostics throughout the run, even when no handshake is pending."""
+
+    def __init__(self, stderr):
+        self.handshakes = queue.SimpleQueue()
+        self.reader = threading.Thread(target=self.drain, args=(stderr,), daemon=True)
+        self.reader.start()
+
+    def drain(self, stderr):
+        try:
+            for line in stderr:
+                match = re.search(r"http://127\.0\.0\.1:(\d+)/mcp", line)
+                if match:
+                    self.handshakes.put(("MCP URL", int(match[1])))
+                elif line.strip() == "editor ready":
+                    self.handshakes.put(("editor ready", None))
+                else:
+                    print(line, end="", file=sys.stderr, flush=True)
+        finally:
+            self.handshakes.put(("end of stderr", None))
+
+    def expect(self, signal, timeout=30):
+        try:
+            name, value = self.handshakes.get(timeout=timeout)
+        except queue.Empty:
+            raise TimeoutError(f"Timed out after {timeout}s waiting for {signal}") from None
+        if name != signal:
+            raise RuntimeError(f"Waiting for {signal}, received {name}")
+        return value
+
+
+def run(port, args, editor, signals):
     frames, cycles, rate = args.frames, args.cycles, args.rate
 
     def rpc(method, params, session=None):
@@ -472,15 +504,13 @@ def run(port, args, editor):
     if editor:
         ticks = max(1, int((cycles + 8) * 8 / rate * 60))
         print(design, ticks, sep="\n", file=editor.stdin, flush=True)
-        line = editor.stderr.readline()
-        if line.strip() != "editor ready":
-            raise RuntimeError(line or "Editor exited during setup")
+        signals.expect("editor ready")
 
     def finish_editor(revision):
         if editor:
             print(revision, file=editor.stdin, flush=True)
             if editor.wait(timeout=60):
-                raise RuntimeError(editor.stderr.read())
+                raise RuntimeError(f"Editor exited with status {editor.returncode}, see the run log")
 
     if args.writers:
         contended_writes(tool, design, seed["revision"], root, nodes, cycles, 8 / rate if editor else None)
@@ -577,15 +607,14 @@ def main():
         if args.editor_trace:
             command.extend(["benchmarks::editor_during_mcp", "--exact", "--ignored", "--nocapture"])
             env["SHEET_BENCH_TRACE"] = os.path.abspath(args.editor_trace)
+            env["SHEET_BENCH_PARENT"] = data
         with subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.PIPE, text=True) as server:
+                              stderr=subprocess.PIPE, text=True, errors="replace") as server:
+            signals = ChildSignals(server.stderr)
             try:
-                line = server.stderr.readline()
-                match = re.search(r"http://127\.0\.0\.1:(\d+)/mcp", line)
-                if not match:
-                    raise RuntimeError(line)
+                port = signals.expect("MCP URL")
                 print(f"server pid={server.pid}", file=sys.stderr, flush=True)
-                design = run(int(match[1]), args, server if args.editor_trace else None)
+                design = run(port, args, server if args.editor_trace else None, signals)
                 if args.idle_trace:
                     sample_idle(server, args.idle_trace)
                     return  # The child CPU total would also include the ps invocations.
@@ -597,6 +626,7 @@ def main():
                     except subprocess.TimeoutExpired:
                         server.kill()
                         server.wait()
+                signals.reader.join(timeout=5)
         if args.motion:
             motion(args.motion, data, env, design)
         if args.thumbnails:
