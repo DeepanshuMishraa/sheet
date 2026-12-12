@@ -974,6 +974,7 @@ fn with_window_input(app: rune::App<App>) -> rune::App<App> {
             false
         })
         .on_focus(|s, focused, _| {
+            s.player.refresh_visibility();
             if !focused {
                 s.space_held = false;
             }
@@ -1494,9 +1495,13 @@ fn main() {
     let handle = app.handle();
     app.init(move || {
         let mut state = App::init();
-        if !state.headless && let Screen::Home(home) = &mut state.screen {
-            let thumbnails = handle.clone();
-            home.on_previews_ready(move || thumbnails.wake());
+        if !state.headless {
+            let window = handle.clone();
+            state.player.observe_window(move || window.is_visible() && window.is_minimized() != Some(true));
+            if let Screen::Home(home) = &mut state.screen {
+                let thumbnails = handle.clone();
+                home.on_previews_ready(move || thumbnails.wake());
+            }
         }
         if let Ok(db) = &state.db {
             let edits = handle.clone();

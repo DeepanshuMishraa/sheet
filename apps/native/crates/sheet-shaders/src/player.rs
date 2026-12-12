@@ -54,6 +54,8 @@ struct State {
     jobs: Arc<[Slot]>,
     running: bool,
     stopped: bool,
+    window_visible: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    check_window: bool,
 }
 
 type Shared = Arc<(Mutex<State>, Condvar)>;
@@ -85,6 +87,25 @@ impl Default for Player {
 impl Player {
     pub fn spawn() -> Player {
         Player(Arc::default())
+    }
+
+    /// The desktop renderer can stop polling when minimized, but this player
+    /// owns an independent device. Check visibility from its worker as well.
+    pub fn observe_window(&self, visible: impl Fn() -> bool + Send + Sync + 'static) {
+        if let Ok(mut state) = self.0.shared.0.lock() {
+            state.window_visible = Some(Arc::new(visible));
+            state.check_window = true;
+        }
+        self.0.shared.1.notify_one();
+    }
+
+    /// A focus change is a hint to check immediately. An unfocused window
+    /// can still be visible and should continue playing.
+    pub fn refresh_visibility(&self) {
+        if let Ok(mut state) = self.0.shared.0.lock() {
+            state.check_window = true;
+        }
+        self.0.shared.1.notify_one();
     }
 
     /// Preserve pixel handles across plan changes. A still image need only be
@@ -167,26 +188,55 @@ fn an_empty_window_never_spawns_a_worker() {
 
 fn run(shared: Shared) {
     let (lock, cvar) = &*shared;
-    let gpu = match Gpu::try_new(Gpu::instance(), None) {
-        Ok(g) => g,
-        Err(e) => {
-            if let Ok(mut state) = lock.lock() {
-                state.running = false;
-            }
-            eprintln!("[sheet] shaders draw empty: no GPU for them ({e})");
-            return;
-        }
-    };
-    let mut renderer = Renderer::new(&gpu);
     let start = Instant::now();
+    let mut check_at = start;
+    let mut renderer = None;
     let Ok(mut state) = lock.lock() else { return };
     loop {
         if state.stopped || state.jobs.is_empty() {
             state.running = false;
             return;
         }
+        // X11 can need a server round trip. Keep it off the UI thread and
+        // outside the jobs lock, and don't ask on every draw.
+        let visibility = if state.check_window || Instant::now() >= check_at {
+            state.check_window = false;
+            check_at = Instant::now() + Duration::from_millis(150);
+            state.window_visible.clone()
+        } else {
+            None
+        };
         let jobs = state.jobs.clone();
         drop(state);
+
+        if visibility.is_some_and(|visible| !visible()) {
+            // Retain the last pixels for restoration, but retire the shader
+            // device and textures. A restore without focus gets a timed check.
+            renderer = None;
+            drop(jobs);
+            let Ok(current) = lock.lock() else { return };
+            let Ok((s, _)) = cvar.wait_timeout_while(current, Duration::from_secs(1), |s| {
+                !s.stopped && !s.jobs.is_empty() && !s.check_window
+            }) else {
+                return;
+            };
+            state = s;
+            check_at = Instant::now();
+            continue;
+        }
+        let renderer = match renderer {
+            Some(ref mut renderer) => renderer,
+            None => match Gpu::try_new(Gpu::instance(), None) {
+                Ok(gpu) => renderer.insert(Renderer::new(&gpu)),
+                Err(e) => {
+                    if let Ok(mut state) = lock.lock() {
+                        state.running = false;
+                    }
+                    eprintln!("[sheet] shaders draw empty: no GPU for them ({e})");
+                    return;
+                }
+            },
+        };
         let frame_start = Instant::now();
         let t = start.elapsed().as_secs_f32() + crate::STILL_SECONDS;
         let mut moving = false;
@@ -218,7 +268,8 @@ fn run(shared: Shared) {
             }
         }
         let Ok(current) = lock.lock() else { return };
-        let unchanged = |s: &mut State| !s.stopped && Arc::ptr_eq(&s.jobs, &jobs);
+        let unchanged =
+            |s: &mut State| !s.stopped && !s.check_window && Arc::ptr_eq(&s.jobs, &jobs);
         state = if moving {
             let rest = FRAME.saturating_sub(frame_start.elapsed());
             let Ok((s, _)) = cvar.wait_timeout_while(current, rest, unchanged) else {

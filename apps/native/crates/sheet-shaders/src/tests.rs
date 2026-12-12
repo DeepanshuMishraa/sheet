@@ -148,6 +148,114 @@ fn contact_sheet() {
 }
 
 #[test]
+fn the_player_defers_hidden_jobs_and_resumes_with_the_latest_plan() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let player = Player::spawn();
+    let visible = Arc::new(AtomicBool::new(false));
+    let (send, checks) = std::sync::mpsc::channel();
+    player.observe_window({
+        let visible = visible.clone();
+        move || {
+            let shown = visible.load(Ordering::Acquire);
+            let _ = send.send(shown);
+            shown
+        }
+    });
+    let shader = get("mesh-gradient").expect("registered shader");
+    let job = Job {
+        key: "mesh".into(),
+        shader,
+        params: shader.defaults(),
+        size: (80.0, 60.0),
+        scale: 1.0,
+        still: true,
+    };
+    let pixels = player.set_jobs(vec![job.clone()]);
+    assert!(!checks.recv_timeout(Duration::from_secs(5)).expect("visibility check"));
+    let resized = player.set_jobs(vec![Job { size: (40.0, 30.0), ..job }]);
+    player.refresh_visibility();
+    assert!(!checks.recv_timeout(Duration::from_secs(5)).expect("recheck while minimized"));
+    assert_eq!(pixels["mesh"].size().0, 0, "no draw while minimized");
+
+    if Gpu::try_new(Gpu::instance(), None).is_err() {
+        return;
+    }
+    visible.store(true, Ordering::Release);
+    player.refresh_visibility();
+    let started = Instant::now();
+    while resized["mesh"].size().0 == 0 && started.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(resized["mesh"].size(), (40, 30));
+    assert_eq!(pixels["mesh"].size(), (40, 30), "the view keeps its original pixel handle");
+}
+
+/// Supply the same visibility signal as the native window and count published
+/// pixel generations. Running this separately leaves the timing suites alone.
+#[test]
+#[ignore = "requires a GPU, see LATENCY.md"]
+fn bench_player_visibility() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let visible = Arc::new(AtomicBool::new(true));
+    let player = Player::spawn();
+    let (send, hidden) = std::sync::mpsc::sync_channel(1);
+    player.observe_window({
+        let visible = visible.clone();
+        move || {
+            let shown = visible.load(Ordering::Acquire);
+            if !shown {
+                let _ = send.try_send(());
+            }
+            shown
+        }
+    });
+    let shader = get("mesh-gradient").expect("registered shader");
+    let frames = player.set_jobs(vec![Job {
+        key: "live".into(),
+        shader,
+        params: shader.parse_params(&json!({ "speed": 1.0 })),
+        size: (640.0, 360.0),
+        scale: 1.0,
+        still: false,
+    }]);
+    let generation = || frames["live"].signature().1;
+    let wait_for_frame = |before| {
+        let start = Instant::now();
+        while generation() == before {
+            assert!(start.elapsed() < Duration::from_secs(15), "no live frame, check GPU availability");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let sample = || {
+        let before = generation();
+        std::thread::sleep(Duration::from_secs(2));
+        generation() - before
+    };
+    wait_for_frame(generation());
+    let running = sample();
+    visible.store(false, Ordering::Release);
+    player.refresh_visibility();
+    hidden.recv_timeout(Duration::from_secs(5)).expect("minimize");
+    let paused = sample();
+    let last = generation();
+    let start = Instant::now();
+    visible.store(true, Ordering::Release);
+    player.refresh_visibility();
+    wait_for_frame(last);
+    let resume_us = start.elapsed().as_micros();
+    let restored = sample();
+    assert!(running > 0 && restored > 0);
+    assert_eq!(paused, 0);
+    println!("visibility,{running},{paused},{restored},{resume_us}");
+}
+
+#[test]
 fn the_player_fills_every_job() {
     if Gpu::try_new(Gpu::instance(), None).is_err() {
         return;
