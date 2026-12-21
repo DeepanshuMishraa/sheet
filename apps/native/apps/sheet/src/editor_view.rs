@@ -2264,53 +2264,45 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx, sp
         }
         return;
     }
+    // A Z marquee owns its press until release, whatever the tool (Comment included).
+    if matches!(ed.gesture, Gesture::ZoomMarquee { .. }) && d.phase != Phase::Down {
+        if d.phase == Phase::Move {
+            if let Gesture::ZoomMarquee { now, .. } = &mut ed.gesture {
+                *now = at;
+            }
+            tx.live_only();
+            return;
+        }
+        let gesture = std::mem::replace(&mut ed.gesture, Gesture::Idle);
+        if d.cancelled() {
+            return;
+        }
+        let Gesture::ZoomMarquee { start, now } = gesture else { return };
+        let click = d.dx.abs() <= crate::editor::ZOOM_MARQUEE_SLOP && d.dy.abs() <= crate::editor::ZOOM_MARQUEE_SLOP;
+        ed.agent_motion.camera_input(tx);
+        if click {
+            let factor = if d.press_mods().alt { 1.0 / crate::editor::ZOOM_STEP } else { crate::editor::ZOOM_STEP };
+            ed.zoom_about([d.start_x, d.start_y], factor);
+        } else {
+            let rect = drag_rect(start, now);
+            if rect[2] > 0.0 && rect[3] > 0.0 {
+                ed.zoom_to_rect(rect);
+            }
+        }
+        return;
+    }
+    // Hold Z (without ⌘/Ctrl): click zooms, drag marquees, over any tool. `mod+z` stays Undo.
+    if d.phase == Phase::Down && zoom_held && !space_held && tx.button() == PointerButton::Primary {
+        let mods = d.press_mods();
+        if !(mods.cmd || mods.ctrl) {
+            ed.gesture = Gesture::ZoomMarquee { start: at, now: at };
+            return;
+        }
+    }
     if d.phase == Phase::Down && (tx.button() == PointerButton::Middle || space_held || ed.tool == Tool::Hand) {
         ed.agent_motion.camera_input(tx);
         ed.gesture = Gesture::Panning { pan_at_press: ed.pan };
         return;
-    }
-    // Hold Z (without ⌘/Ctrl): click zooms, drag marquees. `mod+z` stays Undo.
-    if zoom_held && tx.button() == PointerButton::Primary {
-        let mods = d.press_mods();
-        if !(mods.cmd || mods.ctrl) {
-            match d.phase {
-                Phase::Down => {
-                    ed.gesture = Gesture::ZoomMarquee { start: at, now: at };
-                    return;
-                }
-                Phase::Move => {
-                    if let Gesture::ZoomMarquee { now, .. } = &mut ed.gesture {
-                        *now = at;
-                        tx.live_only();
-                    }
-                    return;
-                }
-                Phase::Up => {
-                    let gesture = std::mem::replace(&mut ed.gesture, Gesture::Idle);
-                    if d.cancelled() {
-                        return;
-                    }
-                    let Gesture::ZoomMarquee { start, now } = gesture else { return };
-                    let click = d.dx.abs() <= crate::editor::ZOOM_MARQUEE_SLOP
-                        && d.dy.abs() <= crate::editor::ZOOM_MARQUEE_SLOP;
-                    ed.agent_motion.camera_input(tx);
-                    if click {
-                        let factor = if mods.alt {
-                            1.0 / crate::editor::ZOOM_STEP
-                        } else {
-                            crate::editor::ZOOM_STEP
-                        };
-                        ed.zoom_about([d.start_x, d.start_y], factor);
-                    } else {
-                        let rect = drag_rect(start, now);
-                        if rect[2] > 0.0 && rect[3] > 0.0 {
-                            ed.zoom_to_rect(rect);
-                        }
-                    }
-                    return;
-                }
-            }
-        }
     }
     if crate::comments::drag(ed, db, d, tx, at) {
         return;
