@@ -129,6 +129,16 @@ fn shift_0_defaults_to_actual_size() {
 }
 
 #[test]
+fn n_and_shift_n_cycle_frames_without_conflicting() {
+    let defaults = Bindings::default();
+    assert_eq!(defaults.keys(Command::NextFrame), &["n".parse().expect("n")]);
+    assert_eq!(defaults.keys(Command::PrevFrame), &["shift+n".parse().expect("shift+n")]);
+    assert_eq!(defaults.owner(&"n".parse().expect("n")), Some(Command::NextFrame));
+    assert_eq!(defaults.owner(&"shift+n".parse().expect("shift+n")), Some(Command::PrevFrame));
+    assert_ne!(defaults.owner(&"mod+n".parse().expect("mod+n")), Some(Command::NextFrame));
+}
+
+#[test]
 fn hold_z_is_zoom_while_mod_z_stays_undo() {
     let defaults = Bindings::default();
     assert_eq!(defaults.keys(Command::Zoom), &["z".parse().expect("z")]);

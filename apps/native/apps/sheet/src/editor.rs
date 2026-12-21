@@ -5323,6 +5323,49 @@ mod tests {
     }
 
     #[test]
+    fn cycle_frame_walks_forward_backward_and_wraps() {
+        let (db, mut ed) = editor();
+        ed.select(None);
+        ed.cycle_frame(false);
+        assert!(ed.selected.is_none(), "empty page is a no-op");
+        ed.cycle_frame(true);
+        assert!(ed.selected.is_none());
+
+        ed.add_frame(&db, 120.0, 80.0, "A");
+        let a = ed.selected.clone().expect("A");
+        ed.cycle_frame(false);
+        assert_eq!(ed.selected.as_deref(), Some(a.as_str()), "one frame wraps to itself");
+        ed.cycle_frame(true);
+        assert_eq!(ed.selected.as_deref(), Some(a.as_str()));
+
+        ed.add_frame(&db, 120.0, 80.0, "B");
+        let b = ed.selected.clone().expect("B");
+        ed.add_frame(&db, 120.0, 80.0, "C");
+        let c = ed.selected.clone().expect("C");
+        assert_eq!(ed.page_frames(), [a.clone(), b.clone(), c.clone()]);
+
+        ed.select(Some(a.clone()));
+        ed.cycle_frame(false);
+        assert_eq!(ed.selected.as_deref(), Some(b.as_str()));
+        ed.cycle_frame(false);
+        assert_eq!(ed.selected.as_deref(), Some(c.as_str()));
+        ed.cycle_frame(false);
+        assert_eq!(ed.selected.as_deref(), Some(a.as_str()), "next wraps");
+
+        ed.cycle_frame(true);
+        assert_eq!(ed.selected.as_deref(), Some(c.as_str()), "prev wraps");
+        ed.cycle_frame(true);
+        assert_eq!(ed.selected.as_deref(), Some(b.as_str()));
+
+        ed.select(None);
+        ed.cycle_frame(false);
+        assert_eq!(ed.selected.as_deref(), Some(a.as_str()), "no selection starts at the first frame");
+        ed.select(None);
+        ed.cycle_frame(true);
+        assert_eq!(ed.selected.as_deref(), Some(c.as_str()), "prev with no selection starts at the last frame");
+    }
+
+    #[test]
     fn restoring_a_version_requires_confirmation_and_clears_undo() {
         let (db, mut ed) = editor();
         ed.add_frame(&db, 120.0, 80.0, "Card");
