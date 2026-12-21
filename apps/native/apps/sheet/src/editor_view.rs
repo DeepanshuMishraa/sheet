@@ -2257,21 +2257,27 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx, sp
         }
         return;
     }
-    if d.phase == Phase::Down && (tx.button() == PointerButton::Middle || space_held || ed.tool == Tool::Hand) {
-        ed.agent_motion.camera_input(tx);
-        ed.gesture = Gesture::Panning { pan_at_press: ed.pan };
+    if matches!(ed.gesture, Gesture::Zooming) && d.phase != Phase::Down {
+        if d.phase == Phase::Up {
+            ed.gesture = Gesture::Idle;
+        }
         return;
     }
-    // Hold Z (without ⌘/Ctrl) zooms about the pointer; ⌥/Alt zooms out. `mod+z` stays Undo.
-    if d.phase == Phase::Down && zoom_held && tx.button() == PointerButton::Primary {
+    // Hold Z (without ⌘/Ctrl) zooms about the pointer, over any tool; ⌥/Alt zooms out. `mod+z` stays Undo.
+    if d.phase == Phase::Down && zoom_held && !space_held && tx.button() == PointerButton::Primary {
         let mods = d.press_mods();
         if !(mods.cmd || mods.ctrl) {
             let factor = if mods.alt { 1.0 / crate::editor::ZOOM_STEP } else { crate::editor::ZOOM_STEP };
             ed.agent_motion.camera_input(tx);
             ed.zoom_about([d.x, d.y], factor);
-            ed.gesture = Gesture::Inert;
+            ed.gesture = Gesture::Zooming;
             return;
         }
+    }
+    if d.phase == Phase::Down && (tx.button() == PointerButton::Middle || space_held || ed.tool == Tool::Hand) {
+        ed.agent_motion.camera_input(tx);
+        ed.gesture = Gesture::Panning { pan_at_press: ed.pan };
+        return;
     }
     if crate::comments::drag(ed, db, d, tx, at) {
         return;

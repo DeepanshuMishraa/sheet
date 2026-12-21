@@ -129,6 +129,10 @@ fn hold_z_is_zoom_while_mod_z_stays_undo() {
     assert_eq!(defaults.owner(&"mod+z".parse().expect("mod+z")), Some(Command::Undo));
     assert_ne!(defaults.owner(&"alt+z".parse().expect("alt+z")), Some(Command::Zoom));
     assert_ne!(defaults.owner(&"alt+z".parse().expect("alt+z")), Some(Command::Undo));
+    assert!(defaults.zoom_with_alt(&"alt+z".parse().expect("alt+z")));
+    assert!(!defaults.zoom_with_alt(&"z".parse().expect("z")));
+    assert!(!defaults.zoom_with_alt(&"alt+mod+z".parse().expect("alt+mod+z")));
+    assert!(!defaults.zoom_with_alt(&"alt+x".parse().expect("alt+x")));
     let mut rt = settings();
     rt.click("settings/close");
     rt.update(|s, tx| {

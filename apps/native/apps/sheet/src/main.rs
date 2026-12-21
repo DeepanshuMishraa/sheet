@@ -1003,7 +1003,8 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.menu = None;
     }
     let key = shortcuts::shortcut(ev, tx);
-    let command = key.as_ref().and_then(|k| s.prefs.shortcuts.owner(k));
+    let command = key.as_ref().and_then(|k| s.prefs.shortcuts.owner(k))
+        .or_else(|| key.as_ref().filter(|k| s.prefs.shortcuts.zoom_with_alt(k)).map(|_| Command::Zoom));
     if command == Some(Command::Settings) && (!in_field && s.palette.is_none() || shortcuts::field_chord(ev)) {
         return Command::Settings.run(s, tx);
     }
