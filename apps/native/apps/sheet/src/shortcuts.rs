@@ -38,6 +38,7 @@ commands! {
         Text "text" "Text" "t";
         Comment "comment-tool" "Comment" "c";
         Pan "pan" "Hold to pan" "space";
+        Zoom "zoom" "Hold to zoom" "z";
         FinishPen "finish-pen" "Finish pen path" "enter";
     }
     "Workspace" "window" {
