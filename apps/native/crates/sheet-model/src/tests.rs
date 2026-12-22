@@ -2250,6 +2250,2625 @@ fn node_insert_refuses_blank_ids_the_way_subtree_insert_does() {
     assert!(doc.apply(&Transaction::new("Insert", vec![Operation::NodeInsert { node: layer("fresh") }])).is_ok());
 }
 
+mod merges {
+    use super::*;
+    use crate::merge::{Merged, Scope, Side, merge};
+    use crate::{Component, PropDef, PropKind, StyleRule, StyleSheet};
+    use std::collections::BTreeSet;
+
+    fn layer(id: &str, parent: Option<&str>, order: f64) -> Node {
+        Node::Element(ElementNode {
+            id: id.into(), parent_id: parent.map(Into::into), order, namespace: Namespace::Html,
+            tag: "div".into(), attributes: Default::default(), styles: Default::default(),
+        })
+    }
+    fn words(id: &str, parent: &str, order: f64) -> Node {
+        Node::Text(TextNode { id: id.into(), parent_id: Some(parent.into()), order, text: id.into() })
+    }
+    fn insert(node: Node) -> Operation {
+        Operation::NodeInsert { node }
+    }
+    fn to(id: &str, parent: Option<&str>) -> Operation {
+        Operation::NodeMove { id: id.into(), parent_id: parent.map(Into::into), order: 9.0 }
+    }
+    fn delete(id: &str) -> Operation {
+        Operation::NodeDelete { id: id.into() }
+    }
+    fn retext(id: &str) -> Operation {
+        Operation::NodePatch { id: id.into(), patch: NodePatch::Text { text: "edited".into() } }
+    }
+    fn edit(doc: &Document, ops: Vec<Operation>) -> Document {
+        doc.apply(&Transaction::new("Edit", ops)).expect("edit").document
+    }
+    fn parent(doc: &Document, id: &str) -> Option<String> {
+        doc.nodes.get(id).unwrap_or_else(|| panic!("layer `{id}` was lost")).parent_id().map(str::to_owned)
+    }
+    fn ids(doc: &Document) -> Vec<&str> {
+        doc.nodes.keys().map(String::as_str).collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
+    /// `home` holds a card with a label; `bin` holds a title and a caption; `spare` is empty.
+    fn board() -> Document {
+        edit(&Document::empty("d", "Board", 0.0), vec![
+            insert(layer("home", None, 1.0)), insert(layer("card", Some("home"), 1.0)), insert(words("label", "card", 1.0)),
+            insert(layer("bin", None, 2.0)), insert(words("title", "bin", 1.0)), insert(words("caption", "bin", 2.0)),
+            insert(layer("spare", None, 3.0)),
+        ])
+    }
+
+    /// `validate_tree` cannot see a loop, so also walk every layer up from the roots.
+    fn assert_sound(doc: &Document) {
+        doc.validate_tree().expect("valid tree");
+        let reopened = Document::parse(&doc.to_json()).expect("the merged document reopens");
+        let index = reopened.index();
+        let reached: usize = index.roots.iter().map(|root| 1 + reopened.descendants(&index, root).len()).sum();
+        assert_eq!(reached, reopened.node_count(), "every layer hangs off a root: {}", doc.to_json());
+    }
+
+    /// The merge as reviewed (Main wins by default) and with the branch picked for everything.
+    fn both_ways(base: &Document, main: &Document, branch: &Document) -> (Merged, Merged) {
+        let review = merge(base, main, branch, &BTreeMap::new()).expect("review merges");
+        let picks = |side| review.conflicts.iter().map(|c| (c.id.clone(), side)).collect::<BTreeMap<_, _>>();
+        let main_picked = merge(base, main, branch, &picks(Side::Main)).expect("Main merges");
+        let branch_picked = merge(base, main, branch, &picks(Side::Branch)).expect("branch merges");
+        assert_eq!(review.unresolved, review.conflicts.iter().map(|c| c.id.clone()).collect::<Vec<_>>());
+        assert_eq!(main_picked.document, review.document, "an unresolved conflict shows Main");
+        for picked in [&main_picked, &branch_picked] {
+            assert_eq!(picked.conflicts, review.conflicts, "a pick never uncovers a conflict the review did not list");
+            assert!(picked.unresolved.is_empty(), "{:?}", picked.unresolved);
+            assert_sound(&picked.document);
+        }
+        (review, branch_picked)
+    }
+
+    #[test]
+    fn moving_a_layer_into_a_frame_the_other_side_deleted_is_a_conflict() {
+        let base = board();
+        let moved = edit(&base, vec![to("card", Some("bin"))]);
+        let deleted = edit(&base, vec![delete("bin")]);
+        for (main, branch) in [(&deleted, &moved), (&moved, &deleted)] {
+            let (kept_main, took_branch) = both_ways(&base, main, branch);
+            assert_eq!(kept_main.unresolved, ["node:card:parentId"]);
+            let conflict = &kept_main.conflicts[0];
+            assert_eq!((conflict.scope, conflict.target_id.as_str()), (Scope::Node, "card"));
+            assert_eq!(conflict.base, Some("home".into()));
+            assert_eq!(conflict.main, Some(parent(main, "card").into()));
+            assert_eq!(conflict.draft, Some(parent(branch, "card").into()));
+            // Each pick is that side's design, whole: the card and the frame around it.
+            assert_eq!(kept_main.document.nodes, main.nodes);
+            assert_eq!(took_branch.document.nodes, branch.nodes);
+        }
+    }
+
+    #[test]
+    fn a_group_made_in_a_deleted_frame_gives_back_the_layer_it_wrapped() {
+        let base = board();
+        let wrapped = edit(&base, vec![
+            insert(layer("group", Some("bin"), 3.0)), to("card", Some("group")), insert(words("note", "bin", 4.0)),
+        ]);
+        let deleted = edit(&base, vec![delete("bin")]);
+        for (main, branch) in [(&deleted, &wrapped), (&wrapped, &deleted)] {
+            let (kept_main, took_branch) = both_ways(&base, main, branch);
+            // Only the layer that was there before is in question; the new ones go or stay with `bin`.
+            assert_eq!(kept_main.unresolved, ["node:card:parentId"]);
+            assert_eq!(kept_main.document.nodes, main.nodes);
+            assert_eq!(took_branch.document.nodes, branch.nodes);
+        }
+    }
+
+    #[test]
+    fn changes_that_leave_every_layer_a_place_are_not_conflicts() {
+        let base = board();
+        let grouped = edit(&base, vec![insert(layer("group", Some("spare"), 1.0)), to("card", Some("group"))]);
+        // The other side deletes a frame nobody uses, moves the group's frame, or also deletes
+        // what the card holds.
+        for (ops, gone) in [(vec![delete("bin")], "bin"), (vec![to("spare", Some("bin"))], ""), (vec![delete("label"), delete("bin")], "label")] {
+            let other = edit(&base, ops);
+            for (main, branch) in [(&grouped, &other), (&other, &grouped)] {
+                let (merged, _) = both_ways(&base, main, branch);
+                assert!(merged.conflicts.is_empty(), "{:?}", merged.conflicts);
+                assert_eq!(parent(&merged.document, "card").as_deref(), Some("group"));
+                assert_eq!(parent(&merged.document, "spare"), parent(&other, "spare"));
+                assert!(!merged.document.nodes.contains_key(gone));
+            }
+        }
+    }
+
+    #[test]
+    fn a_layer_survives_when_each_side_deleted_the_frame_the_other_keeps_it_in() {
+        let base = board();
+        let deleted = edit(&base, vec![delete("bin")]);
+        let emptied = edit(&base, vec![to("card", Some("bin")), delete("home")]);
+        for (main, branch) in [(&deleted, &emptied), (&emptied, &deleted)] {
+            let (kept_main, took_branch) = both_ways(&base, main, branch);
+            assert_eq!(kept_main.unresolved, ["node:card:parentId"]);
+            assert_eq!(kept_main.document.nodes, main.nodes);
+            assert_eq!(took_branch.document.nodes, branch.nodes);
+        }
+    }
+
+    #[test]
+    fn picking_a_move_keeps_the_frame_it_moved_into() {
+        let base = board();
+        let main = edit(&base, vec![to("card", Some("spare")), delete("bin")]);
+        let branch = edit(&base, vec![to("card", Some("bin"))]);
+        let (kept_main, took_branch) = both_ways(&base, &main, &branch);
+        assert_eq!(kept_main.unresolved, ["node:card:parentId"]);
+        assert_eq!(kept_main.document.nodes, main.nodes);
+        assert_eq!(took_branch.document.nodes, branch.nodes);
+    }
+
+    #[test]
+    fn opposite_moves_are_one_conflict_and_keep_both_subtrees() {
+        let base = board();
+        let main = edit(&base, vec![to("home", Some("bin"))]);
+        let branch = edit(&base, vec![to("bin", Some("home"))]);
+        let (kept_main, took_branch) = both_ways(&base, &main, &branch);
+        // One choice for the pair: picking each side's own move would close the loop again.
+        assert_eq!(kept_main.unresolved, ["node:bin:parentId"]);
+        let conflict = &kept_main.conflicts[0];
+        assert_eq!(conflict.scope, Scope::Node);
+        assert_eq!(conflict.base, Some(serde_json::json!({ "bin": null, "home": null })));
+        assert_eq!(conflict.main, Some(serde_json::json!({ "bin": null, "home": "bin" })));
+        assert_eq!(conflict.draft, Some(serde_json::json!({ "bin": "home", "home": null })));
+        assert_eq!(kept_main.document.nodes, main.nodes);
+        assert_eq!(took_branch.document.nodes, branch.nodes);
+    }
+
+    #[test]
+    fn a_loop_through_new_groups_and_deleted_frames_still_resolves_to_either_side() {
+        let base = edit(&board(), vec![insert(layer("shelf", Some("home"), 5.0)), insert(layer("box", Some("shelf"), 1.0))]);
+        // Main puts `box` in `spare`, then the emptied `shelf`'s frame in `box`.
+        let main = edit(&base, vec![to("box", Some("spare")), delete("shelf"), to("home", Some("box"))]);
+        // The branch groups `spare` inside `box`, so going back to it needs `shelf` and `home`.
+        let branch = edit(&base, vec![insert(layer("group", Some("box"), 1.0)), to("spare", Some("group"))]);
+        for (main, branch) in [(&main, &branch), (&branch, &main)] {
+            let (kept_main, took_branch) = both_ways(&base, main, branch);
+            assert_eq!(kept_main.unresolved, ["node:box:parentId"]);
+            assert_eq!(parent(&kept_main.document, "box"), parent(main, "box"));
+            assert_eq!(parent(&kept_main.document, "spare"), parent(main, "spare"));
+            assert_eq!(parent(&kept_main.document, "home"), parent(main, "home"));
+            assert_eq!(took_branch.document.nodes.contains_key("shelf"), branch.nodes.contains_key("shelf"));
+            assert_eq!(parent(&took_branch.document, "box"), parent(branch, "box"));
+            assert_eq!(parent(&took_branch.document, "spare"), parent(branch, "spare"));
+            assert_eq!(parent(&took_branch.document, "home"), parent(branch, "home"));
+        }
+    }
+
+    #[test]
+    fn keeping_an_edit_keeps_the_deleted_frame_around_it() {
+        let hidden = LayerState { locked: false, hidden: true };
+        let base = edit(&board(), vec![Operation::LayerSetState { id: "bin".into(), state: hidden }]);
+        let edited = edit(&base, vec![retext("title")]);
+        let deleted = edit(&base, vec![delete("bin")]);
+        for (main, branch) in [(&deleted, &edited), (&edited, &deleted)] {
+            let (kept_main, took_branch) = both_ways(&base, main, branch);
+            assert_eq!(kept_main.unresolved, ["node:title:$"]);
+            for (picked, side) in [(&kept_main.document, main), (&took_branch.document, branch)] {
+                assert_eq!(picked.nodes, side.nodes);
+                assert_eq!(picked.layer_state("bin"), side.layer_state("bin"), "the frame comes back as it was");
+            }
+        }
+    }
+
+    /// The board with a `Button` component, used once in `bin`.
+    fn board_with_a_button() -> Document {
+        edit(&board(), vec![
+            Operation::ComponentDefine {
+                component: Component { id: "c".into(), name: "Button".into(), template_root_ids: vec!["t".into()], stylesheet_id: Some("c-css".into()), description: None, props: Vec::new(), program: None },
+                template: vec![layer("t", None, 1.0), words("go", "t", 1.0)],
+                stylesheet: Some(sheet("c-css")),
+            },
+            Operation::InstanceCreate {
+                id: Some("i".into()), root_id: Some("button".into()), component_id: "c".into(), parent_id: Some("bin".into()),
+                order: 5.0, props: Default::default(), slots: Default::default(),
+            },
+        ])
+    }
+
+    #[test]
+    fn a_frame_that_comes_back_brings_its_instances_and_their_component() {
+        let base = board_with_a_button();
+        let moved = edit(&base, vec![to("card", Some("bin"))]);
+        let deleted = edit(&base, vec![delete("bin"), Operation::ComponentDelete { id: "c".into() }]);
+        for (main, branch) in [(&deleted, &moved), (&moved, &deleted)] {
+            let (kept_main, took_branch) = both_ways(&base, main, branch);
+            assert_eq!(kept_main.unresolved, ["node:card:parentId"]);
+            for (picked, side) in [(&kept_main.document, main), (&took_branch.document, branch)] {
+                assert_eq!(picked.nodes, side.nodes);
+                assert_eq!(picked.instances, side.instances);
+                assert_eq!(picked.components, side.components);
+                assert_eq!(picked.stylesheets, side.stylesheets);
+                assert_eq!(picked.roots, side.roots, "a template never turns into a layer on the canvas");
+            }
+        }
+    }
+
+    #[test]
+    fn keeping_an_instance_record_keeps_its_layers() {
+        let base = board_with_a_button();
+        let base = edit(&base, vec![delete("home"), delete("spare")]);
+        let mut linked = base.clone();
+        // Only the record changes, as linking it to its source does.
+        linked.instances.get_mut("i").expect("instance").props.insert("note".into(), crate::PropValue::Text("kept".into()));
+        let deleted = edit(&base, vec![delete("bin"), Operation::ComponentDelete { id: "c".into() }]);
+        for (main, branch) in [(&deleted, &linked), (&linked, &deleted)] {
+            let (kept_main, took_branch) = both_ways(&base, main, branch);
+            assert_eq!(kept_main.unresolved, ["instance:i:$"]);
+            for (picked, side) in [(&kept_main.document, main), (&took_branch.document, branch)] {
+                assert_eq!((&picked.nodes, &picked.instances, &picked.components), (&side.nodes, &side.instances, &side.components));
+            }
+        }
+    }
+
+    #[test]
+    fn no_mix_of_picks_leaves_half_an_instance() {
+        let base = board_with_a_button();
+        let edited = edit(&base, vec![to("card", Some("bin")), retext("go")]);
+        let frame_gone = edit(&base, vec![delete("bin")]);
+        let both_gone = edit(&frame_gone, vec![Operation::ComponentDelete { id: "c".into() }]);
+        for (deleted, choices) in [(&frame_gone, 1), (&both_gone, 2)] {
+            for (main, branch) in [(deleted, &edited), (&edited, deleted)] {
+                let review = merge(&base, main, branch, &BTreeMap::new()).expect("review merges");
+                assert_eq!(review.conflicts.len(), choices, "{:?}", review.unresolved);
+                for mix in 0..1 << choices {
+                    let picks = review.unresolved.iter().enumerate()
+                        .map(|(i, id)| (id.clone(), if mix >> i & 1 == 1 { Side::Branch } else { Side::Main })).collect();
+                    let doc = merge(&base, main, branch, &picks).expect("picked merges").document;
+                    assert_sound(&doc);
+                    assert_instances_mirror(&doc);
+                    assert_eq!(doc.nodes.contains_key("bin"), doc.instances.contains_key("i"), "{picks:?}");
+                }
+            }
+        }
+    }
+
+    /// A panel rooted at `id`, as instance `{id}-use`.
+    fn panel(id: &str, parent: &str, order: f64) -> Operation {
+        Operation::InstanceCreate {
+            id: Some(format!("{id}-use")), root_id: Some(id.into()), component_id: "p".into(), parent_id: Some(parent.into()),
+            order, props: Default::default(), slots: Default::default(),
+        }
+    }
+
+    /// Makes `targets` the slots of `component`, and nothing else.
+    fn slots(component: &str, targets: &[&str]) -> Operation {
+        let props = targets.iter().map(|slot| PropDef { name: slot.replace('-', ""), kind: PropKind::Slot { target: (*slot).into() } }).collect();
+        Operation::ComponentSetProps { id: component.into(), props }
+    }
+
+    /// A `Panel` component used twice: a card, a bin holding a note, and a tray for each
+    /// instance's own layers. `chip` sits in the first instance's tray.
+    fn board_with_panels() -> Document {
+        edit(&board(), vec![
+            Operation::ComponentDefine {
+                component: Component {
+                    id: "p".into(), name: "Panel".into(), template_root_ids: vec!["t".into()], stylesheet_id: None, description: None,
+                    props: vec![PropDef { name: "tray".into(), kind: PropKind::Slot { target: "tray".into() } }], program: None,
+                },
+                template: vec![
+                    layer("t", None, 1.0), layer("a", Some("t"), 1.0), words("text", "a", 1.0),
+                    layer("b", Some("t"), 2.0), words("note", "b", 1.0), layer("tray", Some("t"), 3.0),
+                ],
+                stylesheet: None,
+            },
+            panel("one", "home", 7.0), panel("two", "spare", 8.0), insert(layer("chip", Some("one-tray"), 1.0)),
+        ])
+    }
+
+    /// `board_with_panels` with an instance of another component in the panel.
+    fn board_with_badges() -> Document {
+        edit(&board_with_panels(), vec![
+            Operation::ComponentDefine {
+                component: Component { id: "q".into(), name: "Badge".into(), template_root_ids: vec!["q-t".into()], stylesheet_id: None, description: None, props: Vec::new(), program: None },
+                template: vec![layer("q-t", None, 1.0), words("word", "q-t", 1.0)], stylesheet: None,
+            },
+            Operation::InstanceCreate {
+                id: Some("nested".into()), root_id: Some("badge".into()), component_id: "q".into(), parent_id: Some("b".into()),
+                order: 3.0, props: Default::default(), slots: Default::default(),
+            },
+        ])
+    }
+
+    /// Every instance is an exact copy of its template, as the engine itself checks on a
+    /// duplicate, and every later edit of the template still reaches all of them.
+    fn check_instances(doc: &Document) -> Result<(), String> {
+        for inst in doc.instances.values().filter(|inst| doc.template_owner(&inst.root_id).is_none()) {
+            let copy = clipboard::Layers::standalone(doc, std::slice::from_ref(&inst.root_id), None)?.plan_copy(doc, None)?;
+            doc.apply(&Transaction::new("Duplicate", copy.operations)).map_err(|e| format!("duplicating `{}`: {e}", inst.id))?;
+        }
+        let roots: BTreeSet<&str> = doc.components.values().flat_map(|c| c.template_root_ids.iter().map(String::as_str)).collect();
+        for id in doc.template_members().iter().filter(|id| !roots.contains(id.as_str())) {
+            let remove = match doc.instance_rooted_at(id) {
+                Some(nested) => Operation::InstanceDelete { id: nested.id.clone() },
+                None if doc.is_bound(id) => continue,
+                None => delete(id),
+            };
+            for op in [to(id, doc.nodes[id].parent_id()), remove] {
+                doc.apply(&Transaction::new("Edit the component", vec![op.clone()])).map_err(|e| format!("{op:?}: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_instances_mirror(doc: &Document) {
+        assert_sound(doc);
+        check_instances(doc).unwrap_or_else(|e| panic!("{e}\n{}", doc.to_json()));
+    }
+
+    /// Every mix of picks, up to seven choices, on top of what `both_ways` checks.
+    fn every_mix(base: &Document, main: &Document, branch: &Document, mut check: impl FnMut(&Merged, &BTreeMap<String, Side>)) -> Merged {
+        let merge = |picks: &BTreeMap<String, Side>| merge(base, main, branch, picks)
+            .unwrap_or_else(|e| panic!("{e}: {picks:?}\nmain {}\nbranch {}", main.to_json(), branch.to_json()));
+        let review = merge(&BTreeMap::new());
+        for mix in 0..1_usize << review.conflicts.len().min(7) {
+            let picks: BTreeMap<_, _> = review.conflicts.iter().enumerate()
+                .map(|(i, c)| (c.id.clone(), if mix >> (i % 7) & 1 == 1 { Side::Branch } else { Side::Main })).collect();
+            let merged = merge(&picks);
+            assert_eq!(merged.conflicts, review.conflicts, "{picks:?}");
+            assert!(merged.unresolved.is_empty(), "{picks:?}");
+            check(&merged, &picks);
+        }
+        review
+    }
+
+    #[test]
+    fn a_template_frame_that_comes_back_comes_back_in_every_instance() {
+        let base = board_with_panels();
+        let moved = edit(&base, vec![to("a", Some("b"))]);
+        // The deleting side also uses the component once more, so that copy never had `b`.
+        let deleted = edit(&base, vec![delete("b"), panel("three", "home", 9.0)]);
+        for (main, branch) in [(&deleted, &moved), (&moved, &deleted)] {
+            let review = every_mix(&base, main, branch, |merged, _| assert_instances_mirror(&merged.document));
+            assert_eq!(review.unresolved, ["node:a:parentId"], "the choice is the component's, not each copy's");
+            let (kept_main, took_branch) = both_ways(&base, main, branch);
+            for (doc, side) in [(&kept_main.document, main), (&took_branch.document, branch)] {
+                assert_eq!(doc.instances["one-use"], side.instances["one-use"]);
+                assert_eq!(parent(doc, "one-a"), parent(side, "one-a"));
+                let note = doc.instances["three-use"].bindings.values().any(|template| template == "note");
+                assert_eq!(note, side.nodes.contains_key("note"), "the new use follows the component too");
+            }
+        }
+    }
+
+    #[test]
+    fn opposite_template_moves_are_one_choice_that_every_instance_follows() {
+        let base = board_with_panels();
+        let main = edit(&base, vec![to("a", Some("b"))]);
+        let branch = edit(&base, vec![to("b", Some("a"))]);
+        let review = every_mix(&base, &main, &branch, |merged, _| assert_instances_mirror(&merged.document));
+        assert_eq!(review.unresolved, ["node:a:parentId"]);
+        let (kept_main, took_branch) = both_ways(&base, &main, &branch);
+        assert_eq!(kept_main.document.nodes, main.nodes);
+        assert_eq!(took_branch.document.nodes, branch.nodes);
+        let reordered = edit(&kept_main.document, vec![Operation::NodeMove { id: "a".into(), parent_id: Some("b".into()), order: 0.5 }]);
+        assert_instances_mirror(&reordered);
+        assert_eq!(parent(&reordered, "one-a").as_deref(), Some("one-b"));
+        assert_eq!(parent(&reordered, "one-b").as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn editing_a_component_never_asks_about_its_copies() {
+        let base = board_with_panels();
+        let edited = edit(&base, vec![retext("text"), to("a", Some("b")), insert(words("extra", "a", 3.0))]);
+        let deleted = edit(&base, vec![Operation::InstanceDelete { id: "one-use".into() }]);
+        for (main, branch) in [(&edited, &deleted), (&deleted, &edited)] {
+            let review = every_mix(&base, main, branch, |merged, _| assert_instances_mirror(&merged.document));
+            assert!(review.conflicts.is_empty(), "{:?}", review.unresolved);
+            assert!(!review.document.nodes.contains_key("one") && review.document.instances.contains_key("two-use"));
+        }
+        // A layer added to the component reaches an instance the other side added meanwhile.
+        let used = edit(&base, vec![panel("three", "home", 9.0)]);
+        for (main, branch) in [(&edited, &used), (&used, &edited)] {
+            let (merged, _) = both_ways(&base, main, branch);
+            assert!(merged.conflicts.is_empty(), "{:?}", merged.unresolved);
+            assert_instances_mirror(&merged.document);
+        }
+    }
+
+    #[test]
+    fn an_override_on_a_deleted_template_layer_is_a_conflict() {
+        let base = board_with_panels();
+        let overridden = |doc: &Document, text: &str| edit(doc, vec![Operation::InstanceSetOverride {
+            instance_id: "one-use".into(), id: "one-note".into(), value: crate::Override::Text { text: text.into() },
+        }]);
+        // Whether the override is new or changed, deleting the layer under it would lose it.
+        for base in [base.clone(), overridden(&base, "First")] {
+            let changed = overridden(&base, "Mine");
+            let deleted = edit(&base, vec![delete("b")]);
+            for (main, branch) in [(&changed, &deleted), (&deleted, &changed)] {
+                let review = every_mix(&base, main, branch, |merged, _| assert_instances_mirror(&merged.document));
+                assert_eq!(review.unresolved, ["instance:one-use:overrides.one-note"]);
+                let (kept_main, took_branch) = both_ways(&base, main, branch);
+                for (doc, side) in [(&kept_main.document, main), (&took_branch.document, branch)] {
+                    assert_eq!(doc.nodes, side.nodes);
+                    assert_eq!(doc.instances["one-use"].bindings, side.instances["one-use"].bindings);
+                    assert_eq!(doc.node_html("one").contains("Mine"), *side == changed);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_layer_kept_in_a_slot_keeps_the_slot() {
+        let base = board_with_panels();
+        let moved = edit(&base, vec![to("card", Some("two-tray"))]);
+        let nested = edit(&base, vec![insert(layer("inner", Some("b"), 5.0)), to("tray", Some("inner")), to("card", Some("two-tray"))]);
+        let recoloured = edit(&base, vec![Operation::NodePatch {
+            id: "chip".into(), patch: NodePatch::Element { tag: Some("i".into()), attributes: Default::default(), styles: Default::default() },
+        }]);
+        for (kept, choice) in [(&moved, "node:card:parentId"), (&nested, "node:card:parentId"), (&recoloured, "node:chip:$")] {
+            let unused = ["one-use", "two-use"].map(|id| Operation::InstanceDelete { id: id.into() }).to_vec();
+            for gone in [vec![delete("tray")], unused, vec![delete("b"), delete("tray")]] {
+                let deleted = edit(&base, gone);
+                for (main, branch) in [(kept, &deleted), (&deleted, kept)] {
+                    let review = every_mix(&base, main, branch, |merged, picks| {
+                        assert_instances_mirror(&merged.document);
+                        let keeper = if std::ptr::eq(main, kept) { Side::Main } else { Side::Branch };
+                        let id = choice.split(':').nth(1).expect("target");
+                        if picks[choice] == keeper { assert_eq!(parent(&merged.document, id), parent(kept, id)); }
+                    });
+                    assert!(review.unresolved.iter().any(|id| id == choice), "{:?}", review.unresolved);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn copies_come_back_with_what_the_instance_put_in_them() {
+        let text = |id: &str, text: &str| Operation::InstanceSetOverride {
+            instance_id: "one-use".into(), id: id.into(), value: crate::Override::Text { text: text.into() },
+        };
+        let base = edit(&board_with_panels(), vec![to("tray", Some("b")), text("one-note", "First")]);
+        // With the template frame they are in: the note's own text, and the chip in the tray.
+        let moved = edit(&base, vec![to("a", Some("b"))]);
+        // With the whole instance.
+        let edited = edit(&base, vec![text("one-text", "Mine")]);
+        for (kept, gone, choice) in [
+            (&moved, delete("b"), "node:a:parentId"),
+            (&edited, Operation::InstanceDelete { id: "one-use".into() }, "instance:one-use:$"),
+        ] {
+            let deleted = edit(&base, vec![gone]);
+            for (main, branch) in [(kept, &deleted), (&deleted, kept)] {
+                let (kept_main, took_branch) = both_ways(&base, main, branch);
+                assert_eq!(kept_main.unresolved, [choice]);
+                let doc = if main == kept { &kept_main.document } else { &took_branch.document };
+                assert_eq!((&doc.nodes, &doc.instances), (&kept.nodes, &kept.instances));
+            }
+        }
+    }
+
+    #[test]
+    fn an_instance_that_comes_back_follows_the_component_as_it_is_now() {
+        let base = board_with_panels();
+        let edited = edit(&base, vec![Operation::InstanceSetOverride {
+            instance_id: "one-use".into(), id: "one-text".into(), value: crate::Override::Text { text: "Mine".into() },
+        }]);
+        let deleted = edit(&base, vec![Operation::InstanceDelete { id: "one-use".into() }, delete("b")]);
+        for (main, branch) in [(&edited, &deleted), (&deleted, &edited)] {
+            let review = every_mix(&base, main, branch, |merged, _| assert_instances_mirror(&merged.document));
+            assert_eq!(review.unresolved, ["instance:one-use:$"]);
+            let (kept_main, took_branch) = both_ways(&base, main, branch);
+            for doc in [&kept_main.document, &took_branch.document] {
+                assert!(!doc.nodes.contains_key("b"), "nobody asked for `b` back");
+            }
+        }
+    }
+
+    #[test]
+    fn an_override_in_a_new_instance_is_a_choice_when_its_layer_is_deleted() {
+        let base = board_with_panels();
+        let used = |parent: &str| vec![
+            panel("three", parent, 9.0),
+            Operation::InstanceSetOverride { instance_id: "three-use".into(), id: "three-note".into(), value: crate::Override::Text { text: "Mine".into() } },
+        ];
+        let overridden = edit(&base, used("home"));
+        let deleted = edit(&base, vec![delete("b")]);
+        for (main, branch) in [(&deleted, &overridden), (&overridden, &deleted)] {
+            let review = every_mix(&base, main, branch, |merged, _| assert_instances_mirror(&merged.document));
+            assert_eq!(review.unresolved, ["instance:three-use:overrides.three-note"]);
+            let (kept_main, took_branch) = both_ways(&base, main, branch);
+            for (doc, side) in [(&kept_main.document, main), (&took_branch.document, branch)] {
+                assert_eq!(doc.nodes.contains_key("note"), *side == overridden, "the override needs its template layer");
+                assert_eq!(doc.node_html("three").contains("Mine"), *side == overridden);
+                assert_eq!(parent(doc, "three").as_deref(), Some("home"), "the instance itself stays either way");
+            }
+        }
+        // An instance added inside a frame the other side deleted follows it out, overrides and all.
+        let base = edit(&base, vec![insert(layer("shelf", None, 9.0))]);
+        let (overridden, deleted) = (edit(&base, used("shelf")), edit(&base, vec![delete("shelf"), delete("b")]));
+        for (main, branch) in [(&deleted, &overridden), (&overridden, &deleted)] {
+            let (merged, _) = both_ways(&base, main, branch);
+            assert!(merged.conflicts.is_empty(), "{:?}", merged.unresolved);
+            assert_eq!((&merged.document.nodes, &merged.document.instances), (&deleted.nodes, &deleted.instances));
+        }
+    }
+
+    #[test]
+    fn edits_to_a_nested_instance_are_a_choice_when_its_place_in_the_template_is_deleted() {
+        let base = board_with_badges();
+        let used = edit(&base, vec![panel("three", "home", 9.0)]);
+        let inner = used.instance_rooted_at("three-badge").expect("nested instance").id.clone();
+        let overridden = edit(&used, vec![Operation::InstanceSetOverride {
+            instance_id: inner.clone(), id: "three-badge-word".into(), value: crate::Override::Text { text: "Mine".into() },
+        }]);
+        let deleted = edit(&base, vec![Operation::InstanceDelete { id: "nested".into() }, Operation::ComponentDelete { id: "q".into() }]);
+        for (main, branch) in [(&deleted, &overridden), (&overridden, &deleted)] {
+            let review = every_mix(&base, main, branch, |merged, _| assert_instances_mirror(&merged.document));
+            assert_eq!(review.unresolved, [format!("instance:{inner}:$")]);
+            let (kept_main, took_branch) = both_ways(&base, main, branch);
+            for (doc, side) in [(&kept_main.document, main), (&took_branch.document, branch)] {
+                assert_eq!(doc.node_html("three").contains("Mine"), *side == overridden);
+                assert_eq!(doc.components.contains_key("q"), *side == overridden);
+            }
+        }
+        // Keeping the edits to one of two brings the place in the template back, so both are there.
+        let root = base.bound_clone("one-use", "badge").expect("copy");
+        let other = base.instance_rooted_at(&root).expect("nested instance").id.clone();
+        let both = edit(&overridden, vec![Operation::InstanceSetOverride {
+            instance_id: other.clone(), id: format!("{root}-word"), value: crate::Override::Text { text: "Mine too".into() },
+        }]);
+        for (main, branch) in [(&deleted, &both), (&both, &deleted)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                let kept = picks.values().any(|side| [main, branch][usize::from(*side == Side::Branch)] == &both);
+                assert_eq!([&inner, &other].map(|id| doc.instances.contains_key(id)), [kept; 2]);
+            });
+            let listed: std::collections::BTreeSet<String> = review.unresolved.into_iter().collect();
+            assert_eq!(listed, [&inner, &other].map(|id| format!("instance:{id}:$")).into());
+        }
+        for (main, branch) in [(&deleted, &used), (&used, &deleted)] {
+            let (merged, _) = both_ways(&base, main, branch);
+            assert!(merged.conflicts.is_empty(), "a nested instance nobody touched just goes: {:?}", merged.unresolved);
+            assert_instances_mirror(&merged.document);
+        }
+    }
+
+    #[test]
+    fn competing_slots_reuse_the_copies_the_instances_have() {
+        let text = |id: &str, text: &str| Operation::NodePatch { id: id.into(), patch: NodePatch::Text { text: text.into() } };
+        let base = edit(&board_with_panels(), vec![Operation::InstanceSetOverride {
+            instance_id: "two-use".into(), id: "two-note".into(), value: crate::Override::Text { text: "First".into() },
+        }]);
+        let a = edit(&base, vec![slots("p", &["tray", "a"])]);
+        let b = edit(&base, vec![slots("p", &["tray", "b"])]);
+        for (main, branch) in [(&a, &b), (&b, &a)] {
+            let review = every_mix(&base, main, branch, |merged, _| assert_instances_mirror(&merged.document));
+            assert_eq!(review.unresolved, ["component:p:props"]);
+            let (kept_main, took_branch) = both_ways(&base, main, branch);
+            for (doc, side) in [(&kept_main.document, main), (&took_branch.document, branch)] {
+                assert_eq!((&doc.nodes, &doc.instances), (&side.nodes, &side.instances));
+            }
+        }
+        // An override that says what the template says still does once the template changes.
+        let pinned = edit(&base, vec![Operation::InstanceSetOverride {
+            instance_id: "one-use".into(), id: "one-note".into(), value: crate::Override::Text { text: "note".into() },
+        }]);
+        let retold = edit(&pinned, vec![text("note", "Told"), slots("p", &["tray", "a"])]);
+        let freed = edit(&pinned, vec![slots("p", &["tray", "b"])]);
+        for (main, branch) in [(&retold, &freed), (&freed, &retold)] {
+            let (kept_main, took_branch) = both_ways(&pinned, main, branch);
+            let doc = if *main == retold { &kept_main.document } else { &took_branch.document };
+            assert_eq!((&doc.nodes, &doc.instances), (&retold.nodes, &retold.instances));
+        }
+        // What the branch did with the note while it was the instance's own is not lost when the
+        // pick makes it a copy again: a new text is an override, and one it took elsewhere stays there.
+        let edits = [
+            (vec![slots("p", &["tray", "b"]), text("one-note", "Mine")], "Mine", 1),
+            (vec![slots("p", &["tray", "b"]), to("one-note", Some("one-tray")), text("one-note", "Mine")], "Mine", 1),
+            (vec![slots("p", &["tray", "b"]), to("one-note", Some("card")), text("one-note", "Mine")], "note", 2),
+            (vec![slots("p", &["tray", "b"]), delete("one-note"), delete("two-note")], "note", 1),
+        ];
+        for (ops, shown, notes) in edits {
+            let branch = edit(&base, ops);
+            let review = every_mix(&base, &a, &branch, |merged, picks| {
+                assert_instances_mirror(&merged.document);
+                if picks["component:p:props"] == Side::Branch { assert_eq!(merged.document.nodes, branch.nodes); }
+            });
+            assert_eq!(review.unresolved, ["component:p:props"]);
+            let doc = &review.document;
+            let copies: Vec<&String> = doc.instances["one-use"].bindings.iter().filter(|(_, template)| *template == "note").map(|(live, _)| live).collect();
+            assert_eq!(copies.len(), 1, "one copy of the note: {copies:?}");
+            assert_eq!(parent(doc, copies[0]).as_deref(), Some("one-b"));
+            assert!(matches!(&doc.nodes[copies[0].as_str()], Node::Text(t) if t.text == shown), "{:?}", doc.nodes[copies[0].as_str()]);
+            let texts = |doc: &Document| doc.nodes.values().filter(|node| matches!(node, Node::Text(t) if t.text == "Mine" || t.text == "note")).count();
+            assert_eq!(texts(doc), notes + 1, "no copy beside the template's own and what the branch made of it");
+            assert_eq!(doc.instances["two-use"], a.instances["two-use"], "the other instance never changed");
+        }
+    }
+
+    #[test]
+    fn a_template_edit_in_a_new_slot_is_one_choice_for_every_instance() {
+        let text = |text: &str| Operation::NodePatch { id: "note".into(), patch: NodePatch::Text { text: text.into() } };
+        let base = board_with_panels();
+        let branch = edit(&base, vec![text("Theirs"), slots("p", &["tray", "b"])]);
+        let plain = edit(&base, vec![text("Ours")]);
+        let slotted = edit(&base, vec![text("Ours"), slots("p", &["tray", "a"])]);
+        for (main, listed) in [(&plain, vec!["node:note:text"]), (&slotted, vec!["component:p:props", "node:note:text"])] {
+            for (main, branch) in [(main, &branch), (&branch, main)] {
+                let review = every_mix(&base, main, branch, |merged, picks| {
+                    let doc = &merged.document;
+                    assert_instances_mirror(doc);
+                    let picked = [main, branch][usize::from(picks["node:note:text"] == Side::Branch)];
+                    for id in ["note", "one-note", "two-note"] { assert_eq!(doc.nodes[id], picked.nodes[id], "{picks:?}"); }
+                });
+                let mut unresolved = review.unresolved;
+                unresolved.sort();
+                assert_eq!(unresolved, listed);
+            }
+        }
+    }
+
+    #[test]
+    fn a_layer_an_instance_had_as_a_copy_is_not_copied_in_again() {
+        let mine = || Operation::NodePatch { id: "one-note".into(), patch: NodePatch::Text { text: "Mine".into() } };
+        let one_note = |doc: &Document| {
+            assert_instances_mirror(doc);
+            let copies: Vec<&String> = doc.instances["one-use"].bindings.iter().filter(|(_, template)| *template == "note").map(|(live, _)| live).collect();
+            assert_eq!(copies, ["one-note"]);
+            assert_eq!(doc.node_html("one-b").matches("</").count(), 1, "nothing beside it: {}", doc.node_html("one-b"));
+            assert!(doc.node_html("one-b").contains("Mine"));
+        };
+        // One side deleted the whole instance, and the pick keeps it with that side's slots.
+        let base = board_with_panels();
+        let deleted = edit(&base, vec![slots("p", &["tray", "a"]), Operation::InstanceDelete { id: "one-use".into() }]);
+        let edited = edit(&base, vec![slots("p", &["tray", "b"]), mine()]);
+        for (main, branch) in [(&deleted, &edited), (&edited, &deleted)] {
+            let mut kept = 0;
+            every_mix(&base, main, branch, |merged, _| {
+                let doc = &merged.document;
+                if doc.nodes.contains_key("one") && doc.components["p"].slot_targets().any(|slot| slot == "a") {
+                    one_note(doc);
+                    kept += 1;
+                }
+            });
+            assert!(kept > 0, "a mix keeps the instance with the other side's slots");
+        }
+        // An override that says what the template says comes back as well.
+        let text = |id: &str, text: &str| Operation::InstanceSetOverride { instance_id: "one-use".into(), id: id.into(), value: crate::Override::Text { text: text.into() } };
+        let pinned = edit(&base, vec![text("one-note", "note")]);
+        let deleted = edit(&pinned, vec![slots("p", &["tray", "a"]), Operation::InstanceDelete { id: "one-use".into() }]);
+        let edited = edit(&pinned, vec![slots("p", &["tray", "b"]), text("one-text", "Mine")]);
+        let mut kept = 0;
+        every_mix(&pinned, &deleted, &edited, |merged, _| {
+            let doc = &merged.document;
+            if let Some(inst) = doc.instances.get("one-use").filter(|_| doc.components["p"].slot_targets().any(|slot| slot == "a")) {
+                assert_eq!(inst.overrides["one-note"], pinned.instances["one-use"].overrides["one-note"]);
+                kept += 1;
+            }
+        });
+        assert!(kept > 0);
+        // One side took a slot back that was there before the branch.
+        let slotted = board_with_panels().apply(&Transaction::new("Slot", vec![slots("p", &["tray", "b"])])).expect("slot");
+        let undone = slotted.document.apply(&slotted.inverse).expect("undo").document;
+        let edited = edit(&slotted.document, vec![mine()]);
+        for (main, branch) in [(&undone, &edited), (&edited, &undone)] {
+            let (merged, _) = both_ways(&slotted.document, main, branch);
+            assert!(merged.conflicts.is_empty(), "{:?}", merged.unresolved);
+            one_note(&merged.document);
+        }
+    }
+
+    #[test]
+    fn a_detached_instance_that_comes_back_has_its_nested_instances() {
+        let base = board_with_badges();
+        let detached = detach(&base, "one-use");
+        let overridden = edit(&base, vec![Operation::InstanceSetOverride {
+            instance_id: "one-use".into(), id: "one-note".into(), value: crate::Override::Text { text: "Mine".into() },
+        }]);
+        for (main, branch) in [(&detached, &overridden), (&overridden, &detached)] {
+            let (kept_main, took_branch) = both_ways(&base, main, branch);
+            for (doc, side) in [(&kept_main.document, main), (&took_branch.document, branch)] {
+                assert_instances_mirror(doc);
+                assert_eq!(doc.instances, side.instances);
+            }
+        }
+    }
+
+    #[test]
+    fn instances_follow_a_nested_instance_that_became_a_plain_layer() {
+        let base = board_with_badges();
+        let use_panel = || panel("three", "home", 9.0);
+        let mine = |doc: &Document, badge: &str| Operation::InstanceSetOverride {
+            instance_id: doc.instance_rooted_at(badge).expect("nested instance").id.clone(), id: format!("{badge}-word"), value: crate::Override::Text { text: "Mine".into() },
+        };
+        let replace = || vec![Operation::InstanceDelete { id: "nested".into() }, insert(layer("badge", Some("b"), 3.0))];
+        // A slot lets a side take the instance in it apart, which only touches the template.
+        let slotted = edit(&edit(&base, vec![slots("p", &["tray", "b"])]), replace());
+        let used = edit(&base, vec![slots("p", &["tray", "a"]), use_panel()]);
+        let old = base.bound_clone("one-use", "badge").expect("copy");
+        for (side, edited) in [(&edit(&base, replace()), "three-badge"), (&slotted, "three-badge"), (&slotted, old.as_str())] {
+            let overridden = edit(&used, vec![mine(&used, edited)]);
+            let choice = format!("instance:{}:$", overridden.instance_rooted_at(edited).expect("nested instance").id);
+            for (plain, nested) in [(side, &used), (side, &overridden)] {
+                for (main, branch) in [(plain, nested), (nested, plain)] {
+                    let review = every_mix(&base, main, branch, |merged, picks| {
+                        let doc = &merged.document;
+                        assert_instances_mirror(doc);
+                        let keeper = if std::ptr::eq(main, nested) { Side::Main } else { Side::Branch };
+                        if picks.get(&choice) == Some(&keeper) { assert!(doc.node_html(edited).contains("Mine"), "{picks:?}"); }
+                    });
+                    assert_eq!(review.unresolved.contains(&choice), std::ptr::eq(nested, &overridden), "{:?}", review.unresolved);
+                }
+            }
+        }
+        // Without another slot to pick, the instances own what is in theirs, and nothing is a choice.
+        let used = edit(&base, vec![use_panel()]);
+        let overridden = edit(&used, vec![mine(&used, "three-badge")]);
+        for (main, branch) in [(&slotted, &overridden), (&overridden, &slotted)] {
+            let (merged, _) = both_ways(&base, main, branch);
+            assert!(merged.conflicts.is_empty(), "{:?}", merged.unresolved);
+            assert!(merged.document.node_html("three-badge").contains("Mine"));
+            assert!(merged.document.instance_rooted_at("three-badge").is_some());
+        }
+    }
+
+    #[test]
+    fn an_instance_kept_with_an_override_brings_back_the_new_layer_it_is_on() {
+        let base = board_with_panels();
+        let added = edit(&base, vec![insert(words("new", "a", 5.0))]);
+        let copy = added.bound_clone("one-use", "new").expect("copy");
+        let added = edit(&added, vec![Operation::InstanceSetOverride { instance_id: "one-use".into(), id: copy, value: crate::Override::Text { text: "Mine".into() } }]);
+        let deleted = edit(&base, vec![Operation::InstanceDelete { id: "one-use".into() }, delete("a")]);
+        for (main, branch) in [(&deleted, &added), (&added, &deleted)] {
+            let review = every_mix(&base, main, branch, |merged, _| assert_instances_mirror(&merged.document));
+            assert_eq!(review.unresolved, ["instance:one-use:$"]);
+            let (kept_main, took_branch) = both_ways(&base, main, branch);
+            for (doc, side) in [(&kept_main.document, main), (&took_branch.document, branch)] {
+                assert_eq!(doc.nodes, side.nodes);
+            }
+        }
+    }
+
+    #[test]
+    fn an_edited_nested_instance_brings_back_its_place_in_the_template() {
+        let base = board_with_badges();
+        let root = base.bound_clone("one-use", "badge").expect("copy");
+        let nested = base.instance_rooted_at(&root).expect("nested instance").id.clone();
+        // The branch takes the template's own instance apart, which its new slot lets it do, and
+        // edits the one it has in `one`. Main deletes `one`.
+        let branch = edit(&edit(&base, vec![slots("p", &["tray", "b"])]), vec![
+            Operation::InstanceSetOverride { instance_id: nested.clone(), id: format!("{root}-word"), value: crate::Override::Text { text: "Mine".into() } },
+            Operation::InstanceDelete { id: "nested".into() }, insert(layer("badge", Some("b"), 3.0)),
+        ]);
+        let main = edit(&base, vec![slots("p", &["tray", "a"]), Operation::InstanceDelete { id: "one-use".into() }]);
+        for (main, branch, ours) in [(&main, &branch, Side::Main), (&branch, &main, Side::Branch)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                let kept = picks[&format!("instance:{nested}:$")] != ours;
+                assert_eq!(doc.nodes.contains_key(&root) && doc.node_html(&root).contains("Mine"), kept, "{picks:?}");
+                assert_eq!(doc.instances.contains_key("nested"), kept && picks["component:p:props"] == ours, "{picks:?}");
+            });
+            assert_eq!(review.unresolved.len(), 2, "{:?}", review.unresolved);
+        }
+        // Not where the instances own what is there, also when the component itself comes back for it.
+        let main = edit(&base, vec![
+            Operation::InstanceDelete { id: "one-use".into() }, Operation::InstanceDelete { id: "two-use".into() }, Operation::ComponentDelete { id: "p".into() },
+        ]);
+        for (main, branch) in [(&main, &branch), (&branch, &main)] {
+            let mut kept = 0;
+            every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                assert!(!doc.instances.contains_key("nested"), "{picks:?}");
+                kept += usize::from(doc.nodes.contains_key(&root));
+            });
+            assert!(kept > 0);
+        }
+        // Not one that was taken out of its instance: that has no place there.
+        let main = edit(&base, vec![slots("p", &["tray", "a"])]);
+        let branch = edit(&branch, vec![to(&root, Some("card"))]);
+        for (main, branch) in [(&main, &branch), (&branch, &main)] {
+            let review = every_mix(&base, main, branch, |merged, _| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                assert_eq!(parent(doc, &root).as_deref(), Some("card"));
+                assert!(doc.node_html(&root).contains("Mine"));
+                assert!(!doc.instances.contains_key("nested"));
+            });
+            assert_eq!(review.unresolved, ["component:p:props"]);
+        }
+    }
+
+    #[test]
+    fn a_nested_instance_taken_apart_with_its_template_is_no_copy() {
+        let base = board_with_badges();
+        let root = base.bound_clone("one-use", "badge").expect("copy");
+        let nested = base.instance_rooted_at(&root).expect("nested instance").id.clone();
+        let ink = |value: &str| crate::Override::CustomProperties { properties: [("--ink".to_owned(), Some(value.to_owned()))].into() };
+        let main = edit(&base, vec![slots("p", &["tray", "b"])]);
+        let main = detach(&detach(&main, &nested), "nested");
+        let main = edit(&main, vec![Operation::NodePatch { id: "badge".into(), patch: NodePatch::Element {
+            tag: None, attributes: Default::default(), styles: [("--ink".to_owned(), Some("m".to_owned()))].into(),
+        } }]);
+        let branch = edit(&base, vec![slots("p", &["tray", "a"]), Operation::InstanceSetOverride { instance_id: nested.clone(), id: root.clone(), value: ink("n") }]);
+        for (main, branch, theirs) in [(&main, &branch, Side::Branch), (&branch, &main, Side::Main)] {
+            every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_sound(doc);
+                if picks[&format!("instance:{nested}:$")] == theirs && picks["component:p:props"] == theirs {
+                    assert_instances_mirror(doc);
+                    assert_eq!(doc.bound_clone("one-use", "badge").as_ref(), Some(&root));
+                    assert!(doc.node_html(&root).contains("--ink"), "{}", doc.node_html(&root));
+                }
+            });
+        }
+        // What was in it is the instance's own then, and stays with what was done to it.
+        let edited = edit(&main, vec![Operation::NodePatch { id: format!("{root}-word"), patch: NodePatch::Text { text: "Mine".into() } }]);
+        for other in [edit(&base, vec![slots("p", &["tray", "a"])]), edit(&base, vec![slots("p", &["tray", "badge"])])] {
+            for (main, branch) in [(&edited, &other), (&other, &edited)] {
+                every_mix(&base, main, branch, |merged, picks| {
+                    assert_sound(&merged.document);
+                    assert!(merged.document.node_html(&root).contains("Mine"), "{picks:?}");
+                });
+            }
+        }
+        // Taking only the instance's own apart leaves the instance those layers, whatever is picked.
+        let own = edit(&base, vec![slots("p", &["tray", "b"])]);
+        let own = edit(&detach(&own, &nested), vec![Operation::NodePatch { id: format!("{root}-word"), patch: NodePatch::Text { text: "Mine".into() } }]);
+        let other = edit(&base, vec![slots("p", &["tray", "a"])]);
+        for (main, branch) in [(&own, &other), (&other, &own)] {
+            every_mix(&base, main, branch, |merged, _| {
+                assert_sound(&merged.document);
+                assert!(merged.document.node_html(&root).contains("Mine"));
+            });
+        }
+    }
+
+    #[test]
+    fn a_nested_instance_kept_for_its_settings_brings_back_its_place_in_the_template() {
+        let size = PropDef { name: "size".into(), kind: PropKind::Variant { options: vec!["s".into(), "l".into()], default: "s".into() } };
+        let base = edit(&board_with_badges(), vec![Operation::ComponentSetProps { id: "q".into(), props: vec![size] }]);
+        let used = edit(&base, vec![panel("three", "home", 9.0)]);
+        let nested = used.instance_rooted_at("three-badge").expect("nested instance").id.clone();
+        let set = edit(&used, vec![Operation::InstanceSetProps { instance_id: nested.clone(), props: [("size".to_owned(), Some(crate::components::PropValue::Text("l".into())))].into() }]);
+        let deleted = edit(&base, vec![Operation::InstanceDelete { id: "nested".into() }]);
+        for (main, branch) in [(&deleted, &set), (&set, &deleted)] {
+            let review = every_mix(&base, main, branch, |merged, _| assert_instances_mirror(&merged.document));
+            assert_eq!(review.unresolved, [format!("instance:{nested}:$")]);
+            let (kept_main, took_branch) = both_ways(&base, main, branch);
+            for (doc, side) in [(&kept_main.document, main), (&took_branch.document, branch)] {
+                assert_eq!(doc.nodes.contains_key("three-badge"), *side == set);
+                assert_eq!(doc.nodes.contains_key("badge"), *side == set);
+            }
+        }
+    }
+
+    #[test]
+    fn a_nested_instance_deleted_from_a_slot_stays_deleted() {
+        let base = board_with_badges();
+        let root = base.bound_clone("one-use", "badge").expect("copy");
+        let nested = base.instance_rooted_at(&root).expect("nested instance").id.clone();
+        let deleted = edit(&edit(&base, vec![slots("p", &["b"])]), vec![Operation::InstanceDelete { id: nested }]);
+        let edited = edit(&base, vec![retext("label")]);
+        for (main, branch) in [(&deleted, &edited), (&edited, &deleted)] {
+            let (merged, _) = both_ways(&base, main, branch);
+            assert!(merged.conflicts.is_empty(), "{:?}", merged.unresolved);
+            assert_eq!((&merged.document.nodes, &merged.document.instances), (&edit(&deleted, vec![retext("label")]).nodes, &deleted.instances));
+        }
+    }
+
+    #[test]
+    fn what_a_side_made_of_a_copy_in_its_slot_survives_the_other_sides_slots() {
+        let some = |key: &str, value: Option<&str>| std::collections::BTreeMap::from([(key.to_owned(), value.map(str::to_owned))]);
+        let titled = |title: &str| Operation::InstanceSetOverride {
+            instance_id: "one-use".into(), id: "one-a".into(), value: crate::Override::Attributes { attributes: some("title", Some(title)), properties: Default::default() },
+        };
+        // Another tag is nothing an override can say, so the layer stays the instance's own.
+        let base = board_with_panels();
+        let main = edit(&base, vec![slots("p", &["tray", "b"])]);
+        let section = NodePatch::Element { tag: Some("section".into()), attributes: Default::default(), styles: Default::default() };
+        let branch = edit(&base, vec![slots("p", &["t"]), Operation::NodePatch { id: "one-a".into(), patch: section }]);
+        for (main, branch) in [(&main, &branch), (&branch, &main)] {
+            every_mix(&base, main, branch, |merged, _| {
+                assert_sound(&merged.document);
+                assert_eq!(merged.document.element("one-a").map(|e| e.tag.as_str()), Some("section"));
+            });
+        }
+        // Taking an attribute off leaves an attribute override, so the other side's value can be picked.
+        let base = edit(&base, vec![titled("First")]);
+        let main = edit(&base, vec![slots("p", &["tray", "b"]), titled("Second")]);
+        let bare = NodePatch::Element { tag: None, attributes: some("title", None), styles: some("--ink", Some("n")) };
+        let branch = edit(&base, vec![slots("p", &["t"]), Operation::NodePatch { id: "one-a".into(), patch: bare }]);
+        for (main, branch, ours) in [(&main, &branch, Side::Main), (&branch, &main, Side::Branch)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let e = merged.document.element("one-a").expect("layer");
+                assert_eq!(e.styles.get("--ink").map(String::as_str), Some("n"), "{picks:?}");
+                let second = picks["instance:one-use:overrides.one-a.attributes.title"] == ours;
+                assert_eq!(e.attributes.get("title").map(String::as_str), second.then_some("Second"), "{picks:?}");
+            });
+            assert_eq!(review.unresolved.len(), 2, "{:?}", review.unresolved);
+        }
+    }
+
+    #[test]
+    fn a_nested_instance_both_sides_removed_comes_back_where_a_kept_one_needs_it() {
+        let base = board_with_badges();
+        let root = base.bound_clone("one-use", "badge").expect("copy");
+        let nested = base.instance_rooted_at(&root).expect("nested instance").id.clone();
+        let text = |id: &str, live: String, text: &str| Operation::InstanceSetOverride { instance_id: id.into(), id: live, value: crate::Override::Text { text: text.into() } };
+        let base = edit(&base, vec![text(&nested, format!("{root}-word"), "First")]);
+        let ink = crate::Override::CustomProperties { properties: [("--ink".to_owned(), Some("m".to_owned()))].into() };
+        let styled = edit(&base, vec![Operation::InstanceSetOverride { instance_id: "nested".into(), id: "badge".into(), value: ink }]);
+        let detached = detach(&detach(&styled, "one-use"), &nested);
+        let deleted = edit(&base, vec![Operation::InstanceDelete { id: "nested".into() }, text("one-use", "one-text".into(), "Mine")]);
+        for (main, branch, theirs) in [(&detached, &deleted, Side::Branch), (&deleted, &detached, Side::Main)] {
+            every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_sound(doc);
+                if picks["instance:one-use:$"] == theirs && picks["instance:nested:$"] != theirs {
+                    assert_instances_mirror(doc);
+                    assert_eq!(doc.instance_rooted_at(&root).map(|inst| &inst.id), Some(&nested));
+                    assert!(doc.node_html(&root).contains("First"), "with what was set on it before: {}", doc.node_html(&root));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_kept_instance_leaves_what_nobody_changed_to_the_other_side() {
+        let text = |id: &str, text: &str| Operation::InstanceSetOverride { instance_id: "one-use".into(), id: id.into(), value: crate::Override::Text { text: text.into() } };
+        let base = edit(&board_with_panels(), vec![text("one-note", "First")]);
+        let edited = edit(&base, vec![text("one-text", "Mine")]);
+        let deleted = edit(&base, vec![Operation::InstanceDelete { id: "one-use".into() }, delete("b")]);
+        for (main, branch) in [(&deleted, &edited), (&edited, &deleted)] {
+            let (kept_main, took_branch) = both_ways(&base, main, branch);
+            let doc = if *main == edited { &kept_main.document } else { &took_branch.document };
+            assert_instances_mirror(doc);
+            assert!(doc.node_html("one").contains("Mine"));
+            assert!(!doc.nodes.contains_key("b"), "the override on the note is no edit, so the deletion of its frame stands");
+        }
+    }
+
+    #[test]
+    fn a_parent_choice_cannot_hide_a_nested_instance_replacement_conflict() {
+        let base = board_with_badges();
+        let replaced = edit(&edit(&base, vec![to("badge", Some("a")), slots("p", &["tray", "a"])]), vec![
+            Operation::InstanceDelete { id: "nested".into() }, insert(layer("badge", Some("a"), 3.0)),
+        ]);
+        let used = edit(&base, vec![to("badge", Some("t")), panel("three", "home", 9.0)]);
+        let nested = used.instance_rooted_at("three-badge").expect("nested instance").id.clone();
+        let mine = crate::Override::Text { text: "Mine".into() };
+        let used = edit(&used, vec![Operation::InstanceSetOverride { instance_id: nested.clone(), id: "three-badge-word".into(), value: mine }]);
+        let choice = format!("instance:{nested}:$");
+        for (main, branch, theirs) in [(&replaced, &used, Side::Branch), (&used, &replaced, Side::Main)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                if picks[&choice] == theirs { assert!(doc.node_html("three-badge").contains("Mine"), "{picks:?}"); }
+                let frame = if picks["node:badge:parentId"] == theirs { "t" } else { "a" };
+                assert_eq!(parent(doc, "badge").as_deref(), Some(frame), "{picks:?}");
+                for root in ["one", "two", "three"] {
+                    let inside = if frame == "t" { root.to_owned() } else { format!("{root}-a") };
+                    let known = [format!("{root}-a"), format!("{root}-b"), format!("{root}-tray")];
+                    let badges = doc.nodes.values().filter(|node| node.parent_id() == Some(&inside) && matches!(node, Node::Element(_)) && !known.contains(&node.id().to_owned())).count();
+                    assert_eq!(badges, 1, "one badge in `{inside}`, where the template has it: {picks:?} {}", doc.node_html(root));
+                }
+            });
+            let listed: std::collections::BTreeSet<String> = review.unresolved.into_iter().collect();
+            assert_eq!(listed, ["node:badge:parentId".to_owned(), choice.clone()].into(), "one template move is one choice, not one for each instance");
+        }
+    }
+
+    #[test]
+    fn a_layer_moved_in_a_template_is_one_choice_whatever_slots_the_sides_add() {
+        let base = board_with_panels();
+        let slotted = edit(&base, vec![to("note", Some("a")), slots("p", &["tray", "a"])]);
+        let moved = edit(&base, vec![to("note", Some("t"))]);
+        let owned = |doc: &Document| edit(doc, vec![to("one-note", Some("one-tray"))]);
+        for (slotted, own) in [(&slotted, false), (&owned(&slotted), true)] {
+            for (main, branch, theirs) in [(slotted, &moved, Side::Branch), (&moved, slotted, Side::Main)] {
+                let review = every_mix(&base, main, branch, |merged, picks| {
+                    let doc = &merged.document;
+                    assert_instances_mirror(doc);
+                    let bound = picks["node:note:parentId"] == theirs;
+                    // The one the side moved itself keeps that place while it is the instance's own.
+                    assert_eq!(parent(doc, "one-note").as_deref(), Some(if bound { "one" } else if own { "one-tray" } else { "one-a" }), "{picks:?}");
+                    assert_eq!(parent(doc, "two-note").as_deref(), Some(if bound { "two" } else { "two-a" }), "{picks:?}");
+                });
+                assert_eq!(review.unresolved, ["node:note:parentId"]);
+            }
+        }
+    }
+
+    /// Makes the layers of instance `id` layers of their own.
+    fn detach(doc: &Document, id: &str) -> Document {
+        let layers = clipboard::Layers::standalone(doc, std::slice::from_ref(&doc.instances[id].root_id), Some(id)).expect("layers");
+        edit(doc, vec![Operation::InstanceDelete { id: id.into() }, layers.into_operation()])
+    }
+
+    /// Sets the text of layer `id` in the instance that binds it.
+    fn says(doc: &Document, id: &str, text: &str) -> Document {
+        let inst = doc.instances.values().find(|inst| inst.bindings.contains_key(id)).expect("a copy").id.clone();
+        edit(doc, vec![Operation::InstanceSetOverride { instance_id: inst, id: id.into(), value: crate::Override::Text { text: text.into() } }])
+    }
+
+    fn inks(doc: &Document, id: &str, ink: &str) -> Document {
+        let inst = doc.instances.values().find(|inst| inst.bindings.contains_key(id)).expect("a copy").id.clone();
+        let value = crate::Override::CustomProperties { properties: [("--ink".to_owned(), Some(ink.to_owned()))].into() };
+        edit(doc, vec![Operation::InstanceSetOverride { instance_id: inst, id: id.into(), value }])
+    }
+
+    #[test]
+    fn a_template_layer_put_back_is_the_same_layer_in_every_instance() {
+        use crate::interactions::{Action, Interaction, Trigger};
+        let base = board_with_panels();
+        let edited = says(&base, "one-text", "Mine");
+        let again = edit(&edit(&base, vec![delete("a")]), vec![insert(layer("a", Some("t"), 1.0)), insert(words("text", "a", 1.0)), retext("text")]);
+        let two = again.bound_clone("two-use", "a").expect("copy");
+        assert!(!base.nodes.contains_key(&two), "its copies have other ids");
+        let hide = Action::SetAttribute { target: two.clone(), name: "hidden".into(), value: None };
+        let again = edit(&again, vec![
+            Operation::LayerSetState { id: two.clone(), state: crate::LayerState { locked: false, hidden: true } },
+            Operation::InteractionAdd { id: "card".into(), interaction: Interaction { id: "hide".into(), trigger: Trigger::Click, action: hide } },
+        ]);
+        for (main, branch) in [(&edited, &again), (&again, &edited)] {
+            let (merged, _) = both_ways(&base, main, branch);
+            let doc = &merged.document;
+            assert!(merged.conflicts.is_empty(), "{:?}", merged.unresolved);
+            assert_instances_mirror(doc);
+            let two = doc.bound_clone("two-use", "a").expect("copy");
+            assert_eq!(main.bound_clone("two-use", "a").as_ref(), Some(&two), "a copy keeps the name it has on Main");
+            assert!(doc.node_html("one").contains("Mine"), "{}", doc.node_html("one"));
+            assert!(doc.layer_state(&two).hidden, "what a side set on its copy is kept under that name");
+            assert!(matches!(&doc.interactions("card")[..], [Interaction { action: Action::SetAttribute { target, .. }, .. }] if *target == two));
+        }
+    }
+
+    #[test]
+    fn a_nested_instance_put_back_is_the_same_instance_in_every_other() {
+        let base = board_with_badges();
+        let [one, two] = ["one-use", "two-use"].map(|id| base.bound_clone(id, "badge").expect("copy"));
+        let edited = says(&base, &format!("{one}-word"), "Mine");
+        let again = edit(&edit(&base, vec![Operation::InstanceDelete { id: "nested".into() }]), vec![Operation::InstanceCreate {
+            id: Some("again".into()), root_id: Some("badge".into()), component_id: "q".into(), parent_id: Some("b".into()),
+            order: 3.0, props: Default::default(), slots: Default::default(),
+        }]);
+        let theirs = again.bound_clone("two-use", "badge").expect("copy");
+        assert_ne!(theirs, two);
+        let again = says(&again, &format!("{theirs}-word"), "Theirs");
+        for (main, branch) in [(&edited, &again), (&again, &edited)] {
+            let (merged, _) = both_ways(&base, main, branch);
+            let doc = &merged.document;
+            assert!(merged.conflicts.is_empty(), "{:?}", merged.unresolved);
+            assert_instances_mirror(doc);
+            assert_eq!(doc.instances.len(), base.instances.len());
+            for (root, text) in [("one", "Mine"), ("two", "Theirs")] {
+                assert!(doc.node_html(root).contains(text), "{}", doc.node_html(root));
+            }
+        }
+    }
+
+    #[test]
+    fn what_was_put_in_a_plain_layer_goes_next_to_the_instance_that_comes_back_there() {
+        let base = board_with_badges();
+        let one = base.bound_clone("one-use", "badge").expect("copy");
+        let edited = says(&base, &format!("{one}-word"), "Mine");
+        let plain = edit(&edit(&base, vec![Operation::InstanceDelete { id: "nested".into() }, insert(layer("badge", Some("b"), 3.0))]), vec![
+            insert(layer("extra", Some("badge"), 1.0)), to("note", Some("badge")),
+        ]);
+        let own = plain.bound_clone("one-use", "badge").expect("copy");
+        let plain = inks(&plain, &own, "red");
+        let choice = format!("instance:{}:$", base.instance_rooted_at(&one).expect("nested instance").id);
+        for (main, branch, theirs) in [(&edited, &plain, Side::Main), (&plain, &edited, Side::Branch)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                let kept = picks[&choice] == theirs;
+                let badge = doc.bound_clone("one-use", "badge").expect("copy");
+                assert_eq!(doc.nodes[&badge].as_element().and_then(|e| e.styles.get("--ink")).map(String::as_str), Some("red"), "the look of the plain copy stays with it");
+                assert_eq!(doc.node_html(&badge).contains("Mine"), kept);
+                for id in ["extra", "note"] {
+                    assert_eq!(parent(doc, id).as_deref(), Some(if kept { "b" } else { "badge" }), "`{id}`");
+                    assert!(!kept || doc.nodes[id].order() > doc.nodes["badge"].order(), "`{id}` goes after the instance it was in");
+                }
+                assert_eq!(doc.instance_rooted_at(&doc.bound_clone("two-use", "badge").expect("copy")).is_some(), kept);
+            });
+            assert_eq!(review.unresolved, std::slice::from_ref(&choice));
+        }
+    }
+
+    #[test]
+    fn a_nested_instance_holds_what_its_own_component_lets_it_hold() {
+        let panels = |base: &Document| base.bound_clone("one-use", "badge").expect("copy");
+        // The panel's slot is the plain layer that took the badge's place, so it goes with that.
+        let base = board_with_badges();
+        let one = panels(&base);
+        let nested = base.instance_rooted_at(&one).expect("nested instance").id.clone();
+        let edited = says(&base, &format!("{one}-word"), "Mine");
+        let plain = edit(&base, vec![Operation::InstanceDelete { id: "nested".into() }, insert(layer("badge", Some("b"), 3.0)), slots("p", &["tray", "badge"])]);
+        let plain = edit(&plain, vec![insert(layer("extra", Some(&panels(&plain)), 1.0))]);
+        let open = edit(&inks(&base, &one, "red"), vec![slots("q", &["q-t"])]);
+        for (edited, open) in [(&edited, false), (&open, true)] {
+            for (main, branch, theirs) in [(edited, &plain, Side::Main), (&plain, edited, Side::Branch)] {
+                every_mix(&base, main, branch, |merged, picks| {
+                    let doc = &merged.document;
+                    assert_instances_mirror(doc);
+                    let kept = picks[&format!("instance:{nested}:$")] == theirs;
+                    assert_eq!(parent(doc, "extra"), if kept && !open { Some("home".into()) } else { Some(panels(doc)) });
+                });
+            }
+        }
+        // The badge's own slot stays.
+        let base = edit(&board_with_badges(), vec![slots("q", &["q-t"])]);
+        let filled = edit(&base, vec![insert(layer("extra", Some(&panels(&base)), 1.0))]);
+        let edited = edit(&base, vec![retext("note")]);
+        for (main, branch) in [(&filled, &edited), (&edited, &filled)] {
+            let (merged, _) = both_ways(&base, main, branch);
+            assert!(merged.conflicts.is_empty(), "{:?}", merged.unresolved);
+            assert_eq!(parent(&merged.document, "extra"), Some(panels(&base)));
+        }
+    }
+
+    #[test]
+    fn an_instance_kept_after_a_side_detached_it_has_that_side_s_layers_next_to_it() {
+        for frame in [Some("home"), None] {
+            let base = edit(&board_with_panels(), vec![to("one", frame)]);
+            let detached = edit(&detach(&base, "one-use"), vec![insert(layer("extra", Some("one-a"), 5.0))]);
+            let edited = says(&base, "one-text", "Mine");
+            for (main, branch, theirs) in [(&detached, &edited, Side::Branch), (&edited, &detached, Side::Main)] {
+                every_mix(&base, main, branch, |merged, picks| {
+                    let doc = &merged.document;
+                    assert_instances_mirror(doc);
+                    let kept = picks["instance:one-use:$"] == theirs;
+                    assert_eq!(parent(doc, "extra").as_deref(), if kept { frame } else { Some("one-a") });
+                    assert_eq!(doc.roots.contains(&"extra".to_owned()), kept && frame.is_none());
+                    assert_eq!(parent(doc, "chip").as_deref(), Some("one-tray"), "a slot holds the instance's own layers");
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_detached_instance_does_not_undo_a_move_of_a_layer_that_was_its_own() {
+        let base = board_with_panels();
+        let detached = detach(&base, "one-use");
+        let moved = edit(&edit(&base, vec![slots("p", &["tray", "a"])]), vec![to("one-text", Some("one-tray"))]);
+        for (main, branch) in [(&detached, &moved), (&moved, &detached)] {
+            let (merged, _) = both_ways(&base, main, branch);
+            assert!(merged.conflicts.is_empty(), "{:?}", merged.unresolved);
+            assert_eq!(parent(&merged.document, "one-text").as_deref(), Some("one-tray"));
+        }
+        // The template moving it on the other side is no move of that one, detached or not.
+        let moved = edit(&base, vec![to("text", Some("b"))]);
+        let placed = edit(&detached, vec![to("one-text", Some("card"))]);
+        for (main, branch) in [(&placed, &moved), (&moved, &placed)] {
+            let (merged, _) = both_ways(&base, main, branch);
+            assert!(merged.conflicts.is_empty(), "{:?}", merged.unresolved);
+            assert_eq!(parent(&merged.document, "one-text").as_deref(), Some("card"));
+            assert_eq!(parent(&merged.document, "two-text").as_deref(), Some("two-b"));
+        }
+    }
+
+    #[test]
+    fn a_nested_instance_a_side_took_out_is_not_put_back_into_the_one_it_was_in() {
+        let base = board_with_badges();
+        let one = base.bound_clone("one-use", "badge").expect("copy");
+        let nested = base.instance_rooted_at(&one).expect("nested instance").id.clone();
+        let out = detach(&base, "one-use");
+        let out = says(&edit(&out, vec![to(&one, Some("home"))]), &format!("{one}-word"), "Mine");
+        assert!(out.instances.contains_key(&nested));
+        let plain = edit(&base, vec![Operation::InstanceDelete { id: "nested".into() }, insert(layer("badge", Some("b"), 3.0))]);
+        let plain = says(&plain, "one-text", "Theirs");
+        for (main, branch, theirs) in [(&out, &plain, Side::Main), (&plain, &out, Side::Branch)] {
+            every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                assert!(doc.node_html("home").contains("Theirs"));
+                if picks[&format!("instance:{nested}:$")] == theirs { assert!(doc.node_html("home").contains("Mine"), "{picks:?} {}", doc.node_html("home")); }
+            });
+        }
+    }
+
+    #[test]
+    fn what_a_side_put_in_a_copy_stays_there_when_the_template_goes_the_other_way() {
+        let base = board_with_panels();
+        let put = edit(&edit(&base, vec![slots("p", &["t"])]), vec![to("one-a", Some("one-b"))]);
+        let moved = edit(&base, vec![to("b", Some("a"))]);
+        for (main, branch) in [(&put, &moved), (&moved, &put)] {
+            let (merged, _) = both_ways(&base, main, branch);
+            let doc = &merged.document;
+            assert!(merged.conflicts.is_empty(), "{:?}", merged.unresolved);
+            assert_instances_mirror(doc);
+            assert_eq!([parent(doc, "one-b"), parent(doc, "one-a")].map(Option::unwrap_or_default), ["one", "one-b"], "as the side put them");
+            assert_eq!([parent(doc, "two-b"), parent(doc, "two-a")].map(Option::unwrap_or_default), ["two-a", "two"], "as the template has them");
+        }
+    }
+
+    #[test]
+    fn a_layer_whose_template_frame_is_a_nested_instance_here_goes_next_to_that() {
+        let base = board_with_badges();
+        let plain = edit(&edit(&base, vec![to("badge", Some("a")), slots("p", &["tray", "a"])]), vec![
+            Operation::InstanceDelete { id: "nested".into() }, insert(layer("badge", Some("a"), 3.0)), to("text", Some("badge")),
+        ]);
+        let used = edit(&base, vec![panel("three", "home", 9.0)]);
+        for (main, branch) in [(&plain, &used), (&used, &plain)] {
+            let (merged, _) = both_ways(&base, main, branch);
+            let doc = &merged.document;
+            assert!(merged.conflicts.is_empty(), "{:?}", merged.unresolved);
+            assert_instances_mirror(doc);
+            assert_eq!(parent(doc, "three-text").as_deref(), Some("three-a"));
+            assert!(doc.instance_rooted_at("three-badge").is_some());
+        }
+    }
+
+    #[test]
+    fn a_new_instance_in_a_deleted_frame_brings_nothing_back() {
+        let base = board_with_badges();
+        let used = says(&edit(&base, vec![panel("three", "card", 9.0)]), "three-badge-word", "Mine");
+        let deleted = edit(&base, vec![delete("card"), Operation::InstanceDelete { id: "nested".into() }]);
+        for (main, branch) in [(&deleted, &used), (&used, &deleted)] {
+            let (merged, _) = both_ways(&base, main, branch);
+            assert!(merged.conflicts.is_empty(), "{:?}", merged.unresolved);
+            assert_eq!((&merged.document.nodes, &merged.document.instances), (&deleted.nodes, &deleted.instances));
+        }
+    }
+
+    #[test]
+    fn what_is_set_on_the_root_of_a_new_nested_instance_is_one_choice() {
+        let base = board_with_badges();
+        let used = inks(&edit(&base, vec![panel("three", "home", 9.0)]), "three-badge", "red");
+        let nested = used.instance_rooted_at("three-badge").expect("nested instance").id.clone();
+        let gone = Operation::InstanceDelete { id: "nested".into() };
+        for ops in [vec![delete("b")], vec![gone.clone()], vec![gone.clone(), insert(layer("badge", Some("b"), 3.0))], vec![gone, insert(words("badge", "b", 3.0))]] {
+            let removed = edit(&base, ops);
+            for (main, branch, theirs) in [(&used, &removed, Side::Main), (&removed, &used, Side::Branch)] {
+                let review = every_mix(&base, main, branch, |merged, picks| {
+                    let doc = &merged.document;
+                    assert_instances_mirror(doc);
+                    let kept = picks[&format!("instance:{nested}:$")] == theirs;
+                    let shown = doc.nodes.contains_key("three-badge").then(|| ink(doc, "three-badge")).flatten();
+                    assert_eq!(shown.as_deref(), kept.then_some("red"), "{picks:?}: {}", doc.node_html("three"));
+                });
+                assert_eq!(review.unresolved, [format!("instance:{nested}:$")]);
+            }
+        }
+    }
+
+    #[test]
+    fn an_edit_in_a_deleted_frame_is_a_choice_where_the_frame_can_come_back() {
+        let base = board_with_badges();
+        let used = says(&edit(&base, vec![panel("three", "card", 9.0), to("title", Some("card"))]), "three-badge-word", "Mine");
+        let nested = used.instance_rooted_at("three-badge").expect("nested instance").id.clone();
+        let deleted = edit(&base, vec![delete("card"), Operation::InstanceDelete { id: "nested".into() }, insert(layer("badge", Some("b"), 3.0))]);
+        let ink = NodePatch::Element { tag: None, attributes: Default::default(), styles: [("--ink".to_owned(), Some("red".to_owned()))].into() };
+        let deleted = edit(&deleted, vec![Operation::NodePatch { id: "badge".into(), patch: ink }]);
+        for (main, branch, theirs) in [(&deleted, &used, Side::Branch), (&used, &deleted, Side::Main)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                if picks[&format!("instance:{nested}:$")] == theirs {
+                    assert!(doc.node_html("three-badge").contains("Mine"));
+                } else {
+                    assert!(doc.node_html("badge").contains("red"), "{picks:?}: {}", doc.node_html("badge"));
+                }
+            });
+            assert_eq!(review.unresolved, ["node:title:parentId".to_owned(), format!("instance:{nested}:$")]);
+        }
+    }
+
+    /// `board_with_badges` once one side has put a plain layer in the badge's place.
+    fn plain_badge(doc: &Document, frame: &str) -> Document {
+        edit(doc, vec![Operation::InstanceDelete { id: "nested".into() }, insert(layer("badge", Some(frame), 3.0))])
+    }
+
+    /// The badge in the panel rooted at `one`, and the record of that instance.
+    fn badge_in_one(doc: &Document) -> (String, String) {
+        let root = doc.bound_clone("one-use", "badge").expect("copy");
+        let nested = doc.instance_rooted_at(&root).expect("nested instance").id.clone();
+        (root, nested)
+    }
+
+    fn ink(doc: &Document, id: &str) -> Option<String> {
+        doc.nodes[id].as_element()?.styles.get("--ink").cloned()
+    }
+
+    #[test]
+    fn an_edit_is_a_choice_even_if_only_a_mix_of_places_makes_its_layer_a_copy() {
+        let base = edit(&board_with_badges(), vec![insert(layer("wrap", Some("t"), 4.0))]);
+        let (one, nested) = badge_in_one(&base);
+        // The badge is in slot `a` on both sides, but not where one moved it and the other its frame.
+        let plain = edit(&base, vec![to("wrap", Some("a")), to("badge", Some("wrap")), slots("p", &["tray", "a"])]);
+        let plain = plain_badge(&plain, "wrap");
+        let edited = edit(&base, vec![to("wrap", Some("b")), to("badge", Some("a")), slots("p", &["tray", "a"])]);
+        let edited = says(&edited, &format!("{one}-word"), "Mine");
+        for (main, branch, theirs) in [(&plain, &edited, Side::Branch), (&edited, &plain, Side::Main)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                assert_instances_mirror(&merged.document);
+                if picks[&format!("instance:{nested}:$")] == theirs { assert!(merged.document.node_html("one").contains("Mine"), "{picks:?}"); }
+            });
+            let listed: BTreeSet<String> = review.unresolved.into_iter().collect();
+            assert_eq!(listed, ["node:badge:parentId".to_owned(), "node:wrap:parentId".to_owned(), format!("instance:{nested}:$")].into());
+        }
+    }
+
+    #[test]
+    fn a_layer_deleted_from_a_template_is_the_instance_s_own_where_a_side_edited_it_in_a_slot() {
+        let base = board_with_panels();
+        let deleted = edit(&base, vec![delete("text")]);
+        let own = |doc: &Document| edit(doc, vec![slots("p", &["tray", "a"])]);
+        let edited = edit(&own(&base), vec![retext("one-text")]);
+        for (main, branch, theirs) in [(&deleted, &edited, Side::Branch), (&edited, &deleted, Side::Main)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                assert_eq!(doc.nodes.contains_key("one-text"), picks["node:one-text:$"] == theirs);
+                assert!(!doc.nodes.contains_key("text") && !doc.nodes.contains_key("two-text"));
+            });
+            assert_eq!(review.unresolved, ["node:one-text:$"]);
+        }
+        // An edit of the template layer is one choice, and nothing the instances did.
+        let edited = own(&edit(&base, vec![retext("text")]));
+        for (main, branch, theirs) in [(&deleted, &edited, Side::Branch), (&edited, &deleted, Side::Main)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                for id in ["text", "one-text", "two-text"] { assert_eq!(doc.nodes.contains_key(id), picks["node:text:$"] == theirs, "`{id}`"); }
+            });
+            assert_eq!(review.unresolved, ["node:text:$"]);
+        }
+    }
+
+    #[test]
+    fn a_nested_instance_taken_apart_in_its_slot_stays_there() {
+        let base = board_with_badges();
+        let (one, nested) = badge_in_one(&base);
+        let apart = edit(&detach(&edit(&base, vec![slots("p", &["tray", "b"])]), &nested), vec![retext(&format!("{one}-word"))]);
+        let moved = edit(&base, vec![to("badge", Some("t"))]);
+        for (main, branch) in [(&apart, &moved), (&moved, &apart)] {
+            let review = every_mix(&base, main, branch, |merged, _| assert_instances_mirror(&merged.document));
+            assert!(review.conflicts.is_empty(), "{:?}", review.unresolved);
+            assert_eq!(parent(&review.document, &one).as_deref(), Some("one-b"));
+            assert!(review.document.node_html(&one).contains("edited"));
+        }
+        // It has a place to choose once its frame is gone, and does not go into what the template says.
+        let gone = edit(&moved, vec![delete("b")]);
+        for (main, branch, theirs) in [(&apart, &gone, Side::Branch), (&gone, &apart, Side::Main)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                assert_eq!(parent(doc, &one).as_deref(), Some(if picks[&format!("node:{one}:parentId")] == theirs { "home" } else { "one-b" }));
+                assert!(doc.node_html(&one).contains("edited"));
+            });
+            assert!(review.unresolved.contains(&format!("node:{one}:parentId")), "{:?}", review.unresolved);
+        }
+    }
+
+    #[test]
+    fn a_nested_instance_taken_apart_keeps_its_edits_when_a_pick_brings_the_template_s_back() {
+        let base = board_with_badges();
+        let (one, nested) = badge_in_one(&base);
+        let main = detach(&detach(&edit(&base, vec![slots("p", &["tray", "b"])]), &nested), "nested");
+        let main = edit(&main, vec![Operation::NodePatch { id: format!("{one}-word"), patch: NodePatch::Text { text: "Mine".into() } }]);
+        let branch = edit(&base, vec![to("badge", Some("t")), panel("three", "home", 9.0)]);
+        let branch = says(&branch, "three-badge-word", "Theirs");
+        for (main, branch, theirs) in [(&main, &branch, Side::Branch), (&branch, &main, Side::Main)] {
+            let mut back = 0;
+            every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                assert!(doc.node_html("home").contains("Mine"), "{picks:?}: {}", doc.node_html("home"));
+                assert_eq!(doc.node_html("home").contains("Theirs"), picks.values().all(|side| *side == theirs), "{picks:?}");
+                back += usize::from(doc.instances.contains_key("nested"));
+            });
+            assert_eq!(back, 1);
+        }
+    }
+
+    #[test]
+    fn a_copy_that_takes_its_old_name_back_leaves_the_layer_that_has_it_now() {
+        let base = board_with_panels();
+        let own = edit(&edit(&base, vec![slots("p", &["tray", "a"])]), vec![retext("one-text"), delete("text")]);
+        let again = edit(&edit(&own, vec![slots("p", &["tray"])]), vec![insert(words("text", "a", 1.0))]);
+        assert!(again.nodes.contains_key("one-text") && !again.is_bound("one-text"));
+        let edited = edit(&base, vec![retext("note")]);
+        for (main, branch) in [(&edited, &again), (&again, &edited)] {
+            let (merged, _) = both_ways(&base, main, branch);
+            let doc = &merged.document;
+            assert!(merged.conflicts.is_empty(), "{:?}", merged.unresolved);
+            assert_sound(doc);
+            let mut said: Vec<&str> = doc.nodes.values().filter(|node| node.parent_id() == Some("one-a")).filter_map(|node| match node { Node::Text(text) => Some(text.text.as_str()), _ => None }).collect();
+            said.sort_unstable();
+            assert_eq!(said, ["edited", "text"]);
+        }
+    }
+
+    #[test]
+    fn an_instance_has_one_badge_whichever_kind_a_pick_keeps() {
+        let base = board_with_badges();
+        let (one, nested) = badge_in_one(&base);
+        let plain = says(&plain_badge(&base, "b"), "one-text", "Theirs");
+        // In a slot, or in an instance taken apart, a copy has no template layer to know it by.
+        let slotted = edit(&base, vec![slots("p", &["tray", "b"])]);
+        for other in [slotted, detach(&base, "one-use")] {
+            let other = says(&other, &format!("{one}-word"), "Mine");
+            for (main, branch, theirs) in [(&other, &plain, Side::Main), (&plain, &other, Side::Branch)] {
+                every_mix(&base, main, branch, |merged, picks| {
+                    let doc = &merged.document;
+                    assert_instances_mirror(doc);
+                    let badges = doc.nodes.values().filter(|node| node.parent_id() == Some("one-b") && matches!(node, Node::Element(_))).count();
+                    assert_eq!(badges, 1, "{picks:?}: {}", doc.node_html("one"));
+                    assert_eq!(doc.node_html("one").contains("Mine"), picks[&format!("instance:{nested}:$")] == theirs, "{picks:?}");
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_in_a_template_keeps_the_name_other_things_know_it_by() {
+        let base = edit(&board_with_panels(), vec![Operation::ComponentDefine {
+            component: Component { id: "w".into(), name: "Wrap".into(), template_root_ids: vec!["w-t".into()], stylesheet_id: None, description: None, props: Vec::new(), program: None },
+            template: vec![layer("w-t", None, 1.0)], stylesheet: None,
+        }]);
+        let copy = clipboard::Layers::standalone(&base, &["one".into()], None).expect("layers").plan_copy(&base, Some("w-t".into())).expect("copy");
+        let base = edit(&base, copy.operations);
+        let filled = base.instances.values().find(|inst| inst.populated).expect("an instance in the template").id.clone();
+        let named = |doc: &Document| edit(doc, vec![Operation::ComponentSetProps { id: "w".into(), props: vec![PropDef { name: "note".into(), kind: PropKind::Text { target: doc.bound_clone(&filled, "note").expect("copy") } }] }]);
+        let base = edit(&named(&base), vec![Operation::InstanceCreate {
+            id: Some("wrap-use".into()), root_id: Some("wrap".into()), component_id: "w".into(), parent_id: Some("home".into()), order: 9.0, props: Default::default(), slots: Default::default(),
+        }]);
+        let nested = base.instances.values().find(|inst| parent(&base, &inst.root_id).as_deref() == Some("wrap")).expect("nested instance");
+        let main = says(&base, &base.bound_clone(&nested.id, "note").expect("copy"), "Mine");
+        let branch = named(&edit(&base, vec![delete("note"), insert(words("note", "b", 1.0))]));
+        assert_ne!(main.bound_clone(&filled, "note"), branch.bound_clone(&filled, "note"));
+        for (main, branch) in [(&main, &branch), (&branch, &main)] {
+            let review = every_mix(&base, main, branch, |merged, _| assert_instances_mirror(&merged.document));
+            let doc = &review.document;
+            assert!(review.conflicts.is_empty(), "{:?}", review.unresolved);
+            assert!(doc.node_html("wrap").contains("Mine"));
+            let PropKind::Text { target } = &doc.components["w"].props[0].kind else { panic!("a text prop") };
+            assert_eq!(doc.bound_clone(&filled, "note").as_ref(), Some(target));
+        }
+    }
+
+    /// `board_with_badges` and a component `r`, which nothing uses yet.
+    fn board_with_marks() -> Document {
+        edit(&board_with_badges(), vec![Operation::ComponentDefine {
+            component: Component { id: "r".into(), name: "Mark".into(), template_root_ids: vec!["r-t".into()], stylesheet_id: None, description: None, props: Vec::new(), program: None },
+            template: vec![layer("r-t", None, 1.0), words("sign", "r-t", 1.0)], stylesheet: None,
+        }])
+    }
+
+    /// Puts an instance of `component` where layer `id` is, under its id.
+    fn swap(doc: &Document, id: &str, component: &str) -> Document {
+        let node = &doc.nodes[id];
+        let remove = match doc.instance_rooted_at(id) {
+            Some(inst) => Operation::InstanceDelete { id: inst.id.clone() },
+            None => delete(id),
+        };
+        edit(doc, vec![remove, Operation::InstanceCreate {
+            id: Some(format!("{component}-at-{id}")), root_id: Some(id.into()), component_id: component.into(), parent_id: node.parent_id().map(Into::into),
+            order: node.order(), props: Default::default(), slots: Default::default(),
+        }])
+    }
+
+    #[test]
+    fn a_nested_instance_replaced_by_something_else_is_a_choice() {
+        let base = board_with_marks();
+        let (one, nested) = badge_in_one(&base);
+        let edited = inks(&says(&base, &format!("{one}-word"), "Mine"), &one, "red");
+        let taken = edit(&base, vec![Operation::InstanceDelete { id: "nested".into() }]);
+        let mark = |id: &str| Operation::InstanceCreate {
+            id: Some("mark".into()), root_id: Some(id.into()), component_id: "r".into(), parent_id: Some("b".into()),
+            order: 3.0, props: Default::default(), slots: Default::default(),
+        };
+        for (what, op) in [("badge", insert(words("badge", "b", 3.0))), ("sign", mark("badge")), ("sign", mark("other"))] {
+            let replaced = edit(&taken, vec![op]);
+            for (main, branch, theirs) in [(&edited, &replaced, Side::Main), (&replaced, &edited, Side::Branch)] {
+                let review = every_mix(&base, main, branch, |merged, picks| {
+                    let doc = &merged.document;
+                    assert_instances_mirror(doc);
+                    let kept = picks[&format!("instance:{nested}:$")] == theirs;
+                    assert_eq!(doc.node_html("one").contains("Mine"), kept, "{what}: {picks:?} {}", doc.node_html("one"));
+                    assert!(kept || doc.node_html("two").contains(what), "{what}: {picks:?} {}", doc.node_html("two"));
+                });
+                assert_eq!(review.unresolved, [format!("instance:{nested}:$")], "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_layer_that_each_side_made_something_else_is_one_choice() {
+        let base = board_with_marks();
+        let patch = |id: &str| Operation::NodePatch { id: id.into(), patch: NodePatch::Element { tag: None, attributes: Default::default(), styles: [("--ink".to_owned(), Some("red".to_owned()))].into() } };
+        let words_at = |id: &str| { let node = &base.nodes[id]; edit(&base, vec![delete(id), insert(words(id, node.parent_id().expect("frame"), node.order()))]) };
+        let shows = |doc: &Document, id: &str| (doc.nodes[id].as_element().is_some(), doc.instance_rooted_at(id).map(|inst| inst.component_id.clone()), ink(doc, id));
+        // On the canvas, and in a template: a plain layer, one with an edit, text, and an instance.
+        for id in ["card", "b"] {
+            let sides = [edit(&base, vec![patch(id)]), words_at(id), swap(&base, id, "r"), swap(&base, id, "q")];
+            for (i, main) in sides.iter().enumerate() {
+                for branch in sides.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, side)| side) {
+                    let review = every_mix(&base, main, branch, |merged, picks| {
+                        let doc = &merged.document;
+                        assert_instances_mirror(doc);
+                        let side = if picks[&format!("node:{id}:$")] == Side::Main { main } else { branch };
+                        assert_eq!(shows(doc, id), shows(side, id), "{picks:?}");
+                    });
+                    assert_eq!(review.unresolved, [format!("node:{id}:$")]);
+                }
+            }
+            // One a side only moved is no choice: it is what the other made of it, in its new place.
+            let moved = edit(&base, vec![to(id, Some(if id == "b" { "a" } else { "spare" }))]);
+            for side in &sides {
+                for (main, branch) in [(side, &moved), (&moved, side)] {
+                    let review = every_mix(&base, main, branch, |merged, _| assert_instances_mirror(&merged.document));
+                    assert!(review.conflicts.is_empty(), "{:?}", review.unresolved);
+                    assert_eq!((shows(&review.document, id), parent(&review.document, id)), (shows(side, id), parent(&moved, id)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_override_on_a_copy_whose_layer_became_something_else_is_a_choice() {
+        let base = board_with_marks();
+        let edited = edit(&says(&base, "one-note", "Mine"), vec![panel("three", "home", 9.0)]);
+        let edited = says(&edited, "three-note", "Mine too");
+        let changed = edit(&base, vec![delete("note"), insert(layer("note", Some("b"), 1.0))]);
+        for (main, branch, theirs) in [(&edited, &changed, Side::Main), (&changed, &edited, Side::Branch)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                let kept = ["one", "three"].map(|root| picks[&format!("instance:{root}-use:overrides.{root}-note")] == theirs);
+                assert_eq!([">Mine<", ">Mine too<"].map(|text| doc.node_html("home").contains(text)), kept, "{picks:?}: {}", doc.node_html("home"));
+                assert_eq!(doc.nodes["note"].as_element().is_none(), kept.contains(&true));
+            });
+            assert_eq!(review.unresolved, ["instance:one-use:overrides.one-note", "instance:three-use:overrides.three-note"]);
+        }
+        // An instance in its place takes over what was set on the copy, unless both sides set that.
+        let (swapped, styled) = (swap(&base, "b", "r"), inks(&base, "one-b", "red"));
+        let own = inks(&swapped, &swapped.bound_clone("one-use", "b").expect("copy"), "blue");
+        for (swapped, asked) in [(&swapped, false), (&own, true)] {
+            for (main, branch, theirs) in [(&styled, swapped, Side::Main), (swapped, &styled, Side::Branch)] {
+                let review = every_mix(&base, main, branch, |merged, picks| {
+                    let doc = &merged.document;
+                    assert_instances_mirror(doc);
+                    let red = !asked || picks.values().all(|side| *side == theirs);
+                    assert_eq!(ink(doc, &doc.bound_clone("one-use", "b").expect("copy")).as_deref(), Some(if red { "red" } else { "blue" }));
+                });
+                let one = review.document.bound_clone("one-use", "b").expect("copy");
+                assert_eq!(review.unresolved, if asked { vec![format!("instance:one-use:overrides.{one}")] } else { Vec::new() });
+            }
+        }
+    }
+
+    #[test]
+    fn picks_that_keep_two_instances_in_one_place_keep_both() {
+        let base = board_with_marks();
+        let (one, nested) = badge_in_one(&base);
+        let mine = says(&base, &format!("{one}-word"), "Mine");
+        let marked = swap(&base, "badge", "r");
+        let mark = marked.instance_rooted_at(&marked.bound_clone("one-use", "badge").expect("copy")).expect("nested instance").clone();
+        let theirs = says(&marked, &format!("{}-sign", mark.root_id), "Theirs");
+        for (main, branch, side) in [(&mine, &theirs, Side::Main), (&theirs, &mine, Side::Branch)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                assert_eq!(doc.node_html("home").contains("Mine"), picks[&format!("instance:{nested}:$")] == side, "{picks:?} {}", doc.node_html("home"));
+                assert_eq!(doc.node_html("home").contains("Theirs"), picks[&format!("instance:{}:$", mark.id)] != side, "{picks:?} {}", doc.node_html("home"));
+                assert!(doc.nodes.values().filter(|node| node.parent_id() == Some("one-b")).count() <= 2, "the note and one badge: {}", doc.node_html("one"));
+                // The one that no pick keeps leaves nothing behind.
+                assert!(picks.values().any(|pick| *pick != side) || !doc.node_html("home").contains("sign"), "{picks:?} {}", doc.node_html("home"));
+            });
+            assert_eq!(review.unresolved.len(), 2, "{:?}", review.unresolved);
+        }
+    }
+
+    #[test]
+    fn a_new_nested_instance_does_not_bring_its_own_layer_back() {
+        let base = board_with_badges();
+        let main = swap(&base, "tray", "q");
+        let main = inks(&main, &main.bound_clone("two-use", "tray").expect("copy"), "red");
+        let branch = edit(&base, vec![Operation::InstanceDelete { id: "two-use".into() }, insert(words("two", "spare", 8.0))]);
+        for (main, branch) in [(&main, &branch), (&branch, &main)] {
+            let review = every_mix(&base, main, branch, |merged, _| assert_instances_mirror(&merged.document));
+            assert!(review.conflicts.is_empty(), "{:?}", review.unresolved);
+            assert_eq!(review.document.node_html("spare"), "<div data-sheet-node=\"spare\">two</div>");
+        }
+    }
+
+    #[test]
+    fn a_nested_instance_is_there_once_whichever_component_a_pick_keeps() {
+        let base = board_with_marks();
+        let main = edit(&swap(&base, "badge", "r"), vec![slots("p", &["tray", "badge"])]);
+        let (one, nested) = badge_in_one(&base);
+        let branch = says(&edit(&base, vec![slots("p", &["tray", "b"])]), &format!("{one}-word"), "Mine");
+        for (main, branch, theirs) in [(&main, &branch, Side::Branch), (&branch, &main, Side::Main)] {
+            every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                assert_eq!(doc.node_html("one").contains("Mine"), picks[&format!("instance:{nested}:$")] == theirs, "{picks:?}");
+                // In a slot both are the instance's own, the one that was edited and the one that took its place.
+                let badges = doc.nodes.values().filter(|node| node.parent_id() == Some("one-b") && node.as_element().is_some()).count();
+                assert!(badges == 1 || picks["component:p:props"] == theirs, "{picks:?}: {}", doc.node_html("one"));
+            });
+        }
+    }
+
+    #[test]
+    fn an_instance_a_pick_keeps_in_the_place_of_a_plain_layer_and_of_text_is_there() {
+        let base = board_with_badges();
+        let main = inks(&plain_badge(&base, "b"), "one", "red");
+        let branch = inks(&edit(&base, vec![to("badge", Some("t"))]), "badge", "blue");
+        let branch = edit(&branch, vec![Operation::InstanceDelete { id: "one-use".into() }, insert(words("one", "home", 7.0))]);
+        for (main, branch) in [(&main, &branch), (&branch, &main)] {
+            let review = every_mix(&base, main, branch, |merged, _| assert_instances_mirror(&merged.document));
+            assert_eq!(review.unresolved, ["instance:nested:$", "instance:one-use:$"]);
+        }
+    }
+
+    #[test]
+    fn an_edit_in_an_instance_both_sides_put_there_is_a_choice() {
+        let base = board_with_badges();
+        let main = says(&swap(&base, "title", "q"), "title-word", "Mine");
+        for ops in [vec![delete("word")], vec![delete("word"), insert(layer("word", Some("q-t"), 1.0))]] {
+            let branch = swap(&edit(&base, ops), "title", "q");
+            for (main, branch, theirs) in [(&main, &branch, Side::Main), (&branch, &main, Side::Branch)] {
+                let review = every_mix(&base, main, branch, |merged, picks| {
+                    let doc = &merged.document;
+                    assert_instances_mirror(doc);
+                    assert_eq!(doc.node_html("title").contains("Mine"), picks.values().all(|side| *side == theirs), "{picks:?}");
+                });
+                assert_eq!(review.unresolved, ["instance:q-at-title:overrides.title-word"]);
+            }
+        }
+    }
+
+    #[test]
+    fn an_instance_a_pick_keeps_has_its_layers_as_they_were_there() {
+        let base = board_with_badges();
+        let main = says(&base, "two-note", "Mine");
+        // The branch has something else where the copy was, in an instance it took apart, and in the template.
+        let branch = edit(&base, vec![delete("note"), insert(layer("note", Some("b"), 1.0))]);
+        let note = branch.bound_clone("two-use", "note").expect("copy");
+        let branch = detach(&branch, "two-use");
+        let branch = edit(&branch, vec![delete(&note), insert(layer("two-note", Some("two-b"), 1.0)), Operation::NodePatch { id: "two-note".into(), patch: NodePatch::Element {
+            tag: None, attributes: Default::default(), styles: [("--ink".to_owned(), Some("red".to_owned()))].into(),
+        } }]);
+        for (main, branch, theirs) in [(&main, &branch, Side::Main), (&branch, &main, Side::Branch)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                assert!(picks["instance:two-use:$"] != theirs || doc.node_html("two").contains("Mine"), "{picks:?}: {}", doc.node_html("two"));
+            });
+            assert_eq!(review.unresolved, ["node:two-note:$", "instance:two-use:$"]);
+        }
+    }
+
+    #[test]
+    fn two_instances_under_one_id_are_one_choice() {
+        let base = board_with_marks();
+        let (one, nested) = badge_in_one(&base);
+        let mine = says(&base, &format!("{one}-word"), "Mine");
+        // On a canvas layer, and on what was a copy in an instance that a side took apart.
+        for apart in [false, true] {
+            let base = if apart { base.clone() } else { swap(&base, "card", "q") };
+            let (id, record, main) = if apart { (one.as_str(), nested.clone(), mine.clone()) } else { ("card", "q-at-card".into(), says(&base, "card-word", "Mine")) };
+            let taken = || edit(&detach(&detach(&base, "one-use"), "two-use"), vec![Operation::ComponentDelete { id: "p".into() }]);
+            let branch = swap(&if apart { taken() } else { base.clone() }, id, "r");
+            let branch = says(&branch, &format!("{id}-sign"), "Theirs");
+            for (main, branch, side) in [(&main, &branch, Side::Main), (&branch, &main, Side::Branch)] {
+                let review = every_mix(&base, main, branch, |merged, picks| {
+                    let doc = &merged.document;
+                    assert_instances_mirror(doc);
+                    let kept = ["Mine", "Theirs"].map(|text| doc.node_html("home").contains(text));
+                    assert_eq!(kept, if picks.values().all(|pick| *pick == side) { [true, false] } else { [false, true] }, "{picks:?}");
+                });
+                assert_eq!(review.unresolved, [format!("instance:{record}:$")]);
+            }
+        }
+    }
+
+    #[test]
+    fn an_instance_put_in_a_slot_that_goes_is_next_to_the_copy_there() {
+        let base = board_with_marks();
+        let (one, _) = badge_in_one(&base);
+        let main = inks(&swap(&edit(&base, vec![slots("p", &["tray", "b"])]), &one, "r"), &one, "red");
+        let branch = edit(&base, vec![slots("p", &["tray", "badge"])]);
+        for (main, branch) in [(&main, &branch), (&branch, &main)] {
+            every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                assert_eq!(ink(doc, &one).as_deref(), Some("red"), "{picks:?}: {}", doc.node_html("home"));
+            });
+        }
+    }
+
+    #[test]
+    fn what_a_slot_holds_outlives_what_the_template_has_there() {
+        let base = board_with_badges();
+        let (one, _) = badge_in_one(&base);
+        let slot = edit(&base, vec![slots("p", &["tray", "b"]), Operation::InstanceDelete { id: "nested".into() }, insert(words("badge", "b", 3.0))]);
+        let branch = edit(&base, vec![to("badge", Some("t"))]);
+        // Where it was, edited, and out of the instance.
+        for main in [says(&slot, &format!("{one}-word"), "Mine"), says(&edit(&slot, vec![to(&one, Some("spare"))]), &format!("{one}-word"), "Mine")] {
+            for (main, branch, theirs) in [(&main, &branch, Side::Main), (&branch, &main, Side::Branch)] {
+                let review = every_mix(&base, main, branch, |merged, picks| {
+                    assert_instances_mirror(&merged.document);
+                    assert_eq!(merged.document.nodes.get(&format!("{one}-word")).is_some_and(|_| merged.document.node_html(&one).contains("Mine")), picks.values().all(|side| *side == theirs), "{picks:?}");
+                });
+                assert!(review.conflicts.len() < 2, "{:?}", review.unresolved);
+            }
+        }
+    }
+
+    #[test]
+    fn a_nested_instance_kept_from_a_slot_leaves_the_text_a_side_put_in_the_template() {
+        let base = board_with_marks();
+        let (one, nested) = badge_in_one(&base);
+        let main = edit(&swap(&base, "badge", "r"), vec![slots("p", &["tray", "badge"])]);
+        let branch = edit(&base, vec![slots("p", &["t"]), Operation::InstanceDelete { id: "nested".into() }, insert(words("badge", "b", 3.0))]);
+        let branch = says(&branch, &format!("{one}-word"), "Mine");
+        for (main, branch, theirs) in [(&main, &branch, Side::Branch), (&branch, &main, Side::Main)] {
+            every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_sound(doc);
+                assert_eq!(doc.node_html("one").contains("Mine"), picks[&format!("instance:{nested}:$")] == theirs, "{picks:?}");
+                // Nothing brings back the instance the template had, which neither side has there.
+                assert!(!doc.instances.contains_key("nested"), "{picks:?}");
+                if picks["component:p:props"] != theirs {
+                    assert!(["badge<", "sign<"].iter().any(|text| doc.node_html("one").contains(text)), "{picks:?}: {}", doc.node_html("one"));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_copy_both_sides_have_is_what_its_template_layer_became() {
+        let base = board_with_badges();
+        let side = swap(&base, "title", "q");
+        let changed = swap(&edit(&base, vec![delete("word"), insert(layer("word", Some("q-t"), 1.0))]), "title", "q");
+        assert!(changed.nodes.contains_key("title-word"), "the copies have one name");
+        for (main, branch) in [(&side, &changed), (&changed, &side)] {
+            let review = every_mix(&base, main, branch, |merged, _| assert_instances_mirror(&merged.document));
+            assert!(review.conflicts.is_empty(), "{:?}", review.unresolved);
+            assert_eq!(review.document.node_html("title"), changed.node_html("title"));
+        }
+    }
+
+    #[test]
+    fn a_layer_lifted_out_of_an_instance_in_a_template_is_the_copy_again() {
+        let base = board_with_badges();
+        let main = edit(&swap(&base, "a", "q"), vec![slots("p", &["tray", "b"])]);
+        let branch = edit(&base, vec![to("note", Some("a")), slots("p", &["tray", "a"])]);
+        for (main, branch) in [(&main, &branch), (&branch, &main)] {
+            every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                for id in ["one", "two"] {
+                    assert_eq!(doc.node_html(id).matches(">note<").count(), 1, "{picks:?}: {}", doc.node_html(id));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_choice_about_a_layer_is_the_one_about_the_instance_there() {
+        let base = board_with_badges();
+        let main = edit(&detach(&detach(&base, "one-use"), "two-use"), vec![Operation::ComponentDelete { id: "p".into() }]);
+        let main = says(&swap(&main, "one-b", "q"), "one-b-word", "Mine");
+        let branch = inks(&base, "one-b", "red");
+        for (main, branch, theirs) in [(&main, &branch, Side::Main), (&branch, &main, Side::Branch)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                // In `one`, or next to it when that is an instance and has its own copy there.
+                assert_eq!(doc.node_html("home").contains("Mine"), picks["node:one-b:$"] == theirs, "{picks:?}: {}", doc.node_html("home"));
+            });
+            assert!(!review.unresolved.contains(&"instance:q-at-one-b:$".to_owned()), "{:?}", review.unresolved);
+        }
+    }
+
+    #[test]
+    fn what_was_put_in_an_instance_that_a_pick_drops_is_in_the_layer_there() {
+        let base = board_with_badges();
+        let main = edit(&swap(&base, "card", "p"), vec![to("chip", Some("card-tray"))]);
+        let outer = main.instance_rooted_at("card").expect("outer instance").id.clone();
+        let badge = main.bound_clone(&outer, "badge").expect("nested badge copy");
+        let nested = main.instance_rooted_at(&badge).expect("nested instance").id.clone();
+        let badge_word = main.bound_clone(&nested, "word").expect("nested badge word");
+        let branch = edit(&base, vec![Operation::NodePatch { id: "card".into(), patch: NodePatch::Element {
+            tag: None, attributes: Default::default(), styles: [("--ink".to_owned(), Some("red".to_owned()))].into(),
+        } }]);
+        for (main, branch, theirs) in [(&main, &branch, Side::Main), (&branch, &main, Side::Branch)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                let kept = picks["node:card:$"] == theirs;
+                assert_eq!(parent(doc, "chip").as_deref(), Some(if kept { "card-tray" } else { "card" }));
+                assert_eq!(doc.nodes.contains_key("card-tray"), kept);
+                assert_eq!(doc.nodes.contains_key(&badge), kept);
+                assert_eq!(doc.nodes.contains_key(&badge_word), kept);
+            });
+            assert_eq!(review.unresolved, ["node:card:$"]);
+        }
+    }
+
+    #[test]
+    fn a_frame_a_pick_brings_back_is_where_a_side_moved_it() {
+        let base = board_with_panels();
+        let main = edit(&base, vec![delete("b"), insert(words("b", "a", 9.0))]);
+        let branch = says(&base, "one-note", "Mine");
+        for (main, branch, theirs) in [(&main, &branch, Side::Branch), (&branch, &main, Side::Main)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                assert_eq!((parent(doc, "b").as_deref(), doc.element("b").is_some()), (Some("a"), picks.values().all(|side| *side == theirs)));
+            });
+            assert_eq!(review.unresolved, ["instance:one-use:overrides.one-note"]);
+        }
+    }
+
+    #[test]
+    fn an_instance_a_side_put_somewhere_goes_with_its_component() {
+        let base = edit(&board_with_marks(), vec![]);
+        let used = swap(&base, "caption", "r");
+        let deleted = edit(&base, vec![Operation::ComponentDelete { id: "r".into() }]);
+        for (main, branch, theirs) in [(&used, &deleted, Side::Main), (&deleted, &used, Side::Branch)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                let kept = picks["component:r:$"] == theirs;
+                assert_eq!((doc.components.contains_key("r"), doc.instance_rooted_at("caption").is_some()), (kept, kept));
+                assert_eq!(doc.nodes["caption"].as_element().is_none(), !kept, "the text is back");
+            });
+            assert_eq!(review.unresolved, ["component:r:$"]);
+        }
+        // Where the other side deleted the layer too, that is the choice, and it brings the component back.
+        let deleted = edit(&deleted, vec![delete("caption")]);
+        for (main, branch, theirs) in [(&used, &deleted, Side::Main), (&deleted, &used, Side::Branch)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                assert_eq!((doc.components.contains_key("r"), doc.nodes.contains_key("caption")), (picks["node:caption:$"] == theirs, picks["node:caption:$"] == theirs));
+            });
+            assert_eq!(review.unresolved, ["node:caption:$"]);
+        }
+    }
+
+    #[test]
+    fn a_kept_layer_has_a_frame_whatever_else_is_picked() {
+        let base = board_with_badges();
+        let (one, nested) = badge_in_one(&base);
+        let own = says(&edit(&base, vec![slots("p", &["t"])]), &format!("{one}-word"), "Mine");
+        let own = inks(&own, "one", "red");
+        // The other side has text where the panel was, and no such component.
+        let gone = edit(&base, vec![
+            Operation::InstanceDelete { id: "one-use".into() }, Operation::InstanceDelete { id: "two-use".into() },
+            Operation::ComponentDelete { id: "p".into() }, Operation::ComponentDelete { id: "q".into() }, insert(words("one", "home", 7.0)),
+        ]);
+        for (main, branch, theirs) in [(&own, &gone, Side::Main), (&gone, &own, Side::Branch)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                assert_eq!(doc.node_html("home").contains("Mine"), picks[&format!("instance:{nested}:$")] == theirs, "{picks:?}: {}", doc.node_html("home"));
+            });
+            assert_eq!(review.unresolved.len(), 3, "{:?}", review.unresolved);
+        }
+    }
+
+    #[test]
+    fn a_layer_kept_from_a_frame_that_became_an_instance_goes_next_to_it() {
+        for open in [false, true] {
+            let base = if open { edit(&board_with_marks(), vec![slots("r", &["r-t"])]) } else { board_with_marks() };
+            let (edited, swapped) = (edit(&base, vec![retext("note")]), swap(&base, "b", "r"));
+            for (main, branch, theirs) in [(&edited, &swapped, Side::Main), (&swapped, &edited, Side::Branch)] {
+                let review = every_mix(&base, main, branch, |merged, picks| {
+                    let doc = &merged.document;
+                    assert_instances_mirror(doc);
+                    let kept = picks["node:note:$"] == theirs;
+                    assert_eq!(doc.nodes.contains_key("note"), kept);
+                    if kept { assert_eq!(parent(doc, "note").as_deref(), Some("t"), "a template's instance holds nothing of the template's"); }
+                });
+                assert_eq!(review.unresolved, ["node:note:$"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_plain_layer_that_becomes_an_instance_again_keeps_its_look() {
+        let base = board_with_badges();
+        let (one, nested) = badge_in_one(&base);
+        let edited = says(&base, &format!("{one}-word"), "Mine");
+        let plain = edit(&plain_badge(&base, "b"), vec![panel("three", "home", 9.0)]);
+        let plain = inks(&inks(&plain, "three-badge", "red"), &plain.bound_clone("one-use", "badge").expect("copy"), "red");
+        // The instance's own look wins, since that is what was picked.
+        for (edited, own) in [(&edited, "red"), (&inks(&edited, &one, "blue"), "blue")] {
+            for (main, branch, theirs) in [(edited, &plain, Side::Main), (&plain, edited, Side::Branch)] {
+                every_mix(&base, main, branch, |merged, picks| {
+                    let doc = &merged.document;
+                    assert_instances_mirror(doc);
+                    let kept = picks[&format!("instance:{nested}:$")] == theirs;
+                    assert_eq!(doc.instance_rooted_at("three-badge").is_some(), kept);
+                    assert_eq!(ink(doc, "three-badge").as_deref(), Some("red"));
+                    assert_eq!(ink(doc, &doc.bound_clone("one-use", "badge").expect("copy")).as_deref(), Some(if kept { own } else { "red" }));
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_look_goes_with_a_nested_instance_that_a_side_took_out() {
+        let base = board_with_badges();
+        let (one, nested) = badge_in_one(&base);
+        let out = says(&edit(&detach(&base, "one-use"), vec![to(&one, Some("home"))]), &format!("{one}-word"), "Mine");
+        let plain = says(&plain_badge(&base, "b"), "one-text", "Theirs");
+        let plain = inks(&plain, &plain.bound_clone("one-use", "badge").expect("copy"), "red");
+        for (main, branch, theirs) in [(&out, &plain, Side::Main), (&plain, &out, Side::Branch)] {
+            every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                if picks[&format!("instance:{nested}:$")] == theirs && picks["instance:one-use:$"] != theirs {
+                    let out = &doc.instances[&nested].root_id;
+                    assert_eq!((parent(doc, out).as_deref(), ink(doc, out).as_deref()), (Some("home"), Some("red")), "{picks:?}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_layer_moved_into_a_nested_instance_outlives_it() {
+        let base = edit(&board_with_badges(), vec![slots("q", &["q-t"])]);
+        let (one, _) = badge_in_one(&base);
+        let moved = edit(&base, vec![to("card", Some(&one))]);
+        for (main, branch) in [(&moved, &plain_badge(&base, "b")), (&plain_badge(&base, "b"), &moved)] {
+            every_mix(&base, main, branch, |merged, _| {
+                assert_instances_mirror(&merged.document);
+                assert_eq!(parent(&merged.document, "label").as_deref(), Some("card"));
+            });
+        }
+    }
+
+    #[test]
+    fn what_a_side_put_in_a_copy_goes_out_of_it_when_that_is_no_slot() {
+        let base = edit(&board_with_panels(), vec![insert(layer("wrap", Some("a"), 5.0))]);
+        let wrap = base.bound_clone("one-use", "wrap").expect("copy");
+        let put = edit(&edit(&base, vec![slots("p", &["tray", "a"])]), vec![to("one-text", Some(&wrap))]);
+        let moved = edit(&base, vec![to("wrap", Some("t"))]);
+        for (main, branch) in [(&put, &moved), (&moved, &put)] {
+            let (merged, _) = both_ways(&base, main, branch);
+            assert!(merged.conflicts.is_empty(), "{:?}", merged.unresolved);
+            assert_instances_mirror(&merged.document);
+            assert_eq!(parent(&merged.document, "one-text").as_deref(), Some("one-a"));
+        }
+    }
+
+    #[test]
+    fn an_interaction_on_a_copy_follows_the_copy_it_targets() {
+        use crate::interactions::{ATTRIBUTE, Action, Interaction, Trigger};
+        let base = board_with_panels();
+        let again = edit(&edit(&base, vec![delete("a")]), vec![insert(layer("a", Some("t"), 1.0)), insert(words("text", "a", 1.0))]);
+        let two = again.bound_clone("two-use", "a").expect("copy");
+        let hide = Interaction { id: "hide".into(), trigger: Trigger::Click, action: Action::SetAttribute { target: two, name: "hidden".into(), value: None } };
+        let raw = serde_json::to_string(&[hide]).expect("json");
+        let value = crate::Override::Attributes { attributes: [(ATTRIBUTE.to_owned(), Some(raw))].into(), properties: Default::default() };
+        let again = edit(&again, vec![Operation::InstanceSetOverride { instance_id: "two-use".into(), id: "two-b".into(), value }]);
+        let edited = says(&base, "one-text", "Mine");
+        for (main, branch) in [(&edited, &again), (&again, &edited)] {
+            let (merged, _) = both_ways(&base, main, branch);
+            let doc = &merged.document;
+            assert!(merged.conflicts.is_empty(), "{:?}", merged.unresolved);
+            let two = doc.bound_clone("two-use", "a").expect("copy");
+            assert!(matches!(&doc.interactions("two-b")[..], [Interaction { action: Action::SetAttribute { target, .. }, .. }] if *target == two), "{:?} {two}", doc.interactions("two-b"));
+        }
+    }
+
+    #[test]
+    fn a_plain_layer_in_the_place_of_an_instance_does_not_need_its_component() {
+        let base = board_with_badges();
+        let plain = edit(&plain_badge(&base, "b"), vec![Operation::ComponentDelete { id: "q".into() }]);
+        let edited = edit(&base, vec![retext("note")]);
+        for (main, branch) in [(&edited, &plain), (&plain, &edited)] {
+            let (merged, _) = both_ways(&base, main, branch);
+            let doc = &merged.document;
+            assert!(merged.conflicts.is_empty(), "{:?}", merged.unresolved);
+            assert_instances_mirror(doc);
+            assert!(!doc.components.contains_key("q") && !doc.nodes.contains_key("q-t"));
+        }
+    }
+
+    #[test]
+    fn a_new_nested_instance_follows_out_the_frame_it_was_added_to() {
+        let base = board_with_badges();
+        let added = edit(&base, vec![Operation::InstanceCreate {
+            id: Some("extra".into()), root_id: Some("extra-badge".into()), component_id: "q".into(), parent_id: Some("a".into()),
+            order: 3.0, props: Default::default(), slots: Default::default(),
+        }]);
+        let copy = added.bound_clone("one-use", "extra-badge").expect("copy");
+        let added = edit(&added, vec![Operation::InstanceSetOverride {
+            instance_id: added.instance_rooted_at(&copy).expect("nested instance").id.clone(), id: format!("{copy}-word"), value: crate::Override::Text { text: "Mine".into() },
+        }]);
+        let deleted = edit(&base, vec![delete("a"), delete("word")]);
+        for (main, branch) in [(&deleted, &added), (&added, &deleted)] {
+            let (merged, _) = both_ways(&base, main, branch);
+            assert!(merged.conflicts.is_empty(), "{:?}", merged.unresolved);
+            assert_eq!((&merged.document.nodes, &merged.document.instances), (&deleted.nodes, &deleted.instances));
+        }
+    }
+
+    #[test]
+    fn a_new_instance_takes_a_layer_into_the_slot_its_template_layer_went_into() {
+        let base = board_with_panels();
+        let moved = edit(&base, vec![insert(layer("wrap", Some("b"), 5.0)), to("text", Some("wrap"))]);
+        let used = edit(&base, vec![slots("p", &["tray", "b"]), panel("three", "home", 9.0)]);
+        for (main, branch) in [(&moved, &used), (&used, &moved)] {
+            let (merged, _) = both_ways(&base, main, branch);
+            assert!(merged.conflicts.is_empty(), "{:?}", merged.unresolved);
+            assert_instances_mirror(&merged.document);
+            assert_eq!(parent(&merged.document, "three-text").as_deref(), Some("three-b"), "`wrap` is no part of the new instance");
+        }
+    }
+
+    #[test]
+    fn a_detached_instance_keeps_its_layers_where_they_are() {
+        let base = board_with_panels();
+        let detached = edit(&detach(&base, "one-use"), vec![to("one-text", Some("one-b")), retext("one-note")]);
+        let edited = edit(&base, vec![retext("label")]);
+        for (main, branch) in [(&detached, &edited), (&edited, &detached)] {
+            let review = every_mix(&base, main, branch, |merged, _| assert_instances_mirror(&merged.document));
+            assert!(review.conflicts.is_empty(), "{:?}", review.unresolved);
+            assert_eq!(review.document.nodes, edit(&detached, vec![retext("label")]).nodes);
+            assert_eq!(review.document.instances, detached.instances);
+        }
+    }
+
+    #[test]
+    fn a_new_instance_of_a_component_the_other_side_deleted_is_a_choice() {
+        let base = board_with_a_button();
+        let unused = edit(&base, vec![Operation::InstanceDelete { id: "i".into() }]);
+        let used = edit(&unused, vec![Operation::InstanceCreate {
+            id: Some("j".into()), root_id: Some("fresh".into()), component_id: "c".into(), parent_id: Some("home".into()),
+            order: 5.0, props: Default::default(), slots: Default::default(),
+        }]);
+        let deleted = edit(&unused, vec![Operation::ComponentDelete { id: "c".into() }]);
+        for (main, branch) in [(&deleted, &used), (&used, &deleted)] {
+            let (kept_main, took_branch) = both_ways(&unused, main, branch);
+            assert_eq!(kept_main.unresolved, ["component:c:$"]);
+            for (doc, side) in [(&kept_main.document, main), (&took_branch.document, branch)] {
+                assert_eq!((&doc.nodes, &doc.instances, &doc.components), (&side.nodes, &side.instances, &side.components));
+                assert_eq!(doc.stylesheets, side.stylesheets);
+            }
+        }
+    }
+
+    #[test]
+    fn a_layer_moved_into_what_became_a_slot_is_the_instance_s_own() {
+        let base = board_with_panels();
+        let main = edit(&base, vec![
+            Operation::InstanceSetOverride { instance_id: "one-use".into(), id: "one-text".into(), value: crate::Override::Text { text: "Mine".into() } },
+            to("a", Some("b")),
+        ]);
+        let branch = edit(&base, vec![slots("p", &["tray", "b"])]);
+        for (main, branch) in [(&main, &branch), (&branch, &main)] {
+            let (merged, _) = both_ways(&base, main, branch);
+            assert!(merged.conflicts.is_empty(), "{:?}", merged.unresolved);
+            assert_instances_mirror(&merged.document);
+            assert_eq!(parent(&merged.document, "one-a").as_deref(), Some("one-b"));
+            assert!(!merged.document.is_bound("one-a"));
+            assert!(merged.document.node_html("one").contains("Mine"), "the layer keeps the text it had in the instance");
+        }
+    }
+
+    #[test]
+    fn a_layer_moved_into_a_new_instance_s_slot_keeps_the_slot() {
+        let base = board_with_panels();
+        let moved = edit(&base, vec![
+            panel("three", "home", 9.0),
+            to("card", Some("three-tray")),
+        ]);
+        let deleted = edit(&base, vec![delete("tray")]);
+        for (main, branch) in [(&moved, &deleted), (&deleted, &moved)] {
+            let review = every_mix(&base, main, branch, |merged, _| assert_instances_mirror(&merged.document));
+            assert_eq!(review.unresolved, ["node:card:parentId"]);
+            let (kept_main, took_branch) = both_ways(&base, main, branch);
+            for (doc, side) in [(&kept_main.document, main), (&took_branch.document, branch)] {
+                assert_eq!(parent(doc, "card"), parent(side, "card"));
+                assert_eq!(doc.nodes.contains_key("tray"), side.nodes.contains_key("tray"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_merge_leaves_an_instance_the_engine_left_short_as_it_was() {
+        // What a slot held by default joins the template when the slot goes, but not the instances.
+        let filled = edit(&board_with_panels(), vec![insert(words("hint", "tray", 1.0))]);
+        let base = edit(&filled, vec![Operation::ComponentSetProps { id: "p".into(), props: Vec::new() }]);
+        let main = edit(&base, vec![retext("label")]);
+        let branch = edit(&base, vec![retext("text")]);
+        let (merged, _) = both_ways(&base, &main, &branch);
+        assert!(merged.conflicts.is_empty(), "{:?}", merged.unresolved);
+        assert_eq!(ids(&merged.document), ids(&base));
+    }
+
+    #[test]
+    fn components_nested_in_each_other_say_what_to_undo() {
+        let base = edit(&board_with_panels(), vec![Operation::ComponentDefine {
+            component: Component { id: "q".into(), name: "Badge".into(), template_root_ids: vec!["q-t".into()], stylesheet_id: None, description: None, props: Vec::new(), program: None },
+            template: vec![layer("q-t", None, 1.0)], stylesheet: None,
+        }]);
+        let nest = |id: &str, component: &str, parent: &str| edit(&base, vec![Operation::InstanceCreate {
+            id: Some(id.into()), root_id: Some(format!("{id}-root")), component_id: component.into(), parent_id: Some(parent.into()),
+            order: 9.0, props: Default::default(), slots: Default::default(),
+        }]);
+        let error = merge(&base, &nest("in-panel", "q", "b"), &nest("in-badge", "p", "q-t"), &BTreeMap::new()).expect_err("a loop").to_string();
+        assert!(error.contains("“Panel” and “Badge” would end up inside each other. Take one of them out"), "{error}");
+    }
+
+    fn rule(id: &str, order: f64) -> StyleRule {
+        StyleRule { id: id.into(), selector: format!(".{id}"), declarations: Default::default(), conditions: Vec::new(), order }
+    }
+    fn sheet(id: &str) -> StyleSheet {
+        let root = StyleRule {
+            id: format!("{id}-root"), selector: ":root".into(), conditions: Vec::new(), order: 1.0,
+            declarations: serde_json::from_value(serde_json::json!({ "--ink": "black" })).expect("declarations"),
+        };
+        let plain = rule(&format!("{id}-plain"), 2.0);
+        StyleSheet {
+            id: id.into(), name: id.into(), order: 1.0,
+            rule_order: vec![root.id.clone(), plain.id.clone()],
+            rules: [root, plain].into_iter().map(|r| (r.id.clone(), r)).collect(),
+        }
+    }
+
+    #[test]
+    fn deleting_a_stylesheet_the_other_side_edited_is_a_conflict() {
+        let base = edit(&board(), vec![Operation::StylesheetInsert { stylesheet: sheet("theme") }]);
+        let deleted = edit(&base, vec![Operation::StylesheetDelete { id: "theme".into() }]);
+        let token = base.variable_ops(&[("ink".to_owned(), Some("blue".to_owned()))].into()).expect("token edit");
+        let edits = [
+            token,
+            vec![Operation::RuleInsert { stylesheet_id: "theme".into(), rule: rule("added", 3.0) }],
+            vec![Operation::RuleDelete { stylesheet_id: "theme".into(), id: "theme-plain".into() }],
+            vec![Operation::RuleMove { stylesheet_id: "theme".into(), id: "theme-plain".into(), order: 0.5 }],
+            vec![Operation::StylesheetPatch { id: "theme".into(), patch: ops::StylesheetPatch { name: Some("Brand".into()), order: None } }],
+        ];
+        for edited in edits.map(|ops| edit(&base, ops)) {
+            for (main, branch) in [(&deleted, &edited), (&edited, &deleted)] {
+                let (kept_main, took_branch) = both_ways(&base, main, branch);
+                assert_eq!(kept_main.unresolved, ["stylesheet:theme:$"]);
+                let conflict = &kept_main.conflicts[0];
+                assert_eq!((conflict.scope, conflict.target_id.as_str()), (Scope::Stylesheet, "theme"));
+                assert_eq!((conflict.main.is_none(), conflict.draft.is_none()), (main == &deleted, branch == &deleted));
+                // The survivor keeps every rule, the untouched ones too; the deletion leaves none.
+                assert_eq!(kept_main.document.stylesheets, main.stylesheets);
+                assert_eq!(kept_main.document.stylesheet_order, main.stylesheet_order);
+                assert_eq!(took_branch.document.stylesheets, branch.stylesheets);
+                assert_eq!(took_branch.document.stylesheet_order, branch.stylesheet_order);
+            }
+        }
+        for (main, branch) in [(&deleted, &base), (&base, &deleted)] {
+            let (merged, _) = both_ways(&base, main, branch);
+            assert!(merged.conflicts.is_empty() && merged.document.stylesheets.is_empty(), "an untouched stylesheet just goes");
+        }
+    }
+
+    /// Small random edits on both sides, merged under every mix of picks: whatever the shape,
+    /// no layer goes missing unless a side deleted it and the person agreed.
+    #[test]
+    fn no_mix_of_moves_deletes_and_picks_loses_a_layer() {
+        let base = edit(&Document::empty("d", "D", 0.0), vec![
+            insert(layer("a", None, 1.0)), insert(layer("b", Some("a"), 1.0)), insert(layer("c", Some("b"), 1.0)),
+            insert(layer("d", Some("b"), 2.0)), insert(layer("e", Some("a"), 2.0)), insert(layer("f", None, 2.0)),
+            insert(layer("g", Some("f"), 1.0)), insert(layer("h", None, 3.0)),
+        ]);
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut conflicted = 0;
+        for case in 0..1500 {
+            let mut side = |prefix: &str| {
+                let mut doc = base.clone();
+                for step in 0..1 + below(4) {
+                    let mut known: Vec<String> = doc.nodes.keys().cloned().collect();
+                    known.sort();
+                    if known.is_empty() { break; }
+                    let id = known[below(known.len())].clone();
+                    let target = (below(5) > 0).then_some(&known[below(known.len())]).map(String::as_str);
+                    let fresh = format!("{prefix}{step}");
+                    let ops = match below(8) {
+                        0..=3 => vec![to(&id, target)],
+                        4 | 5 => vec![delete(&id)],
+                        6 => vec![insert(layer(&fresh, target, 5.0)), to(&id, Some(&fresh))],
+                        _ => vec![Operation::NodePatch { id, patch: NodePatch::Element { tag: Some(fresh), attributes: Default::default(), styles: Default::default() } }],
+                    };
+                    // A move into its own subtree is refused, as in the editor.
+                    if let Ok(next) = doc.apply(&Transaction::new("Edit", ops)) { doc = next.document; }
+                }
+                doc
+            };
+            let (main, branch) = (side("m"), side("n"));
+            let review = merge(&base, &main, &branch, &BTreeMap::new()).expect("review merges");
+            conflicted += usize::from(!review.conflicts.is_empty());
+            let mixes = 1_usize << review.conflicts.len().min(5);
+            for mix in 0..mixes {
+                let picks: BTreeMap<_, _> = review.conflicts.iter().enumerate()
+                    .map(|(i, c)| (c.id.clone(), if mix >> (i % 5) & 1 == 1 { Side::Branch } else { Side::Main })).collect();
+                let merged = merge(&base, &main, &branch, &picks).expect("picked merges");
+                let context = || format!("case {case}, picks {picks:?}\nmain {}\nbranch {}\nmerged {}", main.to_json(), branch.to_json(), merged.document.to_json());
+                assert_eq!(merged.conflicts, review.conflicts, "{}", context());
+                assert!(merged.unresolved.is_empty(), "{}", context());
+                assert_sound(&merged.document);
+                let has = |id: &str| merged.document.nodes.contains_key(id);
+                for id in main.nodes.keys().chain(branch.nodes.keys()).collect::<BTreeSet<_>>() {
+                    match (base.nodes.get(id), main.nodes.get(id), branch.nodes.get(id)) {
+                        (_, Some(m), Some(b)) => {
+                            assert!(has(id), "`{id}` is on both sides and was lost: {}", context());
+                            let place = merged.document.nodes[id].parent_id();
+                            assert!(place == m.parent_id() || place == b.parent_id(), "`{id}` went somewhere new: {}", context());
+                            // Both moves are taken, or the layer is listed: as itself or in its loop.
+                            let was = base.nodes[id].parent_id();
+                            let expected = if m.parent_id() == was { b.parent_id() } else { m.parent_id() };
+                            let listed = review.conflicts.iter().any(|c| c.path == "parentId"
+                                && (c.target_id == *id || c.main.as_ref().is_some_and(|v| v.get(id).is_some())));
+                            assert!(listed || place == expected, "`{id}` lost its move without a conflict: {}", context());
+                        }
+                        // One side deleted it: gone unless it was edited and picked, or is needed.
+                        (Some(was), Some(now), None) | (Some(was), None, Some(now)) => {
+                            let picked = picks.get(&format!("node:{id}:$"));
+                            assert_eq!(picked.is_some(), was != now, "`{id}` was edited and deleted: {}", context());
+                            let keeper = if main.nodes.contains_key(id) { Side::Main } else { Side::Branch };
+                            assert!(picked != Some(&keeper) || has(id), "`{id}` was picked and lost: {}", context());
+                            assert!(!review.conflicts.is_empty() || !has(id), "`{id}` came back without a conflict: {}", context());
+                            // Whatever nobody touched goes or stays with its frame.
+                            let frame = was.parent_id().filter(|frame| main.nodes.contains_key(frame) != branch.nodes.contains_key(frame));
+                            assert!(was != now || frame.is_none_or(|frame| has(id) == has(frame)), "`{id}` left its frame: {}", context());
+                        }
+                        // New: there exactly while the frame it was made in is.
+                        (None, Some(new), None) | (None, None, Some(new)) => {
+                            assert_eq!(has(id), new.parent_id().is_none_or(has), "`{id}` left its frame: {}", context());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(conflicted > 300, "the cases reach the conflicts they are for: {conflicted}");
+    }
+
+    /// The same for components: whatever two people do to templates, instances, slots and what is
+    /// in them, every mix of picks leaves each instance an exact copy of its template.
+    #[test]
+    fn no_mix_of_component_edits_and_picks_breaks_an_instance() {
+        let component = |id: &str, name: &str, root: &str| Component { id: id.into(), name: name.into(), template_root_ids: vec![root.into()], stylesheet_id: None, description: None, props: Vec::new(), program: None };
+        let base = edit(&board_with_panels(), vec![
+            Operation::ComponentDefine { component: component("r", "Mark", "r-t"), template: vec![layer("r-t", None, 1.0), words("sign", "r-t", 1.0)], stylesheet: None },
+            Operation::ComponentDefine { component: component("q", "Badge", "q-t"), template: vec![layer("q-t", None, 1.0), words("word", "q-t", 1.0), layer("dot", Some("q-t"), 2.0)], stylesheet: None },
+            Operation::InstanceCreate {
+                id: Some("nested".into()), root_id: Some("badge".into()), component_id: "q".into(), parent_id: Some("b".into()),
+                order: 3.0, props: Default::default(), slots: Default::default(),
+            },
+        ]);
+        // The engine can also leave a component that no instance of is sound.
+        let works = |doc: &Document| {
+            let uses = doc.components.keys().map(|id| Operation::InstanceCreate {
+                id: None, root_id: None, component_id: id.clone(), parent_id: None, order: 9.0, props: Default::default(), slots: Default::default(),
+            }).collect();
+            doc.apply(&Transaction::new("Use", uses)).is_ok_and(|used| check_instances(&used.document).is_ok())
+        };
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let (mut checked, mut conflicted) = (0, 0);
+        for case in 0..600 {
+            // Half of the cases start from a shape a plain mix is rarely in: an override in a new
+            // instance of a panel the other side deletes a part of, a new slot on each side, or a
+            // nested instance that a side moves into a new slot and makes a plain layer there,
+            // while the other moves it elsewhere and has an override on a new copy.
+            type Edits = &'static [(usize, &'static str)];
+            let (with_use, with_deletion, with_slot): (Edits, Edits, Edits) = (&[(9, "part"), (11, "part")], &[(4, "part")], &[(14, "part")]);
+            let (replaced, moved): (Edits, Edits) = (&[(0, "badge"), (14, "frame"), (16, "badge")], &[(0, "badge"), (9, "part"), (11, "part")]);
+            let (main_first, branch_first): (Edits, Edits) = match case % 10 {
+                1 => (with_use, with_deletion),
+                2 => (with_deletion, with_use),
+                3 => (with_slot, with_slot),
+                4 => (replaced, moved),
+                5 => (moved, replaced),
+                _ => (&[], &[]),
+            };
+            let mut side = |prefix: &str, first: Edits| {
+                let frame = ["a", "b", "t"][below(3)];
+                let (mut doc, mut edits) = (base.clone(), first.len() + 1 + below(4));
+                for step in 0..24 {
+                    let mut known: Vec<String> = doc.nodes.keys().cloned().collect();
+                    if edits == 0 || known.is_empty() { break; }
+                    known.sort();
+                    let mut uses: Vec<Instance> = doc.instances.values().cloned().collect();
+                    uses.sort_by(|a, b| a.id.cmp(&b.id));
+                    let mut pick = || known[below(known.len())].clone();
+                    let (mut id, mut target, fresh) = (pick(), pick(), format!("{prefix}{step}"));
+                    let mut component = if below(3) > 0 { "p" } else { "q" };
+                    let mut edit = below(19);
+                    if let Some((first, on)) = first.get(step) {
+                        let part = match *on { "part" => ["a", "b", "text", "note", "badge"][below(5)], "frame" => frame, on => on };
+                        (edit, id, target, component) = (*first, part.into(), if *first == 0 { frame } else { "home" }.into(), "p");
+                        uses.retain(|inst| if edit == 16 { inst.root_id == id } else { !base.instances.contains_key(&inst.id) });
+                    }
+                    let ops = match edit {
+                        0..=3 => vec![to(&id, Some(&target))],
+                        // The engine lets a template root go without its component.
+                        4 | 5 if !matches!(id.as_str(), "t" | "q-t" | "r-t") => vec![delete(&id)],
+                        6 | 7 => vec![insert(layer(&fresh, Some(&target), 5.0)), to(&id, Some(&fresh))],
+                        8 => {
+                            let styles = [("--ink".to_owned(), Some(fresh.clone()))].into();
+                            let patch = match &doc.nodes[&id] {
+                                Node::Text(_) => NodePatch::Text { text: fresh },
+                                Node::Element(_) if below(3) > 0 => NodePatch::Element { tag: None, attributes: Default::default(), styles },
+                                Node::Element(_) => NodePatch::Element { tag: Some(fresh), attributes: Default::default(), styles: Default::default() },
+                            };
+                            vec![Operation::NodePatch { id, patch }]
+                        }
+                        // Nesting goes one way here; `components_nested_in_each_other…` has the other.
+                        9 | 10 if component == "q" && doc.template_owner(&target).as_deref() != Some("r") || !matches!(doc.template_owner(&target).as_deref(), Some("q" | "r")) => vec![Operation::InstanceCreate {
+                            id: Some(format!("{fresh}-use")), root_id: Some(fresh), component_id: component.into(), parent_id: Some(target),
+                            order: 4.0, props: Default::default(), slots: Default::default(),
+                        }],
+                        11 | 12 if !uses.is_empty() => {
+                            let inst = &uses[below(uses.len())];
+                            let live = inst.bindings.keys().nth(below(inst.bindings.len())).expect("binding").clone();
+                            let value = if matches!(doc.nodes[&live], Node::Text(_)) { crate::Override::Text { text: fresh } } else {
+                                crate::Override::CustomProperties { properties: [("--ink".to_owned(), Some(fresh))].into() }
+                            };
+                            vec![Operation::InstanceSetOverride { instance_id: inst.id.clone(), id: live, value }]
+                        }
+                        13 if !uses.is_empty() => {
+                            let inst = &uses[below(uses.len())];
+                            let layers = clipboard::Layers::standalone(&doc, std::slice::from_ref(&inst.root_id), Some(&inst.id)).expect("layers");
+                            let mut ops = vec![Operation::InstanceDelete { id: inst.id.clone() }];
+                            if below(2) == 0 { ops.push(layers.into_operation()); }
+                            ops
+                        }
+                        // Something else where an instance was, under its id.
+                        16 if !uses.is_empty() => {
+                            let inst = &uses[below(uses.len())];
+                            let node = &doc.nodes[&inst.root_id];
+                            let plain = insert(layer(node.id(), node.parent_id(), node.order()));
+                            vec![Operation::InstanceDelete { id: inst.id.clone() }, match (below(4), node.parent_id()) {
+                                (0, Some(frame)) => insert(words(node.id(), frame, node.order())),
+                                (1, Some(frame)) if doc.template_owner(frame).as_deref() != Some("r") => Operation::InstanceCreate {
+                                    id: Some(format!("{fresh}-use")), root_id: Some(inst.root_id.clone()), component_id: "r".into(), parent_id: Some(frame.into()),
+                                    order: node.order(), props: Default::default(), slots: Default::default(),
+                                },
+                                _ => plain,
+                            }]
+                        }
+                        // Text where an element was, or the other way around.
+                        17 if doc.nodes[&id].parent_id().is_some() => {
+                            let node = &doc.nodes[&id];
+                            let frame = node.parent_id().unwrap_or_default();
+                            vec![delete(&id), insert(if node.as_element().is_none() { layer(&id, Some(frame), node.order()) } else { words(&id, frame, node.order()) })]
+                        }
+                        // An instance where a plain layer was.
+                        18 if doc.nodes[&id].parent_id().is_some() && !matches!(doc.template_owner(&id).as_deref(), Some("q" | "r")) => {
+                            let node = &doc.nodes[&id];
+                            vec![delete(&id), Operation::InstanceCreate {
+                                id: Some(format!("{fresh}-use")), root_id: Some(id.clone()), component_id: "q".into(), parent_id: node.parent_id().map(Into::into),
+                                order: node.order(), props: Default::default(), slots: Default::default(),
+                            }]
+                        }
+                        14 => {
+                            // One more slot, or this one instead of the others.
+                            let mut props = doc.components.get(component).map(|c| c.props.clone()).filter(|_| below(3) > 0).unwrap_or_default();
+                            props.push(PropDef { name: fresh, kind: PropKind::Slot { target: id } });
+                            vec![Operation::ComponentSetProps { id: component.into(), props }]
+                        }
+                        _ => uses.iter().filter(|i| i.component_id == component && doc.template_owner(&i.root_id).is_none() && doc.parent_instance(i).is_none())
+                            .map(|i| Operation::InstanceDelete { id: i.id.clone() }).chain([Operation::ComponentDelete { id: component.into() }]).collect(),
+                    };
+                    // What the engine refuses is no edit; what it leaves broken on its own is not the merge's.
+                    if let Ok(next) = doc.apply(&Transaction::new("Edit", ops)) {
+                        let mut next = next.document;
+                        for inst in next.instances.values_mut() { inst.overrides.retain(|live, _| inst.bindings.contains_key(live)); }
+                        if works(&next) {
+                            doc = next;
+                            edits -= 1;
+                        }
+                    }
+                }
+                doc
+            };
+            let (main, branch) = (side("m", main_first), side("n", branch_first));
+            checked += 1;
+            let review = every_mix(&base, &main, &branch, |merged, picks| {
+                let doc = &merged.document;
+                let listed = || merged.conflicts.iter().map(|c| c.id.as_str()).collect::<Vec<_>>();
+                let context = || format!("case {case}, picks {picks:?} of {:?}\nmain {}\nbranch {}\nmerged {}", listed(), main.to_json(), branch.to_json(), doc.to_json());
+                assert_sound(doc);
+                // Content outlives a slot that is taken away, as in the engine, which will not
+                // duplicate such an instance. Check it without that content, which must not be
+                // something the instance around it also has a copy of. A copy given another tag is a
+                // layer of its own, and so is a nested instance taken apart: no override says that.
+                let holder = |doc: &Document, id: &str| doc.instances.values().find(|inst| inst.root_id != id && inst.bindings.contains_key(id)).cloned();
+                // A copy is known by its instance and template layer: the merge can use the other side's name.
+                let named = |id: &str| -> Vec<String> {
+                    let mut names = vec![id.to_owned()];
+                    let versions = [&base, &main, &branch, doc];
+                    for inst in versions.iter().flat_map(|doc| doc.instances.values()) {
+                        let Some(template) = inst.bindings.get(id).filter(|_| inst.root_id != id) else { continue };
+                        let twins = versions.iter().filter_map(|doc| doc.instances.get(&inst.id).or_else(|| {
+                            let (outer, copied) = versions.iter().find_map(|doc| holder(doc, &inst.root_id).map(|outer| (outer.id.clone(), outer.bindings[&inst.root_id].clone())))?;
+                            let root = doc.instances.get(&outer)?.bindings.iter().find(|(_, template)| **template == copied)?.0;
+                            doc.instance_rooted_at(root)
+                        }));
+                        names.extend(twins.flat_map(|inst| inst.bindings.iter().filter(|(_, of)| *of == template).map(|(live, _)| live.clone())));
+                    }
+                    names
+                };
+                fn parent_of<'a>(doc: &'a Document, id: &str) -> Option<&'a str> { doc.nodes.get(id)?.parent_id() }
+                let guests: Vec<&Node> = doc.nodes.values().filter(|node| holder(doc, node.id()).is_none()
+                    && node.parent_id().is_some_and(|frame| !doc.accepts_children(frame))
+                    && [&main, &branch].iter().any(|side| named(node.id()).iter().any(|id| parent_of(side, id).is_some_and(|frame| named(frame).iter().any(|id| Some(id.as_str()) == node.parent_id())) && holder(side, id).is_none()))).collect();
+                let mut rest = doc.clone();
+                for guest in guests {
+                    // What it was a copy of, which for the default content of a slot only its name says.
+                    let was = [&base, &main, &branch].into_iter().find_map(|side| holder(side, guest.id()))
+                        .map(|inst| (inst.id.clone(), inst.bindings[guest.id()].clone()))
+                        .or_else(|| doc.instances.values().find_map(|inst| Some((inst.id.clone(), guest.id().strip_prefix(&format!("{}-", inst.root_id))?.to_owned()))));
+                    if let Some((id, template)) = &was
+                        && let Some(now) = doc.instances.get(id)
+                        && std::iter::successors(guest.parent_id(), |at| parent_of(doc, at)).any(|at| at == now.root_id)
+                    {
+                        let made = |id: &str| (doc.element(id).map(|e| e.tag.clone()), doc.instance_rooted_at(id).map(|inst| inst.component_id.clone()));
+                        // One taken apart holds layers of the instance's own, which no copy does.
+                        let apart = doc.instance_rooted_at(guest.id()).is_none() && [&base, &main, &branch].iter().filter_map(|side| side.instance_rooted_at(guest.id()))
+                            .flat_map(|was| was.bindings.keys()).any(|part| part != guest.id() && doc.nodes.contains_key(part));
+                        assert!(apart || made(guest.id()) != made(template) || !now.bindings.values().any(|t| t == template), "`{}` is there twice: {}", guest.id(), context());
+                    }
+                    for id in std::iter::once(guest.id().to_owned()).chain(doc.descendants(&doc.index(), guest.id())) { rest.nodes.remove(&id); }
+                }
+                let left = rest.nodes.clone();
+                rest.instances.retain(|_, inst| left.contains_key(&inst.root_id));
+                check_instances(&rest).unwrap_or_else(|e| panic!("{e}: {}", context()));
+
+                let bound = [&base, &main, &branch].map(Document::bound_index);
+                for id in main.nodes.keys().filter(|id| branch.nodes.contains_key(id)) {
+                    assert!(doc.nodes.contains_key(id) || bound.iter().any(|bound| bound.contains_key(id)), "`{id}` is on both sides and was lost: {}", context());
+                }
+                let mark = |node: &Node| match node {
+                    Node::Text(t) => Some(t.text.clone()),
+                    Node::Element(e) => e.styles.get("--ink").cloned(),
+                };
+                let shows = |id: &str, text: &str| named(id).iter().any(|id| doc.nodes.get(id).and_then(mark).as_deref() == Some(text));
+                let listed = |ids: &[&str]| merged.conflicts.iter().any(|c| ids.iter().any(|id| named(id).iter().any(|id| *id == c.target_id || c.path.split('.').nth(1) == Some(id))));
+                // Whether the layer itself is a choice, and not only what is set on it.
+                let moved = |id: &str| merged.conflicts.iter().any(|c| c.scope == Scope::Node && named(id).contains(&c.target_id));
+                // Whether the sides have different things under this id, and a choice was about one of them:
+                // about the layer, what is in it, or an instance with a copy of any of that.
+                let traded = |id: &str| {
+                    let made = |doc: &Document| named(id).iter().find_map(|id| Some((doc.nodes.get(id)?.as_element().is_some(), doc.instance_rooted_at(id).map(|inst| inst.component_id.clone()))));
+                    let versions = [&base, &main, &branch];
+                    let mut about: BTreeSet<String> = named(id).into_iter().collect();
+                    let instances = || versions.iter().flat_map(|doc| doc.instances.values());
+                    for _ in 0..2 {
+                        let inside: Vec<String> = versions.iter().flat_map(|doc| { let index = doc.index(); about.iter().flat_map(|id| doc.descendants(&index, id)).collect::<Vec<_>>() }).collect();
+                        about.extend(inside);
+                        let copies: Vec<String> = instances().flat_map(|inst| &inst.bindings).filter(|(_, of)| about.contains(*of)).map(|(live, _)| live.clone()).collect();
+                        about.extend(copies);
+                    }
+                    let records: Vec<String> = instances().filter(|inst| inst.bindings.keys().any(|live| about.contains(live))).map(|inst| inst.id.clone()).collect();
+                    about.extend(records);
+                    made(&main) != made(&branch) && merged.conflicts.iter().any(|c| about.contains(&c.target_id))
+                };
+                for (side, other, keeper) in [(&main, &branch, Side::Main), (&branch, &main, Side::Branch)] {
+                    // The other side alone has a nested instance there, whose edits were a choice.
+                    let swapped = |id: &str| named(id).iter().any(|id| side.instance_rooted_at(id).is_none() && holder(other, id).is_some()
+                        && other.instance_rooted_at(id).is_some_and(|inst| picks.contains_key(&format!("instance:{}:$", inst.id))));
+                    // Whether `id` was added inside something the other side deleted: it follows that out.
+                    let follows_out = |id: &str| {
+                        let mut next: Vec<&str> = side.nodes[id].parent_id().into_iter().collect();
+                        while let Some(at) = next.pop() {
+                            if base.nodes.contains_key(at) || other.nodes.contains_key(at) {
+                                if other.element(at).is_none() { return true; }
+                            } else {
+                                next.extend(side.nodes[at].parent_id());
+                                next.extend(side.instances.values().filter_map(|inst| inst.bindings.get(at)).map(String::as_str));
+                            }
+                        }
+                        false
+                    };
+                    for inst in side.instances.values() {
+                        // The instance on the canvas this one is nested in, and what each layer on the way copies.
+                        let (mut outer, mut copied) = (inst.clone(), Vec::new());
+                        while let Some(next) = holder(side, &outer.root_id) {
+                            copied.push(next.bindings[&outer.root_id].clone());
+                            outer = next;
+                        }
+                        for (live, value) in &inst.overrides {
+                            if base.instances.get(&inst.id).is_some_and(|was| was.overrides.get(live) == Some(value)) { continue; }
+                            let text = match value {
+                                crate::Override::Text { text } => text.clone(),
+                                crate::Override::CustomProperties { properties } | crate::Override::Attributes { properties, .. } => properties["--ink"].clone().expect("ink"),
+                            };
+                            let kept = shows(live, &text);
+                            // A template layer is text or an element, whatever is picked in two instances.
+                            let other_kind = std::iter::once(&inst.bindings[live]).chain(&copied)
+                                .any(|template| doc.nodes.get(template).zip(side.nodes.get(template)).is_some_and(|(now, was)| now.as_element().is_some() != was.as_element().is_some()));
+                            // The merge can use the other side's name for an instance too.
+                            let roots = named(&inst.root_id);
+                            let mut about: Vec<&str> = [&base, &main, &branch].iter().flat_map(|doc| doc.instances.values())
+                                .filter(|own| own.component_id == inst.component_id && roots.contains(&own.root_id)).map(|own| own.id.as_str()).collect();
+                            let choice: Vec<String> = about.iter().flat_map(|id| [format!("instance:{id}:$"), format!("instance:{id}:overrides.{live}")]).collect();
+                            assert!(kept || !choice.iter().any(|id| picks.get(id) == Some(&keeper)) || moved(live) || swapped(live) || other_kind, "the override on `{live}` was picked and lost: {}", context());
+                            copied.push(inst.bindings[live].clone());
+                            let added = |id: &str| !base.nodes.contains_key(id) && !other.nodes.contains_key(id);
+                            let gone = (added(&outer.root_id) && follows_out(&outer.root_id))
+                                || (!base.instances.contains_key(&inst.id) && base.nodes.contains_key(&outer.root_id) && other.element(&outer.root_id).is_none())
+                                || (!base.instances.contains_key(&inst.id) && base.instances.contains_key(&outer.id) && !other.instances.contains_key(&outer.id) && !named(&inst.root_id).iter().any(|id| other.nodes.contains_key(id)))
+                                || copied.iter().any(|template| added(template) && follows_out(template));
+                            copied.pop();
+                            let instead = || std::iter::once(&inst.root_id).chain(&copied).chain([&outer.root_id, &inst.bindings[live]]).any(|id| traded(id));
+                            about.extend([live.as_str(), &outer.id, &outer.component_id]);
+                            assert!(kept || gone || swapped(live) || instead() || listed(&about), "the override on `{live}` was lost: {}", context());
+                        }
+                    }
+                    for node in side.nodes.values().filter(|node| !side.is_bound(node.id())) {
+                        let Some(was) = base.nodes.get(node.id()) else { continue };
+                        let Some(text) = mark(node).filter(|text| mark(was).as_ref() != Some(text)) else { continue };
+                        // The instances it was in: a side that detached them edits their layers. And its
+                        // template layer, when the edit was to that before the side freed the copy. An
+                        // override of the other side goes over such an edit. And the instances with a copy of
+                        // the one it was in the template, whose edits bring that one back.
+                        let (mut held, mut overridden) = (vec![node.id().to_owned()], false);
+                        held.extend([&base, &main, &branch].into_iter().flat_map(|doc| doc.instances.values().filter(|inst| {
+                            holder(doc, &inst.root_id).is_some_and(|outer| outer.bindings[&inst.root_id] == node.id())
+                        })).map(|inst| inst.id.clone()));
+                        held.extend(base.instance_rooted_at(node.id()).map(|inst| inst.id.clone()));
+                        let mut at = node.id().to_owned();
+                        while let Some(inst) = holder(&base, &at) {
+                            let template = &inst.bindings[&at];
+                            if side.nodes.get(template).and_then(mark).as_ref() == Some(&text) {
+                                held.push(template.clone());
+                                overridden |= other.instances.values().any(|inst| inst.overrides.contains_key(node.id()));
+                            }
+                            held.push(inst.id);
+                            at = inst.root_id;
+                        }
+                        // Text where a frame was takes out what is in that, so a choice about any of it is one about this.
+                        if node.as_element().is_none() && was.as_element().is_some() {
+                            for id in doc.descendants(&doc.index(), node.id()) {
+                                held.extend(doc.instance_rooted_at(&id).map(|inst| inst.id.clone()));
+                                held.push(id);
+                            }
+                        }
+                        let held: Vec<&str> = held.iter().map(String::as_str).collect();
+                        assert!(shows(node.id(), &text) || overridden || listed(&held) || traded(node.id()), "the edit to `{}` was lost: {}", node.id(), context());
+                    }
+                }
+            });
+            // What a copy is, and where, is up to its template layer. It is a choice only once a side has
+            // it as a layer of its own, and its place once that side put it elsewhere itself.
+            let versions = [&base, &main, &branch];
+            for (id, path) in review.conflicts.iter().filter(|c| c.scope == Scope::Node).map(|c| (c.target_id.as_str(), &c.path)) {
+                let Some((inst, template)) = versions.iter().find_map(|doc| doc.instances.values()
+                    .find(|inst| inst.root_id != id && inst.bindings.contains_key(id)).map(|inst| (&inst.id, &inst.bindings[id]))) else { continue };
+                // The versions can have it under other names. Nor is one a side took apart a copy.
+                let names: BTreeSet<&str> = versions.iter().filter_map(|doc| doc.instances.get(inst)).flat_map(|inst| &inst.bindings)
+                    .filter(|(_, of)| *of == template).map(|(live, _)| live.as_str()).collect();
+                let free = |side: &Document| side.instances.get(inst).is_none_or(|inst| names.iter().any(|id| side.nodes.contains_key(id) && !inst.bindings.contains_key(*id)));
+                assert!(free(&main) || free(&branch), "case {case}: `{template}` is a choice for its copy `{id}` too\nmain {}\nbranch {}", main.to_json(), branch.to_json());
+                if path != "parentId" { continue; }
+                let nested = |doc: &Document| names.iter().any(|id| doc.instance_rooted_at(id).is_some());
+                let put = |side: &Document| !side.instances.contains_key(inst) || !nested(side) && versions.iter().any(|doc| nested(doc)) || names.iter().filter(|id| !side.instances[inst].bindings.contains_key(**id)).filter_map(|id| side.nodes.get(id)).any(|node| {
+                    let copied = node.parent_id().and_then(|frame| versions.iter().find_map(|doc| doc.instances.get(inst)?.bindings.get(frame)));
+                    side.nodes.get(template).is_none_or(|source| source.parent_id() != copied.map(String::as_str) || source.as_element().is_some() != node.as_element().is_some())
+                });
+                assert!(put(&main) || put(&branch), "case {case}: the move of `{template}` is a choice for its copy `{id}` too\nmain {}\nbranch {}", main.to_json(), branch.to_json());
+            }
+            conflicted += usize::from(!review.conflicts.is_empty());
+        }
+        assert!(conflicted > checked / 5, "the cases reach the conflicts they are for: {conflicted} of {checked}");
+    }
+}
+
 #[test]
 fn a_layer_added_inside_a_deleted_frame_follows_the_frame_out_of_the_merge() {
     let base = sample();
