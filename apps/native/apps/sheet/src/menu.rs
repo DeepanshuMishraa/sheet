@@ -105,8 +105,40 @@ impl Item {
 }
 
 #[derive(Clone, Debug)]
+pub struct Submenu {
+    pub id: String,
+    pub label: String,
+    mark: Option<Mark>,
+    pub enabled: bool,
+    pub entries: Vec<Entry>,
+}
+
+impl Submenu {
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Submenu {
+        Submenu { id: id.into(), label: label.into(), mark: None, enabled: true, entries: Vec::new() }
+    }
+    pub fn icon(mut self, glyph: &'static rune::Icon) -> Submenu {
+        self.mark = Some(Mark::Glyph(glyph));
+        self
+    }
+    pub fn enabled(mut self, on: bool) -> Submenu {
+        self.enabled = on;
+        self
+    }
+    pub fn item(mut self, item: Item) -> Submenu {
+        self.entries.push(Entry::Item(item));
+        self
+    }
+    pub fn separator(mut self) -> Submenu {
+        self.entries.push(Entry::Separator);
+        self
+    }
+}
+
+#[derive(Clone, Debug)]
 pub enum Entry {
     Item(Item),
+    Submenu(Submenu),
     Separator,
     /// A small caption over the items that follow.
     Heading(String),
@@ -307,15 +339,20 @@ pub fn file_button(t: &Theme) -> El {
 pub struct Menu {
     pub anchor: Anchor,
     pub entries: Vec<Entry>,
+    pub open_submenu: Option<String>,
     pub pick: Pick,
 }
 
 impl Menu {
     pub fn new(anchor: impl Into<Anchor>, pick: impl Fn(&mut App, &str, &mut Tx) + 'static) -> Menu {
-        Menu { anchor: anchor.into(), entries: Vec::new(), pick: Rc::new(pick) }
+        Menu { anchor: anchor.into(), entries: Vec::new(), open_submenu: None, pick: Rc::new(pick) }
     }
     pub fn item(mut self, item: Item) -> Menu {
         self.entries.push(Entry::Item(item));
+        self
+    }
+    pub fn submenu(mut self, submenu: Submenu) -> Menu {
+        self.entries.push(Entry::Submenu(submenu));
         self
     }
     pub fn separator(mut self) -> Menu {
@@ -327,12 +364,20 @@ impl Menu {
         self
     }
 
-    /// The ids of every item, in order.
+    /// The ids of every item, in order (including items inside submenus).
     pub fn ids(&self) -> impl Iterator<Item = &str> {
-        self.entries.iter().filter_map(|e| match e {
-            Entry::Item(i) => Some(i.id.as_str()),
-            _ => None,
-        })
+        fn collect<'a>(entries: &'a [Entry], out: &mut Vec<&'a str>) {
+            for e in entries {
+                match e {
+                    Entry::Item(i) => out.push(i.id.as_str()),
+                    Entry::Submenu(s) => collect(&s.entries, out),
+                    Entry::Separator | Entry::Heading(_) => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        collect(&self.entries, &mut out);
+        out.into_iter()
     }
 }
 
@@ -362,23 +407,7 @@ pub fn view(t: &Theme, menu: &Menu, app: &App) -> El {
         Anchor::Key(k) => (k.clone(), None),
         Anchor::Point([x, y]) => (POINT_KEY.to_owned(), Some(el().key(POINT_KEY).absolute(*x, *y).size(1.0, 1.0))),
     };
-    let mut list = col().w_full().padding(INSET);
-    let mut min_width: f32 = 178.0;
-    for (n, entry) in menu.entries.iter().enumerate() {
-        list = list.child(match entry {
-            Entry::Separator => el().w_full().py(4.0).px(ROW_PAD).child(el().w_full().h(1.0).fill(t.edge)),
-            Entry::Heading(title) => row().w_full().h(24.0).px(ROW_PAD).items_center()
-                .child(label(title.clone(), ty::LABEL, t.muted_fg)),
-            Entry::Item(item) => {
-                if let Some(detail) = &item.detail {
-                    let text = rune::text::measure(&item.label, &[], ty::SM, None).0 + rune::text::measure(detail, &[], ty::XS, None).0;
-                    let space = if item.mark.is_some() { 80.0 } else { 58.0 };
-                    min_width = min_width.max((text + space).ceil().min(320.0));
-                }
-                item_row(t, item, n, menu.pick.clone(), app)
-            }
-        });
-    }
+    let (list, min_width) = build_entries(t, &menu.entries, &menu.pick, app, menu.open_submenu.as_deref(), true);
     let panel = surface(t, col().key("menu/panel").role("menu").min_w(min_width).max_w(320.0))
         .child(col().key("menu/scroll").w_full().shrink().min_h(0.0).max_h(440.0).scroll(rune::ScrollSpec::default()).child(list))
         .anchored_fit(anchor_key, Side::Bottom, Align::Start, 6.0)
@@ -393,10 +422,91 @@ pub fn view(t: &Theme, menu: &Menu, app: &App) -> El {
     if let Some(p) = point {
         layer = layer.child(p);
     }
-    layer.child(panel)
+    layer = layer.child(panel);
+    if let Some(open_id) = &menu.open_submenu
+        && let Some((n, sub)) = menu.entries.iter().enumerate().find_map(|(n, e)| match e {
+            Entry::Submenu(sub) if sub.enabled && sub.id == *open_id => Some((n, sub)),
+            _ => None,
+        })
+    {
+        let (sub_list, sub_width) = build_entries(t, &sub.entries, &menu.pick, app, None, false);
+        let sub_panel = surface(t, col().key(format!("menu/subpanel/{}", sub.id)).role("menu").min_w(sub_width).max_w(320.0))
+            .child(col().key(format!("menu/subscroll/{}", sub.id)).w_full().shrink().min_h(0.0).max_h(440.0).scroll(rune::ScrollSpec::default()).child(sub_list))
+            .anchored_fit(format!("menu/sub/{n}/{}", sub.id), Side::Right, Align::Start, 4.0)
+            .animated_changes()
+            .transition(Transition::scale(0.98).combined(Transition::opacity()))
+            .transition_motion(mo::MENU_IN, mo::MENU_OUT)
+            .enter_in_instant()
+            .on_press(|_: &mut App| {});
+        layer = layer.child(sub_panel);
+    }
+    layer
 }
 
-fn item_row(t: &Theme, item: &Item, n: usize, pick: Pick, _app: &App) -> El {
+fn build_entries(
+    t: &Theme,
+    entries: &[Entry],
+    pick: &Pick,
+    app: &App,
+    open_submenu: Option<&str>,
+    close_sub_on_hover: bool,
+) -> (El, f32) {
+    let mut list = col().w_full().padding(INSET);
+    let mut min_width: f32 = 178.0;
+    for (n, entry) in entries.iter().enumerate() {
+        list = list.child(match entry {
+            Entry::Separator => el().w_full().py(4.0).px(ROW_PAD).child(el().w_full().h(1.0).fill(t.edge)),
+            Entry::Heading(title) => row().w_full().h(24.0).px(ROW_PAD).items_center()
+                .child(label(title.clone(), ty::LABEL, t.muted_fg)),
+            Entry::Item(item) => {
+                if let Some(detail) = &item.detail {
+                    let text = rune::text::measure(&item.label, &[], ty::SM, None).0 + rune::text::measure(detail, &[], ty::XS, None).0;
+                    let space = if item.mark.is_some() { 80.0 } else { 58.0 };
+                    min_width = min_width.max((text + space).ceil().min(320.0));
+                }
+                item_row(t, item, n, pick.clone(), app, close_sub_on_hover)
+            }
+            Entry::Submenu(sub) => submenu_row(t, sub, n, open_submenu == Some(sub.id.as_str())),
+        });
+    }
+    (list, min_width)
+}
+
+fn submenu_row(t: &Theme, sub: &Submenu, n: usize, open: bool) -> El {
+    let ink = t.ink;
+    let mut r = row().key(format!("menu/sub/{n}/{}", sub.id)).w_full().h(30.0)
+        .px(ROW_PAD).gap(9.0).radius(RADIUS - INSET).continuous_corners().items_center()
+        .role("menuitem").label(sub.label.clone());
+    if let Some(Mark::Glyph(symbol)) = &sub.mark {
+        r = r.child(rune::icon(symbol, 16.0).color(ink).opacity(0.76));
+    }
+    let style = rune::TextStyle { weight: 475.0, ..ty::MEDIUM };
+    r = r.child(label(sub.label.clone(), style, ink)
+        .truncate().help_when_truncated(sub.label.clone()).grow(1.0).min_w(0.0));
+    r = r.child(rune::icon(&solid::CHEVRON_RIGHT, 14.0).color(ink.alpha(0.55)));
+    if !sub.enabled {
+        return r.disabled(true).opacity(0.4);
+    }
+    let hover = ink.alpha(if t.dark { 0.09 } else { 0.06 });
+    if open {
+        r = r.fill(hover);
+    }
+    let id_hover = sub.id.clone();
+    let id_press = sub.id.clone();
+    r.felt().hover(hover).press(ink.alpha(0.15)).focusable(true).motion(mo::HOVER)
+        .on_hover(move |s: &mut App| {
+            if let Some(m) = &mut s.menu {
+                m.open_submenu = Some(id_hover.clone());
+            }
+        })
+        .on_press(move |s: &mut App| {
+            if let Some(m) = &mut s.menu {
+                m.open_submenu = Some(id_press.clone());
+            }
+        })
+}
+
+fn item_row(t: &Theme, item: &Item, n: usize, pick: Pick, _app: &App, close_sub_on_hover: bool) -> El {
     let danger = item.enabled && item.tone == Tone::Destructive;
     let ink = if danger { t.destructive } else { t.ink };
     let mut r = row().key(format!("menu/item/{n}/{}", item.id)).w_full().h(30.0)
@@ -442,10 +552,18 @@ fn item_row(t: &Theme, item: &Item, n: usize, pick: Pick, _app: &App) -> El {
     }
     let hover = ink.alpha(if danger { 0.11 } else if t.dark { 0.09 } else { 0.06 });
     let id = item.id.clone();
-    r.felt().hover(hover).press(ink.alpha(0.15)).focusable(true).motion(mo::HOVER).on_press(move |s: &mut App, tx: &mut Tx| {
+    let mut row = r.felt().hover(hover).press(ink.alpha(0.15)).focusable(true).motion(mo::HOVER).on_press(move |s: &mut App, tx: &mut Tx| {
         s.menu = None;
         pick(s, &id, tx);
-    })
+    });
+    if close_sub_on_hover {
+        row = row.on_hover(|s: &mut App| {
+            if let Some(m) = &mut s.menu {
+                m.open_submenu = None;
+            }
+        });
+    }
+    row
 }
 
 impl App {

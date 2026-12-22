@@ -71,6 +71,30 @@ impl Editor {
         (!ids.is_empty()).then(|| ids.iter().map(|id| self.doc.portable_node_html(id)).collect())
     }
 
+    /// The selection (or the whole page with nothing selected) as an SVG tuned for design tools.
+    pub fn selection_svg(&self) -> Result<sheet_render::vector::VectorExport, String> {
+        let images = self.images.synchronous();
+        let copy_roots = self.copy_roots();
+        let (root_refs, include_stage_background) = if !copy_roots.is_empty() {
+            (copy_roots.iter().map(String::as_str).collect::<Vec<_>>(), false)
+        } else {
+            (Vec::new(), true)
+        };
+        let fallback_root = if root_refs.is_empty() { self.page.as_deref() } else { None };
+        let opts = sheet_render::CaptureOptions {
+            root: fallback_root,
+            width: 1440.0,
+            pixel_ratio: self.export_scale,
+            format: sheet_render::ImageFormat::Png,
+            images: &images,
+        };
+        let svg_opts = sheet_render::vector::SvgOptions {
+            roots: &root_refs,
+            include_stage_background,
+        };
+        sheet_render::vector::svg_with(self.doc.clone(), &opts, &svg_opts).map_err(|e| e.to_string())
+    }
+
     /// The selection (or the whole page with nothing selected) as a React module.
     pub fn selection_code(&self, db: &Db, styling: Styling) -> Result<String, String> {
         if !self.additional_selection.is_empty() {
@@ -137,6 +161,23 @@ impl crate::App {
                 Some(html) => { e.paste_html_with_scope(db, html.trim(), CssScope::Local); }
                 None => e.status = Some("Copy HTML first, or use Paste for layers, images and Figma content.".into()),
             });
+        });
+    }
+
+    /// Copies the selection (or the page) as SVG with both `text/plain` and `image/svg+xml`
+    /// payloads so it pastes cleanly into Figma and code editors.
+    pub fn copy_svg(&mut self, tx: &mut rune::Tx) {
+        self.with_editor(|e, _| match e.selection_svg() {
+            Ok(out) => {
+                let bytes = out.svg.as_bytes().to_vec();
+                tx.copy_rich(rune::ClipboardContent::new(out.svg).with_type("image/svg+xml", bytes));
+                e.status = Some(if out.notes.is_empty() {
+                    "Copied as SVG.".into()
+                } else {
+                    format!("Copied as SVG — {}", out.notes.join(" "))
+                });
+            }
+            Err(err) => e.status = Some(format!("Could not copy as SVG. {err}")),
         });
     }
 
@@ -279,4 +320,34 @@ fn canvas_paste_converts_images_to_undoable_assets() {
             assert!(ed.doc.element(&id).is_some());
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn copy_as_svg_writes_plain_and_svg_mime_for_selection_and_multiselection() {
+    let mut app = crate::App::init_at(":memory:".into(), true);
+    app.create();
+    let mut ids = Vec::new();
+    app.with_editor(|ed, db| {
+        assert!(ed.paste_html(
+            db,
+            r#"<div style="position:absolute;left:10px;top:10px;width:80px;height:40px;background:#2248e8;border-radius:6px"></div><div style="position:absolute;left:110px;top:10px;width:60px;height:40px;background:#d05020"></div>"#,
+        ));
+        ids = ed.doc.roots.clone();
+        assert_eq!(ids.len(), 2);
+        ed.select(Some(ids[0].clone()));
+        ed.additional_selection = vec![ids[1].clone()];
+    });
+    let board = rune::clipboard::memory();
+    let mut rt = rune::Runtime::new(app, crate::view, (1100.0, 760.0), rune::Env::default());
+    rt.use_clipboard(&board);
+    rt.frame(0.0);
+    rt.update(|app, tx| app.layer_action("copy-svg", tx));
+    rt.frame(0.016);
+    let content = board.content().expect("clipboard content");
+    let text = content.text();
+    assert!(text.starts_with(r#"<svg xmlns="http://www.w3.org/2000/svg""#), "{text}");
+    assert!(text.contains(r#"width="160" height="40""#), "tight multi-selection bounds: {text}");
+    assert_eq!(board.read_format("image/svg+xml").as_deref(), Some(text.as_bytes()), "clipboard carries image/svg+xml alongside plain text");
+    assert_eq!(rt.state.editor().and_then(|e| e.status.as_deref()), Some("Copied as SVG."));
 }

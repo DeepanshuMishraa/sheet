@@ -135,6 +135,7 @@ impl Command {
             Copy => s.copy_layers(tx),
             Paste => s.paste_layers(tx),
             PasteLocal => s.paste_local_html(tx),
+            CopySvg => s.copy_svg(tx),
             React => s.copy_code(sheet_model::code::Styling::Inline, tx),
             Tailwind => s.copy_code(sheet_model::code::Styling::Tailwind, tx),
             Duplicate => s.with_editor(|e, db| e.duplicate(db)),

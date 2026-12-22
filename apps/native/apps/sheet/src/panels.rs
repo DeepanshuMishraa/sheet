@@ -393,6 +393,10 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
                 None => e.status = Some("The image could not be copied (too large for the clipboard, or it could not render). Try 1× or Export….".into()),
             });
         }));
+    } else if ed.export_format == ExportFormat::Svg {
+        actions = actions.child(ghost(t, "export/copy-svg", "Copy SVG").on_press(|s: &mut App, tx: &mut rune::Tx| {
+            s.copy_svg(tx);
+        }));
     }
     if image {
         let root = if ed.export_selection { ed.selected.as_ref().or(ed.page.as_ref()) } else { ed.page.as_ref() };
@@ -414,7 +418,7 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
         }
         match ed.export_format {
             ExportFormat::Webp => body = body.child(label("WebP keeps transparency, like PNG. JPG flattens alpha over white.", ty::XS, t.muted_fg).wrap().w_full()),
-            ExportFormat::Svg => body = body.child(label("Vector SVG: boxes, borders, gradients, icons, images and text stay editable. Shaders and blur need PNG.", ty::XS, t.muted_fg).wrap().w_full()),
+            ExportFormat::Svg => body = body.child(label("Vector SVG: boxes, borders, gradients, icons, images and text stay editable. Shaders embed as still frames; blur needs PNG.", ty::XS, t.muted_fg).wrap().w_full()),
             ExportFormat::Pdf => body = body.child(label("One PDF page at the chosen scale, as a flattened image. Use SVG for editable vectors.", ty::XS, t.muted_fg).wrap().w_full()),
             _ => {}
         }

@@ -80,6 +80,7 @@ commands! {
         Copy "copy" "Copy layers" "mod+c";
         Paste "paste" "Paste layers or HTML" "mod+v";
         PasteLocal "paste-local" "Paste HTML with local CSS";
+        CopySvg "copy-svg" "Copy as SVG";
         React "react" "Copy as React";
         Tailwind "tailwind" "Copy as Tailwind";
         Duplicate "duplicate" "Duplicate" "mod+d";

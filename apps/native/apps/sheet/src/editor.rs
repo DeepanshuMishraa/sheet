@@ -1222,7 +1222,7 @@ impl Editor {
 
     /// The file the Export tab makes: its bytes and a file name.
     pub fn export_file(&self, db: &Db) -> Result<(Vec<u8>, String), String> {
-        if self.export_format != ExportFormat::Json && self.export_selection && !self.additional_selection.is_empty() {
+        if !matches!(self.export_format, ExportFormat::Json | ExportFormat::Svg) && self.export_selection && !self.additional_selection.is_empty() {
             return Err("Group the selected layers to export them together, or choose Page.".into());
         }
         // Exports need every image now; the shared store would leave decoding ones out.
@@ -1250,6 +1250,9 @@ impl Editor {
                 serde_json::to_vec_pretty(&*doc).map(|b| (b, name("json"))).map_err(|e| e.to_string())
             }
             ExportFormat::Svg => {
+                if self.export_selection && !self.additional_selection.is_empty() {
+                    return self.selection_svg().map(|v| (v.svg.into_bytes(), name("svg")));
+                }
                 let opts = sheet_render::CaptureOptions { root: root.as_deref(), width: 1440.0, pixel_ratio: self.export_scale, format: sheet_render::ImageFormat::Png, images: &images };
                 sheet_render::vector::svg(self.doc.clone(), &opts).map(|v| (v.svg.into_bytes(), name("svg"))).map_err(|e| e.to_string())
             }

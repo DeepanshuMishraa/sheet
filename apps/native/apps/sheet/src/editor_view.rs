@@ -1073,8 +1073,13 @@ fn layer_menu(ed: &Editor, keys: &Bindings, at: rune::PointerPress) -> Menu {
         .item(item(Command::Copy, "Copy").icon(&solid::COPY).enabled(any))
         .item(item(Command::Paste, "Paste").icon(&solid::PASTE))
         .item(item(Command::PasteLocal, "Paste HTML with local CSS").icon(&solid::CODE_XML))
-        .item(item(Command::React, "Copy as React").icon(&solid::ATOM))
-        .item(item(Command::Tailwind, "Copy as Tailwind").icon(&solid::WIND))
+        .submenu(
+            crate::menu::Submenu::new("copy-as", "Copy as…")
+                .icon(&solid::COPY)
+                .item(item(Command::CopySvg, "Copy as SVG").icon(&solid::CODE_XML))
+                .item(item(Command::React, "Copy as React").icon(&solid::ATOM))
+                .item(item(Command::Tailwind, "Copy as Tailwind").icon(&solid::WIND)),
+        )
         .item(item(Command::Duplicate, "Duplicate").icon(&solid::COPY_PLUS).enabled(movable))
         .separator()
         .item(item(Command::Group, "Group").icon(&solid::GROUP).enabled(movable))
