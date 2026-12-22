@@ -1988,6 +1988,25 @@ fn font_picker(t: &Theme, ed: &Editor) -> El {
         })
 }
 
+/// The layer's words. At rest they take one line, cut with an ellipsis, with the whole text in
+/// the tooltip. Focused, the field grows to a few lines and then scrolls, so long copy never
+/// spills over the controls below.
+fn text_content(t: &Theme, edit: &rune::TextEdit) -> El {
+    let input = text_input(edit, ty::SM)
+        .key("prop/text")
+        .label("Text content")
+        .w_full()
+        .color(if edit.focused { t.ink } else { Color::TRANSPARENT })
+        .on_edit(|s: &mut App| s.editor_edit(|e| e.text_edit.as_mut()))
+        .on_submit(|s: &mut App, _| s.with_editor(|e, db| e.commit_text(db)));
+    let well = row().key("prop/text/well").min_h(28.0).w_full().px(8.0).py(4.0).radius(6.0).items_center().fill(t.field).border(1.0, t.field_edge)
+        .child(rune::auto_grow(input, 1, if edit.focused { 6 } else { 1 }));
+    if edit.focused { return well; }
+    let line = edit.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    well.child(row().absolute(0.0, 0.0).w_full().h_full().px(8.0).items_center()
+        .child(label(line, ty::SM, t.ink).key("prop/text/line").truncate().grow(1.0).min_w(0.0).help_when_truncated(edit.text.clone())))
+}
+
 /// Type: the words, font, weight, size, line height, tracking, alignment and underline.
 fn type_section(t: &Theme, ed: &Editor) -> El {
     let mut c = col().w_full().gap(6.0);
@@ -1997,17 +2016,7 @@ fn type_section(t: &Theme, ed: &Editor) -> El {
             if let Some(e) = s.editor_mut() && (e.canvas_text.is_some() || e.begin_canvas_text(&id)) { tx.focus("canvas-text", false); }
         }));
     } else if let Some(edit) = &ed.text_edit {
-        c = c.child(field_input(
-            t,
-            text_input(edit, ty::SM)
-                .key("prop/text")
-                .label("Text content")
-                .w_full()
-                .color(t.ink)
-                .on_edit(|s: &mut App| s.editor_edit(|e| e.text_edit.as_mut()))
-                .on_submit(|s: &mut App, _| s.with_editor(|e, db| e.commit_text(db))),
-            "prop/text",
-        ));
+        c = c.child(text_content(t, edit));
     }
     let current = ed.effective("font-weight").unwrap_or("400").to_owned();
     let family = ed.effective("font-family").and_then(|css| sheet_render::fonts::family_info(first_family(css)));

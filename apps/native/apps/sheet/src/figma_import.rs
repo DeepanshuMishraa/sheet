@@ -1,7 +1,7 @@
 //! Figma imports decode, plan, apply and prepare the page on workers. The editor
 //! only installs the completed revision; progress never exposes a partial import.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc::{self, Receiver, TryRecvError}};
 use std::time::Instant;
@@ -452,6 +452,36 @@ impl App {
 
 }
 
+/// The imported families Sheet neither bundles nor finds installed, and what draws them instead.
+struct MissingFonts {
+    families: Vec<String>,
+    fallback: Vec<String>,
+}
+
+fn missing_fonts(fonts: &BTreeSet<String>) -> Option<MissingFonts> {
+    use sheet_render::fonts;
+    let mut missing = MissingFonts { families: Vec::new(), fallback: Vec::new() };
+    for family in fonts.iter().filter(|name| !name.trim().is_empty() && fonts::family_info(name).is_none()) {
+        let drawn: Vec<_> = fonts::sample(family, 400, false, "Aa09").into_iter().filter(|font| font.substituted).collect();
+        if drawn.is_empty() { continue; }
+        missing.families.push(family.clone());
+        for font in drawn {
+            if !missing.fallback.contains(&font.family) { missing.fallback.push(font.family); }
+        }
+    }
+    (!missing.families.is_empty()).then_some(missing)
+}
+
+impl MissingFonts {
+    fn note(&self) -> String {
+        let (families, fallback) = (self.families.join(", "), self.fallback.join(" or "));
+        match self.families.len() {
+            1 => format!("1 font family is not bundled or installed, so its text is drawn in {fallback} and may wrap differently than in Figma: {families}. Install it and reopen Sheet to see it."),
+            count => format!("{count} font families are not bundled or installed, so their text is drawn in {fallback} and may wrap differently than in Figma: {families}. Install them and reopen Sheet to see them."),
+        }
+    }
+}
+
 fn apply_figma(db: &Db, target: &Target, import: &FigmaImport, into: &Destination, images: &sheet_render::Images, progress: &SharedProgress) -> Result<Completed, String> {
     let placement = || match into {
         Destination::Pages => Placement::Pages,
@@ -498,11 +528,19 @@ fn apply_figma(db: &Db, target: &Target, import: &FigmaImport, into: &Destinatio
                 inverse,
                 ..
             } => {
-                details.extend(plan.warnings);
-                let summary = format!(
+                let missing = missing_fonts(&plan.fonts);
+                let mut summary = format!(
                     "Imported {} Figma layers. {} use auto layout.",
                     plan.layer_count, plan.flex_count
                 );
+                if let Some(missing) = missing {
+                    summary.push_str(&match missing.families.len() {
+                        1 => " 1 font is missing.".to_owned(),
+                        count => format!(" {count} fonts are missing."),
+                    });
+                    details.push(missing.note());
+                }
+                details.extend(plan.warnings);
                 set_progress(progress, "Preparing the imported page…", 0, 0);
                 let display = Editor::prepare_import_display(&document, &root, images);
                 return Ok(Completed { revision, document, inverse, root, report: Report { summary, details }, assets: !assets.is_empty(), display });
@@ -828,6 +866,31 @@ mod tests {
             1
         );
         assert!(rt.state.figma_import.job.is_none());
+    }
+
+    #[test]
+    fn figma_import_reports_the_fonts_it_cannot_draw() {
+        let text = |id: &str, family: &str| serde_json::json!({
+            "id":id, "type":"TEXT", "name":id, "size":{"x":200,"y":40}, "characters":"Members only",
+            "style":{"fontFamily":family,"fontWeight":400,"fontSize":16}
+        });
+        let import = |children: Vec<serde_json::Value>| sheet_figma::from_rest(&serde_json::json!({"nodes":{"1:1":{"document":{
+            "id":"1:1", "type":"FRAME", "name":"Card", "size":{"x":320,"y":240}, "children":children
+        }}}})).expect("Figma layer response");
+        let mut app = App::init_at(":memory:".into(), true);
+        app.create();
+        app.with_editor(|editor, db| {
+            let report = editor.apply_figma(db, &import(vec![
+                text("1:2", "Sheet Missing Serif"), text("1:3", "Inter"), text("1:4", "Sheet Missing Hand"), text("1:5", "Sheet Missing Serif"),
+            ]), &Destination::Pages).expect("import");
+            assert!(report.summary.ends_with("2 fonts are missing."), "{}", report.summary);
+            assert!(report.details[0].starts_with("2 font families are not bundled"), "{:?}", report.details);
+            assert!(report.details[0].contains("Sheet Missing Hand, Sheet Missing Serif."), "{:?}", report.details);
+
+            let report = editor.apply_figma(db, &import(vec![text("1:2", "Inter")]), &Destination::Pages).expect("import");
+            assert!(!report.summary.contains("missing"));
+            assert!(!report.details.iter().any(|note| note.contains("font famil")), "{:?}", report.details);
+        });
     }
 
     #[test]

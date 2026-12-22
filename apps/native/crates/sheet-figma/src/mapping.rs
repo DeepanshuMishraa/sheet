@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use grafta_model::{
@@ -28,6 +28,8 @@ pub struct ImportPlan {
     pub layer_count: usize,
     pub flex_count: usize,
     pub warnings: Vec<String>,
+    /// Every font family the imported text names, as Figma spells it.
+    pub fonts: BTreeSet<String>,
 }
 
 type Styles = sheet_model::Props;
@@ -44,6 +46,7 @@ struct Mapper<'a> {
     operations: Vec<Operation>,
     roots: Vec<NodeId>,
     warnings: Vec<String>,
+    fonts: BTreeSet<String>,
     limit: usize,
     layer_count: usize,
     flex_count: usize,
@@ -70,6 +73,7 @@ pub fn plan(
         sources,
         tokens,
         warnings,
+        fonts: BTreeSet::new(),
         operations: Vec::new(),
         roots: Vec::new(),
         limit: MAX_NODES.saturating_sub(doc.nodes.len()),
@@ -189,6 +193,7 @@ pub fn plan(
         operations: map.operations,
         roots: map.roots,
         warnings: map.warnings,
+        fonts: map.fonts,
         layer_count: map.layer_count,
         flex_count: map.flex_count,
     })
@@ -800,6 +805,7 @@ impl Mapper<'_> {
             );
         }
         if let Some(text) = &node.text_style {
+            self.fonts.insert(text.font_family.clone());
             put(styles, "font-family", font_family(&text.font_family));
             put(
                 styles,
@@ -1102,9 +1108,10 @@ impl Mapper<'_> {
         }
     }
 
-    fn run_styles(&self, run: &TextRun) -> Styles {
+    fn run_styles(&mut self, run: &TextRun) -> Styles {
         let mut styles = Styles::new();
         if let Some(family) = &run.font_family {
+            self.fonts.insert(family.clone());
             put(&mut styles, "font-family", font_family(family));
         }
         if let Some(style) = &run.font_style {

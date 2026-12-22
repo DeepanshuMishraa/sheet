@@ -528,3 +528,20 @@ fn auto_layout_in_a_component_the_library_rejects_does_not_count() {
     };
     assert_ne!(hint(["VERTICAL", "NONE"]), hint(["NONE", "VERTICAL"]));
 }
+
+#[test]
+fn plans_list_every_font_family_including_overridden_runs() {
+    let import = from_rest(&json!({"nodes":{"1:1":{"document":{
+        "id":"1:1","type":"FRAME","name":"Card","size":{"x":320,"y":240},"children":[
+            {"id":"1:2","type":"TEXT","name":"Title","size":{"x":200,"y":40},"characters":"Hi you",
+             "style":{"fontFamily":"Habibi","fontWeight":400,"fontSize":16},
+             "characterStyleOverrides":[0,0,0,1,1,1],"styleOverrideTable":{"1":{"fontFamily":"Roboto"}}},
+            {"id":"1:3","type":"RECTANGLE","name":"Box","size":{"x":10,"y":10}}
+        ]
+    }}}}))
+    .expect("text response");
+    let plan = import
+        .plan(&Document::empty("fonts", "Fonts", 1.0), Placement::Pages, &BTreeMap::new())
+        .expect("font plan");
+    assert_eq!(plan.fonts.iter().collect::<Vec<_>>(), ["Habibi", "Roboto"]);
+}

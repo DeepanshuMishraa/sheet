@@ -2333,11 +2333,36 @@ impl Editor {
         self.selection().any(|selected| selected == id)
     }
 
-    /// Shift toggles one sibling. Clicking another container starts a new selection.
+    /// The layer a press at `deepest` selects. With Shift held it is the one around `deepest`
+    /// that sits beside the selection, however deep the pointer landed, so a Shift-click adds or
+    /// removes whole siblings instead of drilling into them.
+    pub fn pointer_target(&self, deepest: &str, direct: bool, shift: bool) -> NodeId {
+        let beside = shift.then(|| self.beside_selection(deepest)).flatten();
+        beside.unwrap_or_else(|| if direct { deepest.to_owned() } else { self.pick(deepest) })
+    }
+
+    fn beside_selection(&self, id: &str) -> Option<NodeId> {
+        let parent = self.doc.nodes.get(self.selected.as_ref()?)?.parent_id();
+        let mut at = Some(id);
+        while let Some(id) = at.filter(|id| self.page.as_deref() != Some(*id)) {
+            let node = self.doc.nodes.get(id)?;
+            if node.parent_id() == parent { return Some(id.to_owned()); }
+            at = node.parent_id();
+        }
+        None
+    }
+
+    /// Shift toggles one sibling. A Shift-click on a layer in another container leaves the
+    /// selection as it is, since only siblings can be selected together.
     pub fn select_pointer(&mut self, id: NodeId, shift: bool) {
-        let siblings = self.selected.as_ref().and_then(|sel| self.doc.nodes.get(sel))
-            .zip(self.doc.nodes.get(&id)).is_some_and(|(a, b)| a.parent_id() == b.parent_id());
-        if !shift || !siblings {
+        let selected = self.selected.as_ref().filter(|sel| self.page.as_ref() != Some(*sel));
+        let siblings = selected.and_then(|sel| self.doc.nodes.get(sel))
+            .zip(self.doc.nodes.get(&id)).map(|(a, b)| a.parent_id() == b.parent_id());
+        if shift && siblings == Some(false) {
+            self.status = Some("Only layers in the same container can be selected together. The selection is unchanged.".into());
+            return;
+        }
+        if !shift || siblings.is_none() {
             self.select(Some(id));
         } else if self.selected.as_ref() == Some(&id) {
             let mut rest = std::mem::take(&mut self.additional_selection).into_iter();

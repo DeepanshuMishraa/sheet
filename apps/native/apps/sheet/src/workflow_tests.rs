@@ -1477,6 +1477,101 @@ fn shift_click_nudges_and_groups_siblings_without_changing_their_order() {
 }
 
 #[test]
+fn canvas_shift_click_toggles_whole_siblings_and_never_drops_the_selection() {
+    use rune::{Mods, PhysicalInput, Runtime};
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| {
+        assert!(ed.paste_html(db, r#"<section data-name="A" style="position:absolute;left:0px;top:0px;width:200px;height:200px"><div data-name="A1" style="position:absolute;left:20px;top:20px;width:60px;height:60px"></div><div data-name="Group" style="position:absolute;left:100px;top:20px;width:80px;height:80px"><div data-name="Deep" style="position:absolute;left:10px;top:10px;width:60px;height:60px"></div></div></section>"#));
+        ed.select(None);
+        assert!(ed.paste_html(db, r#"<section data-name="B" style="position:absolute;left:240px;top:0px;width:200px;height:200px"><div data-name="B1" style="position:absolute;left:20px;top:20px;width:60px;height:60px"></div></section>"#));
+        ed.select(None);
+    });
+    let mut rt = Runtime::new(app, crate::view, (1440., 900.), rune::Env::default());
+    rt.on_key = Some(crate::on_key);
+    rt.frame(0.);
+    rt.settle_all();
+    rt.frame(0.016);
+    let click = |rt: &mut Runtime<App>, name: &str, mods: Mods| {
+        let ed = rt.state.editor().expect("editor");
+        let id = ed.doc.nodes.keys().find(|id| ed.doc.layer_name(id) == name).expect("layer").clone();
+        let [x, y, w, h] = ed.displayed_rect(&id).expect("layout");
+        let (x, y) = (ed.viewport[0] + ed.pan[0] + (x + w / 2.) * ed.zoom, ed.viewport[1] + ed.pan[1] + (y + h / 2.) * ed.zoom);
+        rt.physical_input(PhysicalInput::Modifiers(mods));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+        rt.frame(0.016);
+    };
+    let selected = |rt: &Runtime<App>| {
+        let ed = rt.state.editor().expect("editor");
+        ed.selection().map(|id| ed.doc.layer_name(id)).collect::<Vec<_>>()
+    };
+    let shift = Mods { shift: true, ..Mods::default() };
+    let cmd = Mods { cmd: true, ..Mods::default() };
+
+    click(&mut rt, "A1", Mods::default());
+    assert_eq!(selected(&rt), ["A"]);
+    click(&mut rt, "B1", shift);
+    assert_eq!(selected(&rt), ["A", "B"]);
+    // A quick second press counts as a double click, and still toggles the same layer.
+    click(&mut rt, "B1", shift);
+    assert_eq!(selected(&rt), ["A"]);
+    click(&mut rt, "B1", shift);
+    click(&mut rt, "A1", shift);
+    assert_eq!(selected(&rt), ["B"], "the first layer leaves whole instead of being drilled into");
+
+    click(&mut rt, "A1", cmd);
+    assert_eq!(selected(&rt), ["A1"]);
+    click(&mut rt, "Deep", shift);
+    assert_eq!(selected(&rt), ["A1", "Group"]);
+    click(&mut rt, "B1", shift);
+    assert_eq!(selected(&rt), ["A1", "Group"]);
+    assert!(rt.state.editor().expect("editor").status.as_deref().is_some_and(|s| s.contains("same container")));
+    let (x, y) = {
+        let ed = rt.state.editor().expect("editor");
+        (ed.viewport[0] + ed.pan[0] + 220. * ed.zoom, ed.viewport[1] + ed.pan[1] + 100. * ed.zoom)
+    };
+    rt.physical_input(PhysicalInput::Modifiers(shift));
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.016);
+    assert_eq!(selected(&rt), ["A1", "Group"], "empty canvas keeps the selection");
+}
+
+#[test]
+fn long_text_content_stays_on_one_line_until_it_is_edited() {
+    let copy = "A long paragraph that wraps well past one row of the inspector.\n".repeat(12);
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| ed.drop_text(db, [80., 80.], &copy));
+    let mut rt = rune::Runtime::new(app, crate::view, (1440., 900.), rune::Env::default());
+    rt.on_key = Some(crate::on_key);
+    rt.frame(0.);
+    rt.settle_all();
+    rt.frame(0.016);
+    let height = |rt: &rune::Runtime<App>, key: &str| {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).map(|e| e.rect[3])
+    };
+    assert_eq!(height(&rt, "prop/text/well"), Some(28.));
+    assert!(height(&rt, "prop/text/line").is_some_and(|h| h < 28.));
+    let (x, y) = rt.find("prop/text/line").expect("line");
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.016);
+    rt.settle_all();
+    rt.frame(0.016);
+    assert!(rt.state.editor().expect("editor").text_edit.as_ref().expect("text").focused);
+    assert!(height(&rt, "prop/text/line").is_none());
+    let open = height(&rt, "prop/text/well").expect("well");
+    assert!(open > 28. && open < 160., "{open}");
+    assert_eq!(rt.state.editor().expect("editor").text_edit.as_ref().expect("text").text, copy);
+}
+
+#[test]
 fn selection_tracks_a_parked_draft_and_clears_on_close_and_quit() {
     let mut app = editor_with_text();
     app.with_editor(|ed, db| {

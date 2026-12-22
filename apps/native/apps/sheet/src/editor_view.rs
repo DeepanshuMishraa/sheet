@@ -2239,7 +2239,7 @@ fn canvas(t: &Theme, ed: &Editor, scale: f32, zoom_held: bool, zoom_out: bool) -
                 ed.pen_hover = hover;
                 return;
             }
-            let hit = ed.hit(ed.to_page([p.x, p.y])).map(|h| if tx.mods().cmd || tx.mods().ctrl { h } else { ed.pick(&h) });
+            let hit = ed.hit(ed.to_page([p.x, p.y])).map(|h| ed.pointer_target(&h, tx.mods().cmd || tx.mods().ctrl, tx.mods().shift));
             if hit == ed.hovered {
                 tx.live_only();
             } else {
@@ -2341,9 +2341,10 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx, sp
             }
             let deepest = ed.hit(p);
             ed.stop_motion();
+            let shift = d.press_mods().shift;
             let direct = d.press_mods().cmd || d.press_mods().ctrl || d.clicks >= 2;
-            let hit = deepest.as_ref().map(|h| if direct { h.clone() } else { ed.pick(h) });
-            if d.press_mods().shift {
+            let hit = deepest.as_ref().map(|h| ed.pointer_target(h, direct, shift));
+            if shift {
                 if let Some(id) = hit {
                     ed.select_pointer(id, true);
                 }
