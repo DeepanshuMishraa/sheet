@@ -656,7 +656,8 @@ fn svg_export_draws_boxes_borders_gradients_and_wrapped_text_as_vectors() {
     assert!(out.svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""), "{}", out.svg);
     assert!(out.svg.contains("<linearGradient"), "the gradient is a vector gradient");
     assert!(out.svg.contains("stroke=\"#00ff00\""), "the border is a stroke");
-    assert!(out.svg.matches("<text ").count() >= 2, "the paragraph wraps into lines: {}", out.svg);
+    assert_eq!(out.svg.matches("<text ").count(), 1, "wrapped paragraph stays one editable text element: {}", out.svg);
+    assert!(out.svg.matches("<tspan ").count() >= 2, "the paragraph wraps into tspan lines: {}", out.svg);
     assert!(out.svg.contains("&amp; more"), "text is escaped");
     assert!(out.width > 200.0 && out.height > 0.0);
 }
@@ -670,7 +671,8 @@ fn css_matrix_reaches_raster_and_vector_exports() {
 
     let options = opts(Some("f"), 1.0);
     let svg = crate::vector::svg(Arc::new(d.clone()), &options).expect("SVG export");
-    assert!(svg.svg.contains("matrix(1 0 0.5 1 40 10)"));
+    // Pivot (120, 70) collapsed into the matrix: tx = 40 - 0.5 * 70 = 5.
+    assert!(svg.svg.contains("matrix(1 0 0.5 1 5 10)"), "{}", svg.svg);
     let Some(capture) = capture_or_skip(d.clone(), &options) else { return };
     let image = decode(&capture);
     assert!(near(image.get_pixel(10, 10), [255, 0, 0]), "the untransformed child is gone");
@@ -1306,4 +1308,44 @@ fn background_repeat_applies_to_radial_and_repeating_gradients() {
     let stripes = "background-image:repeating-linear-gradient(90deg,#111 0 10px,#fff 10px 20px);background-repeat:no-repeat";
     assert_eq!(background_tiles(stripes, no_images()).len(), 10, "without a size the pattern still covers the box");
     assert_eq!(background_tiles(&format!("{stripes};background-size:40px 40px"), no_images()), vec![[0.0, 0.0, 40.0, 40.0]]);
+}
+
+#[test]
+fn svg_figma_fidelity_emits_named_rects_hex_opacity_shadows_icons_and_multiselection() {
+    let stops: String = (0..20)
+        .map(|i| format!("#{:02x}0000 {}%", i * 12, i * 5))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let html = format!(
+        r#"
+        <div data-name="Hero Card" style="position:absolute;left:20px;top:30px;width:200px;height:120px;background-color:rgba(17,34,51,0.5);border:2px solid #112233;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.25), inset 0 1px 2px #000">
+            <svg width="24" height="24" viewBox="0 0 24 24" style="color:#ff3366"><path d="M0 0h24v24H0z" fill="currentColor"/></svg>
+        </div>
+        <div data-name="Gradient Card" style="position:absolute;left:260px;top:30px;width:140px;height:80px;background-image:linear-gradient(90deg,{stops});border-top:2px solid #ff0000;border-bottom:3px dashed #0000ff;border-radius:10px 2px 10px 2px"></div>
+        "#
+    );
+    let doc = Document::empty("figma", "Figma", 0.0);
+    let plan = doc.import_html(&html, sheet_model::html::Target::Append { parent: None }).expect("import");
+    let doc = doc.apply(&sheet_model::Transaction::new("Figma fixture", plan.operations)).expect("apply").document;
+    let roots = plan.roots.clone();
+    assert_eq!(roots.len(), 2);
+
+    let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+    let svg_opts = crate::vector::SvgOptions { roots: &root_refs, include_stage_background: false };
+    let out = crate::vector::svg_with(Arc::new(doc), &opts(None, 1.0), &svg_opts).expect("multi-select svg");
+
+    // Tight union bounds: x from 20..400 (380), y from 30..154 (120 + 2*2px border = 124)
+    assert_eq!((out.width, out.height), (380.0, 124.0));
+    assert!(!out.svg.contains("rgba("), "SVG 1.1 should use hex + *-opacity instead of rgba(): {}", out.svg);
+    assert!(out.svg.contains(r#"id="Hero Card""#), "layer name exported as id: {}", out.svg);
+    assert!(out.svg.contains(r#"id="Gradient Card""#), "second layer name exported as id: {}", out.svg);
+    assert!(out.svg.contains(r#"<rect "#) && out.svg.contains(r#"rx="11""#), "uniform rounded box uses <rect rx> with inset merged border: {}", out.svg);
+    assert!(out.svg.contains(r##"fill="#112233" fill-opacity="0.5""##), "semi-transparent fill uses hex + fill-opacity: {}", out.svg);
+    assert!(out.svg.contains("<feDropShadow "), "zero-spread outer shadow uses feDropShadow: {}", out.svg);
+    assert!(out.notes.iter().any(|n| n.contains("Inset box shadows")), "inset shadow reported in notes: {:?}", out.notes);
+    assert!(out.svg.contains(r##"fill="#ff3366""##) && !out.svg.contains("currentColor"), "inline svg resolves currentColor: {}", out.svg);
+    assert!(!out.svg.contains(r#"<svg width="100%" height="100%""#), "inline svg avoids redundant double-nested <svg>: {}", out.svg);
+    assert_eq!(out.svg.matches("<stop ").count(), 20, "all 20 gradient stops preserved without 16-stop GPU cap: {}", out.svg);
+    assert!(out.svg.contains(r##"stroke="#ff0000""##) && out.svg.contains(r##"stroke="#0000ff""##), "per-side border colors preserved: {}", out.svg);
+    assert!(!out.svg.contains(r##"<rect width="380" height="120" fill="#ffffff"/>"##), "selection copy omits stage backdrop: {}", out.svg);
 }

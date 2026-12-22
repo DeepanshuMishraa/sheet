@@ -169,6 +169,11 @@ pub(crate) fn gradient_stops(list: &[Stop], current: sheet_css::Rgba, line: f32)
     authored_stops(list, current, line).into_iter().take(16).map(|(at, rgba)| (at.clamp(0.0, 1.0), rgba)).collect()
 }
 
+/// All stops resolved to 0..=1 along `line`, without the GPU 16-stop cap.
+pub(crate) fn gradient_stops_all(list: &[Stop], current: sheet_css::Rgba, line: f32) -> Vec<(f32, sheet_css::Rgba)> {
+    authored_stops(list, current, line).into_iter().map(|(at, rgba)| (at.clamp(0.0, 1.0), rgba)).collect()
+}
+
 /// Every stop at the fraction of `line` it was authored at, which can lie outside 0 to 1.
 fn authored_stops(list: &[Stop], current: sheet_css::Rgba, line: f32) -> Vec<(f32, sheet_css::Rgba)> {
     let n = list.len();
@@ -218,7 +223,7 @@ fn stops(list: &[Stop], current: sheet_css::Rgba, line: f32) -> Vec<(f32, Color)
 /// One tile of a layer under `background-size`, or `None` when it names no size the painter
 /// resolves. Percentages are of the box. An `auto` side keeps an image's proportions; a gradient
 /// has none, so it takes the box's side.
-fn tile_size(size: &str, w: f32, h: f32, natural: Option<(f32, f32)>) -> Option<(f32, f32)> {
+pub(crate) fn tile_size(size: &str, w: f32, h: f32, natural: Option<(f32, f32)>) -> Option<(f32, f32)> {
     let side = |v: &str, full: f32| -> Option<Option<f32>> {
         if v.eq_ignore_ascii_case("auto") {
             return Some(None);

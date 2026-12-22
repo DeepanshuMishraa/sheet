@@ -103,7 +103,7 @@ pub(crate) struct Scene {
     pub(crate) region: [f32; 4],
     pub(crate) background: Color,
     /// Each shader box's still frame, rendered before the scene is drawn.
-    shaders: Frames,
+    pub(crate) shaders: Frames,
     images: crate::Images,
     markup: Vec<Markup>,
 }
@@ -193,7 +193,7 @@ fn straight_alpha(pixels: &mut [u8]) {
     }
 }
 
-fn surface_stills(gpu: &Gpu, doc: &Document, styled: &StyledTree, layout: &Layout, scale: f32, screen: Option<usize>, region: Option<[f32; 4]>) -> Frames {
+pub(crate) fn surface_stills(gpu: &Gpu, doc: &Document, styled: &StyledTree, layout: &Layout, scale: f32, screen: Option<usize>, region: Option<[f32; 4]>) -> Frames {
     let mut out = Frames::default();
     let mut shaders = Vec::new();
     for b in layout.boxes.iter().filter(|b| !b.anonymous) {
@@ -261,7 +261,7 @@ fn scene_element(s: &Scene, scale: f32) -> El {
 
 // Capture threads share Rune's device and immutable pipeline cache. A thumbnail
 // worker can exit and release the last reference without a permanent global GPU.
-fn gpu() -> Result<Arc<Gpu>, CaptureError> {
+pub(crate) fn gpu() -> Result<Arc<Gpu>, CaptureError> {
     static SHARED: Mutex<Weak<Gpu>> = Mutex::new(Weak::new());
     let acquire = || {
         let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
@@ -328,6 +328,99 @@ pub(crate) fn scene(doc: Arc<Document>, opts: &CaptureOptions<'_>, record: bool)
     };
     let background = if screen.is_some() { Color::TRANSPARENT } else { stage.unwrap_or(Color::WHITE) };
     Ok(Scene { doc, styled, layout, lists: Default::default(), record_page, screen, region, background, shaders: Frames::default(), images: opts.images.clone(), markup: Vec::new() })
+}
+
+/// The region and background a capture of `roots` shows, with the layout it comes from.
+/// Empty `roots` falls back to `opts.root` (or Page 1).
+pub(crate) fn scene_for_roots(
+    doc: Arc<Document>,
+    opts: &CaptureOptions<'_>,
+    roots: &[&str],
+    include_stage_background: bool,
+) -> Result<(Scene, Vec<usize>), CaptureError> {
+    if roots.is_empty() {
+        let mut s = scene(doc, opts, false)?;
+        if !include_stage_background {
+            s.background = Color::TRANSPARENT;
+        }
+        let box_roots = match opts.root.and_then(|id| s.layout.by_node.get(id).copied()) {
+            Some(i) => vec![i],
+            None => Vec::new(),
+        };
+        return Ok((s, box_roots));
+    }
+    for &id in roots {
+        if !doc.nodes.contains_key(id) {
+            return Err(CaptureError::MissingNode(id.to_owned()));
+        }
+    }
+    // Drop roots whose ancestor is also selected so nested selections are not emitted twice.
+    let root_set: std::collections::HashSet<&str> = roots.iter().copied().collect();
+    let top_ids: Vec<&str> = roots
+        .iter()
+        .copied()
+        .filter(|id| {
+            let mut cur = doc.nodes.get(*id).and_then(|n| n.parent_id());
+            while let Some(p) = cur {
+                if root_set.contains(p) {
+                    return false;
+                }
+                cur = doc.nodes.get(p).and_then(|n| n.parent_id());
+            }
+            true
+        })
+        .collect();
+    let page = page_of(&doc, top_ids[0]);
+    let size = match &page {
+        None => (opts.width, page_box(&doc, &None).1),
+        Some(_) => page_box(&doc, &page),
+    };
+    let (styled, layout) = lay_out_in(&doc, &page, size, opts.images);
+    let mut box_roots = Vec::new();
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &id in &top_ids {
+        let Some(idx) = layout.by_node.get(id).copied() else { continue };
+        let b = &layout.boxes[idx];
+        let style = &styled.nodes[b.styled].style;
+        let rect = if style.transforms().is_empty() {
+            b.rect
+        } else {
+            BoxTransform::new(b.rect, style).bounds(b.rect)
+        };
+        if rect[2] <= 0.0 || rect[3] <= 0.0 {
+            continue;
+        }
+        min_x = min_x.min(rect[0]);
+        min_y = min_y.min(rect[1]);
+        max_x = max_x.max(rect[0] + rect[2]);
+        max_y = max_y.max(rect[1] + rect[3]);
+        box_roots.push(idx);
+    }
+    if box_roots.is_empty() || !min_x.is_finite() {
+        return Err(CaptureError::NotDrawn(top_ids.join(", ")));
+    }
+    let region = [min_x, min_y, (max_x - min_x).max(0.0), (max_y - min_y).max(0.0)];
+    let stage = doc.stage_color(&page).and_then(parse_color).map(|c| color(c.resolve(sheet_css::Rgba::BLACK)));
+    let background = if include_stage_background { stage.unwrap_or(Color::WHITE) } else { Color::TRANSPARENT };
+    Ok((
+        Scene {
+            doc,
+            styled,
+            layout,
+            lists: Default::default(),
+            record_page: false,
+            screen: None,
+            region,
+            background,
+            shaders: Frames::default(),
+            images: opts.images.clone(),
+            markup: Vec::new(),
+        },
+        box_roots,
+    ))
 }
 
 /// Renders `opts.root` (or Page 1) of `doc` to an encoded image.
