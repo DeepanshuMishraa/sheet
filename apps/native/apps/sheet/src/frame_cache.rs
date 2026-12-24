@@ -1,9 +1,9 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Weak, mpsc};
 
 use rune::Pixels;
-use sheet_css::{StyledTree, style::Overflow};
+use sheet_css::{StyledTree, paint::Blend, style::Overflow};
 use sheet_layout::{Content, Layout};
 use sheet_model::{Document, frames::DeviceFrame};
 use sheet_render::{Images, Paint};
@@ -50,15 +50,15 @@ struct Worker {
 }
 
 impl Worker {
-    fn start(wake: Wake) -> Option<Self> {
+    fn start(wake: Wake, wanted: Weak<()>) -> Option<Self> {
         let (jobs, queue) = mpsc::sync_channel::<Job>(QUEUE_LIMIT);
         let (done, results) = mpsc::sync_channel(1);
         std::thread::Builder::new().name("sheet-frame-cache".into()).spawn(move || {
             sheet_render::workers::background_thread();
             while let Ok(Job { key, source, root }) = queue.recv() {
-                let pixels = sheet_render::capture::box_pixels(
+                let pixels = sheet_render::capture::box_pixels_while(
                     &source.doc, &source.styled, &source.layout, &source.images, root,
-                    key.frame.dark, f32::from_bits(key.scale),
+                    key.frame.dark, f32::from_bits(key.scale), &|| wanted.strong_count() > 0,
                 );
                 if done.send((key, pixels)).is_err() { break; }
                 wake();
@@ -70,6 +70,8 @@ impl Worker {
 
 #[derive(Default)]
 struct State {
+    /// Dropped with the rasters, which stops the worker before it takes a turn on the GPU.
+    wanted: Arc<()>,
     worker: Option<Worker>,
     pending: Vec<Key>,
     rasters: VecDeque<Raster>,
@@ -120,7 +122,7 @@ impl FrameCache {
             return;
         }
         if state.worker.is_none() {
-            state.worker = Worker::start(wake.clone());
+            state.worker = Worker::start(wake.clone(), Arc::downgrade(&state.wanted));
         }
         if let Some(worker) = &state.worker
             && worker.jobs.try_send(Job { key: key.clone(), source: source(), root }).is_ok()
@@ -178,14 +180,17 @@ pub(crate) fn eligible(paint: &Paint<'_>, root: usize) -> bool {
     if !style.transforms().is_empty() || style.backdrop_blur() > 0.0 {
         return false;
     }
+    // The raster is drawn without the stage this would mix with.
+    if style.effects.as_deref().is_some_and(|fx| fx.blend != Blend::Normal) { return false; }
     let [rx, ry, rw, rh] = b.rect;
     let opaque_backdrop = clips(style) && style.background_color.a >= 0.999 && style.opacity >= 0.999
         && style.radius.iter().all(|r| r.fixed() == Some(0.0));
     let (mut backdrop, mut blur, mut image) = (false, false, false);
-    let mut stack = vec![root];
-    while let Some(i) = stack.pop() {
+    let mut stack = vec![(root, false)];
+    while let Some((i, mut moved)) = stack.pop() {
         let b = &paint.layout.boxes[i];
         let node = &paint.styled.nodes[b.styled];
+        moved |= !b.anonymous && !node.style.transforms().is_empty();
         if !b.anonymous {
             if let Some(id) = node.node_id()
                 && (paint.media.frame(id).is_some()
@@ -196,7 +201,8 @@ pub(crate) fn eligible(paint: &Paint<'_>, root: usize) -> bool {
             if let Some(fx) = &node.style.effects {
                 if fx.backdrop_blur > 0.0 {
                     let [bx, by, bw, bh] = b.rect;
-                    if !opaque_backdrop || [bx - rx, by - ry, (rx + rw) - (bx + bw), (ry + rh) - (by + bh)]
+                    // `rect` is where layout put it, before any transform moves it towards an edge.
+                    if moved || !opaque_backdrop || [bx - rx, by - ry, (rx + rw) - (bx + bw), (ry + rh) - (by + bh)]
                         .into_iter().any(|inset| inset < fx.backdrop_blur)
                     {
                         return false;
@@ -207,7 +213,7 @@ pub(crate) fn eligible(paint: &Paint<'_>, root: usize) -> bool {
             }
         }
         image |= matches!(b.content, Content::Image { .. });
-        stack.extend(&b.children);
+        stack.extend(b.children.iter().map(|&child| (child, moved)));
     }
     backdrop || (blur && image)
 }

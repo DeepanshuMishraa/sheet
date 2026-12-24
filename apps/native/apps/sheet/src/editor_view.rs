@@ -1080,15 +1080,16 @@ pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
     let surface = surface.frame_motion(macos::SLIDE);
     let zoom_held = s.zoom_key.is_some();
     let zoom_out = s.zoom_alt;
+    // A raster has no text for a screen reader, so frames stay painted while one can ask.
     let surface = if matches!(ed.gesture, Gesture::Resizing { .. }) {
         surface.retained(&ed.resize_region, |s: &App, cx| {
             s.editor().map_or_else(el, |e| {
-                let raster_allowed = cx.blur_allowed() && !cx.system_reduced_transparency();
+                let raster_allowed = cx.blur_allowed() && !cx.system_reduced_transparency() && !cx.a11y_active();
                 canvas(&s.view_theme.get(), e, cx.env().scale, s.zoom_key.is_some(), s.zoom_alt, raster_allowed)
             })
         })
     } else {
-        let raster_allowed = cx.blur_allowed() && !cx.system_reduced_transparency();
+        let raster_allowed = cx.blur_allowed() && !cx.system_reduced_transparency() && !cx.a11y_active();
         surface.child(canvas(t, ed, cx.env().scale, zoom_held, zoom_out, raster_allowed))
     };
     let mut center = el().key("canvas-card").grow(1.0).h_full().min_w(0.0).child(surface);

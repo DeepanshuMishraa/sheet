@@ -90,3 +90,28 @@ fn raster_lookup_prefers_the_exact_tier_and_never_uses_stale_content() {
     assert_eq!(cache.get(&frame, 1.0).unwrap().size(), (1, 1));
     assert!(cache.get(&FrameKey { frame_gen: 4, ..frame }, 1.0).is_none());
 }
+
+#[test]
+fn a_root_that_blends_with_the_stage_stays_live() {
+    let glass = "<aside style='margin:16px;width:305px;height:172px;backdrop-filter:blur(16px)'>Glass</aside>";
+    assert!(fixture("background:#d8e4f8;mix-blend-mode:normal", glass, false));
+    assert!(!fixture("background:#d8e4f8;mix-blend-mode:multiply", glass, false));
+}
+
+#[test]
+fn a_transform_can_move_a_backdrop_to_the_edge() {
+    let glass = |style: &str| format!("<aside style='width:200px;height:100px;backdrop-filter:blur(16px);{style}'>Glass</aside>");
+    let group = |style: &str, content: &str| format!("<div style='margin:40px;{style}'>{content}</div>");
+    assert!(fixture("background:#d8e4f8", &group("", &glass("")), false));
+    assert!(!fixture("background:#d8e4f8", &group("", &glass("transform:translateX(-30px)")), false));
+    assert!(!fixture("background:#d8e4f8", &group("transform:translateX(-30px)", &glass("")), false));
+}
+
+#[test]
+fn clearing_the_cache_withdraws_its_worker() {
+    let mut cache = FrameCache::default();
+    let wanted = Arc::downgrade(&cache.state.borrow().wanted);
+    assert_eq!(wanted.strong_count(), 1);
+    cache.clear();
+    assert_eq!(wanted.strong_count(), 0);
+}

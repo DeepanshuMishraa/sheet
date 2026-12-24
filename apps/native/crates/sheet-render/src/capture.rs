@@ -186,6 +186,16 @@ pub fn box_pixels(
     doc: &Document, styled: &StyledTree, layout: &Layout, images: &crate::Images,
     root: usize, dark: bool, scale: f32,
 ) -> Option<rune::Pixels> {
+    box_pixels_while(doc, styled, layout, images, root, dark, scale, &|| true)
+}
+
+/// [`box_pixels`], given up when `wanted` says no before the GPU starts on it.
+#[allow(clippy::too_many_arguments)]
+pub fn box_pixels_while(
+    doc: &Document, styled: &StyledTree, layout: &Layout, images: &crate::Images,
+    root: usize, dark: bool, scale: f32, wanted: &dyn Fn() -> bool,
+) -> Option<rune::Pixels> {
+    if !wanted() { return None; }
     let [x, y, w, h] = layout.boxes.get(root)?.rect;
     let (pw, ph) = ((w * scale).ceil(), (h * scale).ceil());
     if !scale.is_finite() || scale <= 0.0 || !(1.0..=4096.0).contains(&pw)
@@ -199,11 +209,12 @@ pub fn box_pixels(
         crate::Images::awaiting(|| paint.boxed(root, [x, y], &|_| None))
     });
     if awaits || failed { return None; }
+    // As in `draw_pixels`. The canvas keeps painting the box itself.
+    let gpu = gpu().ok().filter(|gpu| !sheet_shaders::gpu::is_warp(gpu))?;
     let mut rt = Runtime::new(content?, |content, _| content.clone(), (w, h), rune::Env::new(dark, scale));
     rt.set_transparent(true);
-    let gpu = gpu().ok()?;
     let (pw, ph) = (pw as u32, ph as u32);
-    let mut rgba = draw_gpu_pixels(&gpu, pw, ph, &mut rt)?;
+    let mut rgba = draw_gpu_pixels(&gpu, pw, ph, &mut rt, wanted)?;
     straight_alpha(&mut rgba);
     Some(rune::Pixels::from_rgba(pw, ph, rgba))
 }
@@ -555,7 +566,7 @@ fn draw_pixels<S: 'static>(gpu: Option<&Arc<Gpu>>, width: u32, height: u32, rt: 
         // `retain_gpu` needs first, and shows whether the device is still there.
         if gpu.device.poll(wgpu::PollType::Poll).is_ok() && !gpu.is_lost() { retain_gpu(gpu); }
     } else if let Some(gpu) = gpu {
-        if let Some(rgba) = draw_gpu_pixels(gpu, width, height, rt) { return Ok(Drawn { rgba, approximate: false, on_gpu: true }); }
+        if let Some(rgba) = draw_gpu_pixels(gpu, width, height, rt, &|| true) { return Ok(Drawn { rgba, approximate: false, on_gpu: true }); }
         eprintln!("[sheet] the GPU was lost during a capture; drawing it on the CPU");
     }
     draw_cpu_pixels(rt, width, height, transparent)
@@ -563,11 +574,13 @@ fn draw_pixels<S: 'static>(gpu: Option<&Arc<Gpu>>, width: u32, height: u32, rt: 
 
 /// `None` when the device was lost before the pixels came back. `Offscreen::read` panics then,
 /// which ends the process in release builds, so this reads through its own staging buffer.
-fn draw_gpu_pixels<S: 'static>(gpu: &Arc<Gpu>, width: u32, height: u32, rt: &mut Runtime<S>) -> Option<Vec<u8>> {
+fn draw_gpu_pixels<S: 'static>(gpu: &Arc<Gpu>, width: u32, height: u32, rt: &mut Runtime<S>, wanted: &dyn Fn() -> bool) -> Option<Vec<u8>> {
     // Resolve images and build the frame before reserving GPU capacity.
     rt.frame(0.0);
+    if !wanted() { return None; }
     let _draw = DrawSlots::acquire(width, height);
-    if gpu.is_lost() { return None; }
+    // It may have waited a while for its turn.
+    if !wanted() || gpu.is_lost() { return None; }
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let target = Offscreen::from_texture(gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("sheet capture"),
