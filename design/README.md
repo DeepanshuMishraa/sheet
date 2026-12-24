@@ -4,18 +4,15 @@ Bản demo UI/UX cho `/sdlc` theo hướng **n8n-style node canvas**, được t
 
 ## Mở trong Sheet
 
-- Design ID: `design_4d10b40bc663bd613460869fa1d231e8`
-- Tên: **SDLC Factory — n8n Flow**
-- Trong Sheet: `⌘K` / `Ctrl+K` → dán design ID hoặc tên.
-
-Hoặc dùng **File → Open Design from Git…** và chọn thư mục `design/design_4d10b40bc663bd613460869fa1d231e8`.
+1. **File → Open Design from Git…** và chọn thư mục `design/design_4d10b40bc663bd613460869fa1d231e8` trong checkout này. Bước này import design vào thư viện local của Sheet.
+2. Sau khi import, dùng `⌘K` / `Ctrl+K` trong Sheet và dán tên **SDLC Factory — n8n Flow** (hoặc design ID `design_4d10b40bc663bd613460869fa1d231e8`) để mở nhanh. Tìm kiếm bằng palette chỉ thấy các design đã có trong thư viện local, nên trên thư viện trống phải mở từ Git trước.
 
 ## Frames
 
 | Frame | Nội dung |
 |---|---|
 | `Factory Flow — full pipeline` | `/sdlc` home: 3 trigger (ChatOps, Sentry, Portal), 8 stage, nhánh duplicate/needs human/architecture review/100-turn cap, resource node nối nét đứt (Mimi, LiteLLM, GitLab/MCP), loop cải tiến, inspector Implementer. |
-| `Ticket Flow — #42` | Tab Flow của ticket: active path tới Quality, inspector Quality với checks/evidence/events, plan approval là **Open in Mimi** (không nút approve nội bộ). |
+| `Ticket Flow — #42` | Tab Flow của ticket: active path tới Quality, inspector Quality với checks/evidence/events. Frame này không có khối plan approval; khối **Open in Mimi** nằm trong inspector của Factory frame. |
 
 ## Token
 

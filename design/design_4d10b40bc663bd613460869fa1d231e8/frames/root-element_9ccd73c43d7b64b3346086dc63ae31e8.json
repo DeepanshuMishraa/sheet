@@ -915,7 +915,7 @@
   },
   "element_2303074bf58174103460949745f031e8": {
     "attributes": {
-      "class": "sf-mininode on"
+      "class": "sf-mininode"
     },
     "id": "element_2303074bf58174103460949745f031e8",
     "kind": "element",
@@ -5114,7 +5114,7 @@
   },
   "element_c134be81755ef9da3460949769b031e8": {
     "attributes": {
-      "class": "sf-mininode"
+      "class": "sf-mininode on"
     },
     "id": "element_c134be81755ef9da3460949769b031e8",
     "kind": "element",
