@@ -4986,6 +4986,44 @@ mod merges {
         }
     }
 
+    #[test]
+    fn words_set_on_a_copy_go_when_it_is_no_text_after_the_merge() {
+        let define = |id: &str, name: &str, template: Vec<Node>| Operation::ComponentDefine {
+            component: Component { id: id.into(), name: name.into(), template_root_ids: vec![format!("{id}-t")], stylesheet_id: None, description: None, props: Vec::new(), program: None },
+            template, stylesheet: None,
+        };
+        let place = |id: &str, root: &str, component: &str, frame: &str| Operation::InstanceCreate {
+            id: Some(id.into()), root_id: Some(root.into()), component_id: component.into(), parent_id: Some(frame.into()), order: 1.0, props: Default::default(), slots: Default::default(),
+        };
+        let copy = |doc: &Document, inst: &str| doc.instances[inst].bindings.iter().find(|(_, of)| *of == "part").expect("a copy").0.clone();
+        let base = edit(&board(), vec![
+            define("a", "Spot", vec![layer("a-t", None, 1.0), layer("a-d", Some("a-t"), 1.0)]),
+            define("k", "Kit", vec![layer("k-t", None, 1.0)]), place("inner", "part", "a", "k-t"), place("use", "kit", "k", "home"),
+        ]);
+        // One side has words where the nested instance was, and other words in one of its copies.
+        let worded = edit(&base, vec![Operation::InstanceDelete { id: "inner".into() }, insert(words("part", "k-t", 1.0))]);
+        let set = Operation::InstanceSetOverride { instance_id: "use".into(), id: copy(&worded, "use"), value: crate::Override::Text { text: "mine".into() } };
+        let worded = edit(&worded, vec![set]);
+        // The other took that copy apart and has words there too, and has edits in a new nested instance.
+        let part = copy(&base, "use");
+        let layers = clipboard::Layers::standalone(&base, &["kit".into()], Some("use")).expect("layers");
+        let freed = edit(&base, vec![Operation::InstanceDelete { id: "use".into() }, layers.into_operation()]);
+        let copied = Operation::InstanceDelete { id: freed.instance_rooted_at(&part).expect("nested").id.clone() };
+        let nested = edit(&freed, vec![copied, insert(words(&part, "kit", 1.0)), place("new", "kit2", "k", "bin")]);
+        let own = copy(&nested, "new");
+        let look = crate::Override::CustomProperties { properties: [("--ink".to_owned(), Some("red".to_owned()))].into() };
+        let nested = edit(&nested, vec![Operation::InstanceSetOverride { instance_id: nested.instance_rooted_at(&own).expect("nested").id.clone(), id: own.clone(), value: look }]);
+        for (main, branch) in [(&nested, &worded), (&worded, &nested)] {
+            let mut both = 0;
+            every_mix(&base, main, branch, |merged, _| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                both += usize::from(ink(doc, &own).as_deref() == Some("red") && doc.instances.contains_key("use"));
+            });
+            assert!(both > 0, "some picks keep both");
+        }
+    }
+
     /// A board with a `Spot`, and two pairs of plain layers like it: `sp` in a `Kit`, which has two
     /// instances, and `cs` on the canvas.
     fn board_with_spots() -> Document {

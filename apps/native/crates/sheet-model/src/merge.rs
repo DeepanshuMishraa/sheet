@@ -1218,7 +1218,8 @@ fn bind_copies(instances: &mut Collection, nodes: &Collection, copies: &Copies) 
                     overrides.insert(live.clone(), was.clone());
                 }
             }
-            overrides.retain(|live, _| bindings.contains_key(live));
+            // Words can be set on a copy that another pick makes an element again.
+            overrides.retain(|live, look| bindings.contains_key(live) && (look["kind"] == "text") == (kind(&nodes.merged, live) == Some("text")));
         }
         record["bindings"] = Value::Object(bindings);
     }
