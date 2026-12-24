@@ -5726,36 +5726,64 @@ mod merges {
             });
             assert_eq!(listed(&review).into_iter().collect::<BTreeSet<_>>(), BTreeSet::from(["component:q2:$", "node:q2-t:$"]));
         }
-        // An authored Override::Attributes value that happens to match base (both non-journal
-        // styles like `--ink` and `color` when base templates shared the same color) must survive
-        // when the other side deletes the relink target and edits the old component.
-        for (prop, patch) in [
-            ("--ink", paint as fn(&str, &str) -> Operation),
-            ("color", color as fn(&str, &str) -> Operation),
-        ] {
-            let inked = edit(&base, vec![patch("q-t", "red"), patch("q2-t", "red")]);
-            let linked = edit(&relink(&inked, "q2"), vec![
-                patch("q2-t", "green"),
-                Operation::InstanceSetOverride {
-                    instance_id: "lone".into(),
-                    id: "lonely".into(),
-                    value: Override::Attributes {
-                        attributes: Default::default(),
-                        properties: [(prop.to_owned(), Some("red".to_owned()))].into(),
-                    },
+        // An authored non-journal Override::Attributes value that happens to match base survives
+        // unconditionally when the other side deletes the relink target and edits the old component.
+        let inked = edit(&base, vec![paint("q-t", "red"), paint("q2-t", "red")]);
+        let linked = edit(&relink(&inked, "q2"), vec![
+            paint("q2-t", "green"),
+            Operation::InstanceSetOverride {
+                instance_id: "lone".into(),
+                id: "lonely".into(),
+                value: Override::Attributes {
+                    attributes: Default::default(),
+                    properties: [("--ink".to_owned(), Some("red".to_owned()))].into(),
                 },
-            ]);
-            assert!(matches!(linked.instances["lone"].overrides.get("lonely"), Some(Override::Attributes { .. })));
-            let deleted = edit(&throw_away(&inked, "q2"), vec![patch("q-t", "blue")]);
-            for (main, branch, mine) in [(&linked, &deleted, Side::Main), (&deleted, &linked, Side::Branch)] {
-                let review = every_mix(&inked, main, branch, |merged, picks| {
-                    let doc = &merged.document;
-                    assert_instances_mirror(doc);
-                    assert_eq!(has(doc, "lonely", prop).as_deref(), Some("red"), "authored {prop} override must survive {picks:?}");
-                    assert_eq!(of(doc, "lone").as_str(), if picks["component:q2:$"] == mine { "q2" } else { "q" });
-                });
-                assert_eq!(listed(&review).into_iter().collect::<BTreeSet<_>>(), BTreeSet::from(["component:q2:$", "node:q2-t:$"]));
-            }
+            },
+        ]);
+        assert!(matches!(linked.instances["lone"].overrides.get("lonely"), Some(Override::Attributes { .. })));
+        let deleted = edit(&throw_away(&inked, "q2"), vec![paint("q-t", "blue")]);
+        for (main, branch, mine) in [(&linked, &deleted, Side::Main), (&deleted, &linked, Side::Branch)] {
+            let review = every_mix(&inked, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                assert_eq!(has(doc, "lonely", "--ink").as_deref(), Some("red"), "authored --ink override must survive {picks:?}");
+                assert_eq!(of(doc, "lone").as_str(), if picks["component:q2:$"] == mine { "q2" } else { "q" });
+            });
+            assert_eq!(listed(&review).into_iter().collect::<BTreeSet<_>>(), BTreeSet::from(["component:q2:$", "node:q2-t:$"]));
+        }
+        // When both templates started with the same `color` and the relinking side has `q2` recolored
+        // plus a `color: red` override, relinking after recoloring produces the exact same snapshot as
+        // relinking first and authoring `color: red`. Surface that ambiguity as an explicit conflict so
+        // picking the relinking side preserves `red` while picking deletion lets `lone` inherit `blue`.
+        let inked = edit(&base, vec![color("q-t", "red"), color("q2-t", "red")]);
+        let linked_after = relink(&edit(&inked, vec![color("q2-t", "green")]), "q2");
+        let linked_authored = edit(&relink(&inked, "q2"), vec![
+            color("q2-t", "green"),
+            Operation::InstanceSetOverride {
+                instance_id: "lone".into(),
+                id: "lonely".into(),
+                value: Override::Attributes {
+                    attributes: Default::default(),
+                    properties: [("color".to_owned(), Some("red".to_owned()))].into(),
+                },
+            },
+        ]);
+        assert_eq!(linked_after, linked_authored, "both edit orders produce the same snapshot");
+        let deleted = edit(&throw_away(&inked, "q2"), vec![color("q-t", "blue")]);
+        let color_pick = "instance:lone:overrides.lonely.properties.color";
+        for (main, branch, mine) in [(&linked_after, &deleted, Side::Main), (&deleted, &linked_after, Side::Branch)] {
+            let review = every_mix(&inked, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                let kept_link = picks["component:q2:$"] == mine;
+                let kept_red = kept_link || picks[color_pick] == mine;
+                assert_eq!(of(doc, "lone").as_str(), if kept_link { "q2" } else { "q" }, "{picks:?}");
+                assert_eq!(has(doc, "lonely", "color").as_deref(), Some(if kept_red { "red" } else { "blue" }), "{picks:?}");
+            });
+            assert_eq!(
+                listed(&review).into_iter().collect::<BTreeSet<_>>(),
+                BTreeSet::from(["component:q2:$", "node:q2-t:$", color_pick]),
+            );
         }
         // Each side threw away the component that the other one has the instance of.
         let linked = throw_away(&relink(&base, "q2"), "q");

@@ -481,9 +481,32 @@ fn link_alike<'a>(base: &mut Cow<'a, Document>, main: &mut Cow<'a, Document>, br
             }
         }.clone();
         let (from, bindings) = (base.clone(), base.relinked_bindings(&like));
-        for doc in [&mut *base, &mut *main, &mut *branch] {
+        let other_for = [None, Some(branch.clone()), Some(main.clone())];
+        for ((doc, side), other) in [&mut *base, &mut *main, &mut *branch].into_iter().zip([None, Some(Side::Main), Some(Side::Branch)]).zip(&other_for) {
             if doc.instances.get(&id).is_some_and(|inst| inst.component_id != like.component_id) {
-                doc.to_mut().relink_like(&id, &like.component_id, &bindings, &from)?;
+                doc.to_mut().relink_like(&id, &like.component_id, &bindings, &from, |live, key, value| {
+                    let (Some(side), Some(other)) = (side, other.as_ref()) else { return false };
+                    let other_overrides = other.instances.get(&id).and_then(|inst| inst.overrides.get(live)).is_some_and(|look| match look {
+                        crate::Override::Attributes { properties, .. } | crate::Override::CustomProperties { properties } => properties.contains_key(key),
+                        _ => false,
+                    });
+                    if other_overrides {
+                        return true;
+                    }
+                    let other_changed = bindings.get(live).and_then(|model| match other.nodes.get(model)? {
+                        crate::Node::Element(el) => Some(el.styles.get(key).map(String::as_str) != value),
+                        _ => None,
+                    }).unwrap_or(false);
+                    if !other_changed {
+                        return false;
+                    }
+                    let path = format!("overrides.{live}.properties.{key}");
+                    let val = value.map(Value::from).unwrap_or(Value::Null);
+                    let (on_main, on_branch) = if side == Side::Main { (Some(val), None) } else { (None, Some(val)) };
+                    cx.conflict(Scope::Instance, &id, &path, None, on_main, on_branch);
+                    settled.hinged = true;
+                    pick(&conflict_id(Scope::Instance, &id, &path)) == side
+                })?;
             }
         }
     }

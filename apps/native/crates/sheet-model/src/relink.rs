@@ -727,7 +727,14 @@ impl Document {
     /// has none. What was set or put here on layers it can't have any more goes next to it, as
     /// layers of their own. A component that this deleted has the layers it had in `base`: a pick
     /// brings it back, or the instance would not be one of it.
-    pub(crate) fn relink_like(&mut self, id: &str, component: &str, bindings: &BTreeMap<NodeId, NodeId>, base: &Document) -> Result<(), String> {
+    pub(crate) fn relink_like(
+        &mut self,
+        id: &str,
+        component: &str,
+        bindings: &BTreeMap<NodeId, NodeId>,
+        base: &Document,
+        mut on_ambiguous: impl FnMut(&str, &str, Option<&str>) -> bool,
+    ) -> Result<(), String> {
         let (Some(own), Some(was)) = (self.instances.get(id), base.instances.get(id)) else { return Ok(()) };
         let models = if self.components.contains_key(component) { &*self } else { base };
         // The root is what makes it an instance, so that copies the template's, whichever that is by now.
@@ -784,15 +791,25 @@ impl Document {
             }
         }
         let back_again = was.component_id == component;
-        let looks = own.overrides.iter().filter(|(live, _)| bindings.contains_key(*live)).filter_map(|(live, look)| {
+        let looks: BTreeMap<NodeId, Override> = own.overrides.iter().filter(|(live, _)| bindings.contains_key(*live)).filter_map(|(live, look)| {
             let look = if back_again && let Some(node) = base.nodes.get(live) {
-                let target = own.bindings.get(live).and_then(|model| base.nodes.get(model));
-                unlinked(look, was.overrides.get(live), node, target, *live == own.root_id)?
+                let model = own.bindings.get(live);
+                let base_target = model.and_then(|model| base.nodes.get(model));
+                let cur_target = model.and_then(|model| self.nodes.get(model));
+                unlinked(
+                    look,
+                    was.overrides.get(live),
+                    node,
+                    base_target,
+                    cur_target,
+                    *live == own.root_id,
+                    |key, value| on_ambiguous(live, key, value),
+                )?
             } else {
                 look.clone()
             };
             Some((live.clone(), look))
-        });
+        }).collect();
         let back = was.overrides.iter().filter(|(live, _)| bindings.contains_key(*live) && !own.bindings.contains_key(*live));
         let overrides = back.map(|(live, look)| (live.clone(), look.clone())).chain(looks).collect();
         self.instances.insert(id.to_owned(), Instance { component_id: component.to_owned(), bindings, overrides, ..own });
@@ -825,25 +842,47 @@ fn look_from(kept: Option<&Override>, was: &Node, node: &Node) -> Option<Option<
 }
 
 /// What was set on a copy that looked like `was`, with `kept` on it, but for what linking the instance
-/// to another component set down to keep that look.
-fn unlinked(look: &Override, kept: Option<&Override>, was: &Node, target: Option<&Node>, root: bool) -> Option<Override> {
+/// to another component set down to keep that look. When `base_target` matched `was` but `cur_target`
+/// differs, an override on `color` (or root `flex-shrink`) cannot be distinguished between an automatic
+/// relink journal and an explicit edit, so `keep_ambiguous` resolves it via an explicit merge conflict.
+fn unlinked(
+    look: &Override,
+    kept: Option<&Override>,
+    was: &Node,
+    base_target: Option<&Node>,
+    cur_target: Option<&Node>,
+    root: bool,
+    mut keep_ambiguous: impl FnMut(&str, Option<&str>) -> bool,
+) -> Option<Override> {
     let (Override::Attributes { attributes, properties }, Node::Element(was)) = (look, was) else { return Some(look.clone()) };
     let own = |key: &String| match kept {
         Some(Override::Attributes { properties, .. } | Override::CustomProperties { properties }) => properties.contains_key(key),
         _ => false,
     };
-    let target_styles = target.and_then(|node| match node { Node::Element(el) => Some(&el.styles), _ => None });
-    // `relink_instance` only journals `color` (and root `flex-shrink`) when source and destination differed.
-    // Compare against the base target template so later edits to the target cannot hide a relink journal
-    // or cause an authored override matching base to be silently discarded.
-    let journaled = |key: &String, value: &Option<String>| {
-        (key == "color" || (root && key == "flex-shrink"))
-            && was.styles.get(key.as_str()) == value.as_ref()
-            && target_styles.is_some_and(|styles| styles.get(key.as_str()) != value.as_ref())
-    };
-    let properties: BTreeMap<_, _> = properties.iter().filter(|(key, value)| own(key) || !journaled(key, value))
-        .map(|(key, value)| (key.clone(), value.clone())).collect();
-    (kept.is_some() || !attributes.is_empty() || !properties.is_empty()).then(|| Override::Attributes { attributes: attributes.clone(), properties })
+    fn styles(node: Option<&Node>) -> Option<&crate::Props> {
+        match node {
+            Some(Node::Element(el)) => Some(&el.styles),
+            _ => None,
+        }
+    }
+    let (base_styles, cur_styles) = (styles(base_target), styles(cur_target));
+    let mut kept_props = BTreeMap::new();
+    for (key, value) in properties {
+        let keep = if own(key) || !(key == "color" || (root && key == "flex-shrink")) || was.styles.get(key.as_str()) != value.as_ref() {
+            true
+        } else if base_styles.is_some_and(|s| s.get(key.as_str()) != value.as_ref()) {
+            false
+        } else if cur_styles.is_some_and(|s| s.get(key.as_str()) != value.as_ref()) {
+            keep_ambiguous(key, value.as_deref())
+        } else {
+            true
+        };
+        if keep {
+            kept_props.insert(key.clone(), value.clone());
+        }
+    }
+    (kept.is_some() || !attributes.is_empty() || !kept_props.is_empty())
+        .then(|| Override::Attributes { attributes: attributes.clone(), properties: kept_props })
 }
 
 /// Whether setting `set` leaves `props` as they are.
