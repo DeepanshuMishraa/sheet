@@ -786,7 +786,7 @@ impl Document {
         let back_again = was.component_id == component;
         let looks = own.overrides.iter().filter(|(live, _)| bindings.contains_key(*live)).filter_map(|(live, look)| {
             let look = if back_again && let Some(node) = base.nodes.get(live) {
-                let target = own.bindings.get(live).and_then(|model| self.nodes.get(model));
+                let target = own.bindings.get(live).and_then(|model| base.nodes.get(model));
                 unlinked(look, was.overrides.get(live), node, target, *live == own.root_id)?
             } else {
                 look.clone()
@@ -834,10 +834,12 @@ fn unlinked(look: &Override, kept: Option<&Override>, was: &Node, target: Option
     };
     let target_styles = target.and_then(|node| match node { Node::Element(el) => Some(&el.styles), _ => None });
     // `relink_instance` only journals `color` (and root `flex-shrink`) when source and destination differed.
+    // Compare against the base target template so later edits to the target cannot hide a relink journal
+    // or cause an authored override matching base to be silently discarded.
     let journaled = |key: &String, value: &Option<String>| {
         (key == "color" || (root && key == "flex-shrink"))
             && was.styles.get(key.as_str()) == value.as_ref()
-            && target_styles.is_none_or(|styles| styles.get(key.as_str()) != value.as_ref())
+            && target_styles.is_some_and(|styles| styles.get(key.as_str()) != value.as_ref())
     };
     let properties: BTreeMap<_, _> = properties.iter().filter(|(key, value)| own(key) || !journaled(key, value))
         .map(|(key, value)| (key.clone(), value.clone())).collect();
