@@ -330,6 +330,10 @@ struct Links {
     picked: Vec<(Instance, Side)>,
     /// It has those of the other side instead of these.
     lost: Vec<(Instance, Side)>,
+    /// Components one side linked an instance to and the other deleted, each a choice of its own.
+    disputed: BTreeSet<String>,
+    /// Whether a pick says which component an instance is of, and so what else is a choice.
+    hinged: bool,
 }
 
 /// Links the two sides made of the same layers, each to another component or of more of them than
@@ -387,9 +391,12 @@ fn settle_links<'a>(base: &Document, main: &mut Cow<'a, Document>, branch: &mut 
 ///
 /// A link is a choice only where the other side took its layers apart, which no component can say.
 /// The three then have plain layers there, whatever was picked, so the choices in them are the same
-/// ones. An instance that each side linked to another component is one of the component of the side
-/// `relinks` has for it.
-fn link_alike<'a>(base: &mut Cow<'a, Document>, main: &mut Cow<'a, Document>, branch: &mut Cow<'a, Document>, relinks: impl Fn(&str) -> Side, cx: &mut Ctx<'_>) -> Result<Links, String> {
+/// ones.
+///
+/// An instance that a side linked to another component is one of that on all three. Which one is up
+/// to `pick`, by the id of the conflict, where each side has another or the other side deleted it:
+/// without that component the instance is what it was before the link.
+fn link_alike<'a>(base: &mut Cow<'a, Document>, main: &mut Cow<'a, Document>, branch: &mut Cow<'a, Document>, pick: impl Fn(&str) -> Side, cx: &mut Ctx<'_>) -> Result<Links, String> {
     let mut settled = settle_links(base, main, branch, cx);
     for on in [Side::Main, Side::Branch] {
         let (side, other) = if on == Side::Main { (&mut *main, &mut *branch) } else { (&mut *branch, &mut *main) };
@@ -450,7 +457,7 @@ fn link_alike<'a>(base: &mut Cow<'a, Document>, main: &mut Cow<'a, Document>, br
     }
     for id in main.instances.keys().filter(|id| base.instances.contains_key(*id) && branch.instances.contains_key(*id)).cloned().collect::<Vec<_>>() {
         let versions = [&*base, &*main, &*branch];
-        let [was, on_main, on_branch] = versions.map(|doc| &doc.instances[&id]);
+        let [Some(was), Some(on_main), Some(on_branch)] = versions.map(|doc| doc.instances.get(&id)) else { continue };
         // An instance can be another one under the same id, with other layers.
         if on_main.root_id != was.root_id || on_branch.root_id != was.root_id {
             continue;
@@ -460,13 +467,22 @@ fn link_alike<'a>(base: &mut Cow<'a, Document>, main: &mut Cow<'a, Document>, br
             [Some(main), Some(branch)] if main.component_id != branch.component_id => {
                 let [was, on_main, on_branch] = [was, main, branch].map(|inst| Some(inst.component_id.as_str().into()));
                 cx.conflict(Scope::Instance, &id, RELINKED, was, on_main, on_branch);
-                if relinks(&id) == Side::Main { main } else { branch }
+                settled.hinged = true;
+                if pick(&conflict_id(Scope::Instance, &id, RELINKED)) == Side::Main { main } else { branch }
             }
-            [Some(like), _] | [None, Some(like)] => like,
+            [on_main, on_branch] => {
+                let (like, on, other) = if let Some(like) = on_main { (like, Side::Main, versions[2]) } else { (on_branch.unwrap_or(was), Side::Branch, versions[1]) };
+                let component = &like.component_id;
+                if base.components.contains_key(component) && !other.components.contains_key(component) {
+                    settled.hinged = true;
+                    settled.disputed.insert(component.clone());
+                    if pick(&conflict_id(Scope::Component, component, "")) == on { like } else { was }
+                } else { like }
+            }
         }.clone();
         let (from, bindings) = (base.clone(), base.relinked_bindings(&like));
         for doc in [&mut *base, &mut *main, &mut *branch] {
-            if doc.instances[&id].component_id != like.component_id {
+            if doc.instances.get(&id).is_some_and(|inst| inst.component_id != like.component_id) {
                 doc.to_mut().relink_like(&id, &like.component_id, &bindings, &from)?;
             }
         }
@@ -1119,6 +1135,23 @@ fn merge_sheets(sheets: &mut Collection, cx: &mut Ctx<'_>) {
     }
 }
 
+/// Takes out the copies of layers that a pick took out of a component one side deleted. An instance of
+/// that is on both sides only where `link_alike` made it one, so neither side deleted those copies, and
+/// they would bring the layers back.
+fn drop_unpicked(nodes: &mut Collection, instances: &Collection, components: &Collection, copies: &Copies) {
+    let frame = |id: &str| [&nodes.main, &nodes.branch].into_iter().find(|side| side.contains_key(id)).and_then(|side| parent(side, id));
+    // What nobody changed comes back with the component, and so does its root.
+    let picked = |id: &str| !nodes.merged.contains_key(id) && nodes.deleted(id).is_some() && !nodes.untouched(id) && frame(id).is_some();
+    let mut dropped: HashSet<&str> = HashSet::new();
+    for (id, record) in instances.merged.iter().filter(|(id, _)| instances.shared(id)) {
+        if record["componentId"].as_str().is_some_and(|component| components.deleted(component).is_some()) {
+            let bound = copies.instances.get(id).into_iter().flatten().filter(|(live, template)| copies.placed(live).is_some() && copies.templates(live).contains(template));
+            dropped.extend(bound.filter(|(_, template)| std::iter::successors(Some(template.as_str()), |at| frame(at)).any(picked)).map(|(live, _)| live.as_str()));
+        }
+    }
+    nodes.merged.retain(|id, _| !dropped.contains(id.as_str()));
+}
+
 /// Deleting a frame deletes what is in it, so a conflict that keeps one piece takes the whole
 /// deletion back: the frames around the piece, the layers there that nobody touched, and the
 /// instance and component records that go with them. A piece with a conflict of its own follows
@@ -1556,14 +1589,13 @@ pub fn summary(a: &Document, b: &Document) -> Summary {
 const RELINKED: &str = "componentId";
 
 pub fn merge(base: &Document, main: &Document, branch: &Document, resolutions: &BTreeMap<String, Side>) -> Result<Merged, ParseError> {
-    let relinks = |id: &str| resolutions.get(&conflict_id(Scope::Instance, id, RELINKED)).copied().unwrap_or(Side::Main);
-    let mut merged = merge_linked(base, main, branch, resolutions, relinks)?;
-    if merged.conflicts.iter().any(|conflict| conflict.scope == Scope::Instance && conflict.path == RELINKED) {
+    let (mut merged, hinged) = merge_linked(base, main, branch, resolutions, |id| resolutions.get(id).copied().unwrap_or(Side::Main))?;
+    if hinged {
         // What the other side did to a component is a choice only where an instance is one of it. The
         // list has the choices of both, so that it does not depend on that pick.
         merged.conflicts.clear();
         for side in [Side::Main, Side::Branch] {
-            for conflict in merge_linked(base, main, branch, resolutions, |_| side)?.conflicts {
+            for conflict in merge_linked(base, main, branch, resolutions, |_| side)?.0.conflicts {
                 if merged.conflicts.iter().all(|other| other.id != conflict.id) {
                     merged.conflicts.push(conflict);
                 }
@@ -1574,13 +1606,14 @@ pub fn merge(base: &Document, main: &Document, branch: &Document, resolutions: &
     Ok(merged)
 }
 
-/// `merge`, with the side whose component an instance is of that both sides linked to another one.
-fn merge_linked(base: &Document, main: &Document, branch: &Document, resolutions: &BTreeMap<String, Side>, relinks: impl Fn(&str) -> Side) -> Result<Merged, ParseError> {
+/// `merge`, where `pick` has the choices that say which component a linked instance is of, and whether
+/// there were any.
+fn merge_linked(base: &Document, main: &Document, branch: &Document, resolutions: &BTreeMap<String, Side>, pick: impl Fn(&str) -> Side) -> Result<(Merged, bool), ParseError> {
     let mut cx = Ctx { conflicts: Vec::new(), unresolved: Vec::new(), resolutions };
     let versions = name_copies_alike(base, main, branch).0;
     let [mut was, on_main, mut on_branch] = [&versions[0], main, &versions[1]].map(Cow::Borrowed);
     let [mut base, mut main, mut branch] = [was.clone(), on_main.clone(), on_branch.clone()];
-    let links = link_alike(&mut base, &mut main, &mut branch, relinks, &mut cx).map_err(ParseError::Component)?;
+    let links = link_alike(&mut base, &mut main, &mut branch, pick, &mut cx).map_err(ParseError::Component)?;
     // What instances copy can be another component's now, and those copies have to find their names.
     let (versions, names) = name_copies_alike(&base, &main, &branch);
     for [in_base, in_branch] in &names {
@@ -1596,6 +1629,7 @@ fn merge_linked(base: &Document, main: &Document, branch: &Document, resolutions
     copies.set_aside([&mut b, &mut l, &mut r]);
     let [mut nodes, mut sheets, mut components, mut instances] =
         ["nodes", "stylesheets", "components", "instances"].map(|key| Collection::new(key, &b, &l, &r));
+    components.disputed.extend(links.disputed);
     let contested = contested_places(&nodes, &copies);
     let kept = settle_instances(&mut instances, &mut components, &nodes, &contested, &copies, &mut cx);
     let words = words_over_frames(&nodes, &copies);
@@ -1606,6 +1640,7 @@ fn merge_linked(base: &Document, main: &Document, branch: &Document, resolutions
     components.merge(Scope::Component, &mut cx);
     instances.merge(Scope::Instance, &mut cx);
     settle_words(&mut nodes, words, &around, &contested, &copies, &mut cx);
+    drop_unpicked(&mut nodes, &instances, &components, &copies);
     keep_whole(&mut nodes, &mut instances, &mut components, &mut sheets, &copies, kept);
     drop_parts(&mut nodes, &instances, &copies);
     prune_orphans(&mut nodes.merged, &copies, &Bound::of(&instances, &components));
@@ -1703,7 +1738,7 @@ fn merge_linked(base: &Document, main: &Document, branch: &Document, resolutions
     reconcile_scoped_rules(&mut document, &was, [&on_main, &on_branch], &cx.conflicts);
     document.sync_orders();
     let summary = summary(&was, &document);
-    Ok(Merged { document, conflicts: cx.conflicts, unresolved: cx.unresolved, summary })
+    Ok((Merged { document, conflicts: cx.conflicts, unresolved: cx.unresolved, summary }, links.hinged))
 }
 
 #[cfg(test)]

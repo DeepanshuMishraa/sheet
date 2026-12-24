@@ -725,11 +725,16 @@ impl Document {
 
     /// Makes instance `id` one of `component` with `bindings`, with the layers `base` has where this
     /// has none. What was set or put here on layers it can't have any more goes next to it, as
-    /// layers of their own.
+    /// layers of their own. A component that this deleted has the layers it had in `base`: a pick
+    /// brings it back, or the instance would not be one of it.
     pub(crate) fn relink_like(&mut self, id: &str, component: &str, bindings: &BTreeMap<NodeId, NodeId>, base: &Document) -> Result<(), String> {
         let (Some(own), Some(was)) = (self.instances.get(id), base.instances.get(id)) else { return Ok(()) };
+        let models = if self.components.contains_key(component) { &*self } else { base };
+        // The root is what makes it an instance, so that copies the template's, whichever that is by now.
+        let root = models.components.get(component).and_then(|component| component.template_root_ids.first()).or(bindings.get(&own.root_id));
         let bindings: BTreeMap<NodeId, NodeId> = bindings.iter()
-            .filter(|(live, model)| self.nodes.get(*live).or(base.nodes.get(*live)).is_some_and(|node| !self.lost_model(node, model, base)))
+            .filter(|(live, model)| self.nodes.get(*live).or(base.nodes.get(*live)).is_some_and(|node| !models.lost_model(node, model, base)))
+            .chain(root.map(|model| (&own.root_id, model)))
             .map(|(live, model)| (live.clone(), model.clone())).collect();
         // A nested instance it can't have goes with all that is in it, or is one of its own if
         // something was set there.
@@ -739,8 +744,8 @@ impl Document {
         };
         let freed: Vec<NodeId> = own.bindings.keys().filter(|live| **live != own.root_id && !bindings.contains_key(*live) && self.nested_at(live).0.iter().any(set)).cloned().collect();
         self.free_copies(freed.iter().map(|live| (id.to_owned(), live.clone())).collect())?;
-        let own = self.instances[id].clone();
-        let left: HashSet<NodeId> = own.bindings.keys().filter(|live| !bindings.contains_key(*live)).cloned().collect();
+        let Some(own) = self.instances.get(id).cloned() else { return Ok(()) };
+        let left: HashSet<NodeId> = own.bindings.keys().filter(|live| **live != own.root_id && !bindings.contains_key(*live)).cloned().collect();
         let gone: HashSet<NodeId> = left.iter().flat_map(|live| self.nested_at(live).1).chain(left.clone()).collect();
         let index = self.index();
         // A slot made some layers the instance's own, and in the other component they are copies.
@@ -778,10 +783,14 @@ impl Document {
                 self.nodes.insert(live.clone(), node.clone());
             }
         }
-        let looks = own.overrides.into_iter().filter(|(live, _)| bindings.contains_key(live));
+        let back_again = was.component_id == component;
+        let looks = own.overrides.iter().filter(|(live, _)| bindings.contains_key(*live)).filter_map(|(live, look)| {
+            let look = if back_again && let Some(node) = base.nodes.get(live) { unlinked(look, was.overrides.get(live), node)? } else { look.clone() };
+            Some((live.clone(), look))
+        });
         let back = was.overrides.iter().filter(|(live, _)| bindings.contains_key(*live) && !own.bindings.contains_key(*live));
         let overrides = back.map(|(live, look)| (live.clone(), look.clone())).chain(looks).collect();
-        self.instances.insert(id.to_owned(), Instance { component_id: component.to_owned(), bindings, overrides, ..self.instances[id].clone() });
+        self.instances.insert(id.to_owned(), Instance { component_id: component.to_owned(), bindings, overrides, ..own });
         Ok(())
     }
 }
@@ -808,6 +817,19 @@ fn look_from(kept: Option<&Override>, was: &Node, node: &Node) -> Option<Option<
         }
         _ => None,
     }
+}
+
+/// What was set on a copy that looked like `was`, with `kept` on it, but for what linking the instance
+/// to another component set down to keep that look.
+fn unlinked(look: &Override, kept: Option<&Override>, was: &Node) -> Option<Override> {
+    let (Override::Attributes { attributes, properties }, Node::Element(was)) = (look, was) else { return Some(look.clone()) };
+    let own = |key: &String| match kept {
+        Some(Override::Attributes { properties, .. } | Override::CustomProperties { properties }) => properties.contains_key(key),
+        _ => false,
+    };
+    let properties: BTreeMap<_, _> = properties.iter().filter(|(key, value)| own(key) || was.styles.get(key.as_str()) != value.as_ref())
+        .map(|(key, value)| (key.clone(), value.clone())).collect();
+    (kept.is_some() || !attributes.is_empty() || !properties.is_empty()).then(|| Override::Attributes { attributes: attributes.clone(), properties })
 }
 
 /// Whether setting `set` leaves `props` as they are.

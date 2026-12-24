@@ -4781,6 +4781,10 @@ mod merges {
             let mut side = |prefix: &str, first: Edits| {
                 let frame = ["a", "b", "t"][below(3)];
                 let (mut doc, mut edits) = (base.clone(), first.len() + 1 + below(4));
+                // One that the other side can link to, which is no use to anyone yet.
+                if links && below(3) == 0 {
+                    doc = edit(&doc, vec![Operation::ComponentDelete { id: ["s", "q2", "w"][below(3)].into() }]);
+                }
                 let links_at = if linkers.contains(prefix) { below(4) } else { usize::MAX };
                 for step in 0..24 {
                     if step == links_at {
@@ -5521,17 +5525,29 @@ mod merges {
         }
     }
 
-    #[test]
-    fn an_instance_linked_to_another_component_keeps_what_the_other_side_did() {
-        let badge = |id: &str| Operation::ComponentDefine {
+    fn badge(id: &str) -> Operation {
+        Operation::ComponentDefine {
             component: Component { id: id.into(), name: "Badge".into(), template_root_ids: vec![format!("{id}-t")], stylesheet_id: None, description: None, props: Vec::new(), program: None },
             template: vec![layer(&format!("{id}-t"), None, 1.0), layer(&format!("{id}-d"), Some(&format!("{id}-t")), 1.0)], stylesheet: None,
-        };
-        let base = edit(&board(), vec![badge("q"), badge("q2"), Operation::InstanceCreate {
-            id: Some("lone".into()), root_id: Some("lonely".into()), component_id: "q".into(), parent_id: Some("bin".into()), order: 1.0, props: Default::default(), slots: Default::default(),
-        }]);
+        }
+    }
+    fn lone_badge(id: &str, root: &str) -> Operation {
+        Operation::InstanceCreate {
+            id: Some(id.into()), root_id: Some(root.into()), component_id: "q".into(), parent_id: Some("bin".into()), order: 1.0, props: Default::default(), slots: Default::default(),
+        }
+    }
+    /// Two components that are the same but for their ids, and an instance of the first.
+    fn board_with_a_lone_badge() -> Document {
+        edit(&board(), vec![badge("q"), badge("q2"), lone_badge("lone", "lonely")])
+    }
+    fn relink(doc: &Document, to: &str) -> Document {
+        edit(doc, vec![doc.plan_relink("lone", &[to.into()]).expect("a link")])
+    }
+
+    #[test]
+    fn an_instance_linked_to_another_component_keeps_what_the_other_side_did() {
+        let base = board_with_a_lone_badge();
         let part = everywhere(&base, "q-d").pop().expect("a copy");
-        let relink = |doc: &Document, to: &str| edit(doc, vec![doc.plan_relink("lone", &[to.into()]).expect("a link")]);
         let set = |doc: &Document| edit(doc, vec![Operation::InstanceSetOverride {
             instance_id: "lone".into(), id: part.clone(), value: crate::Override::CustomProperties { properties: [("--ink".to_owned(), Some("red".to_owned()))].into() },
         }]);
@@ -5553,9 +5569,7 @@ mod merges {
             }
         }
         // It is the same instance where the other side put a new one of the old component in its place.
-        let again = edit(&base, vec![Operation::InstanceDelete { id: "lone".into() }, Operation::InstanceCreate {
-            id: Some("new".into()), root_id: Some("lonely".into()), component_id: "q".into(), parent_id: Some("bin".into()), order: 1.0, props: Default::default(), slots: Default::default(),
-        }]);
+        let again = edit(&base, vec![Operation::InstanceDelete { id: "lone".into() }, lone_badge("new", "lonely")]);
         let edited = set(&old);
         for (main, branch) in [(&edited, &again), (&again, &edited)] {
             let review = every_mix(&base, main, branch, |merged, _| {
@@ -5628,6 +5642,135 @@ mod merges {
                     assert_eq!(doc.nodes.len(), base.nodes.len() + if stays { 7 } else { 4 }, "{}", doc.to_json());
                 });
                 assert!(review.conflicts.is_empty(), "{:?}", review.conflicts);
+            }
+        }
+    }
+
+    fn listed(review: &Merged) -> Vec<&str> {
+        review.conflicts.iter().map(|c| c.id.as_str()).collect()
+    }
+
+    /// The one choice is about the component, and each pick is that side's design, whole.
+    fn assert_a_choice_about_the_component(base: &Document, main: &Document, branch: &Document) {
+        let (kept_main, took_branch) = both_ways(base, main, branch);
+        assert_eq!(listed(&kept_main), ["component:q2:$"]);
+        let conflict = &kept_main.conflicts[0];
+        assert_eq!([&conflict.base, &conflict.main, &conflict.draft].map(Option::is_some), [base, main, branch].map(|doc| doc.components.contains_key("q2")));
+        for (doc, side) in [(&kept_main.document, main), (&took_branch.document, branch)] {
+            assert_instances_mirror(doc);
+            assert_eq!((&doc.nodes, &doc.instances, &doc.components), (&side.nodes, &side.instances, &side.components));
+        }
+    }
+
+    #[test]
+    fn an_instance_main_linked_to_a_component_the_branch_deleted_is_a_choice() {
+        let base = board_with_a_lone_badge();
+        assert_a_choice_about_the_component(&base, &relink(&base, "q2"), &edit(&base, vec![Operation::ComponentDelete { id: "q2".into() }]));
+    }
+
+    #[test]
+    fn an_instance_the_branch_linked_to_a_component_main_deleted_is_a_choice() {
+        let base = board_with_a_lone_badge();
+        assert_a_choice_about_the_component(&base, &edit(&base, vec![Operation::ComponentDelete { id: "q2".into() }]), &relink(&base, "q2"));
+    }
+
+    #[test]
+    fn a_pick_between_a_link_and_the_deletion_of_its_component_loses_nothing_else() {
+        let throw_away = |doc: &Document, id: &str| edit(doc, vec![Operation::ComponentDelete { id: id.into() }]);
+        let of = |doc: &Document, id: &str| doc.instances[id].component_id.clone();
+        let base = board_with_a_lone_badge();
+        let part = everywhere(&base, "q-d").pop().expect("a copy");
+        // What both did meanwhile is there whatever is picked, and the instance follows the component it is of.
+        let linked = set_on(&relink(&base, "q2"), &part, "--ink", "red");
+        let deleted = edit(&throw_away(&base, "q2"), vec![to("lonely", Some("home")), paint("q-t", "blue")]);
+        for (main, branch, mine) in [(&linked, &deleted, Side::Main), (&deleted, &linked, Side::Branch)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                let kept = picks["component:q2:$"] == mine;
+                assert_eq!((of(doc, "lone").as_str(), doc.components.contains_key("q2")), if kept { ("q2", true) } else { ("q", false) });
+                assert_eq!((parent(doc, "lonely").as_deref(), ink(doc, &part).as_deref()), (Some("home"), Some("red")));
+                assert_eq!(ink(doc, "lonely").as_deref(), (!kept).then_some("blue"));
+            });
+            assert_eq!(listed(&review), ["component:q2:$"]);
+        }
+        // Linking set the old color on the instance to keep its look. That goes with the link.
+        let color = |id: &str, value: &str| Operation::NodePatch { id: id.into(), patch: NodePatch::Element { tag: None, attributes: Default::default(), styles: [("color".to_owned(), Some(value.to_owned()))].into() } };
+        let inked = edit(&base, vec![color("q-t", "navy"), color("q2-t", "teal")]);
+        let linked = relink(&inked, "q2");
+        assert!(!linked.instances["lone"].overrides.is_empty());
+        for deleted in [throw_away(&inked, "q2"), edit(&throw_away(&inked, "q2"), vec![color("q-t", "gold")])] {
+            for (main, branch, mine) in [(&linked, &deleted, Side::Main), (&deleted, &linked, Side::Branch)] {
+                let review = every_mix(&inked, main, branch, |merged, picks| {
+                    let doc = &merged.document;
+                    assert_instances_mirror(doc);
+                    if picks["component:q2:$"] == mine {
+                        assert_eq!((of(doc, "lone").as_str(), has(doc, "lonely", "color").as_deref()), ("q2", Some("navy")));
+                    } else {
+                        assert_eq!((&doc.nodes, &doc.instances), (&deleted.nodes, &deleted.instances));
+                    }
+                });
+                assert_eq!(listed(&review), ["component:q2:$"]);
+            }
+        }
+        // Each side threw away the component that the other one has the instance of.
+        let linked = throw_away(&relink(&base, "q2"), "q");
+        let deleted = throw_away(&base, "q2");
+        for (main, branch) in [(&linked, &deleted), (&deleted, &linked)] {
+            assert_a_choice_about_the_component(&base, main, branch);
+        }
+        // All the instances linked to it are one choice, and so is a new one of it.
+        let more = edit(&base, vec![lone_badge("other", "others")]);
+        let linked = edit(&relink(&more, "q2"), vec![more.plan_relink("other", &["q2".into()]).expect("a link"), Operation::InstanceCreate {
+            id: Some("new".into()), root_id: Some("fresh".into()), component_id: "q2".into(), parent_id: Some("home".into()), order: 5.0, props: Default::default(), slots: Default::default(),
+        }]);
+        let deleted = throw_away(&more, "q2");
+        for (main, branch) in [(&linked, &deleted), (&deleted, &linked)] {
+            assert_a_choice_about_the_component(&more, main, branch);
+        }
+        // What was done to the component is a choice as well. To keep a part of it is to keep the component.
+        let linked = edit(&relink(&base, "q2"), vec![paint("q2-d", "green"), insert(layer("q2-e", Some("q2-t"), 2.0))]);
+        let deleted = throw_away(&base, "q2");
+        for (main, branch, mine) in [(&linked, &deleted, Side::Main), (&deleted, &linked, Side::Branch)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                let [kept, painted] = ["component:q2:$", "node:q2-d:$"].map(|id| picks[id] == mine);
+                assert_eq!((of(doc, "lone").as_str(), doc.components.contains_key("q2")), (if kept { "q2" } else { "q" }, kept || painted), "{picks:?}");
+                assert_eq!(doc.nodes.contains_key("q2-d"), painted, "{picks:?}");
+                assert_eq!((doc.nodes.contains_key("q2-e"), everywhere(doc, "q2-e").len()), (kept || painted, 1 + usize::from(kept)), "{picks:?}");
+            });
+            assert_eq!(listed(&review).into_iter().collect::<BTreeSet<_>>(), BTreeSet::from(["component:q2:$", "node:q2-d:$"]));
+        }
+        // The component has other layers under the same id by now, so the instance has those.
+        let again = edit(&deleted, vec![Operation::ComponentDefine {
+            component: Component { template_root_ids: vec!["x-t".into()], ..base.components["q2"].clone() }, template: vec![layer("x-t", None, 1.0), layer("x-d", Some("x-t"), 1.0)], stylesheet: None,
+        }]);
+        let linked = relink(&base, "q2");
+        for (main, branch) in [(&linked, &again), (&again, &linked)] {
+            let review = every_mix(&base, main, branch, |merged, _| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                assert_eq!((of(doc, "lone").as_str(), &doc.instances["lone"].bindings["lonely"], &doc.roots), ("q2", &"x-t".to_owned(), &base.roots));
+            });
+            assert!(review.conflicts.is_empty(), "{:?}", review.conflicts);
+        }
+        // The other side deleted the instance too, or linked it to another component: then that is the
+        // choice, and it brings the component back.
+        let base = edit(&base, vec![badge("q3")]);
+        let linked = relink(&base, "q2");
+        let gone = throw_away(&edit(&base, vec![Operation::InstanceDelete { id: "lone".into() }]), "q2");
+        let crossed = throw_away(&relink(&base, "q3"), "q2");
+        for (linked, other, choice, there) in [(&linked, &gone, "instance:lone:$", None), (&linked, &crossed, "instance:lone:componentId", Some("q3")), (&throw_away(&linked, "q3"), &crossed, "instance:lone:componentId", Some("q3"))] {
+            for (main, branch, mine) in [(linked, other, Side::Main), (other, linked, Side::Branch)] {
+                let review = every_mix(&base, main, branch, |merged, picks| {
+                    let doc = &merged.document;
+                    assert_instances_mirror(doc);
+                    let kept = picks[choice] == mine;
+                    assert_eq!(doc.instances.get("lone").map(|inst| inst.component_id.as_str()), if kept { Some("q2") } else { there }, "{picks:?}");
+                    assert_eq!(doc.components.contains_key("q2"), kept, "{picks:?}");
+                });
+                assert_eq!(listed(&review), [choice]);
             }
         }
     }
