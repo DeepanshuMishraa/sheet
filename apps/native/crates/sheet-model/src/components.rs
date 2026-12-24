@@ -675,7 +675,7 @@ impl Document {
     }
 
     /// Instances without a copy of some layer their template binds.
-    fn short_instances(&self) -> BTreeSet<String> {
+    pub(crate) fn short_instances(&self) -> BTreeSet<String> {
         if self.instances.is_empty() {
             return BTreeSet::new();
         }
@@ -713,10 +713,6 @@ impl Document {
         if like.is_some() && render(like).as_ref() == Some(node) {
             return Some(like.cloned());
         }
-        let changes = |from: &crate::Props, to: &crate::Props| -> BTreeMap<String, Option<String>> {
-            from.keys().chain(to.keys()).filter(|key| from.get(key.as_str()) != to.get(key.as_str()))
-                .map(|key| (key.to_string(), to.get(key.as_str()).cloned())).collect()
-        };
         match (render(None)?, node) {
             (plain, node) if plain == *node => Some(None),
             (Node::Text(_), Node::Text(text)) => Some(Some(Override::Text { text: text.text.clone() })),
@@ -782,8 +778,9 @@ impl Document {
 
     /// Puts every instance back in step with its template, after a merge of `versions`, the base
     /// first, took parts of both from any. The copies in `slotted`, each with its instance, were in
-    /// a slot on a side, and there in a place of their own.
-    pub(crate) fn follow_templates(&mut self, versions: [&Document; 3], slotted: &BTreeMap<NodeId, String>) -> Result<(), String> {
+    /// a slot on a side, and there in a place of their own. An instance that already lacked some
+    /// layers on a side is in `as_they_were`, and stays so.
+    pub(crate) fn follow_templates(&mut self, versions: [&Document; 3], slotted: &BTreeMap<NodeId, String>, as_they_were: &BTreeSet<String>) -> Result<(), String> {
         let nesting = self.nesting();
         let mut nested = nesting.iter().flat_map(|(outer, inner)| inner.iter().map(move |inner| (outer, inner)));
         if let Some((outer, inner)) = nested.find(|(outer, inner)| reaches(&nesting, inner, outer)) {
@@ -794,17 +791,15 @@ impl Document {
         let copies = self.instances.iter().flat_map(|(id, inst)| inst.bindings.keys().map(move |live| (id, live)));
         let left = copies.filter(|(id, live)| self.nodes.contains_key(live) && !self.is_inside(id, live));
         self.free_copies(left.map(|(id, live)| (id.clone(), live.clone())).collect())?;
-        // One that already lacked some layers on a side stays as it was there.
-        let as_they_were: BTreeSet<String> = versions[1..].iter().flat_map(|side| side.short_instances()).collect();
         // A layer lifted out of a slot in a template has copies again, and one that took the place of
         // a copy can turn out not to be what the template has.
         for _ in 0..2 {
-            self.rebind_copies(versions, self.short_instances().difference(&as_they_were));
+            self.rebind_copies(versions, self.short_instances().difference(as_they_were));
             self.lift_guests([versions[1], versions[2]]);
             self.drop_replaced(versions)?;
             self.lift_guests([versions[1], versions[2]]);
         }
-        self.fill_short_instances(as_they_were)?;
+        self.fill_short_instances(as_they_were.clone())?;
         self.place_copies(slotted)
     }
 
@@ -851,7 +846,7 @@ impl Document {
     }
 
     /// Moves `guests` out of the layers in `closed`, to right after the outermost one they are in.
-    fn lift(&mut self, guests: Vec<NodeId>, closed: &HashSet<NodeId>) {
+    pub(crate) fn lift(&mut self, guests: Vec<NodeId>, closed: &HashSet<NodeId>) {
         // By that layer, with the way in, so they keep their order.
         let mut lifted: BTreeMap<NodeId, Vec<(Vec<f64>, NodeId)>> = BTreeMap::new();
         for id in guests {
@@ -1126,6 +1121,12 @@ impl Document {
     pub fn creates_cycle(&self, from: &str, to: &str) -> bool {
         from == to || reaches(&self.nesting(), to, from)
     }
+}
+
+/// What to set, and to clear, to get from `from` to `to`.
+pub(crate) fn changes(from: &crate::Props, to: &crate::Props) -> BTreeMap<String, Option<String>> {
+    from.keys().chain(to.keys()).filter(|key| from.get(key.as_str()) != to.get(key.as_str()))
+        .map(|key| (key.to_string(), to.get(key.as_str()).cloned())).collect()
 }
 
 /// Whether `from`'s template holds `to`, itself or through the components it holds.

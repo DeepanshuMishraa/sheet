@@ -150,7 +150,7 @@ impl Document {
     }
 }
 
-use crate::{NodeId, components::MAX_INSTANCES};
+use crate::{NodeId, components::{MAX_INSTANCES, changes}};
 use std::collections::{BTreeMap, HashSet};
 
 /// An editable import fallback can already be part of a component template.
@@ -474,4 +474,282 @@ impl Document {
         }
         Ok(())
     }
+}
+
+/// Links in a merge. One changes nothing but whose copies layers are, so every version can have the
+/// ones that any has.
+impl Document {
+    /// The instances of layers that `base` has as plain ones. The copies those have in the instances
+    /// around them come with each, unlisted, unless such an instance was detached here.
+    pub(crate) fn links_since(&self, base: &Document) -> Vec<Instance> {
+        let [was, here] = [base, self].map(LayerIndex::new);
+        let plain = |root: &NodeId| !was.bound.contains(root) || !was.roots.contains(root) && !here.nested.contains(root);
+        let linked = |inst: &&Instance| {
+            !base.instances.contains_key(&inst.id)
+                && base.nodes.contains_key(&inst.root_id)
+                && plain(&inst.root_id)
+                && (inst.populated || inst.bindings.keys().any(|live| *live != inst.root_id && base.nodes.contains_key(live)))
+        };
+        self.instances.values().filter(linked).cloned().collect()
+    }
+
+    /// Whether the template layer `model` is there for `copy` to be a copy of.
+    fn can_copy(&self, copy: &Node, model: &str) -> bool {
+        self.nodes.get(model).is_some_and(|model| matches!(model, Node::Text(_)) == matches!(copy, Node::Text(_)))
+    }
+
+    /// Whether `copy` can't be one of the template layer `model` any more. `from` has that if its
+    /// component was there at all: a link can be to one that only its own side has.
+    fn lost_model(&self, copy: &Node, model: &str, from: &Document) -> bool {
+        from.nodes.contains_key(model) && !self.can_copy(copy, model)
+    }
+
+    /// Whether the component of `link` is there to have the layers that the version `like` has.
+    pub(crate) fn can_link(&self, link: &Instance, like: &Document) -> bool {
+        self.components.contains_key(&link.component_id)
+            && like.nodes.get(&link.root_id).zip(link.bindings.get(&link.root_id)).is_some_and(|(root, model)| self.can_copy(root, model))
+    }
+
+    /// Whether an override can give layer `id` of `base` the look it has here.
+    pub(crate) fn looks_like(&self, id: &str, base: &Document) -> bool {
+        base.nodes.get(id).zip(self.nodes.get(id)).is_some_and(|(was, node)| look_from(None, was, node).is_some())
+    }
+
+    /// The overrides that give the copies `link` makes the look their layers have here, where they
+    /// are plain ones. `None` if the layers are no longer what they were in `base` but for that look,
+    /// so no component has them.
+    pub(crate) fn looks_linked(&self, link: &Instance, base: &Document) -> Option<BTreeMap<NodeId, Override>> {
+        let index = self.index();
+        let mut looks = BTreeMap::new();
+        for id in link.bindings.keys() {
+            let Some(was) = base.nodes.get(id) else { continue };
+            let node = self.nodes.get(id)?;
+            let model = &link.bindings[id];
+            let gone = self.lost_model(node, model, base);
+            let place = |node: &Node| (node.parent_id().map(str::to_owned), node.order());
+            let theirs = |child: &String| link.bindings.contains_key(child) || base.nodes.get(child).is_some_and(|was| was.parent_id() == Some(id));
+            if (*id != link.root_id && place(node) != place(was)) || (gone && (node != was || self.sets_copy_of(id, base))) || self.is_bound(id) || !index.children(id).iter().all(theirs) {
+                return None;
+            }
+            // What linking set down to keep the look, and not what the link was given since.
+            let kept = link.overrides.get(id).filter(|look| match (look, was) {
+                (Override::Text { text }, Node::Text(was)) => *text == was.text,
+                (Override::Attributes { attributes, properties }, Node::Element(was)) => says(attributes, &was.attributes) && says(properties, &was.styles),
+                (Override::CustomProperties { properties }, Node::Element(was)) => says(properties, &was.styles),
+                _ => false,
+            });
+            let look = look_from(kept, was, node)?;
+            looks.extend(look.map(|look| (id.clone(), look)));
+        }
+        Some(looks)
+    }
+
+    /// The instances with a copy of `root`, a layer in a template, each with that copy.
+    pub(crate) fn copies_around(&self, root: &str) -> Vec<(String, NodeId)> {
+        let Some(owner) = self.template_owner(root) else { return Vec::new() };
+        self.instances.values().filter(|outer| outer.component_id == owner)
+            .filter_map(|outer| Some((outer.id.clone(), outer.bindings.iter().find(|(_, of)| *of == root)?.0.clone()))).collect()
+    }
+
+    /// Links the layers `link` does in the version `from`, with `looks` as what sets them apart from
+    /// the component.
+    pub(crate) fn link_like(&mut self, link: &Instance, from: &Document, looks: BTreeMap<NodeId, Override>) {
+        let named: HashMap<&String, &Instance> = from.instances.values().filter(|inst| inst.component_id == link.component_id).map(|inst| (&inst.root_id, inst)).collect();
+        for (outer, root) in self.copies_around(&link.root_id) {
+            let mut copy = Instance {
+                id: named.get(&root).map_or_else(|| format!("{}-{root}", link.id), |inst| inst.id.clone()),
+                component_id: link.component_id.clone(), root_id: root.clone(),
+                bindings: BTreeMap::new(), overrides: BTreeMap::new(), props: BTreeMap::new(), source: None, populated: false,
+            };
+            let Some(outer) = self.instances.get_mut(&outer) else { continue };
+            for (live, template) in std::mem::take(&mut outer.bindings) {
+                let model = link.bindings.get(&template);
+                if let Some(model) = model {
+                    copy.overrides.extend(outer.overrides.remove_entry(&live));
+                    copy.bindings.insert(live.clone(), model.clone());
+                }
+                if model.is_none() || live == root {
+                    outer.bindings.insert(live, template);
+                }
+            }
+            self.instances.insert(copy.id.clone(), copy);
+        }
+        let bindings = link.bindings.iter().filter(|(live, _)| self.nodes.contains_key(*live)).map(|(live, model)| (live.clone(), model.clone())).collect();
+        self.instances.insert(link.id.clone(), Instance { bindings, overrides: looks, props: BTreeMap::new(), source: None, ..link.clone() });
+    }
+
+    /// Takes out the copies that `link` made of what its component had in `from` and no longer has
+    /// here, or has as something else. What was put in them goes next to them.
+    pub(crate) fn drop_copies_of(&mut self, link: &Instance, from: &Document) {
+        let models: HashSet<&NodeId> = link.bindings.values().collect();
+        let copies: HashSet<NodeId> = self.instances.values().filter(|inst| inst.component_id == link.component_id)
+            .flat_map(|inst| &inst.bindings).filter(|(live, model)| models.contains(model) && self.nodes.get(*live).is_some_and(|node| self.lost_model(node, model, from)))
+            .map(|(live, _)| live.clone()).collect();
+        let guest = |node: &&Node| !copies.contains(&node.id().to_owned()) && node.parent_id().is_some_and(|at| copies.contains(at));
+        self.lift(self.nodes.values().filter(guest).map(|node| node.id().to_owned()).collect(), &copies);
+        for live in &copies {
+            self.nodes.remove(live);
+        }
+        crate::components::prune_records(self, &copies);
+    }
+
+    /// Takes a link back. The layers keep the look they have.
+    pub(crate) fn unlink(&mut self, link: &str) {
+        let Some(link) = self.instances.remove(link) else { return };
+        let templates: HashMap<&String, &NodeId> = link.bindings.iter().map(|(template, model)| (model, template)).collect();
+        for (outer, root) in self.copies_around(&link.root_id) {
+            let copy = self.instance_rooted_at(&root).filter(|inst| inst.component_id == link.component_id).map(|inst| inst.id.clone());
+            let Some(copy) = copy.and_then(|id| self.instances.remove(&id)) else { continue };
+            let Some(outer) = self.instances.get_mut(&outer) else { continue };
+            outer.bindings.extend(copy.bindings.into_iter().filter_map(|(live, model)| Some((live, (*templates.get(&model)?).clone()))));
+            outer.overrides.extend(copy.overrides);
+        }
+    }
+
+    /// Makes the layers of `link`, plain ones here, copies again, as in the version `like`. What they
+    /// look like here becomes overrides, and those that were taken out or moved go back. One that
+    /// changed since `base`, and that its component no longer has, stays a plain layer.
+    pub(crate) fn link_again(&mut self, link: &Instance, like: &Document, base: &Document) {
+        if !self.nodes.contains_key(&link.root_id) || self.is_bound(&link.root_id) || !self.can_link(link, like) {
+            return;
+        }
+        let mut link = link.clone();
+        let changed = |id: &NodeId| link.overrides.contains_key(id) || base.nodes.get(id).is_some_and(|was| self.nodes.get(id) != Some(was)) || self.sets_copy_of(id, base);
+        let own: HashSet<NodeId> = link.bindings.iter()
+            .filter(|(id, model)| self.nodes.contains_key(*id) && like.nodes.get(*id).is_some_and(|theirs| self.lost_model(theirs, model, like)) && changed(id)).map(|(id, _)| id.clone()).collect();
+        link.bindings.retain(|id, _| !own.contains(id));
+        link.overrides.retain(|id, _| !own.contains(id));
+        let mut looks = link.overrides.clone();
+        for id in link.bindings.keys() {
+            let (Some(node), Some(theirs)) = (self.nodes.get(id), like.nodes.get(id)) else { continue };
+            if let Some(Some(look)) = look_from(link.overrides.get(id), theirs, node) {
+                looks.insert(id.clone(), look);
+            }
+        }
+        self.put_back(&link.bindings.keys().collect(), &link.root_id, like);
+        let templates: HashMap<&String, &NodeId> = link.bindings.iter().map(|(template, model)| (model, template)).collect();
+        for (outer, root) in self.copies_around(&link.root_id) {
+            let Some(copy) = like.instance_rooted_at(&root).filter(|copy| copy.component_id == link.component_id) else { continue };
+            let copies: HashMap<&NodeId, &NodeId> = copy.bindings.iter().filter_map(|(live, model)| Some((live, *templates.get(model)?))).collect();
+            self.put_back(&copies.keys().copied().collect(), &root, like);
+            if let Some(outer) = self.instances.get_mut(&outer) {
+                outer.bindings.extend(copies.into_iter().map(|(live, template)| (live.clone(), template.clone())));
+            }
+        }
+        self.lift(own.into_iter().collect(), &link.bindings.keys().cloned().collect());
+        self.link_like(&link, like, looks);
+        self.drop_copies_of(&link, like);
+    }
+
+    /// Whether an instance sets something on its copy of `template` that it did not in `base`.
+    fn sets_copy_of(&self, template: &str, base: &Document) -> bool {
+        self.instances.values().any(|inst| {
+            let was = base.instances.get(&inst.id);
+            inst.overrides.iter().any(|(live, look)| inst.bindings.get(live).is_some_and(|of| of == template) && was.and_then(|was| was.overrides.get(live)) != Some(look))
+        })
+    }
+
+    /// Puts `layers` in one another as they are in the version `like`, with `root`, the outermost
+    /// there, where the outermost is here.
+    fn put_back(&mut self, layers: &HashSet<&NodeId>, root: &str, like: &Document) {
+        let own = |id: &str| layers.contains(&id.to_owned());
+        let around = std::iter::successors(self.nodes.get(root), |node| self.nodes.get(node.parent_id()?));
+        let Some(place) = around.filter(|node| own(node.id())).last().map(|node| (node.parent_id().map(str::to_owned), node.order())) else { return };
+        for id in layers {
+            let Some(theirs) = like.nodes.get(*id) else { continue };
+            let frame = || std::iter::successors(theirs.parent_id(), |at| like.nodes.get(at)?.parent_id()).find(|at| own(at)).unwrap_or(root).to_owned();
+            let (frame, order) = if *id == root { place.clone() } else { (Some(frame()), theirs.order()) };
+            let mut node = self.nodes.get(id).filter(|node| look_from(None, theirs, node).is_some()).unwrap_or(theirs).clone();
+            node.set_place(frame, order);
+            self.nodes.insert((*id).clone(), node);
+        }
+    }
+
+    /// What the layers this has in an instance copy once it is of the component `like` is of.
+    pub(crate) fn relinked_bindings(&self, like: &Instance) -> BTreeMap<NodeId, NodeId> {
+        let Some(own) = self.instances.get(&like.id) else { return BTreeMap::new() };
+        // The component can have lost one of them since, which only the engine's own match says.
+        let mut bindings = self.relinked(own, &like.component_id).map(|next| next.bindings).unwrap_or_default();
+        bindings.extend(like.bindings.iter().filter(|(live, _)| own.bindings.contains_key(*live)).map(|(live, model)| (live.clone(), model.clone())));
+        bindings
+    }
+
+    /// Makes instance `id` one of `component` with `bindings`, with the layers `base` has where this
+    /// has none. What was set or put here on layers it can't have any more goes next to it, as
+    /// layers of their own.
+    pub(crate) fn relink_like(&mut self, id: &str, component: &str, bindings: &BTreeMap<NodeId, NodeId>, base: &Document) {
+        let (Some(own), Some(was)) = (self.instances.get(id).cloned(), base.instances.get(id)) else { return };
+        let bindings: BTreeMap<NodeId, NodeId> = bindings.iter()
+            .filter(|(live, model)| self.nodes.get(*live).or(base.nodes.get(*live)).is_some_and(|node| !self.lost_model(node, model, base)))
+            .map(|(live, model)| (live.clone(), model.clone())).collect();
+        let index = self.index();
+        // A slot made some layers the instance's own, and in the other component they are copies.
+        let lost = |live: &str| match own.bindings.contains_key(live) {
+            true => !bindings.contains_key(live) && own.overrides.get(live).is_some_and(|look| was.overrides.get(live) != Some(look)),
+            false => bindings.contains_key(live) && self.nodes.get(live).is_some_and(|node| base.nodes.get(live) != Some(node)),
+        };
+        let mut kept: Vec<Node> = Vec::new();
+        for top in self.descendants(&index, &own.root_id).into_iter().filter(|live| lost(live)) {
+            let layers = std::iter::once(top.clone()).chain(self.descendants(&index, &top));
+            for node in layers.filter(|live| self.is_bound(live) || bindings.contains_key(live)).filter_map(|live| self.nodes.get(&live)) {
+                let mut node = node.clone();
+                let frame = node.parent_id().map(|at| if node.id() == top { at.to_owned() } else { format!("{at}-{id}") });
+                node.set_place(frame, node.order());
+                node.set_id(format!("{}-{id}", node.id()));
+                if !kept.iter().any(|other| other.id() == node.id()) {
+                    kept.push(node);
+                }
+            }
+        }
+        let layers: HashSet<NodeId> = own.bindings.keys().chain(bindings.keys()).cloned().collect();
+        let left = |live: &str| own.bindings.contains_key(live) && !bindings.contains_key(live);
+        let guest = |node: &&Node| node.parent_id().is_some_and(left) && !own.bindings.contains_key(node.id());
+        let mut guests: Vec<NodeId> = self.nodes.values().filter(guest).map(|node| node.id().to_owned()).collect();
+        guests.extend(kept.iter().filter(|node| node.parent_id().is_some_and(|at| layers.contains(at))).map(|node| node.id().to_owned()));
+        for node in kept {
+            self.nodes.insert(node.id().to_owned(), node);
+        }
+        self.lift(guests, &layers);
+        for live in own.bindings.keys().filter(|live| left(live)) {
+            self.nodes.remove(live);
+        }
+        for live in bindings.keys().filter(|live| !own.bindings.contains_key(*live)) {
+            if let Some(node) = base.nodes.get(live) {
+                self.nodes.insert(live.clone(), node.clone());
+            }
+        }
+        let looks = own.overrides.into_iter().filter(|(live, _)| bindings.contains_key(live));
+        let back = was.overrides.iter().filter(|(live, _)| bindings.contains_key(*live) && !own.bindings.contains_key(*live));
+        let overrides = back.map(|(live, look)| (live.clone(), look.clone())).chain(looks).collect();
+        self.instances.insert(id.to_owned(), Instance { component_id: component.to_owned(), bindings, overrides, ..self.instances[id].clone() });
+    }
+}
+
+/// The override that gives a layer that looks like `was`, with `kept` on it, the look of `node`.
+/// `None` if none can.
+fn look_from(kept: Option<&Override>, was: &Node, node: &Node) -> Option<Option<Override>> {
+    match (was, node) {
+        (Node::Text(was), Node::Text(node)) if was.text == node.text => Some(kept.cloned()),
+        (Node::Text(_), Node::Text(node)) => Some(Some(Override::Text { text: node.text.clone() })),
+        (Node::Element(was), Node::Element(node)) if was.tag == node.tag && was.namespace == node.namespace => {
+            let (new_attributes, new_properties) = (changes(&was.attributes, &node.attributes), changes(&was.styles, &node.styles));
+            if new_attributes.is_empty() && new_properties.is_empty() {
+                return Some(kept.cloned());
+            }
+            let (mut attributes, mut properties) = match kept {
+                Some(Override::Attributes { attributes, properties }) => (attributes.clone(), properties.clone()),
+                Some(Override::CustomProperties { properties }) => (BTreeMap::new(), properties.clone()),
+                _ => Default::default(),
+            };
+            attributes.extend(new_attributes);
+            properties.extend(new_properties);
+            Some(Some(Override::Attributes { attributes, properties }))
+        }
+        _ => None,
+    }
+}
+
+/// Whether setting `set` leaves `props` as they are.
+fn says(set: &BTreeMap<String, Option<String>>, props: &crate::Props) -> bool {
+    set.iter().all(|(key, value)| props.get(key.as_str()) == value.as_ref())
 }

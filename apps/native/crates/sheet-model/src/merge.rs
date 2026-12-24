@@ -18,7 +18,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::components::MAX_NESTING;
-use crate::{Document, Override, ParseError};
+use crate::{Document, Instance, Override, ParseError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -221,7 +221,7 @@ impl Collection {
     /// neither side has it any more. A layer that is there stays in its place. Returns whether there
     /// was one.
     fn bring_back(&mut self, id: &str, fits: impl Fn(&Entries, &str) -> bool) -> bool {
-        let Some(mut kept) = [&self.main, &self.branch, &self.base].into_iter().find(|side| fits(side, id)).map(|side| side[id].clone()) else { return false };
+        let Some(mut kept) = [&self.main, &self.branch, &self.base].into_iter().find(|side| side.contains_key(id) && fits(side, id)).map(|side| side[id].clone()) else { return false };
         if let Some(there) = self.merged.get(id) {
             for key in PLACE.into_iter().filter(|key| there.get(key).is_some()) {
                 kept[key] = there[key].clone();
@@ -281,25 +281,128 @@ fn holds(nodes: &Entries, id: &str) -> bool {
 /// New names by old ones, for the layers and for the instance records of a document.
 type Names = (HashMap<String, String>, HashMap<String, String>);
 
-/// The base and the branch, with every copy under the name it has on Main.
+/// The base and the branch, with every copy under the name it has on Main, and what was renamed for
+/// that, in order.
 ///
 /// A copy is known by its instance and the template layer it copies, and an instance by its root and
 /// component. Their ids say nothing: a side that deletes a template layer and puts it back under the
 /// same id has new copies of it, and compared by id those would be other layers than the ones the
 /// other side edited.
-fn name_copies_alike<'a>(base: &'a Document, main: &Document, branch: &'a Document) -> [Cow<'a, Document>; 2] {
-    let mut named = [Cow::Borrowed(base), Cow::Borrowed(branch)];
+fn name_copies_alike<'a>(base: &'a Document, main: &Document, branch: &'a Document) -> ([Cow<'a, Document>; 2], Vec<[Names; 2]>) {
+    let (mut named, mut renamed) = ([Cow::Borrowed(base), Cow::Borrowed(branch)], Vec::new());
     // The copies in a nested instance are known by its record, so that takes another round.
     for _ in 0..MAX_NESTING {
         let names = copy_names(&named[0], main, &named[1]);
         if names.iter().all(|(layers, records)| layers.is_empty() && records.is_empty()) {
             break;
         }
-        for (doc, (layers, records)) in named.iter_mut().zip(&names).filter(|(_, (layers, records))| !layers.is_empty() || !records.is_empty()) {
-            doc.to_mut().rename_layers(layers, records);
+        for (doc, names) in named.iter_mut().zip(&names) {
+            rename(doc, names);
+        }
+        renamed.push(names);
+    }
+    (named, renamed)
+}
+
+fn rename(doc: &mut Cow<'_, Document>, (layers, records): &Names) {
+    if !layers.is_empty() || !records.is_empty() {
+        doc.to_mut().rename_layers(layers, records);
+    }
+}
+
+/// Gives the base, Main and the branch the same links between layers and components.
+///
+/// Linking makes layers that are there copies of a component's, or an instance one of a component
+/// that is the same but for its id (see `relink`). Nothing looks different after it, so it is no
+/// edit to set against what the other side did there: that becomes an override on the link, and what
+/// an instance held of the old component goes. Compared as they are, linked layers would be ones a
+/// side took out of the instances they are in.
+///
+/// A link is a choice only where the other side took its layers apart, which no component can say.
+/// The three then have plain layers there, whatever was picked, so the choices in them are the same
+/// ones. Returns the links that the merged document has yet to get, and whose they are.
+fn link_alike<'a>(base: &mut Cow<'a, Document>, main: &mut Cow<'a, Document>, branch: &mut Cow<'a, Document>, cx: &mut Ctx<'_>) -> Vec<(Instance, Side)> {
+    let mut picked = Vec::new();
+    for on in [Side::Main, Side::Branch] {
+        let (side, other) = if on == Side::Main { (&mut *main, &mut *branch) } else { (&mut *branch, &mut *main) };
+        // A side that undid a link gave the copies back to the instances around it.
+        for link in base.links_since(side) {
+            let given_back = |(outer, root): &(String, String)| {
+                let held = side.instances.get(outer).map(|outer| &outer.bindings);
+                base.instance_rooted_at(root).is_some_and(|copy| copy.bindings.keys().any(|live| live != root && held.is_some_and(|held| held.contains_key(live))))
+            };
+            if base.copies_around(&link.root_id).iter().any(given_back) {
+                base.to_mut().unlink(&link.id);
+                other.to_mut().unlink(&link.id);
+            }
+        }
+        // One in a template links the copies of its layers too, so it comes before one of those that a
+        // side took out of its instance.
+        let mut links = side.links_since(base);
+        links.sort_by_key(|link| !link.populated);
+        for link in links {
+            // Where the other side has no such layer any more, or an instance there, that is its edit.
+            let there = other.nodes.contains_key(&link.root_id) && other.instance_rooted_at(&link.root_id).is_none();
+            let copied = base.instances.contains_key(&link.id);
+            if copied && !there {
+                continue;
+            }
+            // Its component lost what the other layers copied, so they were deleted here, link or not.
+            // Or it is a copy in an instance that was detached, and was no layer of its own before.
+            let single = !copied && (base.is_bound(&link.root_id) || !link.bindings.keys().any(|live| *live != link.root_id && base.nodes.contains_key(live)));
+            let kept = base.looks_linked(&link, base);
+            if kept.is_none() && !single && !copied {
+                continue;
+            }
+            let looks = there.then(|| other.looks_linked(&link, base)).flatten();
+            // In an instance the layers are what its template says, but for the root.
+            let apart = there && if single && other.is_bound(&link.root_id) { !other.looks_like(&link.root_id, base) } else { looks.is_none() };
+            if there && (apart || !single) && base.can_link(&link, base) && !other.can_link(&link, base) {
+                side.to_mut().unlink(&link.id);
+                continue;
+            }
+            if apart || single {
+                side.to_mut().unlink(&link.id);
+                let mut records = [serde_json::to_value(&link).ok(), None];
+                if on == Side::Branch { records.reverse(); }
+                let [main, branch] = records;
+                if !apart || cx.conflict(Scope::Instance, &link.id, "", None, main, branch) == on {
+                    picked.push((link, on));
+                }
+                continue;
+            }
+            if let Some(looks) = looks {
+                other.to_mut().link_like(&link, side, looks);
+                other.to_mut().drop_copies_of(&link, base);
+            }
+            if let Some(kept) = kept {
+                base.to_mut().link_like(&link, side, kept);
+            }
         }
     }
-    named
+    for id in main.instances.keys().filter(|id| base.instances.contains_key(*id) && branch.instances.contains_key(*id)).cloned().collect::<Vec<_>>() {
+        let versions = [&*base, &*main, &*branch];
+        let [was, on_main, on_branch] = versions.map(|doc| &doc.instances[&id]);
+        // An instance can be another one under the same id, with other layers.
+        if on_main.root_id != was.root_id || on_branch.root_id != was.root_id {
+            continue;
+        }
+        let like = match [on_main, on_branch].map(|like| (like.component_id != was.component_id).then_some(like)) {
+            [None, None] => continue,
+            [Some(main), Some(branch)] if main.component_id != branch.component_id => {
+                let [was, on_main, on_branch] = [was, main, branch].map(|inst| Some(inst.component_id.as_str().into()));
+                if cx.conflict(Scope::Instance, &id, "componentId", was, on_main, on_branch) == Side::Main { main } else { branch }
+            }
+            [Some(like), _] | [None, Some(like)] => like,
+        }.clone();
+        let (from, bindings) = (base.clone(), base.relinked_bindings(&like));
+        for doc in [&mut *base, &mut *main, &mut *branch] {
+            if doc.instances[&id].component_id != like.component_id {
+                doc.to_mut().relink_like(&id, &like.component_id, &bindings, &from);
+            }
+        }
+    }
+    picked
 }
 
 /// The new names `name_copies_alike` gives, for the base and for the branch.
@@ -308,9 +411,12 @@ fn copy_names(base: &Document, main: &Document, branch: &Document) -> [Names; 2]
     let mut names = <[Names; 2]>::default();
     let mut taken = [(); 2].map(|()| HashSet::new());
     let [was, on_main, on_branch] = docs.map(|doc| doc.instances.values().map(|inst| (inst.root_id.as_str(), inst)).collect::<HashMap<_, _>>());
+    // One side can have linked the instance to another component, which leaves it the record it had.
+    let alike = |root: &str, own: &Instance, other: &Instance| own.component_id == other.component_id
+        || was.get(root).is_some_and(|was| [(own, other), (other, own)].iter().any(|(linked, like)| linked.id == was.id && like.component_id == was.component_id));
     for (at, doc, instances) in [(0, base, &was), (1, branch, &on_branch)] {
         for (root, own) in instances {
-            let Some(other) = on_main.get(root).or(on_branch.get(root)).filter(|other| other.component_id == own.component_id) else { continue };
+            let Some(other) = on_main.get(root).or(on_branch.get(root)).filter(|other| alike(root, own, other)) else { continue };
             if own.id != other.id && !doc.instances.contains_key(&other.id) {
                 names[at].1.insert(own.id.clone(), other.id.clone());
             }
@@ -1182,7 +1288,13 @@ fn prune_orphans(nodes: &mut Entries, slots: &HashSet<&str>, copies: &Copies) {
 ///   or copied a carrier (while leaving deliberate deletions beside a live carrier deleted).
 /// - Prunes a base rule that survived because each side still carried a different root, once the
 ///   merged document no longer has any layer carrying its marker.
-fn reconcile_scoped_rules(document: &mut Document, base: &Document, sides: [&Document; 2]) {
+///
+/// What the merge asked about stays as it was picked, whatever became of the layers. A deletion that
+/// was picked needs no check of its own: the other side changed the rule, so no side has the base one.
+fn reconcile_scoped_rules(document: &mut Document, base: &Document, sides: [&Document; 2], conflicts: &[Conflict]) {
+    let asked = |scope: Scope| conflicts.iter().filter(move |c| c.scope == scope);
+    let chosen_sheets: HashSet<&str> = asked(Scope::Stylesheet).filter(|c| c.path.is_empty()).map(|c| c.target_id.as_str()).collect();
+    let chosen_rules: HashSet<&str> = asked(Scope::Rule).map(|c| c.target_id.as_str()).collect();
     let markers = |doc: &Document| -> HashSet<String> { doc.nodes.values().flat_map(crate::html::scope_markers).map(str::to_owned).collect() };
     let live = markers(document);
     let base_markers = markers(base);
@@ -1191,11 +1303,12 @@ fn reconcile_scoped_rules(document: &mut Document, base: &Document, sides: [&Doc
     let lost_on: [HashSet<&str>; 2] = carried.each_ref().map(|side| {
         base_markers.iter().filter(|m| !side.contains(m.as_str())).map(String::as_str).collect()
     });
-    for (id, sheet) in &base.stylesheets {
+    for (id, sheet) in base.stylesheets.iter().filter(|(id, _)| !chosen_sheets.contains(id.as_str())) {
         let Some(merged) = document.stylesheets.get_mut(id) else { continue };
         for (key, rule) in &sheet.rules {
             if let Some(current) = merged.rules.get(key) {
                 if !gone.is_empty()
+                    && !chosen_rules.contains(key.as_str())
                     && crate::html::needs_marker(&current.selector, &gone)
                     && !live.iter().any(|marker| current.selector.contains(marker.as_str()))
                 {
@@ -1225,11 +1338,21 @@ pub fn summary(a: &Document, b: &Document) -> Summary {
 }
 
 pub fn merge(base: &Document, main: &Document, branch: &Document, resolutions: &BTreeMap<String, Side>) -> Result<Merged, ParseError> {
-    let [base, branch] = &name_copies_alike(base, main, branch);
-    let (base, branch): (&Document, &Document) = (base, branch);
+    let mut cx = Ctx { conflicts: Vec::new(), unresolved: Vec::new(), resolutions };
+    let versions = name_copies_alike(base, main, branch).0;
+    let [mut was, on_main, mut on_branch] = [&versions[0], main, &versions[1]].map(Cow::Borrowed);
+    let [mut base, mut main, mut branch] = [was.clone(), on_main.clone(), on_branch.clone()];
+    let links = link_alike(&mut base, &mut main, &mut branch, &mut cx);
+    // What instances copy can be another component's now, and those copies have to find their names.
+    let (versions, names) = name_copies_alike(&base, &main, &branch);
+    for [in_base, in_branch] in &names {
+        rename(&mut was, in_base);
+        rename(&mut on_branch, in_branch);
+    }
+    let as_they_were: BTreeSet<String> = on_main.short_instances().into_iter().chain(on_branch.short_instances()).collect();
+    let [base, main, branch]: [&Document; 3] = [&versions[0], &main, &versions[1]];
     let to = |d: &Document| serde_json::to_value(d).unwrap_or(Value::Null);
     let (mut b, mut l, mut r) = (to(base), to(main), to(branch));
-    let mut cx = Ctx { conflicts: Vec::new(), unresolved: Vec::new(), resolutions };
 
     let copies = Copies::of(base, main, branch);
     copies.set_aside([&mut b, &mut l, &mut r]);
@@ -1317,7 +1440,14 @@ pub fn merge(base: &Document, main: &Document, branch: &Document, resolutions: &
     let mut document: Document = serde_json::from_value(doc_value).map_err(ParseError::Json)?;
     document.sync_orders();
     document.validate_tree()?;
-    document.follow_templates([base, main, branch], &copies.slotted).map_err(ParseError::Component)?;
+    let follow = |document: &mut Document| document.follow_templates([base, main, branch], &copies.slotted, &as_they_were).map_err(ParseError::Component);
+    follow(&mut document)?;
+    if !links.is_empty() {
+        for (link, side) in &links {
+            document.link_again(link, if *side == Side::Main { &on_main } else { &on_branch }, &was);
+        }
+        follow(&mut document)?;
+    }
     document.sync_orders();
     document.metadata.layer_states.retain(|id, _| document.nodes.contains_key(id));
     let mut changed = HashSet::new();
@@ -1325,9 +1455,9 @@ pub fn merge(base: &Document, main: &Document, branch: &Document, resolutions: &
     for id in roots {
         document.rerender_instance(&id, &mut changed).map_err(ParseError::Component)?;
     }
-    reconcile_scoped_rules(&mut document, base, [main, branch]);
+    reconcile_scoped_rules(&mut document, &was, [&on_main, &on_branch], &cx.conflicts);
     document.sync_orders();
-    let summary = summary(base, &document);
+    let summary = summary(&was, &document);
     Ok(Merged { document, conflicts: cx.conflicts, unresolved: cx.unresolved, summary })
 }
 
