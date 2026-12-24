@@ -4826,9 +4826,10 @@ mod merges {
                     made(&main) != made(&branch) && merged.conflicts.iter().any(|c| about.contains(&c.target_id))
                 };
                 for (side, other, keeper) in [(&main, &branch, Side::Main), (&branch, &main, Side::Branch)] {
-                    // The other side alone has a nested instance there, whose edits were a choice.
-                    let swapped = |id: &str| named(id).iter().any(|id| side.instance_rooted_at(id).is_none() && holder(other, id).is_some()
-                        && other.instance_rooted_at(id).is_some_and(|inst| picks.contains_key(&format!("instance:{}:$", inst.id))));
+                    // The other side alone has a nested instance there, whose edits were a choice. Where it took
+                    // that out of the instance around it, both can be picked, and the layer shows one of them.
+                    let swapped = |id: &str| named(id).iter().any(|id| side.instance_rooted_at(id).is_none()
+                        && other.instance_rooted_at(id).and_then(|inst| picks.get(&format!("instance:{}:$", inst.id))).is_some_and(|pick| holder(other, id).is_some() || *pick != keeper));
                     // Whether `id` was added inside something the other side deleted: it follows that out.
                     let follows_out = |id: &str| {
                         let mut next: Vec<&str> = side.nodes[id].parent_id().into_iter().collect();
@@ -4947,6 +4948,42 @@ mod merges {
         assert!(conflicted > checked / 5, "the cases reach the conflicts they are for: {conflicted} of {checked}");
         assert!(!links || linked > checked / 2 && nested > checked / 5, "the cases have links, and some in a component: {linked} and {nested} of {checked}");
         assert!(unsound <= if links { mixes / 20 } else { 0 }, "nearly all of the mixes are checked: {unsound} were not, next to {mixes}");
+    }
+
+    #[test]
+    fn the_look_of_a_copy_is_one_choice_when_an_instance_took_its_place() {
+        let define = |id: &str, name: &str, template: Vec<Node>| Operation::ComponentDefine {
+            component: Component { id: id.into(), name: name.into(), template_root_ids: vec![format!("{id}-t")], stylesheet_id: None, description: None, props: Vec::new(), program: None },
+            template, stylesheet: None,
+        };
+        let place = |id: &str, root: &str, component: &str, frame: &str| Operation::InstanceCreate {
+            id: Some(id.into()), root_id: Some(root.into()), component_id: component.into(), parent_id: Some(frame.into()), order: 1.0, props: Default::default(), slots: Default::default(),
+        };
+        let set = |doc: &Document, root: &str, value: &str| {
+            let own = doc.instance_rooted_at(root).or(doc.instances.values().find(|inst| inst.bindings.contains_key(root))).expect("an instance").id.clone();
+            let look = crate::Override::CustomProperties { properties: [("--ink".to_owned(), Some(value.to_owned()))].into() };
+            edit(doc, vec![Operation::InstanceSetOverride { instance_id: own, id: root.into(), value: look }])
+        };
+        let copy = |doc: &Document| doc.instances["use"].bindings.iter().find(|(_, of)| *of == "part").expect("a copy").0.clone();
+        let base = edit(&board(), vec![
+            define("a", "Spot", vec![layer("a-t", None, 1.0), layer("a-d", Some("a-t"), 1.0)]),
+            define("k", "Kit", vec![layer("k-t", None, 1.0), layer("part", Some("k-t"), 1.0)]),
+            place("use", "kit", "k", "home"),
+        ]);
+        // One side has an instance where the part was, and the other throws its component away.
+        let nested = edit(&base, vec![delete("part"), place("inner", "part", "a", "k-t")]);
+        let nested = set(&nested, &copy(&nested), "blue");
+        let without = set(&edit(&base, vec![Operation::ComponentDelete { id: "a".into() }]), &copy(&base), "red");
+        for (main, branch, nester) in [(&without, &nested, Side::Branch), (&nested, &without, Side::Main)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                let shown = ink(doc, &copy(doc));
+                let pick = picks.iter().find(|(id, _)| id.contains(":overrides.")).map(|(_, pick)| *pick);
+                assert_eq!(shown.as_deref(), Some(if pick == Some(nester) { "blue" } else { "red" }), "{picks:?}");
+            });
+            assert_eq!(review.conflicts.iter().filter(|c| c.path.starts_with("overrides.")).count(), 1, "{:?}", review.conflicts.iter().map(|c| &c.id).collect::<Vec<_>>());
+        }
     }
 
     /// A board with a `Spot`, and two pairs of plain layers like it: `sp` in a `Kit`, which has two

@@ -763,7 +763,7 @@ fn edited(base: Option<&Value>, record: &Value) -> bool {
 /// instance of on the canvas. A new instance in a frame the other side deleted still follows it out.
 ///
 /// What is a choice cannot hang on another pick, so this reads `nodes` before `settle_places` writes
-/// any into them.
+/// any into them, and has every choice before it writes the picks.
 fn settle_instances(instances: &mut Collection, components: &mut Collection, nodes: &Collection, contested: &[Vec<String>], copies: &Copies, cx: &mut Ctx<'_>) -> Vec<(String, Side)> {
     let mut kept = Vec::new();
     // The template layers that are an instance on one side and a plain layer on the other. One that
@@ -775,7 +775,7 @@ fn settle_instances(instances: &mut Collection, components: &mut Collection, nod
         .filter(|(root, _)| picks.iter().any(|slots| can_bind(nodes, &contested, slots, root)))
         .map(|(root, _)| root.as_str())
         .collect();
-    let mut disputed = Vec::new();
+    let (mut disputed, mut looks) = (Vec::new(), Vec::new());
     for (id, bindings) in &copies.instances {
         let on = match (instances.base.contains_key(id), instances.main.contains_key(id), instances.branch.contains_key(id)) {
             (_, true, true) => None,
@@ -841,22 +841,30 @@ fn settle_instances(instances: &mut Collection, components: &mut Collection, nod
             if changed.is_none() || changed == base.as_ref() || !removed && (main == branch || main == base || branch == base) {
                 continue;
             }
-            let side = cx.conflict(Scope::Instance, id, &format!("overrides.{live}"), base, main.clone(), branch.clone());
-            let pick = if side == Side::Main { main } else { branch };
-            // The pick is written into both sides, as in `settle_places`.
-            for side in [&mut instances.main, &mut instances.branch] {
-                if let Some(overrides) = own.and_then(|own| side.get_mut(own)?["overrides"].as_object_mut()) {
-                    overrides.remove(live);
-                }
-                let Some(overrides) = side.get_mut(id).and_then(|record| record["overrides"].as_object_mut()) else { continue };
-                match &pick {
-                    Some(value) => overrides.insert(live.clone(), value.clone()),
-                    None => overrides.remove(live),
-                };
+            looks.push((id, live, template, own, [base, main, branch]));
+        }
+    }
+    // The root of a nested instance is in the record of that and in the one around it.
+    let outer: HashSet<(&String, &String)> = looks.iter().filter_map(|(_, live, _, own, _)| Some(((*own)?, *live))).collect();
+    for (id, live, template, own, [base, main, branch]) in looks {
+        if outer.contains(&(id, live)) {
+            continue;
+        }
+        let side = cx.conflict(Scope::Instance, id, &format!("overrides.{live}"), base, main.clone(), branch.clone());
+        let pick = if side == Side::Main { main } else { branch };
+        // The pick is written into both sides, as in `settle_places`.
+        for side in [&mut instances.main, &mut instances.branch] {
+            if let Some(overrides) = own.and_then(|own| side.get_mut(own)?["overrides"].as_object_mut()) {
+                overrides.remove(live);
             }
-            if pick.is_some() {
-                kept.extend([live, template].map(|layer| (layer.clone(), side)));
-            }
+            let Some(overrides) = side.get_mut(id).and_then(|record| record["overrides"].as_object_mut()) else { continue };
+            match &pick {
+                Some(value) => overrides.insert(live.clone(), value.clone()),
+                None => overrides.remove(live),
+            };
+        }
+        if pick.is_some() {
+            kept.extend([live, template].map(|layer| (layer.clone(), side)));
         }
     }
     instances.disputed.extend(disputed);
