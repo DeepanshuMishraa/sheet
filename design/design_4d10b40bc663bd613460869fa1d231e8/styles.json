@@ -1,0 +1,4001 @@
+{
+  "stylesheet_01578c9595b4137b3460874e809e31e8": {
+    "id": "stylesheet_01578c9595b4137b3460874e809e31e8",
+    "name": "Imported CSS",
+    "order": 1.0,
+    "ruleOrder": [
+      "rule_af1f02d316fae4d43460874ea52831e8",
+      "rule_4ec0b80a970f54b93460874eacda31e8",
+      "rule_ec883e401055d58a3460874eb30431e8",
+      "rule_8ab1b5bf909a46db3460874eb8ce31e8",
+      "rule_28792bf51120c7b03460874ebf5031e8",
+      "rule_d622a12c927558d23460874ec50031e8",
+      "rule_75ea276a12bbd10c3460874ecab031e8",
+      "rule_13935ea193c05af03460874ed05431e8",
+      "rule_b144d41f0c16f3623460874ef76431e8",
+      "rule_5f0c4a568d5c8b853460874efe4231e8",
+      "rule_fd35c18c0de10cc73460874f03fe31e8",
+      "rule_9cfd47cb8e378df33460874f09be31e8",
+      "rule_3aa6fd010f7c08d83460874f0f6031e8",
+      "rule_d86e73788f828f823460874f150031e8",
+      "rule_4617eab608d7ee593460874f1a9a31e8",
+      "rule_e5df60ed891d6dcc3460874f20cc31e8",
+      "rule_8380e62b09a2fe953460874f4baa31e8",
+      "rule_21481c628ae87e1a3460874f52a031e8",
+      "rule_cf7193d80b3dfdd73460874f587e31e8",
+      "rule_6d39091784437ca03460874f5e4431e8",
+      "rule_0ce28f4d0488f3933460874f641631e8",
+      "rule_aaaa068485de7a573460874f6b0631e8",
+      "rule_4853bcc20663e1313460874f71aa31e8",
+      "rule_f61b323986a979d33460874f780e31e8",
+      "rule_95cca87707fef1693460874f7e9231e8",
+      "rule_33f42fae800476493460874f847a31e8",
+      "rule_d1bda5e4014987703460874f8a5831e8",
+      "rule_7f66db23819f04733460874f903e31e8",
+      "rule_1d2e52990224f57f3460874f961e31e8",
+      "rule_bcd7c8d0836a72773460874f9be631e8",
+      "rule_5a9f4e0e03bfe87c3460874fa1d031e8",
+      "rule_f840c445fcc561463460874fa79831e8",
+      "rule_66087b837d0ac6513460874fdda231e8",
+      "rule_0431f1fafe5046ec3460874fe43431e8",
+      "rule_a3f977307ee5f7853460874feaa231e8",
+      "rule_41a2ed6fff2b74bb3460874ff08e31e8",
+      "rule_ef6a64a57870e6463460874ff66c31e8",
+      "rule_8d139a1cf88661333460874ffc3e31e8",
+      "rule_2cdb105a79cbf80d34608750023231e8",
+      "rule_ca8c9791fa11735734608750081631e8",
+      "rule_68b40dcf7aa6fda5346087500dea31e8",
+      "rule_167d8306fbec7c913460875013ea31e8",
+      "rule_b425397c743dfcfe346087501aec31e8",
+      "rule_53eeb0bbf5487f1c34608750210c31e8",
+      "rule_f19636f17582fe2a34608750270431e8",
+      "rule_9f5fac28f6dd79bf346087502cf631e8",
+      "rule_3d0722667717e0a93460875032fa31e8",
+      "rule_dcc859ddf7a27b913460875038f231e8",
+      "rule_7af1df1b70fcf36c346087503ed831e8",
+      "rule_18b95552f1377ed934608750519a31e8",
+      "rule_8662cc887241ffc03460875057d831e8",
+      "rule_242a42c7f29c78ed346087505daa31e8",
+      "rule_c3d3f83d73d6f8d434608750750831e8",
+      "rule_619b7e74ec61611d346087507af231e8",
+      "rule_0f4cf5b26cbbfa1c3460875080d031e8",
+      "rule_ad746be9edf673fd3460875086ea31e8",
+      "rule_4b3de1276e00fcf5346087508cca31e8",
+      "rule_eae5189eef5b7dff34608750929631e8",
+      "rule_88ae9ed46f95feff34608750986e31e8",
+      "rule_36561413e8207ff2346087509e4031e8",
+      "rule_d41f8a49697af0fd34608750a41a31e8",
+      "rule_73c70180e9b57de734608750aa0631e8",
+      "rule_118887fe6acffccf34608750afee31e8",
+      "rule_bfb03d35eb1a63ee34608750b5c831e8",
+      "rule_5d79b3736454d473346087510e6631e8",
+      "rule_fb212aaae4ef5bec34608751153431e8",
+      "rule_9aeaa0e065392207346087511b1e31e8",
+      "rule_3892265fe67499ff34608751210631e8",
+      "rule_a65b5d95668e10c13460875126f231e8",
+      "rule_440cd3cce7d9851934608751396a31e8",
+      "rule_e234490a60130471346087513faa31e8",
+      "rule_81fdcf41e0ae9b5734608751459631e8",
+      "rule_2fa546bf61f81265346087514b6a31e8",
+      "rule_cd6efcf6e233988b34608751513e31e8",
+      "rule_6b16722c634d215234608751571431e8",
+      "rule_0adfe86be3875e6c346087515cec31e8",
+      "rule_a8876fa15cd2df2234608751631431e8",
+      "rule_5648e518dd6c5c013460875168fa31e8",
+      "rule_f4701b565da7dd3d346087516ed231e8",
+      "rule_9239928ddef142bb34608751749e31e8",
+      "rule_31e108cb5f0cdbbb346087517a7631e8",
+      "rule_dfaa8e02d84650bf34608751805631e8",
+      "rule_7d5204785891d9f03460875186b831e8",
+      "rule_1b1bbbb7d92b1cbe34608751990831e8",
+      "rule_bac331ed5a669d88346087519f4031e8",
+      "rule_58f4b724dab0117034608751a53c31e8",
+      "rule_c6bc2d625bcb987534608751ab2231e8",
+      "rule_6465a4d9d405036834608751b10431e8",
+      "rule_022eda1755509a0d34608751b6da31e8",
+      "rule_a1d6504ed5ea156334608751bcce31e8",
+      "rule_4f9fd7845625945534608751c2a231e8",
+      "rule_ed474dc3d77f679f34608751c88631e8",
+      "rule_8b08c339578ae69a34608751ce6431e8",
+      "rule_29307970d0c4685f34608751d43631e8",
+      "rule_c8f9f0ae511fd31034608751da0831e8",
+      "rule_76a176e5d1a94a1834608751dfe431e8",
+      "rule_146aec2352e4c47b34608751f37631e8",
+      "rule_b212639ad33e56a734608751f9a631e8",
+      "rule_51db99d04c49d78e34608751ff8c31e8",
+      "rule_ff831f0fcc83685034608752056431e8",
+      "rule_9db495454ddee128346087520b4031e8",
+      "rule_3b7c0cbcce686a1634608752110831e8",
+      "rule_d92582fa4ea2135e3460875216cc31e8",
+      "rule_78ed3831cffc8c95346087521c9a31e8",
+      "rule_e696be6f48090d9134608752228231e8",
+      "rule_845e35a6c9438f5a34608752286031e8",
+      "rule_2207ab1c499c0822346087522e3431e8",
+      "rule_c1cf215bcad671133460875233fe31e8",
+      "rule_6ff058914b60ea5b3460875239e631e8",
+      "rule_0db9dec8cbbd6ca7346087523fc631e8",
+      "rule_ab61540644f7e9f634608752523c31e8",
+      "rule_492aca7dc50050dd34608752586a31e8",
+      "rule_e8d241bb465acfa3346087525e4631e8",
+      "rule_969bc7f2c6974e9934608752641a31e8",
+      "rule_34437d284721cdd93460875269ea31e8",
+      "rule_d274f367c07a4ce3346087526fbe31e8",
+      "rule_703c6add40b4f31b3460875275a631e8",
+      "rule_1fe5e014c1c16a2d346087527b9231e8",
+      "rule_bdad6652421be1d534608752816231e8",
+      "rule_5b569d89c354688534608752873a31e8",
+      "rule_f91e13c743eef7ab346087528d1631e8",
+      "rule_98c7893e3c3b76c534608752930231e8",
+      "rule_068f0f75bd7584333460875298d631e8",
+      "rule_a4b086b33d8e0538346087529ed431e8",
+      "rule_42783ceabed8fa3634608752a4ac31e8",
+      "rule_e021b2203f1570a034608752aa7c31e8",
+      "rule_8fe9299fbfaff9bd34608752b05231e8",
+      "rule_2d92afd538f87eba34608752b62031e8",
+      "rule_cb5a250cb932cb9c34608752e2b831e8",
+      "rule_69035b4a3a4f40fb34608752e95e31e8",
+      "rule_1734d281ba99c9f434608752ef4031e8",
+      "rule_b6fc48ff3bd24efc34608752f50c31e8",
+      "rule_54a5ce36b46cefc434608752fae831e8",
+      "rule_f26d446c34b96cf43460875300c431e8",
+      "rule_9016fbabb5f3e1fd34608753069231e8",
+      "rule_3fde71e1360c68f8346087530c6431e8",
+      "rule_dd87f758b746f3fe34608753123c31e8",
+      "rule_7b4f6e9637938d8e34608753263831e8",
+      "rule_1970e4cdb02d0c88346087532c8831e8",
+      "rule_87381a0b31668fab34608753326e31e8",
+      "rule_26e19042b1b0ee4734608753384e31e8",
+      "rule_2691e4400bc60c58346094a6651831e8",
+      "rule_c4591bbf8a8ce6fa346094a6a02031e8",
+      "rule_620291f50a796699346094a6a83231e8",
+      "rule_01ca172cf527d588346094a6ae3c31e8",
+      "rule_aff38d6a74ec5479346094a6b4aa31e8",
+      "rule_4dbb04a1f45adb3d346094a6bb0a31e8",
+      "rule_eb6cba1f7707438a346094a6c0c431e8",
+      "rule_89143056f6cdd840346094a6c65c31e8",
+      "rule_28ddb78c71ba5110346094a6cbe831e8",
+      "rule_d6852dcbf160e813346094a6f60e31e8",
+      "rule_744ea301702d710e346094a6fc5c31e8",
+      "rule_1277d978f39b0e53346094a701ee31e8",
+      "rule_b03f50b673418f97346094a7079e31e8",
+      "rule_5fe0d6edf20e0d54346094a70d7c31e8",
+      "rule_fda84c2b7df48a6c346094a7133831e8",
+      "rule_9b51c262fca11306346094a7194831e8",
+      "rule_391979d87c6f6842346094a71ee431e8",
+      "rule_d8c2ff17ffd4f053346094a746ee31e8",
+      "rule_468a754d7e827ace346094a74d5c31e8",
+      "rule_e4b3ec84fe4fc589346094a752fa31e8",
+      "rule_827b62c2793544de346094a7596c31e8",
+      "rule_202c9839f8e2f445346094a75fba31e8",
+      "rule_cfd41e777ba8777f346094a765de31e8",
+      "rule_6d9d95aefb15e643346094a76c1e31e8",
+      "rule_0b450be47ac361ab346094a771f631e8",
+      "rule_a90e8123e588e845346094a7797a31e8",
+      "rule_5736389965767345346094a77faa31e8",
+      "rule_f6ffbed0e4238bc2346094a785d031e8",
+      "rule_94a7340e67e90d1a346094a78ba431e8",
+      "rule_3268aa45e7568c20346094a7916431e8",
+      "rule_d0102183661c0ea6346094a7970c31e8",
+      "rule_7fd9a7fae1c9ef5e346094a79cb831e8",
+      "rule_1d82dd3060b7686d346094a7a27231e8",
+      "rule_bb4a536fe07cf8fc346094a7db2c31e8",
+      "rule_5973caa5632a4190346094a7e1a031e8",
+      "rule_c73b401ce297faac346094a7e77431e8",
+      "rule_66ecc65a625d733e346094a7ed2c31e8",
+      "rule_04947d91ed0afc10346094a7f2e431e8",
+      "rule_a25df3cf6cf07dc9346094a7f8c231e8",
+      "rule_40056906efbdfe98346094a7fe6c31e8",
+      "rule_efceef7c6f6b7ffd346094a8041231e8",
+      "rule_8df666bbeed0f109346094a809c231e8",
+      "rule_2bbf9cf1699e7dc4346094a80f6831e8",
+      "rule_c9671228e94bfc80346094a8150c31e8",
+      "rule_772888666831834e346094a81acc31e8",
+      "rule_16d00fddebf8fa1b346094a8208e31e8",
+      "rule_b499851b6aa37fc8346094a8330031e8",
+      "rule_52413b52ea15feea346094a8391031e8",
+      "rule_f00ab28855d87dff346094a83ece31e8",
+      "rule_9e3228c7d482fcd5346094a8447a31e8",
+      "rule_3dfbae3d547573af346094a84a1e31e8",
+      "rule_dba32474d73ff931346094a84fca31e8",
+      "rule_79545bb256e2401d346094a8557231e8",
+      "rule_e71dd1e9d654c74b346094a85b2e31e8",
+      "rule_86c55727511f778d346094a860fa31e8",
+      "rule_248ece9ed0c1f447346094a866a631e8",
+      "rule_c2b644d453b46518346094a86c5831e8",
+      "rule_607ffa13d37ee24a346094a8720031e8",
+      "rule_0e277049522168ba346094a877b431e8",
+      "rule_ade8f780ddebf1b9346094a87d9a31e8",
+      "rule_4b906dfe5d5e0e2c346094a8835031e8",
+      "rule_e959e335dc008f11346094a8890231e8",
+      "rule_970119735fcb0cf2346094a88eb431e8",
+      "rule_36ca90aadebd8df3346094a8945e31e8",
+      "rule_d4f216e05e6012dc346094a89a1031e8",
+      "rule_72bb8c5fd92afa99346094a8c2e231e8",
+      "rule_10630395589d7092346094a8c92431e8",
+      "rule_be14b9ccd847fb62346094a8cef031e8",
+      "rule_5ddc3f0a5b0a4272346094a8d4b431e8",
+      "rule_fb85b541dafcc50f346094a8da6631e8",
+      "rule_994d2cbf45a77441346094a8e03231e8",
+      "rule_0776a2f6c569f687346094a8e5e631e8",
+      "rule_a53fd82c44dc69a6346094a8ebbc31e8",
+      "rule_44e75e6bc786fa69346094a8fe0231e8",
+      "rule_e2a8d5a147497552346094a9040431e8",
+      "rule_80504b18c633f469346094a909ba31e8",
+      "rule_2e19c15641e5877f346094a90f6e31e8",
+      "rule_cdc1788dc0a80698346094a9151431e8",
+      "rule_6b8afecb401289a8346094a91ac031e8",
+      "rule_09b27402c3c5f138346094a9206c31e8",
+      "rule_b77bea78428f6a37346094a9263e31e8",
+      "rule_552361b7c272ecdb346094a92bde31e8",
+      "rule_f4d4e7ed4d246de2346094a9318431e8",
+      "rule_929c1d24ccefeee4346094a9372431e8",
+      "rule_304593624c514f2c346094a93cd031e8",
+      "rule_de0d0ad9cf04c8ba346094a9429031e8",
+      "rule_7c3680174ece4bee346094a954bc31e8",
+      "rule_1bfe064ec9b1cceb346094a95ace31e8",
+      "rule_b9a7bd84497b6de3346094a9608631e8",
+      "rule_276f33c3c82eeee2346094a9663031e8",
+      "rule_c510a9394b90602e346094a96bdc31e8",
+      "rule_64d82f70cb5beea0346094a9718c31e8",
+      "rule_0281a6ae4a0d6da4346094a9774031e8",
+      "rule_a04adce535f08c5b346094a97d0e31e8",
+      "rule_4e72525cb4ba0b71346094a982b231e8",
+      "rule_ec3bc99a346d8270346094a9885c31e8",
+      "rule_8be34fd1b7d70890346094a98e0831e8",
+      "rule_2994c50f369a975b346094a993de31e8",
+      "rule_d75c7b46b64c1609346094a9999231e8",
+      "rule_7505f2bc3137e530346094a99f4c31e8",
+      "rule_14cd68fbb0f96a57346094a9b17e31e8",
+      "rule_b2f6ee3133acd178346094a9b79431e8",
+      "rule_50be6468b316487f346094a9bd5e31e8",
+      "rule_fe679ba632d9c665346094a9c32231e8",
+      "rule_9c2f111dbd834755346094a9c8e231e8",
+      "rule_3bd0975b3d76d41b346094a9ce9e31e8",
+      "rule_d9980e92bc3852b6346094a9d44c31e8",
+      "rule_474184c83fe3db89346094a9d9fa31e8",
+      "rule_e5093a07bf5560de346094a9dfac31e8",
+      "rule_8332b07d3e1f1954346094a9e5fc31e8",
+      "rule_22fa37b4b9c29e27346094a9ebce31e8",
+      "rule_c0a3adf238b41f17346094a9f1a631e8",
+      "rule_6e6b2329b87f9c45346094a9f76231e8",
+      "rule_0c1c59673b211ba8346094aa094431e8",
+      "rule_abc5d0deba949062346094aa0f8431e8",
+      "rule_498d56143a5e1a6a346094aa154031e8",
+      "rule_f7b6cc53a5019d5e346094aa1aec31e8",
+      "rule_957e438924cadc3a346094aa209031e8",
+      "rule_3327f9c0a7bf5ea3346094aa263631e8",
+      "rule_d2ef7f3e2761d1e0346094aa2bdc31e8",
+      "rule_7090f575a62a58e3346094aa318631e8",
+      "rule_1e586cb3219cc3dd346094aa372a31e8",
+      "rule_bc01e2eaa1415aab346094aa3cd631e8",
+      "rule_5bc91820200bd5ae346094aa427831e8",
+      "rule_f9f29f9fa3fc5716346094aa481c31e8",
+      "rule_67ba15d522a6a679346094aa4dd231e8",
+      "rule_05638b0ca26b217e346094aa539c31e8",
+      "rule_a32b014a2ddda97c346094aa597431e8",
+      "rule_42dcb881ac861243346094aa5f2631e8",
+      "rule_e0843eff2c48dca4346094ab039c31e8",
+      "rule_8e4db436af3d5da1346094ab0a4231e8",
+      "rule_2c752a6c2ee7de9b346094ab101e31e8",
+      "rule_ca3ea1aba9a85fda346094ab15e431e8",
+      "rule_69e627e12912e0f2346094ab1ba031e8",
+      "rule_17af5d58a8c799cf346094ab213e31e8",
+      "rule_b550d4962b891299346094ab26ea31e8",
+      "rule_53184acdab729bb7346094ab2c9e31e8",
+      "rule_f2c1c00b2a24050d346094ab324a31e8",
+      "rule_9089464295e98625346094ab382a31e8",
+      "rule_3eb2fdb815531137346094ab4a2631e8",
+      "rule_dc7a73f794049dc8346094ab504831e8"
+    ],
+    "rules": {
+      "rule_01ca172cf527d588346094a6ae3c31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "var(--accent,#ff7a45)",
+          "border-radius": "11px",
+          "color": "#1b0b03",
+          "display": "flex",
+          "height": "36px",
+          "justify-content": "center",
+          "margin-bottom": "16px",
+          "width": "36px"
+        },
+        "id": "rule_01ca172cf527d588346094a6ae3c31e8",
+        "order": 145.0,
+        "selector": ".sf-logo:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_022eda1755509a0d34608751b6da31e8": {
+        "conditions": [],
+        "declarations": {
+          "border-bottom": "1px solid var(--line,#222b37)",
+          "display": "flex",
+          "gap": "22px",
+          "margin-bottom": "16px"
+        },
+        "id": "rule_022eda1755509a0d34608751b6da31e8",
+        "order": 89.0,
+        "selector": ".sf-tabs:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_0281a6ae4a0d6da4346094a9774031e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "display": "flex",
+          "gap": "10px",
+          "justify-content": "space-between"
+        },
+        "id": "rule_0281a6ae4a0d6da4346094a9774031e8",
+        "order": 234.0,
+        "selector": ".sf-run-top:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_0431f1fafe5046ec3460874fe43431e8": {
+        "conditions": [],
+        "declarations": {
+          "opacity": ".8",
+          "stroke": "#4a5060",
+          "stroke-dasharray": "5 6",
+          "stroke-width": "1.2"
+        },
+        "id": "rule_0431f1fafe5046ec3460874fe43431e8",
+        "order": 34.0,
+        "selector": ".sf-edge.res:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_04947d91ed0afc10346094a7f2e431e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "border-radius": "10px",
+          "display": "flex",
+          "flex": "none",
+          "height": "36px",
+          "justify-content": "center",
+          "line-height": "0",
+          "width": "36px"
+        },
+        "id": "rule_04947d91ed0afc10346094a7f2e431e8",
+        "order": 179.0,
+        "selector": ".sf-node-icon:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_05638b0ca26b217e346094aa539c31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--accent,#ff7a45)"
+        },
+        "id": "rule_05638b0ca26b217e346094aa539c31e8",
+        "order": 268.0,
+        "selector": ".sf-event-dot.accent:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_068f0f75bd7584333460875298d631e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "color": "var(--muted,#8694a7)",
+          "display": "flex",
+          "font-size": "10px",
+          "gap": "9px",
+          "line-height": "1.2",
+          "padding": "4px 0"
+        },
+        "id": "rule_068f0f75bd7584333460875298d631e8",
+        "order": 123.0,
+        "selector": ".sf-event:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_0776a2f6c569f687346094a8e5e631e8": {
+        "conditions": [],
+        "declarations": {
+          "height": "100%",
+          "opacity": ".9",
+          "position": "relative",
+          "width": "100%"
+        },
+        "id": "rule_0776a2f6c569f687346094a8e5e631e8",
+        "order": 213.0,
+        "selector": ".sf-minimap-inner:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_09b27402c3c5f138346094a9206c31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(255,122,69,.14)",
+          "color": "var(--accent,#ff7a45)"
+        },
+        "id": "rule_09b27402c3c5f138346094a9206c31e8",
+        "order": 221.0,
+        "selector": ".sf-ibadge.accent:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_0adfe86be3875e6c346087515cec31e8": {
+        "conditions": [],
+        "declarations": {
+          "border": "1px solid rgba(255,122,69,.55)",
+          "border-radius": "5px",
+          "height": "68px",
+          "left": "8px",
+          "position": "absolute",
+          "top": "4px",
+          "width": "134px"
+        },
+        "id": "rule_0adfe86be3875e6c346087515cec31e8",
+        "order": 76.0,
+        "selector": ".sf-miniview:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_0b450be47ac361ab346094a771f631e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "color": "var(--muted,#8694a7)",
+          "display": "flex",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "9px",
+          "gap": "6px",
+          "letter-spacing": ".08em",
+          "text-transform": "uppercase"
+        },
+        "id": "rule_0b450be47ac361ab346094a771f631e8",
+        "order": 166.0,
+        "selector": ".sf-live:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_0c1c59673b211ba8346094aa094431e8": {
+        "conditions": [],
+        "declarations": {
+          "display": "flex",
+          "flex-direction": "column",
+          "gap": "2px",
+          "margin-top": "8px"
+        },
+        "id": "rule_0c1c59673b211ba8346094aa094431e8",
+        "order": 255.0,
+        "selector": ".sf-checks:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_0ce28f4d0488f3933460874f641631e8": {
+        "conditions": [],
+        "declarations": {
+          "display": "flex",
+          "flex-direction": "column",
+          "gap": "2px",
+          "min-width": "0"
+        },
+        "id": "rule_0ce28f4d0488f3933460874f641631e8",
+        "order": 21.0,
+        "selector": ".sf-crumb:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_0db9dec8cbbd6ca7346087523fc631e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "color": "var(--purple,#b487ec)",
+          "display": "flex",
+          "font-size": "9.5px",
+          "gap": "3px",
+          "margin-left": "auto",
+          "white-space": "nowrap"
+        },
+        "id": "rule_0db9dec8cbbd6ca7346087523fc631e8",
+        "order": 110.0,
+        "selector": ".sf-link:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_0e277049522168ba346094a877b431e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "color": "var(--dim,#586474)",
+          "display": "flex",
+          "justify-content": "center",
+          "line-height": "0"
+        },
+        "id": "rule_0e277049522168ba346094a877b431e8",
+        "order": 200.0,
+        "selector": ".sf-branch-icon:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_0f4cf5b26cbbfa1c3460875080d031e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(255,122,69,.10)",
+          "border-color": "rgba(255,122,69,.7)",
+          "box-shadow": "0 0 0 3px rgba(255,122,69,.09)",
+          "color": "var(--accent,#ff7a45)"
+        },
+        "id": "rule_0f4cf5b26cbbfa1c3460875080d031e8",
+        "order": 55.0,
+        "selector": ".sf-trigger.on .sf-trigger-icon:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_10630395589d7092346094a8c92431e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--dim,#586474)",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "8.8px",
+          "line-height": "1"
+        },
+        "id": "rule_10630395589d7092346094a8c92431e8",
+        "order": 208.0,
+        "selector": ".sf-res-sub:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_118887fe6acffccf34608750afee31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(180,135,236,.08)",
+          "border-color": "rgba(180,135,236,.28)",
+          "color": "var(--purple,#b487ec)"
+        },
+        "id": "rule_118887fe6acffccf34608750afee31e8",
+        "order": 63.0,
+        "selector": ".sf-res.purple .sf-res-icon:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_1277d978f39b0e53346094a701ee31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "var(--accent,#ff7a45)",
+          "border-radius": "7px",
+          "color": "#190a04",
+          "display": "flex",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "8px",
+          "font-weight": "700",
+          "height": "14px",
+          "justify-content": "center",
+          "min-width": "14px",
+          "padding": "0 3px",
+          "position": "absolute",
+          "right": "4px",
+          "top": "4px"
+        },
+        "id": "rule_1277d978f39b0e53346094a701ee31e8",
+        "order": 153.0,
+        "selector": ".sf-navbadge:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_13935ea193c05af03460874ed05431e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--accent,#ff7a45)"
+        },
+        "id": "rule_13935ea193c05af03460874ed05431e8",
+        "order": 8.0,
+        "selector": ".sf-navitem.active .sf-navicon:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_146aec2352e4c47b34608751f37631e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "linear-gradient(90deg,var(--accent,#ff7a45),#ffb28a)",
+          "border-radius": "3px",
+          "display": "block",
+          "height": "100%"
+        },
+        "id": "rule_146aec2352e4c47b34608751f37631e8",
+        "order": 97.0,
+        "selector": ".sf-progress i:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_14cd68fbb0f96a57346094a9b17e31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "border-bottom": "1px solid rgba(34,43,55,.55)",
+          "display": "flex",
+          "gap": "14px",
+          "justify-content": "space-between",
+          "padding": "6px 0"
+        },
+        "id": "rule_14cd68fbb0f96a57346094a9b17e31e8",
+        "order": 242.0,
+        "selector": ".sf-kv:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_167d8306fbec7c913460875013ea31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(255,122,69,.14)",
+          "color": "var(--accent,#ff7a45)"
+        },
+        "id": "rule_167d8306fbec7c913460875013ea31e8",
+        "order": 42.0,
+        "selector": ".sf-node.accent .sf-node-icon:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_16d00fddebf8fa1b346094a8208e31e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--ink,#e8eef7)",
+          "font-size": "12.5px",
+          "font-weight": "600",
+          "letter-spacing": "-.2px",
+          "line-height": "1.1",
+          "overflow": "hidden",
+          "text-overflow": "ellipsis",
+          "white-space": "nowrap"
+        },
+        "id": "rule_16d00fddebf8fa1b346094a8208e31e8",
+        "order": 187.0,
+        "selector": ".sf-node-title:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_1734d281ba99c9f434608752ef4031e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "color": "var(--muted,#8694a7)",
+          "display": "flex",
+          "font-size": "10px",
+          "gap": "8px",
+          "padding": "5px 0"
+        },
+        "id": "rule_1734d281ba99c9f434608752ef4031e8",
+        "order": 131.0,
+        "selector": ".sf-upnext-row:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_17af5d58a8c799cf346094ab213e31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "display": "flex",
+          "gap": "8px",
+          "margin-top": "18px"
+        },
+        "id": "rule_17af5d58a8c799cf346094ab213e31e8",
+        "order": 276.0,
+        "selector": ".sf-actions:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_18b95552f1377ed934608750519a31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--accent,#ff7a45)",
+          "box-shadow": "0 0 0 3px rgba(255,122,69,.14)"
+        },
+        "id": "rule_18b95552f1377ed934608750519a31e8",
+        "order": 50.0,
+        "selector": ".sf-node.running .sf-dot:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_1970e4cdb02d0c88346087532c8831e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "transparent",
+          "border": "0",
+          "color": "var(--muted,#8694a7)",
+          "padding": "0 7px"
+        },
+        "id": "rule_1970e4cdb02d0c88346087532c8831e8",
+        "order": 139.0,
+        "selector": ".sf-btn.ghost:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_1b1bbbb7d92b1cbe34608751990831e8": {
+        "conditions": [],
+        "declarations": {
+          "font-size": "18px",
+          "font-weight": "600",
+          "letter-spacing": "-.3px",
+          "line-height": "1.1",
+          "margin": "4px 0 0"
+        },
+        "id": "rule_1b1bbbb7d92b1cbe34608751990831e8",
+        "order": 84.0,
+        "selector": ".sf-iheadtext h2:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_1bfe064ec9b1cceb346094a95ace31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "color": "var(--dim,#586474)",
+          "display": "flex",
+          "flex": "none",
+          "height": "24px",
+          "justify-content": "center",
+          "line-height": "0",
+          "width": "24px"
+        },
+        "id": "rule_1bfe064ec9b1cceb346094a95ace31e8",
+        "order": 229.0,
+        "selector": ".sf-close:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_1d2e52990224f57f3460874f961e31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "transparent",
+          "border": "1px solid var(--line2,#2d3847)",
+          "border-radius": "9px",
+          "color": "var(--ink,#e8eef7)",
+          "display": "flex",
+          "font-family": "inherit",
+          "font-size": "11.5px",
+          "font-weight": "600",
+          "gap": "7px",
+          "height": "34px",
+          "padding": "0 12px",
+          "white-space": "nowrap"
+        },
+        "id": "rule_1d2e52990224f57f3460874f961e31e8",
+        "order": 29.0,
+        "selector": ".sf-outline:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_1d82dd3060b7686d346094a7a27231e8": {
+        "conditions": [],
+        "declarations": {
+          "opacity": "1",
+          "stroke": "var(--accent,#ff7a45)",
+          "stroke-width": "1.8"
+        },
+        "id": "rule_1d82dd3060b7686d346094a7a27231e8",
+        "order": 174.0,
+        "selector": ".sf-edge.active:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_1e586cb3219cc3dd346094aa372a31e8": {
+        "conditions": [],
+        "declarations": {
+          "margin-top": "18px"
+        },
+        "id": "rule_1e586cb3219cc3dd346094aa372a31e8",
+        "order": 263.0,
+        "selector": ".sf-events:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_1fe5e014c1c16a2d346087527b9231e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "display": "flex",
+          "line-height": "0"
+        },
+        "id": "rule_1fe5e014c1c16a2d346087527b9231e8",
+        "order": 118.0,
+        "selector": ".sf-check-icon:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_202c9839f8e2f445346094a75fba31e8": {
+        "conditions": [],
+        "declarations": {
+          "font-size": "13px",
+          "font-weight": "600",
+          "letter-spacing": "-.1px",
+          "white-space": "nowrap"
+        },
+        "id": "rule_202c9839f8e2f445346094a75fba31e8",
+        "order": 163.0,
+        "selector": ".sf-crumb-title:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_21481c628ae87e1a3460874f52a031e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "#1b2431",
+          "border": "1px solid #2b3747",
+          "border-radius": "8px",
+          "color": "var(--accent,#ff7a45)",
+          "display": "flex",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "10px",
+          "font-weight": "700",
+          "height": "24px",
+          "justify-content": "center",
+          "width": "24px"
+        },
+        "id": "rule_21481c628ae87e1a3460874f52a031e8",
+        "order": 18.0,
+        "selector": ".sf-pavatar:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_2207ab1c499c0822346087522e3431e8": {
+        "conditions": [],
+        "declarations": {
+          "display": "flex",
+          "flex-direction": "column",
+          "gap": "3px",
+          "min-width": "0"
+        },
+        "id": "rule_2207ab1c499c0822346087522e3431e8",
+        "order": 107.0,
+        "selector": ".sf-approval-text:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_22fa37b4b9c29e27346094a9ebce31e8": {
+        "conditions": [],
+        "declarations": {
+          "display": "flex",
+          "flex-wrap": "wrap",
+          "gap": "6px",
+          "margin-top": "9px"
+        },
+        "id": "rule_22fa37b4b9c29e27346094a9ebce31e8",
+        "order": 252.0,
+        "selector": ".sf-files:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_242a42c7f29c78ed346087505daa31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--cyan,#5cc7d8)"
+        },
+        "id": "rule_242a42c7f29c78ed346087505daa31e8",
+        "order": 52.0,
+        "selector": ".sf-node.scheduled .sf-dot:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_248ece9ed0c1f447346094a866a631e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--muted,#8694a7)",
+          "font-size": "10px",
+          "line-height": "1",
+          "white-space": "nowrap"
+        },
+        "id": "rule_248ece9ed0c1f447346094a866a631e8",
+        "order": 197.0,
+        "selector": ".sf-trigger-label:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_2691e4400bc60c58346094a6651831e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--bg,#090c11)",
+          "color": "var(--ink,#e8eef7)",
+          "font-family": "var(--ui,\"Allo Variable\",\"Geist\",sans-serif)",
+          "height": "1080px",
+          "overflow": "hidden",
+          "position": "relative",
+          "width": "1920px"
+        },
+        "id": "rule_2691e4400bc60c58346094a6651831e8",
+        "order": 142.0,
+        "selector": ".sf-app:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_26e19042b1b0ee4734608753384e31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "display": "flex",
+          "gap": "5px"
+        },
+        "id": "rule_26e19042b1b0ee4734608753384e31e8",
+        "order": 141.0,
+        "selector": ".sf-foot-dot:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_276f33c3c82eeee2346094a9663031e8": {
+        "conditions": [],
+        "declarations": {
+          "border-bottom": "2px solid transparent",
+          "color": "var(--muted,#8694a7)",
+          "font-size": "11px",
+          "margin-bottom": "-1px",
+          "padding": "0 0 11px",
+          "white-space": "nowrap"
+        },
+        "id": "rule_276f33c3c82eeee2346094a9663031e8",
+        "order": 231.0,
+        "selector": ".sf-tab:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_28792bf51120c7b03460874ebf5031e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "display": "flex",
+          "flex-direction": "column",
+          "gap": "3px",
+          "width": "100%"
+        },
+        "id": "rule_28792bf51120c7b03460874ebf5031e8",
+        "order": 5.0,
+        "selector": ".sf-nav:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_28ddb78c71ba5110346094a6cbe831e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--accent,#ff7a45)",
+          "border-radius": "2px",
+          "bottom": "12px",
+          "left": "-6px",
+          "position": "absolute",
+          "top": "12px",
+          "width": "2px"
+        },
+        "id": "rule_28ddb78c71ba5110346094a6cbe831e8",
+        "order": 150.0,
+        "selector": ".sf-navitem.active .sf-activebar:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_29307970d0c4685f34608751d43631e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--ink,#e8eef7)",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "10.5px",
+          "overflow": "hidden",
+          "text-overflow": "ellipsis",
+          "white-space": "nowrap"
+        },
+        "id": "rule_29307970d0c4685f34608751d43631e8",
+        "order": 94.0,
+        "selector": ".sf-runid:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_2994c50f369a975b346094a993de31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "linear-gradient(90deg,var(--green,#42d392),#8ee8bd)"
+        },
+        "id": "rule_2994c50f369a975b346094a993de31e8",
+        "order": 239.0,
+        "selector": ".sf-progress.green i:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_2bbf9cf1699e7dc4346094a80f6831e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(66,211,146,.12)",
+          "color": "var(--green,#42d392)"
+        },
+        "id": "rule_2bbf9cf1699e7dc4346094a80f6831e8",
+        "order": 184.0,
+        "selector": ".sf-node.green .sf-node-icon:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_2c752a6c2ee7de9b346094ab101e31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--dim,#586474)",
+          "border-radius": "50%",
+          "height": "6px",
+          "width": "6px"
+        },
+        "id": "rule_2c752a6c2ee7de9b346094ab101e31e8",
+        "order": 273.0,
+        "selector": ".sf-upnext-dot:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_2cdb105a79cbf80d34608750023231e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(92,141,246,.14)",
+          "color": "var(--blue,#5c8df6)"
+        },
+        "id": "rule_2cdb105a79cbf80d34608750023231e8",
+        "order": 39.0,
+        "selector": ".sf-node.blue .sf-node-icon:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_2d92afd538f87eba34608752b62031e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--amber,#f1b74b)"
+        },
+        "id": "rule_2d92afd538f87eba34608752b62031e8",
+        "order": 128.0,
+        "selector": ".sf-event-dot.amber:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_2e19c15641e5877f346094a90f6e31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--panel,#0f141b)",
+          "border-left": "1px solid var(--line,#222b37)",
+          "bottom": "0",
+          "display": "flex",
+          "flex-direction": "column",
+          "overflow": "hidden",
+          "padding": "20px 20px 14px",
+          "position": "absolute",
+          "right": "0",
+          "top": "58px",
+          "width": "360px"
+        },
+        "id": "rule_2e19c15641e5877f346094a90f6e31e8",
+        "order": 218.0,
+        "selector": ".sf-insp:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_2fa546bf61f81265346087514b6a31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "#334151",
+          "border-radius": "2px",
+          "height": "6px",
+          "position": "absolute",
+          "width": "13px"
+        },
+        "id": "rule_2fa546bf61f81265346087514b6a31e8",
+        "order": 73.0,
+        "selector": ".sf-mininode:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_304593624c514f2c346094a93cd031e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "border-radius": "6px",
+          "display": "flex",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "8.5px",
+          "gap": "5px",
+          "height": "22px",
+          "letter-spacing": ".04em",
+          "padding": "0 8px",
+          "text-transform": "uppercase",
+          "white-space": "nowrap"
+        },
+        "id": "rule_304593624c514f2c346094a93cd031e8",
+        "order": 226.0,
+        "selector": ".sf-pill:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_31e108cb5f0cdbbb346087517a7631e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(66,211,146,.12)",
+          "color": "var(--green,#42d392)"
+        },
+        "id": "rule_31e108cb5f0cdbbb346087517a7631e8",
+        "order": 81.0,
+        "selector": ".sf-ibadge.green:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_3268aa45e7568c20346094a7916431e8": {
+        "conditions": [],
+        "declarations": {
+          "background-color": "var(--canvas,#0b1017)",
+          "background-image": "radial-gradient(rgba(132,151,176,.23) 1px,transparent 1px)",
+          "background-size": "20px 20px",
+          "bottom": "0",
+          "left": "64px",
+          "overflow": "hidden",
+          "position": "absolute",
+          "right": "360px",
+          "top": "58px"
+        },
+        "id": "rule_3268aa45e7568c20346094a7916431e8",
+        "order": 171.0,
+        "selector": ".sf-canvas:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_3327f9c0a7bf5ea3346094aa263631e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--green,#42d392)"
+        },
+        "id": "rule_3327f9c0a7bf5ea3346094aa263631e8",
+        "order": 260.0,
+        "selector": ".sf-check-icon.green:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_33f42fae800476493460874f847a31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--green,#42d392)",
+          "border-radius": "50%",
+          "box-shadow": "0 0 0 3px rgba(66,211,146,.12)",
+          "height": "6px",
+          "width": "6px"
+        },
+        "id": "rule_33f42fae800476493460874f847a31e8",
+        "order": 26.0,
+        "selector": ".sf-livedot:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_34437d284721cdd93460875269ea31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "border-bottom": "1px solid rgba(34,43,55,.55)",
+          "display": "flex",
+          "gap": "12px",
+          "justify-content": "space-between",
+          "padding": "7px 0"
+        },
+        "id": "rule_34437d284721cdd93460875269ea31e8",
+        "order": 115.0,
+        "selector": ".sf-check:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_36561413e8207ff2346087509e4031e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--amber,#f1b74b)"
+        },
+        "id": "rule_36561413e8207ff2346087509e4031e8",
+        "order": 60.0,
+        "selector": ".sf-branch.amber .sf-branch-icon:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_36ca90aadebd8df3346094a8945e31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(66,211,146,.07)",
+          "border-color": "rgba(66,211,146,.26)",
+          "color": "var(--green,#42d392)"
+        },
+        "id": "rule_36ca90aadebd8df3346094a8945e31e8",
+        "order": 205.0,
+        "selector": ".sf-res.green .sf-res-icon:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_3892265fe67499ff34608751210631e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "rgba(9,13,19,.94)",
+          "border": "1px solid #252e3c",
+          "border-radius": "6px",
+          "color": "#8f9aae",
+          "display": "flex",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "8.5px",
+          "height": "18px",
+          "letter-spacing": ".02em",
+          "padding": "0 7px",
+          "position": "absolute",
+          "white-space": "nowrap"
+        },
+        "id": "rule_3892265fe67499ff34608751210631e8",
+        "order": 68.0,
+        "selector": ".sf-elabel:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_391979d87c6f6842346094a71ee431e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "color": "var(--ink,#e8eef7)",
+          "display": "flex",
+          "font-size": "12px",
+          "gap": "9px"
+        },
+        "id": "rule_391979d87c6f6842346094a71ee431e8",
+        "order": 158.0,
+        "selector": ".sf-project:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_3aa6fd010f7c08d83460874f0f6031e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "display": "flex",
+          "flex-direction": "column",
+          "gap": "10px",
+          "margin-top": "auto"
+        },
+        "id": "rule_3aa6fd010f7c08d83460874f0f6031e8",
+        "order": 13.0,
+        "selector": ".sf-railfoot:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_3b7c0cbcce686a1634608752110831e8": {
+        "conditions": [],
+        "declarations": {
+          "border-bottom": "0"
+        },
+        "id": "rule_3b7c0cbcce686a1634608752110831e8",
+        "order": 102.0,
+        "selector": ".sf-kv:last-child:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_3bd0975b3d76d41b346094a9ce9e31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "rgba(180,135,236,.13)",
+          "border-radius": "9px",
+          "color": "var(--purple,#b487ec)",
+          "display": "flex",
+          "flex": "none",
+          "height": "30px",
+          "justify-content": "center",
+          "line-height": "0",
+          "width": "30px"
+        },
+        "id": "rule_3bd0975b3d76d41b346094a9ce9e31e8",
+        "order": 247.0,
+        "selector": ".sf-approval-icon:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_3d0722667717e0a93460875032fa31e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--muted,#8694a7)",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "9.5px",
+          "line-height": "1.1",
+          "overflow": "hidden",
+          "text-overflow": "ellipsis",
+          "white-space": "nowrap"
+        },
+        "id": "rule_3d0722667717e0a93460875032fa31e8",
+        "order": 47.0,
+        "selector": ".sf-node-sub:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_3dfbae3d547573af346094a84a1e31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--amber,#f1b74b)"
+        },
+        "id": "rule_3dfbae3d547573af346094a84a1e31e8",
+        "order": 192.0,
+        "selector": ".sf-node.waiting .sf-dot:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_3eb2fdb815531137346094ab4a2631e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "color": "var(--dim,#586474)",
+          "display": "flex",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "8.5px",
+          "gap": "10px",
+          "justify-content": "space-between",
+          "letter-spacing": ".01em",
+          "margin-top": "auto",
+          "padding-top": "14px"
+        },
+        "id": "rule_3eb2fdb815531137346094ab4a2631e8",
+        "order": 281.0,
+        "selector": ".sf-foot:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_3fde71e1360c68f8346087530c6431e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "border-radius": "9px",
+          "display": "flex",
+          "font-family": "inherit",
+          "font-size": "11px",
+          "font-weight": "600",
+          "gap": "6px",
+          "height": "36px",
+          "justify-content": "center",
+          "padding": "0 13px",
+          "white-space": "nowrap"
+        },
+        "id": "rule_3fde71e1360c68f8346087530c6431e8",
+        "order": 136.0,
+        "selector": ".sf-btn:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_40056906efbdfe98346094a7fe6c31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(180,135,236,.14)",
+          "color": "var(--purple,#b487ec)"
+        },
+        "id": "rule_40056906efbdfe98346094a7fe6c31e8",
+        "order": 181.0,
+        "selector": ".sf-node.purple .sf-node-icon:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_41a2ed6fff2b74bb3460874ff08e31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "linear-gradient(180deg,#19212b 0%,#141a22 100%)",
+          "border": "1px solid var(--line2,#2d3847)",
+          "border-radius": "14px",
+          "box-shadow": "0 8px 22px rgba(0,0,0,.18)",
+          "display": "flex",
+          "gap": "10px",
+          "height": "68px",
+          "padding": "0 12px",
+          "position": "absolute",
+          "width": "150px"
+        },
+        "id": "rule_41a2ed6fff2b74bb3460874ff08e31e8",
+        "order": 36.0,
+        "selector": ".sf-node:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_42783ceabed8fa3634608752a4ac31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--dim,#586474)",
+          "border-radius": "50%",
+          "flex": "none",
+          "height": "5px",
+          "width": "5px"
+        },
+        "id": "rule_42783ceabed8fa3634608752a4ac31e8",
+        "order": 125.0,
+        "selector": ".sf-event-dot:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_42dcb881ac861243346094aa5f2631e8": {
+        "conditions": [],
+        "declarations": {
+          "overflow": "hidden",
+          "text-overflow": "ellipsis",
+          "white-space": "nowrap"
+        },
+        "id": "rule_42dcb881ac861243346094aa5f2631e8",
+        "order": 270.0,
+        "selector": ".sf-event-text:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_440cd3cce7d9851934608751396a31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "display": "flex",
+          "line-height": "0"
+        },
+        "id": "rule_440cd3cce7d9851934608751396a31e8",
+        "order": 70.0,
+        "selector": ".sf-zoom-icon:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_44e75e6bc786fa69346094a8fe0231e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--accent,#ff7a45)"
+        },
+        "id": "rule_44e75e6bc786fa69346094a8fe0231e8",
+        "order": 215.0,
+        "selector": ".sf-mininode.on:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_4617eab608d7ee593460874f1a9a31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "#1c2634",
+          "border": "1px solid #2b3747",
+          "border-radius": "10px",
+          "color": "var(--ink,#e8eef7)",
+          "display": "flex",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "10px",
+          "font-weight": "600",
+          "height": "32px",
+          "justify-content": "center",
+          "width": "32px"
+        },
+        "id": "rule_4617eab608d7ee593460874f1a9a31e8",
+        "order": 15.0,
+        "selector": ".sf-avatar:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_468a754d7e827ace346094a74d5c31e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--dim,#586474)",
+          "line-height": "0"
+        },
+        "id": "rule_468a754d7e827ace346094a74d5c31e8",
+        "order": 160.0,
+        "selector": ".sf-chev:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_474184c83fe3db89346094a9d9fa31e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--ink,#e8eef7)",
+          "font-size": "11px",
+          "font-weight": "600",
+          "white-space": "nowrap"
+        },
+        "id": "rule_474184c83fe3db89346094a9d9fa31e8",
+        "order": 249.0,
+        "selector": ".sf-approval-text strong:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_4853bcc20663e1313460874f71aa31e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--muted,#8694a7)",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "9.5px",
+          "white-space": "nowrap"
+        },
+        "id": "rule_4853bcc20663e1313460874f71aa31e8",
+        "order": 23.0,
+        "selector": ".sf-crumb-sub:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_492aca7dc50050dd34608752586a31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "var(--card,#151b24)",
+          "border": "1px solid var(--line,#222b37)",
+          "border-radius": "7px",
+          "color": "var(--muted,#8694a7)",
+          "display": "flex",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "8.5px",
+          "gap": "5px",
+          "padding": "6px 8px",
+          "white-space": "nowrap"
+        },
+        "id": "rule_492aca7dc50050dd34608752586a31e8",
+        "order": 112.0,
+        "selector": ".sf-file:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_498d56143a5e1a6a346094aa154031e8": {
+        "conditions": [],
+        "declarations": {
+          "border-bottom": "0"
+        },
+        "id": "rule_498d56143a5e1a6a346094aa154031e8",
+        "order": 257.0,
+        "selector": ".sf-check:last-child:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_4b3de1276e00fcf5346087508cca31e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--ink,#e8eef7)"
+        },
+        "id": "rule_4b3de1276e00fcf5346087508cca31e8",
+        "order": 57.0,
+        "selector": ".sf-trigger.on .sf-trigger-label:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_4b906dfe5d5e0e2c346094a8835031e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "display": "flex",
+          "flex-direction": "column",
+          "gap": "7px",
+          "position": "absolute",
+          "text-align": "center",
+          "width": "104px"
+        },
+        "id": "rule_4b906dfe5d5e0e2c346094a8835031e8",
+        "order": 202.0,
+        "selector": ".sf-res:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_4dbb04a1f45adb3d346094a6bb0a31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "border-radius": "10px",
+          "color": "var(--muted,#8694a7)",
+          "display": "flex",
+          "flex-direction": "column",
+          "gap": "4px",
+          "height": "50px",
+          "justify-content": "center",
+          "position": "relative",
+          "width": "52px"
+        },
+        "id": "rule_4dbb04a1f45adb3d346094a6bb0a31e8",
+        "order": 147.0,
+        "selector": ".sf-navitem:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_4e72525cb4ba0b71346094a982b231e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--muted,#8694a7)",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "9.5px",
+          "white-space": "nowrap"
+        },
+        "id": "rule_4e72525cb4ba0b71346094a982b231e8",
+        "order": 236.0,
+        "selector": ".sf-elapsed:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_4ec0b80a970f54b93460874eacda31e8": {
+        "conditions": [],
+        "declarations": {
+          "box-sizing": "border-box"
+        },
+        "id": "rule_4ec0b80a970f54b93460874eacda31e8",
+        "order": 2.0,
+        "selector": ".sf-app *:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_4f9fd7845625945534608751c2a231e8": {
+        "conditions": [],
+        "declarations": {
+          "border-bottom-color": "var(--accent,#ff7a45)",
+          "color": "var(--ink,#e8eef7)"
+        },
+        "id": "rule_4f9fd7845625945534608751c2a231e8",
+        "order": 91.0,
+        "selector": ".sf-tab.active:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_50be6468b316487f346094a9bd5e31e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--muted,#8694a7)",
+          "font-size": "11px"
+        },
+        "id": "rule_50be6468b316487f346094a9bd5e31e8",
+        "order": 244.0,
+        "selector": ".sf-kv-label:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_51db99d04c49d78e34608751ff8c31e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--muted,#8694a7)",
+          "font-size": "10px",
+          "line-height": "1.3"
+        },
+        "id": "rule_51db99d04c49d78e34608751ff8c31e8",
+        "order": 99.0,
+        "selector": ".sf-run-note:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_52413b52ea15feea346094a8391031e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--dim,#586474)",
+          "border-radius": "50%",
+          "height": "7px",
+          "position": "absolute",
+          "right": "10px",
+          "top": "10px",
+          "width": "7px"
+        },
+        "id": "rule_52413b52ea15feea346094a8391031e8",
+        "order": 189.0,
+        "selector": ".sf-dot:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_53184acdab729bb7346094ab2c9e31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--accent,#ff7a45)",
+          "border": "0",
+          "color": "#1b0b03"
+        },
+        "id": "rule_53184acdab729bb7346094ab2c9e31e8",
+        "order": 278.0,
+        "selector": ".sf-btn.primary:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_53eeb0bbf5487f1c34608750210c31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(92,199,216,.12)",
+          "color": "var(--cyan,#5cc7d8)"
+        },
+        "id": "rule_53eeb0bbf5487f1c34608750210c31e8",
+        "order": 44.0,
+        "selector": ".sf-node.cyan .sf-node-icon:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_54a5ce36b46cefc434608752fae831e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--amber,#f1b74b)"
+        },
+        "id": "rule_54a5ce36b46cefc434608752fae831e8",
+        "order": 133.0,
+        "selector": ".sf-upnext-dot.amber:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_552361b7c272ecdb346094a92bde31e8": {
+        "conditions": [],
+        "declarations": {
+          "flex": "1",
+          "min-width": "0"
+        },
+        "id": "rule_552361b7c272ecdb346094a92bde31e8",
+        "order": 223.0,
+        "selector": ".sf-iheadtext:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_5648e518dd6c5c013460875168fa31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "flex-start",
+          "display": "flex",
+          "gap": "10px",
+          "margin-bottom": "18px"
+        },
+        "id": "rule_5648e518dd6c5c013460875168fa31e8",
+        "order": 78.0,
+        "selector": ".sf-insp-head:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_5736389965767345346094a77faa31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "border-radius": "8px",
+          "color": "var(--muted,#8694a7)",
+          "display": "flex",
+          "height": "30px",
+          "justify-content": "center",
+          "width": "30px"
+        },
+        "id": "rule_5736389965767345346094a77faa31e8",
+        "order": 168.0,
+        "selector": ".sf-iconbtn:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_58f4b724dab0117034608751a53c31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(255,122,69,.10)",
+          "border": "1px solid rgba(255,122,69,.22)",
+          "color": "var(--accent,#ff7a45)"
+        },
+        "id": "rule_58f4b724dab0117034608751a53c31e8",
+        "order": 86.0,
+        "selector": ".sf-pill.running:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_5973caa5632a4190346094a7e1a031e8": {
+        "conditions": [],
+        "declarations": {
+          "opacity": ".75",
+          "stroke": "#394a60",
+          "stroke-dasharray": "5 6",
+          "stroke-width": "1.2"
+        },
+        "id": "rule_5973caa5632a4190346094a7e1a031e8",
+        "order": 176.0,
+        "selector": ".sf-edge.loop:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_5a9f4e0e03bfe87c3460874fa1d031e8": {
+        "conditions": [],
+        "declarations": {
+          "height": "1022px",
+          "left": "0",
+          "overflow": "visible",
+          "position": "absolute",
+          "top": "0",
+          "width": "1496px"
+        },
+        "id": "rule_5a9f4e0e03bfe87c3460874fa1d031e8",
+        "order": 31.0,
+        "selector": ".sf-edges:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_5b569d89c354688534608752873a31e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--amber,#f1b74b)"
+        },
+        "id": "rule_5b569d89c354688534608752873a31e8",
+        "order": 120.0,
+        "selector": ".sf-check-icon.amber:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_5bc91820200bd5ae346094aa427831e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--dim,#586474)",
+          "flex": "none",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "8.5px",
+          "width": "36px"
+        },
+        "id": "rule_5bc91820200bd5ae346094aa427831e8",
+        "order": 265.0,
+        "selector": ".sf-event-time:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_5d79b3736454d473346087510e6631e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(255,122,69,.08)",
+          "border-color": "rgba(255,122,69,.26)",
+          "color": "var(--accent,#ff7a45)"
+        },
+        "id": "rule_5d79b3736454d473346087510e6631e8",
+        "order": 65.0,
+        "selector": ".sf-res.accent .sf-res-icon:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_5ddc3f0a5b0a4272346094a8d4b431e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "rgba(12,16,23,.92)",
+          "border": "1px solid #263140",
+          "border-radius": "10px",
+          "bottom": "18px",
+          "color": "var(--muted,#8694a7)",
+          "display": "flex",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "9.5px",
+          "gap": "10px",
+          "height": "36px",
+          "left": "18px",
+          "padding": "0 12px",
+          "position": "absolute"
+        },
+        "id": "rule_5ddc3f0a5b0a4272346094a8d4b431e8",
+        "order": 210.0,
+        "selector": ".sf-zoom:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_5f0c4a568d5c8b853460874efe4231e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "display": "flex",
+          "justify-content": "center",
+          "line-height": "0"
+        },
+        "id": "rule_5f0c4a568d5c8b853460874efe4231e8",
+        "order": 10.0,
+        "selector": ".sf-navicon:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_5fe0d6edf20e0d54346094a70d7c31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--green,#42d392)",
+          "border-radius": "50%",
+          "box-shadow": "0 0 0 3px rgba(66,211,146,.12)",
+          "height": "6px",
+          "width": "6px"
+        },
+        "id": "rule_5fe0d6edf20e0d54346094a70d7c31e8",
+        "order": 155.0,
+        "selector": ".sf-rail-dot:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_607ffa13d37ee24a346094a8720031e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "rgba(15,20,27,.92)",
+          "border": "1px solid #263140",
+          "border-radius": "10px",
+          "color": "var(--muted,#8694a7)",
+          "display": "flex",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "9.5px",
+          "gap": "7px",
+          "height": "36px",
+          "padding": "0 11px",
+          "position": "absolute",
+          "white-space": "nowrap"
+        },
+        "id": "rule_607ffa13d37ee24a346094a8720031e8",
+        "order": 199.0,
+        "selector": ".sf-branch:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_619b7e74ec61611d346087507af231e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "#151b24",
+          "border": "1px solid #283240",
+          "border-radius": "14px",
+          "color": "var(--muted,#8694a7)",
+          "display": "flex",
+          "height": "48px",
+          "justify-content": "center",
+          "line-height": "0",
+          "width": "48px"
+        },
+        "id": "rule_619b7e74ec61611d346087507af231e8",
+        "order": 54.0,
+        "selector": ".sf-trigger-icon:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_620291f50a796699346094a6a83231e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "var(--rail,#0b0f15)",
+          "border-right": "1px solid var(--line,#222b37)",
+          "display": "flex",
+          "flex-direction": "column",
+          "height": "100%",
+          "left": "0",
+          "padding": "16px 0 14px",
+          "position": "absolute",
+          "top": "0",
+          "width": "64px",
+          "z-index": "6"
+        },
+        "id": "rule_620291f50a796699346094a6a83231e8",
+        "order": 144.0,
+        "selector": ".sf-rail:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_6465a4d9d405036834608751b10431e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "color": "var(--dim,#586474)",
+          "display": "flex",
+          "flex": "none",
+          "height": "24px",
+          "justify-content": "center",
+          "line-height": "0",
+          "width": "24px"
+        },
+        "id": "rule_6465a4d9d405036834608751b10431e8",
+        "order": 88.0,
+        "selector": ".sf-close:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_64d82f70cb5beea0346094a9718c31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--card,#151b24)",
+          "border": "1px solid var(--line,#222b37)",
+          "border-radius": "12px",
+          "padding": "14px"
+        },
+        "id": "rule_64d82f70cb5beea0346094a9718c31e8",
+        "order": 233.0,
+        "selector": ".sf-run:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_66087b837d0ac6513460874fdda231e8": {
+        "conditions": [],
+        "declarations": {
+          "opacity": "1",
+          "stroke": "var(--accent,#ff7a45)",
+          "stroke-width": "1.8"
+        },
+        "id": "rule_66087b837d0ac6513460874fdda231e8",
+        "order": 33.0,
+        "selector": ".sf-edge.active:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_66ecc65a625d733e346094a7ed2c31e8": {
+        "conditions": [],
+        "declarations": {
+          "border-color": "rgba(255,122,69,.8)",
+          "box-shadow": "0 0 0 3px rgba(255,122,69,.10),0 16px 32px rgba(0,0,0,.28)"
+        },
+        "id": "rule_66ecc65a625d733e346094a7ed2c31e8",
+        "order": 178.0,
+        "selector": ".sf-node.sel:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_67ba15d522a6a679346094aa4dd231e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--green,#42d392)"
+        },
+        "id": "rule_67ba15d522a6a679346094aa4dd231e8",
+        "order": 267.0,
+        "selector": ".sf-event-dot.green:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_68b40dcf7aa6fda5346087500dea31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(241,183,75,.13)",
+          "color": "var(--amber,#f1b74b)"
+        },
+        "id": "rule_68b40dcf7aa6fda5346087500dea31e8",
+        "order": 41.0,
+        "selector": ".sf-node.amber .sf-node-icon:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_69035b4a3a4f40fb34608752e95e31e8": {
+        "conditions": [],
+        "declarations": {
+          "border-top": "1px solid var(--line,#222b37)",
+          "margin-top": "18px",
+          "padding-top": "14px"
+        },
+        "id": "rule_69035b4a3a4f40fb34608752e95e31e8",
+        "order": 130.0,
+        "selector": ".sf-upnext:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_69e627e12912e0f2346094ab1ba031e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--green,#42d392)"
+        },
+        "id": "rule_69e627e12912e0f2346094ab1ba031e8",
+        "order": 275.0,
+        "selector": ".sf-upnext-dot.green:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_6b16722c634d215234608751571431e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "#2a3442",
+          "height": "4px",
+          "width": "10px"
+        },
+        "id": "rule_6b16722c634d215234608751571431e8",
+        "order": 75.0,
+        "selector": ".sf-mininode.branch:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_6b8afecb401289a8346094a91ac031e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "border-radius": "11px",
+          "display": "flex",
+          "flex": "none",
+          "height": "38px",
+          "justify-content": "center",
+          "line-height": "0",
+          "width": "38px"
+        },
+        "id": "rule_6b8afecb401289a8346094a91ac031e8",
+        "order": 220.0,
+        "selector": ".sf-ibadge:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_6d39091784437ca03460874f5e4431e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--line,#222b37)",
+          "height": "22px",
+          "width": "1px"
+        },
+        "id": "rule_6d39091784437ca03460874f5e4431e8",
+        "order": 20.0,
+        "selector": ".sf-vsep:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_6d9d95aefb15e643346094a76c1e31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "display": "flex",
+          "gap": "12px",
+          "margin-left": "auto"
+        },
+        "id": "rule_6d9d95aefb15e643346094a76c1e31e8",
+        "order": 165.0,
+        "selector": ".sf-top-actions:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_6e6b2329b87f9c45346094a9f76231e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "color": "var(--dim,#586474)",
+          "display": "flex",
+          "line-height": "0"
+        },
+        "id": "rule_6e6b2329b87f9c45346094a9f76231e8",
+        "order": 254.0,
+        "selector": ".sf-file-icon:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_6ff058914b60ea5b3460875239e631e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--muted,#8694a7)",
+          "font-size": "9.5px",
+          "white-space": "nowrap"
+        },
+        "id": "rule_6ff058914b60ea5b3460875239e631e8",
+        "order": 109.0,
+        "selector": ".sf-approval-text span:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_703c6add40b4f31b3460875275a631e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "color": "var(--muted,#8694a7)",
+          "display": "flex",
+          "font-size": "10.5px",
+          "gap": "8px"
+        },
+        "id": "rule_703c6add40b4f31b3460875275a631e8",
+        "order": 117.0,
+        "selector": ".sf-check-left:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_7090f575a62a58e3346094aa318631e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--ink,#e8eef7)",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "9px",
+          "white-space": "nowrap"
+        },
+        "id": "rule_7090f575a62a58e3346094aa318631e8",
+        "order": 262.0,
+        "selector": ".sf-check-value:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_72bb8c5fd92afa99346094a8c2e231e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--ink,#e8eef7)",
+          "font-size": "10.5px",
+          "font-weight": "600",
+          "line-height": "1.1"
+        },
+        "id": "rule_72bb8c5fd92afa99346094a8c2e231e8",
+        "order": 207.0,
+        "selector": ".sf-res-label:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_73c70180e9b57de734608750aa0631e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "#151b24",
+          "border": "1px solid #283240",
+          "border-radius": "50%",
+          "display": "flex",
+          "height": "46px",
+          "justify-content": "center",
+          "line-height": "0",
+          "width": "46px"
+        },
+        "id": "rule_73c70180e9b57de734608750aa0631e8",
+        "order": 62.0,
+        "selector": ".sf-res-icon:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_744ea301702d710e346094a6fc5c31e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "inherit",
+          "font-size": "8.5px",
+          "line-height": "1",
+          "white-space": "nowrap"
+        },
+        "id": "rule_744ea301702d710e346094a6fc5c31e8",
+        "order": 152.0,
+        "selector": ".sf-navlabel:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_7505f2bc3137e530346094a99f4c31e8": {
+        "conditions": [],
+        "declarations": {
+          "margin-top": "18px"
+        },
+        "id": "rule_7505f2bc3137e530346094a99f4c31e8",
+        "order": 241.0,
+        "selector": ".sf-sec:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_75ea276a12bbd10c3460874ecab031e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "#171e28",
+          "color": "var(--ink,#e8eef7)"
+        },
+        "id": "rule_75ea276a12bbd10c3460874ecab031e8",
+        "order": 7.0,
+        "selector": ".sf-navitem.active:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_76a176e5d1a94a1834608751dfe431e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "#232c39",
+          "border-radius": "3px",
+          "height": "4px",
+          "margin": "13px 0 9px",
+          "overflow": "hidden"
+        },
+        "id": "rule_76a176e5d1a94a1834608751dfe431e8",
+        "order": 96.0,
+        "selector": ".sf-progress:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_772888666831834e346094a81acc31e8": {
+        "conditions": [],
+        "declarations": {
+          "display": "flex",
+          "flex-direction": "column",
+          "gap": "4px",
+          "min-width": "0"
+        },
+        "id": "rule_772888666831834e346094a81acc31e8",
+        "order": 186.0,
+        "selector": ".sf-node-text:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_78ed3831cffc8c95346087521c9a31e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--ink,#e8eef7)",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "10px",
+          "text-align": "right"
+        },
+        "id": "rule_78ed3831cffc8c95346087521c9a31e8",
+        "order": 104.0,
+        "selector": ".sf-kv-value:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_79545bb256e2401d346094a8557231e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "display": "flex",
+          "flex-direction": "column",
+          "gap": "9px",
+          "position": "absolute",
+          "text-align": "center",
+          "width": "88px"
+        },
+        "id": "rule_79545bb256e2401d346094a8557231e8",
+        "order": 194.0,
+        "selector": ".sf-trigger:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_7af1df1b70fcf36c346087503ed831e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--green,#42d392)"
+        },
+        "id": "rule_7af1df1b70fcf36c346087503ed831e8",
+        "order": 49.0,
+        "selector": ".sf-node.passed .sf-dot:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_7b4f6e9637938d8e34608753263831e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "transparent",
+          "border": "1px solid var(--line2,#2d3847)",
+          "color": "var(--ink,#e8eef7)"
+        },
+        "id": "rule_7b4f6e9637938d8e34608753263831e8",
+        "order": 138.0,
+        "selector": ".sf-btn.secondary:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_7c3680174ece4bee346094a954bc31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(66,211,146,.08)",
+          "border": "1px solid rgba(66,211,146,.18)",
+          "color": "var(--green,#42d392)"
+        },
+        "id": "rule_7c3680174ece4bee346094a954bc31e8",
+        "order": 228.0,
+        "selector": ".sf-pill.passed:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_7d5204785891d9f03460875186b831e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--muted,#8694a7)",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "9px",
+          "letter-spacing": ".09em",
+          "line-height": "1.2",
+          "text-transform": "uppercase"
+        },
+        "id": "rule_7d5204785891d9f03460875186b831e8",
+        "order": 83.0,
+        "selector": ".sf-kicker:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_7f66db23819f04733460874f903e31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "var(--accent,#ff7a45)",
+          "border": "0",
+          "border-radius": "9px",
+          "color": "#1b0b03",
+          "display": "flex",
+          "font-family": "inherit",
+          "font-size": "11.5px",
+          "font-weight": "700",
+          "gap": "7px",
+          "height": "34px",
+          "padding": "0 13px 0 11px",
+          "white-space": "nowrap"
+        },
+        "id": "rule_7f66db23819f04733460874f903e31e8",
+        "order": 28.0,
+        "selector": ".sf-primary:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_7fd9a7fae1c9ef5e346094a79cb831e8": {
+        "conditions": [],
+        "declarations": {
+          "fill": "none",
+          "opacity": ".9",
+          "stroke": "#3c4a5c",
+          "stroke-linecap": "round",
+          "stroke-width": "1.55"
+        },
+        "id": "rule_7fd9a7fae1c9ef5e346094a79cb831e8",
+        "order": 173.0,
+        "selector": ".sf-edge:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_80504b18c633f469346094a909ba31e8": {
+        "conditions": [],
+        "declarations": {
+          "border": "1px solid rgba(255,122,69,.55)",
+          "border-radius": "5px",
+          "height": "68px",
+          "left": "8px",
+          "position": "absolute",
+          "top": "4px",
+          "width": "134px"
+        },
+        "id": "rule_80504b18c633f469346094a909ba31e8",
+        "order": 217.0,
+        "selector": ".sf-miniview:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_81fdcf41e0ae9b5734608751459631e8": {
+        "conditions": [],
+        "declarations": {
+          "height": "100%",
+          "opacity": ".9",
+          "position": "relative",
+          "width": "100%"
+        },
+        "id": "rule_81fdcf41e0ae9b5734608751459631e8",
+        "order": 72.0,
+        "selector": ".sf-minimap-inner:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_827b62c2793544de346094a7596c31e8": {
+        "conditions": [],
+        "declarations": {
+          "display": "flex",
+          "flex-direction": "column",
+          "gap": "2px",
+          "min-width": "0"
+        },
+        "id": "rule_827b62c2793544de346094a7596c31e8",
+        "order": 162.0,
+        "selector": ".sf-crumb:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_8332b07d3e1f1954346094a9e5fc31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "color": "var(--purple,#b487ec)",
+          "display": "flex",
+          "font-size": "9.5px",
+          "gap": "3px",
+          "margin-left": "auto",
+          "white-space": "nowrap"
+        },
+        "id": "rule_8332b07d3e1f1954346094a9e5fc31e8",
+        "order": 251.0,
+        "selector": ".sf-link:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_8380e62b09a2fe953460874f4baa31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "color": "var(--ink,#e8eef7)",
+          "display": "flex",
+          "font-size": "12px",
+          "gap": "9px"
+        },
+        "id": "rule_8380e62b09a2fe953460874f4baa31e8",
+        "order": 17.0,
+        "selector": ".sf-project:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_845e35a6c9438f5a34608752286031e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "rgba(180,135,236,.13)",
+          "border-radius": "9px",
+          "color": "var(--purple,#b487ec)",
+          "display": "flex",
+          "flex": "none",
+          "height": "30px",
+          "justify-content": "center",
+          "line-height": "0",
+          "width": "30px"
+        },
+        "id": "rule_845e35a6c9438f5a34608752286031e8",
+        "order": 106.0,
+        "selector": ".sf-approval-icon:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_8662cc887241ffc03460875057d831e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--amber,#f1b74b)"
+        },
+        "id": "rule_8662cc887241ffc03460875057d831e8",
+        "order": 51.0,
+        "selector": ".sf-node.waiting .sf-dot:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_86c55727511f778d346094a860fa31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(255,122,69,.10)",
+          "border-color": "rgba(255,122,69,.7)",
+          "box-shadow": "0 0 0 3px rgba(255,122,69,.09)",
+          "color": "var(--accent,#ff7a45)"
+        },
+        "id": "rule_86c55727511f778d346094a860fa31e8",
+        "order": 196.0,
+        "selector": ".sf-trigger.on .sf-trigger-icon:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_87381a0b31668fab34608753326e31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "color": "var(--dim,#586474)",
+          "display": "flex",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "8.5px",
+          "gap": "10px",
+          "justify-content": "space-between",
+          "letter-spacing": ".01em",
+          "margin-top": "auto",
+          "padding-top": "14px"
+        },
+        "id": "rule_87381a0b31668fab34608753326e31e8",
+        "order": 140.0,
+        "selector": ".sf-foot:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_88ae9ed46f95feff34608750986e31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "color": "var(--dim,#586474)",
+          "display": "flex",
+          "justify-content": "center",
+          "line-height": "0"
+        },
+        "id": "rule_88ae9ed46f95feff34608750986e31e8",
+        "order": 59.0,
+        "selector": ".sf-branch-icon:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_89143056f6cdd840346094a6c65c31e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--accent,#ff7a45)"
+        },
+        "id": "rule_89143056f6cdd840346094a6c65c31e8",
+        "order": 149.0,
+        "selector": ".sf-navitem.active .sf-navicon:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_8ab1b5bf909a46db3460874eb8ce31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "var(--accent,#ff7a45)",
+          "border-radius": "11px",
+          "color": "#1b0b03",
+          "display": "flex",
+          "height": "36px",
+          "justify-content": "center",
+          "margin-bottom": "16px",
+          "width": "36px"
+        },
+        "id": "rule_8ab1b5bf909a46db3460874eb8ce31e8",
+        "order": 4.0,
+        "selector": ".sf-logo:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_8b08c339578ae69a34608751ce6431e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "display": "flex",
+          "gap": "10px",
+          "justify-content": "space-between"
+        },
+        "id": "rule_8b08c339578ae69a34608751ce6431e8",
+        "order": 93.0,
+        "selector": ".sf-run-top:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_8be34fd1b7d70890346094a98e0831e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "linear-gradient(90deg,var(--accent,#ff7a45),#ffb28a)",
+          "border-radius": "3px",
+          "display": "block",
+          "height": "100%"
+        },
+        "id": "rule_8be34fd1b7d70890346094a98e0831e8",
+        "order": 238.0,
+        "selector": ".sf-progress i:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_8d139a1cf88661333460874ffc3e31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "border-radius": "10px",
+          "display": "flex",
+          "flex": "none",
+          "height": "36px",
+          "justify-content": "center",
+          "line-height": "0",
+          "width": "36px"
+        },
+        "id": "rule_8d139a1cf88661333460874ffc3e31e8",
+        "order": 38.0,
+        "selector": ".sf-node-icon:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_8df666bbeed0f109346094a809c231e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(255,122,69,.14)",
+          "color": "var(--accent,#ff7a45)"
+        },
+        "id": "rule_8df666bbeed0f109346094a809c231e8",
+        "order": 183.0,
+        "selector": ".sf-node.accent .sf-node-icon:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_8e4db436af3d5da1346094ab0a4231e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "color": "var(--muted,#8694a7)",
+          "display": "flex",
+          "font-size": "10px",
+          "gap": "8px",
+          "padding": "5px 0"
+        },
+        "id": "rule_8e4db436af3d5da1346094ab0a4231e8",
+        "order": 272.0,
+        "selector": ".sf-upnext-row:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_8fe9299fbfaff9bd34608752b05231e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--accent,#ff7a45)"
+        },
+        "id": "rule_8fe9299fbfaff9bd34608752b05231e8",
+        "order": 127.0,
+        "selector": ".sf-event-dot.accent:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_9016fbabb5f3e1fd34608753069231e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "display": "flex",
+          "gap": "8px",
+          "margin-top": "18px"
+        },
+        "id": "rule_9016fbabb5f3e1fd34608753069231e8",
+        "order": 135.0,
+        "selector": ".sf-actions:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_9089464295e98625346094ab382a31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "transparent",
+          "border": "0",
+          "color": "var(--muted,#8694a7)",
+          "padding": "0 7px"
+        },
+        "id": "rule_9089464295e98625346094ab382a31e8",
+        "order": 280.0,
+        "selector": ".sf-btn.ghost:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_9239928ddef142bb34608751749e31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(255,122,69,.14)",
+          "color": "var(--accent,#ff7a45)"
+        },
+        "id": "rule_9239928ddef142bb34608751749e31e8",
+        "order": 80.0,
+        "selector": ".sf-ibadge.accent:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_929c1d24ccefeee4346094a9372431e8": {
+        "conditions": [],
+        "declarations": {
+          "font-size": "18px",
+          "font-weight": "600",
+          "letter-spacing": "-.3px",
+          "line-height": "1.1",
+          "margin": "4px 0 0"
+        },
+        "id": "rule_929c1d24ccefeee4346094a9372431e8",
+        "order": 225.0,
+        "selector": ".sf-iheadtext h2:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_94a7340e67e90d1a346094a78ba431e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "transparent",
+          "border": "1px solid var(--line2,#2d3847)",
+          "border-radius": "9px",
+          "color": "var(--ink,#e8eef7)",
+          "display": "flex",
+          "font-family": "inherit",
+          "font-size": "11.5px",
+          "font-weight": "600",
+          "gap": "7px",
+          "height": "34px",
+          "padding": "0 12px",
+          "white-space": "nowrap"
+        },
+        "id": "rule_94a7340e67e90d1a346094a78ba431e8",
+        "order": 170.0,
+        "selector": ".sf-outline:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_957e438924cadc3a346094aa209031e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "display": "flex",
+          "line-height": "0"
+        },
+        "id": "rule_957e438924cadc3a346094aa209031e8",
+        "order": 259.0,
+        "selector": ".sf-check-icon:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_95cca87707fef1693460874f7e9231e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "color": "var(--muted,#8694a7)",
+          "display": "flex",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "9px",
+          "gap": "6px",
+          "letter-spacing": ".08em",
+          "text-transform": "uppercase"
+        },
+        "id": "rule_95cca87707fef1693460874f7e9231e8",
+        "order": 25.0,
+        "selector": ".sf-live:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_969bc7f2c6974e9934608752641a31e8": {
+        "conditions": [],
+        "declarations": {
+          "display": "flex",
+          "flex-direction": "column",
+          "gap": "2px",
+          "margin-top": "8px"
+        },
+        "id": "rule_969bc7f2c6974e9934608752641a31e8",
+        "order": 114.0,
+        "selector": ".sf-checks:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_970119735fcb0cf2346094a88eb431e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(180,135,236,.08)",
+          "border-color": "rgba(180,135,236,.28)",
+          "color": "var(--purple,#b487ec)"
+        },
+        "id": "rule_970119735fcb0cf2346094a88eb431e8",
+        "order": 204.0,
+        "selector": ".sf-res.purple .sf-res-icon:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_98c7893e3c3b76c534608752930231e8": {
+        "conditions": [],
+        "declarations": {
+          "margin-top": "18px"
+        },
+        "id": "rule_98c7893e3c3b76c534608752930231e8",
+        "order": 122.0,
+        "selector": ".sf-events:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_994d2cbf45a77441346094a8e03231e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(12,16,23,.92)",
+          "border": "1px solid #263140",
+          "border-radius": "11px",
+          "bottom": "18px",
+          "height": "96px",
+          "padding": "12px",
+          "position": "absolute",
+          "right": "18px",
+          "width": "164px"
+        },
+        "id": "rule_994d2cbf45a77441346094a8e03231e8",
+        "order": 212.0,
+        "selector": ".sf-minimap:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_9aeaa0e065392207346087511b1e31e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--dim,#586474)",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "8.8px",
+          "line-height": "1"
+        },
+        "id": "rule_9aeaa0e065392207346087511b1e31e8",
+        "order": 67.0,
+        "selector": ".sf-res-sub:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_9b51c262fca11306346094a7194831e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "var(--bar,#0b0f15)",
+          "border-bottom": "1px solid var(--line,#222b37)",
+          "display": "flex",
+          "gap": "18px",
+          "height": "58px",
+          "left": "64px",
+          "padding": "0 22px",
+          "position": "absolute",
+          "right": "0",
+          "top": "0",
+          "z-index": "5"
+        },
+        "id": "rule_9b51c262fca11306346094a7194831e8",
+        "order": 157.0,
+        "selector": ".sf-top:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_9c2f111dbd834755346094a9c8e231e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "rgba(180,135,236,.07)",
+          "border": "1px solid rgba(180,135,236,.21)",
+          "border-radius": "12px",
+          "display": "flex",
+          "gap": "10px",
+          "margin-top": "18px",
+          "padding": "12px"
+        },
+        "id": "rule_9c2f111dbd834755346094a9c8e231e8",
+        "order": 246.0,
+        "selector": ".sf-approval:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_9cfd47cb8e378df33460874f09be31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "var(--accent,#ff7a45)",
+          "border-radius": "7px",
+          "color": "#190a04",
+          "display": "flex",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "8px",
+          "font-weight": "700",
+          "height": "14px",
+          "justify-content": "center",
+          "min-width": "14px",
+          "padding": "0 3px",
+          "position": "absolute",
+          "right": "4px",
+          "top": "4px"
+        },
+        "id": "rule_9cfd47cb8e378df33460874f09be31e8",
+        "order": 12.0,
+        "selector": ".sf-navbadge:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_9db495454ddee128346087520b4031e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "border-bottom": "1px solid rgba(34,43,55,.55)",
+          "display": "flex",
+          "gap": "14px",
+          "justify-content": "space-between",
+          "padding": "6px 0"
+        },
+        "id": "rule_9db495454ddee128346087520b4031e8",
+        "order": 101.0,
+        "selector": ".sf-kv:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_9e3228c7d482fcd5346094a8447a31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--accent,#ff7a45)",
+          "box-shadow": "0 0 0 3px rgba(255,122,69,.14)"
+        },
+        "id": "rule_9e3228c7d482fcd5346094a8447a31e8",
+        "order": 191.0,
+        "selector": ".sf-node.running .sf-dot:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_9f5fac28f6dd79bf346087502cf631e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--ink,#e8eef7)",
+          "font-size": "12.5px",
+          "font-weight": "600",
+          "letter-spacing": "-.2px",
+          "line-height": "1.1",
+          "overflow": "hidden",
+          "text-overflow": "ellipsis",
+          "white-space": "nowrap"
+        },
+        "id": "rule_9f5fac28f6dd79bf346087502cf631e8",
+        "order": 46.0,
+        "selector": ".sf-node-title:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_a04adce535f08c5b346094a97d0e31e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--ink,#e8eef7)",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "10.5px",
+          "overflow": "hidden",
+          "text-overflow": "ellipsis",
+          "white-space": "nowrap"
+        },
+        "id": "rule_a04adce535f08c5b346094a97d0e31e8",
+        "order": 235.0,
+        "selector": ".sf-runid:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_a1d6504ed5ea156334608751bcce31e8": {
+        "conditions": [],
+        "declarations": {
+          "border-bottom": "2px solid transparent",
+          "color": "var(--muted,#8694a7)",
+          "font-size": "11px",
+          "margin-bottom": "-1px",
+          "padding": "0 0 11px",
+          "white-space": "nowrap"
+        },
+        "id": "rule_a1d6504ed5ea156334608751bcce31e8",
+        "order": 90.0,
+        "selector": ".sf-tab:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_a25df3cf6cf07dc9346094a7f8c231e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(92,141,246,.14)",
+          "color": "var(--blue,#5c8df6)"
+        },
+        "id": "rule_a25df3cf6cf07dc9346094a7f8c231e8",
+        "order": 180.0,
+        "selector": ".sf-node.blue .sf-node-icon:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_a32b014a2ddda97c346094aa597431e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--amber,#f1b74b)"
+        },
+        "id": "rule_a32b014a2ddda97c346094aa597431e8",
+        "order": 269.0,
+        "selector": ".sf-event-dot.amber:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_a3f977307ee5f7853460874feaa231e8": {
+        "conditions": [],
+        "declarations": {
+          "opacity": ".75",
+          "stroke": "#394a60",
+          "stroke-dasharray": "5 6",
+          "stroke-width": "1.2"
+        },
+        "id": "rule_a3f977307ee5f7853460874feaa231e8",
+        "order": 35.0,
+        "selector": ".sf-edge.loop:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_a4b086b33d8e0538346087529ed431e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--dim,#586474)",
+          "flex": "none",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "8.5px",
+          "width": "36px"
+        },
+        "id": "rule_a4b086b33d8e0538346087529ed431e8",
+        "order": 124.0,
+        "selector": ".sf-event-time:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_a53fd82c44dc69a6346094a8ebbc31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "#334151",
+          "border-radius": "2px",
+          "height": "6px",
+          "position": "absolute",
+          "width": "13px"
+        },
+        "id": "rule_a53fd82c44dc69a6346094a8ebbc31e8",
+        "order": 214.0,
+        "selector": ".sf-mininode:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_a65b5d95668e10c13460875126f231e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "rgba(12,16,23,.92)",
+          "border": "1px solid #263140",
+          "border-radius": "10px",
+          "bottom": "18px",
+          "color": "var(--muted,#8694a7)",
+          "display": "flex",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "9.5px",
+          "gap": "10px",
+          "height": "36px",
+          "left": "18px",
+          "padding": "0 12px",
+          "position": "absolute"
+        },
+        "id": "rule_a65b5d95668e10c13460875126f231e8",
+        "order": 69.0,
+        "selector": ".sf-zoom:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_a8876fa15cd2df2234608751631431e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--panel,#0f141b)",
+          "border-left": "1px solid var(--line,#222b37)",
+          "bottom": "0",
+          "display": "flex",
+          "flex-direction": "column",
+          "overflow": "hidden",
+          "padding": "20px 20px 14px",
+          "position": "absolute",
+          "right": "0",
+          "top": "58px",
+          "width": "360px"
+        },
+        "id": "rule_a8876fa15cd2df2234608751631431e8",
+        "order": 77.0,
+        "selector": ".sf-insp:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_a90e8123e588e845346094a7797a31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--green,#42d392)",
+          "border-radius": "50%",
+          "box-shadow": "0 0 0 3px rgba(66,211,146,.12)",
+          "height": "6px",
+          "width": "6px"
+        },
+        "id": "rule_a90e8123e588e845346094a7797a31e8",
+        "order": 167.0,
+        "selector": ".sf-livedot:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_aaaa068485de7a573460874f6b0631e8": {
+        "conditions": [],
+        "declarations": {
+          "font-size": "13px",
+          "font-weight": "600",
+          "letter-spacing": "-.1px",
+          "white-space": "nowrap"
+        },
+        "id": "rule_aaaa068485de7a573460874f6b0631e8",
+        "order": 22.0,
+        "selector": ".sf-crumb-title:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_ab61540644f7e9f634608752523c31e8": {
+        "conditions": [],
+        "declarations": {
+          "display": "flex",
+          "flex-wrap": "wrap",
+          "gap": "6px",
+          "margin-top": "9px"
+        },
+        "id": "rule_ab61540644f7e9f634608752523c31e8",
+        "order": 111.0,
+        "selector": ".sf-files:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_abc5d0deba949062346094aa0f8431e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "border-bottom": "1px solid rgba(34,43,55,.55)",
+          "display": "flex",
+          "gap": "12px",
+          "justify-content": "space-between",
+          "padding": "7px 0"
+        },
+        "id": "rule_abc5d0deba949062346094aa0f8431e8",
+        "order": 256.0,
+        "selector": ".sf-check:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_ad746be9edf673fd3460875086ea31e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--muted,#8694a7)",
+          "font-size": "10px",
+          "line-height": "1",
+          "white-space": "nowrap"
+        },
+        "id": "rule_ad746be9edf673fd3460875086ea31e8",
+        "order": 56.0,
+        "selector": ".sf-trigger-label:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_ade8f780ddebf1b9346094a87d9a31e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--amber,#f1b74b)"
+        },
+        "id": "rule_ade8f780ddebf1b9346094a87d9a31e8",
+        "order": 201.0,
+        "selector": ".sf-branch.amber .sf-branch-icon:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_af1f02d316fae4d43460874ea52831e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--bg,#090c11)",
+          "color": "var(--ink,#e8eef7)",
+          "font-family": "var(--ui,\"Allo Variable\",\"Geist\",sans-serif)",
+          "height": "1080px",
+          "overflow": "hidden",
+          "position": "relative",
+          "width": "1920px"
+        },
+        "id": "rule_af1f02d316fae4d43460874ea52831e8",
+        "order": 1.0,
+        "selector": ".sf-app:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_aff38d6a74ec5479346094a6b4aa31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "display": "flex",
+          "flex-direction": "column",
+          "gap": "3px",
+          "width": "100%"
+        },
+        "id": "rule_aff38d6a74ec5479346094a6b4aa31e8",
+        "order": 146.0,
+        "selector": ".sf-nav:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_b03f50b673418f97346094a7079e31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "display": "flex",
+          "flex-direction": "column",
+          "gap": "10px",
+          "margin-top": "auto"
+        },
+        "id": "rule_b03f50b673418f97346094a7079e31e8",
+        "order": 154.0,
+        "selector": ".sf-railfoot:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_b144d41f0c16f3623460874ef76431e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--accent,#ff7a45)",
+          "border-radius": "2px",
+          "bottom": "12px",
+          "left": "-6px",
+          "position": "absolute",
+          "top": "12px",
+          "width": "2px"
+        },
+        "id": "rule_b144d41f0c16f3623460874ef76431e8",
+        "order": 9.0,
+        "selector": ".sf-navitem.active .sf-activebar:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_b212639ad33e56a734608751f9a631e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "linear-gradient(90deg,var(--green,#42d392),#8ee8bd)"
+        },
+        "id": "rule_b212639ad33e56a734608751f9a631e8",
+        "order": 98.0,
+        "selector": ".sf-progress.green i:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_b2f6ee3133acd178346094a9b79431e8": {
+        "conditions": [],
+        "declarations": {
+          "border-bottom": "0"
+        },
+        "id": "rule_b2f6ee3133acd178346094a9b79431e8",
+        "order": 243.0,
+        "selector": ".sf-kv:last-child:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_b425397c743dfcfe346087501aec31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(66,211,146,.12)",
+          "color": "var(--green,#42d392)"
+        },
+        "id": "rule_b425397c743dfcfe346087501aec31e8",
+        "order": 43.0,
+        "selector": ".sf-node.green .sf-node-icon:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_b499851b6aa37fc8346094a8330031e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--muted,#8694a7)",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "9.5px",
+          "line-height": "1.1",
+          "overflow": "hidden",
+          "text-overflow": "ellipsis",
+          "white-space": "nowrap"
+        },
+        "id": "rule_b499851b6aa37fc8346094a8330031e8",
+        "order": 188.0,
+        "selector": ".sf-node-sub:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_b550d4962b891299346094ab26ea31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "border-radius": "9px",
+          "display": "flex",
+          "font-family": "inherit",
+          "font-size": "11px",
+          "font-weight": "600",
+          "gap": "6px",
+          "height": "36px",
+          "justify-content": "center",
+          "padding": "0 13px",
+          "white-space": "nowrap"
+        },
+        "id": "rule_b550d4962b891299346094ab26ea31e8",
+        "order": 277.0,
+        "selector": ".sf-btn:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_b6fc48ff3bd24efc34608752f50c31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--dim,#586474)",
+          "border-radius": "50%",
+          "height": "6px",
+          "width": "6px"
+        },
+        "id": "rule_b6fc48ff3bd24efc34608752f50c31e8",
+        "order": 132.0,
+        "selector": ".sf-upnext-dot:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_b77bea78428f6a37346094a9263e31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(66,211,146,.12)",
+          "color": "var(--green,#42d392)"
+        },
+        "id": "rule_b77bea78428f6a37346094a9263e31e8",
+        "order": 222.0,
+        "selector": ".sf-ibadge.green:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_b9a7bd84497b6de3346094a9608631e8": {
+        "conditions": [],
+        "declarations": {
+          "border-bottom": "1px solid var(--line,#222b37)",
+          "display": "flex",
+          "gap": "22px",
+          "margin-bottom": "16px"
+        },
+        "id": "rule_b9a7bd84497b6de3346094a9608631e8",
+        "order": 230.0,
+        "selector": ".sf-tabs:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_bac331ed5a669d88346087519f4031e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "border-radius": "6px",
+          "display": "flex",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "8.5px",
+          "gap": "5px",
+          "height": "22px",
+          "letter-spacing": ".04em",
+          "padding": "0 8px",
+          "text-transform": "uppercase",
+          "white-space": "nowrap"
+        },
+        "id": "rule_bac331ed5a669d88346087519f4031e8",
+        "order": 85.0,
+        "selector": ".sf-pill:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_bb4a536fe07cf8fc346094a7db2c31e8": {
+        "conditions": [],
+        "declarations": {
+          "opacity": ".8",
+          "stroke": "#4a5060",
+          "stroke-dasharray": "5 6",
+          "stroke-width": "1.2"
+        },
+        "id": "rule_bb4a536fe07cf8fc346094a7db2c31e8",
+        "order": 175.0,
+        "selector": ".sf-edge.res:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_bc01e2eaa1415aab346094aa3cd631e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "color": "var(--muted,#8694a7)",
+          "display": "flex",
+          "font-size": "10px",
+          "gap": "9px",
+          "line-height": "1.2",
+          "padding": "4px 0"
+        },
+        "id": "rule_bc01e2eaa1415aab346094aa3cd631e8",
+        "order": 264.0,
+        "selector": ".sf-event:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_bcd7c8d0836a72773460874f9be631e8": {
+        "conditions": [],
+        "declarations": {
+          "background-color": "var(--canvas,#0b1017)",
+          "background-image": "radial-gradient(rgba(132,151,176,.23) 1px,transparent 1px)",
+          "background-size": "20px 20px",
+          "bottom": "0",
+          "left": "64px",
+          "overflow": "hidden",
+          "position": "absolute",
+          "right": "360px",
+          "top": "58px"
+        },
+        "id": "rule_bcd7c8d0836a72773460874f9be631e8",
+        "order": 30.0,
+        "selector": ".sf-canvas:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_bdad6652421be1d534608752816231e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--green,#42d392)"
+        },
+        "id": "rule_bdad6652421be1d534608752816231e8",
+        "order": 119.0,
+        "selector": ".sf-check-icon.green:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_be14b9ccd847fb62346094a8cef031e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "rgba(9,13,19,.94)",
+          "border": "1px solid #252e3c",
+          "border-radius": "6px",
+          "color": "#8f9aae",
+          "display": "flex",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "8.5px",
+          "height": "18px",
+          "letter-spacing": ".02em",
+          "padding": "0 7px",
+          "position": "absolute",
+          "white-space": "nowrap"
+        },
+        "id": "rule_be14b9ccd847fb62346094a8cef031e8",
+        "order": 209.0,
+        "selector": ".sf-elabel:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_bfb03d35eb1a63ee34608750b5c831e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(66,211,146,.07)",
+          "border-color": "rgba(66,211,146,.26)",
+          "color": "var(--green,#42d392)"
+        },
+        "id": "rule_bfb03d35eb1a63ee34608750b5c831e8",
+        "order": 64.0,
+        "selector": ".sf-res.green .sf-res-icon:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_c0a3adf238b41f17346094a9f1a631e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "var(--card,#151b24)",
+          "border": "1px solid var(--line,#222b37)",
+          "border-radius": "7px",
+          "color": "var(--muted,#8694a7)",
+          "display": "flex",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "8.5px",
+          "gap": "5px",
+          "padding": "6px 8px",
+          "white-space": "nowrap"
+        },
+        "id": "rule_c0a3adf238b41f17346094a9f1a631e8",
+        "order": 253.0,
+        "selector": ".sf-file:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_c1cf215bcad671133460875233fe31e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--ink,#e8eef7)",
+          "font-size": "11px",
+          "font-weight": "600",
+          "white-space": "nowrap"
+        },
+        "id": "rule_c1cf215bcad671133460875233fe31e8",
+        "order": 108.0,
+        "selector": ".sf-approval-text strong:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_c2b644d453b46518346094a86c5831e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--ink,#e8eef7)"
+        },
+        "id": "rule_c2b644d453b46518346094a86c5831e8",
+        "order": 198.0,
+        "selector": ".sf-trigger.on .sf-trigger-label:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_c3d3f83d73d6f8d434608750750831e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "display": "flex",
+          "flex-direction": "column",
+          "gap": "9px",
+          "position": "absolute",
+          "text-align": "center",
+          "width": "88px"
+        },
+        "id": "rule_c3d3f83d73d6f8d434608750750831e8",
+        "order": 53.0,
+        "selector": ".sf-trigger:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_c4591bbf8a8ce6fa346094a6a02031e8": {
+        "conditions": [],
+        "declarations": {
+          "box-sizing": "border-box"
+        },
+        "id": "rule_c4591bbf8a8ce6fa346094a6a02031e8",
+        "order": 143.0,
+        "selector": ".sf-app *:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_c510a9394b90602e346094a96bdc31e8": {
+        "conditions": [],
+        "declarations": {
+          "border-bottom-color": "var(--accent,#ff7a45)",
+          "color": "var(--ink,#e8eef7)"
+        },
+        "id": "rule_c510a9394b90602e346094a96bdc31e8",
+        "order": 232.0,
+        "selector": ".sf-tab.active:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_c6bc2d625bcb987534608751ab2231e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(66,211,146,.08)",
+          "border": "1px solid rgba(66,211,146,.18)",
+          "color": "var(--green,#42d392)"
+        },
+        "id": "rule_c6bc2d625bcb987534608751ab2231e8",
+        "order": 87.0,
+        "selector": ".sf-pill.passed:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_c73b401ce297faac346094a7e77431e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "linear-gradient(180deg,#19212b 0%,#141a22 100%)",
+          "border": "1px solid var(--line2,#2d3847)",
+          "border-radius": "14px",
+          "box-shadow": "0 8px 22px rgba(0,0,0,.18)",
+          "display": "flex",
+          "gap": "10px",
+          "height": "68px",
+          "padding": "0 12px",
+          "position": "absolute",
+          "width": "150px"
+        },
+        "id": "rule_c73b401ce297faac346094a7e77431e8",
+        "order": 177.0,
+        "selector": ".sf-node:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_c8f9f0ae511fd31034608751da0831e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--muted,#8694a7)",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "9.5px",
+          "white-space": "nowrap"
+        },
+        "id": "rule_c8f9f0ae511fd31034608751da0831e8",
+        "order": 95.0,
+        "selector": ".sf-elapsed:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_c9671228e94bfc80346094a8150c31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(92,199,216,.12)",
+          "color": "var(--cyan,#5cc7d8)"
+        },
+        "id": "rule_c9671228e94bfc80346094a8150c31e8",
+        "order": 185.0,
+        "selector": ".sf-node.cyan .sf-node-icon:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_ca3ea1aba9a85fda346094ab15e431e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--amber,#f1b74b)"
+        },
+        "id": "rule_ca3ea1aba9a85fda346094ab15e431e8",
+        "order": 274.0,
+        "selector": ".sf-upnext-dot.amber:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_ca8c9791fa11735734608750081631e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(180,135,236,.14)",
+          "color": "var(--purple,#b487ec)"
+        },
+        "id": "rule_ca8c9791fa11735734608750081631e8",
+        "order": 40.0,
+        "selector": ".sf-node.purple .sf-node-icon:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_cb5a250cb932cb9c34608752e2b831e8": {
+        "conditions": [],
+        "declarations": {
+          "overflow": "hidden",
+          "text-overflow": "ellipsis",
+          "white-space": "nowrap"
+        },
+        "id": "rule_cb5a250cb932cb9c34608752e2b831e8",
+        "order": 129.0,
+        "selector": ".sf-event-text:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_cd6efcf6e233988b34608751513e31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--accent,#ff7a45)"
+        },
+        "id": "rule_cd6efcf6e233988b34608751513e31e8",
+        "order": 74.0,
+        "selector": ".sf-mininode.on:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_cdc1788dc0a80698346094a9151431e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "flex-start",
+          "display": "flex",
+          "gap": "10px",
+          "margin-bottom": "18px"
+        },
+        "id": "rule_cdc1788dc0a80698346094a9151431e8",
+        "order": 219.0,
+        "selector": ".sf-insp-head:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_cf7193d80b3dfdd73460874f587e31e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--dim,#586474)",
+          "line-height": "0"
+        },
+        "id": "rule_cf7193d80b3dfdd73460874f587e31e8",
+        "order": 19.0,
+        "selector": ".sf-chev:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_cfd41e777ba8777f346094a765de31e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--muted,#8694a7)",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "9.5px",
+          "white-space": "nowrap"
+        },
+        "id": "rule_cfd41e777ba8777f346094a765de31e8",
+        "order": 164.0,
+        "selector": ".sf-crumb-sub:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_d0102183661c0ea6346094a7970c31e8": {
+        "conditions": [],
+        "declarations": {
+          "height": "1022px",
+          "left": "0",
+          "overflow": "visible",
+          "position": "absolute",
+          "top": "0",
+          "width": "1496px"
+        },
+        "id": "rule_d0102183661c0ea6346094a7970c31e8",
+        "order": 172.0,
+        "selector": ".sf-edges:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_d1bda5e4014987703460874f8a5831e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "border-radius": "8px",
+          "color": "var(--muted,#8694a7)",
+          "display": "flex",
+          "height": "30px",
+          "justify-content": "center",
+          "width": "30px"
+        },
+        "id": "rule_d1bda5e4014987703460874f8a5831e8",
+        "order": 27.0,
+        "selector": ".sf-iconbtn:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_d274f367c07a4ce3346087526fbe31e8": {
+        "conditions": [],
+        "declarations": {
+          "border-bottom": "0"
+        },
+        "id": "rule_d274f367c07a4ce3346087526fbe31e8",
+        "order": 116.0,
+        "selector": ".sf-check:last-child:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_d2ef7f3e2761d1e0346094aa2bdc31e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--amber,#f1b74b)"
+        },
+        "id": "rule_d2ef7f3e2761d1e0346094aa2bdc31e8",
+        "order": 261.0,
+        "selector": ".sf-check-icon.amber:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_d41f8a49697af0fd34608750a41a31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "display": "flex",
+          "flex-direction": "column",
+          "gap": "7px",
+          "position": "absolute",
+          "text-align": "center",
+          "width": "104px"
+        },
+        "id": "rule_d41f8a49697af0fd34608750a41a31e8",
+        "order": 61.0,
+        "selector": ".sf-res:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_d4f216e05e6012dc346094a89a1031e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(255,122,69,.08)",
+          "border-color": "rgba(255,122,69,.26)",
+          "color": "var(--accent,#ff7a45)"
+        },
+        "id": "rule_d4f216e05e6012dc346094a89a1031e8",
+        "order": 206.0,
+        "selector": ".sf-res.accent .sf-res-icon:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_d622a12c927558d23460874ec50031e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "border-radius": "10px",
+          "color": "var(--muted,#8694a7)",
+          "display": "flex",
+          "flex-direction": "column",
+          "gap": "4px",
+          "height": "50px",
+          "justify-content": "center",
+          "position": "relative",
+          "width": "52px"
+        },
+        "id": "rule_d622a12c927558d23460874ec50031e8",
+        "order": 6.0,
+        "selector": ".sf-navitem:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_d6852dcbf160e813346094a6f60e31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "display": "flex",
+          "justify-content": "center",
+          "line-height": "0"
+        },
+        "id": "rule_d6852dcbf160e813346094a6f60e31e8",
+        "order": 151.0,
+        "selector": ".sf-navicon:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_d75c7b46b64c1609346094a9999231e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--muted,#8694a7)",
+          "font-size": "10px",
+          "line-height": "1.3"
+        },
+        "id": "rule_d75c7b46b64c1609346094a9999231e8",
+        "order": 240.0,
+        "selector": ".sf-run-note:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_d86e73788f828f823460874f150031e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--green,#42d392)",
+          "border-radius": "50%",
+          "box-shadow": "0 0 0 3px rgba(66,211,146,.12)",
+          "height": "6px",
+          "width": "6px"
+        },
+        "id": "rule_d86e73788f828f823460874f150031e8",
+        "order": 14.0,
+        "selector": ".sf-rail-dot:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_d8c2ff17ffd4f053346094a746ee31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "#1b2431",
+          "border": "1px solid #2b3747",
+          "border-radius": "8px",
+          "color": "var(--accent,#ff7a45)",
+          "display": "flex",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "10px",
+          "font-weight": "700",
+          "height": "24px",
+          "justify-content": "center",
+          "width": "24px"
+        },
+        "id": "rule_d8c2ff17ffd4f053346094a746ee31e8",
+        "order": 159.0,
+        "selector": ".sf-pavatar:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_d92582fa4ea2135e3460875216cc31e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--muted,#8694a7)",
+          "font-size": "11px"
+        },
+        "id": "rule_d92582fa4ea2135e3460875216cc31e8",
+        "order": 103.0,
+        "selector": ".sf-kv-label:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_d9980e92bc3852b6346094a9d44c31e8": {
+        "conditions": [],
+        "declarations": {
+          "display": "flex",
+          "flex-direction": "column",
+          "gap": "3px",
+          "min-width": "0"
+        },
+        "id": "rule_d9980e92bc3852b6346094a9d44c31e8",
+        "order": 248.0,
+        "selector": ".sf-approval-text:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_dba32474d73ff931346094a84fca31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--cyan,#5cc7d8)"
+        },
+        "id": "rule_dba32474d73ff931346094a84fca31e8",
+        "order": 193.0,
+        "selector": ".sf-node.scheduled .sf-dot:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_dc7a73f794049dc8346094ab504831e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "display": "flex",
+          "gap": "5px"
+        },
+        "id": "rule_dc7a73f794049dc8346094ab504831e8",
+        "order": 282.0,
+        "selector": ".sf-foot-dot:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_dcc859ddf7a27b913460875038f231e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--dim,#586474)",
+          "border-radius": "50%",
+          "height": "7px",
+          "position": "absolute",
+          "right": "10px",
+          "top": "10px",
+          "width": "7px"
+        },
+        "id": "rule_dcc859ddf7a27b913460875038f231e8",
+        "order": 48.0,
+        "selector": ".sf-dot:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_dd87f758b746f3fe34608753123c31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--accent,#ff7a45)",
+          "border": "0",
+          "color": "#1b0b03"
+        },
+        "id": "rule_dd87f758b746f3fe34608753123c31e8",
+        "order": 137.0,
+        "selector": ".sf-btn.primary:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_de0d0ad9cf04c8ba346094a9429031e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(255,122,69,.10)",
+          "border": "1px solid rgba(255,122,69,.22)",
+          "color": "var(--accent,#ff7a45)"
+        },
+        "id": "rule_de0d0ad9cf04c8ba346094a9429031e8",
+        "order": 227.0,
+        "selector": ".sf-pill.running:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_dfaa8e02d84650bf34608751805631e8": {
+        "conditions": [],
+        "declarations": {
+          "flex": "1",
+          "min-width": "0"
+        },
+        "id": "rule_dfaa8e02d84650bf34608751805631e8",
+        "order": 82.0,
+        "selector": ".sf-iheadtext:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_e021b2203f1570a034608752aa7c31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--green,#42d392)"
+        },
+        "id": "rule_e021b2203f1570a034608752aa7c31e8",
+        "order": 126.0,
+        "selector": ".sf-event-dot.green:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_e0843eff2c48dca4346094ab039c31e8": {
+        "conditions": [],
+        "declarations": {
+          "border-top": "1px solid var(--line,#222b37)",
+          "margin-top": "18px",
+          "padding-top": "14px"
+        },
+        "id": "rule_e0843eff2c48dca4346094ab039c31e8",
+        "order": 271.0,
+        "selector": ".sf-upnext:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_e234490a60130471346087513faa31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(12,16,23,.92)",
+          "border": "1px solid #263140",
+          "border-radius": "11px",
+          "bottom": "18px",
+          "height": "96px",
+          "padding": "12px",
+          "position": "absolute",
+          "right": "18px",
+          "width": "164px"
+        },
+        "id": "rule_e234490a60130471346087513faa31e8",
+        "order": 71.0,
+        "selector": ".sf-minimap:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_e2a8d5a147497552346094a9040431e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "#2a3442",
+          "height": "4px",
+          "width": "10px"
+        },
+        "id": "rule_e2a8d5a147497552346094a9040431e8",
+        "order": 216.0,
+        "selector": ".sf-mininode.branch:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_e4b3ec84fe4fc589346094a752fa31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--line,#222b37)",
+          "height": "22px",
+          "width": "1px"
+        },
+        "id": "rule_e4b3ec84fe4fc589346094a752fa31e8",
+        "order": 161.0,
+        "selector": ".sf-vsep:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_e5093a07bf5560de346094a9dfac31e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--muted,#8694a7)",
+          "font-size": "9.5px",
+          "white-space": "nowrap"
+        },
+        "id": "rule_e5093a07bf5560de346094a9dfac31e8",
+        "order": 250.0,
+        "selector": ".sf-approval-text span:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_e5df60ed891d6dcc3460874f20cc31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "var(--bar,#0b0f15)",
+          "border-bottom": "1px solid var(--line,#222b37)",
+          "display": "flex",
+          "gap": "18px",
+          "height": "58px",
+          "left": "64px",
+          "padding": "0 22px",
+          "position": "absolute",
+          "right": "0",
+          "top": "0",
+          "z-index": "5"
+        },
+        "id": "rule_e5df60ed891d6dcc3460874f20cc31e8",
+        "order": 16.0,
+        "selector": ".sf-top:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_e696be6f48090d9134608752228231e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "rgba(180,135,236,.07)",
+          "border": "1px solid rgba(180,135,236,.21)",
+          "border-radius": "12px",
+          "display": "flex",
+          "gap": "10px",
+          "margin-top": "18px",
+          "padding": "12px"
+        },
+        "id": "rule_e696be6f48090d9134608752228231e8",
+        "order": 105.0,
+        "selector": ".sf-approval:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_e71dd1e9d654c74b346094a85b2e31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "#151b24",
+          "border": "1px solid #283240",
+          "border-radius": "14px",
+          "color": "var(--muted,#8694a7)",
+          "display": "flex",
+          "height": "48px",
+          "justify-content": "center",
+          "line-height": "0",
+          "width": "48px"
+        },
+        "id": "rule_e71dd1e9d654c74b346094a85b2e31e8",
+        "order": 195.0,
+        "selector": ".sf-trigger-icon:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_e8d241bb465acfa3346087525e4631e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "color": "var(--dim,#586474)",
+          "display": "flex",
+          "line-height": "0"
+        },
+        "id": "rule_e8d241bb465acfa3346087525e4631e8",
+        "order": 113.0,
+        "selector": ".sf-file-icon:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_e959e335dc008f11346094a8890231e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "#151b24",
+          "border": "1px solid #283240",
+          "border-radius": "50%",
+          "display": "flex",
+          "height": "46px",
+          "justify-content": "center",
+          "line-height": "0",
+          "width": "46px"
+        },
+        "id": "rule_e959e335dc008f11346094a8890231e8",
+        "order": 203.0,
+        "selector": ".sf-res-icon:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_eae5189eef5b7dff34608750929631e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "rgba(15,20,27,.92)",
+          "border": "1px solid #263140",
+          "border-radius": "10px",
+          "color": "var(--muted,#8694a7)",
+          "display": "flex",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "9.5px",
+          "gap": "7px",
+          "height": "36px",
+          "padding": "0 11px",
+          "position": "absolute",
+          "white-space": "nowrap"
+        },
+        "id": "rule_eae5189eef5b7dff34608750929631e8",
+        "order": 58.0,
+        "selector": ".sf-branch:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_eb6cba1f7707438a346094a6c0c431e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "#171e28",
+          "color": "var(--ink,#e8eef7)"
+        },
+        "id": "rule_eb6cba1f7707438a346094a6c0c431e8",
+        "order": 148.0,
+        "selector": ".sf-navitem.active:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_ec3bc99a346d8270346094a9885c31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "#232c39",
+          "border-radius": "3px",
+          "height": "4px",
+          "margin": "13px 0 9px",
+          "overflow": "hidden"
+        },
+        "id": "rule_ec3bc99a346d8270346094a9885c31e8",
+        "order": 237.0,
+        "selector": ".sf-progress:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_ec883e401055d58a3460874eb30431e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "var(--rail,#0b0f15)",
+          "border-right": "1px solid var(--line,#222b37)",
+          "display": "flex",
+          "flex-direction": "column",
+          "height": "100%",
+          "left": "0",
+          "padding": "16px 0 14px",
+          "position": "absolute",
+          "top": "0",
+          "width": "64px",
+          "z-index": "6"
+        },
+        "id": "rule_ec883e401055d58a3460874eb30431e8",
+        "order": 3.0,
+        "selector": ".sf-rail:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_ed474dc3d77f679f34608751c88631e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--card,#151b24)",
+          "border": "1px solid var(--line,#222b37)",
+          "border-radius": "12px",
+          "padding": "14px"
+        },
+        "id": "rule_ed474dc3d77f679f34608751c88631e8",
+        "order": 92.0,
+        "selector": ".sf-run:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_ef6a64a57870e6463460874ff66c31e8": {
+        "conditions": [],
+        "declarations": {
+          "border-color": "rgba(255,122,69,.8)",
+          "box-shadow": "0 0 0 3px rgba(255,122,69,.10),0 16px 32px rgba(0,0,0,.28)"
+        },
+        "id": "rule_ef6a64a57870e6463460874ff66c31e8",
+        "order": 37.0,
+        "selector": ".sf-node.sel:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_efceef7c6f6b7ffd346094a8041231e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "rgba(241,183,75,.13)",
+          "color": "var(--amber,#f1b74b)"
+        },
+        "id": "rule_efceef7c6f6b7ffd346094a8041231e8",
+        "order": 182.0,
+        "selector": ".sf-node.amber .sf-node-icon:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_f00ab28855d87dff346094a83ece31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--green,#42d392)"
+        },
+        "id": "rule_f00ab28855d87dff346094a83ece31e8",
+        "order": 190.0,
+        "selector": ".sf-node.passed .sf-dot:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_f19636f17582fe2a34608750270431e8": {
+        "conditions": [],
+        "declarations": {
+          "display": "flex",
+          "flex-direction": "column",
+          "gap": "4px",
+          "min-width": "0"
+        },
+        "id": "rule_f19636f17582fe2a34608750270431e8",
+        "order": 45.0,
+        "selector": ".sf-node-text:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_f26d446c34b96cf43460875300c431e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--green,#42d392)"
+        },
+        "id": "rule_f26d446c34b96cf43460875300c431e8",
+        "order": 134.0,
+        "selector": ".sf-upnext-dot.green:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_f2c1c00b2a24050d346094ab324a31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "transparent",
+          "border": "1px solid var(--line2,#2d3847)",
+          "color": "var(--ink,#e8eef7)"
+        },
+        "id": "rule_f2c1c00b2a24050d346094ab324a31e8",
+        "order": 279.0,
+        "selector": ".sf-btn.secondary:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_f4701b565da7dd3d346087516ed231e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "border-radius": "11px",
+          "display": "flex",
+          "flex": "none",
+          "height": "38px",
+          "justify-content": "center",
+          "line-height": "0",
+          "width": "38px"
+        },
+        "id": "rule_f4701b565da7dd3d346087516ed231e8",
+        "order": 79.0,
+        "selector": ".sf-ibadge:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_f4d4e7ed4d246de2346094a9318431e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--muted,#8694a7)",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "9px",
+          "letter-spacing": ".09em",
+          "line-height": "1.2",
+          "text-transform": "uppercase"
+        },
+        "id": "rule_f4d4e7ed4d246de2346094a9318431e8",
+        "order": 224.0,
+        "selector": ".sf-kicker:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_f61b323986a979d33460874f780e31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "display": "flex",
+          "gap": "12px",
+          "margin-left": "auto"
+        },
+        "id": "rule_f61b323986a979d33460874f780e31e8",
+        "order": 24.0,
+        "selector": ".sf-top-actions:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_f6ffbed0e4238bc2346094a785d031e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "var(--accent,#ff7a45)",
+          "border": "0",
+          "border-radius": "9px",
+          "color": "#1b0b03",
+          "display": "flex",
+          "font-family": "inherit",
+          "font-size": "11.5px",
+          "font-weight": "700",
+          "gap": "7px",
+          "height": "34px",
+          "padding": "0 13px 0 11px",
+          "white-space": "nowrap"
+        },
+        "id": "rule_f6ffbed0e4238bc2346094a785d031e8",
+        "order": 169.0,
+        "selector": ".sf-primary:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_f7b6cc53a5019d5e346094aa1aec31e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "color": "var(--muted,#8694a7)",
+          "display": "flex",
+          "font-size": "10.5px",
+          "gap": "8px"
+        },
+        "id": "rule_f7b6cc53a5019d5e346094aa1aec31e8",
+        "order": 258.0,
+        "selector": ".sf-check-left:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_f840c445fcc561463460874fa79831e8": {
+        "conditions": [],
+        "declarations": {
+          "fill": "none",
+          "opacity": ".9",
+          "stroke": "#3c4a5c",
+          "stroke-linecap": "round",
+          "stroke-width": "1.55"
+        },
+        "id": "rule_f840c445fcc561463460874fa79831e8",
+        "order": 32.0,
+        "selector": ".sf-edge:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_f91e13c743eef7ab346087528d1631e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--ink,#e8eef7)",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "9px",
+          "white-space": "nowrap"
+        },
+        "id": "rule_f91e13c743eef7ab346087528d1631e8",
+        "order": 121.0,
+        "selector": ".sf-check-value:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_f9f29f9fa3fc5716346094aa481c31e8": {
+        "conditions": [],
+        "declarations": {
+          "background": "var(--dim,#586474)",
+          "border-radius": "50%",
+          "flex": "none",
+          "height": "5px",
+          "width": "5px"
+        },
+        "id": "rule_f9f29f9fa3fc5716346094aa481c31e8",
+        "order": 266.0,
+        "selector": ".sf-event-dot:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_fb212aaae4ef5bec34608751153431e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--ink,#e8eef7)",
+          "font-size": "10.5px",
+          "font-weight": "600",
+          "line-height": "1.1"
+        },
+        "id": "rule_fb212aaae4ef5bec34608751153431e8",
+        "order": 66.0,
+        "selector": ".sf-res-label:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_fb85b541dafcc50f346094a8da6631e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "display": "flex",
+          "line-height": "0"
+        },
+        "id": "rule_fb85b541dafcc50f346094a8da6631e8",
+        "order": 211.0,
+        "selector": ".sf-zoom-icon:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_fd35c18c0de10cc73460874f03fe31e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "inherit",
+          "font-size": "8.5px",
+          "line-height": "1",
+          "white-space": "nowrap"
+        },
+        "id": "rule_fd35c18c0de10cc73460874f03fe31e8",
+        "order": 11.0,
+        "selector": ".sf-navlabel:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      },
+      "rule_fda84c2b7df48a6c346094a7133831e8": {
+        "conditions": [],
+        "declarations": {
+          "align-items": "center",
+          "background": "#1c2634",
+          "border": "1px solid #2b3747",
+          "border-radius": "10px",
+          "color": "var(--ink,#e8eef7)",
+          "display": "flex",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "10px",
+          "font-weight": "600",
+          "height": "32px",
+          "justify-content": "center",
+          "width": "32px"
+        },
+        "id": "rule_fda84c2b7df48a6c346094a7133831e8",
+        "order": 156.0,
+        "selector": ".sf-avatar:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_fe679ba632d9c665346094a9c32231e8": {
+        "conditions": [],
+        "declarations": {
+          "color": "var(--ink,#e8eef7)",
+          "font-family": "var(--mono,\"Geist Mono\",monospace)",
+          "font-size": "10px",
+          "text-align": "right"
+        },
+        "id": "rule_fe679ba632d9c665346094a9c32231e8",
+        "order": 245.0,
+        "selector": ".sf-kv-value:where([data-scope_b8e86e0a881bb29b346094a257ae31e8], [data-scope_b8e86e0a881bb29b346094a257ae31e8] *)"
+      },
+      "rule_ff831f0fcc83685034608752056431e8": {
+        "conditions": [],
+        "declarations": {
+          "margin-top": "18px"
+        },
+        "id": "rule_ff831f0fcc83685034608752056431e8",
+        "order": 100.0,
+        "selector": ".sf-sec:where([data-scope_63ae155e156d83be3460874a684c31e8], [data-scope_63ae155e156d83be3460874a684c31e8] *)"
+      }
+    }
+  },
+  "stylesheet_8a81a1b8c09b6c2a346086b413c031e8": {
+    "id": "stylesheet_8a81a1b8c09b6c2a346086b413c031e8",
+    "name": "theme",
+    "order": 0.0,
+    "ruleOrder": [
+      "rule_ecd82a41472f0bb9346086b405f231e8"
+    ],
+    "rules": {
+      "rule_ecd82a41472f0bb9346086b405f231e8": {
+        "conditions": [],
+        "declarations": {
+          "--accent": "#ff7a45",
+          "--accent2": "#ff9a70",
+          "--amber": "#f1b74b",
+          "--bar": "#0b0f15",
+          "--bg": "#090c11",
+          "--blue": "#5c8df6",
+          "--canvas": "#0b1017",
+          "--card": "#151b24",
+          "--card2": "#10161f",
+          "--cyan": "#5cc7d8",
+          "--dim": "#586474",
+          "--green": "#42d392",
+          "--ink": "#e8eef7",
+          "--line": "#222b37",
+          "--line2": "#2d3847",
+          "--mono": "\"Geist Mono\", ui-monospace, monospace",
+          "--muted": "#8694a7",
+          "--panel": "#0f141b",
+          "--purple": "#b487ec",
+          "--rail": "#0b0f15",
+          "--red": "#ff6363",
+          "--ui": "\"Allo Variable\", \"Geist\", sans-serif"
+        },
+        "id": "rule_ecd82a41472f0bb9346086b405f231e8",
+        "order": 0.0,
+        "selector": ":root"
+      }
+    }
+  }
+}
