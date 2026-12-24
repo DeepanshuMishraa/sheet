@@ -499,9 +499,10 @@ impl Document {
     }
 
     /// Whether `copy` can't be one of the template layer `model` any more. `from` has that if its
-    /// component was there at all: a link can be to one that only its own side has.
+    /// component was there at all: a link can be to one that only its own side has, or that each
+    /// side added.
     fn lost_model(&self, copy: &Node, model: &str, from: &Document) -> bool {
-        from.nodes.contains_key(model) && !self.can_copy(copy, model)
+        (from.nodes.contains_key(model) || self.nodes.contains_key(model)) && !self.can_copy(copy, model)
     }
 
     /// Whether the component of `link` is there to have the layers that the version `like` has.
@@ -579,18 +580,47 @@ impl Document {
     }
 
     /// Takes out the copies that `link` made of what its component had in `from` and no longer has
-    /// here, or has as something else. What was put in them goes next to them.
-    pub(crate) fn drop_copies_of(&mut self, link: &Instance, from: &Document) {
+    /// here, or has as something else. What was put in them since `base` goes next to the instance.
+    pub(crate) fn drop_copies_of(&mut self, link: &Instance, from: &Document, base: Option<&Document>) {
         let models: HashSet<&NodeId> = link.bindings.values().collect();
         let copies: HashSet<NodeId> = self.instances.values().filter(|inst| inst.component_id == link.component_id)
             .flat_map(|inst| &inst.bindings).filter(|(live, model)| models.contains(model) && self.nodes.get(*live).is_some_and(|node| self.lost_model(node, model, from)))
             .map(|(live, _)| live.clone()).collect();
-        let guest = |node: &&Node| !copies.contains(&node.id().to_owned()) && node.parent_id().is_some_and(|at| copies.contains(at));
-        self.lift(self.nodes.values().filter(guest).map(|node| node.id().to_owned()).collect(), &copies);
-        for live in &copies {
+        self.take_out(&copies, base);
+    }
+
+    /// Takes the copies in `gone` out. What was put in them since `base` goes next to the instance.
+    fn take_out(&mut self, gone: &HashSet<NodeId>, base: Option<&Document>) {
+        let guest = |node: &&Node| !gone.contains(node.id()) && node.parent_id().is_some_and(|at| gone.contains(at)) && base.is_none_or(|base| base.nodes.get(node.id()) != Some(node));
+        self.lift(self.nodes.values().filter(guest).map(|node| node.id().to_owned()).collect(), &self.closed_layers().union(gone).cloned().collect());
+        for live in gone {
             self.nodes.remove(live);
         }
-        crate::components::prune_records(self, &copies);
+        crate::components::prune_records(self, gone);
+    }
+
+    /// Takes out what `link` got from its component in the version `from` since `base`, here where a
+    /// link of the other side has its layers. What someone set something on goes next to that.
+    pub(crate) fn drop_link(&mut self, link: &Instance, from: &Document, base: &Document) -> Result<(), String> {
+        let got = |record: &Instance| record.bindings.iter().filter(|(live, _)| !base.nodes.contains_key(live) && self.nodes.contains_key(live)).map(|(live, model)| (live.clone(), model.clone())).collect::<Vec<_>>();
+        let edited = |record: &Instance, live: &NodeId| record.overrides.contains_key(live) || self.nested_at(live).0.iter().any(|inst| !inst.overrides.is_empty() || !inst.props.is_empty());
+        let (own, dropped): (Vec<_>, Vec<_>) = got(link).into_iter().partition(|(live, _)| edited(link, live));
+        // A layer that stays in the template has its copies.
+        let models: HashSet<&NodeId> = dropped.iter().map(|(_, model)| model).collect();
+        let mut gone: HashSet<NodeId> = dropped.iter().map(|(live, _)| live.clone()).collect();
+        let mut freed = Vec::new();
+        for (outer, root) in from.copies_around(&link.root_id) {
+            let Some(copy) = from.instance_rooted_at(&root) else { continue };
+            for (live, _) in got(copy).into_iter().filter(|(_, model)| models.contains(model)) {
+                if edited(copy, &live) { freed.push((outer.clone(), live)); } else { gone.insert(live); }
+            }
+        }
+        gone.extend(gone.iter().flat_map(|live| self.nested_at(live).1).collect::<Vec<_>>());
+        let own: Vec<NodeId> = own.into_iter().map(|(live, _)| live).chain(freed.iter().map(|(_, live): &(String, NodeId)| live.clone())).collect();
+        self.free_copies(freed)?;
+        self.lift(own, &self.closed_layers().union(&gone).cloned().collect());
+        self.take_out(&gone, None);
+        Ok(())
     }
 
     /// Takes a link back. The layers keep the look they have.
@@ -638,7 +668,7 @@ impl Document {
         }
         self.lift(own.into_iter().collect(), &link.bindings.keys().cloned().collect());
         self.link_like(&link, like, looks);
-        self.drop_copies_of(&link, like);
+        self.drop_copies_of(&link, like, None);
     }
 
     /// Whether an instance sets something on its copy of `template` that it did not in `base`.
@@ -674,14 +704,44 @@ impl Document {
         bindings
     }
 
+    /// The instance rooted at `root` and the ones in it, with the layers they have of their
+    /// components. What a slot has by default is bound to nothing, but `fill_instance` names it alike.
+    fn nested_at(&self, root: &str) -> (Vec<&Instance>, HashSet<NodeId>) {
+        let (mut found, mut parts): (Vec<&Instance>, _) = (self.instance_rooted_at(root).into_iter().collect(), HashSet::new());
+        let index = self.index();
+        let mut at = 0;
+        while let Some(inst) = found.get(at).copied() {
+            let slots = self.components.get(&inst.component_id).into_iter().flat_map(|component| component.slot_targets());
+            let held = slots.flat_map(|slot| self.descendants(&index, slot)).map(|template| format!("{}-{template}", inst.root_id)).filter(|live| self.is_inside(&inst.id, live));
+            for part in inst.bindings.keys().filter(|live| **live != inst.root_id).cloned().chain(held) {
+                if parts.insert(part.clone()) {
+                    found.extend(self.instance_rooted_at(&part));
+                }
+            }
+            at += 1;
+        }
+        (found, parts)
+    }
+
     /// Makes instance `id` one of `component` with `bindings`, with the layers `base` has where this
     /// has none. What was set or put here on layers it can't have any more goes next to it, as
     /// layers of their own.
-    pub(crate) fn relink_like(&mut self, id: &str, component: &str, bindings: &BTreeMap<NodeId, NodeId>, base: &Document) {
-        let (Some(own), Some(was)) = (self.instances.get(id).cloned(), base.instances.get(id)) else { return };
+    pub(crate) fn relink_like(&mut self, id: &str, component: &str, bindings: &BTreeMap<NodeId, NodeId>, base: &Document) -> Result<(), String> {
+        let (Some(own), Some(was)) = (self.instances.get(id), base.instances.get(id)) else { return Ok(()) };
         let bindings: BTreeMap<NodeId, NodeId> = bindings.iter()
             .filter(|(live, model)| self.nodes.get(*live).or(base.nodes.get(*live)).is_some_and(|node| !self.lost_model(node, model, base)))
             .map(|(live, model)| (live.clone(), model.clone())).collect();
+        // A nested instance it can't have goes with all that is in it, or is one of its own if
+        // something was set there.
+        let set = |inst: &&Instance| {
+            let was = base.instances.get(&inst.id);
+            !inst.overrides.is_empty() && was.map(|was| &was.overrides) != Some(&inst.overrides) || !inst.props.is_empty() && was.map(|was| &was.props) != Some(&inst.props)
+        };
+        let freed: Vec<NodeId> = own.bindings.keys().filter(|live| **live != own.root_id && !bindings.contains_key(*live) && self.nested_at(live).0.iter().any(set)).cloned().collect();
+        self.free_copies(freed.iter().map(|live| (id.to_owned(), live.clone())).collect())?;
+        let own = self.instances[id].clone();
+        let left: HashSet<NodeId> = own.bindings.keys().filter(|live| !bindings.contains_key(*live)).cloned().collect();
+        let gone: HashSet<NodeId> = left.iter().flat_map(|live| self.nested_at(live).1).chain(left.clone()).collect();
         let index = self.index();
         // A slot made some layers the instance's own, and in the other component they are copies.
         let lost = |live: &str| match own.bindings.contains_key(live) {
@@ -701,18 +761,18 @@ impl Document {
                 }
             }
         }
-        let layers: HashSet<NodeId> = own.bindings.keys().chain(bindings.keys()).cloned().collect();
-        let left = |live: &str| own.bindings.contains_key(live) && !bindings.contains_key(live);
-        let guest = |node: &&Node| node.parent_id().is_some_and(left) && !own.bindings.contains_key(node.id());
-        let mut guests: Vec<NodeId> = self.nodes.values().filter(guest).map(|node| node.id().to_owned()).collect();
+        let layers: HashSet<NodeId> = own.bindings.keys().chain(bindings.keys()).chain(&gone).cloned().collect();
+        let guest = |node: &&Node| node.parent_id().is_some_and(|at| gone.contains(at)) && !layers.contains(node.id()) && !freed.iter().any(|live| live == node.id());
+        let mut guests: Vec<NodeId> = self.nodes.values().filter(guest).map(|node| node.id().to_owned()).chain(freed.clone()).collect();
         guests.extend(kept.iter().filter(|node| node.parent_id().is_some_and(|at| layers.contains(at))).map(|node| node.id().to_owned()));
         for node in kept {
             self.nodes.insert(node.id().to_owned(), node);
         }
         self.lift(guests, &layers);
-        for live in own.bindings.keys().filter(|live| left(live)) {
+        for live in &gone {
             self.nodes.remove(live);
         }
+        self.instances.retain(|_, inst| !gone.contains(&inst.root_id));
         for live in bindings.keys().filter(|live| !own.bindings.contains_key(*live)) {
             if let Some(node) = base.nodes.get(live) {
                 self.nodes.insert(live.clone(), node.clone());
@@ -722,6 +782,7 @@ impl Document {
         let back = was.overrides.iter().filter(|(live, _)| bindings.contains_key(*live) && !own.bindings.contains_key(*live));
         let overrides = back.map(|(live, look)| (live.clone(), look.clone())).chain(looks).collect();
         self.instances.insert(id.to_owned(), Instance { component_id: component.to_owned(), bindings, overrides, ..self.instances[id].clone() });
+        Ok(())
     }
 }
 

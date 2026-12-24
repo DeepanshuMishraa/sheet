@@ -4685,6 +4685,13 @@ mod merges {
         mix_component_edits(0x9E37_79B9_7F4A_7C15, 400, "m");
     }
 
+    /// In a Git merge either side can, and both at once: the same layers to the same component or to
+    /// another one.
+    #[test]
+    fn no_links_on_both_sides_break_a_mix_of_component_edits_and_picks() {
+        mix_component_edits(0x9E37_79B9_7F4A_7C15, 400, "mn");
+    }
+
     /// `linkers` has the prefix of each side that links: Main's is `m`, the branch's `n`.
     fn mix_component_edits(seed: u64, cases: usize, linkers: &str) {
         let links = !linkers.is_empty();
@@ -5214,7 +5221,19 @@ mod merges {
         ])
     }
     fn link(doc: &Document, root: &str) -> Document {
-        edit(doc, vec![crate::relink::LayerIndex::new(doc).plan(doc, root, "s").expect("a link")])
+        link_to(doc, root, "s")
+    }
+    fn link_to(doc: &Document, root: &str, component: &str) -> Document {
+        edit(doc, vec![crate::relink::LayerIndex::new(doc).plan(doc, root, component).expect("a link")])
+    }
+    /// Sets `--<key>` on layer `id`, in the instance whose record has it.
+    fn set_on(doc: &Document, id: &str, key: &str, value: &str) -> Document {
+        let own = doc.instance_rooted_at(id).or(doc.instances.values().find(|inst| inst.bindings.contains_key(id))).expect("an instance").id.clone();
+        let look = crate::Override::CustomProperties { properties: [(key.to_owned(), Some(value.to_owned()))].into() };
+        edit(doc, vec![Operation::InstanceSetOverride { instance_id: own, id: id.into(), value: look }])
+    }
+    fn has(doc: &Document, id: &str, key: &str) -> Option<String> {
+        doc.element(id)?.styles.get(key).cloned()
     }
     fn paint(id: &str, value: &str) -> Operation {
         Operation::NodePatch { id: id.into(), patch: NodePatch::Element { tag: None, attributes: Default::default(), styles: [("--ink".to_owned(), Some(value.to_owned()))].into() } }
@@ -5316,6 +5335,105 @@ mod merges {
                 assert_eq!((&merged.document.nodes, &merged.document.instances), (&side.nodes, &side.instances));
             });
             assert_eq!(review.unresolved, ["node:two:$"]);
+        }
+    }
+
+    #[test]
+    fn layers_both_sides_linked_alike_are_linked_once() {
+        let base = board_with_spots();
+        for (root, part, copies) in [("sp", "sp-d", 3), ("cs", "cs-d", 1)] {
+            // Each side has a record of its own for the same link, and set something in it.
+            let (main, branch) = (set_on(&link(&base, root), root, "--fill", "m"), set_on(&link(&base, root), part, "--ink", "n"));
+            assert_ne!(main.instance_rooted_at(root).expect("linked").id, branch.instance_rooted_at(root).expect("linked").id);
+            for (main, branch) in [(&main, &branch), (&branch, &main)] {
+                let review = every_mix(&base, main, branch, |merged, _| {
+                    let doc = &merged.document;
+                    assert_instances_mirror(doc);
+                    assert_eq!((has(doc, root, "--fill").as_deref(), has(doc, part, "--ink").as_deref()), (Some("m"), Some("n")), "{root}");
+                    assert_eq!((doc.nodes.len(), doc.instances.len()), (base.nodes.len(), base.instances.len() + copies), "{root}");
+                    let later = edit(doc, vec![Operation::NodePatch { id: "s-d".into(), patch: NodePatch::Element { tag: None, attributes: Default::default(), styles: [("--later".to_owned(), Some("x".to_owned()))].into() } }]);
+                    assert!(everywhere(&base, part).iter().all(|id| has(&later, id, "--later").as_deref() == Some("x")), "every copy follows the component");
+                });
+                assert!(review.conflicts.is_empty(), "{root}: {:?}", review.conflicts);
+            }
+        }
+        // Two links that have nothing to do with each other are both there.
+        let review = every_mix(&base, &link(&base, "sp"), &link(&base, "cs"), |merged, _| {
+            assert_instances_mirror(&merged.document);
+            assert!(["sp", "cs"].iter().all(|root| merged.document.instance_rooted_at(root).is_some_and(|inst| inst.component_id == "s")));
+            assert_eq!(merged.document.nodes, base.nodes);
+        });
+        assert!(review.conflicts.is_empty(), "{:?}", review.conflicts);
+    }
+
+    #[test]
+    fn layers_each_side_linked_to_another_component_are_one_choice() {
+        let base = edit(&board_with_spots(), vec![Operation::ComponentDefine {
+            component: Component { id: "s2".into(), name: "Other".into(), template_root_ids: vec!["s2-t".into()], stylesheet_id: None, description: None, props: Vec::new(), program: None },
+            template: vec![layer("s2-t", None, 1.0), layer("s2-d", Some("s2-t"), 1.0)], stylesheet: None,
+        }]);
+        for (root, part, copies) in [("sp", "sp-d", 3), ("cs", "cs-d", 1)] {
+            // The one component has one more layer by now, and so has every copy of it.
+            let ours = set_on(&link(&base, root), root, "--fill", "m");
+            let theirs = edit(&set_on(&link_to(&base, root, "s2"), part, "--ink", "n"), vec![insert(layer("more", Some("s2-t"), 5.0))]);
+            for (main, branch, grown) in [(&ours, &theirs, Side::Branch), (&theirs, &ours, Side::Main)] {
+                let review = every_mix(&base, main, branch, |merged, picks| {
+                    let doc = &merged.document;
+                    assert_instances_mirror(doc);
+                    assert_sound(doc);
+                    let grown = picks.values().next() == Some(&grown);
+                    assert_eq!(doc.instance_rooted_at(root).map(|inst| inst.component_id.as_str()), Some(if grown { "s2" } else { "s" }), "{root}: {picks:?}");
+                    // Neither look goes with the link that was not picked, but what that one added does.
+                    assert_eq!((has(doc, root, "--fill").as_deref(), has(doc, part, "--ink").as_deref()), (Some("m"), Some("n")), "{root}: {picks:?}");
+                    assert_eq!(doc.nodes.len(), base.nodes.len() + 1 + if grown { copies } else { 0 }, "{root}: {picks:?}");
+                    assert_eq!(doc.instances.len(), base.instances.len() + copies, "{root}: {picks:?}");
+                });
+                let id = &main.instance_rooted_at(root).expect("linked").id;
+                assert_eq!(review.conflicts.iter().map(|c| c.id.clone()).collect::<Vec<_>>(), [format!("instance:{id}:$")]);
+                assert!(review.conflicts[0].main.is_some() && review.conflicts[0].draft.is_some());
+            }
+        }
+        // What someone set on a layer the other component does not have stays, next to the instance.
+        let theirs = link_to(&base, "cs", "s2");
+        let theirs = edit(&theirs, vec![insert(layer("more", Some("s2-t"), 5.0))]);
+        let more = theirs.instance_rooted_at("cs").and_then(|inst| inst.bindings.iter().find(|(_, of)| *of == "more")).expect("a copy").0.clone();
+        every_mix(&base, &link(&base, "cs"), &set_on(&theirs, &more, "--ink", "n"), |merged, picks| {
+            assert_instances_mirror(&merged.document);
+            let frame = if picks.values().next() == Some(&Side::Branch) { "cs" } else { "home" };
+            assert_eq!((has(&merged.document, &more, "--ink").as_deref(), parent(&merged.document, &more).as_deref()), (Some("n"), Some(frame)), "{picks:?}");
+        });
+    }
+
+    #[test]
+    fn a_link_of_a_frame_and_links_of_what_is_in_it_are_one_choice() {
+        let spot = |id: &str, frame: &str, order: f64| [insert(layer(id, Some(frame), order)), insert(layer(&format!("{id}-d"), Some(id), 1.0))];
+        let base = edit(&board_with_spots(), [vec![insert(layer("row", Some("home"), 9.0)), Operation::ComponentDefine {
+            component: Component { id: "w".into(), name: "Row".into(), template_root_ids: vec!["w-t".into()], stylesheet_id: None, description: None, props: Vec::new(), program: None },
+            template: [("w-t", None, 1.0), ("w-a", Some("w-t"), 1.0), ("w-a-d", Some("w-a"), 1.0), ("w-b", Some("w-t"), 2.0), ("w-b-d", Some("w-b"), 1.0)].map(|(id, frame, order)| layer(id, frame, order)).into(), stylesheet: None,
+        }], spot("ra", "row", 1.0).into(), spot("rb", "row", 2.0).into()].concat());
+        let (whole, parts) = (link_to(&base, "row", "w"), set_on(&link(&link(&base, "ra"), "rb"), "rb-d", "--ink", "n"));
+        for (main, branch, wide) in [(&whole, &parts, Side::Main), (&parts, &whole, Side::Branch)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                assert_sound(doc);
+                let wide = picks.values().next() == Some(&wide);
+                let linked = ["row", "ra", "rb"].map(|root| doc.instance_rooted_at(root).map(|inst| inst.component_id.as_str()));
+                assert_eq!(linked, if wide { [Some("w"), None, None] } else { [None, Some("s"), Some("s")] }, "{picks:?}");
+                assert_eq!((doc.nodes.len(), has(doc, "rb-d", "--ink").as_deref()), (base.nodes.len(), Some("n")), "{picks:?}");
+            });
+            assert_eq!(review.conflicts.len(), 1, "{:?}", review.conflicts);
+            let [one, both] = if wide == Side::Main { [&review.conflicts[0].main, &review.conflicts[0].draft] } else { [&review.conflicts[0].draft, &review.conflicts[0].main] };
+            assert!(one.as_ref().is_some_and(|link| link["rootId"] == "row") && both.as_ref().and_then(|links| links.as_array()).is_some_and(|links| links.len() == 2), "{:?}", review.conflicts);
+        }
+        // A link to a component the other side threw away leaves the layers to that side's.
+        let without = edit(&parts, vec![Operation::ComponentDelete { id: "w".into() }]);
+        for (main, branch) in [(&whole, &without), (&without, &whole)] {
+            let review = every_mix(&base, main, branch, |merged, _| {
+                assert_instances_mirror(&merged.document);
+                assert_eq!((&merged.document.nodes, &merged.document.instances), (&without.nodes, &without.instances));
+            });
+            assert!(review.conflicts.is_empty(), "{:?}", review.conflicts);
         }
     }
 
@@ -5470,6 +5588,48 @@ mod merges {
             assert_eq!(merged.document.nodes.len(), base.nodes.len());
         });
         assert_eq!(review.conflicts.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["instance:lone:componentId"]);
+        // What is a choice in only one of the two components is on the list whatever is picked.
+        let (main, branch) = (edit(&main, vec![delete("q2-d")]), set(&relink(&edit(&base, vec![paint("q2-d", "blue")]), "q3")));
+        for (main, branch, mine) in [(&main, &branch, Side::Main), (&branch, &main, Side::Branch)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                assert_sound(doc);
+                let second = picks["instance:lone:componentId"] == mine;
+                assert_eq!(doc.instances["lone"].component_id, if second { "q2" } else { "q3" });
+                let red = doc.nodes.keys().any(|id| ink(doc, id).as_deref() == Some("red"));
+                assert_eq!(red, !second || picks[&format!("instance:lone:overrides.{part}")] != mine, "{picks:?}: {}", doc.to_json());
+            });
+            let listed: BTreeSet<_> = review.conflicts.iter().map(|c| c.id.as_str()).collect();
+            assert_eq!(listed, BTreeSet::from(["instance:lone:componentId", &format!("instance:lone:overrides.{part}"), "node:q2-d:$"]));
+            assert_eq!(listed.len(), review.conflicts.len(), "each is there once");
+        }
+        // An instance that the old component got meanwhile goes with all that is in it, unless someone
+        // set something there.
+        let nested = edit(&base, vec![Operation::ComponentDefine {
+            component: Component { id: "n".into(), name: "Note".into(), template_root_ids: vec!["n-t".into()], stylesheet_id: None, description: None, props: vec![PropDef { name: "body".into(), kind: PropKind::Slot { target: "n-s".into() } }], program: None },
+            template: vec![layer("n-t", None, 1.0), layer("n-s", Some("n-t"), 1.0), layer("n-d", Some("n-s"), 1.0)], stylesheet: None,
+        }, Operation::InstanceCreate {
+            id: Some("inner".into()), root_id: Some("q-n".into()), component_id: "n".into(), parent_id: Some("q-t".into()), order: 4.0, props: Default::default(), slots: Default::default(),
+        }]);
+        let copy = everywhere(&nested, "q-n").pop().expect("a copy");
+        let edited = set_on(&nested, &copy, "--ink", "green");
+        let old = relink(&base, "q2");
+        for (inside, stays) in [(&nested, false), (&edited, true)] {
+            for (main, branch) in [(&old, inside), (inside, &old)] {
+                let review = every_mix(&base, main, branch, |merged, _| {
+                    let doc = &merged.document;
+                    assert_instances_mirror(doc);
+                    assert_sound(doc);
+                    assert_eq!(doc.instances["lone"].component_id, "q2");
+                    let own = doc.nodes.keys().find(|id| ink(doc, id).as_deref() == Some("green"));
+                    assert_eq!(own.map(|id| (doc.instance_rooted_at(id).map(|inst| inst.component_id.as_str()), parent(doc, id).as_deref() == Some("bin"))), stays.then_some((Some("n"), true)));
+                    // The three layers of the note, its place in `q`, and the three of the one that stays.
+                    assert_eq!(doc.nodes.len(), base.nodes.len() + if stays { 7 } else { 4 }, "{}", doc.to_json());
+                });
+                assert!(review.conflicts.is_empty(), "{:?}", review.conflicts);
+            }
+        }
     }
 }
 

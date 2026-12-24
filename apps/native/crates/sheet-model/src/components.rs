@@ -760,7 +760,7 @@ impl Document {
         for mut inst in std::mem::take(&mut self.instances).into_values() {
             inst.id = new(records, inst.id);
             inst.root_id = new(layers, inst.root_id);
-            inst.bindings = inst.bindings.into_iter().map(|(live, template)| (new(layers, live), template)).collect();
+            inst.bindings = inst.bindings.into_iter().map(|(live, template)| (new(layers, live), new(layers, template))).collect();
             for look in inst.overrides.values_mut() {
                 if let Override::Attributes { attributes, .. } = look
                     && let Some(Some(raw)) = attributes.get_mut(crate::interactions::ATTRIBUTE)
@@ -771,6 +771,13 @@ impl Document {
             }
             inst.overrides = inst.overrides.into_iter().map(|(live, look)| (new(layers, live), look)).collect();
             self.instances.insert(inst.id.clone(), inst);
+        }
+        for prop in self.components.values_mut().flat_map(|component| &mut component.props) {
+            let target = match &mut prop.kind {
+                PropKind::Text { target } | PropKind::Attribute { target, .. } | PropKind::Slot { target } | PropKind::Boolean { target: Some(target), .. } => target,
+                _ => continue,
+            };
+            *target = new(layers, std::mem::take(target));
         }
         let states = std::mem::take(&mut self.metadata.layer_states);
         self.metadata.layer_states = states.into_iter().map(|(id, state)| (new(layers, id), state)).collect();
@@ -809,7 +816,7 @@ impl Document {
     }
 
     /// The layers that hold what a template says and nothing else.
-    fn closed_layers(&self) -> HashSet<NodeId> {
+    pub(crate) fn closed_layers(&self) -> HashSet<NodeId> {
         let (copies, mut closed) = (self.copies(), self.bound_index().into_keys().collect::<HashSet<_>>());
         for slot in self.live_slots() {
             closed.remove(&slot);
@@ -960,7 +967,7 @@ impl Document {
     }
 
     /// Whether layer `live` is in instance `id`.
-    fn is_inside(&self, id: &str, live: &str) -> bool {
+    pub(crate) fn is_inside(&self, id: &str, live: &str) -> bool {
         let root = self.instances.get(id).map(|inst| inst.root_id.as_str());
         std::iter::successors(Some(live), |at| self.nodes.get(at)?.parent_id()).any(|at| Some(at) == root)
     }
@@ -1075,7 +1082,7 @@ impl Document {
 
     /// Makes copies, by instance, layers of the instance's own. Each keeps the look and the
     /// settings it had as a copy.
-    fn free_copies(&mut self, freed: Vec<(String, NodeId)>) -> Result<(), String> {
+    pub(crate) fn free_copies(&mut self, freed: Vec<(String, NodeId)>) -> Result<(), String> {
         let (mut looks, mut settings) = (Vec::new(), Vec::new());
         for (id, live) in &freed {
             let Some(inst) = self.instances.get(id) else { continue };
