@@ -212,9 +212,11 @@ impl Collection {
         self.deleted(id).is_some_and(|kept| self.base.get(id) == Some(kept))
     }
 
-    /// Whether the merge kept the entry against a deletion.
+    /// Whether the merge kept the entry against a deletion, or a frame against text in its place,
+    /// which took out what was in it just the same.
     fn outlived(&self, id: &str) -> bool {
-        self.merged.contains_key(id) && self.deleted(id).is_some()
+        let framed = || self.shared(id) && kind(&self.main, id) != kind(&self.branch, id) && holds(&self.base, id) && holds(&self.merged, id);
+        self.merged.contains_key(id) && (self.deleted(id).is_some() || framed())
     }
 
     /// Takes `id` from a side where it `fits`, whatever was picked for it, or from the base when
@@ -239,6 +241,17 @@ impl Collection {
         let Some(kept) = self.deleted(id).cloned() else { return false };
         self.merged.insert(id.to_owned(), kept);
         true
+    }
+
+    /// Leaves what was set in an instance as it was in the base, for one that is there again though
+    /// a pick dropped the edits to it.
+    fn drop_edits(&mut self, id: &str) {
+        let was = self.base.get(id);
+        if let Some(record) = self.merged.get_mut(id) {
+            for own in ["overrides", "props"] {
+                record[own] = was.and_then(|was| was.get(own)).cloned().unwrap_or_else(|| Map::new().into());
+            }
+        }
     }
 }
 
@@ -618,7 +631,17 @@ impl Copies {
             }
             let [base, main, branch] = &mut versions;
             let is = match [&*base, &*main, &*branch].map(|side| side["nodes"].get(id)) {
-                [Some(_), Some(is), None] | [Some(_), None, Some(is)] => is.clone(),
+                [Some(was), Some(is), None] | [Some(was), None, Some(is)] => {
+                    let mut is = is.clone();
+                    // Where an instance is, unless it is in another, is its own: that a side moved it is
+                    // an edit to set against the deletion.
+                    if self.rooted.contains_key(id) && !self.nested.contains_key(id) {
+                        for (key, at) in PLACE.into_iter().filter_map(|key| Some((key, was.get(key)?))) {
+                            is[key] = at.clone();
+                        }
+                    }
+                    is
+                }
                 [was, Some(main), Some(is)] => {
                     let content = |node: &Value| part(node, false);
                     let (mut is, main) = (content(is), content(main));
@@ -904,6 +927,66 @@ fn settle_places(nodes: &mut Collection, contested: &[Vec<String>], cx: &mut Ctx
     }
 }
 
+/// The text that one side put where the other left a frame as it was. That takes the frame out, and
+/// merging alone does not ask.
+fn words_over_frames(nodes: &Collection, copies: &Copies) -> BTreeSet<String> {
+    let over = |id: &&String| nodes.shared(id) && holds(&nodes.base, id) && kind(&nodes.main, id) != kind(&nodes.branch, id);
+    nodes.base.keys().filter(over).filter(|id| !nodes.remade(id) && copies.templates(id).is_empty()).cloned().collect()
+}
+
+/// Those `words` are a choice where another one needs the frame: it is about a layer in that, or about
+/// what is set on a copy of it, and does not name the words that would go. `around` has the frames of
+/// each contested layer as they were before a pick was written into them.
+fn settle_words(nodes: &mut Collection, words: BTreeSet<String>, around: &HashMap<String, [Option<String>; 2]>, contested: &[Vec<String>], copies: &Copies, cx: &mut Ctx<'_>) {
+    if words.is_empty() {
+        return;
+    }
+    // The layers that are a choice, or in one, and what those copy. What an instance is there with is
+    // a choice about the text at its root as well.
+    let (mut kept, mut asked): (Vec<&str>, HashSet<&str>) = Default::default();
+    for conflict in &cx.conflicts {
+        let id = conflict.target_id.as_str();
+        match conflict.scope {
+            Scope::Node => {
+                let group = contested.iter().find(|group| conflict.path == "parentId" && group[0] == id);
+                kept.extend(group.into_iter().flatten().map(String::as_str).chain([id]));
+            }
+            Scope::Instance => {
+                let sides = || [&conflict.base, &conflict.main, &conflict.draft].into_iter().flatten().filter(|_| conflict.path.is_empty());
+                // Links that are up against each other are one choice, and can be more than one on a side.
+                let records = || sides().flat_map(|side| side.as_array().map_or(std::slice::from_ref(side), Vec::as_slice));
+                let roots = records().filter_map(|record| record["rootId"].as_str());
+                asked.extend(roots.clone());
+                kept.extend(roots);
+                let bindings = || copies.instances.get(id).into_iter().flatten();
+                let set = |live: &str| records().any(|record| record["overrides"].get(live).is_some());
+                kept.extend(bindings().filter(|(live, _)| set(live)).map(|(_, template)| template.as_str()));
+                let path = conflict.path.strip_prefix("overrides.");
+                kept.extend(bindings().filter(|(live, _)| path.is_some_and(|path| path.starts_with(live.as_str()))).map(|(live, _)| live.as_str()));
+            }
+            _ => {}
+        }
+    }
+    let around = |id: &str| match around.get(id) {
+        Some(frames) => frames.each_ref().map(Option::as_deref),
+        None => frames(nodes, false, id),
+    }.into_iter().flatten();
+    let mut seen = HashSet::new();
+    while let Some(id) = kept.pop() {
+        if seen.insert(id) {
+            kept.extend(around(id));
+            kept.extend(copies.templates(id).iter().map(String::as_str));
+        }
+    }
+    let choices: Vec<&String> = words.iter().filter(|id| seen.contains(id.as_str()) && !asked.contains(id.as_str())).collect();
+    for id in choices {
+        let [was, main, branch] = [&nodes.base, &nodes.main, &nodes.branch].map(|side| side.get(id).map(|node| part(node, false)));
+        let picked = if cx.conflict(Scope::Node, id, "", was, main, branch) == Side::Main { &nodes.main } else { &nodes.branch };
+        let picked = kind(picked, id).map(str::to_owned);
+        nodes.bring_back(id, |side, id| kind(side, id) == picked.as_deref());
+    }
+}
+
 /// The layers whose place is a choice between the two sides, grouped by choice.
 ///
 /// Layers that could end up inside each other are one choice: Main's places never form a loop and
@@ -982,10 +1065,11 @@ fn merge_sheets(sheets: &mut Collection, cx: &mut Ctx<'_>) {
 /// Deleting a frame deletes what is in it, so a conflict that keeps one piece takes the whole
 /// deletion back: the frames around the piece, the layers there that nobody touched, and the
 /// instance and component records that go with them. A piece with a conflict of its own follows
-/// its own pick, unless something kept needs it.
+/// its own pick, unless something kept needs it. Text is not taken back: a piece can be next to it.
 ///
 /// Each step here happens to a layer or a record once, so this ends: one that is back is not taken
-/// out again, and one that `drop_unmade` or `keep_nested` had its turn with is left as it is.
+/// out again, one that `drop_unmade` or `keep_nested` had its turn with is left as it is, and one that
+/// `leave_words` puts elsewhere only goes further out.
 fn keep_whole(nodes: &mut Collection, instances: &mut Collection, components: &mut Collection, sheets: &mut Collection, copies: &Copies, mut kept: Vec<(String, Side)>) {
     let mut contents: HashMap<String, Vec<String>> = HashMap::new();
     for id in nodes.base.keys().filter(|id| nodes.untouched(id) && copies.placed(id).is_none()) {
@@ -1003,20 +1087,25 @@ fn keep_whole(nodes: &mut Collection, instances: &mut Collection, components: &m
         let set = set.flat_map(|(live, _)| [Some(live), copies.instances[id].get(live)]).flatten().map(String::as_str);
         kept.extend(record["rootId"].as_str().into_iter().chain(set).map(|layer| (layer.to_owned(), side)));
     }
+    // What a kept copy is, is up to its template layer, so that has to be back by then.
+    keep_roots(nodes, instances, &mut queue);
+    let bound = Bound::of(instances, components);
     for (id, side) in kept {
         let made = kind(if side == Side::Main { &nodes.main } else { &nodes.branch }, &id).map(str::to_owned);
-        if kind(&nodes.merged, &id) != made.as_deref() {
+        let words = words_for(&nodes.merged, copies, &bound, &id).is_some();
+        if kind(&nodes.merged, &id) != made.as_deref() && (!words || made.as_deref() == Some("text")) {
             nodes.bring_back(&id, |side, id| kind(side, id) == made.as_deref());
         }
         queue.push(id);
     }
     let (mut seen, mut undone, mut returned) = (HashSet::new(), HashSet::new(), HashSet::new());
     loop {
+        let bound = Bound::of(instances, components);
         while let Some(id) = queue.pop() {
             if !seen.insert(id.clone()) {
                 continue;
             }
-            if let Some(frame) = parent(&nodes.merged, &id).map(str::to_owned) {
+            if let Some(frame) = parent(&nodes.merged, &id).map(str::to_owned) && words_for(&nodes.merged, copies, &bound, &frame).is_none() {
                 if !nodes.merged.contains_key(&frame) {
                     nodes.bring_back(&frame, holds);
                 }
@@ -1024,7 +1113,8 @@ fn keep_whole(nodes: &mut Collection, instances: &mut Collection, components: &m
             }
             for template in copies.templates(&id) {
                 let [made, of] = [&id, template].map(|id| kind(&nodes.merged, id).map(str::to_owned));
-                if made != of {
+                // What is text stays that. A copy that is not is no copy of it then.
+                if made != of && (of.as_deref() != Some("text") || nodes.shared(&id)) {
                     // A copy both sides have is what its template layer is.
                     let (follows, like) = if of.is_some() && nodes.shared(&id) { (&id, of) } else { (template, made) };
                     nodes.bring_back(follows, |side, id| kind(side, id) == like.as_deref());
@@ -1035,7 +1125,9 @@ fn keep_whole(nodes: &mut Collection, instances: &mut Collection, components: &m
                 queue.extend(contents.remove(&id).unwrap_or_default().into_iter().filter(|child| nodes.restore(child)));
             }
         }
-        keep_records(instances, "/rootId", nodes, &mut queue);
+        for id in keep_records(instances, "/rootId", nodes, &mut queue) {
+            instances.drop_edits(&id);
+        }
         let kept = |id: &str, record: &Value| instances.base.contains_key(id) || record["rootId"].as_str().is_some_and(|root| nodes.outlived(root));
         for id in kept_references(instances, "/componentId", kept) {
             components.restore(&id);
@@ -1051,7 +1143,7 @@ fn keep_whole(nodes: &mut Collection, instances: &mut Collection, components: &m
         keep_copies(nodes, instances, components, copies, &mut queue);
         if queue.is_empty() {
             drop_unmade(nodes, components, &mut undone, &mut queue);
-            keep_frames(nodes, &seen, &mut queue);
+            leave_words(nodes, copies, &Bound::of(instances, components), &mut seen, &mut queue);
         }
         if queue.is_empty() {
             return;
@@ -1077,29 +1169,75 @@ fn drop_unmade(nodes: &mut Collection, components: &Collection, undone: &mut Has
     }
 }
 
+/// What says whether a layer of the merged document can be a copy.
+struct Bound<'a> {
+    /// The roots of the instances it has.
+    rooted: HashSet<&'a str>,
+    slots: HashSet<&'a str>,
+}
+
+impl<'a> Bound<'a> {
+    fn of(instances: &'a Collection, components: &'a Collection) -> Bound<'a> {
+        Bound { rooted: instances.merged.values().filter_map(|record| record["rootId"].as_str()).collect(), slots: merged_slots(components) }
+    }
+
+    /// Whether `id` is something else than what it copies, and no layer of its own either.
+    fn unlike(&self, nodes: &Entries, id: &str, template: &str) -> bool {
+        let of = kind(nodes, template);
+        of != kind(nodes, id) && binds(nodes, &self.slots, template) && !(of == Some("text") && self.rooted.contains(id))
+    }
+}
+
+/// The text that is where the frame `id` was: under its id, or in its template and so in every copy.
+fn words_for<'a>(nodes: &Entries, copies: &'a Copies, merged: &Bound<'_>, id: &'a str) -> Option<&'a str> {
+    let text = |id: &str| kind(nodes, id) == Some("text");
+    let copied = copies.templates(id).iter().map(String::as_str).find(|template| text(template) && (!nodes.contains_key(id) || merged.unlike(nodes, id, template)));
+    copied.or(Some(id).filter(|id| text(id)))
+}
+
 /// What the layers in `kept` are in can be text by now, for another pick or for want of a component.
-/// Then it is a plain frame.
-fn keep_frames(nodes: &mut Collection, kept: &HashSet<String>, queue: &mut Vec<String>) {
-    let frames: BTreeSet<String> = kept.iter().filter_map(|id| parent(&nodes.merged, id)).filter(|frame| !holds(&nodes.merged, frame)).map(str::to_owned).collect();
-    for frame in frames {
-        if nodes.bring_back(&frame, holds) {
-            queue.push(frame);
+/// They go right after the words then, which nobody chose to lose, and are up for another look: that
+/// frame can be gone or be text as well.
+fn leave_words(nodes: &mut Collection, copies: &Copies, merged: &Bound<'_>, kept: &mut HashSet<String>, queue: &mut Vec<String>) {
+    let mut left: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for id in &*kept {
+        if let Some(frame) = parent(&nodes.merged, id).filter(|frame| words_for(&nodes.merged, copies, merged, frame).is_some()) {
+            left.entry(frame.to_owned()).or_default().push(id.clone());
+        }
+    }
+    let order = |node: &Value| node["order"].as_f64().unwrap_or_default();
+    for (frame, mut layers) in left {
+        // A copy of a frame that is text in the template is in no version of this instance.
+        let Some(was) = [&nodes.merged, &nodes.main, &nodes.branch, &nodes.base].into_iter().find_map(|side| side.get(&frame)) else { continue };
+        let (outer, at) = (was["parentId"].clone(), order(was));
+        let next = nodes.merged.values().filter(|node| node["parentId"] == outer).map(order).filter(|next| *next > at).min_by(f64::total_cmp);
+        let step = next.map_or(1.0, |next| (next - at) / (layers.len() + 1) as f64);
+        layers.sort_by(|a, b| order(&nodes.merged[a]).total_cmp(&order(&nodes.merged[b])).then(a.cmp(b)));
+        for (nth, id) in layers.into_iter().enumerate() {
+            if let Some(node) = nodes.merged.get_mut(&id) {
+                node["parentId"] = outer.clone();
+                node["order"] = (at + step * (nth + 1) as f64).into();
+            }
+            kept.remove(&id);
+            queue.push(id);
         }
     }
 }
 
-/// A record and the root it describes are there together or not at all.
-fn keep_records(records: &mut Collection, root: &str, nodes: &mut Collection, queue: &mut Vec<String>) {
+/// A record and the root it describes are there together or not at all. Returns the records that came
+/// back with their root.
+fn keep_records(records: &mut Collection, root: &str, nodes: &mut Collection, queue: &mut Vec<String>) -> Vec<String> {
+    let mut back = Vec::new();
     let roots: Vec<(String, String)> =
         records.base.iter().filter_map(|(id, record)| Some((id.clone(), record.pointer(root)?.as_str()?.to_owned()))).collect();
     for (id, root) in roots {
-        if nodes.outlived(&root) {
-            records.restore(&id);
-        }
+        let restored = nodes.outlived(&root) && records.restore(&id);
         if records.outlived(&id) && nodes.restore(&root) {
             queue.push(root);
         }
+        back.extend(restored.then_some(id));
     }
+    back
 }
 
 /// An instance has every instance its template has. Each is a record of its own, which goes when the
@@ -1126,7 +1264,7 @@ fn keep_nested(nodes: &Collection, instances: &mut Collection, components: &Coll
     let placeholders = (instances.merged.iter().filter(|(id, record)| edited(instances.base.get(*id), record)))
         .filter_map(|(_, record)| Some(copies.nesting(record["rootId"].as_str()?, &[&nodes.merged])))
         .flat_map(|nested| nested.windows(2).filter(|pair| there.contains_key(pair[1])).map(|pair| (&copies.nested[pair[0]].0, pair[0])).collect::<Vec<_>>())
-        .filter(|(template, live)| [&nodes.main, &nodes.branch].iter().any(|side| side.contains_key(*live) && kind(side, live) == kind(side, template)))
+        .filter(|(template, live)| kind(&nodes.merged, template) != Some("text") && [&nodes.main, &nodes.branch].iter().any(|side| side.contains_key(*live) && kind(side, live) == kind(side, template)))
         .filter(|(template, _)| binds(&nodes.merged, &slots, template))
         .filter_map(|(template, live)| Some((template.as_str(), gone(template, there.get(live)?.0)?)));
     let [copied, placeholders] = [copied.collect::<Vec<_>>(), placeholders.collect()].map(|back| back.into_iter().map(|(root, id)| (root.to_owned(), id)).collect::<Vec<_>>());
@@ -1134,12 +1272,8 @@ fn keep_nested(nodes: &Collection, instances: &mut Collection, components: &Coll
     for back in [placeholders, copied] {
         for (root, id) in back {
             if returned.insert(id.clone()) && instances.bring_back(id, |side, id| side.contains_key(id)) {
-                // Not with the edits a pick dropped.
-                let Collection { base, merged, disputed, .. } = instances;
-                if let Some(record) = merged.get_mut(id) && (base.contains_key(id) || disputed.contains(id)) {
-                    for own in ["overrides", "props"] {
-                        record[own] = base.get(id).and_then(|was| was.get(own)).cloned().unwrap_or_else(|| Map::new().into());
-                    }
+                if instances.base.contains_key(id) || instances.disputed.contains(id) {
+                    instances.drop_edits(id);
                 }
                 queue.push(root);
             }
@@ -1150,25 +1284,34 @@ fn keep_nested(nodes: &Collection, instances: &mut Collection, components: &Coll
     }
 }
 
+/// Whether the layer at the root of an instance is one of its component.
+fn rooted(nodes: &Entries, record: &Value) -> bool {
+    record["rootId"].as_str().and_then(|root| make(nodes, root)).is_some_and(|(_, made)| made == record["componentId"].as_str())
+}
+
 /// An instance is only where the layer at its root is one. If that is something else by now, a pick
-/// that keeps an instance there always was takes the layer back, and one a side put there goes.
-fn keep_made(nodes: &mut Collection, instances: &mut Collection, queue: &mut Vec<String>) {
-    let instance = |nodes: &Entries, root: &str, component: &str| make(nodes, root).is_some_and(|(_, made)| made == Some(component));
-    let of = |record: &Value| Some((record["rootId"].as_str()?.to_owned(), record["componentId"].as_str()?.to_owned()));
-    for (root, component) in instances.merged.iter().filter(|(id, _)| instances.base.contains_key(*id)).filter_map(|(_, record)| of(record)) {
-        if !nodes.merged.contains_key(&root) || instance(&nodes.merged, &root, &component) {
+/// that keeps an instance there always was takes the layer back.
+fn keep_roots(nodes: &mut Collection, instances: &Collection, queue: &mut Vec<String>) {
+    for (_, record) in instances.merged.iter().filter(|(id, _)| instances.base.contains_key(*id)) {
+        let Some(root) = record["rootId"].as_str().filter(|root| nodes.merged.contains_key(*root)) else { continue };
+        if rooted(&nodes.merged, record) {
             continue;
         }
         // One that neither side has any more is still an element at least.
-        if !nodes.bring_back(&root, |side, id| instance(side, id, &component)) && !holds(&nodes.merged, &root) {
-            nodes.bring_back(&root, holds);
+        if !nodes.bring_back(root, |side, _| rooted(side, record)) && !holds(&nodes.merged, root) {
+            nodes.bring_back(root, holds);
         }
-        if let Some(node) = nodes.merged.get_mut(&root) {
-            node[MADE] = component.into();
+        if let Some(node) = nodes.merged.get_mut(root) {
+            node[MADE] = record["componentId"].clone();
         }
-        queue.push(root);
+        queue.push(root.to_owned());
     }
-    instances.merged.retain(|_, record| of(record).is_none_or(|(root, component)| !nodes.merged.contains_key(&root) || instance(&nodes.merged, &root, &component)));
+}
+
+/// `keep_roots`, and an instance that a side put where something else is by now goes.
+fn keep_made(nodes: &mut Collection, instances: &mut Collection, queue: &mut Vec<String>) {
+    keep_roots(nodes, instances, queue);
+    instances.merged.retain(|_, record| record["rootId"].as_str().is_none_or(|root| !nodes.merged.contains_key(root)) || rooted(&nodes.merged, record));
 }
 
 fn merged_slots(components: &Collection) -> HashSet<&str> {
@@ -1206,8 +1349,12 @@ fn bind_copies(instances: &mut Collection, nodes: &Collection, copies: &Copies) 
     let Collection { base, main, branch, merged, .. } = instances;
     merged.retain(|_, record| record.get("rootId").and_then(Value::as_str).is_none_or(|root| nodes.merged.contains_key(root)));
     for (id, record) in merged {
+        // One a side detached is a layer of its own there, and where it took that out it stays one.
+        let root = record["rootId"].as_str().unwrap_or_default();
+        let inside = |live: &str| std::iter::successors(Some(live), |at| parent(&nodes.merged, at)).any(|at| at == root);
+        let own = |live: &str| copies.templates(live).is_empty() && !copies.rooted.contains_key(live) && !inside(live);
         let bindings: Entries = (copies.instances.get(id).into_iter().flatten())
-            .filter(|(live, template)| nodes.merged.contains_key(*live) && kind(&nodes.merged, live) == kind(&nodes.merged, template))
+            .filter(|(live, template)| nodes.merged.contains_key(*live) && kind(&nodes.merged, live) == kind(&nodes.merged, template) && !own(live))
             .map(|(live, template)| (live.clone(), template.as_str().into()))
             .collect();
         if let Some(overrides) = record["overrides"].as_object_mut() {
@@ -1230,9 +1377,9 @@ fn kept_references(records: &Collection, pointer: &str, kept: impl Fn(&str, &Val
     records.merged.iter().filter(|(id, record)| kept(id, record)).filter_map(|(_, record)| Some(record.pointer(pointer)?.as_str()?.to_owned())).collect()
 }
 
-/// What a side's new instance copied goes with it when that did not make it. What was put in there
-/// moves up to its root.
-fn drop_parts(nodes: &mut Entries, instances: &Collection, copies: &Copies) {
+/// What a side's new instance copied goes with it when that did not make it, but for what the other
+/// side has there as layers of its own. What was put in there moves up to its root.
+fn drop_parts(nodes: &mut Collection, instances: &Collection, copies: &Copies) {
     for (root, made) in &copies.rooted {
         for id in made.values().filter(|id| !instances.base.contains_key(*id) && !instances.merged.contains_key(*id)) {
             let side = if instances.main.contains_key(id) { &instances.main } else { &instances.branch };
@@ -1241,7 +1388,7 @@ fn drop_parts(nodes: &mut Entries, instances: &Collection, copies: &Copies) {
             let mut seen: HashSet<&str> = HashSet::from([id.as_str()]);
             while let Some(inst) = queue.pop() {
                 for part in copies.instances.get(inst).into_iter().flat_map(|bindings| bindings.keys()) {
-                    if part == root || !parts.insert(part.as_str()) {
+                    if part == root || nodes.shared(part) || !parts.insert(part.as_str()) {
                         continue;
                     }
                     for nested in copies.rooted.get(part).into_iter().flat_map(BTreeMap::values) {
@@ -1251,8 +1398,8 @@ fn drop_parts(nodes: &mut Entries, instances: &Collection, copies: &Copies) {
                     }
                 }
             }
-            nodes.retain(|id, _| !parts.contains(id.as_str()));
-            for node in nodes.values_mut().filter(|node| node["parentId"].as_str().is_some_and(|frame| parts.contains(frame))) {
+            nodes.merged.retain(|id, _| !parts.contains(id.as_str()));
+            for node in nodes.merged.values_mut().filter(|node| node["parentId"].as_str().is_some_and(|frame| parts.contains(frame))) {
                 node["parentId"] = root.as_str().into();
             }
         }
@@ -1264,7 +1411,9 @@ fn drop_parts(nodes: &mut Entries, instances: &Collection, copies: &Copies) {
 /// `validate_tree` refuses. Every other layer has its place by now, so walk the tree from the
 /// roots and keep what hangs off it. A copy also needs its template layer to be kept, and to be what
 /// it copies: text and an element under the same id are not the same layer.
-fn prune_orphans(nodes: &mut Entries, slots: &HashSet<&str>, copies: &Copies) {
+///
+/// An instance that is kept in the place of a copy of text is one of its own.
+fn prune_orphans(nodes: &mut Entries, copies: &Copies, merged: &Bound<'_>) {
     let mut children: HashMap<String, Vec<String>> = HashMap::new();
     let mut queue: Vec<String> = Vec::new();
     for id in nodes.keys() {
@@ -1280,7 +1429,7 @@ fn prune_orphans(nodes: &mut Entries, slots: &HashSet<&str>, copies: &Copies) {
             waiting.entry(template).or_default().push(id);
             continue;
         }
-        if copies.templates(&id).iter().any(|template| kind(nodes, template) != kind(nodes, &id) && binds(nodes, slots, template)) {
+        if copies.templates(&id).iter().any(|template| merged.unlike(nodes, &id, template)) {
             continue;
         }
         queue.extend(waiting.remove(id.as_str()).unwrap_or_default());
@@ -1369,14 +1518,17 @@ pub fn merge(base: &Document, main: &Document, branch: &Document, resolutions: &
         ["nodes", "stylesheets", "components", "instances"].map(|key| Collection::new(key, &b, &l, &r));
     let contested = contested_places(&nodes, &copies);
     let kept = settle_instances(&mut instances, &mut components, &nodes, &contested, &copies, &mut cx);
+    let words = words_over_frames(&nodes, &copies);
+    let around = contested.iter().flatten().map(|id| (id.clone(), frames(&nodes, true, id).map(|frame| frame.map(str::to_owned)))).collect();
     settle_places(&mut nodes, &contested, &mut cx);
     nodes.merge(Scope::Node, &mut cx);
     merge_sheets(&mut sheets, &mut cx);
     components.merge(Scope::Component, &mut cx);
     instances.merge(Scope::Instance, &mut cx);
+    settle_words(&mut nodes, words, &around, &contested, &copies, &mut cx);
     keep_whole(&mut nodes, &mut instances, &mut components, &mut sheets, &copies, kept);
-    drop_parts(&mut nodes.merged, &instances, &copies);
-    prune_orphans(&mut nodes.merged, &merged_slots(&components), &copies);
+    drop_parts(&mut nodes, &instances, &copies);
+    prune_orphans(&mut nodes.merged, &copies, &Bound::of(&instances, &components));
     bind_copies(&mut instances, &nodes, &copies);
     let name = merge_value(Some(&b["name"]), Some(&l["name"]), Some(&r["name"]), Scope::Document, main.id.as_str(), "name", &mut cx).unwrap_or(l["name"].clone());
 

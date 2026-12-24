@@ -1,6 +1,25 @@
 use super::*;
 use crate::ops::NodePatch;
 
+thread_local! {
+    static IDS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes the ids `new_id` gives on this thread follow from `seed`, so that a random case which fails
+/// is the same one when it runs again.
+fn seed_ids(seed: u64) {
+    IDS.set(Some(seed));
+}
+
+/// The next of those, in no order, as those with a time in them.
+pub(crate) fn seeded() -> Option<u64> {
+    let next = IDS.get()?.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    IDS.set(Some(next));
+    let mixed = (next ^ next >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let mixed = (mixed ^ mixed >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+    Some(mixed ^ mixed >> 31)
+}
+
 #[test]
 fn operation_progress_counts_successes_without_exposing_partial_failures() {
     let doc = sample();
@@ -2296,9 +2315,14 @@ mod merges {
         ])
     }
 
-    /// `validate_tree` cannot see a loop, so also walk every layer up from the roots.
+    /// `validate_tree` cannot see a loop, so also walk every layer up from the roots. And project files
+    /// refuse a design with a layer that is on no canvas and in no template, or a record of nothing.
     fn assert_sound(doc: &Document) {
         doc.validate_tree().expect("valid tree");
+        let roots: BTreeSet<&String> = doc.roots.iter().chain(doc.components.values().flat_map(|c| &c.template_root_ids)).collect();
+        let tops: BTreeSet<&String> = doc.nodes.iter().filter(|(_, node)| node.parent_id().is_none()).map(|(id, _)| id).collect();
+        assert_eq!(roots, tops, "{}", doc.to_json());
+        assert!(doc.instances.iter().all(|(id, inst)| *id == inst.id && doc.components.contains_key(&inst.component_id) && doc.nodes.contains_key(&inst.root_id)), "{}", doc.to_json());
         let reopened = Document::parse(&doc.to_json()).expect("the merged document reopens");
         let index = reopened.index();
         let reached: usize = index.roots.iter().map(|root| 1 + reopened.descendants(&index, root).len()).sum();
@@ -3522,7 +3546,8 @@ mod merges {
                     let shown = doc.nodes.contains_key("three-badge").then(|| ink(doc, "three-badge")).flatten();
                     assert_eq!(shown.as_deref(), kept.then_some("red"), "{picks:?}: {}", doc.node_html("three"));
                 });
-                assert_eq!(review.unresolved, [format!("instance:{nested}:$")]);
+                let text = removed.nodes.get("badge").is_some_and(|badge| badge.as_element().is_none());
+                assert_eq!(review.unresolved, [format!("instance:{nested}:$")].into_iter().chain(text.then(|| "node:badge:$".to_owned())).collect::<Vec<_>>());
             }
         }
     }
@@ -3761,10 +3786,17 @@ mod merges {
                     let doc = &merged.document;
                     assert_instances_mirror(doc);
                     let kept = picks[&format!("instance:{nested}:$")] == theirs;
-                    assert_eq!(doc.node_html("one").contains("Mine"), kept, "{what}: {picks:?} {}", doc.node_html("one"));
-                    assert!(kept || doc.node_html("two").contains(what), "{what}: {picks:?} {}", doc.node_html("two"));
+                    assert_eq!(doc.node_html("home").contains("Mine"), kept, "{what}: {picks:?} {}", doc.node_html("home"));
+                    // The words are a choice of their own, and can be there next to the edits. The names
+                    // of the badges have the word in them too, before a quote.
+                    let put = ["one", "two"].map(|root| doc.node_html(root).contains(if what == "badge" { "badge<" } else { what }));
+                    match picks.get("node:badge:$") {
+                        Some(side) => assert_eq!(put, [*side != theirs; 2], "{what}: {picks:?} {}", doc.node_html("home")),
+                        None => assert!(kept || put == [true; 2], "{what}: {picks:?} {}", doc.node_html("home")),
+                    }
                 });
-                assert_eq!(review.unresolved, [format!("instance:{nested}:$")], "{what}");
+                let asked = [format!("instance:{nested}:$")].into_iter().chain((what == "badge").then(|| "node:badge:$".to_owned()));
+                assert_eq!(review.unresolved, asked.collect::<Vec<_>>(), "{what}");
             }
         }
     }
@@ -4095,9 +4127,13 @@ mod merges {
             let review = every_mix(&base, main, branch, |merged, picks| {
                 let doc = &merged.document;
                 assert_instances_mirror(doc);
-                assert_eq!((parent(doc, "b").as_deref(), doc.element("b").is_some()), (Some("a"), picks.values().all(|side| *side == theirs)));
+                let [set, frame] = ["instance:one-use:overrides.one-note", "node:b:$"].map(|id| picks[id] == theirs);
+                assert_eq!((parent(doc, "b").as_deref(), doc.element("b").is_some()), (Some("a"), frame));
+                // Next to the words, the note is in `a` as well.
+                assert_eq!(doc.nodes.get("note").map(|note| note.parent_id()), if frame { Some(Some("b")) } else { set.then_some(Some("a")) });
+                assert_eq!(doc.node_html("one").contains("Mine"), set, "{picks:?}: {}", doc.node_html("one"));
             });
-            assert_eq!(review.unresolved, ["instance:one-use:overrides.one-note"]);
+            assert_eq!(review.unresolved, ["instance:one-use:overrides.one-note", "node:b:$"]);
         }
     }
 
@@ -4146,6 +4182,110 @@ mod merges {
                 assert_eq!(doc.node_html("home").contains("Mine"), picks[&format!("instance:{nested}:$")] == theirs, "{picks:?}: {}", doc.node_html("home"));
             });
             assert_eq!(review.unresolved.len(), 3, "{:?}", review.unresolved);
+        }
+    }
+
+    /// `doc` with text where layer `id` is, under its id.
+    fn worded(doc: &Document, id: &str) -> Document {
+        let node = &doc.nodes[id];
+        edit(doc, vec![delete(id), insert(words(id, node.parent_id().expect("frame"), node.order()))])
+    }
+
+    #[test]
+    fn text_where_a_frame_was_is_a_choice_when_a_layer_is_kept_in_it() {
+        let base = board();
+        let text = worded(&base, "card");
+        for (ops, kept) in [
+            (vec![to("spare", Some("card"))], "node:spare:parentId"), (vec![retext("label")], "node:label:$"),
+            (vec![insert(layer("group", Some("card"), 5.0)), to("spare", Some("group"))], "node:spare:parentId"),
+        ] {
+            let layer = kept.split(':').nth(1).expect("layer");
+            let filled = edit(&base, ops);
+            for (main, branch, filler) in [(&filled, &text, Side::Main), (&text, &filled, Side::Branch)] {
+                let review = every_mix(&base, main, branch, |merged, picks| {
+                    let doc = &merged.document;
+                    assert_sound(doc);
+                    let [frame, held] = ["node:card:$", kept].map(|id| picks[id] == filler);
+                    match (frame, held) {
+                        (true, true) => assert_eq!(doc.nodes, filled.nodes),
+                        (false, false) => assert_eq!(doc.nodes, text.nodes),
+                        // The frame comes back with what nobody touched in it.
+                        (true, false) => assert!(doc.nodes["card"] == base.nodes["card"] && (layer == "label" || doc.nodes["label"] == base.nodes["label"])),
+                        // Next to the words, which hold nothing.
+                        (false, true) => {
+                            assert_eq!((&doc.nodes["card"], doc.nodes["card"].as_element()), (&text.nodes["card"], None));
+                            let outer = parent(doc, layer).filter(|frame| frame == "group").unwrap_or(layer.to_owned());
+                            assert_eq!(parent(doc, &outer).as_deref(), Some("home"), "{}", doc.to_json());
+                        }
+                    }
+                });
+                assert_eq!(review.unresolved.iter().map(String::as_str).collect::<BTreeSet<_>>(), ["node:card:$", kept].into());
+            }
+        }
+        // A new layer still follows the frame out, and one that was taken out of it needs no frame.
+        for (ops, asked) in [(vec![insert(layer("new", Some("card"), 5.0))], None), (vec![to("card", Some("spare"))], None), (vec![to("label", Some("spare"))], Some("node:label:$"))] {
+            let (_, other) = both_ways(&base, &text, &edit(&base, ops));
+            assert_eq!(other.conflicts.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), Vec::from_iter(asked));
+            assert!(other.document.nodes["card"].as_element().is_none());
+        }
+    }
+
+    #[test]
+    fn text_where_a_template_frame_was_outlives_a_badge_that_is_not_in_it() {
+        let base = board_with_badges();
+        let (one, _) = badge_in_one(&base);
+        // Main has text where frame `a` was, and an edit to the badge. The branch has a slot there and
+        // the badge in it, but no longer in the template.
+        let text = inks(&worded(&base, "a"), "badge", "red");
+        let slotted = edit(&base, vec![to("badge", Some("a")), slots("p", &["tray", "a"])]);
+        let slotted = edit(&slotted, vec![Operation::InstanceDelete { id: "nested".into() }]);
+        assert_eq!(parent(&slotted, &one).as_deref(), Some("one-a"));
+        for (main, branch, words) in [(&text, &slotted, Side::Main), (&slotted, &text, Side::Branch)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                let is_text = doc.nodes["a"].as_element().is_none();
+                assert_eq!(is_text, picks["node:a:$"] == words, "{picks:?}: {}", doc.to_json());
+                let held = picks[&format!("node:{one}:parentId")] != words && !doc.nodes.contains_key("badge");
+                assert_eq!(doc.nodes[&one].parent_id() == Some("one-a"), !is_text && held, "{picks:?}: {}", doc.to_json());
+            });
+            assert!(review.unresolved.contains(&"node:a:$".to_owned()), "{:?}", review.unresolved);
+        }
+    }
+
+    #[test]
+    fn what_a_side_let_a_badge_hold_is_there_when_the_badge_is_a_plain_layer() {
+        let base = board_with_badges();
+        let (one, _) = badge_in_one(&base);
+        // One side makes what is in a badge its own, and the other the badge a plain layer in a slot.
+        let own = edit(&base, vec![slots("q", &["q-t"]), to("badge", Some("t")), panel("new", "bin", 9.0)]);
+        let plain = plain_badge(&edit(&base, vec![to("badge", Some("a")), slots("p", &["tray", "a"])]), "a");
+        for (main, branch) in [(&own, &plain), (&plain, &own)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                for word in [format!("{one}-word"), "new-badge-word".to_owned()] {
+                    assert!(doc.nodes.contains_key(&word), "`{word}`: {picks:?}: {}", doc.to_json());
+                }
+            });
+            assert!(review.unresolved.contains(&"node:badge:parentId".to_owned()), "{:?}", review.unresolved);
+        }
+    }
+
+    #[test]
+    fn a_layer_a_side_took_out_of_an_instance_keeps_its_words_when_that_comes_back() {
+        let base = board_with_badges();
+        let word = format!("{}-word", base.bound_clone("two-use", "badge").expect("copy"));
+        let taken = edit(&base, vec![slots("q", &["q-t"]), retext(&word), to(&word, Some("bin")), Operation::InstanceDelete { id: "two-use".into() }]);
+        let kept = edit(&detach(&base, "two-use"), vec![paint("two", "red")]);
+        for (main, branch, keeper) in [(&taken, &kept, Side::Branch), (&kept, &taken, Side::Main)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                assert_eq!(doc.nodes[&word], taken.nodes[&word], "{picks:?}: {}", doc.to_json());
+                assert_eq!(doc.nodes.contains_key("two"), picks.get("node:two:$") == Some(&keeper), "{picks:?}");
+            });
+            assert_eq!(review.unresolved, ["node:two:$"]);
         }
     }
 
@@ -4535,17 +4675,20 @@ mod merges {
     /// in them, every mix of picks leaves each instance an exact copy of its template.
     #[test]
     fn no_mix_of_component_edits_and_picks_breaks_an_instance() {
-        mix_component_edits(600, false);
+        mix_component_edits(0x9E37_79B9_7F4A_7C15, 600, "");
     }
 
     /// And the same while Main links layers and instances to components, some of them ones the
     /// branch has never seen.
     #[test]
     fn no_link_on_main_breaks_a_mix_of_component_edits_and_picks() {
-        mix_component_edits(400, true);
+        mix_component_edits(0x9E37_79B9_7F4A_7C15, 400, "m");
     }
 
-    fn mix_component_edits(cases: usize, links: bool) {
+    /// `linkers` has the prefix of each side that links: Main's is `m`, the branch's `n`.
+    fn mix_component_edits(seed: u64, cases: usize, linkers: &str) {
+        let links = !linkers.is_empty();
+        seed_ids(seed);
         let component = |id: &str, name: &str, root: &str| Component { id: id.into(), name: name.into(), template_root_ids: vec![root.into()], stylesheet_id: None, description: None, props: Vec::new(), program: None };
         let base = edit(&board_with_panels(), vec![
             Operation::ComponentDefine { component: component("r", "Mark", "r-t"), template: vec![layer("r-t", None, 1.0), words("sign", "r-t", 1.0)], stylesheet: None },
@@ -4571,23 +4714,25 @@ mod merges {
         };
         let base = if links {
             edit(&base, [badge("q2"), vec![
-                spot("s"), insert(layer("cs", Some("home"), 8.0)), insert(layer("cs-d", Some("cs"), 1.0)),
+                spot("s"), insert(layer("wrap", Some("home"), 8.0)), insert(layer("cs", Some("wrap"), 1.0)), insert(layer("cs-d", Some("cs"), 1.0)),
+                // As `wrap` is, so that one side can link that and the other what is in it.
+                Operation::ComponentDefine { component: component("w", "Wrap", "w-t"), template: vec![layer("w-t", None, 1.0), layer("w-s", Some("w-t"), 1.0), layer("w-d", Some("w-s"), 1.0)], stylesheet: None },
                 // Nothing in a component with a slot can be linked, and the panel has one.
                 Operation::ComponentDefine { component: component("k", "Kit", "k-t"), template: vec![layer("k-t", None, 1.0), layer("sp", Some("k-t"), 1.0), layer("sp-d", Some("sp"), 1.0)], stylesheet: None },
                 kit("kit", "card"), kit("tool", "spare"),
                 Operation::InstanceCreate { id: Some("lone".into()), root_id: Some("lonely".into()), component_id: "q".into(), parent_id: Some("spare".into()), order: 1.0, props: Default::default(), slots: Default::default() },
             ]].concat())
         } else { base };
-        // Links some of the two pairs of plain layers and the lone badge.
+        // Links some of the two pairs of plain layers, what is around one of them, and the lone badge.
         let mut nested = 0;
-        let mut link = |doc: &mut Document, some: usize, new: bool| {
-            if new {
-                *doc = edit(doc, [badge("q9"), vec![spot("s9")]].concat());
+        let mut link = |doc: &mut Document, some: usize, new: Option<[&'static str; 2]>| {
+            if let Some([new_spot, new_badge]) = new {
+                *doc = edit(doc, [badge(new_badge), vec![spot(new_spot)]].concat());
             }
-            let (to_spot, to_badge) = if new { ("s9", "q9") } else { ("s", "q2") };
+            let [to_spot, to_badge] = new.unwrap_or(["s", "q2"]);
             let mut made = false;
-            for (bit, root) in [(1, "sp"), (2, "cs"), (4, "lone")] {
-                let plan = if root == "lone" { doc.plan_relink(root, &[to_badge.into()]) } else { crate::relink::LayerIndex::new(doc).plan(doc, root, to_spot) };
+            for (bit, root, to) in [(1, "sp", to_spot), (8, "wrap", "w"), (2, "cs", to_spot), (4, "lone", to_badge)] {
+                let plan = if root == "lone" { doc.plan_relink(root, &[to.into()]) } else { crate::relink::LayerIndex::new(doc).plan(doc, root, to) };
                 if some & bit != 0 && let Ok(op) = plan && let Ok(done) = doc.apply(&Transaction::new("Link", vec![op])) {
                     (*doc, made) = (done.document, true);
                     nested += usize::from(root == "sp");
@@ -4602,7 +4747,7 @@ mod merges {
             }).collect();
             doc.apply(&Transaction::new("Use", uses)).is_ok_and(|used| check_instances(&used.document).is_ok())
         };
-        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut state = seed;
         let mut below = |n: usize| {
             state ^= state << 13;
             state ^= state >> 7;
@@ -4629,10 +4774,13 @@ mod merges {
             let mut side = |prefix: &str, first: Edits| {
                 let frame = ["a", "b", "t"][below(3)];
                 let (mut doc, mut edits) = (base.clone(), first.len() + 1 + below(4));
-                let links_at = if links && prefix == "m" { below(4) } else { usize::MAX };
+                let links_at = if linkers.contains(prefix) { below(4) } else { usize::MAX };
                 for step in 0..24 {
                     if step == links_at {
-                        linked += usize::from(link(&mut doc, 1 + below(7), below(2) == 0));
+                        // Two sides can have the same new component, as after a cherry-pick, or each its own.
+                        let some = 1 + below(15);
+                        let new = (below(2) == 0).then(|| if prefix == "n" && below(2) == 0 { ["s8", "q8"] } else { ["s9", "q9"] });
+                        linked += usize::from(link(&mut doc, some, new));
                     }
                     let mut known: Vec<String> = doc.nodes.keys().cloned().collect();
                     if edits == 0 || known.is_empty() { break; }
@@ -4757,13 +4905,15 @@ mod merges {
                     let versions = [&base, &main, &branch, doc];
                     for inst in versions.iter().flat_map(|doc| doc.instances.values()) {
                         let Some(template) = inst.bindings.get(id).filter(|_| inst.root_id != id) else { continue };
-                        let twins = versions.iter().filter_map(|doc| doc.instances.get(&inst.id).or_else(|| {
+                        // So is an instance by its root and component: each side can have linked the same layers.
+                        let alike = |doc: &'_ Document| doc.instance_rooted_at(&inst.root_id).filter(|twin| twin.component_id == inst.component_id).map(|twin| twin.id.clone());
+                        let twins = versions.iter().filter_map(|doc| doc.instances.get(&inst.id).or_else(|| doc.instances.get(&alike(doc)?)).or_else(|| {
                             let (outer, copied) = versions.iter().find_map(|doc| holder(doc, &inst.root_id).map(|outer| (outer.id.clone(), outer.bindings[&inst.root_id].clone())))?;
                             let root = doc.instances.get(&outer)?.bindings.iter().find(|(_, template)| **template == copied)?.0;
                             doc.instance_rooted_at(root)
                         }));
                         // The badges have the same layers but for their ids.
-                        let part = |of: &str| match of.split_once('-') { Some(("q" | "q2" | "q9", part)) => format!("q-{part}"), _ if ["word", "dot"].contains(&of) => format!("q-{of}"), _ => of.to_owned() };
+                        let part = |of: &str| match of.split_once('-') { Some(("q" | "q2" | "q8" | "q9", part)) => format!("q-{part}"), _ if ["word", "dot"].contains(&of) => format!("q-{of}"), _ => of.to_owned() };
                         names.extend(twins.flat_map(|inst| inst.bindings.iter().filter(|(_, of)| part(of) == part(template)).map(|(live, _)| live.clone())));
                     }
                     names
@@ -4795,8 +4945,24 @@ mod merges {
                 check_instances(&rest).unwrap_or_else(|e| panic!("{e}: {}", context()));
 
                 let bound = [&base, &main, &branch].map(Document::bound_index);
+                // Whether what is around it in an instance is a plain layer after the merge, which has no other contents.
+                let plain = |id: &str| [&main, &branch].iter().filter_map(|side| side.instance_rooted_at(side.nodes[id].parent_id()?)).any(|nested|
+                    doc.nodes.contains_key(&nested.root_id) && doc.instance_rooted_at(&nested.root_id).is_none());
                 for id in main.nodes.keys().filter(|id| branch.nodes.contains_key(id)) {
-                    assert!(doc.nodes.contains_key(id) || bound.iter().any(|bound| bound.contains_key(id)), "`{id}` is on both sides and was lost: {}", context());
+                    let own = !bound[1].contains_key(id) || !bound[2].contains_key(id);
+                    let there = || named(id).iter().any(|id| doc.nodes.contains_key(id));
+                    assert!(there() || bound.iter().any(|bound| bound.contains_key(id)) && !(own && plain(id)), "`{id}` is on both sides and was lost: {}", context());
+                }
+                // Text where a frame was is there if it was picked, and else it was a choice, which names it.
+                for (side, other, keeper) in [(&main, &branch, Side::Main), (&branch, &main, Side::Branch)] {
+                    for node in side.nodes.values().filter(|node| node.as_element().is_none() && !bound.iter().any(|bound| bound.contains_key(node.id()))) {
+                        let id = node.id();
+                        if base.element(id).is_none() || other.element(id).is_none() || doc.nodes.get(id).is_some_and(|now| now.as_element().is_none()) { continue; }
+                        let root = |value: &Option<serde_json::Value>| value.as_ref().is_some_and(|value| value["rootId"] == id);
+                        let instead = merged.conflicts.iter().any(|c| c.scope == Scope::Instance && c.path.is_empty() && [&c.base, &c.main, &c.draft].into_iter().any(root));
+                        let pick = picks.get(&format!("node:{id}:$"));
+                        assert!(instead || pick.is_some_and(|pick| *pick != keeper), "the text `{id}` was lost: {}", context());
+                    }
                 }
                 let mark = |node: &Node| match node {
                     Node::Text(t) => Some(t.text.clone()),
@@ -4845,9 +5011,11 @@ mod merges {
                     };
                     for inst in side.instances.values() {
                         // The instance on the canvas this one is nested in, and what each layer on the way copies.
-                        let (mut outer, mut copied) = (inst.clone(), Vec::new());
+                        let (mut outer, mut copied, mut relinked) = (inst.clone(), Vec::new(), false);
                         while let Some(next) = holder(side, &outer.root_id) {
                             copied.push(next.bindings[&outer.root_id].clone());
+                            // It is not in the component that the other side linked that to.
+                            relinked |= picks.get(&format!("instance:{}:componentId", next.id)).is_some_and(|pick| *pick != keeper);
                             outer = next;
                         }
                         for (live, value) in &inst.overrides {
@@ -4859,7 +5027,12 @@ mod merges {
                             let kept = shows(live, &text);
                             // A template layer is text or an element, whatever is picked in two instances.
                             let other_kind = std::iter::once(&inst.bindings[live]).chain(&copied)
-                                .any(|template| doc.nodes.get(template).zip(side.nodes.get(template)).is_some_and(|(now, was)| now.as_element().is_some() != was.as_element().is_some()));
+                                .any(|template| doc.nodes.get(template).zip(side.nodes.get(template)).is_some_and(|(now, was)| now.as_element().is_some() != was.as_element().is_some()))
+                                // Nor in the component that the instance was linked to.
+                                || doc.instances.get(&inst.id).filter(|now| now.component_id != inst.component_id).is_some_and(|now| {
+                                    let part = now.bindings.iter().find(|(own, _)| named(live).contains(own));
+                                    part.is_some_and(|(own, _)| doc.nodes[own].as_element().is_some() != side.nodes[live].as_element().is_some())
+                                });
                             // The merge can use the other side's name for an instance too.
                             let roots = named(&inst.root_id);
                             let mut about: Vec<&str> = [&base, &main, &branch].iter().flat_map(|doc| doc.instances.values())
@@ -4868,11 +5041,11 @@ mod merges {
                             let around: Vec<String> = std::iter::successors(Some(live.as_str()), |at| parent_of(side, at)).map(|at| format!("-{at}")).collect();
                             about.extend(merged.conflicts.iter().filter(|c| links && c.scope == Scope::Instance && around.iter().any(|at| c.target_id.ends_with(at))).map(|c| c.target_id.as_str()));
                             let choice: Vec<String> = about.iter().flat_map(|id| [format!("instance:{id}:$"), format!("instance:{id}:overrides.{live}")]).collect();
-                            // Main's link gives the copy a record of its own, which can be a choice too, and what is set on it.
-                            let own = |target: &str| around.iter().any(|at| target.ends_with(at)) || main.instances.get(target).is_some_and(|own| own.id != inst.id && own.bindings.contains_key(live));
+                            // A link gives the copy a record of its own, which can be a choice too, and what is set on it.
+                            let own = |target: &str| around.iter().any(|at| target.ends_with(at)) || [&main, &branch].iter().filter_map(|doc| doc.instances.get(target)).any(|own| own.id != inst.id && own.bindings.contains_key(live));
                             let other_pick = links && merged.conflicts.iter().filter(|c| c.scope == Scope::Instance && picks.get(&c.id) != Some(&keeper))
                                 .any(|c| c.path.starts_with(&format!("overrides.{live}")) || c.path.is_empty() && own(&c.target_id));
-                            assert!(kept || other_pick || !choice.iter().any(|id| picks.get(id) == Some(&keeper)) || moved(live) || swapped(live) || other_kind, "the override on `{live}` was picked and lost: {}", context());
+                            assert!(kept || other_pick || !choice.iter().any(|id| picks.get(id) == Some(&keeper)) || moved(live) || swapped(live) || other_kind || relinked, "the override on `{live}` was picked and lost: {}", context());
                             copied.push(inst.bindings[live].clone());
                             let added = |id: &str| !base.nodes.contains_key(id) && !other.nodes.contains_key(id);
                             let gone = (added(&outer.root_id) && follows_out(&outer.root_id))
@@ -4898,8 +5071,8 @@ mod merges {
                         })).map(|inst| inst.id.clone()));
                         held.extend(base.instance_rooted_at(node.id()).map(|inst| inst.id.clone()));
                         if links {
-                            held.extend(main.instances.values().filter(|inst| inst.bindings.contains_key(node.id())).map(|inst| inst.id.clone()));
-                            // Main's link gave the copy here a record, named after it where Main has none.
+                            held.extend([&main, &branch].iter().flat_map(|doc| doc.instances.values()).filter(|inst| inst.bindings.contains_key(node.id())).map(|inst| inst.id.clone()));
+                            // The other side's link gave the copy here a record, named after it where that has none.
                             held.extend(merged.conflicts.iter().filter(|c| c.scope == Scope::Instance && c.target_id.ends_with(&format!("-{}", node.id()))).map(|c| c.target_id.clone()));
                         }
                         let mut at = node.id().to_owned();
@@ -5129,6 +5302,21 @@ mod merges {
             assert_instances_mirror(&merged.document);
             assert_eq!((ink(&merged.document, "cs-d").as_deref(), parent(&merged.document, "cs-d").as_deref()), (Some("red"), Some("bin")));
         });
+    }
+
+    #[test]
+    fn an_instance_one_side_moved_and_the_other_deleted_is_a_choice() {
+        let base = board_with_badges();
+        let moved = edit(&base, vec![to("two", Some("bin"))]);
+        let deleted = edit(&base, vec![Operation::InstanceDelete { id: "two-use".into() }]);
+        for (main, branch, mover) in [(&moved, &deleted, Side::Main), (&deleted, &moved, Side::Branch)] {
+            let review = every_mix(&base, main, branch, |merged, picks| {
+                assert_instances_mirror(&merged.document);
+                let side = if picks["node:two:$"] == mover { &moved } else { &deleted };
+                assert_eq!((&merged.document.nodes, &merged.document.instances), (&side.nodes, &side.instances));
+            });
+            assert_eq!(review.unresolved, ["node:two:$"]);
+        }
     }
 
     #[test]

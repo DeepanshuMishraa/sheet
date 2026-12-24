@@ -903,8 +903,9 @@ impl Document {
                     gone.extend(self.descendants(&index, live));
                     continue;
                 }
-                // What a side took apart is the instance's own.
-                let apart = |part: &str| versions.iter().zip(&was).skip(1).any(|(doc, was)| doc.nodes.contains_key(part) && !was.contains_key(live.as_str()));
+                // What a side took apart is the instance's own, and so is what it had in a slot there.
+                let apart = |part: &str| versions.iter().zip(&was).skip(1)
+                    .any(|(doc, was)| doc.nodes.contains_key(part) && was.get(live.as_str()).is_none_or(|nested| !nested.bindings.contains_key(part)));
                 records.extend(own.map(|own| own.id.clone()));
                 remade.extend(made.map(|made| (live.clone(), made.clone())));
                 for part in was.iter().filter_map(|was| was.get(live.as_str())).flat_map(|nested| nested.bindings.keys()) {
