@@ -785,7 +785,12 @@ impl Document {
         }
         let back_again = was.component_id == component;
         let looks = own.overrides.iter().filter(|(live, _)| bindings.contains_key(*live)).filter_map(|(live, look)| {
-            let look = if back_again && let Some(node) = base.nodes.get(live) { unlinked(look, was.overrides.get(live), node)? } else { look.clone() };
+            let look = if back_again && let Some(node) = base.nodes.get(live) {
+                let target = own.bindings.get(live).and_then(|model| self.nodes.get(model));
+                unlinked(look, was.overrides.get(live), node, target, *live == own.root_id)?
+            } else {
+                look.clone()
+            };
             Some((live.clone(), look))
         });
         let back = was.overrides.iter().filter(|(live, _)| bindings.contains_key(*live) && !own.bindings.contains_key(*live));
@@ -821,13 +826,20 @@ fn look_from(kept: Option<&Override>, was: &Node, node: &Node) -> Option<Option<
 
 /// What was set on a copy that looked like `was`, with `kept` on it, but for what linking the instance
 /// to another component set down to keep that look.
-fn unlinked(look: &Override, kept: Option<&Override>, was: &Node) -> Option<Override> {
+fn unlinked(look: &Override, kept: Option<&Override>, was: &Node, target: Option<&Node>, root: bool) -> Option<Override> {
     let (Override::Attributes { attributes, properties }, Node::Element(was)) = (look, was) else { return Some(look.clone()) };
     let own = |key: &String| match kept {
         Some(Override::Attributes { properties, .. } | Override::CustomProperties { properties }) => properties.contains_key(key),
         _ => false,
     };
-    let properties: BTreeMap<_, _> = properties.iter().filter(|(key, value)| own(key) || was.styles.get(key.as_str()) != value.as_ref())
+    let target_styles = target.and_then(|node| match node { Node::Element(el) => Some(&el.styles), _ => None });
+    // `relink_instance` only journals `color` (and root `flex-shrink`) when source and destination differed.
+    let journaled = |key: &String, value: &Option<String>| {
+        (key == "color" || (root && key == "flex-shrink"))
+            && was.styles.get(key.as_str()) == value.as_ref()
+            && target_styles.is_none_or(|styles| styles.get(key.as_str()) != value.as_ref())
+    };
+    let properties: BTreeMap<_, _> = properties.iter().filter(|(key, value)| own(key) || !journaled(key, value))
         .map(|(key, value)| (key.clone(), value.clone())).collect();
     (kept.is_some() || !attributes.is_empty() || !properties.is_empty()).then(|| Override::Attributes { attributes: attributes.clone(), properties })
 }

@@ -5713,6 +5713,31 @@ mod merges {
                 assert_eq!(listed(&review), ["component:q2:$"]);
             }
         }
+        // An authored Override::Attributes value that happens to match base (not a relink journal
+        // property) must survive when the other side deletes the relink target and edits the old component.
+        let inked = edit(&base, vec![paint("q-t", "red"), paint("q2-t", "red")]);
+        let linked = edit(&relink(&inked, "q2"), vec![
+            paint("q2-t", "green"),
+            Operation::InstanceSetOverride {
+                instance_id: "lone".into(),
+                id: "lonely".into(),
+                value: Override::Attributes {
+                    attributes: Default::default(),
+                    properties: [("--ink".to_owned(), Some("red".to_owned()))].into(),
+                },
+            },
+        ]);
+        assert!(matches!(linked.instances["lone"].overrides.get("lonely"), Some(Override::Attributes { .. })));
+        let deleted = edit(&throw_away(&inked, "q2"), vec![paint("q-t", "blue")]);
+        for (main, branch, mine) in [(&linked, &deleted, Side::Main), (&deleted, &linked, Side::Branch)] {
+            let review = every_mix(&inked, main, branch, |merged, picks| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                assert_eq!(ink(doc, "lonely").as_deref(), Some("red"), "authored override must survive {picks:?}");
+                assert_eq!(of(doc, "lone").as_str(), if picks["component:q2:$"] == mine { "q2" } else { "q" });
+            });
+            assert_eq!(listed(&review).into_iter().collect::<BTreeSet<_>>(), BTreeSet::from(["component:q2:$", "node:q2-t:$"]));
+        }
         // Each side threw away the component that the other one has the instance of.
         let linked = throw_away(&relink(&base, "q2"), "q");
         let deleted = throw_away(&base, "q2");
