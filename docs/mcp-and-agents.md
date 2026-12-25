@@ -65,29 +65,6 @@ If any managed guide file was modified locally, Sheet shows the changed paths an
 
 ## MCP tool catalog (66 tools)
 
-### Code mode (opt-in)
-
-Code mode lists two tools, `search` and `execute`, in place of all 63. The agent looks up the operations it needs, then writes JavaScript that calls them as `sheet.<name>(args)`. Turn it on with `sheet mcp --stdio --code` (or `sheet-mcp --stdio --code`), or point an HTTP client at `http://127.0.0.1:4100/mcp?mode=code`.
-
-- A script can be a function body or an async arrow function. `await` is optional, since calls finish at once. What it logs with `console` comes back with the result (up to 4 KB), and a failed promise nothing caught fails the script.
-- Scripts run in a separate process with no filesystem or network access of their own. It is stopped after 5 seconds of computing, and on Linux and macOS above 512 MB.
-- A script may make 100 calls, return 48 KB of text and attach four images. Calls made before a failure stay committed; the error lists them.
-- The client sees one `execute` call, so **per-tool approval rules cannot tell a read from a delete**. Operations that need `confirmed:true` still require it. Stay on the full list if you rely on per-tool prompts.
-
-The live server's `tools/list` response (backed by [apps/native/crates/sheet-server/src/tools.json](../apps/native/crates/sheet-server/src/tools.json)) provides the authoritative JSON Schema for every tool. See [skills/sheet-design-guide/references/mcp-tools.md](../skills/sheet-design-guide/references/mcp-tools.md) for argument tables and usage patterns.
-
-| Category | Tools |
-| --- | --- |
-| **Designs & orientation** | `listDesigns`, `createDesign`, `renameDesign`, `deleteDesign`, `getSelection`, `getTreeSummary`, `getWebDocument`, `getWebHTML`, `getWebCSS`, `getComputedStyles`, `checkFonts` |
-| **Pages, frames & editing** | `listPages`, `createPage`, `listFramePresets`, `createFrame`, `writeHtml`, `editLayer`, `setText`, `styleTextRange`, `applyWebTransaction`, `captureWebsite` |
-| **Variables & prototypes** | `listVariables`, `setVariables`, `setInteractions`, `getPlayState` |
-| **Components & code sync** | `listComponents`, `getComponent`, `importComponent`, `linkComponentUsage`, `previewComponentSync`, `confirmComponentSync`, `resetInstance` |
-| **UI kits** | `listUiKits`, `addUiKit`, `insertUiKit` |
-| **Icons, shaders & assets** | `listIconLibraries`, `searchIcons`, `previewIcons`, `insertIcon`, `insertSvg`, `styleIcon`, `replaceIcon`, `listShaders`, `insertShader`, `styleShader`, `listAssets`, `uploadAsset` |
-| **Comments & multi-agent** | `listComments`, `waitForComments`, `getCommentContext`, `createComment`, `replyToComment`, `editCommentMessage`, `reactToComment`, `claimComment`, `resolveComment`, `listAgents`, `finishWork` |
-| **Screenshots & exports** | `getWebScreenshot`, `exportDesign`, `exportCode` |
-| **Sharing & links** | `shareDesign`, `stopSharing`, `listShares`, `createHandOffLink`, `getPlayUrl` |
-
 ### Export SVG or PDF
 
 Call `exportDesign` with `designId`, `format: "svg"` or `"pdf"`, and an optional `rootId`. Omit the root for Page 1. SVG exports the subtree as vectors where supported. PDF captures the visible region as a single flattened JPEG page, including overlapping artwork. A device frame is captured alone, without artwork that overlaps it on the canvas. SVG dimensions are canvas units. PDF dimensions are raster pixels at the requested `pixelRatio` (1 to 3).

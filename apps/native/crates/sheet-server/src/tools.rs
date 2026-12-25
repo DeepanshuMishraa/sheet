@@ -361,8 +361,6 @@ fn describe(a: &Activity, now: i64) -> String {
 
 /// What a result says about the other agents in a design.
 pub(crate) struct Company {
-    /// The design the call read or changed, which for a selection may not be the one asked for.
-    pub design: String,
     pub roster: String,
     /// The nodes this call changed that another agent had edited.
     pub crossed: Vec<String>,
@@ -545,7 +543,7 @@ impl crate::Shared {
             return None;
         }
         let roster = others.iter().map(|a| describe(a, now)).collect::<Vec<_>>().join("; ");
-        Some(Company { design: design.to_owned(), roster, crossed })
+        Some(Company { roster, crossed })
     }
 }
 

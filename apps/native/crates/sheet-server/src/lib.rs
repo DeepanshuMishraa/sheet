@@ -17,8 +17,6 @@ pub mod canvas_tools;
 #[cfg(not(target_arch = "wasm32"))]
 mod comment_tools;
 #[cfg(not(target_arch = "wasm32"))]
-mod code_mode;
-#[cfg(not(target_arch = "wasm32"))]
 mod component_tools;
 #[cfg(not(target_arch = "wasm32"))]
 mod capture;
@@ -90,9 +88,6 @@ pub fn cli_main(args: impl IntoIterator<Item = String>) -> i32 {
         return projects::run(args.skip(1));
     }
     let flags: Vec<String> = args.collect();
-    if flags.iter().any(|a| a == code_mode::WORKER) {
-        return code_mode::worker();
-    }
     if flags.iter().any(|a| a == sheet_kits::engine::WORKER) {
         return sheet_kits::engine::worker();
     }
@@ -105,9 +100,8 @@ pub fn cli_main(args: impl IntoIterator<Item = String>) -> i32 {
         .and_then(|_| sheet_db::repository::projects::SyncWorker::start(&path))
         .inspect_err(|e| eprintln!("[sheet-mcp] project folders are not syncing ({e})"));
     if flags.iter().any(|a| a == "--stdio") {
-        let code = flags.iter().any(|a| a == "--code");
         eprintln!("[sheet-mcp] stdio ready, database {}", path.display());
-        return match serve_stdio_as(path, Presence::default(), std::io::stdin().lock(), std::io::stdout().lock(), code) {
+        return match serve_stdio(path, Presence::default(), std::io::stdin().lock(), std::io::stdout().lock()) {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("[sheet-mcp] {e}");
@@ -306,13 +300,7 @@ impl Shared {
 #[cfg(not(target_arch = "wasm32"))]
 /// MCP over stdio: one JSON-RPC message per line in, one reply per line out. One process
 /// serves one client, so the session `initialize` opens is the process's for good.
-pub fn serve_stdio(db_path: PathBuf, presence: Presence, input: impl std::io::BufRead, output: impl std::io::Write) -> Result<(), ServeError> {
-    serve_stdio_as(db_path, presence, input, output, false)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-/// [`serve_stdio`], with `code` offering `search` and `execute` in place of every tool.
-fn serve_stdio_as(db_path: PathBuf, presence: Presence, input: impl std::io::BufRead, mut output: impl std::io::Write, code: bool) -> Result<(), ServeError> {
+pub fn serve_stdio(db_path: PathBuf, presence: Presence, input: impl std::io::BufRead, mut output: impl std::io::Write) -> Result<(), ServeError> {
     let db = Db::open(&db_path).map_err(ServeError::Db)?;
     let shared = Shared::new(db_path, presence);
     let mut session = None;
@@ -321,7 +309,7 @@ fn serve_stdio_as(db_path: PathBuf, presence: Presence, input: impl std::io::Buf
         if line.trim().is_empty() {
             continue;
         }
-        let (_, reply, opened) = mcp(&shared, &db, &line, session.as_ref(), code, None);
+        let (_, reply, opened) = mcp(&shared, &db, &line, session.as_ref(), None);
         if opened.is_some() {
             session = opened;
         }
@@ -539,12 +527,10 @@ fn handle(shared: &Shared, db: &Db, bound: SocketAddr, mut request: Request) {
                     Some(agent)
                 }
             };
-            // `/mcp?mode=code` offers `search` and `execute` in place of every tool.
             let query = url.split_once('?').map_or("", |(_, query)| query);
-            let code = query.split('&').any(|p| p == "mode=code");
             // `/mcp?client=<name>` names a client whose own `initialize` does not.
             let client = query.split('&').find_map(|p| p.strip_prefix("client="));
-            let (status, out, opened) = mcp(shared, db, &body, session.as_ref(), code, client);
+            let (status, out, opened) = mcp(shared, db, &body, session.as_ref(), client);
             let extra = opened.and_then(|a| header("Mcp-Session-Id", &a.session)).into_iter().collect();
             match out {
                 Some(v) => respond(request, status, v.to_string(), extra),
@@ -636,7 +622,7 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
 #[cfg(not(target_arch = "wasm32"))]
 /// One JSON-RPC message (or batch). `named` is who the address says is calling. Returns the HTTP status, the response (none for
 /// notifications), and the new session after `initialize`.
-fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<&Arc<Agent>>, code: bool, named: Option<&str>) -> (u16, Option<Value>, Option<Arc<Agent>>) {
+fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<&Arc<Agent>>, named: Option<&str>) -> (u16, Option<Value>, Option<Arc<Agent>>) {
     static ANONYMOUS: std::sync::LazyLock<Agent> = std::sync::LazyLock::new(|| Agent {
         session: String::new(), kind: AgentKind::Other, name: "Agent".into(),
     });
@@ -670,7 +656,7 @@ fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<&Arc<Agent>>, code:
                     "protocolVersion": version,
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": { "name": "sheet", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": if code { format!("{INSTRUCTIONS}\n\nOperations named here are called inside execute as sheet.<name>(args); search returns their arguments.") } else { INSTRUCTIONS.to_owned() },
+                    "instructions": INSTRUCTIONS,
                 } })
             }
             "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
@@ -680,8 +666,7 @@ fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<&Arc<Agent>>, code:
                 {
                     s.participation = Participation::Established;
                 }
-                let tools = if code { code_mode::tools(&TOOLS) } else { TOOLS.clone() };
-                json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tools } })
+                json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": TOOLS.clone() } })
             }
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
@@ -690,14 +675,7 @@ fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<&Arc<Agent>>, code:
                 let agent = session.or(new_session.as_ref()).map(Arc::as_ref).unwrap_or_else(|| &ANONYMOUS);
                 let ctx = tools::Ctx { db, addr: shared.addr, pages: &shared.pages, screenshots: &shared.screenshots, agent, presence: &shared.presence };
                 let started = std::time::Instant::now();
-                let (result, company) = match name {
-                    "search" if code => (code_mode::search(&TOOLS, args), None),
-                    "execute" if code => shared.execute_code(&ctx, &TOOLS, args),
-                    _ => {
-                        let (result, company) = shared.call_tool(&ctx, name, args);
-                        (result, company.map(|c| c.to_string()))
-                    }
-                };
+                let (result, company) = shared.call_tool(&ctx, name, args);
                 let is_error = result.is_err();
                 let text_block = |text: String| {
                     let mut block = json!({ "type": "text" });
@@ -712,7 +690,7 @@ fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<&Arc<Agent>>, code:
                     Err(e) => vec![text_block(e.0)],
                 };
                 if let Some(note) = company {
-                    content.push(text_block(note));
+                    content.push(text_block(note.to_string()));
                 }
                 if started.elapsed().as_millis() > 2_000 {
                     eprintln!("[sheet-mcp] slow tool {name} took {}ms", started.elapsed().as_millis());
