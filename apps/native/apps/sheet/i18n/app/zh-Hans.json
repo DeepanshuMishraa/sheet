@@ -1571,5 +1571,11 @@
   "Loading shadcn’s directory…": "正在加载 shadcn 目录…",
   "No kit matches. Paste the kit’s registry link to add it.": "没有匹配的组件库。粘贴其 registry 链接即可添加。",
   "Stay connected when Sheet is closed": "关闭 Sheet 后保持连接",
-  "Agents and paired browsers keep working without a window. Installed releases also start in the background at login when needed.": "没有窗口时，智能体和已配对的浏览器仍可继续工作。安装版在需要时也会在登录时于后台启动。"
+  "Agents and paired browsers keep working without a window. Installed releases also start in the background at login when needed.": "没有窗口时，智能体和已配对的浏览器仍可继续工作。安装版在需要时也会在登录时于后台启动。",
+  "Loading icons…": "正在加载图标…",
+  "Log out…": "退出登录…",
+  "Log out": "退出登录",
+  "Log out of this browser?": "要在此浏览器中退出登录吗？",
+  "Its copies of your designs are removed. Your designs stay on your computer. You need a new code to pair again.": "此浏览器中的设计副本会被移除，设计仍保留在你的电脑上。再次配对需要新的代码。",
+  "Some edits haven’t been saved yet and will be lost.": "有些编辑尚未保存，将会丢失。"
 }

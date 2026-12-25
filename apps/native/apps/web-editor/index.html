@@ -29,19 +29,38 @@
       #boot [role=alert] { min-height: 21px; color: light-dark(#b3261e, #ff8a80) }
       /* The home screen's outline, so the page has its shape while the app starts. */
       #boot #loading { position: fixed; inset: 0; max-width: none; overflow: hidden }
-      #loading .grid { position: absolute; inset: 48px 10px 10px; box-sizing: border-box; overflow: hidden; border-radius: 20px; background: light-dark(#fff, #1c1c1c);
-        display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); grid-auto-rows: min-content; gap: 70px 20px; padding: 20px 24px }
+      #loading .grid { position: absolute; inset: 48px 10px 10px; box-sizing: border-box; overflow: hidden auto; scrollbar-width: none; touch-action: pan-y; border-radius: 20px; background: light-dark(#fff, #1c1c1c);
+        display: grid; grid-template-columns: repeat(auto-fill, minmax(max(236px, (100% - 100px) / 6), 1fr)); grid-auto-rows: min-content; gap: 70px 20px; padding: 20px 24px }
       #loading .grid i { aspect-ratio: 16 / 9; border-radius: 16px; background: light-dark(#f1f1ef, #242424) }
-      .design #loading .grid i { display: none }
+      .design #loading .grid > * { display: none }
+      /* The designs themselves, as soon as their names are known. */
+      #loading .grid a { display: block; height: 0; min-width: 0; padding-bottom: 56.25%; position: relative; border-radius: 16px; background: light-dark(#f1f1ef, #242424); color: inherit; text-align: left; text-decoration: none }
+      #loading .grid a:hover { box-shadow: 0 0 0 1px light-dark(#00000014, #ffffff1f) }
+      #loading .grid a:focus-visible, #boot dialog button:focus-visible, #leave:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+      #loading .grid img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; border-radius: 16px }
+      #loading .grid span { position: absolute; top: 100%; left: 2px; right: 2px; margin-top: 11px; font-weight: 500; line-height: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+      #loading .grid span + span { margin-top: 28px; font-size: 13px; font-weight: 400; color: light-dark(#6b6b68, #9c9c99) }
+      #boot #leave { position: absolute; top: 9px; right: 12px; height: 30px; padding: 0 12px; border-radius: 10px; background: none; color: light-dark(#6b6b68, #9c9c99); font-size: 13px; font-weight: 500 }
+      #boot #leave:hover { background: light-dark(#0000000d, #ffffff14) }
+      .design #leave { display: none }
+      #boot dialog { width: 320px; box-sizing: border-box; border: 0; border-radius: 18px; padding: 20px; background: light-dark(#fff, #242424); color: inherit; font: inherit; box-shadow: 0 16px 48px #0003 }
+      #boot dialog::backdrop { background: #0004 }
+      #boot dialog h1 { font-size: 16px }
+      #boot dialog form { margin-top: 18px; display: flex; justify-content: flex-end; gap: 8px }
+      #boot dialog button { height: 34px; padding: 0 14px; border-radius: 10px }
+      #boot dialog button[value=stay] { background: light-dark(#0000000d, #ffffff14); color: inherit }
       #bar { position: absolute; top: 0; left: 0; right: 0; height: 2px; overflow: hidden }
       #bar b { display: block; width: 36%; height: 100%; background: var(--accent); animation: slide 1.3s ease-in-out infinite }
-      #boot #first { position: absolute; left: 0; right: 0; bottom: 32px; opacity: 0; animation: appear .3s 3s forwards }
+      #bar.known b { width: 100%; transform: scaleX(var(--done, 0)); transform-origin: left; animation: none; transition: transform .2s linear }
+      #boot #first { position: absolute; left: 50%; bottom: 28px; translate: -50%; box-sizing: border-box; max-width: calc(100% - 40px); padding: 7px 14px; border-radius: 12px; background: light-dark(#fff, #2a2a2a);
+        box-shadow: 0 2px 14px #0002; font-size: 13px; font-variant-numeric: tabular-nums; opacity: 0; animation: appear .3s 1.2s forwards }
+      #boot #first button { height: auto; margin-left: 6px; background: none; color: inherit; font-size: 13px; text-decoration: underline }
       @keyframes slide { from { transform: translateX(-100%) } to { transform: translateX(280%) } }
       @keyframes appear { to { opacity: 1 } }
       @media (prefers-reduced-motion: reduce) { #bar b { width: 100%; animation: none } }
     </style>
     <link rel="preload" as="font" type="font/ttf" crossorigin href="/font/allo-interface.ttf?v=1.205">
-    <script type="module" src="/app.js?v=BUILD_ID" data-wasm="/app.wasm?v=BUILD_ID"></script>
+    <script type="module" src="/app.js?v=BUILD_ID" data-wasm="/app.wasm?v=BUILD_ID" data-size="PROGRAM_BYTES"></script>
   </head>
   <body>
     <div id="boot">
@@ -54,10 +73,16 @@
           <div role="alert"></div>
         </form>
       </main>
-      <main id="loading" role="status" aria-label="Opening Sheet">
+      <main id="loading" aria-label="Opening Sheet">
         <div id="bar"><b></b></div>
-        <div class="grid"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
-        <p id="first">Getting Sheet ready. Next time it opens right away.</p>
+        <div class="grid" id="grid"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+        <button id="leave" type="button" hidden>Log out</button>
+        <p id="first" role="status"><span>Getting the editor ready</span></p>
+        <dialog id="leaving" aria-labelledby="leaving-title">
+          <h1 id="leaving-title">Log out of this browser?</h1>
+          <p>Its copies of your designs are removed. Your designs stay on your computer. You need a new code to pair again.</p>
+          <form method="dialog"><button value="stay">Cancel</button><button value="leave">Log out</button></form>
+        </dialog>
       </main>
       <main id="failed" role="alert" hidden>
         <h1>Sheet can’t open here</h1>

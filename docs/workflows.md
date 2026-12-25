@@ -131,6 +131,8 @@ The web version is the desktop editor running in a browser. Your desktop library
 
 The browser signs out **seven days after pairing**, even if you use it every day. Pair again with a fresh code for another seven days. The interface follows the desktop language while connected and uses the last synced language while the desktop is away.
 
+To log out sooner, choose **Log out…** in the **…** menu on the home screen or in the **File** menu. The pairing ends and the browser's copies are removed. With cloud sync this also works while your computer is off. Without it, a computer that is off can't be told: remove the browser in **Pair** once it is back.
+
 **A paired browser can open, change and delete every design in the library.** Pair only browsers you control. Click **Remove** to revoke a browser. The desktop refuses further edits immediately. Cloud access and undelivered edits for that browser are removed when the relay receives the change. This cannot take back anything already downloaded.
 
 - Edits save to your library and appear on both sides as they are made. **Saved** in the corner means your library has the edit.
@@ -142,7 +144,7 @@ The browser signs out **seven days after pairing**, even if you use it every day
 - Pictures, `.fig` and HTML files are uploaded from the computer the browser is on, and exports download to it. An edit can be up to 64 MB.
 - Project folders, switching branches, comparing or restoring commits, Figma link import, component relinking, web-page prototype play, agent setup and updates stay on the desktop.
 
-The browser needs WebGPU, which current versions of Chrome, Edge and Safari have. The first visit fetches the editor, about 20 MB. After that the browser keeps it, along with your list of designs, their thumbnails and the designs it has opened or fetched ahead, so later visits start from those copies and catch up with the desktop (or its cloud copy) in the background. Signing out or pairing again clears them. Settings has only Shortcuts there; accent and language follow the desktop.
+The browser needs WebGPU, which current versions of Chrome, Edge and Safari have. The first visit fetches the editor, about 10 MB. Your designs show while it does, and you can already choose one to open. After that the browser keeps it, along with your list of designs, their thumbnails and the designs it has opened or fetched ahead, so later visits start from those copies and catch up with the desktop (or its cloud copy) in the background. Logging out or pairing again clears them. Settings has only Shortcuts there; accent and language follow the desktop.
 
 ### Let someone view a design
 

@@ -114,34 +114,112 @@ impl Library {
         }
     }
 
-    /// The packed file holding `variant`, and its place among them.
-    fn pack(self, variant: Variant) -> (usize, &'static [u8]) {
+    /// The place among [`FILES`] of the packed file holding `variant`.
+    fn pack(self, variant: Variant) -> usize {
         match (self, variant) {
-            (Library::Hugeicons, _) => (0, include_bytes!("../data/hugeicons.json.z")),
-            (Library::Lucide, _) => (1, include_bytes!("../data/lucide.json.z")),
-            (Library::Phosphor, Variant::Thin) => (2, include_bytes!("../data/phosphor-thin.json.z")),
-            (Library::Phosphor, Variant::Light) => (3, include_bytes!("../data/phosphor-light.json.z")),
-            (Library::Phosphor, Variant::Regular) => (4, include_bytes!("../data/phosphor-regular.json.z")),
-            (Library::Phosphor, Variant::Bold) => (5, include_bytes!("../data/phosphor-bold.json.z")),
-            (Library::Phosphor, Variant::Fill) => (6, include_bytes!("../data/phosphor-fill.json.z")),
-            (Library::Phosphor, Variant::Duotone) => (7, include_bytes!("../data/phosphor-duotone.json.z")),
+            (Library::Hugeicons, _) => 0,
+            (Library::Lucide, _) => 1,
+            (Library::Phosphor, Variant::Thin) => 2,
+            (Library::Phosphor, Variant::Light) => 3,
+            (Library::Phosphor, Variant::Regular) => 4,
+            (Library::Phosphor, Variant::Bold) => 5,
+            (Library::Phosphor, Variant::Fill) => 6,
+            (Library::Phosphor, Variant::Duotone) => 7,
         }
     }
 
     fn index(self, variant: Variant) -> &'static Index {
         static INDEXES: [OnceLock<Index>; PACKS] = [const { OnceLock::new() }; PACKS];
-        let (at, packed) = self.pack(variant);
-        INDEXES[at].get_or_init(|| Index::unpack(packed))
+        static NONE: OnceLock<Index> = OnceLock::new();
+        let at = self.pack(variant);
+        match packed(at) {
+            Some(bytes) => INDEXES[at].get_or_init(|| Index::unpack(bytes)),
+            None => NONE.get_or_init(Index::default),
+        }
     }
 
     fn raw_json(self, variant: Variant) -> &'static [u8] {
         static RAW: [OnceLock<Box<[u8]>>; PACKS] = [const { OnceLock::new() }; PACKS];
-        let (at, packed) = self.pack(variant);
+        let at = self.pack(variant);
+        let Some(bytes) = packed(at) else { return &[] };
         RAW[at].get_or_init(|| {
-            miniz_oxide::inflate::decompress_to_vec_zlib(packed)
+            miniz_oxide::inflate::decompress_to_vec_zlib(bytes)
                 .map(Vec::into_boxed_slice)
                 .unwrap_or_default()
         })
+    }
+}
+
+/// The packed files in `data/`, which the web version is served by name.
+pub const FILES: [&str; PACKS] = [
+    "hugeicons.json.z", "lucide.json.z", "phosphor-thin.json.z", "phosphor-light.json.z",
+    "phosphor-regular.json.z", "phosphor-bold.json.z", "phosphor-fill.json.z", "phosphor-duotone.json.z",
+];
+
+#[cfg(not(target_arch = "wasm32"))]
+fn packed(at: usize) -> Option<&'static [u8]> {
+    static DATA: [&[u8]; PACKS] = [
+        include_bytes!("../data/hugeicons.json.z"),
+        include_bytes!("../data/lucide.json.z"),
+        include_bytes!("../data/phosphor-thin.json.z"),
+        include_bytes!("../data/phosphor-light.json.z"),
+        include_bytes!("../data/phosphor-regular.json.z"),
+        include_bytes!("../data/phosphor-bold.json.z"),
+        include_bytes!("../data/phosphor-fill.json.z"),
+        include_bytes!("../data/phosphor-duotone.json.z"),
+    ];
+    DATA.get(at).copied()
+}
+
+/// One of [`FILES`], for the web version's page.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn file(name: &str) -> Option<&'static [u8]> {
+    packed(FILES.iter().position(|file| *file == name)?)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub use late::{loading, on_missing, supply, want_all};
+#[cfg(target_arch = "wasm32")]
+use late::packed;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub const fn loading() -> bool { false }
+
+/// A page would wait for 2.6 MB of icons before it opened, so there they come once they are used.
+#[cfg(target_arch = "wasm32")]
+mod late {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::{FILES, PACKS};
+
+    type Ask = Box<dyn Fn(&'static str) + Send + Sync>;
+
+    static HELD: [OnceLock<Box<[u8]>>; PACKS] = [const { OnceLock::new() }; PACKS];
+    static ASKED: [AtomicBool; PACKS] = [const { AtomicBool::new(false) }; PACKS];
+    static ASK: OnceLock<Ask> = OnceLock::new();
+
+    /// Called with the name of each file as it is first needed.
+    pub fn on_missing(ask: impl Fn(&'static str) + Send + Sync + 'static) { let _ = ASK.set(Box::new(ask)); }
+
+    /// The answer. Without one, the file is asked for again when it is next needed.
+    pub fn supply(name: &str, bytes: Option<Vec<u8>>) {
+        let Some(at) = FILES.iter().position(|file| *file == name) else { return };
+        match bytes {
+            Some(bytes) => { let _ = HELD[at].set(bytes.into()); }
+            None => ASKED[at].store(false, Ordering::Relaxed),
+        }
+    }
+
+    pub fn want_all() { for at in 0..PACKS { packed(at); } }
+
+    /// Whether icons are still on their way.
+    pub fn loading() -> bool { (0..PACKS).any(|at| ASKED[at].load(Ordering::Relaxed) && HELD[at].get().is_none()) }
+
+    pub(super) fn packed(at: usize) -> Option<&'static [u8]> {
+        if let Some(bytes) = HELD[at].get() { return Some(bytes); }
+        if let Some(ask) = ASK.get() && !ASKED[at].swap(true, Ordering::Relaxed) { ask(FILES[at]); }
+        None
     }
 }
 

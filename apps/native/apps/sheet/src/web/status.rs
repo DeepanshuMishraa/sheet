@@ -56,6 +56,22 @@ pub fn connection(t: &Theme, s: &App) -> Option<El> {
     Some(pill(t, t.destructive, tr!("Offline"), help.into()))
 }
 
+/// Asks before the browser is logged out.
+pub fn log_out(t: &Theme, page: &Page) -> Option<El> {
+    if !page.leaving || page.removed { return None; }
+    let stay = |s: &mut App| if let Some(page) = &mut s.page { page.leaving = false; };
+    let unsaved = page.unsaved() > 0;
+    let card = col().w(360.).padding(20.).gap(14.).key("remote/log-out/dialog").role("dialog").label(tr!("Log out of this browser?"))
+        .modal(true, stay)
+        .child(label(tr!("Log out of this browser?"), ty::TITLE, t.ink).role("heading"))
+        .child(label(tr!("Its copies of your designs are removed. Your designs stay on your computer. You need a new code to pair again."), ty::SM, t.muted_fg).wrap().w_full())
+        .children(unsaved.then(|| label(tr!("Some edits haven’t been saved yet and will be lost."), ty::SM, t.destructive).wrap().w_full()))
+        .child(row().w_full().gap(8.).pt(4.).child(el().grow(1.))
+            .child(ghost(t, "remote/log-out/cancel", tr!("Cancel")).h(32.).px(14.).on_press(stay))
+            .child(primary(t, "remote/log-out/ok", tr!("Log out")).h(32.).px(14.).on_press(|_: &mut App| sheet_web::log_out())));
+    Some(crate::widgets::modal(t, "remote/log-out", card, stay))
+}
+
 /// Covers the app until it has something to show, and once this browser may not go on.
 pub fn cover(t: &Theme, s: &App, page: &Page) -> Option<El> {
     let shell = || el().key("remote/cover").pin(Some(0.), Some(0.), Some(0.), Some(0.)).hit().center();

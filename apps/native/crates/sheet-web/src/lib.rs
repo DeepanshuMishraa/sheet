@@ -125,6 +125,9 @@ fn early(url: &str) -> Option<(Promise, AbortController)> {
     Some((part("response")?.dyn_into().ok()?, part("stop")?.dyn_into().ok()?))
 }
 
+/// Ends this browser's pairing, here and on the desktop, and goes back to the code screen.
+pub fn log_out() { page("logOut", &JsValue::UNDEFINED); }
+
 /// Drops all that was kept and keeps nothing more, once this browser may not go on.
 pub fn end_keeping() { page("end", &JsValue::UNDEFINED); }
 
@@ -276,10 +279,41 @@ async fn stream<T: DeserializeOwned>(headers: &[(&str, &str)], url: &str, mut sh
     trouble
 }
 
+/// How long an answer may take, with all of its bytes.
+const GET_MS: i32 = 90_000;
+/// A thumbnail is small, and others wait for its place.
+const THUMBNAIL_MS: i32 = 20_000;
+
 /// What the desktop answers to `url`, for the comment picture `name` when there is one.
 pub async fn get(access: &Access, url: &str, name: Option<&str>) -> Result<(u16, Vec<u8>), JsValue> {
-    let response = fetch(url, &[("Authorization", bearer(access).as_str()), ("X-Sheet-Image", name.unwrap_or_default())], None).await?;
-    Ok((response.status(), bytes(&response).await?))
+    let stop = AbortController::new()?;
+    within(GET_MS, async {
+        let response = fetch(url, &[("Authorization", bearer(access).as_str()), ("X-Sheet-Image", name.unwrap_or_default())], Some(&stop.signal())).await?;
+        Ok((response.status(), bytes(&response).await?))
+    }, &stop).await
+}
+
+/// The thumbnail of a design, and the revision it shows when that is known. The cloud answers by
+/// itself when it has the one of `revision`.
+pub async fn thumbnail(access: &Access, design: &str, revision: i64) -> Result<(u16, Option<i64>, Vec<u8>), JsValue> {
+    let stop = AbortController::new()?;
+    within(THUMBNAIL_MS, async {
+        let headers = [("Authorization", bearer(access)), ("X-Sheet-Revision", revision.to_string())];
+        let headers = headers.each_ref().map(|(name, value)| (*name, value.as_str()));
+        let response = fetch(&format!("/design/{design}/thumbnail"), &headers, Some(&stop.signal())).await?;
+        let shows = response.headers().get("X-Sheet-Revision")?.and_then(|r| r.parse().ok());
+        Ok((response.status(), shows, bytes(&response).await?))
+    }, &stop).await
+}
+
+/// One of the app's own files, which never changes within a version.
+pub async fn file(path: &str) -> Result<Vec<u8>, JsValue> {
+    let stop = AbortController::new()?;
+    within(GET_MS, async {
+        let response = fetch(&format!("{path}?v={}", env!("CARGO_PKG_VERSION")), &[], Some(&stop.signal())).await?;
+        if !response.ok() { return Err(JsValue::NULL); }
+        bytes(&response).await
+    }, &stop).await
 }
 
 pub async fn shader(name: &str) -> Result<String, JsValue> {

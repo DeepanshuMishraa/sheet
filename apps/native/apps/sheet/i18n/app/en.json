@@ -1571,5 +1571,11 @@
   "Loading shadcn’s directory…": "Loading shadcn’s directory…",
   "No kit matches. Paste the kit’s registry link to add it.": "No kit matches. Paste the kit’s registry link to add it.",
   "Stay connected when Sheet is closed": "Stay connected when Sheet is closed",
-  "Agents and paired browsers keep working without a window. Installed releases also start in the background at login when needed.": "Agents and paired browsers keep working without a window. Installed releases also start in the background at login when needed."
+  "Agents and paired browsers keep working without a window. Installed releases also start in the background at login when needed.": "Agents and paired browsers keep working without a window. Installed releases also start in the background at login when needed.",
+  "Loading icons…": "Loading icons…",
+  "Log out…": "Log out…",
+  "Log out": "Log out",
+  "Log out of this browser?": "Log out of this browser?",
+  "Its copies of your designs are removed. Your designs stay on your computer. You need a new code to pair again.": "Its copies of your designs are removed. Your designs stay on your computer. You need a new code to pair again.",
+  "Some edits haven’t been saved yet and will be lost.": "Some edits haven’t been saved yet and will be lost."
 }

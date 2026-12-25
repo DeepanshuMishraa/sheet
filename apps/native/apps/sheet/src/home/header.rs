@@ -31,6 +31,8 @@ pub(super) fn options(t: &Theme, h: &Home) -> El {
             if let Some((_, _, import)) = [FIGMA_LINK, FIGMA_FILE].into_iter().find(|(key, _, _)| *key == id) {
                 return import(s, tx);
             }
+            #[cfg(target_arch = "wasm32")]
+            if id == "log-out" { return crate::web::ask_log_out(s); }
             s.with_home(|h, _| {
                 match id {
                     "recent" | "name" => h.by_name = id == "name",
@@ -49,6 +51,8 @@ pub(super) fn options(t: &Theme, h: &Home) -> El {
             .separator();
         let menu = if crate::LINKED { menu } else { menu.item(Item::new(FIGMA_LINK.0, crate::i18n::text(FIGMA_LINK.1)).icon(&solid::LINK).keys(keys, Command::FigmaLink)) };
         let menu = menu.item(Item::new(FIGMA_FILE.0, crate::i18n::text(FIGMA_FILE.1)).icon(&solid::FILE_IMPORT).keys(keys, Command::FigmaFile));
+        #[cfg(target_arch = "wasm32")]
+        let menu = menu.separator().item(Item::new("log-out", tr!("Log out…")).icon(&solid::LINK));
         s.open_menu(menu);
     })
 }
