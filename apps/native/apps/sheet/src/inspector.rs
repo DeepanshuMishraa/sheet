@@ -1423,8 +1423,9 @@ fn icon_variant_name(variant: Variant) -> &'static str {
 }
 
 /// The icon style control the Icons tab and a selected icon share.
-pub(crate) fn icon_variant_menu(t: &Theme, key: &'static str, chosen: Variant, library: Option<Library>, name: String, pick: fn(&mut App, Variant)) -> El {
-    dropdown(t, key, icon_variant_name(chosen).to_owned(), tr!("Icon style"), move |s: &mut App| {
+pub(crate) fn icon_variant_menu(t: &Theme, key: &'static str, chosen: Option<Variant>, library: Option<Library>, name: String, pick: fn(&mut App, Variant)) -> El {
+    let title = chosen.map(icon_variant_name).unwrap_or_else(|| tr!("Custom"));
+    dropdown(t, key, title.to_owned(), tr!("Icon style"), move |s: &mut App| {
         let mut menu = Menu::new(key, move |s, id, _| {
             if let Some(variant) = Variant::parse(id) {
                 pick(s, variant);
@@ -1432,8 +1433,10 @@ pub(crate) fn icon_variant_menu(t: &Theme, key: &'static str, chosen: Variant, l
         });
         let sample = library.unwrap_or(Library::Phosphor);
         for &v in sample.variants() {
-            let mut item = Item::new(v.id(), icon_variant_name(v)).checked(v == chosen).library_icon(sample, &name, v);
-            if library.is_none() && Library::ALL.into_iter().filter(|l| l.has(v)).count() == 1 {
+            let mut item = Item::new(v.id(), icon_variant_name(v)).checked(Some(v) == chosen).library_icon(sample, &name, v);
+            if let Some(width) = sample.stroke(v) {
+                item = item.detail(width.to_string());
+            } else if library.is_none() && Library::ALL.into_iter().filter(|l| l.has(v)).count() == 1 {
                 item = item.detail(sample.label());
             }
             menu = menu.item(item);
@@ -1449,7 +1452,7 @@ fn icon_style(t: &Theme, ed: &Editor, id: &str) -> Option<El> {
     (library.variants().len() > 1).then(|| {
         row().w_full().px(12.0).py(10.0).gap(8.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.line)
             .child(label(tr!("Icon style"), ty::SM, t.muted_fg).grow(1.0))
-            .child(col().w(120.0).child(icon_variant_menu(t, "selection/icon-variant", sheet_icons::variant(node), Some(library), name, |s, v| {
+            .child(col().w(120.0).child(icon_variant_menu(t, "selection/icon-variant", sheet_icons::preset(node), Some(library), name, |s, v| {
                 s.with_editor(|e, db| e.set_icon_variant(db, v));
             })))
     })

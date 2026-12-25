@@ -1229,7 +1229,7 @@ fn icons(t: &Theme, ed: &Editor) -> El {
     let mut filters = row().w_full().gap(6.0).child(col().grow(1.0).min_w(0.0).child(libraries));
     let variant = ed.icon_variant;
     if filter != IconFilter::Svg && library.is_none_or(|l| l.variants().len() > 1) {
-        filters = filters.child(col().w(106.0).child(crate::inspector::icon_variant_menu(t, "icon-variant", variant, library, "Heart".into(), |s, v| {
+        filters = filters.child(col().w(106.0).child(crate::inspector::icon_variant_menu(t, "icon-variant", Some(variant), library, "Heart".into(), |s, v| {
             if let Some(e) = s.editor_mut() {
                 e.icon_variant = v;
             }
@@ -2710,6 +2710,39 @@ mod tests {
     }
 
     #[test]
+    fn outline_menus_offer_only_weights_and_reset_an_incompatible_filter() {
+        use sheet_icons::{Library, Variant};
+        let mut app = crate::App::init_at(":memory:".into(), true);
+        app.create();
+        let ed = app.editor_mut().expect("editor");
+        ed.icon_query = rune::TextEdit::new("heart");
+        ed.icon_variant = Variant::Duotone;
+        ed.left = crate::editor::LeftTab::Icons;
+        ed.left_open = true;
+        let mut rt = rune::Runtime::new(app, crate::view, (1280., 800.), rune::Env::default());
+        rt.frame(0.);
+        assert!(rt.find("icon/lucide/Heart").is_none());
+        for (n, lib) in [(1, Library::Hugeicons), (2, Library::Lucide)] {
+            rt.click("icon-library");
+            rt.frame(0.016);
+            rt.click(&format!("menu/item/{n}/{}", lib.id()));
+            rt.frame(0.032);
+            assert!(rt.find(&format!("icon/{}/Heart", lib.id())).is_some());
+            rt.click("icon-variant");
+            rt.frame(0.048);
+            assert!(rt.find("menu/item/4/fill").is_none());
+            assert!(rt.find("menu/item/5/duotone").is_none());
+            rt.click("menu/item/0/thin");
+            rt.frame(0.064);
+            assert_eq!(rt.state.editor().expect("editor").icon_variant, Variant::Thin);
+        }
+        rt.click("icon/lucide/Heart");
+        rt.frame(0.080);
+        let ed = rt.state.editor().expect("editor");
+        assert_eq!(sheet_icons::preset(ed.selected.as_ref().and_then(|id| ed.doc.nodes.get(id))), Some(Variant::Thin));
+    }
+
+    #[test]
     fn the_icon_style_menu_changes_the_grid_and_a_placed_icon() {
         use sheet_icons::{Library, Variant};
         let mut app = crate::App::init_at(":memory:".into(), true);
@@ -2722,9 +2755,9 @@ mod tests {
         rt.frame(0.016);
         rt.click("icon-library");
         rt.frame(0.032);
-        rt.click("menu/item/2/lucide");
+        rt.click("menu/item/5/svg");
         rt.frame(0.048);
-        assert!(rt.find("icon-variant").is_none(), "one style needs no menu");
+        assert!(rt.find("icon-variant").is_none(), "icons made from SVG have no styles");
         rt.click("icon-library");
         rt.frame(0.064);
         rt.click("menu/item/3/phosphor");
@@ -2758,6 +2791,9 @@ mod tests {
             assert_eq!(sheet_icons::variant(e.doc.nodes.get(&id)), Variant::Fill);
             e.insert_icon(db, Library::Lucide, "Heart");
             assert_eq!(sheet_icons::variant(e.selected.as_ref().and_then(|id| e.doc.nodes.get(id))), Variant::Regular, "Lucide has no fill");
+            e.set_icon_variant(db, Variant::Bold);
+            let node = e.selected.as_ref().and_then(|id| e.doc.nodes.get(id));
+            assert_eq!(sheet_icons::variant(node), Variant::Bold);
         }));
     }
 

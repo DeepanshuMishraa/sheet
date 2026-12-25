@@ -1130,6 +1130,27 @@ fn phosphor_icons_insert_restyle_and_import_in_a_variant() {
 }
 
 #[test]
+fn named_weights_and_custom_strokes_restyle_the_same_outline_icon() {
+    let db = sheet_db::Db::in_memory().expect("db");
+    let agent = crate::Agent { session: "icons".into(), kind: crate::AgentKind::Other, name: "Test".into() };
+    let ctx = crate::tools::Ctx { db: &db, addr: None, agent: &agent, presence: &Default::default(), screenshots: &Default::default(), pages: &Default::default() };
+    let design = db.create("Weights").expect("create").id;
+    for library in ["lucide", "hugeicons"] {
+        let inserted = ctx.call("insertIcon", &json!({"designId":design,"library":library,"name":"heart","variant":"light"}))
+            .unwrap_or_else(|e| panic!("{}", e.0));
+        let id = inserted["nodeId"].as_str().expect("id");
+        let preset = || sheet_icons::preset(db.get(&design).expect("get").document.nodes.get(id));
+        assert_eq!(preset(), Some(sheet_icons::Variant::Light));
+        assert!(ctx.call("styleIcon", &json!({"designId":design,"nodeId":id,"strokeWidth":1.25})).is_ok());
+        assert_eq!(preset(), None);
+        assert!(ctx.call("styleIcon", &json!({"designId":design,"nodeId":id,"variant":"thin","strokeWidth":2})).is_err());
+        assert_eq!(preset(), None);
+        assert!(ctx.call("styleIcon", &json!({"designId":design,"nodeId":id,"variant":"regular"})).is_ok());
+        assert_eq!(preset(), Some(sheet_icons::Variant::Regular));
+    }
+}
+
+#[test]
 fn agents_can_compare_candidates_and_replace_a_selected_library_icon() {
     let db = sheet_db::Db::in_memory().expect("db");
     let agent = crate::Agent { session: "icons".into(), kind: crate::AgentKind::Other, name: "Test".into() };

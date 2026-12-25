@@ -56,9 +56,9 @@ receive the enclosing frame PNG for inspection without an extra screenshot call.
 ```
 
 - `<sheet-icon name='search' size='18'/>` expands into the same editable SVG
-  as inserting a bundled icon. Defaults are Lucide and 24 px. For Hugeicons
-  use `library='hugeicons'`; for Phosphor `library='phosphor'`, with
-  `variant='thin|light|regular|bold|fill|duotone'`. Check unfamiliar names with `searchIcons`.
+  as inserting a bundled icon. Defaults are Lucide and 24 px. To switch, use `library='hugeicons'` or
+  `library='phosphor'`. `variant='thin|light|regular|bold'` sets the weight;
+  Phosphor also has `fill` and `duotone`. Check unfamiliar names with `searchIcons`.
 - Turn an empty `i`, `b`, `div` or `span` into independent sibling layers with
   `data-sheet-repeat='6'` or `data-sheet-repeat='width:10% 30% 60%'`.
   Only `class`, `style` and `data-name` may accompany it (1 KiB combined).
@@ -338,9 +338,9 @@ custom marks; don't approximate familiar icons with emoji or text characters.
 
 1. `searchIcons { query, library?, variant? }` (libraries: `hugeicons`, `lucide`, `phosphor`). A variant filters out libraries that do not offer it.
 2. `insertIcon` with the returned `library` and `name`, plus `parentId`, `size`,
-   `color`, `strokeWidth`. Phosphor takes `variant` (`thin`, `light`, `regular`,
-   `bold`, `fill`, `duotone`) instead of `strokeWidth`.
-3. Restyle with `styleIcon` (`variant` redraws a Phosphor icon in place). Icons draw with `currentColor`, so `color` (or the
+   `color` and `variant` (`thin`, `light`, `regular`, `bold`). Phosphor adds `fill` and
+   `duotone`. For a custom outline width on Lucide or Hugeicons pass `strokeWidth` instead of `variant`.
+3. Restyle with `styleIcon` (`variant` redraws an icon in place). Icons draw with `currentColor`, so `color` (or the
    parent's text color) tints them.
 4. For a different glyph, preview first and get confirmation. `replaceIcon {designId,nodeId,expectedRevision,confirmed:true,library,name,variant}` swaps the drawing without replacing the SVG layer. Pass the desired variant explicitly; the default is regular. Don't overwrite custom SVGs or manually edited paths. Check the enclosing frame with `getWebScreenshot` afterwards.
 

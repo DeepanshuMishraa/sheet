@@ -11,7 +11,7 @@ pub(super) fn layer_state(doc: &Document, id: &str, result: &mut Value) {
     if let Some(owner) = doc.hidden_by(id) { result["hiddenBy"] = json!(owner); }
     let node = doc.nodes.get(id);
     if let Some((library, name)) = sheet_icons::info(node) {
-        result["icon"] = json!({"library":library.id(), "name":name, "variant":sheet_icons::variant(node).id()});
+        result["icon"] = json!({"library":library.id(), "name":name, "variant":sheet_icons::preset(node).map(|v| v.id())});
         if let Some(width) = doc.element(id).and_then(|e| e.styles.get("stroke-width").or_else(|| e.attributes.get("stroke-width"))) {
             result["icon"]["strokeWidth"] = json!(width);
         }

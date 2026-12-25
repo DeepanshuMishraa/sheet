@@ -190,6 +190,9 @@ pub(crate) fn design_images(db: &Db, doc: &Arc<Document>) -> sheet_render::Image
 
 fn icon_variant(args: &Value) -> Result<Option<sheet_icons::Variant>, ToolError> {
     let Some(v) = args.get("variant") else { return Ok(None) };
+    if args.get("strokeWidth").is_some() {
+        return Err(ToolError("Pass either variant or strokeWidth, not both. Nothing was changed.".into()));
+    }
     v.as_str().and_then(sheet_icons::Variant::parse).map(Some)
         .ok_or_else(|| ToolError(format!("`variant` must be thin, light, regular, bold, fill or duotone, not {v}. Nothing was changed.")))
 }
@@ -573,7 +576,7 @@ impl Call<'_> {
         let name = str_arg(args, "name")?;
         let variant = icon_variant(args)?.unwrap_or_default();
         let stroke_width = args.get("strokeWidth").and_then(Value::as_f64);
-        if stroke_width.is_some() && library.stroke().is_none() {
+        if stroke_width.is_some() && !library.is_outline() {
             return Err(ToolError(no_stroke(library)));
         }
         let (doc, read_at) = load(db, design)?;
@@ -1106,7 +1109,7 @@ impl Call<'_> {
                     size: args.get("size").and_then(Value::as_f64),
                     stroke_width: args.get("strokeWidth").and_then(Value::as_f64),
                 };
-                if style.stroke_width.is_some() && let Some((library, _)) = sheet_icons::info(doc.nodes.get(node)) && library.stroke().is_none() {
+                if style.stroke_width.is_some() && let Some((library, _)) = sheet_icons::info(doc.nodes.get(node)) && !library.is_outline() {
                     return Err(ToolError(no_stroke(library)));
                 }
                 let variant = icon_variant(args)?;

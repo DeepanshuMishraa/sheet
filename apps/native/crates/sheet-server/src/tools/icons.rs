@@ -10,7 +10,7 @@ pub(super) fn libraries() -> Value {
         json!({
             "library": library.id(), "name": library.label(), "count": sheet_icons::count(library),
             "variants": library.variants().iter().map(|v| v.id()).collect::<Vec<_>>(),
-            "defaultVariant": Variant::Regular.id(), "supportsStrokeWidth": library.stroke().is_some(),
+            "defaultVariant": Variant::Regular.id(), "supportsStrokeWidth": library.is_outline(),
         })
     }).collect())
 }
