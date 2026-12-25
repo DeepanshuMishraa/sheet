@@ -528,42 +528,80 @@ pub fn is_icon(node: Option<&Node>) -> bool {
 
 /// The library and name of an icon node.
 pub fn info(node: Option<&Node>) -> Option<(Library, String)> {
-    match node {
-        Some(Node::Element(e)) if is_icon(node) => {
-            let lib = e.attributes.get("data-icon-library").and_then(|l| Library::parse(l)).unwrap_or(Library::Hugeicons);
-            Some((lib, e.attributes.get("data-icon-name").cloned().unwrap_or_default()))
-        }
-        _ => None,
+    let Node::Element(e) = node? else { return None };
+    if e.namespace != Namespace::Svg || e.tag != "svg" {
+        return None;
     }
+    let library = Library::parse(e.attributes.get("data-icon-library")?)?;
+    Some((library, e.attributes.get("data-icon-name")?.clone()))
 }
 
 /// The variant an icon node is drawn in.
 pub fn variant(node: Option<&Node>) -> Variant {
-    match node {
-        Some(Node::Element(e)) => match e.attributes.get("data-icon-library").and_then(|l| Library::parse(l)) {
-            Some(library) if library.is_outline() => {
-                let width = e.attributes.get("stroke-width").and_then(|w| w.parse::<f64>().ok());
-                library.variants().iter().copied().find(|v| library.stroke(*v) == width).unwrap_or_default()
-            }
-            _ => e.attributes.get(VARIANT).and_then(|v| Variant::parse(v)).unwrap_or_default(),
-        },
-        _ => Variant::Regular,
+    preset(node).unwrap_or_default()
+}
+
+pub fn preset(node: Option<&Node>) -> Option<Variant> {
+    let Node::Element(e) = node? else { return None };
+    let library = Library::parse(e.attributes.get("data-icon-library")?)?;
+    if library.is_outline() {
+        let width = e.styles.get("stroke-width").or_else(|| e.attributes.get("stroke-width"))?;
+        let width = width.trim().trim_end_matches("px").parse::<f64>().ok()?;
+        return library.variants().iter().copied().find(|v| library.stroke(*v) == Some(width));
     }
+    Some(e.attributes.get(VARIANT).and_then(|v| Variant::parse(v)).unwrap_or_default())
 }
 
 /// Redraws library icon `id` in `variant`, keeping its size, color and place. The error says
 /// why it can't be.
 pub fn variant_operations(doc: &Document, id: &str, variant: Variant) -> Result<Vec<Operation>, String> {
-    let (library, name) = doc.nodes.get(id).and_then(|n| {
-        let Node::Element(e) = n else { return None };
-        Some((Library::parse(e.attributes.get("data-icon-library")?)?, e.attributes.get("data-icon-name")?))
-    }).ok_or("Only icons from a library have variants. Nothing was changed.")?;
-    let Some(icon) = icon(library, name, variant) else { return Err(unavailable(library, name, variant)) };
-    if let Some(width) = library.stroke(variant) {
-        return Ok(style_operation(id, &Style { stroke_width: Some(width), ..Default::default() }).into_iter().collect());
+    let node = doc.nodes.get(id);
+    let (library, name) = info(node).ok_or("Only icons from a library have variants. Nothing was changed.")?;
+    if !library.has(variant) {
+        return Err(unavailable(library, &name, variant));
     }
-    let mut ops: Vec<Operation> = doc.index().children(id).iter().map(|child| Operation::NodeDelete { id: child.clone() }).collect();
-    ops.extend(shape_nodes(id, &icon).map(|node| Operation::NodeInsert { node }));
+    if preset(node) == Some(variant) {
+        return Ok(Vec::new());
+    }
+    if let Some(width) = library.stroke(variant) {
+        let attributes = BTreeMap::from([("stroke-width".into(), Some(num(width)))]);
+        let mut styles = BTreeMap::new();
+        if doc.element(id).is_some_and(|e| e.styles.contains_key("stroke-width")) {
+            styles.insert("stroke-width".into(), None);
+        }
+        return Ok(vec![Operation::NodePatch { id: id.to_owned(), patch: NodePatch::Element { tag: None, attributes, styles } }]);
+    }
+    let next = icon(library, &name, variant).ok_or_else(|| unavailable(library, &name, variant))?;
+    let current = crate::variant(node);
+    let index = doc.index();
+    let children = index.children(id);
+    let original = icon(library, &name, current).ok_or_else(|| unavailable(library, &name, current))?;
+    if children.len() != original.shapes.len() || children.iter().zip(&original.shapes).any(|(child, (tag, attrs))| {
+        !index.children(child).is_empty() || !doc.element(child).is_some_and(|e| e.tag == *tag && e.attributes.get("d") == attrs.get("d"))
+    }) {
+        return Err("This icon has edited paths. Insert another copy to choose a different style.".into());
+    }
+    let mut ops = Vec::new();
+    let keep = children.len().min(next.shapes.len());
+    for (child, (_, attrs)) in children.iter().rev().zip(next.shapes.iter().rev()) {
+        let attributes = ["d", "opacity"].map(|key| (key.into(), attrs.get(key).cloned())).into();
+        ops.push(Operation::NodePatch { id: child.clone(), patch: NodePatch::Element { tag: None, attributes, styles: BTreeMap::new() } });
+    }
+    for child in &children[..children.len() - keep] {
+        ops.push(Operation::NodeDelete { id: child.clone() });
+    }
+    if let Some(first) = children.first().and_then(|child| doc.element(child)) {
+        let extra = next.shapes.len() - keep;
+        for (i, mut node) in shape_nodes(id, &next).take(extra).enumerate() {
+            if let Node::Element(path) = &mut node {
+                path.order = first.order - (extra - i) as f64;
+                if let Some(fill) = first.styles.get("fill") {
+                    path.styles.insert("fill".into(), fill.clone());
+                }
+            }
+            ops.push(Operation::NodeInsert { node });
+        }
+    }
     let attributes = BTreeMap::from([(VARIANT.into(), (variant != Variant::Regular).then(|| variant.id().to_owned()))]);
     ops.push(Operation::NodePatch { id: id.to_owned(), patch: NodePatch::Element { tag: None, attributes, styles: BTreeMap::new() } });
     Ok(ops)

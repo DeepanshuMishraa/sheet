@@ -69,6 +69,20 @@ fn outline_libraries_draw_weights_as_stroke_widths() {
     }
 }
 
+#[test]
+fn phosphor_variant_edits_leave_custom_artwork_intact() {
+    use crate::{Library::Phosphor, Options, Variant};
+    use sheet_model::{Document, Node, Operation, Transaction};
+    let mut nodes = crate::nodes(Phosphor, "heart", &Options::default()).expect("heart");
+    let id = nodes[0].id().to_owned();
+    let Node::Element(path) = &mut nodes[1] else { panic!("path") };
+    path.attributes.insert("d".into(), "M0 0L10 10".into());
+    let doc = Document::empty("d", "D", 0.0)
+        .apply(&Transaction::new("Insert", nodes.into_iter().map(|node| Operation::NodeInsert { node }).collect())).expect("insert").document;
+    assert!(crate::variant_operations(&doc, &id, Variant::Regular).expect("unchanged").is_empty());
+    assert!(crate::variant_operations(&doc, &id, Variant::Fill).is_err());
+}
+
 mod custom_svg {
     use crate::svg::{SvgError, custom_nodes, looks_like_svg, parse, preview};
     use crate::Options;

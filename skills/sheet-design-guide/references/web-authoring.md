@@ -56,8 +56,7 @@ receive the enclosing frame PNG for inspection without an extra screenshot call.
 ```
 
 - `<sheet-icon name='search' size='18'/>` expands into the same editable SVG
-  as inserting a bundled icon. Defaults are Lucide and 24 px. For Hugeicons
-  use `library='hugeicons'` or
+  as inserting a bundled icon. Defaults are Lucide and 24 px. To switch, use `library='hugeicons'` or
   `library='phosphor'`. `variant='thin|light|regular|bold'` sets the weight;
   Phosphor also has `fill` and `duotone`. Check unfamiliar names with `searchIcons`.
 - Turn an empty `i`, `b`, `div` or `span` into independent sibling layers with
@@ -323,10 +322,10 @@ strip behavior, call a static drawing linked, or use `exportCode` as sync.
 Use a library for common UI glyphs. Reserve original SVG for artwork and
 custom marks; don't approximate familiar icons with emoji or text characters.
 
-1. `searchIcons { query, library? }` (libraries: `hugeicons`, `lucide`, `phosphor`).
+1. `searchIcons { query, library?, variant? }` (libraries: `hugeicons`, `lucide`, `phosphor`). A variant filters out libraries that do not offer it.
 2. `insertIcon` with the returned `library` and `name`, plus `parentId`, `size`,
-   `color`, `strokeWidth`. `variant` picks a weight (`thin`, `light`, `regular`,
-   `bold`); Phosphor adds `fill` and `duotone`, and takes no `strokeWidth`.
+   `color` and `variant` (`thin`, `light`, `regular`, `bold`). Phosphor adds `fill` and
+   `duotone`. For a custom outline width on Lucide or Hugeicons pass `strokeWidth` instead of `variant`.
 3. Restyle with `styleIcon` (`variant` redraws an icon in place). Icons draw with `currentColor`, so `color` (or the
    parent's text color) tints them.
 
