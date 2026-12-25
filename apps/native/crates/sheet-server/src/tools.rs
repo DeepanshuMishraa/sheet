@@ -571,7 +571,7 @@ impl Call<'_> {
         let name = str_arg(args, "name")?;
         let variant = icon_variant(args)?.unwrap_or_default();
         let stroke_width = args.get("strokeWidth").and_then(Value::as_f64);
-        if stroke_width.is_some() && library.stroke().is_none() {
+        if stroke_width.is_some() && !library.is_outline() {
             return Err(ToolError(no_stroke(library)));
         }
         let (doc, read_at) = load(db, design)?;
@@ -1100,7 +1100,7 @@ impl Call<'_> {
                     size: args.get("size").and_then(Value::as_f64),
                     stroke_width: args.get("strokeWidth").and_then(Value::as_f64),
                 };
-                if style.stroke_width.is_some() && let Some((library, _)) = sheet_icons::info(doc.nodes.get(node)) && library.stroke().is_none() {
+                if style.stroke_width.is_some() && let Some((library, _)) = sheet_icons::info(doc.nodes.get(node)) && !library.is_outline() {
                     return Err(ToolError(no_stroke(library)));
                 }
                 let mut ops = match icon_variant(args)? {

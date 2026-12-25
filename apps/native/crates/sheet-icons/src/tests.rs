@@ -47,6 +47,28 @@ fn a_placed_icon_changes_variant_in_place_and_undoes() {
     assert_eq!(undone.nodes, doc.nodes);
 }
 
+#[test]
+fn outline_libraries_draw_weights_as_stroke_widths() {
+    use crate::{Library, Options, Variant};
+    use sheet_model::{Document, Node, Operation, Transaction};
+    for library in [Library::Hugeicons, Library::Lucide] {
+        let widths: Vec<f64> = library.variants().iter().map(|v| library.stroke(*v).expect("outline")).collect();
+        assert!(widths.is_sorted_by(|a, b| a < b), "{}", library.id());
+        let nodes = crate::nodes(library, "search", &Options { variant: Variant::Thin, ..Default::default() }).expect("search");
+        let id = nodes[0].id().to_owned();
+        let doc = Document::empty("d", "D", 0.0)
+            .apply(&Transaction::new("Insert", nodes.into_iter().map(|node| Operation::NodeInsert { node }).collect())).expect("insert").document;
+        assert_eq!(crate::variant(doc.nodes.get(&id)), Variant::Thin);
+        let ops = crate::variant_operations(&doc, &id, Variant::Bold).expect("operations");
+        assert_eq!(ops.len(), 1, "the shapes stay as they are");
+        let bold = doc.apply(&Transaction::new("Variant", ops)).expect("apply").document;
+        let Some(Node::Element(svg)) = bold.nodes.get(&id) else { panic!("svg") };
+        assert_eq!(crate::variant(bold.nodes.get(&id)), Variant::Bold);
+        assert!(!svg.attributes.contains_key("data-icon-variant"));
+        assert!(crate::variant_operations(&doc, &id, Variant::Fill).is_err());
+    }
+}
+
 mod custom_svg {
     use crate::svg::{SvgError, custom_nodes, looks_like_svg, parse, preview};
     use crate::Options;

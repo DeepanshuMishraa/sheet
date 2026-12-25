@@ -87,7 +87,7 @@ impl Library {
     /// The variants this library draws, lightest first.
     pub fn variants(self) -> &'static [Variant] {
         match self {
-            Library::Hugeicons | Library::Lucide => &[Variant::Regular],
+            Library::Hugeicons | Library::Lucide => &[Variant::Thin, Variant::Light, Variant::Regular, Variant::Bold],
             Library::Phosphor => &Variant::ALL,
         }
     }
@@ -96,14 +96,26 @@ impl Library {
         self.variants().contains(&variant)
     }
 
-    /// The outline weight an icon is inserted with when none is asked for; `None` when its
-    /// shapes are filled and have no outline to widen.
-    pub fn stroke(self) -> Option<f64> {
-        match self {
-            Library::Hugeicons => Some(1.5),
-            Library::Lucide => Some(2.0),
-            Library::Phosphor => None,
+    /// The outline width that draws `variant`; `None` when the library's shapes are filled and
+    /// have no outline to widen.
+    pub fn stroke(self, variant: Variant) -> Option<f64> {
+        let [thin, light, regular, bold] = match self {
+            Library::Hugeicons => [0.75, 1.0, 1.5, 2.0],
+            Library::Lucide => [1.0, 1.5, 2.0, 2.5],
+            Library::Phosphor => return None,
+        };
+        match variant {
+            Variant::Thin => Some(thin),
+            Variant::Light => Some(light),
+            Variant::Regular => Some(regular),
+            Variant::Bold => Some(bold),
+            Variant::Fill | Variant::Duotone => None,
         }
+    }
+
+    /// Whether variants are outline widths of the same shapes.
+    pub fn is_outline(self) -> bool {
+        self.stroke(Variant::Regular).is_some()
     }
 
     /// The side of the square its shapes are drawn in.
@@ -450,7 +462,7 @@ fn svg_attributes(library: Library, icon: &Icon, variant: Variant, stroke: Optio
         attributes.insert(k.into(), v);
     };
     set("viewBox", format!("0 0 {side} {side}"));
-    match library.stroke() {
+    match library.stroke(variant) {
         Some(default) => {
             set("fill", "none".into());
             set("stroke", "currentColor".into());
@@ -463,13 +475,14 @@ fn svg_attributes(library: Library, icon: &Icon, variant: Variant, stroke: Optio
     set("aria-label", icon.name.clone());
     set("data-icon-library", library.id().into());
     set("data-icon-name", icon.name.clone());
-    if variant != Variant::Regular {
+    if !library.is_outline() && variant != Variant::Regular {
         set(VARIANT, variant.id().into());
     }
     attributes
 }
 
-/// The attribute naming an icon's variant; an icon without it is `Regular`.
+/// The attribute naming a filled icon's variant; one without it is `Regular`. An outline icon's
+/// variant is its `stroke-width`.
 const VARIANT: &str = "data-icon-variant";
 
 fn shape_nodes<'a>(svg: &'a str, icon: &'a Icon) -> impl Iterator<Item = Node> + 'a {
@@ -527,7 +540,13 @@ pub fn info(node: Option<&Node>) -> Option<(Library, String)> {
 /// The variant an icon node is drawn in.
 pub fn variant(node: Option<&Node>) -> Variant {
     match node {
-        Some(Node::Element(e)) => e.attributes.get(VARIANT).and_then(|v| Variant::parse(v)).unwrap_or_default(),
+        Some(Node::Element(e)) => match e.attributes.get("data-icon-library").and_then(|l| Library::parse(l)) {
+            Some(library) if library.is_outline() => {
+                let width = e.attributes.get("stroke-width").and_then(|w| w.parse::<f64>().ok());
+                library.variants().iter().copied().find(|v| library.stroke(*v) == width).unwrap_or_default()
+            }
+            _ => e.attributes.get(VARIANT).and_then(|v| Variant::parse(v)).unwrap_or_default(),
+        },
         _ => Variant::Regular,
     }
 }
@@ -540,6 +559,9 @@ pub fn variant_operations(doc: &Document, id: &str, variant: Variant) -> Result<
         Some((Library::parse(e.attributes.get("data-icon-library")?)?, e.attributes.get("data-icon-name")?))
     }).ok_or("Only icons from a library have variants. Nothing was changed.")?;
     let Some(icon) = icon(library, name, variant) else { return Err(unavailable(library, name, variant)) };
+    if let Some(width) = library.stroke(variant) {
+        return Ok(style_operation(id, &Style { stroke_width: Some(width), ..Default::default() }).into_iter().collect());
+    }
     let mut ops: Vec<Operation> = doc.index().children(id).iter().map(|child| Operation::NodeDelete { id: child.clone() }).collect();
     ops.extend(shape_nodes(id, &icon).map(|node| Operation::NodeInsert { node }));
     let attributes = BTreeMap::from([(VARIANT.into(), (variant != Variant::Regular).then(|| variant.id().to_owned()))]);

@@ -1246,7 +1246,7 @@ fn icons(t: &Theme, ed: &Editor) -> El {
                     let Some(icon) = sheet_icons::icon(lib, &name, variant) else { return el() };
                     el().size(36.0, 36.0).radius(8.0).center().hover(hover).press(hover).focusable(true)
                         .help(format!("{name} · {}", lib.label()))
-                        .child(sheet_render::icon_el_in(&icon.shapes, (lib.view_box(), lib.view_box()), 20.0, lib.stroke().unwrap_or_default() as f32, ink))
+                        .child(sheet_render::icon_el_in(&icon.shapes, (lib.view_box(), lib.view_box()), 20.0, lib.stroke(variant).unwrap_or_default() as f32, ink))
                         .on_press(move |s: &mut App| s.with_editor(|e, db| e.insert_icon(db, lib, &name)))
                 },
             )
@@ -2708,9 +2708,9 @@ mod tests {
         crate::workflow_tests::show_layers(&mut rt);
         rt.click("left-tabs/icons");
         rt.frame(0.016);
-        rt.click("icon-lib/Lucide");
+        rt.click("icon-lib/SVG");
         rt.frame(0.032);
-        assert!(rt.find("icon-variant").is_none(), "one style needs no menu");
+        assert!(rt.find("icon-variant").is_none(), "icons made from SVG have no styles");
         rt.click("icon-lib/Phosphor");
         rt.frame(0.048);
         assert!(rt.find("icon-variant").is_some());
@@ -2724,6 +2724,9 @@ mod tests {
             assert_eq!(sheet_icons::variant(id.as_ref().and_then(|id| e.doc.nodes.get(id))), Variant::Duotone);
             e.insert_icon(db, Library::Lucide, "Heart");
             assert_eq!(sheet_icons::variant(e.selected.as_ref().and_then(|id| e.doc.nodes.get(id))), Variant::Regular, "Lucide has no fill");
+            e.set_icon_variant(db, Variant::Bold);
+            let node = e.selected.as_ref().and_then(|id| e.doc.nodes.get(id));
+            assert_eq!(sheet_icons::variant(node), Variant::Bold);
         }));
     }
 
