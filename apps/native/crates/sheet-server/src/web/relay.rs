@@ -1,6 +1,6 @@
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 use flate2::{Compression, write::GzEncoder};
 use serde::Deserialize;
@@ -12,6 +12,8 @@ use tungstenite::{Message, WebSocket, stream::MaybeTlsStream};
 use super::*;
 
 pub const HOST: &str = "web.sheet.dipxsy.app";
+/// Parts of copies that may be on their way at once, 256 KB in all. A page's answer waits behind no more.
+const UNANSWERED: usize = 4;
 const TIMEOUT: Duration = Duration::from_secs(15);
 type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 type Failure = Box<dyn std::error::Error>;
@@ -101,7 +103,17 @@ pub(super) struct Replay {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Incoming {
-    Mirror { mirror: bool },
+    Mirror {
+        mirror: bool,
+        #[serde(default)]
+        parts: bool,
+        #[serde(default)]
+        have: HashMap<String, String>,
+        #[serde(default)]
+        room: usize,
+    },
+    Ended { ended: Vec<String> },
+    Ack { ack: usize },
     Removal { removed: String },
     Code { registered: String },
     Conflict { conflict: bool },
@@ -143,19 +155,20 @@ impl State {
         let browsers: Vec<_> = browsers.iter().map(|(b, live)| {
             let mut entry = json!({"id": b.id, "expiresAt": b.expires_at(), "sync": b.sync});
             if b.sync && *live {
-                entry["hash"] = b.hash.iter().map(|byte| format!("{byte:02x}")).collect::<String>().into();
+                entry["hash"] = b.hex().into();
             }
             entry
         }).collect();
-        Message::text(json!({"sync": 1, "browsers": browsers, "pendingRemoval": pending, "mirrorVersion": 1}).to_string())
+        Message::text(json!({"sync": 1, "browsers": browsers, "pendingRemoval": pending, "mirrorVersion": 1, "parts": 1, "logOut": 1}).to_string())
     }
 
     fn serve(self: &Arc<Self>, mut socket: Socket, addr: SocketAddr) -> Result<(), Failure> {
         let agent = ureq::AgentBuilder::new().redirects(0).try_proxy_from_env(false)
             .timeout_connect(TIMEOUT).timeout_read(Duration::from_secs(90)).timeout_write(TIMEOUT).build();
         let (send, receive) = sync_channel(128);
-        let (snapshots, copies) = sync_channel(2);
-        let mut mirror = None;
+        // The copies on their way to the cloud, and the parts of them it has not answered yet.
+        let mut mirror: Option<(Running, Receiver<snapshot::Copy>)> = None;
+        let mut unanswered = 0;
         let mut uploads = HashMap::<u32, RequestHead>::new();
         let mut running = HashMap::<u32, Running>::new();
         let mut announced = None;
@@ -176,10 +189,6 @@ impl State {
             }
             let batch: Vec<_> = receive.try_iter().take(128).collect();
             if let Some(frame) = self.roster(&mut roster) { socket.send(frame)?; }
-            let copy = copies.try_recv().ok().filter(|_| roster.iter().any(|(b, _)| b.sync && !b.ended()));
-            // More copies are likely right behind this one.
-            let copying = copy.is_some();
-            if let Some(frame) = copy { socket.write(frame)?; }
             for msg in batch {
                 let msg = match msg {
                     Out::Send(data) => data,
@@ -189,6 +198,22 @@ impl State {
                     }
                 };
                 socket.write(msg)?;
+            }
+            // What a page asked for has gone first. More copies are likely right behind these.
+            let mut copying = false;
+            while let Some((_, copies)) = &mirror && unanswered < UNANSWERED && let Ok(copy) = copies.try_recv() {
+                copying = true;
+                if !roster.iter().any(|(b, _)| b.sync && !b.ended()) { continue; }
+                match copy {
+                    snapshot::Copy::Part(bytes) => {
+                        unanswered += 1;
+                        socket.write(Message::binary(bytes))?;
+                    }
+                    snapshot::Copy::Whole(message) => {
+                        socket.write(message)?;
+                        break;
+                    }
+                }
             }
             socket.flush()?;
             let wait = Duration::from_millis(if running.is_empty() && !copying { 250 } else { 15 });
@@ -217,14 +242,17 @@ impl State {
                     if !upload.too_large { upload.bytes.extend_from_slice(data); }
                 }
                 Message::Text(text) if text != "pong" => match serde_json::from_str(&text)? {
-                    Incoming::Mirror { mirror: enabled } => {
+                    Incoming::Ack { ack } => unanswered = usize::saturating_sub(unanswered, ack),
+                    Incoming::Ended { ended } => self.end(&ended)?,
+                    Incoming::Mirror { mirror: enabled, parts, have, room } => {
                         drop(mirror.take());
                         if enabled && roster.iter().any(|(b, _)| b.sync && !b.ended()) {
                             let cancelled = Arc::new(AtomicBool::new(false));
-                            mirror = Some(Running(cancelled.clone()));
-                            let (state, send) = (self.clone(), snapshots.clone());
+                            let (send, copies) = sync_channel(UNANSWERED);
+                            mirror = Some((Running(cancelled.clone()), copies));
+                            let state = self.clone();
                             std::thread::Builder::new().name("sheet-cloud-copy".into()).stack_size(8 * 1024 * 1024)
-                                .spawn(move || state.mirror(send, &cancelled))?;
+                                .spawn(move || state.mirror(send, &cancelled, snapshot::Wanted { parts, have, room }))?;
                         }
                     }
                     Incoming::Removal { removed } => {
@@ -274,7 +302,7 @@ impl RequestHead {
     fn allowed(&self) -> bool {
         let parts: Vec<_> = self.path.split('/').collect();
         match (self.method.as_str(), parts.as_slice()) {
-            ("GET", ["", "library" | "image" | "kits"]) | ("POST", ["", "pair" | "designs" | "kits"]) => true,
+            ("GET", ["", "library" | "image" | "kits"]) | ("POST", ["", "pair" | "logout" | "designs" | "kits"]) => true,
             ("GET", ["", "kit", id]) | ("POST", ["", "kit", id, "delete"]) => valid_id(id),
             ("GET", ["", "public", id, "live" | "image"]) |
             ("GET", ["", "design", id, "live" | "picture" | "thumbnail"]) |
@@ -307,6 +335,7 @@ impl RequestHead {
         let head = json!({
             "id": self.id, "gzip": gzip, "status": reply.status(), "mime": reply.content_type(),
             "missing": reply.header("X-Sheet-Images").is_some(), "stale": reply.header("X-Sheet-Stale").is_some(),
+            "revision": reply.header("X-Sheet-Revision").and_then(|r| r.parse::<i64>().ok()),
         });
         send.send(Out::Send(Message::text(head.to_string())))?;
         let mut reader = reply.into_reader();
@@ -522,9 +551,14 @@ mod tests {
             (head["status"].as_u64().expect("status"), bytes.slice(4..))
         };
         web.new_code().expect("new");
-        let mut pair = request("/pair", "POST");
-        pair.bytes = json!({"code":web.code().expect("code").0,"name":"Browser"}).to_string().into_bytes();
-        let (status, bytes) = answer(pair);
+        // Tests share the process-wide slots, so this can find them busy.
+        let (status, bytes) = loop {
+            let mut pair = request("/pair", "POST");
+            pair.bytes = json!({"code":web.code().expect("code").0,"name":"Browser"}).to_string().into_bytes();
+            let answered = answer(pair);
+            if answered.0 != 503 { break answered; }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         assert_eq!(status, 200);
         let token: serde_json::Value = serde_json::from_slice(&bytes).expect("credential");
         let id = db.create("Sample").expect("design").id;

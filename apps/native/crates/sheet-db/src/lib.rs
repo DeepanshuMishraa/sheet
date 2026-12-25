@@ -1343,6 +1343,12 @@ impl Db {
         Db { conn, asset_dir: Some(path.with_file_name("assets")), shared: Arc::default(), focus_stamp: Default::default(), outbox: Default::default() }.asset_bytes(id)
     }
 
+    /// How many of these pictures the library has.
+    pub fn assets_held(&self, ids: &[String]) -> Result<usize, DbError> {
+        let mut find = self.conn.prepare_cached("SELECT 1 FROM asset WHERE id = ?1 AND user_id = ?2").map_err(sql("look for assets"))?;
+        ids.iter().try_fold(0, |n, id| Ok(n + usize::from(find.exists(params![id, LOCAL_USER]).map_err(sql("look for an asset"))?)))
+    }
+
     /// Opens the asset as a stream. Sidecar assets can go directly to an HTTP response.
     pub fn asset_reader(&self, id: &str) -> Result<Option<(String, usize, Box<dyn std::io::Read + Send>)>, DbError> {
         let row = self.conn.query_row(

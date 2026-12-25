@@ -3,6 +3,8 @@ import { expect, test } from 'bun:test'
 const origin = 'http://127.0.0.1:8790'
 const digest = value => new Bun.CryptoHasher('sha256').update(value).digest('hex')
 const random = () => Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url')
+// The relay lets one address connect and pair 20 times a minute, fewer than all of these tests need.
+const address = () => `10.0.${Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250)}`
 const path = '/design/design_test'
 const data = obj => `data: ${JSON.stringify(obj)}\n\n`
 const rename = (name, id) => Buffer.from(JSON.stringify({ id, edit: { kind: 'rename', name }, files: [] }) + '\n')
@@ -13,6 +15,7 @@ function library() {
   const device = digest(secret)
   const code = Array.from(crypto.getRandomValues(new Uint8Array(8)), n => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[n % 32]).join('')
   const browser = { id: 'browser_1', hash: digest(token), expiresAt: Date.now() + 604800000, sync: true }
+  const ip = address()
   const saved = []
   const kits = []
   const desktop = { gzip: false, wait: 0 }
@@ -21,7 +24,7 @@ function library() {
   const post = (route, body) => fetch(origin + route, { method: 'POST', headers, body })
   const edit = body => post(path + '/edit', body)
   const pair = async () => {
-    const response = await fetch(origin + '/pair', { method: 'POST', body: JSON.stringify({ code, name: 'Test' }) })
+    const response = await fetch(origin + '/pair', { method: 'POST', headers: { 'CF-Connecting-IP': ip }, body: JSON.stringify({ code, name: 'Test' }) })
     expect(response.status).toBe(200)
     const result = await response.json()
     expect(result.sync).toBe(browser.sync)
@@ -29,7 +32,7 @@ function library() {
     expect(result.token === `${device}.${token}`).toBeTrue()
   }
   async function connect(browsers = [browser], answer = () => 200, mirror = false) {
-    const ws = new WebSocket(origin.replace('http:', 'ws:') + '/connect', { headers: { Authorization: `Bearer ${secret}` } })
+    const ws = new WebSocket(origin.replace('http:', 'ws:') + '/connect', { headers: { Authorization: `Bearer ${secret}`, 'CF-Connecting-IP': ip } })
     ws.binaryType = 'arraybuffer'
     const requests = new Map()
     const send = object => ws.send(JSON.stringify(object))
@@ -122,7 +125,7 @@ function library() {
     await (await get('/image', { 'X-Sheet-Image': 'asset_test' })).text()
     await down()
   }
-  return { device, browser, pair, get, post, edit, connect, saved, kits, desktop, prepare }
+  return { secret, ip, device, browser, pair, get, post, edit, connect, saved, kits, desktop, prepare }
 }
 
 async function snapshot(response) {
@@ -326,4 +329,122 @@ test('cloud previews include unsent changes and invalid names never reach the jo
   const state = await preview.json()
   expect(state.document.nodes.b.text).toBe('é')
   expect(state.cloudEdits).toEqual([edit.toString('base64')])
+})
+
+/** A desktop that sends copies in parts, as the current app does. */
+async function mirroring(app, answer) {
+  const secret = app.secret
+  const ws = new WebSocket(origin.replace('http:', 'ws:') + '/connect', { headers: { Authorization: `Bearer ${secret}`, 'CF-Connecting-IP': app.ip } })
+  ws.binaryType = 'arraybuffer'
+  const heard = []
+  const waiting = []
+  const send = object => ws.send(JSON.stringify(object))
+  const until = async match => {
+    for (;;) {
+      const at = heard.findIndex(match)
+      if (at >= 0) return heard.splice(at, 1)[0]
+      await new Promise(resolve => waiting.push(resolve))
+    }
+  }
+  ws.onmessage = ({ data }) => {
+    if (typeof data !== 'string') return
+    const message = JSON.parse(data)
+    if (message.ready) answer?.(message, send, ws)
+    heard.push(message)
+    for (const wake of waiting.splice(0)) wake()
+  }
+  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject })
+  send({ sync: 1, browsers: app.browsers ?? [app.browser], mirrorVersion: 1, parts: 1, logOut: 1 })
+  /** One copy, 64 KB at a time, each part taken before the next. */
+  const copy = async (head, body) => {
+    const bytes = Buffer.from(body)
+    for (let at = 0; at === 0 || at < bytes.length; at += 65536) {
+      ws.send(Buffer.concat([Buffer.alloc(4), Buffer.from(JSON.stringify({ ...head, at, size: bytes.length }) + '\n'), bytes.subarray(at, at + 65536)]))
+      await until(message => message.ack)
+    }
+  }
+  const close = () => new Promise(resolve => { ws.onclose = resolve; ws.close() })
+  return { send, until, copy, close }
+}
+
+const live = (name, nodes = {}) => JSON.stringify({ document: { id: 'design_test', name, nodes }, turn: 1 })
+const list = revision => JSON.stringify({ designs: [{ id: 'design_test', name: 'Mirrored', revision }], public: [], accent: 'blue', language: 'en' })
+
+test('the desktop is told what the cloud holds and sends large copies in parts', async () => {
+  const app = library()
+  await app.prepare()
+  const desktop = await mirroring(app)
+  const first = await desktop.until(message => message.mirror)
+  expect(first.parts).toBe(true)
+  expect(first.room).toBeGreaterThan(1024 * 1024)
+  expect(first.have['/library']).toBeUndefined()
+  const hero = Buffer.alloc(200000, 7)
+  await desktop.copy({ copy: '/library', tag: 'list-1' }, list(3))
+  await desktop.copy({ copy: path + '/live', tag: 'doc-1' }, live('Mirrored', { a: { id: 'a', text: 'x'.repeat(100000) } }))
+  await desktop.copy({ asset: 'hero', type: 'image/png', tag: 'hero' }, hero)
+  await desktop.copy({ copy: path + '/thumbnail', type: 'image/png', tag: '3' }, 'thumb')
+
+  // The computer is on and answers nothing, so these can only be the cloud's own.
+  const picture = await app.get('/image', { 'X-Sheet-Image': 'asset:hero' })
+  expect(Buffer.from(await picture.arrayBuffer()).equals(hero)).toBeTrue()
+  const thumbnail = await app.get(path + '/thumbnail', { 'X-Sheet-Revision': '3' })
+  expect(thumbnail.headers.get('X-Sheet-Revision')).toBe('3')
+  expect(await thumbnail.text()).toBe('thumb')
+  expect((await (await app.get('/copy/library')).json()).designs[0].name).toBe('Mirrored')
+  const copy = await (await app.get('/copy' + path)).json()
+  expect(copy.document.nodes.a.text.length).toBe(100000)
+  expect(copy.cloudEdits).toEqual([])
+  expect((await app.get('/copy/design/other')).status).toBe(404)
+  expect((await app.get('/copy/library', { 'X-Sheet-Sync': '0' })).status).toBe(404)
+  await desktop.close()
+
+  const again = await mirroring(app)
+  const { have } = await again.until(message => message.mirror)
+  expect(have['/library']).toBe('list-1')
+  expect(have[path + '/live']).toBe('doc-1')
+  expect(have['asset:hero']).toBeDefined()
+  expect(have[path + '/thumbnail']).toBe('3')
+  await again.close()
+})
+
+test('logging out works at once with the desktop closed, after its queued edits', async () => {
+  const app = library()
+  await app.prepare()
+  expect((await app.edit(rename('Last words', 'edit_out'))).status).toBe(202)
+  expect((await app.post('/logout')).status).toBe(200)
+  expect((await app.get('/library')).status).toBe(403)
+  expect((await app.get('/copy/library')).status).toBe(403)
+  expect((await app.get('/library', { 'X-Sheet-Sync': '0' })).status).toBe(403)
+  let replayed = false
+  const desktop = await mirroring(app, ({ id }, send) => {
+    replayed = true
+    send({ id, status: 200, mime: 'application/json' })
+    send({ id, done: true })
+  })
+  const { ended } = await desktop.until(message => message.ended)
+  expect(ended).toEqual([app.browser.hash])
+  expect(replayed).toBe(true)
+  // Until the desktop drops it from its list, the token stays dead.
+  expect((await app.get('/library')).status).toBe(403)
+  await desktop.close()
+})
+
+test('logging out with the desktop open tells it straight away', async () => {
+  const app = library()
+  await app.prepare()
+  const desktop = await mirroring(app)
+  await desktop.until(message => message.mirror)
+  expect((await app.post('/logout')).status).toBe(200)
+  expect((await desktop.until(message => message.ended)).ended).toEqual([app.browser.hash])
+  expect((await app.get('/copy/library')).status).toBe(403)
+  await desktop.close()
+})
+
+test('an older desktop lets a logged out browser back in no more than a new one does', async () => {
+  const app = library()
+  await app.prepare()
+  expect((await app.post('/logout')).status).toBe(200)
+  const down = await app.connect()
+  expect((await app.get('/library')).status).toBe(403)
+  await down()
 })

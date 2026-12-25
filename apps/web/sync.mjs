@@ -7,6 +7,7 @@ const maxQueue = 8 * 1024 * 1024
 const chunkSize = 512 * 1024
 const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', { fatal: true })
+const isPicture = path => path.startsWith('asset:') || path.startsWith('/image:') || path.includes('/picture:')
 const validId = id => typeof id === 'string' && /^[\w-]{1,80}$/.test(id)
 const validName = name => typeof name === 'string' && name.trim() && [...name].length <= 200 && !/\p{Cc}/u.test(name)
 
@@ -70,7 +71,12 @@ export class Sync {
       CREATE TRIGGER IF NOT EXISTS remove_edit AFTER DELETE ON edits BEGIN
         DELETE FROM parts WHERE key = 'edit:' || OLD.seq;
       END;
+      CREATE TABLE IF NOT EXISTS ended (hash TEXT PRIMARY KEY, at INTEGER NOT NULL);
     `)
+    // What the desktop calls this version of a copy, so it need not send it again.
+    if (!this.sql.exec('SELECT * FROM copies LIMIT 0').columnNames.includes('tag')) {
+      this.sql.exec('ALTER TABLE copies ADD COLUMN tag TEXT')
+    }
   }
 
   one(query, ...params) {
@@ -80,8 +86,8 @@ export class Sync {
   async schedule() {
     const time = this.one(`SELECT min(deadline) AS deadline FROM (
       SELECT min(expires) AS deadline FROM sessions UNION ALL SELECT min(expires) FROM copies
-      UNION ALL SELECT min(accepted) + ? FROM edits
-    )`, editLife)?.deadline
+      UNION ALL SELECT min(accepted) + ? FROM edits UNION ALL SELECT min(at) + ? FROM ended
+    )`, editLife, editLife)?.deadline
     if (time) await this.storage.setAlarm(time)
   }
 
@@ -89,17 +95,21 @@ export class Sync {
     this.sql.exec('DELETE FROM sessions WHERE expires <= ?', now)
     this.sql.exec('DELETE FROM copies WHERE expires <= ?', now)
     this.sql.exec('DELETE FROM edits WHERE accepted <= ?', now - editLife)
+    this.sql.exec('DELETE FROM ended WHERE at <= ?', now - editLife)
     if (!this.one('SELECT 1 FROM sessions LIMIT 1')) this.sql.exec('DELETE FROM copies')
   }
 
   reconcile(browsers) {
     const now = Date.now()
     const active = new Set()
+    const listed = new Set()
     this.storage.transactionSync(() => {
       for (const { id, sync, hash, expiresAt } of browsers) {
         if (sync !== true || !validId(id) || !Number.isSafeInteger(expiresAt)) continue
         active.add(id)
-        if (expiresAt > now && typeof hash === 'string' && /^[0-9a-f]{64}$/.test(hash)) {
+        const valid = expiresAt > now && typeof hash === 'string' && /^[0-9a-f]{64}$/.test(hash)
+        if (valid) listed.add(hash)
+        if (valid && !this.ended(hash)) {
           this.sql.exec(`INSERT INTO sessions VALUES (?, ?, ?) ON CONFLICT(browser)
             DO UPDATE SET hash = excluded.hash, expires = min(expires,excluded.expires)`,
             hash, id, Math.min(expiresAt, now + sessionLife))
@@ -113,8 +123,26 @@ export class Sync {
           this.sql.exec('DELETE FROM edits WHERE browser = ?', browser)
         }
       }
+      // The desktop has let go of these, so there is nothing left to tell it.
+      for (const hash of this.endings()) if (!listed.has(hash)) this.sql.exec('DELETE FROM ended WHERE hash = ?', hash)
       this.expire(now)
     })
+  }
+
+  /** Logs a browser out for good. Edits it already made still reach the desktop. */
+  end(hash) {
+    this.storage.transactionSync(() => {
+      this.sql.exec('INSERT OR IGNORE INTO ended VALUES (?, ?)', hash, Date.now())
+      this.revoke(hash)
+    })
+  }
+
+  ended(hash) {
+    return !!this.one('SELECT 1 FROM ended WHERE hash = ?', hash)
+  }
+
+  endings() {
+    return this.sql.exec('SELECT hash FROM ended').toArray().map(row => row.hash)
   }
 
   session(hash) {
@@ -130,7 +158,7 @@ export class Sync {
     this.expire()
   }
 
-  capture(path, type, hash, epoch) {
+  capture(path, type, hash, epoch, tag) {
     const events = type === 'text/event-stream'
     const text = new TextDecoder()
     let pending = ''
@@ -166,7 +194,7 @@ export class Sync {
       const bytes = new Uint8Array(length)
       let at = 0
       for (const part of chunks) { bytes.set(part, at); at += part.length }
-      this.store(path, type, bytes, this.session(hash), epoch)
+      this.store(path, type, bytes, this.session(hash), epoch, 0, tag)
     }
     return { push, finish }
   }
@@ -189,16 +217,50 @@ export class Sync {
     this.sql.exec('DELETE FROM copies WHERE path = ?', path)
   }
 
-  store(path, type, bytes, session, epoch, turn = 0) {
+  room() {
+    return maxCache - this.one('SELECT coalesce(sum(size),0) AS total FROM copies').total
+  }
+
+  store(path, type, bytes, session, epoch, turn = 0, tag = null) {
     if (!session || session.expires <= Date.now()) return
     this.storage.transactionSync(() => {
       this.forget(path)
       if (bytes.length > maxSnapshot) return
-      const { total } = this.one('SELECT coalesce(sum(size),0) AS total FROM copies')
-      if (total + bytes.length > maxCache) return
-      this.sql.exec('INSERT INTO copies VALUES (?, ?, ?, ?, ?, ?)', path, type, bytes.length, session.expires, epoch, turn)
+      let short = bytes.length - this.room()
+      if (short > 0) {
+        // Pictures make way for designs, never the other way round.
+        if (isPicture(path)) return
+        for (const old of this.sql.exec('SELECT path,size FROM copies ORDER BY rowid').toArray()) {
+          if (short <= 0) break
+          if (!isPicture(old.path)) continue
+          this.forget(old.path)
+          short -= old.size
+        }
+        if (short > 0) return
+      }
+      this.sql.exec('INSERT INTO copies (path,type,size,expires,epoch,turn,tag) VALUES (?,?,?,?,?,?,?)',
+        path, type, bytes.length, session.expires, epoch, turn, tag)
       this.write(path, bytes)
     })
+  }
+
+  /** What is here already, for a desktop about to bring the copies up to date. */
+  held(session) {
+    // The copies are the library's, so they last as long as the longest session does.
+    this.sql.exec('UPDATE copies SET expires = ? WHERE expires < ?', session.expires, session.expires)
+    const have = {}
+    for (const { path, tag } of this.sql.exec('SELECT path,tag FROM copies').toArray()) {
+      if (tag !== null || path.startsWith('asset:')) have[path] = tag ?? ''
+    }
+    return have
+  }
+
+  /** Drops the pictures no design shows any more. */
+  prune(assets) {
+    const shown = new Set(assets)
+    for (const { path } of this.sql.exec("SELECT path FROM copies WHERE path LIKE 'asset:%'").toArray()) {
+      if (!shown.has(path.slice(6))) this.forget(path)
+    }
   }
 
   copy(path) {
@@ -206,7 +268,11 @@ export class Sync {
     if (meta) return { ...meta, bytes: this.read(path, meta.size) }
   }
 
-  remember(path, message, session, epoch) {
+  tag(path) {
+    return this.one('SELECT tag FROM copies WHERE path = ? AND expires > ?', path, Date.now())?.tag ?? null
+  }
+
+  remember(path, message, session, epoch, tag = null) {
     if (!session) return
     if (path === '/library') {
       if (!Array.isArray(message.designs)) return
@@ -215,7 +281,10 @@ export class Sync {
       if (prior) {
         const { designs, kits = [] } = JSON.parse(decoder.decode(prior.bytes))
         for (const head of designs) {
-          if (heads.get(head.id)?.revision !== head.revision) this.forget(`/design/${head.id}/thumbnail`)
+          const now = heads.get(head.id)?.revision
+          const thumbnail = `/design/${head.id}/thumbnail`
+          // The new one may have come before the list did.
+          if (now !== head.revision && this.tag(thumbnail) !== String(now)) this.forget(thumbnail)
         }
         for (const { id, at } of kits) {
           if (!message.kits?.some(kit => kit.id === id && kit.at === at)) this.forget(`/kit/${id}`)
@@ -224,7 +293,7 @@ export class Sync {
       for (const { path } of this.sql.exec("SELECT path FROM copies WHERE path LIKE '/design/%'").toArray()) {
         if (!heads.has(path.split('/')[2])) this.forget(path)
       }
-      this.store(path, 'application/json', encoder.encode(JSON.stringify(message)), session, epoch)
+      this.store(path, 'application/json', encoder.encode(JSON.stringify(message)), session, epoch, 0, tag)
       for (const { design } of this.sql.exec('SELECT DISTINCT design FROM edits WHERE status = 200').toArray()) {
         if (!heads.has(design)) {
           this.sql.exec('DELETE FROM edits WHERE status = 200 AND design = ?', design)
@@ -239,6 +308,7 @@ export class Sync {
     const same = prior?.epoch === epoch
     if (!message.document && !same) return
     if (same && (message.turn === undefined || message.turn <= prior.turn)) {
+      if (tag && message.turn === prior.turn) this.sql.exec('UPDATE copies SET tag = ? WHERE path = ?', tag, path)
       if (message.document && message.turn === prior.turn && session.expires > prior.expires) {
         this.sql.exec('UPDATE copies SET expires = ? WHERE path = ?', session.expires, path)
       }
@@ -246,7 +316,7 @@ export class Sync {
     }
     const next = updateSnapshot(message.document ? null : JSON.parse(decoder.decode(prior.bytes)), message)
     if (!next || next.document.id !== design) return
-    this.store(path, 'application/json', encoder.encode(JSON.stringify(next)), session, epoch, next.turn ?? 0)
+    this.store(path, 'application/json', encoder.encode(JSON.stringify(next)), session, epoch, next.turn ?? 0, tag)
     if (message.document) this.sql.exec("DELETE FROM edits WHERE design = ? AND status = 200 AND action IN ('designs','edit')", design)
   }
 
