@@ -81,6 +81,9 @@ struct RequestHead {
     method: String,
     auth: String,
     image: String,
+    /// The version the relay holds of the picture that is asked for.
+    #[serde(default)]
+    have: String,
     guest: String,
     replay: Option<Replay>,
     /// The relay passes a compressed answer on as it is.
@@ -112,6 +115,7 @@ enum Incoming {
         #[serde(default)]
         room: usize,
     },
+    Stored { stored: HashMap<String, String>, room: usize },
     Ended { ended: Vec<String> },
     Ack { ack: usize },
     Removal { removed: String },
@@ -167,7 +171,7 @@ impl State {
             .timeout_connect(TIMEOUT).timeout_read(Duration::from_secs(90)).timeout_write(TIMEOUT).build();
         let (send, receive) = sync_channel(128);
         // The copies on their way to the cloud, and the parts of them it has not answered yet.
-        let mut mirror: Option<(Running, Receiver<snapshot::Copy>)> = None;
+        let mut mirror: Option<(Running, Receiver<snapshot::Copy>, std::sync::mpsc::Sender<snapshot::Stored>)> = None;
         let mut unanswered = 0;
         let mut uploads = HashMap::<u32, RequestHead>::new();
         let mut running = HashMap::<u32, Running>::new();
@@ -201,7 +205,7 @@ impl State {
             }
             // What a page asked for has gone first. More copies are likely right behind these.
             let mut copying = false;
-            while let Some((_, copies)) = &mirror && unanswered < UNANSWERED && let Ok(copy) = copies.try_recv() {
+            while let Some((_, copies, _)) = &mirror && unanswered < UNANSWERED && let Ok(copy) = copies.try_recv() {
                 copying = true;
                 if !roster.iter().any(|(b, _)| b.sync && !b.ended()) { continue; }
                 match copy {
@@ -243,16 +247,20 @@ impl State {
                 }
                 Message::Text(text) if text != "pong" => match serde_json::from_str(&text)? {
                     Incoming::Ack { ack } => unanswered = usize::saturating_sub(unanswered, ack),
+                    Incoming::Stored { stored, room } => {
+                        if let Some((_, _, answer)) = &mirror { let _ = answer.send(snapshot::Stored { assets: stored, room }); }
+                    }
                     Incoming::Ended { ended } => self.end(&ended)?,
                     Incoming::Mirror { mirror: enabled, parts, have, room } => {
                         drop(mirror.take());
                         if enabled && roster.iter().any(|(b, _)| b.sync && !b.ended()) {
                             let cancelled = Arc::new(AtomicBool::new(false));
                             let (send, copies) = sync_channel(UNANSWERED);
-                            mirror = Some((Running(cancelled.clone()), copies));
+                            let (answer, answers) = std::sync::mpsc::channel();
+                            mirror = Some((Running(cancelled.clone()), copies, answer));
                             let state = self.clone();
                             std::thread::Builder::new().name("sheet-cloud-copy".into()).stack_size(8 * 1024 * 1024)
-                                .spawn(move || state.mirror(send, &cancelled, snapshot::Wanted { parts, have, room }))?;
+                                .spawn(move || state.mirror(send, &cancelled, snapshot::Wanted { parts, have, room, answers }))?;
                         }
                     }
                     Incoming::Removal { removed } => {
@@ -324,7 +332,7 @@ impl RequestHead {
         if !self.allowed() { return Err("Unexpected request".into()); }
         let req = agent.request(&self.method, &format!("http://{addr}{}", self.path))
             .set("Host", HOST).set("Authorization", &self.auth).set("X-Sheet-Image", &self.image)
-            .set("X-Sheet-Guest", &self.guest).set("Accept-Encoding", "identity");
+            .set("X-Sheet-Have", &self.have).set("X-Sheet-Guest", &self.guest).set("Accept-Encoding", "identity");
         let reply = if self.method == "POST" { req.send_bytes(&self.bytes) } else { req.call() };
         let reply = match reply {
             Ok(r) | Err(ureq::Error::Status(_, r)) => r,
@@ -335,6 +343,7 @@ impl RequestHead {
         let head = json!({
             "id": self.id, "gzip": gzip, "status": reply.status(), "mime": reply.content_type(),
             "missing": reply.header("X-Sheet-Images").is_some(), "stale": reply.header("X-Sheet-Stale").is_some(),
+            "version": reply.header("X-Sheet-Version"),
             "revision": reply.header("X-Sheet-Revision").and_then(|r| r.parse::<i64>().ok()),
         });
         send.send(Out::Send(Message::text(head.to_string())))?;
@@ -368,7 +377,7 @@ mod tests {
 
     fn request(path: &str, method: &str) -> RequestHead {
         RequestHead { id: 17, path: path.into(), method: method.into(), auth: String::new(),
-            guest: String::new(), image: String::new(), replay: None, gzip: false, too_large: false, bytes: Vec::new() }
+            guest: String::new(), image: String::new(), have: String::new(), replay: None, gzip: false, too_large: false, bytes: Vec::new() }
     }
 
     #[test]

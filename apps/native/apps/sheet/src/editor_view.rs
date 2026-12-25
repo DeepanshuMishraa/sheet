@@ -1250,7 +1250,7 @@ fn icons(t: &Theme, ed: &Editor) -> El {
     let query = &ed.icon_query.text;
     let ink = t.ink;
     let hover = t.hover;
-    let grid = memo("icon-grid", (query, library, variant, t.dark, crate::i18n::current(), sheet_icons::loading()), || {
+    let grid = memo("icon-grid", (query, library, variant, t.dark, crate::i18n::current(), sheet_icons::loading(), sheet_icons::arrived()), || {
         let found = std::rc::Rc::new(sheet_icons::search_variant(query, library, variant, usize::MAX));
         if found.is_empty() {
             return label(if sheet_icons::loading() { tr!("Loading icons…") } else { tr!("No icons match.") }, ty::SM, ink.alpha(0.5)).px(12.0);
@@ -1269,7 +1269,7 @@ fn icons(t: &Theme, ed: &Editor) -> El {
                         .on_press(move |s: &mut App| s.with_editor(|e, db| e.insert_icon(db, lib, &name)))
                 },
             )
-            .virtual_rows_version((query, library, variant, sheet_icons::loading()))
+            .virtual_rows_version((query, library, variant, sheet_icons::arrived()))
     });
     let scroll_key = format!("icons/{}/{query}", library.map_or("all", |l| l.id()));
     col().key("icons-panel")

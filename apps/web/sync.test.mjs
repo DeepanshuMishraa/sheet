@@ -332,7 +332,7 @@ test('cloud previews include unsent changes and invalid names never reach the jo
 })
 
 /** A desktop that sends copies in parts, as the current app does. */
-async function mirroring(app, answer) {
+async function mirroring(app, answer, asked = []) {
   const secret = app.secret
   const ws = new WebSocket(origin.replace('http:', 'ws:') + '/connect', { headers: { Authorization: `Bearer ${secret}`, 'CF-Connecting-IP': app.ip } })
   ws.binaryType = 'arraybuffer'
@@ -349,6 +349,7 @@ async function mirroring(app, answer) {
   ws.onmessage = ({ data }) => {
     if (typeof data !== 'string') return
     const message = JSON.parse(data)
+    if (message.path) asked.push(message)
     if (message.ready) answer?.(message, send, ws)
     heard.push(message)
     for (const wake of waiting.splice(0)) wake()
@@ -382,7 +383,12 @@ test('the desktop is told what the cloud holds and sends large copies in parts',
   await desktop.copy({ copy: '/library', tag: 'list-1' }, list(3))
   await desktop.copy({ copy: path + '/live', tag: 'doc-1' }, live('Mirrored', { a: { id: 'a', text: 'x'.repeat(100000) } }))
   await desktop.copy({ asset: 'hero', type: 'image/png', tag: 'hero' }, hero)
-  await desktop.copy({ copy: path + '/thumbnail', type: 'image/png', tag: '3' }, 'thumb')
+  await desktop.copy({ copy: path + '/thumbnail', type: 'image/png', tag: '3.abc' }, 'thumb')
+
+  desktop.send({ shown: ['hero'] })
+  const { stored, room } = await desktop.until(message => message.stored)
+  expect(stored).toEqual({ 'asset:hero': 'hero' })
+  expect(room).toBeLessThan(first.room - hero.length)
 
   // The computer is on and answers nothing, so these can only be the cloud's own.
   const picture = await app.get('/image', { 'X-Sheet-Image': 'asset:hero' })
@@ -402,8 +408,8 @@ test('the desktop is told what the cloud holds and sends large copies in parts',
   const { have } = await again.until(message => message.mirror)
   expect(have['/library']).toBe('list-1')
   expect(have[path + '/live']).toBe('doc-1')
-  expect(have['asset:hero']).toBeDefined()
-  expect(have[path + '/thumbnail']).toBe('3')
+  expect(have['asset:hero']).toBe('hero')
+  expect(have[path + '/thumbnail']).toBe('3.abc')
   await again.close()
 })
 
@@ -448,3 +454,70 @@ test('an older desktop lets a logged out browser back in no more than a new one 
   expect((await app.get('/library')).status).toBe(403)
   await down()
 })
+
+test('a stored picture is confirmed by an open desktop, and a replaced one is fetched', async () => {
+  const app = library()
+  await app.prepare()
+  let current = 'v1'
+  const asked = []
+  const desktop = await mirroring(app, ({ id }, send, ws) => {
+    const same = asked.at(-1).have === current
+    if (same) send({ id, status: 304, mime: 'image/png' })
+    else {
+      send({ id, status: 200, mime: 'image/png', version: current })
+      const body = Buffer.from('....new pixels')
+      body.writeUInt32BE(id)
+      ws.send(body)
+    }
+    send({ id, done: true })
+  }, asked)
+  await desktop.until(message => message.mirror)
+  await desktop.copy({ asset: 'hero', type: 'image/png', tag: 'v1' }, 'old pixels')
+  const get = async () => (await app.get('/image', { 'X-Sheet-Image': 'asset:hero' })).text()
+  expect(await get()).toBe('old pixels')
+  expect(asked.at(-1).have).toBe('v1')
+  current = 'v2'
+  expect(await get()).toBe('new pixels')
+  // The answer took the old one's place, with its version.
+  expect(await get()).toBe('new pixels')
+  expect(asked.at(-1).have).toBe('v2')
+  await desktop.close()
+  expect(await get()).toBe('new pixels')
+})
+
+test('with the desktop closed, a thumbnail of another revision gives way to the design itself', async () => {
+  const app = library()
+  await app.prepare()
+  const desktop = await mirroring(app)
+  await desktop.until(message => message.mirror)
+  await desktop.copy({ copy: path + '/live', tag: 'doc' }, live('Newer'))
+  await desktop.copy({ copy: path + '/thumbnail', type: 'image/png', tag: '3.abc' }, 'thumb')
+  await desktop.close()
+  expect((await app.get(path + '/thumbnail', { 'X-Sheet-Revision': '3' })).status).toBe(200)
+  const newer = await app.get(path + '/thumbnail', { 'X-Sheet-Revision': '4' })
+  expect(newer.status).toBe(203)
+  expect((await newer.json()).document.name).toBe('Newer')
+})
+
+test('pictures are given up only for a design that then fits', async () => {
+  const app = library()
+  await app.prepare()
+  const desktop = await mirroring(app)
+  await desktop.until(message => message.mirror)
+  const mb = n => Buffer.alloc(n * 1024 * 1024, 1)
+  const designs = Array.from({ length: 21 }, (_, i) => ({ id: `d${i}`, name: 'd', revision: 1 }))
+  await desktop.copy({ copy: '/library', tag: 'l' }, JSON.stringify({ designs, public: [], accent: 'blue', language: 'en' }))
+  const design = (i, n) => desktop.copy({ copy: `/design/d${i}/thumbnail`, type: 'image/png', tag: '1.x' }, mb(n))
+  for (let i = 0; i < 20; i++) await design(i, 3)
+  await desktop.copy({ asset: 'hero', type: 'image/png', tag: 'v1' }, mb(2))
+  const held = async () => {
+    desktop.send({ shown: ['hero'] })
+    return (await desktop.until(message => message.stored)).stored
+  }
+  // A little over 62 MB are taken, 2 MB of them by the picture. Another 4 MB would not fit even without it.
+  await design(20, 4)
+  expect(await held()).toEqual({ 'asset:hero': 'v1' })
+  await design(20, 3)
+  expect(await held()).toEqual({})
+  await desktop.close()
+}, 30000)

@@ -1343,10 +1343,11 @@ impl Db {
         Db { conn, asset_dir: Some(path.with_file_name("assets")), shared: Arc::default(), focus_stamp: Default::default(), outbox: Default::default() }.asset_bytes(id)
     }
 
-    /// How many of these pictures the library has.
-    pub fn assets_held(&self, ids: &[String]) -> Result<usize, DbError> {
-        let mut find = self.conn.prepare_cached("SELECT 1 FROM asset WHERE id = ?1 AND user_id = ?2").map_err(sql("look for assets"))?;
-        ids.iter().try_fold(0, |n, id| Ok(n + usize::from(find.exists(params![id, LOCAL_USER]).map_err(sql("look for an asset"))?)))
+    /// Names the bytes stored under an asset's ID, which loading a project's files can replace.
+    pub fn asset_version(&self, id: &str) -> Result<Option<String>, DbError> {
+        self.conn.prepare_cached("SELECT created_at || '-' || size || '-' || rowid FROM asset WHERE id = ?1 AND user_id = ?2")
+            .and_then(|mut find| find.query_row(params![id, LOCAL_USER], |r| r.get(0)).optional())
+            .map_err(sql("read an asset's version"))
     }
 
     /// Opens the asset as a stream. Sidecar assets can go directly to an HTTP response.

@@ -22,7 +22,7 @@ pub(super) enum Recipient {
 impl Recipient {
     fn send(self, req: Request, bytes: Option<Arc<[u8]>>) {
         match self {
-            Self::Browser(browser) => send_image(&browser, req, bytes),
+            Self::Browser(browser) => send_image(&browser, req, bytes, None),
             Self::Public(picture) => picture.send(req, bytes),
         }
     }
@@ -97,13 +97,15 @@ impl Read for Delivery<'_> {
     }
 }
 
-fn send_image(browser: &Browser, req: Request, bytes: Option<Arc<[u8]>>) {
+fn send_image(browser: &Browser, req: Request, bytes: Option<Arc<[u8]>>, version: Option<&str>) {
     let _ = if browser.ended() {
         req.respond(error(403))
     } else if let Some(bytes) = bytes && let Some(mime) = mime(&bytes) {
         let len = bytes.len();
         let body = Delivery { data: Cursor::new(bytes), deadline: Instant::now() + GUEST_TTL, browser };
-        req.respond(reply(200, mime, &[][..]).with_data(body, Some(len)))
+        let mut found = reply(200, mime, &[][..]);
+        if let Some(h) = version.and_then(|v| crate::header("X-Sheet-Version", v)) { found.add_header(h); }
+        req.respond(found.with_data(body, Some(len)))
     } else {
         req.respond(error(404))
     };
@@ -114,6 +116,13 @@ impl State {
         let Some(encoded) = header(&req, "X-Sheet-Image") else { let _ = req.respond(error(400)); return };
         let src = String::from_utf8_lossy(&sheet_render::images::percent_decode(encoded)).into_owned();
         if let Some(id) = asset_id(&src) {
+            // Read before the bytes: a picture replaced in between is then sent again rather than taken for the new one.
+            let version = db.asset_version(id).ok().flatten();
+            // The relay has this very picture, and needs only to hear that it still holds.
+            if version.is_some() && header(&req, "X-Sheet-Have") == version.as_deref() {
+                let _ = req.respond(if browser.ended() { error(403) } else { reply(304, "image/png", &[][..]) });
+                return;
+            }
             let Some((_, bytes)) = db.asset_bytes(id).ok().flatten() else {
                 // The edit that brings it can still be on its way.
                 let mut missing = error(404);
@@ -121,7 +130,7 @@ impl State {
                 let _ = req.respond(missing);
                 return;
             };
-            return send_image(&browser, req, Some(bytes.into()));
+            return send_image(&browser, req, Some(bytes.into()), version.as_deref());
         }
         if !src.starts_with("https://") && !src.starts_with("http://") {
             let _ = req.respond(error(404));

@@ -131,7 +131,7 @@ The web version is the desktop editor running in a browser. Your desktop library
 
 The browser signs out **seven days after pairing**, even if you use it every day. Pair again with a fresh code for another seven days. The interface follows the desktop language while connected and uses the last synced language while the desktop is away.
 
-To log out sooner, choose **Log out…** in the **…** menu on the home screen or in the **File** menu. The pairing ends and the browser's copies are removed. With cloud sync this also works while your computer is off. Without it, a computer that is off can't be told: remove the browser in **Pair** once it is back.
+To log out sooner, choose **Log out…** in the **…** menu on the home screen or in the **File** menu. The pairing ends and the browser's copies are removed. With cloud sync this also works while your computer is off. Without it, a computer that is off can't be told. The browser says so and can log out **only here**; remove it in **Pair** once the computer is back.
 
 **A paired browser can open, change and delete every design in the library.** Pair only browsers you control. Click **Remove** to revoke a browser. The desktop refuses further edits immediately. Cloud access and undelivered edits for that browser are removed when the relay receives the change. This cannot take back anything already downloaded.
 

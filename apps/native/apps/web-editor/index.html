@@ -43,12 +43,13 @@
       #boot #leave { position: absolute; top: 9px; right: 12px; height: 30px; padding: 0 12px; border-radius: 10px; background: none; color: light-dark(#6b6b68, #9c9c99); font-size: 13px; font-weight: 500 }
       #boot #leave:hover { background: light-dark(#0000000d, #ffffff14) }
       .design #leave { display: none }
-      #boot dialog { width: 320px; box-sizing: border-box; border: 0; border-radius: 18px; padding: 20px; background: light-dark(#fff, #242424); color: inherit; font: inherit; box-shadow: 0 16px 48px #0003 }
+      #boot dialog { width: 360px; max-width: calc(100% - 32px); text-align: left; box-sizing: border-box; border: 0; border-radius: 18px; padding: 20px; background: light-dark(#fff, #242424); color: inherit; font: inherit; box-shadow: 0 16px 48px #0003 }
       #boot dialog::backdrop { background: #0004 }
       #boot dialog h1 { font-size: 16px }
       #boot dialog form { margin-top: 18px; display: flex; justify-content: flex-end; gap: 8px }
-      #boot dialog button { height: 34px; padding: 0 14px; border-radius: 10px }
-      #boot dialog button[value=stay] { background: light-dark(#0000000d, #ffffff14); color: inherit }
+      #boot dialog button { height: 34px; padding: 0 14px; white-space: nowrap; border-radius: 10px }
+      #boot dialog #kept-pairing { min-height: 0; margin-top: 10px }
+      #boot dialog button[value=stay], #boot dialog button[value=here] { background: light-dark(#0000000d, #ffffff14); color: inherit }
       #bar { position: absolute; top: 0; left: 0; right: 0; height: 2px; overflow: hidden }
       #bar b { display: block; width: 36%; height: 100%; background: var(--accent); animation: slide 1.3s ease-in-out infinite }
       #bar.known b { width: 100%; transform: scaleX(var(--done, 0)); transform-origin: left; animation: none; transition: transform .2s linear }
@@ -81,7 +82,8 @@
         <dialog id="leaving" aria-labelledby="leaving-title">
           <h1 id="leaving-title">Log out of this browser?</h1>
           <p>Its copies of your designs are removed. Your designs stay on your computer. You need a new code to pair again.</p>
-          <form method="dialog"><button value="stay">Cancel</button><button value="leave">Log out</button></form>
+          <p id="kept-pairing" role="alert" hidden>Couldn’t end the pairing. If you log out only here, it stays valid until it expires or you remove this browser in Pair on your computer.</p>
+          <form method="dialog"><button value="stay">Cancel</button><button value="here" hidden>Log out only here</button><button value="leave">Log out</button></form>
         </dialog>
       </main>
       <main id="failed" role="alert" hidden>

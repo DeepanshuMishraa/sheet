@@ -1577,5 +1577,7 @@
   "Log out": "ログアウト",
   "Log out of this browser?": "このブラウザからログアウトしますか？",
   "Its copies of your designs are removed. Your designs stay on your computer. You need a new code to pair again.": "このブラウザにあるデザインのコピーは削除されます。デザインはコンピューターに残ります。再びペアリングするには新しいコードが必要です。",
-  "Some edits haven’t been saved yet and will be lost.": "まだ保存されていない編集があり、失われます。"
+  "Some edits haven’t been saved yet and will be lost.": "まだ保存されていない編集があり、失われます。",
+  "Log out only here": "このブラウザだけログアウト",
+  "Couldn’t end the pairing. If you log out only here, it stays valid until it expires or you remove this browser in Pair on your computer.": "ペアリングを終了できませんでした。このブラウザだけログアウトすると、期限が切れるか、コンピューターの「ペアリング」でこのブラウザを削除するまで有効なままです。"
 }

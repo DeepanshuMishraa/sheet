@@ -228,15 +228,15 @@ export class Sync {
       if (bytes.length > maxSnapshot) return
       let short = bytes.length - this.room()
       if (short > 0) {
-        // Pictures make way for designs, never the other way round.
+        // Pictures make way for designs, never the other way round, and only when that is enough.
         if (isPicture(path)) return
-        for (const old of this.sql.exec('SELECT path,size FROM copies ORDER BY rowid').toArray()) {
+        const pictures = this.sql.exec('SELECT path,size FROM copies ORDER BY rowid').toArray().filter(old => isPicture(old.path))
+        if (pictures.reduce((sum, old) => sum + old.size, 0) < short) return
+        for (const old of pictures) {
           if (short <= 0) break
-          if (!isPicture(old.path)) continue
           this.forget(old.path)
           short -= old.size
         }
-        if (short > 0) return
       }
       this.sql.exec('INSERT INTO copies (path,type,size,expires,epoch,turn,tag) VALUES (?,?,?,?,?,?,?)',
         path, type, bytes.length, session.expires, epoch, turn, tag)
@@ -250,9 +250,15 @@ export class Sync {
     this.sql.exec('UPDATE copies SET expires = ? WHERE expires < ?', session.expires, session.expires)
     const have = {}
     for (const { path, tag } of this.sql.exec('SELECT path,tag FROM copies').toArray()) {
-      if (tag !== null || path.startsWith('asset:')) have[path] = tag ?? ''
+      if (tag !== null) have[path] = tag
     }
     return have
+  }
+
+  /** The pictures that are here, and the version of each. */
+  pictures() {
+    const rows = this.sql.exec("SELECT path,tag FROM copies WHERE path LIKE 'asset:%' AND tag IS NOT NULL").toArray()
+    return Object.fromEntries(rows.map(({ path, tag }) => [path, tag]))
   }
 
   /** Drops the pictures no design shows any more. */
@@ -272,6 +278,11 @@ export class Sync {
     return this.one('SELECT tag FROM copies WHERE path = ? AND expires > ?', path, Date.now())?.tag ?? null
   }
 
+  /** The revision a thumbnail shows. Its tag may go on to name the pictures in it. */
+  revision(path) {
+    return this.tag(path)?.split('.')[0]
+  }
+
   remember(path, message, session, epoch, tag = null) {
     if (!session) return
     if (path === '/library') {
@@ -284,7 +295,7 @@ export class Sync {
           const now = heads.get(head.id)?.revision
           const thumbnail = `/design/${head.id}/thumbnail`
           // The new one may have come before the list did.
-          if (now !== head.revision && this.tag(thumbnail) !== String(now)) this.forget(thumbnail)
+          if (now !== head.revision && this.revision(thumbnail) !== String(now)) this.forget(thumbnail)
         }
         for (const { id, at } of kits) {
           if (!message.kits?.some(kit => kit.id === id && kit.at === at)) this.forget(`/kit/${id}`)

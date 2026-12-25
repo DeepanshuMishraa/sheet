@@ -1577,5 +1577,7 @@
   "Log out": "Log out",
   "Log out of this browser?": "Log out of this browser?",
   "Its copies of your designs are removed. Your designs stay on your computer. You need a new code to pair again.": "Its copies of your designs are removed. Your designs stay on your computer. You need a new code to pair again.",
-  "Some edits haven’t been saved yet and will be lost.": "Some edits haven’t been saved yet and will be lost."
+  "Some edits haven’t been saved yet and will be lost.": "Some edits haven’t been saved yet and will be lost.",
+  "Log out only here": "Log out only here",
+  "Couldn’t end the pairing. If you log out only here, it stays valid until it expires or you remove this browser in Pair on your computer.": "Couldn’t end the pairing. If you log out only here, it stays valid until it expires or you remove this browser in Pair on your computer."
 }

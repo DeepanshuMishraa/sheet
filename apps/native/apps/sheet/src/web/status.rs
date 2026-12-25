@@ -2,7 +2,7 @@
 
 use rune::{El, LoopSpec, col, el, row};
 
-use super::Page;
+use super::{Leaving, Page};
 use crate::{App, Screen};
 use crate::editor::Editor;
 use crate::home::Preview;
@@ -58,17 +58,20 @@ pub fn connection(t: &Theme, s: &App) -> Option<El> {
 
 /// Asks before the browser is logged out.
 pub fn log_out(t: &Theme, page: &Page) -> Option<El> {
-    if !page.leaving || page.removed { return None; }
-    let stay = |s: &mut App| if let Some(page) = &mut s.page { page.leaving = false; };
+    let leaving = page.leaving.filter(|_| !page.removed)?;
+    let (going, failed) = (leaving == Leaving::Going, leaving == Leaving::Failed);
+    let stay = |s: &mut App| if let Some(page) = &mut s.page && page.leaving != Some(Leaving::Going) { page.leaving = None; };
     let unsaved = page.unsaved() > 0;
     let card = col().w(360.).padding(20.).gap(14.).key("remote/log-out/dialog").role("dialog").label(tr!("Log out of this browser?"))
         .modal(true, stay)
         .child(label(tr!("Log out of this browser?"), ty::TITLE, t.ink).role("heading"))
         .child(label(tr!("Its copies of your designs are removed. Your designs stay on your computer. You need a new code to pair again."), ty::SM, t.muted_fg).wrap().w_full())
         .children(unsaved.then(|| label(tr!("Some edits haven’t been saved yet and will be lost."), ty::SM, t.destructive).wrap().w_full()))
-        .child(row().w_full().gap(8.).pt(4.).child(el().grow(1.))
+        .children(failed.then(|| label(tr!("Couldn’t end the pairing. If you log out only here, it stays valid until it expires or you remove this browser in Pair on your computer."), ty::SM, t.destructive).wrap().w_full().role("alert")))
+        .child(row().w_full().gap(8.).pt(4.).opacity(if going { 0.5 } else { 1. }).child(el().grow(1.))
             .child(ghost(t, "remote/log-out/cancel", tr!("Cancel")).h(32.).px(14.).on_press(stay))
-            .child(primary(t, "remote/log-out/ok", tr!("Log out")).h(32.).px(14.).on_press(|_: &mut App| sheet_web::log_out())));
+            .children(failed.then(|| ghost(t, "remote/log-out/here", tr!("Log out only here")).h(32.).px(14.).on_press(|s: &mut App| super::log_out(s, true))))
+            .child(primary(t, "remote/log-out/ok", if failed { tr!("Try again") } else { tr!("Log out") }).h(32.).px(14.).on_press(|s: &mut App| super::log_out(s, false))));
     Some(crate::widgets::modal(t, "remote/log-out", card, stay))
 }
 

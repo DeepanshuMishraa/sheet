@@ -293,6 +293,15 @@ fn error(status: u16) -> Reply {
     reply(status, "text/plain", "Unavailable".as_bytes())
 }
 
+/// Whether an `Accept-Encoding` names Brotli, and not only to refuse it with `q=0`.
+fn takes_brotli(accepts: &str) -> bool {
+    accepts.split(',').any(|coding| {
+        let mut parts = coding.split(';').map(str::trim);
+        parts.next().is_some_and(|name| name.eq_ignore_ascii_case("br"))
+            && parts.find_map(|p| p.strip_prefix("q=").or_else(|| p.strip_prefix("Q="))).is_none_or(|q| q.trim().parse::<f32>().is_ok_and(|q| q > 0.))
+    })
+}
+
 static WASM_BR: &[u8] = include_bytes!("../web/app.wasm.br");
 
 /// A file `scripts/build-web.sh` compressed with `coding`.
@@ -378,7 +387,7 @@ impl State {
         match path {
             "/app.js" => return packed("text/javascript", "gzip", JS.get_or_init(|| include_bytes!("../web/app.js.gz").as_slice().into()).clone()),
             // Some browsers take Brotli only over https, and this may be plain http to the same computer.
-            "/app.wasm" if accepts.split(',').any(|coding| coding.split(';').next().is_some_and(|c| c.trim() == "br")) => {
+            "/app.wasm" if takes_brotli(accepts) => {
                 return packed("application/wasm", "br", WASM.get_or_init(|| WASM_BR.into()).clone());
             }
             "/app.wasm" => {

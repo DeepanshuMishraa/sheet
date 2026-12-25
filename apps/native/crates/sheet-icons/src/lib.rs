@@ -178,12 +178,15 @@ pub fn file(name: &str) -> Option<&'static [u8]> {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use late::{loading, on_missing, supply, want_all};
+pub use late::{arrived, loading, on_missing, supply, want_all};
 #[cfg(target_arch = "wasm32")]
 use late::packed;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub const fn loading() -> bool { false }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub const fn arrived() -> usize { PACKS }
 
 /// A page would wait for 2.6 MB of icons before it opened, so there they come once they are used.
 #[cfg(target_arch = "wasm32")]
@@ -215,6 +218,9 @@ mod late {
 
     /// Whether icons are still on their way.
     pub fn loading() -> bool { (0..PACKS).any(|at| ASKED[at].load(Ordering::Relaxed) && HELD[at].get().is_none()) }
+
+    /// How many files are here. What a search finds grows with it.
+    pub fn arrived() -> usize { HELD.iter().filter(|held| held.get().is_some()).count() }
 
     pub(super) fn packed(at: usize) -> Option<&'static [u8]> {
         if let Some(bytes) = HELD[at].get() { return Some(bytes); }

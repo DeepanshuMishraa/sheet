@@ -1,4 +1,6 @@
 //! The list of designs, their thumbnails, and making and deleting them.
+use sha2::{Digest, Sha256};
+
 use super::export::DRAWING;
 use super::*;
 
@@ -16,10 +18,21 @@ pub(super) struct Listed {
     pub turn: u64,
 }
 
-/// A drawn design, by the revision it was drawn at and how many of its pictures were there. Empty when it shows nothing.
+/// A drawn design, by the revision it was drawn at and the pictures it showed. Empty when it shows nothing.
 pub(super) struct Thumbnail {
-    of: (i64, usize),
+    of: (i64, String),
     png: Arc<[u8]>,
+}
+
+/// Names the pictures of a drawing as they are stored now. It changes when one arrives or is replaced.
+pub(super) fn pictures(db: &Db, ids: &[String]) -> Result<String, sheet_db::DbError> {
+    let mut hash = Sha256::new();
+    for id in ids {
+        hash.update(id);
+        hash.update(db.asset_version(id)?.unwrap_or_default());
+        hash.update([0]);
+    }
+    Ok(format!("{:x}", hash.finalize())[..16].to_owned())
 }
 
 #[cfg(test)]
@@ -152,7 +165,7 @@ impl State {
         let id = id.to_owned();
         self.apart(Slot::take(&PAINTING, PAINTERS), req, move |state, _| {
             let db = Db::open_worker(&state.path).map_err(|_| edit::busy())?;
-            let (revision, png) = state.drawn(&db, &id).map_err(error)?;
+            let ((revision, _), png) = state.drawn(&db, &id).map_err(error)?;
             if browser.ended() { return Err(error(403)); }
             let mut reply = reply(if png.is_empty() { 204 } else { 200 }, "image/png", png);
             if let Some(h) = crate::header("X-Sheet-Revision", &revision.to_string()) { reply.add_header(h); }
@@ -160,20 +173,20 @@ impl State {
         });
     }
 
-    /// The design's thumbnail and the revision it shows.
-    pub(super) fn drawn(&self, db: &Db, id: &str) -> Result<(i64, Arc<[u8]>), u16> {
+    /// The design's thumbnail, with the revision and the [`pictures`] it shows.
+    pub(super) fn drawn(&self, db: &Db, id: &str) -> Result<((i64, String), Arc<[u8]>), u16> {
         let read = || {
             let (revision, doc) = db.live_document(id).map_err(|e| unread(&e))?;
-            let held = db.assets_held(&sheet_render::images::asset_ids_in(&doc)).map_err(|_| 503u16)?;
-            Ok::<_, u16>(((revision, held), doc))
+            let shown = pictures(db, &sheet_render::images::asset_ids_in(&doc)).map_err(|_| 503u16)?;
+            Ok::<_, u16>(((revision, shown), doc))
         };
-        let kept = |of| lock(&self.thumbnails).get(id).filter(|t| t.of == of).map(|t| t.png.clone());
+        let kept = |of: &(i64, String)| lock(&self.thumbnails).get(id).filter(|t| t.of == *of).map(|t| t.png.clone());
         // One that is here already doesn't wait for others to be drawn.
         let (of, _) = read()?;
-        if let Some(png) = kept(of) { return Ok((of.0, png)); }
+        if let Some(png) = kept(&of) { return Ok((of, png)); }
         let _drawing = lock(&DRAWING);
         let (of, doc) = read()?;
-        if let Some(png) = kept(of) { return Ok((of.0, png)); }
+        if let Some(png) = kept(&of) { return Ok((of, png)); }
         let images = self.images();
         let prepared = sheet_render::lay_out_recorded(&doc, &None, &images);
         let drawn = sheet_render::capture::thumbnail_prepared(doc, prepared, THUMB, THUMB_PAD, 2.0, &images).map_err(|_| 500u16)?;
@@ -181,7 +194,7 @@ impl State {
             Some(pixels) => sheet_render::capture::encode_png(&pixels).map_err(|_| 500u16)?.into(),
             None => Arc::from([]),
         };
-        lock(&self.thumbnails).insert(id.to_owned(), Thumbnail { of, png: png.clone() });
-        Ok((of.0, png))
+        lock(&self.thumbnails).insert(id.to_owned(), Thumbnail { of: of.clone(), png: png.clone() });
+        Ok((of, png))
     }
 }

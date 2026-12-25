@@ -1,7 +1,7 @@
 //! The cloud's copy of the library: every design, the pictures they show and their thumbnails. The
 //! relay says what it has, and only what differs is sent.
 use std::collections::HashSet;
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -16,6 +16,8 @@ const PART: usize = 64 * 1024;
 /// keeps changing goes without.
 const REST_MS: i64 = 1_500;
 const STALE: Duration = Duration::from_secs(8);
+/// How long the relay's word on its pictures is waited for.
+const ANSWER: Duration = Duration::from_secs(10);
 
 pub(super) enum Copy {
     Whole(Message),
@@ -23,8 +25,13 @@ pub(super) enum Copy {
     Part(Vec<u8>),
 }
 
+/// The pictures the relay has, as it answers each list of those that are shown.
+pub(super) struct Stored {
+    pub assets: HashMap<String, String>,
+    pub room: usize,
+}
+
 /// What the relay asked for.
-#[derive(Default)]
 pub(super) struct Wanted {
     /// Older relays take only whole messages, and no thumbnails.
     pub parts: bool,
@@ -32,6 +39,7 @@ pub(super) struct Wanted {
     pub have: HashMap<String, String>,
     /// How many bytes of pictures still fit.
     pub room: usize,
+    pub answers: Receiver<Stored>,
 }
 
 #[derive(serde::Serialize)]
@@ -64,6 +72,7 @@ struct Sender<'a> {
     parts: bool,
     have: HashMap<String, String>,
     room: usize,
+    answers: Receiver<Stored>,
     running: &'a dyn Fn() -> bool,
 }
 
@@ -107,32 +116,59 @@ impl Sender<'_> {
 
     fn asset(&mut self, db: &Db, id: &str) -> Result<(), Over> {
         let key = format!("asset:{id}");
-        if self.have.contains_key(&key) { return Ok(()); }
         // One that isn't stored yet is looked for again after the next picture arrives.
+        let Ok(Some(version)) = db.asset_version(id) else { return Ok(()) };
+        let held = self.have.get(&key);
+        if held == Some(&version) { return Ok(()); }
         let Ok(Some((mime, size, mut source))) = db.asset_reader(id) else { return Ok(()) };
-        if size <= MAX_COPY && size <= self.room {
-            let head = json!({"asset": id, "type": mime});
-            let mut bytes = Vec::with_capacity(size);
-            if source.read_to_end(&mut bytes).is_err() { return Ok(()); }
-            if self.parts {
-                self.part(head, &bytes)?;
-            } else {
-                let mut frame = vec![0; 4];
-                frame.extend_from_slice(head.to_string().as_bytes());
-                frame.push(b'\n');
-                frame.append(&mut bytes);
-                self.put(Copy::Whole(Message::binary(frame)))?;
-            }
-            self.room -= size;
+        // One that doesn't fit is tried again when the relay next says how much does. A newer one takes the older one's place.
+        if size > MAX_COPY || held.is_none() && size > self.room { return Ok(()); }
+        let head = json!({"asset": id, "type": mime, "tag": version});
+        let mut bytes = Vec::with_capacity(size);
+        if source.read_to_end(&mut bytes).is_err() { return Ok(()); }
+        if self.parts {
+            self.part(head, &bytes)?;
+        } else {
+            let mut frame = vec![0; 4];
+            frame.extend_from_slice(head.to_string().as_bytes());
+            frame.push(b'\n');
+            frame.append(&mut bytes);
+            self.put(Copy::Whole(Message::binary(frame)))?;
         }
-        self.have.insert(key, String::new());
+        self.room = self.room.saturating_sub(size);
+        self.have.insert(key, version);
+        Ok(())
+    }
+
+    /// Has the relay drop the pictures no design shows, and hears which it holds and how much more fits.
+    /// Designs that came meanwhile may have taken the place of some.
+    fn settle(&mut self, shown: &HashSet<&String>) -> Result<(), Over> {
+        for _ in self.answers.try_iter() {}
+        self.put(Copy::Whole(Message::text(json!({ "shown": shown }).to_string())))?;
+        let end = Instant::now() + ANSWER;
+        while Instant::now() < end {
+            if !(self.running)() { return Err(Over); }
+            match self.answers.recv_timeout(Duration::from_millis(250)) {
+                Ok(Stored { assets, room }) => {
+                    self.have.retain(|key, _| !key.starts_with("asset:"));
+                    self.have.extend(assets);
+                    self.room = room;
+                    return Ok(());
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(Over),
+            }
+        }
         Ok(())
     }
 }
 
+/// The revision comes first, which is all a page asks for. The rest says whether the pictures in it are today's.
+fn drawn_tag((revision, pictures): &(i64, String)) -> String { format!("{revision}.{pictures}") }
+
 /// A thumbnail the cloud has, or is due.
 struct Drawn {
-    of: (i64, usize),
+    of: (i64, String),
     at: Instant,
 }
 
@@ -141,8 +177,8 @@ impl State {
         let Ok(db) = Db::open_worker(&self.path) else { return };
         let running = || !self.stopped.load(Ordering::Acquire) && !cancelled.load(Ordering::Acquire)
             && lock(&self.browsers).iter().any(|b| b.sync && !b.ended());
-        let Wanted { parts, have, room } = wanted;
-        let mut out = Sender { send, parts, have, room: if parts { room } else { usize::MAX }, running: &running };
+        let Wanted { parts, have, room, answers } = wanted;
+        let mut out = Sender { send, parts, have, room: if parts { room } else { usize::MAX }, answers, running: &running };
         let mut seen = Seen::default();
         while running() {
             let edits = db.edit_generation();
@@ -164,12 +200,14 @@ impl State {
             seen.list = turn;
         }
         let mut current = HashMap::new();
+        let mut changed = false;
         for head in &list.designs {
             let id = &head.id;
             if let Some(known) = seen.designs.remove(id).filter(|d| d.head == *head && d.stamp == stamp) {
                 current.insert(id.clone(), known);
                 continue;
             }
+            changed = true;
             let design = lock(&self.designs).get(id).cloned().unwrap_or_else(|| Arc::new(Design::new(id)));
             let path = format!("/design/{id}/live");
             if let Err(status) = design.refresh(db) {
@@ -183,30 +221,37 @@ impl State {
             };
             out.json(&path, tag(&(&document, &beside)), &Snapshot { document: &document, beside: &beside, turn, assets: stamp })?;
             let shows = sheet_render::images::asset_ids_in(&document);
-            let held = db.assets_held(&shows).unwrap_or_default();
+            let Ok(pictures) = library::pictures(db, &shows) else { continue };
             let mut assets: HashSet<_> = shows.into_iter().collect();
             assets.extend(beside.assets.iter().map(|asset| asset.id.clone()));
-            for asset in &assets { out.asset(db, asset)?; }
-            current.insert(id.clone(), Known { head: head.clone(), stamp, held, assets });
+            if !out.parts { for asset in &assets { out.asset(db, asset)?; } }
+            current.insert(id.clone(), Known { head: head.clone(), stamp, pictures, assets });
         }
+        if !out.parts {
+            seen.designs = current;
+            return Ok(false);
+        }
+        // What is left of the last look are designs that are gone.
+        changed |= !seen.designs.is_empty() || !seen.settled;
         seen.designs = current;
-        if !out.parts { return Ok(false); }
-        let shown: HashSet<_> = seen.designs.values().flat_map(|d| d.assets.iter().cloned()).collect();
-        if seen.shown.as_ref() != Some(&shown) {
-            out.put(Copy::Whole(Message::text(json!({ "shown": shown }).to_string())))?;
-            out.have.retain(|key, _| key.strip_prefix("asset:").is_none_or(|id| shown.contains(id)));
-            seen.shown = Some(shown);
+        if changed {
+            let shown: HashSet<_> = seen.designs.values().flat_map(|d| &d.assets).collect();
+            out.settle(&shown)?;
+            seen.settled = true;
+            for head in &list.designs {
+                for asset in seen.designs.get(&head.id).into_iter().flat_map(|d| &d.assets) { out.asset(db, asset)?; }
+            }
         }
         // Designs come first: they are what a page can't do without.
         let mut waiting = false;
         for head in &list.designs {
             let Some(known) = seen.designs.get(&head.id) else { continue };
-            let of = (head.revision, known.held);
+            let of = (head.revision, known.pictures.clone());
             let path = format!("/design/{}/thumbnail", head.id);
-            let revision = head.revision.to_string();
+            let tag = drawn_tag(&of);
             match seen.thumbnails.get(&head.id) {
                 Some(drawn) if drawn.of == of => continue,
-                None if out.have.get(&path) == Some(&revision) => {
+                None if out.have.get(&path) == Some(&tag) => {
                     seen.thumbnails.insert(head.id.clone(), Drawn { of, at: Instant::now() });
                     continue;
                 }
@@ -216,8 +261,8 @@ impl State {
                 },
             }
             // One that can't be drawn is tried again when the design changes, or when a page asks.
-            if let Ok((revision, png)) = self.drawn(db, &head.id) {
-                out.part(json!({"copy": path, "tag": revision.to_string()}), &png)?;
+            if let Ok((drawn, png)) = self.drawn(db, &head.id) {
+                out.part(json!({"copy": path, "tag": drawn_tag(&drawn)}), &png)?;
             }
             seen.thumbnails.insert(head.id.clone(), Drawn { of, at: Instant::now() });
         }
@@ -230,8 +275,8 @@ impl State {
 struct Known {
     head: sheet_db::DesignHead,
     stamp: i64,
-    /// How many of the pictures it shows were stored.
-    held: usize,
+    /// The pictures it shows, as they were stored.
+    pictures: String,
     assets: HashSet<String>,
 }
 
@@ -239,6 +284,7 @@ struct Known {
 struct Seen {
     list: u64,
     designs: HashMap<String, Known>,
-    shown: Option<HashSet<String>>,
+    /// The relay has been told which pictures are shown.
+    settled: bool,
     thumbnails: HashMap<String, Drawn>,
 }

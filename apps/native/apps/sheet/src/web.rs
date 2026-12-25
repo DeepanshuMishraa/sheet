@@ -69,6 +69,16 @@ impl Session {
     }
 }
 
+/// How far logging out has come.
+#[derive(Clone, Copy, PartialEq)]
+enum Leaving {
+    Asked,
+    /// It can't be taken back while it is on its way.
+    Going,
+    /// Neither the cloud nor the desktop could be told.
+    Failed,
+}
+
 /// Where the page is connected, and how it draws again when something arrives.
 pub struct Page {
     access: Access,
@@ -99,8 +109,7 @@ pub struct Page {
     missed: HashMap<String, u32>,
     /// The icons were asked for.
     icons: bool,
-    /// Asking whether to log out.
-    pub leaving: bool,
+    leaving: Option<Leaving>,
     /// The address and title the browser shows.
     place: (String, String),
     /// Something arrived that no view has drawn yet.
@@ -215,7 +224,7 @@ fn state(access: Access, handle: Handle) -> App {
     spawn_local(follow_library(handle.clone(), access.clone()));
     app.page = Some(Page {
         access, handle: handle.clone(), line: Line::Opening, listed: false, cloud: false, removed: false, sessions: HashMap::new(), opening: None, slow: false, ahead: HashMap::new(), fetching: 0,
-        asked: HashSet::new(), looked: HashMap::new(), drawing: HashSet::new(), resting: HashSet::new(), missed: HashMap::new(), icons: false, leaving: false, place: (window().location().pathname().unwrap_or_default(), String::new()),
+        asked: HashSet::new(), looked: HashMap::new(), drawing: HashSet::new(), resting: HashSet::new(), missed: HashMap::new(), icons: false, leaving: None, place: (window().location().pathname().unwrap_or_default(), String::new()),
         undrawn: Cell::new(false),
     });
     reduced_motion(&handle, &app);
@@ -521,8 +530,9 @@ async fn thumbnail(handle: Handle, access: Access, design: String, revision: i64
         let Some(page) = &mut s.page else { return };
         page.drawing.remove(&design);
         let Some(preview) = preview else { return page.miss(design) };
-        page.missed.remove(&design);
         page.looked.remove(&design);
+        // An older one is shown until the one that was asked for is there.
+        if of < revision { page.miss(design.clone()); } else { page.missed.remove(&design); }
         if let Screen::Home(home) = &mut s.screen { home.supply(design, of, Some(preview)); }
     });
 }
@@ -1034,7 +1044,18 @@ fn fetch_icons(s: &mut App) {
 }
 
 /// Asks before this browser is logged out.
-pub fn ask_log_out(s: &mut App) { if let Some(page) = &mut s.page { page.leaving = true; } }
+pub fn ask_log_out(s: &mut App) { if let Some(page) = &mut s.page { page.leaving = Some(Leaving::Asked); } }
+
+fn log_out(s: &mut App, only_here: bool) {
+    let Some(page) = &mut s.page else { return };
+    if page.leaving.replace(Leaving::Going) == Some(Leaving::Going) { return; }
+    let handle = page.handle.clone();
+    spawn_local(async move {
+        if !sheet_web::log_out(only_here).await {
+            handle.change(|s, _| if let Some(page) = &mut s.page { page.leaving = Some(Leaving::Failed); });
+        }
+    });
+}
 
 fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let waits = |s: &App| s.page.as_ref().map(|p| p.unsaved() > 0);

@@ -54,7 +54,7 @@ function unpacked(capture) {
 /** A copy as the desktop would have answered it. */
 function held(copy) {
   const headers = { ...privateHeaders, 'Content-Type': copy.type }
-  if (copy.tag) headers['X-Sheet-Revision'] = copy.tag
+  if (copy.tag && copy.path.endsWith('/thumbnail')) headers['X-Sheet-Revision'] = copy.tag.split('.')[0]
   return copy.bytes.length ? new Response(copy.bytes, { headers }) : new Response(null, { status: 204, headers })
 }
 
@@ -213,14 +213,11 @@ export class Relay extends DurableObject {
     }
     const socket = this.desktop()
     const key = cacheKey(path, request.headers.get('X-Sheet-Image') || '')
-    if (session && request.method === 'GET') {
-      // A stored picture never changes, and a thumbnail is named by the revision it shows. The desktop
-      // has nothing to add to either, and its connection is the slowest part of the way.
-      const revision = path.endsWith('/thumbnail') && request.headers.get('X-Sheet-Revision')
-      if (key.startsWith('asset:') || (revision && this.sync.tag(key) === revision)) {
-        const copy = this.sync.copy(key)
-        if (copy) return held(copy)
-      }
+    const revision = path.endsWith('/thumbnail') && request.headers.get('X-Sheet-Revision')
+    // The desktop has nothing to add to a thumbnail of the revision that was asked for.
+    if (session && revision && this.sync.revision(key) === revision) {
+      const copy = this.sync.copy(key)
+      if (copy) return held(copy)
     }
     if (!socket || this.replaying || (this.sync && !socket.deserializeAttachment().ready && (session || this.sync.next()))) {
       if (request.method === 'POST' && (!session || path.endsWith('/export') || path.startsWith('/kit'))) {
@@ -259,7 +256,8 @@ export class Relay extends DurableObject {
       if (path.endsWith('/thumbnail')) {
         const state = this.sync.state(`/design/${design}/live`)
         if (!state) return reply(204, null)
-        if (state.cloudEdits.length || !this.sync.copy(key)) {
+        const shows = this.sync.revision(key)
+        if (state.cloudEdits.length || !this.sync.copy(key) || (revision && shows && shows !== revision)) {
           return Response.json({ document: state.document, cloudEdits: state.cloudEdits }, { status: 203, headers: privateHeaders })
         }
       }
@@ -273,6 +271,12 @@ export class Relay extends DurableObject {
       const timeout = setTimeout(() => this.stop(id), 90000)
       const entry = { socket, resolve, timeout, path, key, hash: session && hash }
       this.pending.set(id, entry)
+      if (session && key.startsWith('asset:')) {
+        // A picture can be replaced under its name, so the desktop is asked whether this one still holds.
+        // That takes far less than sending it, and it stands in when no answer comes.
+        entry.have = this.sync.tag(key)
+        if (entry.have) setTimeout(() => { if (this.pending.get(id) === entry && !entry.stream) this.stop(id) }, patience)
+      }
       if (session && (path === '/library' || path.endsWith('/live'))) setTimeout(() => this.standIn(id, path, hash, request.signal), patience)
       request.signal.addEventListener('abort', () => this.stop(id), { once: true })
       this.upload(socket, id, path, request).catch(() => this.stop(id))
@@ -417,7 +421,7 @@ export class Relay extends DurableObject {
 
   async upload(socket, id, path, request) {
     const read = name => request.headers.get(name) || ''
-    socket.send(JSON.stringify({ id, path, method: request.method, auth: read('Authorization'), guest: read('X-Sheet-Guest'), image: read('X-Sheet-Image'), gzip: path === '/library' || path.endsWith('/live') }))
+    socket.send(JSON.stringify({ id, path, method: request.method, auth: read('Authorization'), guest: read('X-Sheet-Guest'), image: read('X-Sheet-Image'), have: this.pending.get(id)?.have || '', gzip: path === '/library' || path.endsWith('/live') }))
     let size = 0
     if (request.body) {
       for await (const chunk of request.body) {
@@ -447,7 +451,7 @@ export class Relay extends DurableObject {
     const { epoch } = socket.deserializeAttachment()
     const label = typeof tag === 'string' && tag.length <= 100 ? tag : null
     if (asset) {
-      if (/^[\w-]{1,100}$/.test(asset) && imageMime.test(type)) this.sync.store(`asset:${asset}`, type, partial.bytes, session, epoch)
+      if (/^[\w-]{1,100}$/.test(asset) && imageMime.test(type)) this.sync.store(`asset:${asset}`, type, partial.bytes, session, epoch, 0, label)
     } else if (/^\/design\/[\w-]{1,80}\/thumbnail$/.test(copy)) {
       this.sync.store(copy, 'image/png', partial.bytes, session, epoch, 0, label)
     } else if (copy === '/library' || /^\/design\/[\w-]{1,80}\/live$/.test(copy)) {
@@ -496,7 +500,11 @@ export class Relay extends DurableObject {
       return
     }
     if (Array.isArray(msg.shown)) {
-      if (this.sync?.active()) this.sync.prune(msg.shown)
+      const active = this.sync?.active()
+      if (active) this.sync.prune(msg.shown)
+      if (socket.deserializeAttachment().supportsParts) {
+        socket.send(JSON.stringify({ stored: active ? this.sync.pictures() : {}, room: active ? this.sync.room() : 0 }))
+      }
       return
     }
     if (msg.sync === 1 && Array.isArray(msg.browsers)) {
@@ -549,6 +557,11 @@ export class Relay extends DurableObject {
       return this.refresh()
     }
     clearTimeout(entry.timeout)
+    if (msg.status === 304 && entry.have) {
+      const copy = this.sync.copy(entry.key)
+      this.pending.delete(msg.id)
+      return entry.resolve(copy?.tag === entry.have ? held(copy) : reply(503))
+    }
     const headers = new Headers(privateHeaders)
     const mime = /^(text\/event-stream|image\/(png|gif|jpeg|webp|avif|svg\+xml)|application\/json)$/.test(msg.mime) ? msg.mime : 'application/octet-stream'
     headers.set('Content-Type', mime)
@@ -556,11 +569,12 @@ export class Relay extends DurableObject {
     if (msg.stale) headers.set('X-Sheet-Stale', '1')
     const revision = Number.isSafeInteger(msg.revision) ? String(msg.revision) : null
     if (revision) headers.set('X-Sheet-Revision', revision)
+    const version = typeof msg.version === 'string' && msg.version.length <= 100 ? msg.version : null
     const status = Number.isInteger(msg.status) && msg.status >= 200 && msg.status <= 599 ? msg.status : 502
     if (entry.hash && status === 200 && !msg.stale) {
       if (entry.path.endsWith('/live') && this.sync.hasConflict(entry.path.split('/')[2])) headers.set('X-Sheet-Conflict', '1')
       if (mime === 'text/event-stream' || mime.startsWith('image/') || /^\/kit\/[\w-]+$/.test(entry.path)) {
-        const capture = this.sync.capture(entry.key, mime, entry.hash, socket.deserializeAttachment().epoch, revision)
+        const capture = this.sync.capture(entry.key, mime, entry.hash, socket.deserializeAttachment().epoch, version ?? revision)
         entry.capture = msg.gzip ? unpacked(capture) : capture
       }
     }
@@ -590,7 +604,9 @@ export class Relay extends DurableObject {
     this.pending.delete(id)
     clearTimeout(entry.timeout)
     entry.end?.()
-    if (!entry.stream) entry.resolve(reply(status))
+    const copy = status === 503 && !entry.stream && entry.have && this.sync.session(entry.hash) && this.sync.copy(entry.key)
+    if (copy) entry.resolve(held(copy))
+    else if (!entry.stream) entry.resolve(reply(status))
     else entry.stream.error(new Error('Disconnected'))
     if (entry.socket.readyState === 1) entry.socket.send(JSON.stringify({ id, cancel: true }))
   }

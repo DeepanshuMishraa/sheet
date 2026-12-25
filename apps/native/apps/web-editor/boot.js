@@ -11,6 +11,9 @@ const PROGRAM = 'sheet-program'
 const STALLED = 20000
 /** The home screen asks for this many thumbnails at once. */
 const THUMBNAILS = 6
+/** How often one that did not come is asked for again, and how long it rests first. It rests longer each time. */
+const TRIES = 5
+const REST = 2000
 
 let failed = false
 let owner = null
@@ -202,6 +205,9 @@ const home = {
   urls: [],
   wanted: [],
   drawing: 0,
+  /** The editor could take over. */
+  ready: false,
+  /** It has. */
   over: false,
 
   /** Follows the list from the quickest source to the most recent: this browser, the cloud, the desktop. */
@@ -210,6 +216,8 @@ const home = {
     find('leave').hidden = false
     const live = answer.then(response => this.follow(response.clone()), () => {})
     const library = await within(2000, kept.read('library')).catch(() => null)
+    // The desktop or the cloud may have been quicker than the browser's own storage.
+    if (this.shown) return
     if (library) {
       window.sheetPage.library = library
       return this.show(library)
@@ -287,7 +295,7 @@ const home = {
       history.pushState(null, '', card.getAttribute('href'))
       if (!early.has(`/design/${id}/live`)) ask(`/design/${id}/live`, this.token)
       this.opened = id
-      if (this.over) return this.handOver()
+      if (this.ready) return this.handOver()
       place()
     })
     return card
@@ -297,7 +305,16 @@ const home = {
     while (!this.over && this.drawing < THUMBNAILS && this.wanted.length) {
       const card = this.wanted.shift()
       this.drawing++
-      this.thumbnail(card).catch(() => {}).finally(() => {
+      this.thumbnail(card).then(() => { delete card.dataset.missed }, () => {
+        const missed = Number(card.dataset.missed ?? 0) + 1
+        if (missed >= TRIES) return
+        card.dataset.missed = missed
+        setTimeout(() => {
+          if (this.over || !card.isConnected) return
+          this.wanted.push(card)
+          this.draw()
+        }, REST * 2 ** (missed - 1))
+      }).finally(() => {
         this.drawing--
         this.draw()
       })
@@ -316,7 +333,8 @@ const home = {
     if (this.over) return
     const response = await fetch(`/design/${id}/thumbnail`, { headers: { ...headersFor(this.token), 'X-Sheet-Revision': revision }, cache: 'no-store', signal: AbortSignal.timeout(20000) })
     // The cloud may send the design itself, which only the editor can draw.
-    if (response.status !== 200 && response.status !== 204) return
+    if (response.status === 203) return
+    if (response.status !== 200 && response.status !== 204) throw new Error(`HTTP ${response.status}`)
     const png = new Uint8Array(await response.arrayBuffer())
     const line = new TextEncoder().encode(`${response.headers.get('X-Sheet-Revision') ?? revision}\n`)
     const bytes = new Uint8Array(line.length + png.length)
@@ -340,14 +358,17 @@ const home = {
   /** The editor draws from here on. Someone further down the list keeps their place until they
    *  open a design or come back up. */
   end() {
-    this.over = true
+    this.ready = true
     const grid = find('grid')
     if (grid.scrollTop > 0 && location.pathname === '/') grid.addEventListener('scroll', () => { if (grid.scrollTop <= 0) this.handOver() })
     else this.handOver()
   },
 
   handOver() {
-    if (find('boot').hidden || failed) return
+    if (this.over || failed) return
+    // A question that is hidden with the page would still hold the keyboard and pointer.
+    if (find('leaving').open) return find('leaving').addEventListener('close', () => this.handOver(), { once: true })
+    this.over = true
     find('boot').hidden = true
     this.sight?.disconnect()
     find('grid').replaceChildren()
@@ -361,16 +382,33 @@ const home = {
 function place() { document.documentElement.classList.toggle('design', location.pathname !== '/') }
 
 let leaving = false
-/** Ends the pairing on the desktop and in the cloud, or at least here when neither answers. */
-async function logOut() {
-  if (leaving) return
+const unasked = event => event.stopImmediatePropagation()
+
+/** Ends the pairing on the desktop and in the cloud. When neither confirms it, nothing changes and
+ *  the answer is false, so the person can try again or have it forgotten `onlyHere`. */
+async function logOut(onlyHere) {
+  if (leaving) return true
   leaving = true
-  kept.ended = true
   // It was asked already, with a word on unsaved edits.
-  window.addEventListener('beforeunload', event => event.stopImmediatePropagation(), { capture: true })
-  await fetch('/logout', { method: 'POST', headers: headersFor(owner), signal: AbortSignal.timeout(5000), keepalive: true }).catch(() => {})
+  window.addEventListener('beforeunload', unasked, { capture: true })
+  if (!onlyHere) {
+    const response = await fetch('/logout', { method: 'POST', headers: headersFor(owner), signal: AbortSignal.timeout(8000) }).catch(() => null)
+    // A 403 says the pairing had ended before.
+    if (!response?.ok && response?.status !== 403) {
+      window.removeEventListener('beforeunload', unasked, { capture: true })
+      return leaving = false
+    }
+  }
+  kept.ended = true
   await within(2000, Promise.resolve(forget(owner))).catch(() => {})
   location.replace('/')
+  return true
+}
+
+function failedToLeave(failed) {
+  const [, here, leave] = find('leaving').querySelectorAll('button')
+  find('kept-pairing').hidden = here.hidden = !failed
+  leave.textContent = failed ? 'Try again' : 'Log out'
 }
 
 function forget(token) {
@@ -383,6 +421,8 @@ function forget(token) {
 function watchSession(token, expiresAt) {
   owner = token
   window.sheetPage.unpair = () => {
+    // Logging out goes to the code screen by itself.
+    if (leaving) return
     forget(token)
     // A shared design can still be viewed without being paired.
     location.replace(/^\/d\//.test(location.pathname) ? location.pathname : '/')
@@ -487,7 +527,7 @@ async function enter() {
 /** The editor calls these: `ready` once it draws, `fail` if the graphics card stops. */
 window.sheetPage = {
   ready: () => {
-    if (failed || home.over) return
+    if (failed || home.ready) return
     clearTimeout(slow)
     home.end()
   },
@@ -518,8 +558,21 @@ try {
     document.documentElement.style.setProperty('--on-accent', ink)
   }
 } catch {}
-find('leave').addEventListener('click', () => find('leaving').showModal())
-find('leaving').addEventListener('close', () => { if (find('leaving').returnValue === 'leave') logOut() })
+find('leave').addEventListener('click', () => {
+  failedToLeave(false)
+  find('leaving').showModal()
+})
+find('leaving').addEventListener('cancel', event => { if (leaving) event.preventDefault() })
+find('leaving').querySelector('form').addEventListener('submit', async event => {
+  const choice = event.submitter?.value
+  if (choice === 'stay') return
+  event.preventDefault()
+  const buttons = find('leaving').querySelectorAll('button')
+  for (const button of buttons) button.disabled = true
+  if (await logOut(choice === 'here')) return
+  for (const button of buttons) button.disabled = false
+  failedToLeave(true)
+})
 window.addEventListener('popstate', place)
 place()
 show('loading')

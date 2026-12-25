@@ -125,8 +125,12 @@ fn early(url: &str) -> Option<(Promise, AbortController)> {
     Some((part("response")?.dyn_into().ok()?, part("stop")?.dyn_into().ok()?))
 }
 
-/// Ends this browser's pairing, here and on the desktop, and goes back to the code screen.
-pub fn log_out() { page("logOut", &JsValue::UNDEFINED); }
+/// Ends this browser's pairing and goes back to the code screen. False when nothing could confirm
+/// that it ended, which leaves all as it was unless `only_here` gives up on that.
+pub async fn log_out(only_here: bool) -> bool {
+    let Some(Ok(done)) = page("logOut", &only_here.into()).map(|p| p.dyn_into::<Promise>()) else { return false };
+    JsFuture::from(done).await.is_ok_and(|done| done.is_truthy())
+}
 
 /// Drops all that was kept and keeps nothing more, once this browser may not go on.
 pub fn end_keeping() { page("end", &JsValue::UNDEFINED); }
