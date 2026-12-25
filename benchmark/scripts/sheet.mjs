@@ -29,24 +29,24 @@ export function callSheet(dir, name, args = {}, execute = execFileSync) {
   const block = result?.content?.[0];
   if (init?.id !== 1 || init.result?.serverInfo?.name !== 'sheet' || response?.id !== 2 ||
       result?.isError !== false || block?.type !== 'text')
-    throw Error('Sheet could not complete ' + name + '. Check the local sheet-mcp build.');
+    throw Error('Sheet could not complete ' + (args.op ?? name) + '. Check the local sheet-mcp build.');
   return JSON.parse(block.text);
 }
 
 export function prepareSheet(dir, call = callSheet) {
   // Never initialize over an existing catalog, including one from a prior run.
   mkdirSync(sheetConfig(dir).env.SHEET_DATA_DIR, { mode: 0o700 });
-  const design = call(dir, 'createDesign', { name: 'Signal' });
+  const design = call(dir, 'design', { op: 'createDesign', name: 'Signal' });
   if (typeof design?.id !== 'string' || !design.id || design.revision !== 0)
     throw Error('Sheet did not create a blank Signal design. Check the local build.');
   return design.id;
 }
 
 export function inspectSheet(dir, id, call = callSheet) {
-  const designs = call(dir, 'listDesigns');
+  const designs = call(dir, 'context', { op: 'listDesigns' });
   if (!Array.isArray(designs) || designs.length !== 1 || designs[0]?.id !== id)
     throw Error('Expected only the original Signal design in this attempt.');
-  const state = call(dir, 'getWebDocument', { designId: id });
+  const state = call(dir, 'inspect', { op: 'getWebDocument', designId: id });
   const roots = state?.document?.roots;
   if (state?.designId !== id || !Number.isSafeInteger(state.revision) ||
       state.revision < 0 || !Array.isArray(roots))

@@ -51,4 +51,4 @@ Syncing runs while the app or `sheet mcp` is open. `sheet project sync` runs it 
 
 ## Agents
 
-`listDesigns` returns each design's `project` and `files`. Pass your working folder as `project` to `createDesign`. The folder must already be open in Sheet; agents can't open one.
+Call `context` with `{"op":"listDesigns"}` to list designs with their `project` and `files`. To create a project design, call `design` with `{"op":"createDesign","name":"…","project":"…"}` using your working folder. The folder must already be open in Sheet; agents can't open one.

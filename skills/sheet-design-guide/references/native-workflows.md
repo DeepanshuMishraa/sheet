@@ -1,7 +1,8 @@
 # Native editor workflows
 
 Use this reference when a user asks about importing a Figma design, managing
-pages, or operating a Sheet feature outside the available MCP tools.
+pages, or operating a Sheet feature outside the available MCP tools. Route
+operation names through the [tool mapping](mcp-tools.md#tool-mapping).
 
 ## Figma import
 
@@ -38,8 +39,8 @@ still uses Sheet's HTML/SVG and CSS model, so continue with ordinary
   name and stage color live in metadata. Use `page.setName {name}` and
   `page.setStage {pageId: null, color}` inside a transaction.
 - Pages added through the native **Add page** control are open. The MCP
-  `createPage` tool makes a bounded, painted page by default. Pass
-  `open: true` for an infinite canvas. A bounded page must have enough
+  `design` tool with `op:"createPage"` makes a bounded, painted page by default.
+  Pass `open: true` for an infinite canvas. A bounded page must have enough
   room for the entire frame. Pass its `pageId` to
   `createFrame`, or use it as `parentId` for content directly on the page.
   Place separate frames on one page for adjacent screens. Give each

@@ -2,7 +2,7 @@
 
 ## Assets
 
-1. Use `listAssets { designId }` for this design's uploads plus shared assets.
+1. Call `catalog` with `op:"listAssets"` and `designId` for this design's uploads plus shared assets.
    Omitting `designId` lists the whole library; only do that when requested.
    Use the returned `url` (`/api/asset/<id>`) rather than guessing a filename.
 2. Call `uploadAsset` with the target `designId`, a display `name`
@@ -48,7 +48,7 @@ An absolute `path` in an existing folder on **Sheet's machine** lets file
 exports return metadata instead of embedding content in the MCP response.
 
 For a **PDF deck**, check the current connection’s `exportDesign` schema
-with `tools/list` or Code mode’s `search`. If the `format` enum lacks
+with `tools/list`. If the `format` enum lacks
 `pdf-deck` or the schema lacks `rootIds`, report the missing support.
 Never fall back to `pdf`. Older servers can silently export only Page 1.
 

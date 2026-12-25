@@ -188,19 +188,45 @@ fn installed_tool_catalog_matches_the_server_schema() {
     let names = |fields: &str| {
         fields.split('`').skip(1).step_by(2).map(str::to_owned).collect::<BTreeSet<_>>()
     };
-    let documented: BTreeMap<_, _> = catalog.lines().filter_map(|line| {
-        let mut cols = line.strip_prefix("| `")?.split('|');
-        let tool = cols.next()?.trim().strip_suffix('`')?;
-        Some((tool, (names(cols.next()?), names(cols.next()?))))
-    }).collect();
-    assert_eq!(documented.len(), tools.len());
-    for tool in tools {
-        let name = tool["name"].as_str().expect("tool name");
-        let schema = &tool["inputSchema"];
-        let required: BTreeSet<_> = schema["required"].as_array().into_iter().flatten()
-            .map(|key| key.as_str().expect("required argument").to_owned()).collect();
-        let optional = schema["properties"].as_object().into_iter().flat_map(|fields| fields.keys())
-            .filter(|key| !required.contains(*key)).cloned().collect();
-        assert_eq!(documented.get(name), Some(&(required, optional)), "{name}");
+    let mut documented_groups = BTreeMap::new();
+    let mut documented_fields = BTreeMap::new();
+    let (_, mapping_and_arguments) = catalog.split_once("## Tool mapping\n").expect("tool mapping");
+    for line in mapping_and_arguments.lines() {
+        let Some(row) = line.strip_prefix("| `").and_then(|row| row.strip_suffix('|')) else { continue };
+        let mut cols = row.split('|');
+        let name = cols.next().expect("name column").trim().strip_suffix('`').expect("name");
+        let fields = names(cols.next().expect("arguments or operations column"));
+        if let Some(optional) = cols.next() {
+            assert!(documented_fields.insert(name, (fields, names(optional))).is_none(), "{name}");
+        } else {
+            assert!(documented_groups.insert(name, fields).is_none(), "{name}");
+        }
     }
+    let field_names = |fields: &serde_json::Value| -> BTreeSet<String> {
+        fields.as_array().into_iter().flatten()
+            .map(|key| key.as_str().expect("argument name").to_owned()).collect()
+    };
+    assert_eq!(tools.len(), 19);
+    assert_eq!(documented_fields.len(), 66);
+    for tool in &tools {
+        let name = tool["name"].as_str().expect("tool name");
+        if let Some(operations) = tool["operations"].as_array() {
+            let mut op_names = BTreeSet::new();
+            for operation in operations {
+                let op = operation["op"].as_str().expect("operation name");
+                assert!(op_names.insert(op.to_owned()), "duplicate {name} operation {op}");
+                let fields = (field_names(&operation["required"]), field_names(&operation["optional"]));
+                assert_eq!(documented_fields.remove(op), Some(fields), "{name} op {op}");
+            }
+            assert_eq!(documented_groups.remove(name), Some(op_names), "{name}");
+        } else {
+            let schema = &tool["inputSchema"];
+            let required = field_names(&schema["required"]);
+            let optional = schema["properties"].as_object().into_iter().flat_map(|fields| fields.keys())
+                .filter(|key| !required.contains(*key)).cloned().collect();
+            assert_eq!(documented_fields.remove(name), Some((required, optional)), "{name}");
+        }
+    }
+    assert!(documented_groups.is_empty(), "extra documented groups: {documented_groups:?}");
+    assert!(documented_fields.is_empty(), "extra documented operations: {documented_fields:?}");
 }

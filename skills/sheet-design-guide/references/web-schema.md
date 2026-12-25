@@ -1,8 +1,9 @@
 # Web document and transaction schema
 
 Use `writeHtml` for new content. Use `applyWebTransaction` for precise
-patches, structural changes, components and revision-checked edits. The
-operation `type` values below are **not** standalone tools.
+patches, structural changes, components and revision-checked edits. Route MCP
+operations through the [tool mapping](mcp-tools.md#tool-mapping). The nested
+transaction operation `type` values below are not MCP tool names.
 
 ## Contents
 
@@ -18,8 +19,11 @@ operation `type` values below are **not** standalone tools.
 
 ## Envelope
 
+Arguments for `edit`:
+
 ```json
 {
+  "op": "applyWebTransaction",
   "designId": "design_demo",
   "expectedRevision": 3,
   "dryRun": true,

@@ -1,7 +1,8 @@
 # Prototypes and Play
 
 Use Sheet's interaction records for navigation and state changes. Authored CSS
-handles visual states and animation. A prototype is still an editable design.
+handles visual states and animation. Route operation names through the
+[tool mapping](mcp-tools.md#tool-mapping).
 
 ## Wire a flow
 
@@ -22,10 +23,11 @@ handles visual states and animation. A prototype is still an editable design.
    compare-and-swap. A convenience call can return `applied: false` with no
    error when the requested list already matches.
 
-This `setInteractions` call opens the details frame.
+Call `edit` with these arguments to open the details frame on click:
 
 ```json
 {
+  "op": "setInteractions",
   "designId": "design_demo",
   "nodeId": "button_start",
   "expectedRevision": 12,

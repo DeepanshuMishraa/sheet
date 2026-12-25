@@ -1,7 +1,8 @@
 # Working safely in a live Sheet design
 
-Use the [tool catalog](mcp-tools.md) for arguments, [web schema](web-schema.md)
-for operations and [worked examples](worked-examples.md) for a complete build.
+Route operation names through the [tool mapping](mcp-tools.md#tool-mapping).
+See [web schema](web-schema.md) for transaction shapes and
+[worked examples](worked-examples.md) for a complete build.
 This page covers targeting, edits, review, verification and recovery.
 
 ## Target model
@@ -10,7 +11,7 @@ Carry these values forward from results. They are not interchangeable.
 
 | Need | Read it from | Use it as |
 |---|---|---|
-| Design | `getSelection.designId`, `createDesign.id` or a matching `listDesigns` item | `designId` |
+| Design | Named lookup via `context` (`op:"listDesigns"`, `name`), `getSelection.designId`, or `createDesign.id` | `designId` |
 | Page | `listPages.pages[]` → `pageId`, `name`, `bounded` | `pageId` for placing a new frame. Page 1 has no node; omit the field there. |
 | Frame | `createFrame.frameId`, `captureWebsite.frameId` or the outline | `parentId` to add content, `rootId` for inspection and export |
 | Section | `writeHtml.rootIds[]` or `getTreeSummary.outline` | `parentId` to append inside it. `#` in the outline is a marker, not part of the ID. |
@@ -33,8 +34,9 @@ else's work to recover your own.
 
 1. Confirm the required tools are callable. `createDesign` starts empty on
    Page 1. Don't create a second design when the request is for another screen.
-2. Stream new screens onto the canvas step by step: call `createFrame` first
-   (desktop size or mobile preset; omit `left`/`top` for free space), then
+2. Stream new screens onto the canvas step by step: call `design` with
+   `op:"createFrame"` first (desktop size or mobile preset; omit `left`/`top`
+   for free space), then
    [`writeHtml`](web-authoring.md#write-html-into-a-design) with
    `parentId: frameId` for the shell, shared `<style>` (with `:root` variables)
    and first section, then one `writeHtml` per remaining section inside the
@@ -42,8 +44,8 @@ else's work to recover your own.
    rendered frame PNG. Never pack an entire multi-section screen into a single
    `writeHtml` call. When adding to an existing design, read its variables,
    components and relevant assets first.
-3. For a requested website copy, use `captureWebsite {designId, url}` instead
-   of an empty frame. It loads a signed-out Chrome profile. Choose `width`
+3. For a requested website copy, call `insert` with `op:"captureWebsite"`,
+   `designId` and `url` instead of creating an empty frame. It loads a signed-out Chrome profile. Choose `width`
    and `height` for the viewport, `fullPage` for loaded content up to 16 MP,
    and `waitMs` if needed. Media can be crops; check missing assets, overlays,
    text and layout. A capture doesn't reproduce site behavior or sign-in.
@@ -88,8 +90,8 @@ read its `templateRootId` from `listComponents` and scope a document read there.
 Use one labeled transaction per coherent change. `dryRun: true` checks against
 the **current stored document** without saving. It isn't a lock or a visual
 preview. For an overflow check, confirm that the connected server advertises
-`checkOverflowIn` on `applyWebTransaction` via `tools/list` or Code mode's
-`search`. Pass the ID of a frame that stays top-level and has a layout box
+`checkOverflowIn` in the `applyWebTransaction` signature in the `edit`
+description returned by `tools/list`. Pass the ID of a frame that stays top-level and has a layout box
 before and after the edit. Deleting the frame,
 nesting it under another element or hiding it with `display:none` fails the check.
 
@@ -106,8 +108,8 @@ Inspect success and warnings before continuing. Writes already save.
 ## Version designs with Git
 
 Git is the only version history. Sheet has no versions, drafts or branches,
-and rejects `draftId`. When a design is in a project, `listDesigns` returns
-its `files` folder, such as `designs/checkout`. Sheet writes it shortly after
+and rejects `draftId`. The `listDesigns` list (omit `name`) includes each
+project design’s `files` folder, such as `designs/checkout`. Sheet writes it shortly after
 each edit and loads changes made to it, so use your own Git tools there:
 
 1. To try something risky, check out a branch or commit first. The canvas
@@ -170,8 +172,11 @@ must be finite and within ±1,000,000. A comment can hold up to 64 shapes:
 `arrow` with `from` and `to`, `box` or `highlight` with a positive `rect`, or
 `freehand` with `points` (2–512 coordinate pairs).
 
+Example arguments for `comment`:
+
 ```json
 {
+  "op":"createComment",
   "designId":"design_demo",
   "body":"Align the button with the text above it.",
   "anchor":{"kind":"region","pageId":null,"rect":[24,132,200,90]},

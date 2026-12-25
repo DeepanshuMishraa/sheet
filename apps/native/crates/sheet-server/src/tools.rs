@@ -1,11 +1,11 @@
-//! The MCP tools: the same names, inputs and results as the TS server, over the same SQLite.
+//! Native operation handlers. Public MCP names and flat arguments are routed by `tool_catalog`.
 
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use sheet_db::{Applied, Db, Listing, now_ms};
+use sheet_db::{Applied, Db, DesignHead, Listing, now_ms};
 use sheet_model::frames::{DeviceFrame, FRAME_PRESET_GROUPS, FrameSpec, NEW_FRAME_SIZE, PageSpec, find_preset, frame_node_with_device, page_node, status};
 use sheet_model::{Document, Node, Operation, Transaction};
 
@@ -14,6 +14,7 @@ use sheet_render::ImageFormat;
 use crate::budget;
 use crate::canvas_tools::{check_selection_args, discovery, selection_guard};
 use crate::presence::{Activity, Agent, Commit, FramePlacement, Intent, Phase, Presence, Target as CanvasTarget};
+use crate::tool_catalog::{accepts_field, is_read_only};
 
 mod icons;
 
@@ -71,22 +72,12 @@ pub(crate) fn opt_str<'a>(args: &'a Value, k: &str) -> Option<&'a str> {
     args.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
-fn tool_spec(name: &str) -> Option<&'static Value> {
-    crate::TOOLS.as_array()?.iter().find(|t| t["name"] == name)
-}
-
-fn is_read_only(name: &str) -> bool {
-    tool_spec(name).is_some_and(|t| t["annotations"]["readOnlyHint"] == true)
-}
-
 fn check_write_args(name: &str, args: &Value) -> Result<(), ToolError> {
-    let Some(tool) = tool_spec(name) else { return Ok(()) };
     if is_read_only(name) { return Ok(()) }
-    let properties = &tool["inputSchema"]["properties"];
     let mut destinations = 0;
     for key in ["expectedRevision", "dryRun", "checkOverflowIn", "idempotencyKey", "transactionId", "replaceId", "parentId", "pageId"] {
         let Some(value) = args.get(key) else { continue };
-        if properties.get(key).is_none() {
+        if !accepts_field(name, key) {
             return Err(ToolError(format!("`{name}` does not support `{key}`. Check tools/list before retrying. Nothing was changed.")));
         }
         match key {
@@ -156,7 +147,7 @@ pub(crate) fn load(db: &Db, design: &str) -> Result<(Arc<Document>, i64), ToolEr
 
 /// Clients set up for older releases may still name a draft. Never let such a
 /// call reach the design itself.
-fn refuse_draft(args: &Value) -> Result<(), ToolError> {
+pub(super) fn refuse_draft(args: &Value) -> Result<(), ToolError> {
     if args.get("draftId").is_none_or(Value::is_null) {
         return Ok(());
     }
@@ -402,8 +393,30 @@ impl<'a> std::ops::Deref for Call<'a> {
 }
 
 impl Ctx<'_> {
-    pub fn call(&self, name: &str, args: &Value) -> Out {
+    pub(crate) fn call(&self, name: &str, args: &Value) -> Out {
         Call { ctx: self, commit: OnceCell::new(), id: None }.execute(name, args)
+    }
+
+    fn list_designs(&self, mut list: Vec<DesignHead>) -> Value {
+        let now = now_ms();
+        list.sort_by_key(|d| d.created_at);
+        Value::Array(list.into_iter().map(|d| {
+            let agents: Vec<String> = self.presence.in_design(&d.id, now).into_iter()
+                .filter(|a| a.agent.session != self.agent.session).map(|a| a.agent.name.clone()).collect();
+            let mut entry = json!({ "id": d.id, "name": d.name, "revision": d.revision, "updatedAt": iso(d.updated_at), "agents": agents });
+            if let Ok(Some(files)) = self.db.design_files(&d.id) {
+                entry["project"] = json!(files.root);
+                entry["files"] = json!(files.path());
+            }
+            // `db.get` rather than `load`: listing must not evict active snapshots.
+            if d.revision == 0 && self.db.get(&d.id).is_ok_and(|r| !r.document.differs(&Document::empty("", &d.name, 0.))) {
+                entry["blank"] = json!(true);
+            }
+            // Keep the deep link, not the per-row instructions.
+            let mut entry = with_open_info(&d.id, entry);
+            if let Some(entry) = entry.as_object_mut() { entry.remove("openHint"); }
+            entry
+        }).collect())
     }
 
     /// Applies `tx` to the target at `expected`.
@@ -451,6 +464,24 @@ fn ops_outcome(applied: Applied) -> Result<(i64, Vec<String>), ToolError> {
 }
 
 impl crate::Shared {
+    pub(super) fn call_named_design(&self, ctx: &Ctx<'_>, name: &str) -> (Out, Option<Company>) {
+        let list = match ctx.db.design_heads(Listing::Active) {
+            Ok(list) => list,
+            Err(error) => return (Err(error.into()), None),
+        };
+        let mut matches = list.iter().filter(|d| d.name == name);
+        let Some(found) = matches.next() else { return (Ok(ctx.list_designs(list)), None) };
+        if matches.next().is_some() {
+            return (Ok(ctx.list_designs(list)), None);
+        }
+        let (outline, company) = self.call_tool(ctx, "getTreeSummary", &json!({"designId":found.id}));
+        (outline.map(|mut summary| {
+            summary["designId"] = json!(found.id);
+            summary["name"] = json!(found.name);
+            summary
+        }), company)
+    }
+
     pub(super) fn call_tool(&self, ctx: &Ctx<'_>, name: &str, args: &Value) -> (Out, Option<Company>) {
         if let Err(error) = refuse_draft(args) { return (Err(error), None); }
         if ctx.agent.session.is_empty() || name == "finishWork" {
@@ -753,31 +784,7 @@ impl Call<'_> {
         check_write_args(name, args)?;
         let db = self.db;
         match name {
-            "listDesigns" => {
-                let now = now_ms();
-                let mut list = db.design_heads(Listing::Active)?;
-                list.sort_by_key(|d| d.created_at);
-                Ok(Value::Array(
-                    list.into_iter()
-                        .map(|d| {
-                            let agents: Vec<String> = self.presence.in_design(&d.id, now).into_iter().filter(|a| a.agent.session != self.agent.session).map(|a| a.agent.name.clone()).collect();
-                            let mut entry = json!({ "id": d.id, "name": d.name, "revision": d.revision, "updatedAt": iso(d.updated_at), "agents": agents });
-                            if let Ok(Some(files)) = db.design_files(&d.id) {
-                                entry["project"] = json!(files.root);
-                                entry["files"] = json!(files.path());
-                            }
-                            // `db.get` rather than `load`: listing must not evict active snapshots.
-                            if d.revision == 0 && db.get(&d.id).is_ok_and(|r| !r.document.differs(&Document::empty("", &d.name, 0.))) {
-                                entry["blank"] = json!(true);
-                            }
-                            // One row per design: keep the deep link, not the per-row instructions.
-                            let mut entry = with_open_info(&d.id, entry);
-                            if let Some(entry) = entry.as_object_mut() { entry.remove("openHint"); }
-                            entry
-                        })
-                        .collect(),
-                ))
-            }
+            "listDesigns" => Ok(self.list_designs(db.design_heads(Listing::Active)?)),
             "getWebDocument" => {
                 let id = str_arg(args, "designId")?;
                 let (summary, document) = db.inspect_design(id)?;
@@ -1261,7 +1268,7 @@ impl Call<'_> {
             "importComponent" | "getComponent" | "linkComponentUsage" | "previewComponentSync"
             | "confirmComponentSync" | "resetInstance" => self.component_tool(name, args),
             "exportCode" => self.export_code(args),
-            _ => Err(ToolError(format!("There is no tool called `{name}`; tools/list names every tool."))),
+            _ => Err(ToolError(format!("There is no tool called `{name}`. See tools/list for available tools and their `op` values."))),
         }
     }
 

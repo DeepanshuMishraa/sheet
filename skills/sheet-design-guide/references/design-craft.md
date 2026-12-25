@@ -2,7 +2,8 @@
 
 Start with the brief, not a house style. A beautiful departures board gets
 someone to the right platform at a glance. A beautiful record sleeve makes
-them want to hear the record. Do not give them the same composition.
+them want to hear the record. Do not give them the same composition. Route
+operation names through the [tool mapping](mcp-tools.md#tool-mapping).
 
 ## Decide what to preserve
 
@@ -100,9 +101,9 @@ Use these measurements only when the brief and existing system leave them open.
    19 px bold) and 3:1 for essential control boundaries and graphics.
    Include muted copy and focus indicators. Pair status colors with text or
    shape. Don't claim measured contrast from a visual impression.
-3. Give imagery a job: show scale, evidence, place or character. Inspect
-   `listAssets {designId}` and use the real asset URL. Match light, crop
-   and perspective across a set. Keep eyes, product edges and key details
+3. Give imagery a job: show scale, evidence, place or character. Call
+   `catalog` with `op:"listAssets"` and `designId`, then use the real asset URL.
+   Match light, crop and perspective across a set. Keep eyes, product edges and key details
    away from overlay text and the narrow crop. If the defining asset is
    missing, request it or choose an intentional typographic, diagrammatic
    or editable SVG direction. Never ship a broken URL or a gray “image here”.

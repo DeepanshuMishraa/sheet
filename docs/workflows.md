@@ -75,10 +75,10 @@ Copy a single named JSX or TSX function and choose **Components → + → Paste 
 
 To link a Sheet component to a real source repository, ask a connected MCP agent to import and sync it:
 
-1. `importComponent` brings supported JSX from your project into Sheet as editable native nodes.
-2. `linkComponentUsage` links a placed instance to an unambiguous call site.
+1. The agent calls `sync` with `op:"importComponent"` to bring supported JSX from your project into Sheet as editable native nodes.
+2. The agent calls `sync` with `op:"linkComponentUsage"` to link a placed instance to an unambiguous call site.
 3. After editing in Sheet, click **Connect to code** or **Copy sync request** in the inspector and pick the sync scope: **This usage only**, **Shared component**, or **New variant**.
-4. The agent calls `previewComponentSync` to propose scoped patches. Once you approve and the agent edits your project files, `confirmComponentSync` verifies the updated files before recording the sync in Sheet.
+4. The agent calls `catalog` with `op:"previewComponentSync"` to propose scoped patches. Once you approve and the agent edits your project files, it calls `sync` with `op:"confirmComponentSync"` to verify the updated files and record the sync in Sheet.
 
 Sheet runs no JavaScript runtime and never writes to your source files automatically. Only designs in an open [project folder](./projects.md) sync to files. See [web-authoring.md — Linked code components](../skills/sheet-design-guide/references/web-authoring.md#linked-code-components) for detailed rules and limits.
 
@@ -115,7 +115,7 @@ Select an interactive layer or frame and click **Play** in the titlebar (or pres
 - Choose **Import → Sketch** on Home and select a `.sketch` file. In the editor, use **File → Import Sketch File…**. Check **Export** for any unsupported effects.
 - Choose **Import → Penpot** on Home or **File → Import Penpot File…** in the editor. The `.penpot` reader accepts the verbose archive layout (manifest version 1), including boards, groups, rectangles, circles and text. Compact manifests (versions 2 and 3) are unsupported. Sheet skips files with no editable layers and keeps the successful imports in the batch.
 - **HTML:** Paste HTML directly on the canvas, choose **File → Import HTML…**, or open `.html` files from Export. Agents can write HTML via `writeHtml`.
-- **Live websites:** See [Browser Capture](./browser-capture.md) for the Chrome extension and `captureWebsite` MCP tool.
+- **Live websites:** See [Browser Capture](./browser-capture.md) for the Chrome extension and the MCP `captureWebsite` operation.
 
 ## Comments and history
 
@@ -164,7 +164,7 @@ Open the design's **…** menu on the home screen and choose **Visibility → Pu
 
 Designs start **Private**. Only your desktop and your own paired browsers can open them. Choosing **Visibility → Private** or archiving the design ends public access. It cannot erase copies already downloaded.
 
-Agents can do the same over MCP: `shareDesign` makes a design public and returns its hosted view-only link, `listShares` lists public designs or checks one design, and `stopSharing` ends public access after confirmation. The link opens only the read-only viewer, never the loopback MCP server, and it stays live only while Sheet or its background MCP process connects to the relay.
+Agents can do the same over MCP: `design` with `op:"shareDesign"` makes a design public and returns its hosted view-only link, `context` with `op:"listShares"` lists public designs or checks one design, and `stopSharing` ends public access after confirmation. The link opens only the read-only viewer, never the loopback MCP server, and it stays live only while Sheet or its background MCP process connects to the relay.
 
 ## Exports and hand-off links
 
@@ -195,9 +195,9 @@ For MCP, check `exportDesign`'s `warnings` for rasterized effects and omitted fe
 
 ### Hand-off links
 
-Ask a connected agent for a local **hand-off link** (the `createHandOffLink` MCP tool) to give an external tool read-only access to one design's document (`sheet.design-handoff` schema v4), HTML/CSS, and assets at `http://127.0.0.1:4100/api/handoff/<token>` without requiring MCP. Tokens are HMAC-SHA256 signed with `handoff.key` (or `SHEET_HANDOFF_SECRET`) and expire after 7 days. A link opens only on this computer and cannot be revoked on its own; changing the signing secret invalidates every hand-off and browser Play link: delete `handoff.key`, or change `SHEET_HANDOFF_SECRET` if you set it (it takes precedence over the file), then restart every Sheet and `sheet-mcp` process.
+Ask a connected agent for a local **hand-off link** (`design` with `op:"createHandOffLink"`) to give an external tool read-only access to one design's document (`sheet.design-handoff` schema v4), HTML/CSS, and assets at `http://127.0.0.1:4100/api/handoff/<token>` without requiring MCP. Tokens are HMAC-SHA256 signed with `handoff.key` (or `SHEET_HANDOFF_SECRET`) and expire after 7 days. A link opens only on this computer and cannot be revoked on its own; changing the signing secret invalidates every hand-off and browser Play link: delete `handoff.key`, or change `SHEET_HANDOFF_SECRET` if you set it (it takes precedence over the file), then restart every Sheet and `sheet-mcp` process.
 
-Agents can get browser Play links the same way with `getPlayUrl`. Over stdio, both tools need Sheet (or an HTTP `sheet-mcp`) running on the same library to serve the link.
+Agents can get browser Play links by calling `inspect` with `op:"getPlayUrl"`. Over stdio, both operations need Sheet (or an HTTP `sheet-mcp`) running on the same library to serve the link.
 
 ## Settings and keyboard shortcuts
 
