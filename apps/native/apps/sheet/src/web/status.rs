@@ -28,7 +28,7 @@ pub fn button(t: &Theme, s: &App, ed: &Editor) -> El {
         let id = ed.design.id.clone();
         return ghost(t, "remote/recover", tr!("Recover edits"))
             .help(tr!("Your computer couldn’t apply some cloud edits. Click to download them as JSON."))
-            .on_press(move |s: &mut App| super::recover(s, &id));
+            .on_press(move |s: &mut App| super::recover(s, Some(&id)));
     }
     let mut others: Vec<_> = remote.guests.iter().filter(|g| g.name != remote.you).map(|g| g.name.as_str()).collect();
     others.sort_unstable();

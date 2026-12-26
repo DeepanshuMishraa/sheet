@@ -388,7 +388,24 @@ pub async fn bytes(response: &Response) -> Result<Vec<u8>, JsValue> {
 /// Hands a file to the browser's downloads.
 pub fn download(name: &str, bytes: &[u8]) -> Result<(), JsValue> {
     let blob = web_sys::Blob::new_with_u8_array_sequence(&js_sys::Array::of1(&Uint8Array::from(bytes)))?;
-    let url = web_sys::Url::create_object_url_with_blob(&blob)?;
+    download_blob(name, &blob)
+}
+
+/// Let the browser hold recovery files, including attachments, outside WebAssembly memory.
+pub async fn download_from(access: &Access, url: &str, name: &str) -> Result<u16, JsValue> {
+    let stop = AbortController::new()?;
+    within(GET_MS, async {
+        let response = fetch(url, &[("Authorization", &bearer(access))], Some(&stop.signal())).await?;
+        if response.status() == 200 {
+            let blob = JsFuture::from(response.blob()?).await?.dyn_into()?;
+            download_blob(name, &blob)?;
+        }
+        Ok(response.status())
+    }, &stop).await
+}
+
+fn download_blob(name: &str, blob: &web_sys::Blob) -> Result<(), JsValue> {
+    let url = web_sys::Url::create_object_url_with_blob(blob)?;
     let link: web_sys::HtmlAnchorElement = window().document().ok_or(JsValue::NULL)?.create_element("a")?.dyn_into()?;
     link.set_href(&url);
     link.set_download(name);

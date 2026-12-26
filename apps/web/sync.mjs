@@ -7,7 +7,12 @@ const maxQueue = 8 * 1024 * 1024
 const chunkSize = 512 * 1024
 const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', { fatal: true })
-const isPicture = path => path.startsWith('asset:') || path.startsWith('/image:') || path.includes('/picture:')
+// Only evict lower-priority copies. A thumbnail can be redrawn from the design and its pictures.
+function priority(path) {
+  if (path.startsWith('asset:') || path.startsWith('/image:') || path.includes('/picture:')) return 1
+  return path.startsWith('/design/') && path.endsWith('/thumbnail') ? 0 : 2
+}
+
 const validId = id => typeof id === 'string' && /^[\w-]{1,80}$/.test(id)
 const validName = name => typeof name === 'string' && name.trim() && [...name].length <= 200 && !/\p{Cc}/u.test(name)
 
@@ -79,6 +84,9 @@ export class Sync {
         WHEN EXISTS (SELECT 1 FROM ended WHERE hash = NEW.hash) BEGIN SELECT RAISE(IGNORE); END;
       -- Failed work accepted before logout belongs to the library until its recovery deadline.
       CREATE TABLE IF NOT EXISTS logout_edits (seq INTEGER PRIMARY KEY REFERENCES edits(seq) ON DELETE CASCADE);
+      -- A pending logout edit still needs delivery. Only a refusal makes it recovery-only.
+      CREATE VIEW IF NOT EXISTS active_edits AS SELECT * FROM edits
+        WHERE status < 400 OR seq NOT IN (SELECT seq FROM logout_edits);
       -- Keep the six-column copies table writable by earlier releases.
       CREATE TABLE IF NOT EXISTS copy_tags (path TEXT PRIMARY KEY, tag TEXT NOT NULL);
       CREATE TRIGGER IF NOT EXISTS remove_tag AFTER DELETE ON copies BEGIN
@@ -132,11 +140,10 @@ export class Sync {
           this.sql.exec('DELETE FROM sessions WHERE browser = ?', id)
         }
       }
-      for (const { browser } of this.sql.exec('SELECT browser FROM sessions UNION SELECT browser FROM edits').toArray()) {
+      for (const { browser } of this.sql.exec('SELECT browser FROM sessions UNION SELECT browser FROM active_edits').toArray()) {
         if (!active.has(browser)) {
           this.sql.exec('DELETE FROM sessions WHERE browser = ?', browser)
-          this.sql.exec(`DELETE FROM edits WHERE browser = ?
-            AND (status < 400 OR seq NOT IN (SELECT seq FROM logout_edits))`, browser)
+          this.sql.exec('DELETE FROM edits WHERE seq IN (SELECT seq FROM active_edits WHERE browser = ?)', browser)
         }
       }
       // The desktop has let go of these, so there is nothing left to tell it.
@@ -147,11 +154,14 @@ export class Sync {
 
   /** Logs a browser out for good. Edits it already made still reach the desktop. */
   end(hash) {
-    this.storage.transactionSync(() => {
+    return this.storage.transactionSync(() => {
+      const conflicts = this.sql.exec(`SELECT DISTINCT design FROM active_edits
+        WHERE browser = (SELECT browser FROM sessions WHERE hash = ?) AND status >= 400`, hash).toArray()
       this.sql.exec(`INSERT OR IGNORE INTO logout_edits SELECT seq FROM edits
         WHERE browser = (SELECT browser FROM sessions WHERE hash = ?) AND status <> 200`, hash)
       this.sql.exec('INSERT OR IGNORE INTO ended VALUES (?, ?)', hash, Date.now())
       this.revoke(hash)
+      return conflicts
     })
   }
 
@@ -235,8 +245,10 @@ export class Sync {
     this.sql.exec('DELETE FROM copies WHERE path = ?', path)
   }
 
-  room() {
-    return maxCache - this.one('SELECT coalesce(sum(size),0) AS total FROM copies').total
+  /** Pictures can reclaim thumbnail space. Image and comment picture keys include a colon. */
+  pictureRoom() {
+    return maxCache - this.one(`SELECT coalesce(sum(size),0) AS total FROM copies
+      WHERE path NOT GLOB '/design/*/thumbnail' OR path GLOB '*:*'`).total
   }
 
   store(path, type, bytes, session, epoch, turn = 0, tag = null) {
@@ -244,13 +256,15 @@ export class Sync {
     this.storage.transactionSync(() => {
       this.forget(path)
       if (bytes.length > maxSnapshot) return
-      let short = bytes.length - this.room()
+      const { total } = this.one('SELECT coalesce(sum(size),0) AS total FROM copies')
+      let short = total + bytes.length - maxCache
       if (short > 0) {
-        // Pictures make way for designs, never the other way round, and only when that is enough.
-        if (isPicture(path)) return
-        const pictures = this.sql.exec('SELECT path,size FROM copies ORDER BY rowid').toArray().filter(old => isPicture(old.path))
-        if (pictures.reduce((sum, old) => sum + old.size, 0) < short) return
-        for (const old of pictures) {
+        const rank = priority(path)
+        if (!rank) return
+        const candidates = this.sql.exec('SELECT path,size FROM copies ORDER BY rowid').toArray()
+          .filter(old => priority(old.path) < rank).sort((a, b) => priority(a.path) - priority(b.path))
+        if (candidates.reduce((sum, old) => sum + old.size, 0) < short) return
+        for (const old of candidates) {
           if (short <= 0) break
           this.forget(old.path)
           short -= old.size
@@ -347,17 +361,40 @@ export class Sync {
   }
 
   hasConflict(design) {
-    return !!this.one('SELECT 1 FROM edits WHERE design = ? AND status >= 400 LIMIT 1', design)
+    return !!this.one('SELECT 1 FROM active_edits WHERE design = ? AND status >= 400 LIMIT 1', design)
   }
 
   hasPendingEdit(design) {
     return !!this.one("SELECT 1 FROM edits WHERE design = ? AND status < 400 AND action = 'edit' LIMIT 1", design)
   }
 
-  overlay(design, failed = false) {
-    const query = failed ? 'status >= 400' : "status < 400 AND action = 'edit'"
-    return this.sql.exec(`SELECT seq,size FROM edits WHERE design = ? AND ${query} ORDER BY seq`, design)
+  overlay(design) {
+    return this.sql.exec("SELECT seq,size FROM edits WHERE design = ? AND status < 400 AND action = 'edit' ORDER BY seq", design)
       .toArray().map(row => base64(this.read(`edit:${row.seq}`, row.size)))
+  }
+
+  /** One design's recovery file, or an array of them for Home, including deleted designs. */
+  recovery(hash, design) {
+    // Several logged-out browsers' attachments can exceed the journal limit. Read one at a time.
+    const rows = this.sql.exec(`SELECT design,seq FROM edits WHERE status >= 400 AND accepted > ?
+      AND (? IS NULL OR design = ?) ORDER BY design,seq`, Date.now() - editLife, design ?? null, design ?? null).toArray()
+    if (!rows.length) return
+    let at = 0
+    return new ReadableStream({
+      pull: controller => {
+        const { seq, design: id } = rows[at]
+        const row = this.one('SELECT size FROM edits WHERE seq = ? AND accepted > ?', seq, Date.now() - editLife)
+        if (!this.session(hash) || !row) return controller.error(new Error('Recovery expired'))
+        // A comma separates both successive edits and successive design objects.
+        let chunk = at ? ',' : design ? '' : '['
+        if (rows[at - 1]?.design !== id) chunk += `{"design":${JSON.stringify(id)},"edits":[`
+        chunk += `"${base64(this.read(`edit:${seq}`, row.size))}"`
+        if (rows[at + 1]?.design !== id) chunk += ']}'
+        if (++at === rows.length && !design) chunk += ']'
+        controller.enqueue(encoder.encode(chunk))
+        if (at === rows.length) controller.close()
+      },
+    })
   }
 
   library() {
@@ -449,7 +486,7 @@ export class Sync {
       if (value !== 'true' && value !== 'false') return 400
       id = ':' + crypto.randomUUID()
     } else return 503
-    const existing = this.one('SELECT seq,size,status FROM edits WHERE design = ? AND id = ?', design, id)
+    const existing = this.one('SELECT seq,size,status FROM active_edits WHERE design = ? AND id = ?', design, id)
     if (existing) {
       if (existing.status >= 400 || existing.size !== bytes.length) return 409
       const prior = this.read(`edit:${existing.seq}`, existing.size)
@@ -463,9 +500,12 @@ export class Sync {
     if (action !== 'designs' && !known) return 410
     if (action === 'edit' && !this.created(design) &&
       !this.one('SELECT 1 FROM copies WHERE path = ? AND expires > ?', `/design/${design}/live`, accepted)) return 503
-    const { total, count } = this.one('SELECT coalesce(sum(size),0) AS total,count(*) AS count FROM edits')
+    const { total, count } = this.one('SELECT coalesce(sum(size),0) AS total,count(*) AS count FROM active_edits')
     if (total + bytes.length > maxQueue || count >= 1024) return 507
     this.storage.transactionSync(() => {
+      // Reusing a retired id (in particular :create or :delete) must not replace its recovery bytes.
+      this.sql.exec(`UPDATE edits SET id = ':recovery:' || seq WHERE design = ? AND id = ?
+        AND status >= 400 AND seq IN (SELECT seq FROM logout_edits)`, design, id)
       const { seq } = this.one(`INSERT INTO edits (design,id,browser,accepted,size,action,value) VALUES (?,?,?,?,?,?,?) RETURNING seq`,
         design, id, session.browser, accepted, bytes.length, action, value)
       this.write(`edit:${seq}`, bytes)

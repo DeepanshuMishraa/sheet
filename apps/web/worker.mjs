@@ -135,7 +135,7 @@ export default {
       return room(env, guest[1]).fetch(`${url.origin}/public/${guest[2]}/${guest[3]}`, { headers })
     }
     if (!owner) return reply(403)
-    const allowed = get ? /^\/(library|copy\/library|copy\/design\/[\w-]{1,80}|image|kits|kit\/[\w-]{1,80}|design\/[\w-]{1,80}\/(live|picture|thumbnail|recovery))$/ :
+    const allowed = get ? /^\/(library|recovery|copy\/library|copy\/design\/[\w-]{1,80}|image|kits|kit\/[\w-]{1,80}|design\/[\w-]{1,80}\/(live|picture|thumbnail|recovery))$/ :
       /^\/(logout|designs|kits|kit\/[\w-]{1,80}\/delete|design\/[\w-]{1,80}\/(edit|export|delete|visibility))$/
     if (!allowed.test(path)) return reply(404)
     if (Number(request.headers.get('Content-Length')) > maxUpload) return reply(413)
@@ -199,17 +199,20 @@ export class Relay extends DurableObject {
     const who = this.sync && auth ? await digest(auth.slice(7)) : null
     // An older desktop doesn't know this browser logged out.
     if (who && this.sync.ended(who)) return reply(403)
+    // The stored pairing owns the journal even if this client doesn't ask for cloud copies.
+    if (path === '/logout' && who && this.sync.session(who)) return this.logOut(who)
     const hash = request.headers.get('X-Sheet-Sync') === '1' ? who : null
     const session = hash && this.sync.session(hash)
-    if (path === '/logout' && session) return this.logOut(hash)
     if (path.startsWith('/copy/')) {
       const state = session && this.sync.state(path === '/copy/library' ? '/library' : `/design/${path.split('/')[3]}/live`)
       return state ? packed(state) : reply(404)
     }
     const design = path.split('/')[2]
-    if (path.endsWith('/recovery')) {
+    if (path === '/recovery' || (path.startsWith('/design/') && path.endsWith('/recovery'))) {
       if (!session) return reply(403)
-      return Response.json({ design, edits: this.sync.overlay(design, true) }, { headers: privateHeaders })
+      const body = this.sync.recovery(hash, design)
+      if (!body) return design ? Response.json({ design, edits: [] }, { headers: privateHeaders }) : reply(204, null)
+      return new Response(body, { headers: { ...privateHeaders, 'Content-Type': 'application/json' } })
     }
     const socket = this.desktop()
     const key = cacheKey(path, request.headers.get('X-Sheet-Image') || '')
@@ -265,7 +268,7 @@ export class Relay extends DurableObject {
     const id = this.requestId()
     return new Promise(resolve => {
       const timeout = setTimeout(() => this.stop(id), 90000)
-      const entry = { socket, resolve, timeout, path, key, hash: session && hash }
+      const entry = { socket, resolve, timeout, path, key, who, hash: session && hash }
       this.pending.set(id, entry)
       if (session && (key.startsWith('asset:') || path.endsWith('/thumbnail'))) {
         // A picture and its thumbnail can change without a new design revision.
@@ -304,9 +307,14 @@ export class Relay extends DurableObject {
 
   /** Ends a browser's session here at once. The desktop hears of it now, or when it is back. */
   async logOut(hash) {
-    this.sync.end(hash)
-    for (const [id, entry] of this.pending) if (entry.hash === hash) this.stop(id)
-    for (const viewer of this.viewers) if (viewer.hash === hash) viewer.end()
+    const conflicts = this.sync.end(hash)
+    // Clients keep the conflict flag for the lifetime of a stream. Reconnect affected tabs.
+    const changed = new Set(conflicts.map(({ design }) => `/design/${design}/live`))
+    for (const [id, entry] of this.pending) {
+      if (entry.who === hash) this.stop(id, 403)
+      else if (entry.hash && entry.stream && changed.has(entry.path)) this.stop(id, 200)
+    }
+    for (const viewer of this.viewers) if (viewer.hash === hash || changed.has(viewer.path)) viewer.end()
     const socket = this.desktop()
     if (socket?.deserializeAttachment().ready) this.tellEnded(socket)
     await this.sync.schedule()
@@ -375,7 +383,7 @@ export class Relay extends DurableObject {
       if (attachment.supportsMirror && attachment.mirroring !== until) {
         socket.serializeAttachment({ ...attachment, mirroring: until })
         const parts = session && attachment.supportsParts
-        socket.send(JSON.stringify(parts ? { mirror: true, parts: true, settlements: true, have: this.sync.held(session), room: this.sync.room() } : { mirror: !!until }))
+        socket.send(JSON.stringify(parts ? { mirror: true, parts: true, settlements: true, have: this.sync.held(session), room: this.sync.pictureRoom() } : { mirror: !!until }))
       }
       this.tellEnded(socket)
       return this.refresh()
@@ -500,7 +508,7 @@ export class Relay extends DurableObject {
       const active = this.sync?.active()
       if (active) this.sync.prune(msg.shown)
       if (socket.deserializeAttachment().supportsParts) {
-        socket.send(JSON.stringify({ settlement: msg.settlement, stored: active ? this.sync.pictures() : {}, room: active ? this.sync.room() : 0 }))
+        socket.send(JSON.stringify({ settlement: msg.settlement, stored: active ? this.sync.pictures() : {}, room: active ? this.sync.pictureRoom() : 0 }))
       }
       return
     }
@@ -607,6 +615,7 @@ export class Relay extends DurableObject {
     const copy = status === 503 && !entry.stream && entry.have && this.sync.session(entry.hash) && this.sync.copy(entry.key)
     if (copy && copy.tag === entry.have) entry.resolve(held(copy))
     else if (!entry.stream) entry.resolve(reply(status))
+    else if (status === 200) entry.stream.close()
     else entry.stream.error(new Error('Disconnected'))
     if (entry.socket.readyState === 1) entry.socket.send(JSON.stringify({ id, cancel: true }))
   }

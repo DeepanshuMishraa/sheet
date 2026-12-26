@@ -44,7 +44,7 @@ function library() {
   const desktop = { gzip: false, wait: 0 }
   const headers = { Authorization: `Bearer ${device}.${token}`, 'X-Sheet-Sync': '1' }
   const get = (url, extra = {}) => fetch(origin + url, { headers: { ...headers, ...extra } })
-  const post = (route, body) => fetch(origin + route, { method: 'POST', headers, body })
+  const post = (route, body, auth = headers) => fetch(origin + route, { method: 'POST', headers: auth, body })
   const edit = body => post(path + '/edit', body)
   const pair = async () => {
     const response = await fetch(origin + '/pair', { method: 'POST', headers: { 'CF-Connecting-IP': ip }, body: JSON.stringify({ code, name: 'Test' }) })
@@ -148,7 +148,7 @@ function library() {
     await (await get('/image', { 'X-Sheet-Image': 'asset_test' })).text()
     await down()
   }
-  return { secret, ip, device, browser, pair, get, post, edit, connect, saved, kits, desktop, prepare }
+  return { secret, ip, device, browser, headers, pair, get, post, edit, connect, saved, kits, desktop, prepare }
 }
 
 async function snapshot(response) {
@@ -264,6 +264,7 @@ test('a dropped acknowledgement retries the original id; a refusal is recoverabl
     const recovered = await (await app.get(path + '/recovery')).json()
     expect(recovered.edits.length).toBe(2)
   } finally { await close() }
+  expect((await app.edit(rename('Dependent', 'edit_dependent'))).status).toBe(503)
 })
 
 test('a removed pairing cannot retrieve snapshots or replay pending edits', async () => {
@@ -284,6 +285,22 @@ test('a relay-only pairing cannot opt itself in through request headers', async 
   expect((await app.get('/library')).status).toBe(503)
   expect((await app.edit(rename('No copy', 'edit_disabled'))).status).toBe(503)
   expect((await app.get(path + '/recovery')).status).toBe(403)
+  expect((await app.get('/recovery')).status).toBe(403)
+})
+
+test('a relay-only browser still logs out through its online desktop', async () => {
+  const app = library()
+  app.browser.sync = false
+  const asked = []
+  const desktop = await mirroring(app, ({ id }, send) => {
+    send({ id, status: 200 })
+    send({ id, done: true })
+  }, asked)
+  try {
+    const response = await app.post('/logout', null, { Authorization: app.headers.Authorization })
+    expect(response.status).toBe(200)
+    expect(asked.map(call => call.path)).toEqual(['/logout'])
+  } finally { await desktop.close() }
 })
 
 test('expiry ends browser access but not previously accepted writes', async () => {
@@ -492,10 +509,101 @@ test('a refused replay survives logout, roster removal and pairing another brows
   const down = await app.connect([{ ...app.browser, id: 'another', hash: digest(token) }])
   try {
     const recovery = path + '/recovery'
+    const auth = { Authorization: `Bearer ${app.device}.${token}` }
     expect((await app.get(recovery)).status).toBe(403)
-    const response = await app.get(recovery, { Authorization: `Bearer ${app.device}.${token}` })
+    expect((await app.get('/recovery')).status).toBe(403)
+    expect((await app.get('/recovery', { ...auth, 'X-Sheet-Sync': '0' })).status).toBe(403)
+    // A 410 closes the editor. Home still offers the bytes without any design or library copy.
+    expect((await app.get('/copy' + path, auth)).status).toBe(404)
+    const home = await app.get('/recovery', auth)
+    expect(await home.json()).toEqual([{ design: 'design_test', edits: [edit.toString('base64')] }])
+    const response = await app.get(recovery, auth)
     expect((await response.json()).edits).toEqual([edit.toString('base64')])
   } finally { await down() }
+})
+
+test('a cloud logout without a sync header retires refusals before the desktop removes the browser', async () => {
+  const app = library()
+  await app.prepare()
+  expect((await app.get('/recovery')).status).toBe(204)
+  const first = rename('First', 'original')
+  const create = JSON.stringify({ id: 'design_other', name: 'Other' })
+  expect((await app.edit(first)).status).toBe(202)
+  expect((await app.post(path + '/delete')).status).toBe(202)
+  expect((await app.post('/designs', create)).status).toBe(202)
+  const token = random()
+  const other = { ...app.browser, id: 'other', hash: digest(token) }
+  const auth = { Authorization: `Bearer ${app.device}.${token}`, 'X-Sheet-Sync': '1' }
+  app.browsers = [app.browser, other]
+  const asked = []
+  const desktop = await mirroring(app, ({ id }, send, ws) => {
+    const request = asked.find(call => call.id === id)
+    if (request.path === path + '/live') {
+      send({ id, status: 200, mime: 'text/event-stream' })
+      const event = Buffer.from('....:\n\n')
+      event.writeUInt32BE(id)
+      return ws.send(event)
+    }
+    send({ id, status: request.replay ? 409 : 200 })
+    send({ id, done: true })
+  }, asked)
+  try {
+    await desktop.until(message => message.mirror)
+    expect((await (await app.get('/copy' + path, auth)).json()).cloudConflict).toBeTrue()
+    const open = await app.get(path + '/live', auth)
+    expect(open.headers.get('X-Sheet-Conflict')).toBe('1')
+    const streamId = asked.at(-1).id
+    const noSync = { Authorization: app.headers.Authorization }
+    expect((await app.post('/logout', null, noSync)).status).toBe(200)
+    expect(asked.some(call => call.path === '/logout')).toBeFalse()
+    await desktop.until(message => message.id === streamId && message.cancel)
+    expect(await open.text()).toBe(':\n\n')
+    const reconnected = await app.get(path + '/live', auth)
+    expect(reconnected.headers.has('X-Sheet-Conflict')).toBeFalse()
+    desktop.send({ id: asked.at(-1).id, done: true })
+    await reconnected.text()
+    expect((await desktop.until(message => message.ended)).ended).toEqual([app.browser.hash])
+    expect((await app.get('/recovery')).status).toBe(403)
+    desktop.send({ sync: 1, browsers: [other], pendingRemoval: app.browser.id })
+    await desktop.until(message => message.removed)
+  } finally { await desktop.close() }
+  expect((await snapshot(await app.get(path + '/live', auth))).cloudConflict).toBeFalse()
+  // The retired ids and attachments stay downloadable even when another browser reuses the ids.
+  expect((await app.post(path + '/edit', rename('Retry', 'original'), auth)).status).toBe(202)
+  expect((await app.post(path + '/delete', null, auth)).status).toBe(202)
+  expect((await app.post('/designs', create, auth)).status).toBe(202)
+  expect(await (await app.get('/recovery', auth)).json()).toEqual([
+    { design: 'design_other', edits: [Buffer.from(create).toString('base64')] },
+    { design: 'design_test', edits: [first.toString('base64'), ''] },
+  ])
+})
+
+test('a full journal still counts pending logout edits, then frees their space on refusal', async () => {
+  const app = library()
+  await app.prepare()
+  const token = random()
+  const other = { ...app.browser, id: 'other', hash: digest(token) }
+  const auth = { Authorization: `Bearer ${app.device}.${token}`, 'X-Sheet-Sync': '1' }
+  const down = await app.connect([app.browser, other])
+  await down()
+  const payload = Buffer.alloc(4 * 1024 * 1024 - 256, 7)
+  for (const id of ['one', 'two']) {
+    const head = { id, edit: { kind: 'addAsset' }, files: [payload.length] }
+    expect((await app.edit(Buffer.concat([Buffer.from(JSON.stringify(head) + '\n'), payload]))).status).toBe(202)
+  }
+  expect((await app.post('/logout')).status).toBe(200)
+  const next = Buffer.concat([Buffer.from('{"id":"three","edit":{"kind":"addAsset"},"files":[1024]}\n'), Buffer.alloc(1024)])
+  expect((await app.post(path + '/edit', next, auth)).status).toBe(507)
+  app.browsers = [app.browser, other]
+  const desktop = await mirroring(app, ({ id }, send) => {
+    send({ id, status: 409 })
+    send({ id, done: true })
+  })
+  await desktop.until(message => message.ended)
+  await desktop.close()
+  expect((await app.post(path + '/edit', next, auth)).status).toBe(202)
+  const recovery = await (await app.get('/recovery', auth)).json()
+  expect(recovery[0].edits.map(bytes => Buffer.from(bytes, 'base64').subarray(-payload.length).equals(payload))).toEqual([true, true])
 })
 
 test('an older desktop lets a logged out browser back in no more than a new one does', async () => {
@@ -595,25 +703,42 @@ test('a missing design is retryable, and only a confirmed empty thumbnail gives 
   expect((await get()).status).toBe(204)
 })
 
-test('pictures are given up only for a design that then fits', async () => {
+test('thumbnails make way for pictures, and pictures only make way for designs that fit', async () => {
   const app = library()
-  await app.prepare()
   const desktop = await mirroring(app)
   await desktop.until(message => message.mirror)
   const mb = n => Buffer.alloc(n * 1024 * 1024, 1)
   const designs = Array.from({ length: 21 }, (_, i) => ({ id: `d${i}`, name: 'd', revision: 1 }))
   await desktop.copy({ copy: '/library', tag: 'l' }, JSON.stringify({ designs, public: [], accent: 'blue', language: 'en' }))
-  const design = (i, n) => desktop.copy({ copy: `/design/d${i}/thumbnail`, type: 'image/png', tag: '1.x' }, mb(n))
-  for (let i = 0; i < 20; i++) await design(i, 3)
-  await desktop.copy({ asset: 'hero', type: 'image/png', tag: 'v1' }, mb(2))
-  const held = async () => {
-    desktop.send({ shown: ['hero'] })
-    return (await desktop.until(message => message.stored)).stored
+  const design = (i, n) => {
+    const snapshot = { document: { id: `d${i}`, nodes: {} }, turn: n, padding: '' }
+    snapshot.padding = 'x'.repeat(n * 1024 * 1024 - JSON.stringify(snapshot).length)
+    return desktop.copy({ copy: `/design/d${i}/live`, tag: String(n) }, JSON.stringify(snapshot))
   }
-  // A little over 62 MB are taken, 2 MB of them by the picture. Another 4 MB would not fit even without it.
-  await design(20, 4)
-  expect(await held()).toEqual({ 'asset:hero': 'v1' })
-  await design(20, 3)
-  expect(await held()).toEqual({})
-  await desktop.close()
+  const thumbnail = n => desktop.copy({ copy: '/design/d0/thumbnail', tag: '1.x' }, mb(n))
+  const inventory = async (shown = ['hero']) => {
+    desktop.send({ shown })
+    return desktop.until(message => message.stored)
+  }
+  try {
+    for (let i = 0; i < 20; i++) await design(i, 3)
+    await desktop.copy({ asset: 'hero', type: 'image/png', tag: 'v1' }, mb(2))
+    const { room } = await inventory()
+    expect(room).toBeLessThan(2 * 1024 * 1024)
+    await thumbnail(3)
+    expect((await inventory()).stored).toEqual({ 'asset:hero': 'v1' })
+
+    // A thumbnail that fits must leave the same capacity available for the next picture.
+    await thumbnail(1)
+    expect((await inventory()).room).toBe(room)
+    await desktop.copy({ asset: 'new', type: 'image/png', tag: 'v2' }, mb(1))
+    expect((await inventory(['hero', 'new'])).stored).toEqual({ 'asset:hero': 'v1', 'asset:new': 'v2' })
+    await inventory()
+
+    // A little over 62 MiB are taken. Even without the picture, another 4 MiB would not fit.
+    await design(20, 4)
+    expect((await inventory()).stored).toEqual({ 'asset:hero': 'v1' })
+    await design(20, 3)
+    expect((await inventory()).stored).toEqual({})
+  } finally { await desktop.close() }
 }, 30000)

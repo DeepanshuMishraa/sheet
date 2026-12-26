@@ -142,6 +142,8 @@ impl Change for Handle {
 }
 
 impl Page {
+    pub fn hosted(&self) -> bool { self.access.token.contains('.') }
+
     /// Leaves a thumbnail that did not come alone for a while, longer each time.
     fn miss(&mut self, design: String) {
         let times = self.missed.entry(design.clone()).or_default();
@@ -447,13 +449,25 @@ pub fn remove_kit(s: &App, id: String, done: impl FnOnce(&mut App, Result<(), St
     });
 }
 
-fn recover(s: &mut App, design: &str) {
+/// Home can recover edits even when the desktop has deleted the design and closed its tab.
+pub fn recover(s: &mut App, design: Option<&str>) {
     let Some(page) = &s.page else { return };
-    let (access, handle, id) = (page.access.clone(), page.handle.clone(), design.to_owned());
+    let (access, handle) = (page.access.clone(), page.handle.clone());
+    let (path, name) = match design {
+        Some(id) => (format!("/design/{id}/recovery"), format!("{id}-recovery.json")),
+        None => ("/recovery".into(), "sheet-recovery.json".into()),
+    };
     spawn_local(async move {
-        if let Ok((200, data)) = get(&access, &format!("/design/{id}/recovery"), None).await
-            && sheet_web::download(&format!("{id}-recovery.json"), &data).is_ok() { return; }
-        handle.change(|s, _| s.show_error(tr!("Could not download your cloud edits. Try again.").into()));
+        let status = sheet_web::download_from(&access, &path, &name).await.ok();
+        if status == Some(200) { return; }
+        handle.change(move |s, _| {
+            let message = match status {
+                Some(204) => tr!("There are no cloud edits to recover."),
+                Some(403) => tr!("Pair with cloud sync enabled to recover edits."),
+                _ => tr!("Could not download your cloud edits. Try again."),
+            };
+            s.show_error(message.into());
+        });
     });
 }
 
