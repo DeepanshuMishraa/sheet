@@ -209,10 +209,11 @@ fn raster_lookup_prefers_the_exact_tier_and_never_uses_stale_content() {
 
 #[test]
 fn a_rastered_frame_keeps_its_words_for_screen_readers() {
+    let (done, arrived) = std::sync::mpsc::channel();
     let mut app = crate::App::init_at(":memory:".into(), true);
     app.create();
     app.with_editor(|ed, db| {
-        ed.frame_cache.connect(Arc::new(|| {}));
+        ed.frame_cache.connect(Arc::new(move || { let _ = done.send(()); }));
         assert!(ed.paste_html(db, "<main style='position:absolute;left:0;top:0;width:360px;height:230px;overflow:hidden;background:#d8e4f8'>\
             <aside style='position:absolute;left:24px;top:35px;width:300px;height:160px;backdrop-filter:blur(16px)'>Glass words</aside></main>"));
         // Off macOS the layers panel starts open, and its row has the same words.
@@ -228,11 +229,16 @@ fn a_rastered_frame_keeps_its_words_for_screen_readers() {
         (elements.iter().any(|e| e.text.as_deref() == Some("Glass words")), elements.iter().any(|e| e.label.as_deref() == Some("Glass words")))
     };
     assert_eq!(words(&rt), (true, false), "the frame draws live first");
-    for i in 1..200 {
-        std::thread::sleep(std::time::Duration::from_millis(20));
+    // Software Vulkan on headless runners can take several seconds under parallel tests;
+    // wait on the worker's wake callback instead of polling against a short fixed loop.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut tick = 1;
+    while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+        if arrived.recv_timeout(left).is_err() { break; }
         let mut ready = false;
         rt.update(|app, _| ready = app.editor_mut().is_some_and(|ed| ed.frame_cache.poll()));
-        rt.frame(f64::from(i) * 0.02);
+        rt.frame(f64::from(tick) * 0.02);
+        tick += 1;
         if ready { break; }
     }
     if std::env::var_os("RUNE_ALLOW_NO_GPU").is_some() && words(&rt).0 { return; }
