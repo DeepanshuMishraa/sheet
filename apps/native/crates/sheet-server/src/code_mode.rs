@@ -285,11 +285,10 @@ fn run_script(prelude: String, body: String, logs: &mut String, mut call: impl F
         if start.elapsed().saturating_sub(serving) > TIME {
             stopped = Some("the script ran too long");
         } else if checked.elapsed() >= POLL {
+            checked = Instant::now();
             if memory_kb(pid).is_some_and(|kb| kb > MEMORY_KB) {
                 stopped = Some("the script used too much memory");
             }
-            // Stamp after the check so a slow `ps` cannot fire again on the very next log line.
-            checked = Instant::now();
         }
         if let Some(reason) = stopped {
             // Keep what was logged and already received. Calls still waiting are not run.
