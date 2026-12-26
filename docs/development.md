@@ -215,9 +215,9 @@ bun run build
 [.github/workflows/release.yml](../.github/workflows/release.yml) runs only when a `vX.Y.Z` tag is pushed:
 
 1. **Verify** checks the tag equals `[workspace.package] version` in `apps/native/Cargo.toml` and that every Sheet crate in `apps/native/Cargo.lock` carries the same version. A mismatch fails in seconds, before any build starts.
-2. **Web** builds the browser editor from the tag. Every app embeds that copy instead of the committed one.
+2. **Web** builds the browser editor from the tag. Each platform downloads that build by artifact ID and embeds its three files. When updating `wasm-bindgen` in `Cargo.lock`, check that the pinned `taiki-e/install-action` revision includes the new version in its manifest.
 3. **Build** packages macOS arm64, macOS x64 (cross-compiled on Apple silicon), Windows x64 and Linux x64 in parallel (and signs each platform's updates with `TAURI_SIGNING_PRIVATE_KEY`). One failed platform cancels the others.
-4. **Publish** creates the GitHub release with all artifacts in one step, so a release never appears half-built. A rerun finishes and publishes a draft left by a cancelled run, but refuses to touch an already published release (delete it or release a new version). Only the highest version is marked Latest, so an older tag published late never replaces it.
+4. **Publish** downloads only the artifact IDs returned by the four platform builds and checks that every expected file is present and nonempty. It uses the same file list for new releases and interrupted drafts. A rerun can finish a draft but never changes a published release. Only the highest version is marked Latest, so an older tag published late never replaces it.
 
 To release:
 

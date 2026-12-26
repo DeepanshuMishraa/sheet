@@ -80,12 +80,12 @@ jobs:
 
       - name: Test
         working-directory: apps/native
-        env:
-          # Avoids occasional LLVM inliner stack overflows on macOS arm64 codegen threads.
-          RUST_MIN_STACK: "33554432"
         run: |
           skip=()
-          if [[ "$RUNNER_OS" == Linux ]]; then
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            # Avoid occasional LLVM inliner stack overflows on arm64 codegen threads.
+            export RUST_MIN_STACK=33554432
+          elif [[ "$RUNNER_OS" == Linux ]]; then
             # The limits were set on hardware GPUs. Ubuntu 22.04's software one (Mesa 23.2)
             # smooths these edges and scaled color-emoji bitmaps differently. macOS compares them.
             for name in borders::double_round inline::a_group \
