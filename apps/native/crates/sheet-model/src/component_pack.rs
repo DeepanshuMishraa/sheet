@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Component, Document, Instance, Node, Operation, Override, PropKind, StyleSheet, interactions, new_id};
 
+mod animations;
+mod inputs;
 mod styles;
 
 /// One component and the definitions it needs. Keep the serialized snapshot to preserve its
@@ -79,6 +81,7 @@ impl Snapshot {
             .find(|id| !ids.taken(id) && !ids.taken(&pack_root(id)))
             .ok_or("Could not find a free component ID.")?;
         ids.reserved.extend([id.clone(), pack_root(&id)]);
+        let animations = animations::names(&self.definitions);
         let mut mapped_nodes = HashMap::new();
         let mut mapped_components = HashMap::new();
         let mut ops = self.context.iter().map(|s| Operation::StylesheetInsert { stylesheet: copy_stylesheet(s, &mut ids) }).collect::<Vec<_>>();
@@ -125,7 +128,7 @@ impl Snapshot {
                 n.set_id(remap(n.id())?);
                 n.set_place(parent, n.order());
                 if let Node::Element(e) = &mut n && let Some(raw) = e.attributes.get_mut(interactions::ATTRIBUTE) {
-                    remap_interactions(raw, |id| local.get(id).cloned());
+                    remap_interactions(raw, |id| local.get(id).cloned(), &animations);
                 }
                 Ok(n)
             }).collect::<Result<_, String>>()?;
@@ -147,13 +150,14 @@ impl Snapshot {
                     if let Override::Attributes { attributes, .. } = &mut value
                         && let Some(Some(raw)) = attributes.get_mut(interactions::ATTRIBUTE)
                     {
-                        remap_interactions(raw, |id| local.get(id).cloned());
+                        remap_interactions(raw, |id| local.get(id).cloned(), &animations);
                     }
                     Ok((remap(&live)?, value))
                 }).collect::<Result<_, String>>()?;
                 ops.push(Operation::InstanceRestore { instance });
             }
         }
+        animations::scope(&self.definitions, &mapped_components, &animations, &mut ops);
         styles::scope_owned(&self.definitions, &mut ops);
         Ok((id, ops))
     }
@@ -191,9 +195,10 @@ impl Capture<'_> {
         }).collect();
         let template_ids: HashSet<_> = template.iter().map(|n| n.id().to_owned()).collect();
         let local = |id: &str| template_ids.get(id).cloned();
+        let keep_names = animations::Names::new();
         for node in &mut template {
             if let Node::Element(e) = node && let Some(raw) = e.attributes.get_mut(interactions::ATTRIBUTE) {
-                remap_interactions(raw, local);
+                remap_interactions(raw, local, &keep_names);
             }
         }
         for instance in &mut instances {
@@ -201,7 +206,7 @@ impl Capture<'_> {
                 if let Override::Attributes { attributes, .. } = value
                     && let Some(Some(raw)) = attributes.get_mut(interactions::ATTRIBUTE)
                 {
-                    remap_interactions(raw, local);
+                    remap_interactions(raw, local, &keep_names);
                 }
             }
             self.visit(&instance.component_id, depth + 1)?;
@@ -224,12 +229,15 @@ fn missing_layer(id: &str) -> String {
     format!("Layer `{id}` is missing from the component snapshot. Capture it again.")
 }
 
-fn remap_interactions(raw: &mut String, mut map: impl FnMut(&str) -> Option<String>) {
+fn remap_interactions(raw: &mut String, mut map: impl FnMut(&str) -> Option<String>, animations: &animations::Names) {
     if let Some(mut actions) = interactions::decode(raw) {
         actions.retain_mut(|interaction| {
             if let Some(target) = interaction.action.target_mut() {
                 let Some(next) = map(target) else { return false };
                 *target = next;
+            }
+            if let interactions::Action::PlayAnimation { name, .. } = &mut interaction.action && let Some(new) = animations.get(name) {
+                name.clone_from(new);
             }
             true
         });

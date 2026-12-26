@@ -3456,6 +3456,77 @@ mod component_packs {
     }
 
     #[test]
+    fn packed_keyframes_and_their_references_are_private_in_the_export() {
+        use crate::interactions::{Action, Interaction, Trigger};
+        let source = page("<style>:root { --motion: var(--name) 2s; --name: pulse; --font: pulse }</style><p>Source</p>");
+        let (source, id) = jsx_component(&source, "Panel",
+            r#"function Panel({motion = 'pulse'}) { return <article className="panel" title={motion} style={{animationName:motion}}><span style={{animation:'pulse 3s ease'}} /></article>; }"#,
+            Some(r#"@keyframes pulse { from { opacity:0 } to { opacity:1 } }
+                    @keyframes linear { to { opacity:0.1 } }
+                    .panel { animation: 1s linear pulse, other 1s steps(2, end); font-family: var(--font) }
+                    em { animation: var(--missing, pulse 1s ease) }
+                    span { animation-name: "pulse", pulse-more; animation: var(--motion) }"#));
+        let root = source.components[&id].template_root_ids[0].clone();
+        let source = source.apply(&Transaction::new("Animate", vec![Operation::InteractionAdd {
+            id: root.clone(), interaction: Interaction {
+                id: "play".into(), trigger: Trigger::Click, action: Action::PlayAnimation { target: root, name: "pulse".into() },
+            },
+        }])).unwrap().document;
+        let dest = page("<style>@keyframes pulse { to { opacity:0.5 } } .existing { animation:pulse 5s }</style><div class='existing'/>");
+        let existing = dest.to_css();
+        let (id, mut ops) = Snapshot::capture(&source, &id).unwrap().plan(&dest).unwrap();
+        ops.push(insert(id, "placed", &[]));
+        let placed = dest.apply(&Transaction::new("Place", ops)).unwrap();
+        let doc = &placed.document;
+        let name = &doc.element("placed").unwrap().styles["animation-name"];
+        assert_ne!(name, "pulse");
+        assert_eq!(doc.element("placed").unwrap().attributes["title"], "pulse");
+        assert_eq!(doc.element(&doc.index().children("placed")[0]).unwrap().styles["animation"], format!("{name} 3s ease"));
+        let html = doc.to_page();
+        assert!(html.contains(&existing) && html.contains(&format!("@keyframes {name}{{from{{opacity:0}}to{{opacity:1}}}}")), "{html}");
+        assert!(html.contains(&format!("1s linear {name}, other 1s steps(2, end)")));
+        assert!(html.contains(&format!("animation-name:{name}, pulse-more")));
+        assert!(html.contains(&format!("var(--missing, {name} 1s ease)")));
+        assert!(doc.variables().values().any(|value| value == name));
+        assert!(doc.variables().values().any(|value| value == "pulse"));
+        assert_eq!(doc.interactions("placed")[0].action, Action::PlayAnimation { target: "placed".into(), name: name.clone() });
+        assert_eq!(doc.apply(&placed.inverse).unwrap().document, dest);
+    }
+
+    #[test]
+    fn packed_shared_props_translate_only_their_css_uses() {
+        let source = page("<style>:root { --brand: red; --accent: orange }</style><p>Source</p>");
+        let (source, _) = jsx_component(&source, "Swatch",
+            "function Swatch({color = 'var(--brand)'}) { return <span style={{color}} title={color} data-brand={color === 'var(--brand)'}>{color}</span>; }", None);
+        let (source, card) = jsx_component(&source, "Card",
+            "function Card({tone = 'var(--accent)'}) { return <div><Swatch/><Swatch color='var(--accent)'/><Swatch color={tone}/></div>; }", None);
+        let snapshot = Snapshot::capture(&source, &card).unwrap();
+        let dest = page("<style>:root { --brand: green; --accent: blue }</style><p>Destination</p>");
+        let (id, mut ops) = snapshot.plan(&dest).unwrap();
+        ops.push(insert(id, "placed", &[]));
+        let placed = dest.apply(&Transaction::new("Place", ops)).unwrap().document;
+        let doc = Document::parse(&placed.to_json()).unwrap();
+        let index = doc.index();
+        let vars = doc.variables();
+        let swatches = index.children("placed");
+        assert_eq!(swatches.len(), 3);
+        for (root, (authored, expected)) in swatches.iter().zip([("var(--brand)", "red"), ("var(--accent)", "orange"), ("var(--accent)", "orange")]) {
+            let el = doc.element(root).unwrap();
+            let name = el.styles["color"].strip_prefix("var(--").and_then(|v| v.strip_suffix(')')).unwrap();
+            assert_eq!(vars[name], expected);
+            assert_eq!(el.attributes["title"], authored);
+            assert_eq!(el.attributes["data-brand"], (expected == "red").to_string());
+            assert!(matches!(&doc.nodes[&index.children(root)[0]], Node::Text(t) if t.text == authored));
+        }
+        let edited = doc.apply(&Transaction::new("Change tone", vec![Operation::InstanceSetProps {
+            instance_id: "use-placed".into(), props: [("tone".into(), Some(PropValue::Text("purple".into())))].into(),
+        }])).unwrap().document;
+        let swatch = edited.element(&edited.index().children("placed")[2]).unwrap();
+        assert_eq!(swatch.styles["color"], "purple");
+        assert_eq!(swatch.attributes["title"], "purple");
+    }
+
+    #[test]
     fn packed_props_keep_the_theme_colours_they_name() {
         let theme = "<style>:root { --brand: #e11d48; --quiet: #334155; }</style><p>Source</p>";
         let (source, _) = jsx_component(&page(theme), "Badge",
