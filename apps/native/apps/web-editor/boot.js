@@ -272,9 +272,8 @@ const home = {
       for (const { target, isIntersecting } of seen) {
         if (!isIntersecting || !target.isConnected) continue
         this.sight.unobserve(target)
-        this.wanted.push(target)
+        this.recall(target)
       }
-      this.draw()
     }, { root: find('grid'), rootMargin: '200px' })
     find('grid').replaceChildren(...designs.map(({ id, name, revision, updatedAt }) => {
       const card = cards.get(id) ?? this.card(id)
@@ -308,6 +307,18 @@ const home = {
     return card
   },
 
+  /** Show every visible cached picture without waiting for a network slot. Even a
+   *  matching revision needs checking: a project can replace a picture in place. */
+  async recall(card) {
+    const { id, revision } = card.dataset
+    const held = await within(2000, kept.read(`thumbnail/${id}`)).catch(() => null)
+    if (this.over || !card.isConnected || card.dataset.revision !== revision) return
+    const end = held?.indexOf(10) ?? -1
+    if (end > 0) this.picture(card, held.subarray(end + 1))
+    this.wanted.push(card)
+    this.draw()
+  },
+
   draw() {
     while (!this.over && this.drawing < THUMBNAILS && this.wanted.length) {
       const card = this.wanted.shift()
@@ -330,18 +341,37 @@ const home = {
     }
   },
 
-  /** Kept as the editor keeps them: the revision on a line of its own, then the picture. */
   async thumbnail(card) {
     const { id, revision } = card.dataset
-    const held = await kept.read(`thumbnail/${id}`)
-    if (!card.isConnected || card.dataset.revision !== revision) return
-    const end = held?.indexOf(10) ?? -1
-    if (end > 0) {
-      this.picture(card, held.subarray(end + 1))
-      if (new TextDecoder().decode(held.subarray(0, end)) === revision) return
+    const path = `/design/${id}/thumbnail`
+    const key = `${path}?revision=${revision}`
+    const stop = new AbortController()
+    const answer = fetch(path, { headers: { ...headersFor(this.token), 'X-Sheet-Revision': revision }, cache: 'no-store', redirect: 'error', signal: stop.signal })
+    // Let the editor use the same answer when it takes over. Release unclaimed
+    // responses too, e.g. if someone scrolls past a card during startup.
+    // Only the PNG is read here. Leave a cloud document for the editor alone.
+    const shared = { response: answer.then(response => response.status === 200 ? response.clone() : response), stop }
+    shared.response.catch(() => {})
+    early.set(key, shared)
+    const timeout = setTimeout(() => stop.abort(), 20000)
+    try {
+      await this.accept(card, revision, await answer)
+    } catch (error) {
+      if (early.get(key) === shared) early.delete(key)
+      throw error
+    } finally {
+      clearTimeout(timeout)
     }
-    if (this.over) return
-    const response = await fetch(`/design/${id}/thumbnail`, { headers: { ...headersFor(this.token), 'X-Sheet-Revision': revision }, cache: 'no-store', signal: AbortSignal.timeout(20000) })
+    setTimeout(() => {
+      if (early.get(key) !== shared) return
+      early.delete(key)
+      stop.abort()
+    }, 20000)
+  },
+
+  /** Kept as the editor keeps them: the revision on a line of its own, then the picture. */
+  async accept(card, revision, response) {
+    const { id } = card.dataset
     // The cloud may send the design itself, which only the editor can draw.
     if (response.status === 203) return
     if (response.status !== 200 && response.status !== 204) throw new Error(`HTTP ${response.status}`)
@@ -396,7 +426,7 @@ function place() {
   // The editor removes streams it takes over from early. Only cancel unclaimed designs we left.
   const design = /^\/(?:d\/[a-f0-9]{64}|design)\/([\w-]+)$/.exec(location.pathname)?.[1]
   for (const [path, { stop }] of early) {
-    if (path === '/library' || path === `/design/${design}/live`) continue
+    if (!path.endsWith('/live') || path === `/design/${design}/live`) continue
     early.delete(path)
     stop.abort()
   }

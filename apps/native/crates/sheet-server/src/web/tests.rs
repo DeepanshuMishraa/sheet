@@ -541,6 +541,32 @@ fn matching_copies_confirm_replay_without_sending_the_bytes_again() {
 }
 
 #[test]
+fn full_copies_carry_the_replay_sequences_known_before_the_read() {
+    let rig = Rig::new();
+    rig.web.new_code_with_sync(true).expect("sync code");
+    assert_eq!(redeem(&rig.web, &rig.web.code().expect("shown").0, "Tablet").0, 200);
+    let receipts = HashMap::from([("/library".to_owned(), 5), (rig.at("live"), 3)]);
+    let (send, receive) = std::sync::mpsc::sync_channel(4);
+    let (_answer, answers) = std::sync::mpsc::channel();
+    let wanted = snapshot::Wanted { parts: true, receipts: receipts.clone(), answers, ..whole() };
+    let cancelled = &AtomicBool::new(false);
+    let state = &rig.web.state;
+    std::thread::scope(|scope| {
+        scope.spawn(move || state.mirror(send, cancelled, wanted));
+        let mut got = HashMap::new();
+        while let Ok(snapshot::Copy::Part(frame)) = receive.recv_timeout(Duration::from_secs(3)) {
+            let end = frame.iter().position(|b| *b == b'\n').expect("header");
+            let head: serde_json::Value = serde_json::from_slice(&frame[4..end]).expect("json");
+            let copy = head["copy"].as_str().expect("copy");
+            got.insert(copy.to_owned(), head["through"].as_i64().expect("receipt"));
+        }
+        cancelled.store(true, Ordering::Release);
+        drop(receive);
+        assert_eq!(got, receipts);
+    });
+}
+
+#[test]
 fn an_incomplete_pass_withholds_picture_references_until_the_design_can_be_read() {
     let rig = Rig::new();
     let hero = rig.db.create_asset(Some(&rig.id), "hero.png", "image/png", b"picture").expect("asset");

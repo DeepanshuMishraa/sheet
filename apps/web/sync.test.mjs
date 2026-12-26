@@ -44,6 +44,74 @@ test('upgrading existing tags keeps older copy writes working and blocks revoked
   } finally { db.close() }
 })
 
+test('a refused replacement keeps the library, designs, tags and delivered overlays together', () => {
+  const db = new Database(':memory:')
+  try {
+    const sync = syncOver(db)
+    const session = { browser: 'one', expires: Date.now() + 600000 }
+    db.run("INSERT INTO sessions VALUES ('current','one',?)", session.expires)
+    const copy = '/design/d/live'
+    const library = { designs: [{ id: 'd' }, { id: 'other' }, { id: 'full' }] }
+    const document = { id: 'd', nodes: {}, name: 'Before' }
+    sync.remember('/library', library, session, 'desktop', 'list')
+    sync.remember(copy, { document, turn: 1 }, session, 'desktop', 'design')
+    sync.remember('/design/other/live', { document: { id: 'other', nodes: {} } }, session, 'desktop', 'other')
+    const body = rename('After', 'rename')
+    expect(sync.enqueue(session, 'edit', 'd', body)).toBe(202)
+    expect(sync.enqueue(session, 'visibility', 'd', Buffer.from('true'))).toBe(202)
+    sync.complete(sync.next(), 200)
+    sync.complete(sync.next(), 200)
+    const through = sync.delivered()
+    // Account for the rest of the 64 MiB cache without allocating its contents.
+    db.run("INSERT INTO copies SELECT '/design/full/live','application/json',67108864-sum(size),?,'desktop',1 FROM copies", session.expires)
+    const larger = { document: { ...document, name: 'After', text: 'extra' }, turn: 2 }
+    const list = { designs: [{ id: 'd' }, { id: 'full' }], padding: 'x'.repeat(1000) }
+    sync.remember(copy, larger, session, 'desktop', 'larger', through)
+    sync.remember('/library', list, session, 'desktop', 'larger-list', through)
+    // A following delta must not be applied to the older document that still fits.
+    const stream = sync.capture(copy, 'text/event-stream', 'current', 'desktop', null, through)
+    stream.push(Buffer.from(data(larger)))
+    stream.push(Buffer.from(data({ turn: 3, change: { rest: { id: 'd', name: 'X' } } })))
+    expect(sync.tag('/library')).toBe('list')
+    expect(sync.tag('/design/other/live')).toBe('other')
+    expect(sync.tag(copy)).toBe('design')
+    expect(sync.state(copy).document).toEqual(document)
+    expect(sync.overlay('d')).toEqual([body.toString('base64')])
+    expect(sync.library().public).toEqual(['d'])
+    db.run("DELETE FROM copies WHERE path = '/design/full/live'")
+    sync.remember(copy, { ...larger, padding: 'x'.repeat(4194304) }, session, 'desktop', 'too-large', through)
+    expect(sync.tag(copy)).toBe('design')
+    expect(sync.overlay('d')).toHaveLength(1)
+    sync.remember(copy, larger, session, 'desktop', 'larger', through)
+    sync.remember('/library', list, session, 'desktop', 'larger-list', through)
+    expect(sync.state(copy).document.name).toBe('After')
+    expect(sync.tag('/design/other/live')).toBeNull()
+    expect(sync.delivered()).toBe(0)
+  } finally { db.close() }
+})
+
+test('a delayed live stream cannot retire an edit acknowledged after the request', () => {
+  const db = new Database(':memory:')
+  try {
+    const sync = syncOver(db)
+    const session = { browser: 'one', expires: Date.now() + 600000 }
+    db.run("INSERT INTO sessions VALUES ('current','one',?)", session.expires)
+    const copy = path + '/live'
+    sync.remember('/library', JSON.parse(list(1)), session, 'desktop')
+    sync.remember(copy, JSON.parse(live('Before')), session, 'desktop')
+    const first = rename('First', 'first'), second = rename('Second', 'second')
+    for (const body of [first, second]) expect(sync.enqueue(session, 'edit', 'design_test', body)).toBe(202)
+    sync.complete(sync.next(), 200)
+    const stream = sync.capture(copy, 'text/event-stream', 'current', 'desktop', null, sync.delivered())
+    sync.complete(sync.next(), 200)
+    stream.push(Buffer.from(data({ ...JSON.parse(live('First')), turn: 2 })))
+    expect(sync.state(copy).document.name).toBe('First')
+    expect(sync.overlay('design_test')).toEqual([second.toString('base64')])
+    stream.push(Buffer.alloc(4194305))
+    expect(sync.state(copy).document.name).toBe('First')
+  } finally { db.close() }
+})
+
 test('recovery reserves bytes and row capacity across pairings without evicting accepted work', () => {
   const db = new Database(':memory:')
   try {
@@ -70,6 +138,29 @@ test('recovery reserves bytes and row capacity across pairings without evicting 
     expect(sync.batches(sync.recoveryRows())).toHaveLength(32)
     expect(offer()).toBe(507)
     expect(sync.next().browser).toBe('new')
+  } finally { db.close() }
+})
+
+test('a later refusal cannot change the contents or size of an advertised recovery file', () => {
+  const db = new Database(':memory:')
+  try {
+    const sync = syncOver(db)
+    const size = 2 * 1024 * 1024
+    for (const [seq, design] of [[1, 'a'], [2, 'b'], [3, 'a']]) {
+      db.run("INSERT INTO edits (design,id,browser,accepted,size,action) VALUES (?, ?, 'one', ?, ?, 'edit')",
+        design, String(seq), Date.now(), size)
+    }
+    sync.complete(sync.next(), 410)
+    const files = sync.batches(sync.recoveryRows())
+    expect(files.map(f => [f.first, f.last])).toEqual([[1, 1], [3, 3]])
+    expect(sync.batches(sync.recoveryRows('a'))).toEqual([{ first: 1, last: 3, bytes: 2 * size, count: 2 }])
+    sync.complete(sync.next(), 409)
+    for (const file of files) {
+      const rows = sync.recoveryRows(null, file.first, file.last)
+      expect(sync.batches(rows)).toEqual([file])
+      expect(rows.map(row => row.design)).toEqual(['a'])
+    }
+    expect(sync.recoveryRows().map(row => row.design)).toEqual(['a', 'b', 'a'])
   } finally { db.close() }
 })
 
@@ -578,6 +669,36 @@ test('a replay receipt retires only delivered edits covered by the matching copy
   const again = await mirroring(app)
   expect((await again.until(message => message.mirror)).receipts).toEqual({})
   await again.close()
+})
+
+test('full copies and matching turns retire only the replay sequences they cover', async () => {
+  const app = library()
+  await app.prepare()
+  const copy = path + '/live'
+  const first = rename('First', 'first'), second = rename('Second', 'second')
+  for (const body of [first, second]) expect((await app.edit(body)).status).toBe(202)
+  expect((await app.post(path + '/visibility', 'true')).status).toBe(202)
+  const desktop = await mirroring(app, ({ id }, send) => {
+    send({ id, status: 200 })
+    send({ id, done: true })
+  })
+  try {
+    const { receipts } = await desktop.until(message => message.mirror)
+    // The initial copies were captured from streams and have no tags.
+    expect(receipts).toEqual({ [copy]: 2, '/library': 3 })
+    const current = async () => (await (await app.get('/copy' + path)).json()).cloudEdits
+    const visible = async () => (await (await app.get('/copy/library')).json()).public
+    for (let i = 0; i < 2; i++) {
+      await desktop.copy({ copy, tag: 'first', through: 1 }, live('First'))
+      expect(await current()).toEqual([second.toString('base64')])
+    }
+    await desktop.copy({ copy: '/library', tag: 'list', through: 2 }, list(2))
+    expect(await visible()).toEqual(['design_test'])
+    await desktop.copy({ copy, tag: 'second', through: 2 }, JSON.stringify({ ...JSON.parse(live('Second')), turn: 2 }))
+    await desktop.copy({ copy: '/library', tag: 'new-list', through: 3 }, list(3))
+    expect(await current()).toEqual([])
+    expect(await visible()).toEqual([])
+  } finally { await desktop.close() }
 })
 
 test('an older desktop is asked to resend just the copies needed to retire delivered work', async () => {

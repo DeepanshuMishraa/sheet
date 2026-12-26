@@ -277,6 +277,7 @@ export class Relay extends DurableObject {
     return new Promise(resolve => {
       const timeout = setTimeout(() => this.stop(id), 90000)
       const entry = { socket, resolve, timeout, path, key, who, hash: session && hash }
+      if (session && (path === '/library' || path.endsWith('/live'))) entry.through = this.sync.delivered()
       this.pending.set(id, entry)
       if (session && (key.startsWith('asset:') || path.endsWith('/thumbnail'))) {
         // A picture and its thumbnail can change without a new design revision.
@@ -389,7 +390,10 @@ export class Relay extends DurableObject {
       const session = this.sync.active()
       const until = session?.expires ?? 0
       if (attachment.supportsMirror && attachment.mirroring !== until) {
-        socket.serializeAttachment({ ...attachment, mirroring: until })
+        // Desktops without per-copy receipts can only prove what was delivered
+        // before this connection's first mirror request.
+        const legacyThrough = attachment.legacyThrough ?? this.sync.delivered()
+        socket.serializeAttachment({ ...attachment, mirroring: until, legacyThrough })
         const parts = session && attachment.supportsParts
         socket.send(JSON.stringify(parts ? { mirror: true, parts: true, settlements: true,
           ...this.sync.held(session, attachment.supportsReceipts), room: this.sync.pictureRoom() } : { mirror: !!until }))
@@ -397,6 +401,9 @@ export class Relay extends DurableObject {
       this.tellEnded(socket)
       return this.refresh()
     }
+    // A mirror already in flight cannot cover this replay. Request a fresh pass afterwards.
+    const attachment = socket.deserializeAttachment()
+    if (attachment.mirroring != null) socket.serializeAttachment({ ...attachment, mirroring: null })
     const id = this.requestId()
     this.replaying = { id, socket }
     const timeout = setTimeout(() => this.stop(id), 90000)
@@ -454,7 +461,7 @@ export class Relay extends DurableObject {
   /** One piece of a copy. It is stored once all of it is here. */
   part(socket, head, bytes, session) {
     const { asset, copy, type, tag, at, size } = head
-    if (at === 0) this.partial = size <= maxSnapshot ? { socket, name: copy ?? asset, bytes: new Uint8Array(size), at: 0 } : null
+    if (at === 0) this.partial = size <= maxSnapshot ? { socket, name: copy ?? asset, bytes: new Uint8Array(size), at: 0, through: head.through } : null
     const partial = this.partial
     if (!partial || partial.socket !== socket || partial.name !== (copy ?? asset) || partial.at !== at || at + bytes.length > partial.bytes.length) return
     partial.bytes.set(bytes, at)
@@ -462,14 +469,14 @@ export class Relay extends DurableObject {
     if (partial.at < partial.bytes.length) return
     this.partial = null
     if (!session || this.replaying) return
-    const { epoch } = socket.deserializeAttachment()
+    const { epoch, legacyThrough } = socket.deserializeAttachment()
     const label = typeof tag === 'string' && tag.length <= 100 ? tag : null
     if (asset) {
       if (/^[\w-]{1,100}$/.test(asset) && imageMime.test(type)) this.sync.store(`asset:${asset}`, type, partial.bytes, session, epoch, 0, label)
     } else if (/^\/design\/[\w-]{1,80}\/thumbnail$/.test(copy)) {
       this.sync.store(copy, 'image/png', partial.bytes, session, epoch, 0, label)
     } else if (copy === '/library' || /^\/design\/[\w-]{1,80}\/live$/.test(copy)) {
-      this.sync.remember(copy, JSON.parse(new TextDecoder().decode(partial.bytes)), session, epoch, label)
+      this.sync.remember(copy, JSON.parse(new TextDecoder().decode(partial.bytes)), session, epoch, label, partial.through ?? legacyThrough)
     }
   }
 
@@ -510,8 +517,10 @@ export class Relay extends DurableObject {
       const session = this.sync?.active()
       if (!session || this.replaying) return
       if (msg.missing) this.sync.forget(msg.copy)
-      else if (msg.through !== undefined) this.sync.confirm(msg.copy, msg.tag, msg.through)
-      else this.sync.remember(msg.copy, msg.data, session, socket.deserializeAttachment().epoch)
+      else if (msg.data) {
+        const { epoch, legacyThrough } = socket.deserializeAttachment()
+        this.sync.remember(msg.copy, msg.data, session, epoch, null, msg.through ?? legacyThrough)
+      } else if (msg.through !== undefined) this.sync.confirm(msg.copy, msg.tag, msg.through)
       return
     }
     if (Array.isArray(msg.shown) || (msg.complete === false && Number.isSafeInteger(msg.settlement))) {
@@ -593,7 +602,7 @@ export class Relay extends DurableObject {
     if (entry.hash && status === 200 && !msg.stale) {
       if (entry.path.endsWith('/live') && this.sync.hasConflict(entry.path.split('/')[2])) headers.set('X-Sheet-Conflict', '1')
       if (mime === 'text/event-stream' || mime.startsWith('image/') || /^\/kit\/[\w-]+$/.test(entry.path)) {
-        const capture = this.sync.capture(entry.key, mime, entry.hash, socket.deserializeAttachment().epoch, version ?? revision)
+        const capture = this.sync.capture(entry.key, mime, entry.hash, socket.deserializeAttachment().epoch, version ?? revision, entry.through)
         entry.capture = msg.gzip ? unpacked(capture) : capture
       }
     }

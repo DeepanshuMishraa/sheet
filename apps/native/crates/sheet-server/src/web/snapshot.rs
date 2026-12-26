@@ -52,6 +52,8 @@ pub(super) struct Wanted {
 struct CopyFrame<'a, T> {
     copy: &'a str,
     data: &'a T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    through: Option<i64>,
 }
 
 #[derive(serde::Serialize)]
@@ -110,7 +112,9 @@ impl Sender<'_> {
 
     /// Sends the list or a design, unless the relay has this version of it.
     fn json(&mut self, path: &str, tag: Option<String>, data: &impl serde::Serialize) -> Result<(), Over> {
-        let through = self.receipts.remove(path);
+        // The relay sent these sequences after replay and before we read the
+        // library. A later acknowledgement can overtake our queued copy.
+        let through = self.receipts.get(path).copied();
         if tag.is_some() && self.have.get(path) == tag.as_ref() {
             // A retry can succeed without changing an already mirrored document.
             if let Some(through) = through {
@@ -118,10 +122,11 @@ impl Sender<'_> {
             }
             return Ok(());
         }
-        let text = if self.parts { serde_json::to_string(data) } else { serde_json::to_string(&CopyFrame { copy: path, data }) };
+        let text = if self.parts { serde_json::to_string(data) } else { serde_json::to_string(&CopyFrame { copy: path, data, through }) };
         match text.ok().filter(|text| text.len() <= MAX_COPY) {
-            None => self.put(missing(path))?,
-            Some(text) if self.parts => self.part(json!({"copy": path, "tag": tag}), text.as_bytes())?,
+            // Only confirmed deletion invalidates the last usable copy.
+            None => return Ok(()),
+            Some(text) if self.parts => self.part(json!({"copy": path, "tag": tag, "through": through.unwrap_or(0)}), text.as_bytes())?,
             Some(text) => self.put(Copy::Whole(Message::text(text)))?,
         }
         if let Some(tag) = tag { self.have.insert(path.to_owned(), tag); }

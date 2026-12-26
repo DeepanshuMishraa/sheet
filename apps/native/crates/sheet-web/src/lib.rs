@@ -300,11 +300,19 @@ pub async fn get(access: &Access, url: &str, name: Option<&str>) -> Result<(u16,
 /// The thumbnail of a design, and the revision it shows when that is known. The cloud checks
 /// its copy with an available desktop because the pictures may have changed since `revision`.
 pub async fn thumbnail(access: &Access, design: &str, revision: i64) -> Result<(u16, Option<i64>, Vec<u8>), JsValue> {
-    let stop = AbortController::new()?;
+    let url = format!("/design/{design}/thumbnail");
+    // Reuse the startup grid's validation, including one still in flight at handover.
+    let (asked, stop) = match early(&format!("{url}?revision={revision}")) {
+        Some((response, stop)) => (Some(response), stop),
+        None => (None, AbortController::new()?),
+    };
     within(THUMBNAIL_MS, async {
         let headers = [("Authorization", bearer(access)), ("X-Sheet-Revision", revision.to_string())];
         let headers = headers.each_ref().map(|(name, value)| (*name, value.as_str()));
-        let response = fetch(&format!("/design/{design}/thumbnail"), &headers, Some(&stop.signal())).await?;
+        let response = match asked {
+            Some(response) => JsFuture::from(response).await?.dyn_into()?,
+            None => fetch(&url, &headers, Some(&stop.signal())).await?,
+        };
         let shows = response.headers().get("X-Sheet-Revision")?.and_then(|r| r.parse().ok());
         Ok((response.status(), shows, bytes(&response).await?))
     }, &stop).await

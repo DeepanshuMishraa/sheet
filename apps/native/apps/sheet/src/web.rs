@@ -532,16 +532,17 @@ fn preview_of(png: &[u8]) -> Option<Preview> {
     sheet_render::capture::decode_png(png).ok().map(Preview::Image)
 }
 
-/// Shows the picture this browser kept. The desktop is asked for a newer one afterwards, if there is any.
+/// A project picture can change without a revision bump. Show yesterday's thumbnail
+/// immediately, but let the relay check its pictures once on this visit.
 async fn recall_thumbnail(handle: Handle, design: String) {
-    let kept = recalled(&format!("thumbnail/{design}")).await.and_then(|(of, png)| Some((of, preview_of(&png)?)));
+    let kept = recalled(&format!("thumbnail/{design}")).await.and_then(|(_, png)| preview_of(&png));
     handle.change(move |s, _| {
         // One that is found is looked for again whenever the grid has let go of it.
         if let Some(page) = &mut s.page {
             if kept.is_some() { page.looked.remove(&design); } else { page.looked.insert(design.clone(), true); }
         }
-        if let (Some((of, preview)), Screen::Home(home)) = (kept, &mut s.screen) && home.preview(&design).is_none() {
-            home.supply(design, of, Some(preview));
+        if let (Some(preview), Screen::Home(home)) = (kept, &mut s.screen) && home.preview(&design).is_none() {
+            home.supply(design, UNKNOWN, Some(preview));
         }
     });
 }

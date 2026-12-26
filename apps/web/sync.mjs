@@ -190,7 +190,7 @@ export class Sync {
     this.expire()
   }
 
-  capture(path, type, hash, epoch, tag) {
+  capture(path, type, hash, epoch, tag, through) {
     const events = type === 'text/event-stream'
     const text = new TextDecoder()
     let pending = ''
@@ -200,7 +200,8 @@ export class Sync {
     const stop = () => {
       chunks = null
       pending = ''
-      this.forget(path)
+      // An incomplete stream cannot replace the last usable snapshot.
+      if (!events) this.forget(path)
     }
     const push = bytes => {
       if (!chunks) return
@@ -216,7 +217,9 @@ export class Sync {
         length = pending.length
         if (!line.startsWith('data: ')) continue
         try {
-          this.remember(path, JSON.parse(line.slice(6)), this.session(hash), epoch)
+          // Later changes on this stream are relative to the refused document.
+          const stored = this.remember(path, JSON.parse(line.slice(6)), this.session(hash), epoch, null, through)
+          if (stored === false) return stop()
         } catch { return stop() }
       }
       searched = Math.max(0, pending.length - 1)
@@ -255,29 +258,35 @@ export class Sync {
       WHERE path NOT GLOB '/design/*/thumbnail' OR path GLOB '*:*'`).total
   }
 
-  store(path, type, bytes, session, epoch, turn = 0, tag = null) {
-    if (!session || session.expires <= Date.now()) return
-    this.storage.transactionSync(() => {
-      this.forget(path)
-      if (bytes.length > maxSnapshot) return
-      const { total } = this.one('SELECT coalesce(sum(size),0) AS total FROM copies')
+  /** Plan eviction before changing anything. A refused library must keep its designs too. */
+  store(path, type, bytes, session, epoch, turn = 0, tag = null, obsolete = new Set()) {
+    if (!session || session.expires <= Date.now() || bytes.length > maxSnapshot) return false
+    return this.storage.transactionSync(() => {
+      const { total } = this.one('SELECT coalesce(sum(size),0) AS total FROM copies WHERE path <> ?', path)
       let short = total + bytes.length - maxCache
       if (short > 0) {
         const rank = priority(path)
-        if (!rank) return
-        const candidates = this.sql.exec('SELECT path,size FROM copies ORDER BY rowid').toArray()
-          .filter(old => priority(old.path) < rank).sort((a, b) => priority(a.path) - priority(b.path))
-        if (candidates.reduce((sum, old) => sum + old.size, 0) < short) return
+        if (!rank) return false
+        const candidates = []
+        for (const old of this.sql.exec('SELECT path,size FROM copies WHERE path <> ? ORDER BY rowid', path)) {
+          if (obsolete.has(old.path)) short -= old.size
+          else if (priority(old.path) < rank) candidates.push(old)
+        }
+        candidates.sort((a, b) => priority(a.path) - priority(b.path))
         for (const old of candidates) {
           if (short <= 0) break
-          this.forget(old.path)
+          obsolete.add(old.path)
           short -= old.size
         }
+        if (short > 0) return false
       }
+      for (const old of obsolete) this.forget(old)
+      this.forget(path)
       this.sql.exec('INSERT INTO copies (path,type,size,expires,epoch,turn) VALUES (?,?,?,?,?,?)',
         path, type, bytes.length, session.expires, epoch, turn)
       if (tag !== null) this.sql.exec('INSERT INTO copy_tags VALUES (?,?)', path, tag)
       this.write(path, bytes)
+      return true
     })
   }
 
@@ -289,7 +298,6 @@ export class Sync {
     const receipts = {}
     // Only the paths affected by replay need confirmation. Ask older desktops for the bytes again.
     const request = (path, seq) => {
-      if (!have[path]) return
       if (canConfirm) receipts[path] = seq
       else delete have[path]
     }
@@ -298,6 +306,11 @@ export class Sync {
       if (action === 'edit' || action === 'designs') request(`/design/${design}/live`, seq)
     }
     return { have, receipts }
+  }
+
+  /** Freeze this before asking the desktop for a snapshot, never when the answer arrives. */
+  delivered() {
+    return this.one('SELECT coalesce(max(seq),0) AS seq FROM edits WHERE status = 200').seq
   }
 
   /** The desktop found the same version after replay. A stale reply cannot cover a newer edit. */
@@ -313,14 +326,16 @@ export class Sync {
     }
   }
 
-  retireLibrary(heads, through = Number.MAX_SAFE_INTEGER) {
+  retireLibrary(heads, through) {
+    if (!Number.isSafeInteger(through) || through < 1) return
     for (const { design } of this.sql.exec('SELECT DISTINCT design FROM edits WHERE status = 200 AND seq <= ?', through).toArray()) {
       const actions = heads.has(design) ? "AND action IN ('visibility','delete')" : ''
       this.sql.exec(`DELETE FROM edits WHERE status = 200 AND design = ? AND seq <= ? ${actions}`, design, through)
     }
   }
 
-  retireDesign(design, through = Number.MAX_SAFE_INTEGER) {
+  retireDesign(design, through) {
+    if (!Number.isSafeInteger(through) || through < 1) return
     this.sql.exec("DELETE FROM edits WHERE design = ? AND status = 200 AND seq <= ? AND action IN ('designs','edit')", design, through)
   }
 
@@ -352,11 +367,12 @@ export class Sync {
     return this.tag(path)?.split('.')[0]
   }
 
-  remember(path, message, session, epoch, tag = null) {
+  remember(path, message, session, epoch, tag = null, through = 0) {
     if (!session) return
     if (path === '/library') {
       if (!Array.isArray(message.designs)) return
       const heads = new Map(message.designs.map(d => [d.id, d]))
+      const obsolete = new Set()
       const prior = this.copy(path)
       if (prior) {
         const { designs, kits = [] } = JSON.parse(decoder.decode(prior.bytes))
@@ -364,17 +380,17 @@ export class Sync {
           const now = heads.get(head.id)?.revision
           const thumbnail = `/design/${head.id}/thumbnail`
           // The new one may have come before the list did.
-          if (now !== head.revision && this.revision(thumbnail) !== String(now)) this.forget(thumbnail)
+          if (now !== head.revision && this.revision(thumbnail) !== String(now)) obsolete.add(thumbnail)
         }
         for (const { id, at } of kits) {
-          if (!message.kits?.some(kit => kit.id === id && kit.at === at)) this.forget(`/kit/${id}`)
+          if (!message.kits?.some(kit => kit.id === id && kit.at === at)) obsolete.add(`/kit/${id}`)
         }
       }
       for (const { path } of this.sql.exec("SELECT path FROM copies WHERE path LIKE '/design/%'").toArray()) {
-        if (!heads.has(path.split('/')[2])) this.forget(path)
+        if (!heads.has(path.split('/')[2])) obsolete.add(path)
       }
-      this.store(path, 'application/json', encoder.encode(JSON.stringify(message)), session, epoch, 0, tag)
-      this.retireLibrary(heads)
+      const bytes = encoder.encode(JSON.stringify(message))
+      if (this.store(path, 'application/json', bytes, session, epoch, 0, tag, obsolete)) this.retireLibrary(heads, through)
       return
     }
     const design = path.split('/')[2]
@@ -384,15 +400,16 @@ export class Sync {
     if (same && (message.turn === undefined || message.turn <= prior.turn)) {
       if (tag && message.turn === prior.turn) this.sql.exec('INSERT OR REPLACE INTO copy_tags VALUES (?, ?)', path, tag)
       if (message.document?.id === design && message.turn === prior.turn) {
-        this.retireDesign(design)
+        this.retireDesign(design, through)
         if (session.expires > prior.expires) this.sql.exec('UPDATE copies SET expires = ? WHERE path = ?', session.expires, path)
       }
       return
     }
     const next = updateSnapshot(message.document ? null : JSON.parse(decoder.decode(prior.bytes)), message)
     if (!next || next.document.id !== design) return
-    this.store(path, 'application/json', encoder.encode(JSON.stringify(next)), session, epoch, next.turn ?? 0, tag)
-    if (message.document) this.retireDesign(design)
+    const stored = this.store(path, 'application/json', encoder.encode(JSON.stringify(next)), session, epoch, next.turn ?? 0, tag)
+    if (stored && message.document) this.retireDesign(design, through)
+    return stored
   }
 
   hasConflict(design) {
@@ -410,16 +427,26 @@ export class Sync {
 
   /** Stable sequence ranges keep later downloads independent of earlier files expiring. */
   recoveryRows(design, first = 1, last = Number.MAX_SAFE_INTEGER) {
-    return this.sql.exec(`SELECT design,seq,size FROM edits WHERE status >= 400 AND accepted > ?
+    const rows = this.sql.exec(`SELECT design,seq,size,status FROM edits WHERE (status = 0 OR status >= 400) AND accepted > ?
       AND (? IS NULL OR design = ?) AND seq BETWEEN ? AND ? ORDER BY seq`,
       Date.now() - editLife, design ?? null, design ?? null, first, last).toArray()
+    // A pending edit could be refused before download. Never advertise a range
+    // spanning it. Delivered or expired rows cannot rejoin the selection.
+    const rejected = []
+    let split = false
+    for (const row of rows) {
+      if (row.status === 0) { split = true; continue }
+      rejected.push({ ...row, split })
+      split = false
+    }
+    return rejected
   }
 
   batches(rows) {
     const files = []
-    for (const { seq, size } of rows) {
+    for (const { seq, size, split } of rows) {
       let file = files.at(-1)
-      if (!file || file.count >= batchRows || file.bytes + size > maxSnapshot) {
+      if (!file || split || file.count >= batchRows || file.bytes + size > maxSnapshot) {
         file = { first: seq, last: seq, bytes: 0, count: 0 }
         files.push(file)
       }
