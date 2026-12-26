@@ -27,13 +27,14 @@ impl Editor {
     /// The gesture a press on selected layer `id` starts. The other selected layers join when
     /// they are placed the way it is: free-positioned layers move, layers in the flow reorder.
     /// Pages and content bound to a component instance stay put.
-    pub fn begin_move(&self, id: &str) -> Gesture {
+    pub fn begin_move(&self, id: &str, press: [f32; 2]) -> Gesture {
         let others = || self.selection().filter(|other| *other != id);
         let flows = |id: &str| matches!(self.doc.nodes.get(id), Some(Node::Element(_))) && self.can_move(id) && self.movable(id).is_none();
         if let Some((left, top)) = self.movable(id) {
             let rest: Vec<_> = others().filter_map(|id| self.movable(id).map(|(left, top)| (id.clone(), left, top))).collect();
             let ids: Vec<&str> = std::iter::once(id).chain(rest.iter().map(|(id, ..)| id.as_str())).collect();
-            let snap = self.snapping(&ids);
+            let mut snap = self.snapping(&ids);
+            snap.press = press;
             Gesture::Moving { id: id.to_owned(), left, top, rest, moved: [0.0, 0.0], snap }
         } else if flows(id) {
             Gesture::Reordering { id: id.to_owned(), rest: others().filter(|id| flows(id)).cloned().collect(), moved: [0.0, 0.0], drop: None }
