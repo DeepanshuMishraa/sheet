@@ -1088,6 +1088,7 @@ fn svg_path_bounds(d: &str) -> Option<[f32; 4]> {
         }
     };
     let (mut cx, mut cy, mut sx0, mut sy0) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let mut pending: Option<(f32, f32)> = None;
     let (mut prev_q, mut prev_c) = (None::<(f32, f32)>, None::<(f32, f32)>);
     let mut cmd = b'\0';
     loop {
@@ -1100,29 +1101,38 @@ fn svg_path_bounds(d: &str) -> Option<[f32; 4]> {
             break;
         }
         match cmd {
-            b'Z' | b'z' => { cx = sx0; cy = sy0; prev_q = None; prev_c = None; cmd = b'\0'; }
+            b'Z' | b'z' => {
+                if let Some((px, py)) = pending.take() && (sx0 != px || sy0 != py) {
+                    cover(px, py);
+                    cover(sx0, sy0);
+                }
+                cx = sx0; cy = sy0; prev_q = None; prev_c = None; cmd = b'\0';
+            }
             b'M' | b'm' => {
                 let (Some(x), Some(y)) = (svg_number(d, &mut i), svg_number(d, &mut i)) else { break };
                 let (nx, ny) = if cmd == b'm' { (cx + x, cy + y) } else { (x, y) };
-                cover(nx, ny);
+                pending = Some((nx, ny));
                 cx = nx; cy = ny; sx0 = nx; sy0 = ny; prev_q = None; prev_c = None;
                 cmd = if cmd == b'm' { b'l' } else { b'L' };
             }
             b'L' | b'l' => {
                 let (Some(x), Some(y)) = (svg_number(d, &mut i), svg_number(d, &mut i)) else { break };
                 let (nx, ny) = if cmd == b'l' { (cx + x, cy + y) } else { (x, y) };
+                if let Some((px, py)) = pending.take() { cover(px, py); }
                 cover(nx, ny);
                 cx = nx; cy = ny; prev_q = None; prev_c = None;
             }
             b'H' | b'h' => {
                 let Some(x) = svg_number(d, &mut i) else { break };
                 cx = if cmd == b'h' { cx + x } else { x };
+                if let Some((px, py)) = pending.take() { cover(px, py); }
                 cover(cx, cy);
                 prev_q = None; prev_c = None;
             }
             b'V' | b'v' => {
                 let Some(y) = svg_number(d, &mut i) else { break };
                 cy = if cmd == b'v' { cy + y } else { y };
+                if let Some((px, py)) = pending.take() { cover(px, py); }
                 cover(cx, cy);
                 prev_q = None; prev_c = None;
             }
@@ -1134,6 +1144,7 @@ fn svg_path_bounds(d: &str) -> Option<[f32; 4]> {
                 let (ax1, ay1, ax2, ay2, ax, ay) = if cmd == b'c' {
                     (cx + x1, cy + y1, cx + x2, cy + y2, cx + x, cy + y)
                 } else { (x1, y1, x2, y2, x, y) };
+                if let Some((px, py)) = pending.take() { cover(px, py); }
                 cover(ax1, ay1); cover(ax2, ay2); cover(ax, ay);
                 cx = ax; cy = ay; prev_c = Some((ax2, ay2)); prev_q = None;
             }
@@ -1143,6 +1154,7 @@ fn svg_path_bounds(d: &str) -> Option<[f32; 4]> {
                 ) else { break };
                 let (rx, ry) = prev_c.map_or((cx, cy), |(px, py)| (2.0 * cx - px, 2.0 * cy - py));
                 let (ax2, ay2, ax, ay) = if cmd == b's' { (cx + x2, cy + y2, cx + x, cy + y) } else { (x2, y2, x, y) };
+                if let Some((px, py)) = pending.take() { cover(px, py); }
                 cover(rx, ry); cover(ax2, ay2); cover(ax, ay);
                 cx = ax; cy = ay; prev_c = Some((ax2, ay2)); prev_q = None;
             }
@@ -1151,6 +1163,7 @@ fn svg_path_bounds(d: &str) -> Option<[f32; 4]> {
                     svg_number(d, &mut i), svg_number(d, &mut i), svg_number(d, &mut i), svg_number(d, &mut i),
                 ) else { break };
                 let (ax1, ay1, ax, ay) = if cmd == b'q' { (cx + x1, cy + y1, cx + x, cy + y) } else { (x1, y1, x, y) };
+                if let Some((px, py)) = pending.take() { cover(px, py); }
                 cover(ax1, ay1); cover(ax, ay);
                 cx = ax; cy = ay; prev_q = Some((ax1, ay1)); prev_c = None;
             }
@@ -1158,6 +1171,7 @@ fn svg_path_bounds(d: &str) -> Option<[f32; 4]> {
                 let (Some(x), Some(y)) = (svg_number(d, &mut i), svg_number(d, &mut i)) else { break };
                 let (rx, ry) = prev_q.map_or((cx, cy), |(px, py)| (2.0 * cx - px, 2.0 * cy - py));
                 let (ax, ay) = if cmd == b't' { (cx + x, cy + y) } else { (x, y) };
+                if let Some((px, py)) = pending.take() { cover(px, py); }
                 cover(rx, ry); cover(ax, ay);
                 cx = ax; cy = ay; prev_q = Some((rx, ry)); prev_c = None;
             }
@@ -1167,8 +1181,9 @@ fn svg_path_bounds(d: &str) -> Option<[f32; 4]> {
                     read_flag(&mut i), read_flag(&mut i), svg_number(d, &mut i), svg_number(d, &mut i),
                 ) else { break };
                 let (ax, ay) = if cmd == b'a' { (cx + x, cy + y) } else { (x, y) };
-                let r = rx.abs().max(ry.abs());
-                if r > 0.0 && (ax != cx || ay != cy) {
+                if let Some((px, py)) = pending.take() { cover(px, py); }
+                if rx != 0.0 && ry != 0.0 && (ax != cx || ay != cy) {
+                    let r = rx.abs().max(ry.abs());
                     cover(cx - r, cy - r); cover(cx + r, cy + r);
                 }
                 cover(ax, ay);

@@ -1416,7 +1416,10 @@ fn svg_picture_dashes_resolve_percent_offset_and_non_scaling_budget() {
         (20, 12, BLUE, "left edge"),
         (28, 12, BLUE, "right edge"),
     ]);
+}
 
+#[test]
+fn svg_path_length_handles_tiny_curves_and_degenerate_segments() {
     // Tiny quadratic curve length must preserve relative accuracy (exact arc length of M0 0Q0 1e-8 1e-8 1e-8 is ~1.623e-8, not chord 1.414e-8).
     let tiny = crate::paint::path_length("M0 0Q0 1e-8 1e-8 1e-8");
     let expected = 1.6232e-8f32;
@@ -1426,6 +1429,14 @@ fn svg_picture_dashes_resolve_percent_offset_and_non_scaling_budget() {
     let closed_loop = crate::paint::path_length("M0 0C0 .01 .01 .01 0 0");
     let expected_loop = 0.01835552f32;
     assert!((closed_loop - expected_loop).abs() / expected_loop < 0.01, "closed cubic loop length {closed_loop} should be near {expected_loop}");
+
+    // Superseded distant moveto must not inflate normalization bounds and collapse a drawn segment.
+    let superseded = crate::paint::path_length("M-1e10 -1e10M0 0H100");
+    assert!((superseded - 100.0).abs() < 0.01, "superseded moveto length {superseded} should be 100");
+
+    // Zero-radius arc represents a straight line and must not inflate bounds by the unused radius.
+    let zero_arc = crate::paint::path_length("M0 0A0 1e10 0 0 1 100 0");
+    assert!((zero_arc - 100.0).abs() < 0.01, "zero-radius arc length {zero_arc} should be 100");
 }
 
 #[test]
