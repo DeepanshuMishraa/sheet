@@ -117,7 +117,7 @@ Use **Settings → About**, or **Sheet → Check for Updates…** on macOS:
 
 Pushing a stable `vX.Y.Z` tag triggers [.github/workflows/release.yml](../.github/workflows/release.yml):
 
-1. The workflow checks the tag matches the version in `apps/native/Cargo.toml` and `apps/native/Cargo.lock`, then builds `sheet` and `sheet-server` for macOS arm64, macOS x64 (cross-compiled), Windows x64, and Linux x64 in parallel.
+1. The workflow checks the tag matches the version in `apps/native/Cargo.toml` and `apps/native/Cargo.lock`, builds the browser editor that the apps embed, then builds `sheet` and `sheet-server` for macOS arm64, macOS x64 (cross-compiled), Windows x64, and Linux x64 in parallel.
 2. On macOS, it packages `Sheet.app` via `apps/native/scripts/bundle-macos.sh`, verifies its macOS code signature (`codesign --verify --strict --deep`), and packages Linux with `apps/native/scripts/package-linux.sh`. Every platform then packs and signs its update with `crates/sheet-updates/examples/package-updates`, using the `TAURI_SIGNING_PRIVATE_KEY` GitHub secret (and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` if set).
 3. The private key must match the Minisign public key embedded in [apps/native/crates/sheet-updates/src/lib.rs](../apps/native/crates/sheet-updates/src/lib.rs). This signs updates only — it is not Apple notarization.
 4. These feeds are uploaded:

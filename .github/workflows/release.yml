@@ -2,9 +2,10 @@ name: Release
 
 # Pushing a `vX.Y.Z` tag releases Sheet:
 #   1. verify  - the tag must equal the workspace version in apps/native/Cargo.toml and Cargo.lock
-#   2. build   - macOS arm64, macOS x64, Windows x64 and Linux x64 build and package in parallel
-#   3. publish - one job creates the GitHub release with every artifact at once
-#   4. homebrew - update the Sheet cask for the latest release
+#   2. web     - build the browser editor from the tag, which every app then embeds
+#   3. build   - macOS arm64, macOS x64, Windows x64 and Linux x64 build and package in parallel
+#   4. publish - one job creates the GitHub release with every artifact at once
+#   5. homebrew - update the Sheet cask for the latest release
 # The release only appears once all four builds succeed, so the website and the updater
 # never see a partial release. Asset names are fixed; the website and updater link to them.
 
@@ -61,9 +62,67 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Releasing Sheet $version" >> "$GITHUB_STEP_SUMMARY"
 
+  web:
+    name: Build web editor
+    needs: verify
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # Restores the downloads CI saved on main. Tag runs save nothing.
+      - uses: ./.github/actions/setup-native
+        with:
+          target: wasm32-unknown-unknown
+          cache-key: native-ci-wasm-v1
+
+      # The command must be the exact version of the library it reads, or it refuses the program.
+      - name: Read the wasm-bindgen version
+        id: bindgen
+        run: |
+          version=$(perl -0ne 'print $1 if /^name = "wasm-bindgen"\nversion = "([^"]+)"/m' apps/native/Cargo.lock)
+          if [[ -z "$version" ]]; then
+            echo "::error file=apps/native/Cargo.lock::No wasm-bindgen package"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@${{ steps.bindgen.outputs.version }}
+          fallback: none
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+      # The UI kits already pin esbuild, with its checksum.
+      - name: Install esbuild
+        working-directory: apps/native/crates/sheet-kits/js
+        run: |
+          bun install --frozen-lockfile
+          echo "$PWD/node_modules/esbuild/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: apps/native/scripts/build-web.sh
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: web-editor
+          path: |
+            apps/native/crates/sheet-server/web/app.js.gz
+            apps/native/crates/sheet-server/web/app.wasm.br
+            apps/native/crates/sheet-server/web/index.html
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
   build:
     name: Build · ${{ matrix.name }}
-    needs: verify
+    needs: [verify, web]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -98,6 +157,12 @@ jobs:
       - uses: ./.github/actions/setup-native
         with:
           target: ${{ matrix.target }}
+
+      # Replaces the committed copy, which can be older than the tag.
+      - uses: actions/download-artifact@v7
+        with:
+          name: web-editor
+          path: apps/native/crates/sheet-server/web
 
       - name: Build
         working-directory: apps/native
@@ -198,6 +263,8 @@ jobs:
       - uses: actions/download-artifact@v7
         with:
           path: assets
+          # Only the apps. The web editor is already inside them.
+          pattern: "{macos,windows,linux}-*"
           merge-multiple: true
 
       - name: Create the release
