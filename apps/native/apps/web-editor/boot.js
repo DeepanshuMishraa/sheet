@@ -168,7 +168,10 @@ const kept = {
   },
   async clear() {
     this.store = null
-    try { await this.drop() } catch {}
+    try {
+      await within(2000, this.drop())
+      return true
+    } catch { return false }
   },
 }
 
@@ -260,11 +263,14 @@ const home = {
     const key = JSON.stringify(designs)
     if (key === this.shown) return
     this.shown = key
-    this.wanted = []
     const cards = new Map(Array.from(find('grid').querySelectorAll('a'), card => [card.dataset.id, card]))
+    // Visible cards have already been unobserved, even those still waiting for a request slot.
+    const revisions = new Map(designs.map(({ id, revision }) => [id, String(revision)]))
+    this.wanted = this.wanted.filter(card => revisions.get(card.dataset.id) === card.dataset.revision)
+    for (const [id, card] of cards) if (!revisions.has(id)) this.sight?.unobserve(card)
     this.sight ??= new IntersectionObserver(seen => {
       for (const { target, isIntersecting } of seen) {
-        if (!isIntersecting) continue
+        if (!isIntersecting || !target.isConnected) continue
         this.sight.unobserve(target)
         this.wanted.push(target)
       }
@@ -276,6 +282,7 @@ const home = {
       title.textContent = name
       edited.textContent = ago(updatedAt)
       if (card.dataset.revision !== String(revision)) {
+        delete card.dataset.missed
         card.dataset.revision = revision
         this.sight.observe(card)
       }
@@ -293,10 +300,10 @@ const home = {
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
       event.preventDefault()
       history.pushState(null, '', card.getAttribute('href'))
+      place()
       if (!early.has(`/design/${id}/live`)) ask(`/design/${id}/live`, this.token)
       this.opened = id
       if (this.ready) return this.handOver()
-      place()
     })
     return card
   },
@@ -304,13 +311,15 @@ const home = {
   draw() {
     while (!this.over && this.drawing < THUMBNAILS && this.wanted.length) {
       const card = this.wanted.shift()
+      const { revision } = card.dataset
       this.drawing++
       this.thumbnail(card).then(() => { delete card.dataset.missed }, () => {
+        if (card.dataset.revision !== revision) return
         const missed = Number(card.dataset.missed ?? 0) + 1
         if (missed >= TRIES) return
         card.dataset.missed = missed
         setTimeout(() => {
-          if (this.over || !card.isConnected) return
+          if (this.over || !card.isConnected || card.dataset.revision !== revision) return
           this.wanted.push(card)
           this.draw()
         }, REST * 2 ** (missed - 1))
@@ -325,6 +334,7 @@ const home = {
   async thumbnail(card) {
     const { id, revision } = card.dataset
     const held = await kept.read(`thumbnail/${id}`)
+    if (!card.isConnected || card.dataset.revision !== revision) return
     const end = held?.indexOf(10) ?? -1
     if (end > 0) {
       this.picture(card, held.subarray(end + 1))
@@ -336,6 +346,7 @@ const home = {
     if (response.status === 203) return
     if (response.status !== 200 && response.status !== 204) throw new Error(`HTTP ${response.status}`)
     const png = new Uint8Array(await response.arrayBuffer())
+    if (!card.isConnected || card.dataset.revision !== revision) return
     const line = new TextEncoder().encode(`${response.headers.get('X-Sheet-Revision') ?? revision}\n`)
     const bytes = new Uint8Array(line.length + png.length)
     bytes.set(line)
@@ -368,6 +379,7 @@ const home = {
     if (this.over || failed) return
     // A question that is hidden with the page would still hold the keyboard and pointer.
     if (find('leaving').open) return find('leaving').addEventListener('close', () => this.handOver(), { once: true })
+    place()
     this.over = true
     find('boot').hidden = true
     this.sight?.disconnect()
@@ -379,7 +391,16 @@ const home = {
 }
 
 /** A design's address shows an empty canvas in place of the list. */
-function place() { document.documentElement.classList.toggle('design', location.pathname !== '/') }
+function place() {
+  document.documentElement.classList.toggle('design', location.pathname !== '/')
+  // The editor removes streams it takes over from early. Only cancel unclaimed designs we left.
+  const design = /^\/(?:d\/[a-f0-9]{64}|design)\/([\w-]+)$/.exec(location.pathname)?.[1]
+  for (const [path, { stop }] of early) {
+    if (path === '/library' || path === `/design/${design}/live`) continue
+    early.delete(path)
+    stop.abort()
+  }
+}
 
 let leaving = false
 const unasked = event => event.stopImmediatePropagation()
@@ -400,8 +421,9 @@ async function logOut(onlyHere) {
     }
   }
   kept.ended = true
-  await within(2000, Promise.resolve(forget(owner))).catch(() => {})
-  location.replace('/')
+  const cleared = await forget(owner)
+  // A fragment alone would keep the signed-out editor running on the home page.
+  location.replace(cleared === false ? '/?cleanup=1' : '/')
   return true
 }
 
@@ -448,7 +470,13 @@ function watchSession(token, expiresAt) {
 }
 
 function askForCode() {
-  kept.clear()
+  // Retry after navigation, including a logout whose deletion failed or timed out.
+  const cleanup = find('cleanup')
+  if (location.search === '?cleanup=1') {
+    cleanup.hidden = false
+    history.replaceState(null, '', '/')
+  }
+  kept.clear().then(cleared => { cleanup.hidden = cleared })
   show('pair')
   const form = find('pair').querySelector('form')
   const alert = form.querySelector('[role=alert]')

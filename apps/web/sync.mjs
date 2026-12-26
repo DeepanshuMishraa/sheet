@@ -72,10 +72,25 @@ export class Sync {
         DELETE FROM parts WHERE key = 'edit:' || OLD.seq;
       END;
       CREATE TABLE IF NOT EXISTS ended (hash TEXT PRIMARY KEY, at INTEGER NOT NULL);
+      -- Enforce revocation even for roster writers that predate logout.
+      CREATE TRIGGER IF NOT EXISTS prevent_repair BEFORE INSERT ON sessions
+        WHEN EXISTS (SELECT 1 FROM ended WHERE hash = NEW.hash) BEGIN SELECT RAISE(IGNORE); END;
+      CREATE TRIGGER IF NOT EXISTS prevent_reactivation BEFORE UPDATE OF hash ON sessions
+        WHEN EXISTS (SELECT 1 FROM ended WHERE hash = NEW.hash) BEGIN SELECT RAISE(IGNORE); END;
+      -- Failed work accepted before logout belongs to the library until its recovery deadline.
+      CREATE TABLE IF NOT EXISTS logout_edits (seq INTEGER PRIMARY KEY REFERENCES edits(seq) ON DELETE CASCADE);
+      -- Keep the six-column copies table writable by earlier releases.
+      CREATE TABLE IF NOT EXISTS copy_tags (path TEXT PRIMARY KEY, tag TEXT NOT NULL);
+      CREATE TRIGGER IF NOT EXISTS remove_tag AFTER DELETE ON copies BEGIN
+        DELETE FROM copy_tags WHERE path = OLD.path;
+      END;
     `)
-    // What the desktop calls this version of a copy, so it need not send it again.
-    if (!this.sql.exec('SELECT * FROM copies LIMIT 0').columnNames.includes('tag')) {
-      this.sql.exec('ALTER TABLE copies ADD COLUMN tag TEXT')
+    // Early builds of the mirror kept tags on the copies themselves.
+    if (this.sql.exec('SELECT * FROM copies LIMIT 0').columnNames.includes('tag')) {
+      storage.transactionSync(() => {
+        this.sql.exec('INSERT OR REPLACE INTO copy_tags SELECT path,tag FROM copies WHERE tag IS NOT NULL')
+        this.sql.exec('ALTER TABLE copies DROP COLUMN tag')
+      })
     }
   }
 
@@ -120,7 +135,8 @@ export class Sync {
       for (const { browser } of this.sql.exec('SELECT browser FROM sessions UNION SELECT browser FROM edits').toArray()) {
         if (!active.has(browser)) {
           this.sql.exec('DELETE FROM sessions WHERE browser = ?', browser)
-          this.sql.exec('DELETE FROM edits WHERE browser = ?', browser)
+          this.sql.exec(`DELETE FROM edits WHERE browser = ?
+            AND (status < 400 OR seq NOT IN (SELECT seq FROM logout_edits))`, browser)
         }
       }
       // The desktop has let go of these, so there is nothing left to tell it.
@@ -132,6 +148,8 @@ export class Sync {
   /** Logs a browser out for good. Edits it already made still reach the desktop. */
   end(hash) {
     this.storage.transactionSync(() => {
+      this.sql.exec(`INSERT OR IGNORE INTO logout_edits SELECT seq FROM edits
+        WHERE browser = (SELECT browser FROM sessions WHERE hash = ?) AND status <> 200`, hash)
       this.sql.exec('INSERT OR IGNORE INTO ended VALUES (?, ?)', hash, Date.now())
       this.revoke(hash)
     })
@@ -238,8 +256,9 @@ export class Sync {
           short -= old.size
         }
       }
-      this.sql.exec('INSERT INTO copies (path,type,size,expires,epoch,turn,tag) VALUES (?,?,?,?,?,?,?)',
-        path, type, bytes.length, session.expires, epoch, turn, tag)
+      this.sql.exec('INSERT INTO copies (path,type,size,expires,epoch,turn) VALUES (?,?,?,?,?,?)',
+        path, type, bytes.length, session.expires, epoch, turn)
+      if (tag !== null) this.sql.exec('INSERT INTO copy_tags VALUES (?,?)', path, tag)
       this.write(path, bytes)
     })
   }
@@ -248,16 +267,12 @@ export class Sync {
   held(session) {
     // The copies are the library's, so they last as long as the longest session does.
     this.sql.exec('UPDATE copies SET expires = ? WHERE expires < ?', session.expires, session.expires)
-    const have = {}
-    for (const { path, tag } of this.sql.exec('SELECT path,tag FROM copies').toArray()) {
-      if (tag !== null) have[path] = tag
-    }
-    return have
+    return Object.fromEntries(this.sql.exec('SELECT path,tag FROM copy_tags').toArray().map(({ path, tag }) => [path, tag]))
   }
 
   /** The pictures that are here, and the version of each. */
   pictures() {
-    const rows = this.sql.exec("SELECT path,tag FROM copies WHERE path LIKE 'asset:%' AND tag IS NOT NULL").toArray()
+    const rows = this.sql.exec("SELECT path,tag FROM copy_tags WHERE path LIKE 'asset:%'").toArray()
     return Object.fromEntries(rows.map(({ path, tag }) => [path, tag]))
   }
 
@@ -270,12 +285,12 @@ export class Sync {
   }
 
   copy(path) {
-    const meta = this.one('SELECT * FROM copies WHERE path = ? AND expires > ?', path, Date.now())
+    const meta = this.one('SELECT * FROM copies LEFT JOIN copy_tags USING(path) WHERE path = ? AND expires > ?', path, Date.now())
     if (meta) return { ...meta, bytes: this.read(path, meta.size) }
   }
 
   tag(path) {
-    return this.one('SELECT tag FROM copies WHERE path = ? AND expires > ?', path, Date.now())?.tag ?? null
+    return this.one('SELECT tag FROM copies JOIN copy_tags USING(path) WHERE path = ? AND expires > ?', path, Date.now())?.tag ?? null
   }
 
   /** The revision a thumbnail shows. Its tag may go on to name the pictures in it. */
@@ -319,7 +334,7 @@ export class Sync {
     const same = prior?.epoch === epoch
     if (!message.document && !same) return
     if (same && (message.turn === undefined || message.turn <= prior.turn)) {
-      if (tag && message.turn === prior.turn) this.sql.exec('UPDATE copies SET tag = ? WHERE path = ?', tag, path)
+      if (tag && message.turn === prior.turn) this.sql.exec('INSERT OR REPLACE INTO copy_tags VALUES (?, ?)', path, tag)
       if (message.document && message.turn === prior.turn && session.expires > prior.expires) {
         this.sql.exec('UPDATE copies SET expires = ? WHERE path = ?', session.expires, path)
       }
@@ -333,6 +348,10 @@ export class Sync {
 
   hasConflict(design) {
     return !!this.one('SELECT 1 FROM edits WHERE design = ? AND status >= 400 LIMIT 1', design)
+  }
+
+  hasPendingEdit(design) {
+    return !!this.one("SELECT 1 FROM edits WHERE design = ? AND status < 400 AND action = 'edit' LIMIT 1", design)
   }
 
   overlay(design, failed = false) {

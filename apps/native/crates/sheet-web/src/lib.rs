@@ -297,8 +297,8 @@ pub async fn get(access: &Access, url: &str, name: Option<&str>) -> Result<(u16,
     }, &stop).await
 }
 
-/// The thumbnail of a design, and the revision it shows when that is known. The cloud answers by
-/// itself when it has the one of `revision`.
+/// The thumbnail of a design, and the revision it shows when that is known. The cloud checks
+/// its copy with an available desktop because the pictures may have changed since `revision`.
 pub async fn thumbnail(access: &Access, design: &str, revision: i64) -> Result<(u16, Option<i64>, Vec<u8>), JsValue> {
     let stop = AbortController::new()?;
     within(THUMBNAIL_MS, async {
@@ -331,7 +331,7 @@ pub async fn shader(name: &str) -> Result<String, JsValue> {
 
 /// Fetches and decodes a picture. The browser's own decoders do the work, on an image and a
 /// canvas that are never part of the page.
-/// One stored in the library never changes, so it is kept under `asset`.
+/// The browser keeps a local copy of library pictures under `asset`.
 pub async fn picture(access: &Access, src: &str, asset: Option<&str>) -> Result<Option<(Pixels, (f32, f32))>, JsValue> {
     load_picture("/image", src, Some(access), asset).await
 }

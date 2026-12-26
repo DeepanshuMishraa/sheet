@@ -466,8 +466,6 @@ fn cloud_mirror_sends_unopened_active_designs_without_a_browser_stream() {
     assert!(event.guests.is_none() && event.git.is_none());
 }
 
-/// What one connection to a relay that takes parts is sent until nothing comes for a while, whole
-/// copies by name with their tags and sizes.
 /// What a relay from before copies came in parts asks for.
 fn whole() -> snapshot::Wanted {
     snapshot::Wanted { parts: false, have: HashMap::new(), room: 0, answers: std::sync::mpsc::channel().1 }
@@ -491,8 +489,9 @@ fn mirrored(rig: &Rig, have: HashMap<String, String>, rooms: &[usize], during: i
             let bytes = match copy {
                 snapshot::Copy::Part(bytes) => bytes,
                 snapshot::Copy::Whole(message) => {
-                    if message.to_text().is_ok_and(|text| text.contains("shown")) {
-                        let _ = answer.send(snapshot::Stored { assets: stored.clone(), room });
+                    let head: serde_json::Value = serde_json::from_str(message.to_text().expect("text")).expect("json");
+                    if let Some(settlement) = head["settlement"].as_u64() {
+                        let _ = answer.send(snapshot::Stored { settlement, assets: stored.clone(), room });
                         room = rooms.next().unwrap_or(room);
                     }
                     continue;
@@ -510,6 +509,48 @@ fn mirrored(rig: &Rig, have: HashMap<String, String>, rooms: &[usize], during: i
         drop(receive);
         got
     })
+}
+
+#[test]
+fn a_late_reply_cannot_settle_the_next_list_of_pictures() {
+    let rig = Rig::new();
+    let hero = rig.db.create_asset(Some(&rig.id), "hero.png", "image/png", b"picture").expect("asset");
+    rig.web.new_code_with_sync(true).expect("sync code");
+    assert_eq!(redeem(&rig.web, &rig.web.code().expect("shown").0, "Tablet").0, 200);
+    let (send, receive) = std::sync::mpsc::sync_channel(4);
+    let (answer, answers) = std::sync::mpsc::channel();
+    let cancelled = &AtomicBool::new(false);
+    let state = &rig.web.state;
+    std::thread::scope(|scope| {
+        let wanted = snapshot::Wanted { parts: true, have: HashMap::new(), room: 0, answers };
+        scope.spawn(move || state.mirror(send, cancelled, wanted));
+        let mut requests = Vec::new();
+        let asset = loop {
+            let Ok(copy) = receive.recv_timeout(Duration::from_secs(16)) else { break None };
+            match copy {
+                snapshot::Copy::Whole(message) => {
+                    let head: serde_json::Value = serde_json::from_str(message.to_text().expect("text")).expect("json");
+                    let settlement = head["settlement"].as_u64().expect("settlement");
+                    requests.push(settlement);
+                    if requests.len() == 1 { continue; }
+                    if requests.len() > 2 { break None; }
+                    for (settlement, room) in [(requests[0], 0), (settlement, 1024)] {
+                        assert!(answer.send(snapshot::Stored { settlement, assets: HashMap::new(), room }).is_ok());
+                    }
+                }
+                snapshot::Copy::Part(bytes) => {
+                    let end = bytes.iter().position(|b| *b == b'\n').expect("header");
+                    let head: serde_json::Value = serde_json::from_slice(&bytes[4..end]).expect("json");
+                    if let Some(id) = head["asset"].as_str() { break Some(id.to_owned()); }
+                }
+            }
+        };
+        cancelled.store(true, Ordering::Release);
+        drop(receive);
+        assert_eq!(requests.len(), 2, "retry without another edit");
+        assert_ne!(requests[0], requests[1]);
+        assert_eq!(asset, Some(hero));
+    });
 }
 
 #[test]
@@ -592,7 +633,11 @@ fn a_replaced_picture_is_sent_again_and_one_without_room_waits_for_it() {
     assert_eq!(rig.db.live_design_revision(&rig.id).expect("read"), revision);
     let replaced = rig.db.asset_version(&hero).expect("read").expect("stored");
     assert_ne!(replaced, version);
-    let again = mirrored(&rig, have, &[1 << 20], || {});
+    let old_thumb = have[&thumb].clone();
+    let extra = rig.db.create_asset(Some(&rig.id), "extra.png", "image/png", b"more").expect("additional picture");
+    // Four bytes remain after the replacement. They fit the new picture exactly.
+    let again = mirrored(&rig, have, &[4, 4], || {});
+    assert_eq!(sent(&again, &format!("asset:{extra}")), 1);
     let mut names: Vec<_> = again.iter().map(|(name, ..)| name.as_str()).filter(|name| **name == picture || **name == thumb).collect();
     names.sort_unstable();
     assert_eq!(names, [thumb.as_str(), picture.as_str()]);
@@ -606,6 +651,14 @@ fn a_replaced_picture_is_sent_again_and_one_without_room_waits_for_it() {
     assert_eq!(ask(&replaced).status(), 304);
     let fresh = ask(&version);
     assert_eq!((fresh.status(), fresh.header("X-Sheet-Version")), (200, Some(replaced.as_str())));
+
+    let thumbnail = |have: &str| ureq::get(&format!("http://{}{thumb}", rig.web.server.server_addr()))
+        .set("Host", HOST).set("Authorization", &format!("Bearer {}", rig.token)).set("X-Sheet-Have", have).call().expect("answer");
+    let fresh = thumbnail(&old_thumb);
+    assert_eq!(fresh.status(), 200);
+    let version = fresh.header("X-Sheet-Version").expect("thumbnail tag");
+    assert_ne!(version, old_thumb);
+    assert_eq!(thumbnail(version).status(), 304);
 }
 
 #[test]
@@ -696,9 +749,9 @@ fn a_thumbnail_is_drawn_once_for_each_revision() {
     reader.read_to_end(&mut png).expect("png");
     assert_eq!(status, 200);
     assert!(png.starts_with(b"\x89PNG"));
-    let kept = lock(&rig.web.state.thumbnails)[&rig.id].png();
+    let kept = lock(&rig.web.state.thumbnails)[&rig.id].png.clone();
     assert_eq!(rig.get(&rig.at("thumbnail"), ""), 200);
-    assert!(Arc::ptr_eq(&kept, &lock(&rig.web.state.thumbnails)[&rig.id].png()));
+    assert!(Arc::ptr_eq(&kept, &lock(&rig.web.state.thumbnails)[&rig.id].png));
 }
 
 #[test]

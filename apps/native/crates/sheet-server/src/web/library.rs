@@ -19,9 +19,16 @@ pub(super) struct Listed {
 }
 
 /// A drawn design, by the revision it was drawn at and the pictures it showed. Empty when it shows nothing.
+#[derive(Clone)]
 pub(super) struct Thumbnail {
     of: (i64, String),
-    png: Arc<[u8]>,
+    pub(super) png: Arc<[u8]>,
+}
+
+pub(super) fn drawn_tag((revision, pictures): &(i64, String)) -> String { format!("{revision}.{pictures}") }
+
+impl Thumbnail {
+    pub(super) fn tag(&self) -> String { drawn_tag(&self.of) }
 }
 
 /// Names the pictures of a drawing as they are stored now. It changes when one arrives or is replaced.
@@ -33,11 +40,6 @@ pub(super) fn pictures(db: &Db, ids: &[String]) -> Result<String, sheet_db::DbEr
         hash.update([0]);
     }
     Ok(format!("{:x}", hash.finalize())[..16].to_owned())
-}
-
-#[cfg(test)]
-impl Thumbnail {
-    pub fn png(&self) -> Arc<[u8]> { self.png.clone() }
 }
 
 #[derive(serde::Deserialize)]
@@ -163,30 +165,35 @@ impl State {
 
     pub(super) fn thumbnail(self: &Arc<Self>, browser: Arc<Browser>, id: &str, req: Request) {
         let id = id.to_owned();
-        self.apart(Slot::take(&PAINTING, PAINTERS), req, move |state, _| {
+        self.apart(Slot::take(&PAINTING, PAINTERS), req, move |state, req| {
             let db = Db::open_worker(&state.path).map_err(|_| edit::busy())?;
-            let ((revision, _), png) = state.drawn(&db, &id).map_err(error)?;
+            let drawn = state.drawn(&db, &id, header(req, "X-Sheet-Have")).map_err(error)?;
             if browser.ended() { return Err(error(403)); }
-            let mut reply = reply(if png.is_empty() { 204 } else { 200 }, "image/png", png);
-            if let Some(h) = crate::header("X-Sheet-Revision", &revision.to_string()) { reply.add_header(h); }
+            let Some(drawn) = drawn else { return Ok(reply(304, "image/png", &[][..])); };
+            let version = drawn.tag();
+            let mut reply = reply(if drawn.png.is_empty() { 204 } else { 200 }, "image/png", drawn.png);
+            if let Some(h) = crate::header("X-Sheet-Revision", &drawn.of.0.to_string()) { reply.add_header(h); }
+            if let Some(h) = crate::header("X-Sheet-Version", &version) { reply.add_header(h); }
             Ok(reply)
         });
     }
 
     /// The design's thumbnail, with the revision and the [`pictures`] it shows.
-    pub(super) fn drawn(&self, db: &Db, id: &str) -> Result<((i64, String), Arc<[u8]>), u16> {
+    /// None when the relay has this exact version, even if the desktop's own cache is cold.
+    pub(super) fn drawn(&self, db: &Db, id: &str, have: Option<&str>) -> Result<Option<Thumbnail>, u16> {
         let read = || {
             let (revision, doc) = db.live_document(id).map_err(|e| unread(&e))?;
             let shown = pictures(db, &sheet_render::images::asset_ids_in(&doc)).map_err(|_| 503u16)?;
             Ok::<_, u16>(((revision, shown), doc))
         };
-        let kept = |of: &(i64, String)| lock(&self.thumbnails).get(id).filter(|t| t.of == *of).map(|t| t.png.clone());
+        let kept = |of: &(i64, String)| lock(&self.thumbnails).get(id).filter(|t| t.of == *of).cloned();
         // One that is here already doesn't wait for others to be drawn.
         let (of, _) = read()?;
-        if let Some(png) = kept(&of) { return Ok((of, png)); }
+        if have.is_some_and(|tag| tag == drawn_tag(&of)) { return Ok(None); }
+        if let Some(drawn) = kept(&of) { return Ok(Some(drawn)); }
         let _drawing = lock(&DRAWING);
         let (of, doc) = read()?;
-        if let Some(png) = kept(&of) { return Ok((of, png)); }
+        if let Some(drawn) = kept(&of) { return Ok(Some(drawn)); }
         let images = self.images();
         let prepared = sheet_render::lay_out_recorded(&doc, &None, &images);
         let drawn = sheet_render::capture::thumbnail_prepared(doc, prepared, THUMB, THUMB_PAD, 2.0, &images).map_err(|_| 500u16)?;
@@ -194,7 +201,8 @@ impl State {
             Some(pixels) => sheet_render::capture::encode_png(&pixels).map_err(|_| 500u16)?.into(),
             None => Arc::from([]),
         };
-        lock(&self.thumbnails).insert(id.to_owned(), Thumbnail { of: of.clone(), png: png.clone() });
-        Ok((of, png))
+        let drawn = Thumbnail { of, png };
+        lock(&self.thumbnails).insert(id.to_owned(), drawn.clone());
+        Ok(Some(drawn))
     }
 }

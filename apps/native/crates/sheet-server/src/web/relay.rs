@@ -111,11 +111,13 @@ enum Incoming {
         #[serde(default)]
         parts: bool,
         #[serde(default)]
+        settlements: bool,
+        #[serde(default)]
         have: HashMap<String, String>,
         #[serde(default)]
         room: usize,
     },
-    Stored { stored: HashMap<String, String>, room: usize },
+    Stored { stored: HashMap<String, String>, room: usize, #[serde(default)] settlement: u64 },
     Ended { ended: Vec<String> },
     Ack { ack: usize },
     Removal { removed: String },
@@ -247,11 +249,11 @@ impl State {
                 }
                 Message::Text(text) if text != "pong" => match serde_json::from_str(&text)? {
                     Incoming::Ack { ack } => unanswered = usize::saturating_sub(unanswered, ack),
-                    Incoming::Stored { stored, room } => {
-                        if let Some((_, _, answer)) = &mirror { let _ = answer.send(snapshot::Stored { assets: stored, room }); }
+                    Incoming::Stored { stored, room, settlement } => {
+                        if let Some((_, _, answer)) = &mirror { let _ = answer.send(snapshot::Stored { assets: stored, room, settlement }); }
                     }
                     Incoming::Ended { ended } => self.end(&ended)?,
-                    Incoming::Mirror { mirror: enabled, parts, have, room } => {
+                    Incoming::Mirror { mirror: enabled, parts, settlements, have, room } => {
                         drop(mirror.take());
                         if enabled && roster.iter().any(|(b, _)| b.sync && !b.ended()) {
                             let cancelled = Arc::new(AtomicBool::new(false));
@@ -259,6 +261,8 @@ impl State {
                             let (answer, answers) = std::sync::mpsc::channel();
                             mirror = Some((Running(cancelled.clone()), copies, answer));
                             let state = self.clone();
+                            // A relay that can't identify replies still understands the original whole copies.
+                            let parts = parts && settlements;
                             std::thread::Builder::new().name("sheet-cloud-copy".into()).stack_size(8 * 1024 * 1024)
                                 .spawn(move || state.mirror(send, &cancelled, snapshot::Wanted { parts, have, room, answers }))?;
                         }

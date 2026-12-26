@@ -1250,9 +1250,15 @@ fn icons(t: &Theme, ed: &Editor) -> El {
     let query = &ed.icon_query.text;
     let ink = t.ink;
     let hover = t.hover;
-    let grid = memo("icon-grid", (query, library, variant, t.dark, crate::i18n::current(), sheet_icons::loading(), sheet_icons::arrived()), || {
+    let failed = sheet_icons::failed(library, variant);
+    let top = if failed {
+        top.child(label(tr!("Couldn’t load icons. Try again"), ty::SM, ink).wrap().key("icons/retry")
+            .role("button").focusable(true).on_press(|_: &mut App| sheet_icons::retry()))
+    } else { top };
+    let grid = memo("icon-grid", (query, library, variant, t.dark, crate::i18n::current(), sheet_icons::loading(), sheet_icons::arrived(), failed), || {
         let found = std::rc::Rc::new(sheet_icons::search_variant(query, library, variant, usize::MAX));
         if found.is_empty() {
+            if failed && !sheet_icons::loading() { return el(); }
             return label(if sheet_icons::loading() { tr!("Loading icons…") } else { tr!("No icons match.") }, ty::SM, ink.alpha(0.5)).px(12.0);
         }
         let keys = found.clone();

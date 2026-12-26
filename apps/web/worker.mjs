@@ -214,11 +214,6 @@ export class Relay extends DurableObject {
     const socket = this.desktop()
     const key = cacheKey(path, request.headers.get('X-Sheet-Image') || '')
     const revision = path.endsWith('/thumbnail') && request.headers.get('X-Sheet-Revision')
-    // The desktop has nothing to add to a thumbnail of the revision that was asked for.
-    if (session && revision && this.sync.revision(key) === revision) {
-      const copy = this.sync.copy(key)
-      if (copy) return held(copy)
-    }
     if (!socket || this.replaying || (this.sync && !socket.deserializeAttachment().ready && (session || this.sync.next()))) {
       if (request.method === 'POST' && (!session || path.endsWith('/export') || path.startsWith('/kit'))) {
         if (request.body) for await (const _ of request.body) {}
@@ -254,12 +249,13 @@ export class Relay extends DurableObject {
       }
       if (request.method !== 'GET') return reply(503)
       if (path.endsWith('/thumbnail')) {
+        const copy = this.sync.copy(key)
+        const matches = copy && (!revision || this.sync.revision(key) === revision)
+        // A mirrored thumbnail can fit even when its design exceeds the snapshot limit.
+        if (matches && !this.sync.deleted(design) && !this.sync.hasPendingEdit(design)) return held(copy)
         const state = this.sync.state(`/design/${design}/live`)
-        if (!state) return reply(204, null)
-        const shows = this.sync.revision(key)
-        if (state.cloudEdits.length || !this.sync.copy(key) || (revision && shows && shows !== revision)) {
-          return Response.json({ document: state.document, cloudEdits: state.cloudEdits }, { status: 203, headers: privateHeaders })
-        }
+        if (!state) return reply(503)
+        return Response.json({ document: state.document, cloudEdits: state.cloudEdits }, { status: 203, headers: privateHeaders })
       }
       const copy = this.sync.copy(key)
       if (!copy) return reply(404)
@@ -271,10 +267,11 @@ export class Relay extends DurableObject {
       const timeout = setTimeout(() => this.stop(id), 90000)
       const entry = { socket, resolve, timeout, path, key, hash: session && hash }
       this.pending.set(id, entry)
-      if (session && key.startsWith('asset:')) {
-        // A picture can be replaced under its name, so the desktop is asked whether this one still holds.
-        // That takes far less than sending it, and it stands in when no answer comes.
+      if (session && (key.startsWith('asset:') || path.endsWith('/thumbnail'))) {
+        // A picture and its thumbnail can change without a new design revision.
+        // Ask the desktop to validate the full tag before reusing either.
         entry.have = this.sync.tag(key)
+        if (revision && entry.have?.split('.')[0] !== revision) entry.have = null
         if (entry.have) setTimeout(() => { if (this.pending.get(id) === entry && !entry.stream) this.stop(id) }, patience)
       }
       if (session && (path === '/library' || path.endsWith('/live'))) setTimeout(() => this.standIn(id, path, hash, request.signal), patience)
@@ -378,7 +375,7 @@ export class Relay extends DurableObject {
       if (attachment.supportsMirror && attachment.mirroring !== until) {
         socket.serializeAttachment({ ...attachment, mirroring: until })
         const parts = session && attachment.supportsParts
-        socket.send(JSON.stringify(parts ? { mirror: true, parts: true, have: this.sync.held(session), room: this.sync.room() } : { mirror: !!until }))
+        socket.send(JSON.stringify(parts ? { mirror: true, parts: true, settlements: true, have: this.sync.held(session), room: this.sync.room() } : { mirror: !!until }))
       }
       this.tellEnded(socket)
       return this.refresh()
@@ -503,7 +500,7 @@ export class Relay extends DurableObject {
       const active = this.sync?.active()
       if (active) this.sync.prune(msg.shown)
       if (socket.deserializeAttachment().supportsParts) {
-        socket.send(JSON.stringify({ stored: active ? this.sync.pictures() : {}, room: active ? this.sync.room() : 0 }))
+        socket.send(JSON.stringify({ settlement: msg.settlement, stored: active ? this.sync.pictures() : {}, room: active ? this.sync.room() : 0 }))
       }
       return
     }
@@ -571,6 +568,9 @@ export class Relay extends DurableObject {
     if (revision) headers.set('X-Sheet-Revision', revision)
     const version = typeof msg.version === 'string' && msg.version.length <= 100 ? msg.version : null
     const status = Number.isInteger(msg.status) && msg.status >= 200 && msg.status <= 599 ? msg.status : 502
+    if (entry.hash && status === 204 && entry.path.endsWith('/thumbnail')) {
+      this.sync.store(entry.key, 'image/png', new Uint8Array(), this.sync.session(entry.hash), socket.deserializeAttachment().epoch, 0, version ?? revision)
+    }
     if (entry.hash && status === 200 && !msg.stale) {
       if (entry.path.endsWith('/live') && this.sync.hasConflict(entry.path.split('/')[2])) headers.set('X-Sheet-Conflict', '1')
       if (mime === 'text/event-stream' || mime.startsWith('image/') || /^\/kit\/[\w-]+$/.test(entry.path)) {
@@ -605,7 +605,7 @@ export class Relay extends DurableObject {
     clearTimeout(entry.timeout)
     entry.end?.()
     const copy = status === 503 && !entry.stream && entry.have && this.sync.session(entry.hash) && this.sync.copy(entry.key)
-    if (copy) entry.resolve(held(copy))
+    if (copy && copy.tag === entry.have) entry.resolve(held(copy))
     else if (!entry.stream) entry.resolve(reply(status))
     else entry.stream.error(new Error('Disconnected'))
     if (entry.socket.readyState === 1) entry.socket.send(JSON.stringify({ id, cancel: true }))

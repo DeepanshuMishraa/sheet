@@ -178,7 +178,7 @@ pub fn file(name: &str) -> Option<&'static [u8]> {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use late::{arrived, loading, on_missing, supply, want_all};
+pub use late::{arrived, failed, loading, on_missing, retry, supply, want_all};
 #[cfg(target_arch = "wasm32")]
 use late::packed;
 
@@ -186,45 +186,66 @@ use late::packed;
 pub const fn loading() -> bool { false }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub const fn failed(_: Option<Library>, _: Variant) -> bool { false }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn retry() {}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub const fn arrived() -> usize { PACKS }
 
 /// A page would wait for 2.6 MB of icons before it opened, so there they come once they are used.
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(test, target_arch = "wasm32"))]
 mod late {
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicU8, Ordering};
 
-    use super::{FILES, PACKS};
+    use super::{FILES, Library, PACKS, Variant};
 
     type Ask = Box<dyn Fn(&'static str) + Send + Sync>;
 
     static HELD: [OnceLock<Box<[u8]>>; PACKS] = [const { OnceLock::new() }; PACKS];
-    static ASKED: [AtomicBool; PACKS] = [const { AtomicBool::new(false) }; PACKS];
+    const IDLE: u8 = 0;
+    const LOADING: u8 = 1;
+    const FAILED: u8 = 2;
+    static REQUEST: [AtomicU8; PACKS] = [const { AtomicU8::new(IDLE) }; PACKS];
     static ASK: OnceLock<Ask> = OnceLock::new();
 
     /// Called with the name of each file as it is first needed.
     pub fn on_missing(ask: impl Fn(&'static str) + Send + Sync + 'static) { let _ = ASK.set(Box::new(ask)); }
 
-    /// The answer. Without one, the file is asked for again when it is next needed.
+    /// Keep a failure distinct from an unrequested file. Redrawing the search must not restart it.
     pub fn supply(name: &str, bytes: Option<Vec<u8>>) {
         let Some(at) = FILES.iter().position(|file| *file == name) else { return };
-        match bytes {
-            Some(bytes) => { let _ = HELD[at].set(bytes.into()); }
-            None => ASKED[at].store(false, Ordering::Relaxed),
-        }
+        let state = if let Some(bytes) = bytes { let _ = HELD[at].set(bytes.into()); IDLE } else { FAILED };
+        REQUEST[at].store(state, Ordering::Relaxed);
     }
 
     pub fn want_all() { for at in 0..PACKS { packed(at); } }
 
     /// Whether icons are still on their way.
-    pub fn loading() -> bool { (0..PACKS).any(|at| ASKED[at].load(Ordering::Relaxed) && HELD[at].get().is_none()) }
+    pub fn loading() -> bool { REQUEST.iter().any(|r| r.load(Ordering::Relaxed) == LOADING) }
+
+    pub fn failed(library: Option<Library>, variant: Variant) -> bool {
+        Library::ALL.into_iter().any(|l| library.is_none_or(|only| only == l) && l.has(variant)
+            && REQUEST[l.pack(variant)].load(Ordering::Relaxed) == FAILED)
+    }
+
+    pub fn retry() {
+        for (at, request) in REQUEST.iter().enumerate() {
+            if request.load(Ordering::Relaxed) == FAILED {
+                request.store(IDLE, Ordering::Relaxed);
+                packed(at);
+            }
+        }
+    }
 
     /// How many files are here. What a search finds grows with it.
     pub fn arrived() -> usize { HELD.iter().filter(|held| held.get().is_some()).count() }
 
     pub(super) fn packed(at: usize) -> Option<&'static [u8]> {
         if let Some(bytes) = HELD[at].get() { return Some(bytes); }
-        if let Some(ask) = ASK.get() && !ASKED[at].swap(true, Ordering::Relaxed) { ask(FILES[at]); }
+        if let Some(ask) = ASK.get() && REQUEST[at].compare_exchange(IDLE, LOADING, Ordering::Relaxed, Ordering::Relaxed).is_ok() { ask(FILES[at]); }
         None
     }
 }

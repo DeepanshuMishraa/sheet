@@ -61,12 +61,13 @@
       @media (prefers-reduced-motion: reduce) { #bar b { width: 100%; animation: none } }
     </style>
     <link rel="preload" as="font" type="font/ttf" crossorigin href="/font/allo-interface.ttf?v=1.205">
-    <script type="module" src="/app.js?v=1f1ebf05fcbeafd7" data-wasm="/app.wasm?v=1f1ebf05fcbeafd7" data-size="37762831"></script>
+    <script type="module" src="/app.js?v=987b373fc8d509d2" data-wasm="/app.wasm?v=987b373fc8d509d2" data-size="37765503"></script>
   </head>
   <body>
     <div id="boot">
       <main id="pair" hidden>
         <h1>Pair this browser</h1>
+        <p id="cleanup" role="alert" hidden>Local copies of your designs may still be on this device. Reload to try removing them again, or clear this site’s data in your browser.</p>
         <p>In Sheet on your computer, click Pair on the home screen and type the code it shows. This browser stays signed in for seven days.</p>
         <form>
           <input name="code" aria-label="Pairing code" placeholder="ABCD-EFGH" maxlength="12" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" required>

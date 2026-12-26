@@ -1,4 +1,6 @@
 import { expect, test } from 'bun:test'
+import { Database } from 'bun:sqlite'
+import { Sync } from './sync.mjs'
 
 const origin = 'http://127.0.0.1:8790'
 const digest = value => new Bun.CryptoHasher('sha256').update(value).digest('hex')
@@ -8,6 +10,27 @@ const address = () => `10.0.${Math.floor(Math.random() * 250)}.${Math.floor(Math
 const path = '/design/design_test'
 const data = obj => `data: ${JSON.stringify(obj)}\n\n`
 const rename = (name, id) => Buffer.from(JSON.stringify({ id, edit: { kind: 'rename', name }, files: [] }) + '\n')
+
+test('upgrading existing tags keeps older copy writes working and blocks revoked roster inserts', () => {
+  const db = new Database(':memory:')
+  try {
+    db.exec(`CREATE TABLE copies(path TEXT PRIMARY KEY, type TEXT, size INTEGER, expires INTEGER, epoch TEXT, turn INTEGER, tag TEXT);
+      INSERT INTO copies VALUES ('/library','application/json',0,1,'desktop',0,'v1')`)
+    // Run the real schema migration, then the positional inserts used by the earlier Worker.
+    new Sync({
+      transactionSync: work => db.transaction(work)(),
+      sql: { exec: query => query.startsWith('SELECT') ? db.query(query) : db.exec(query) },
+    })
+    expect(db.query('SELECT tag FROM copy_tags').get().tag).toBe('v1')
+    db.exec(`DELETE FROM copies;
+      INSERT INTO copies VALUES ('/library','application/json',0,1,'desktop',0);
+      INSERT INTO ended VALUES ('revoked',1);
+      INSERT INTO sessions VALUES ('revoked','browser',2) ON CONFLICT(browser)
+        DO UPDATE SET hash = excluded.hash, expires = min(expires,excluded.expires)`)
+    expect(db.query('SELECT * FROM copy_tags').all()).toEqual([])
+    expect(db.query('SELECT * FROM sessions').all()).toEqual([])
+  } finally { db.close() }
+})
 
 function library() {
   const secret = random()
@@ -385,15 +408,19 @@ test('the desktop is told what the cloud holds and sends large copies in parts',
   await desktop.copy({ asset: 'hero', type: 'image/png', tag: 'hero' }, hero)
   await desktop.copy({ copy: path + '/thumbnail', type: 'image/png', tag: '3.abc' }, 'thumb')
 
-  desktop.send({ shown: ['hero'] })
-  const { stored, room } = await desktop.until(message => message.stored)
+  expect(first.settlements).toBeTrue()
+  desktop.send({ shown: ['hero'], settlement: 127 })
+  const { stored, room, settlement } = await desktop.until(message => message.stored)
+  expect(settlement).toBe(127)
   expect(stored).toEqual({ 'asset:hero': 'hero' })
   expect(room).toBeLessThan(first.room - hero.length)
 
   // The computer is on and answers nothing, so these can only be the cloud's own.
-  const picture = await app.get('/image', { 'X-Sheet-Image': 'asset:hero' })
+  const [picture, thumbnail] = await Promise.all([
+    app.get('/image', { 'X-Sheet-Image': 'asset:hero' }),
+    app.get(path + '/thumbnail', { 'X-Sheet-Revision': '3' }),
+  ])
   expect(Buffer.from(await picture.arrayBuffer()).equals(hero)).toBeTrue()
-  const thumbnail = await app.get(path + '/thumbnail', { 'X-Sheet-Revision': '3' })
   expect(thumbnail.headers.get('X-Sheet-Revision')).toBe('3')
   expect(await thumbnail.text()).toBe('thumb')
   expect((await (await app.get('/copy/library')).json()).designs[0].name).toBe('Mirrored')
@@ -444,6 +471,31 @@ test('logging out with the desktop open tells it straight away', async () => {
   expect((await desktop.until(message => message.ended)).ended).toEqual([app.browser.hash])
   expect((await app.get('/copy/library')).status).toBe(403)
   await desktop.close()
+})
+
+test('a refused replay survives logout, roster removal and pairing another browser', async () => {
+  const app = library()
+  await app.prepare()
+  const head = { id: 'edit_kept', edit: { kind: 'addAsset', asset: { id: 'cover', name: 'Cover', mediaType: 'image/png' } }, files: [3] }
+  const edit = Buffer.concat([Buffer.from(JSON.stringify(head) + '\n'), Buffer.from([0, 1, 255])])
+  expect((await app.edit(edit)).status).toBe(202)
+  expect((await app.post('/logout')).status).toBe(200)
+  const desktop = await mirroring(app, ({ id }, send) => {
+    send({ id, status: 410 })
+    send({ id, done: true })
+  })
+  expect((await desktop.until(message => message.ended)).ended).toEqual([app.browser.hash])
+  desktop.send({ sync: 1, browsers: [], pendingRemoval: app.browser.id })
+  await desktop.until(message => message.removed)
+  await desktop.close()
+  const token = random()
+  const down = await app.connect([{ ...app.browser, id: 'another', hash: digest(token) }])
+  try {
+    const recovery = path + '/recovery'
+    expect((await app.get(recovery)).status).toBe(403)
+    const response = await app.get(recovery, { Authorization: `Bearer ${app.device}.${token}` })
+    expect((await response.json()).edits).toEqual([edit.toString('base64')])
+  } finally { await down() }
 })
 
 test('an older desktop lets a logged out browser back in no more than a new one does', async () => {
@@ -497,6 +549,50 @@ test('with the desktop closed, a thumbnail of another revision gives way to the 
   const newer = await app.get(path + '/thumbnail', { 'X-Sheet-Revision': '4' })
   expect(newer.status).toBe(203)
   expect((await newer.json()).document.name).toBe('Newer')
+})
+
+test('an online thumbnail validates the pictures too, even at the same revision', async () => {
+  const app = library()
+  const asked = []
+  let version = '3.first'
+  const desktop = await mirroring(app, ({ id }, send, ws) => {
+    if (asked.at(-1).have === version) send({ id, status: 304 })
+    else {
+      send({ id, status: 200, mime: 'image/png', version, revision: 3 })
+      const body = Buffer.from('....new thumbnail')
+      body.writeUInt32BE(id)
+      ws.send(body)
+    }
+    send({ id, done: true })
+  }, asked)
+  await desktop.until(message => message.mirror)
+  const key = path + '/thumbnail'
+  await desktop.copy({ copy: key, tag: version }, 'old thumbnail')
+  const get = () => app.get(key, { 'X-Sheet-Revision': '3' })
+  expect(await (await get()).text()).toBe('old thumbnail')
+  expect(asked.at(-1).have).toBe(version)
+  version = '3.replaced'
+  expect(await (await get()).text()).toBe('new thumbnail')
+  expect(await (await get()).text()).toBe('new thumbnail')
+  expect(asked.at(-1).have).toBe(version)
+  await desktop.close()
+  expect(await (await get()).text()).toBe('new thumbnail')
+})
+
+test('a missing design is retryable, and only a confirmed empty thumbnail gives 204', async () => {
+  const app = library()
+  const first = await mirroring(app)
+  await first.until(message => message.mirror)
+  await first.copy({ copy: '/library', tag: 'library' }, list(3))
+  await first.close()
+  const get = () => app.get(path + '/thumbnail', { 'X-Sheet-Revision': '3' })
+  expect((await get()).status).toBe(503)
+  const next = await mirroring(app)
+  await next.until(message => message.mirror)
+  await next.copy({ copy: path + '/live', tag: 'document' }, live('Empty'))
+  await next.copy({ copy: path + '/thumbnail', tag: '3.empty' }, '')
+  await next.close()
+  expect((await get()).status).toBe(204)
 })
 
 test('pictures are given up only for a design that then fits', async () => {

@@ -1,6 +1,7 @@
 //! The cloud's copy of the library: every design, the pictures they show and their thumbnails. The
 //! relay says what it has, and only what differs is sent.
 use std::collections::HashSet;
+use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 
 use serde_json::json;
@@ -18,6 +19,8 @@ const REST_MS: i64 = 1_500;
 const STALE: Duration = Duration::from_secs(8);
 /// How long the relay's word on its pictures is waited for.
 const ANSWER: Duration = Duration::from_secs(10);
+// A reply can outlive the mirror thread that asked, even on the same socket.
+static NEXT_SETTLEMENT: AtomicU64 = AtomicU64::new(1);
 
 pub(super) enum Copy {
     Whole(Message),
@@ -27,6 +30,7 @@ pub(super) enum Copy {
 
 /// The pictures the relay has, as it answers each list of those that are shown.
 pub(super) struct Stored {
+    pub settlement: u64,
     pub assets: HashMap<String, String>,
     pub room: usize,
 }
@@ -114,18 +118,19 @@ impl Sender<'_> {
         Ok(())
     }
 
-    fn asset(&mut self, db: &Db, id: &str) -> Result<(), Over> {
+    /// True if the relay was sent a new version.
+    fn asset(&mut self, db: &Db, id: &str) -> Result<bool, Over> {
         let key = format!("asset:{id}");
         // One that isn't stored yet is looked for again after the next picture arrives.
-        let Ok(Some(version)) = db.asset_version(id) else { return Ok(()) };
+        let Ok(Some(version)) = db.asset_version(id) else { return Ok(false) };
         let held = self.have.get(&key);
-        if held == Some(&version) { return Ok(()); }
-        let Ok(Some((mime, size, mut source))) = db.asset_reader(id) else { return Ok(()) };
+        if held == Some(&version) { return Ok(false); }
+        let Ok(Some((mime, size, mut source))) = db.asset_reader(id) else { return Ok(false) };
         // One that doesn't fit is tried again when the relay next says how much does. A newer one takes the older one's place.
-        if size > MAX_COPY || held.is_none() && size > self.room { return Ok(()); }
+        if size > MAX_COPY || held.is_none() && size > self.room { return Ok(false); }
         let head = json!({"asset": id, "type": mime, "tag": version});
         let mut bytes = Vec::with_capacity(size);
-        if source.read_to_end(&mut bytes).is_err() { return Ok(()); }
+        if source.read_to_end(&mut bytes).is_err() { return Ok(false); }
         if self.parts {
             self.part(head, &bytes)?;
         } else {
@@ -135,36 +140,51 @@ impl Sender<'_> {
             frame.append(&mut bytes);
             self.put(Copy::Whole(Message::binary(frame)))?;
         }
-        self.room = self.room.saturating_sub(size);
+        if held.is_none() { self.room -= size; }
         self.have.insert(key, version);
-        Ok(())
+        Ok(true)
     }
 
     /// Has the relay drop the pictures no design shows, and hears which it holds and how much more fits.
     /// Designs that came meanwhile may have taken the place of some.
-    fn settle(&mut self, shown: &HashSet<&String>) -> Result<(), Over> {
-        for _ in self.answers.try_iter() {}
-        self.put(Copy::Whole(Message::text(json!({ "shown": shown }).to_string())))?;
+    fn settle(&mut self, shown: &[&String]) -> Result<bool, Over> {
+        let settlement = NEXT_SETTLEMENT.fetch_add(1, Ordering::Relaxed);
+        self.put(Copy::Whole(Message::text(json!({ "shown": shown, "settlement": settlement }).to_string())))?;
         let end = Instant::now() + ANSWER;
         while Instant::now() < end {
             if !(self.running)() { return Err(Over); }
-            match self.answers.recv_timeout(Duration::from_millis(250)) {
-                Ok(Stored { assets, room }) => {
+            match self.answers.recv_timeout(end.saturating_duration_since(Instant::now()).min(Duration::from_millis(250))) {
+                Ok(answer) if answer.settlement != settlement => continue,
+                Ok(Stored { assets, room, .. }) => {
                     self.have.retain(|key, _| !key.starts_with("asset:"));
                     self.have.extend(assets);
                     self.room = room;
-                    return Ok(());
+                    return Ok(true);
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Err(Over),
             }
         }
-        Ok(())
+        Ok(false)
+    }
+
+    fn pictures(&mut self, db: &Db, shown: &[&String]) -> Result<bool, Over> {
+        if !self.settle(shown)? { return Ok(false); }
+        // Replace held pictures first. Only the relay knows how many bytes the old ones freed.
+        let mut replaced = false;
+        let mut new = Vec::new();
+        for id in shown {
+            if self.have.contains_key(&format!("asset:{id}")) {
+                replaced |= self.asset(db, id)?;
+            } else {
+                new.push(*id);
+            }
+        }
+        if replaced && !new.is_empty() && !self.settle(shown)? { return Ok(false); }
+        for id in new { self.asset(db, id)?; }
+        Ok(true)
     }
 }
-
-/// The revision comes first, which is all a page asks for. The rest says whether the pictures in it are today's.
-fn drawn_tag((revision, pictures): &(i64, String)) -> String { format!("{revision}.{pictures}") }
 
 /// A thumbnail the cloud has, or is due.
 struct Drawn {
@@ -235,12 +255,11 @@ impl State {
         changed |= !seen.designs.is_empty() || !seen.settled;
         seen.designs = current;
         if changed {
-            let shown: HashSet<_> = seen.designs.values().flat_map(|d| &d.assets).collect();
-            out.settle(&shown)?;
-            seen.settled = true;
-            for head in &list.designs {
-                for asset in seen.designs.get(&head.id).into_iter().flat_map(|d| &d.assets) { out.asset(db, asset)?; }
-            }
+            // Keep the most recent designs first when not every picture will fit.
+            let mut unique = HashSet::new();
+            let shown: Vec<_> = list.designs.iter().filter_map(|head| seen.designs.get(&head.id))
+                .flat_map(|d| &d.assets).filter(|id| unique.insert(*id)).collect();
+            seen.settled = out.pictures(db, &shown)?;
         }
         // Designs come first: they are what a page can't do without.
         let mut waiting = false;
@@ -248,7 +267,7 @@ impl State {
             let Some(known) = seen.designs.get(&head.id) else { continue };
             let of = (head.revision, known.pictures.clone());
             let path = format!("/design/{}/thumbnail", head.id);
-            let tag = drawn_tag(&of);
+            let tag = library::drawn_tag(&of);
             match seen.thumbnails.get(&head.id) {
                 Some(drawn) if drawn.of == of => continue,
                 None if out.have.get(&path) == Some(&tag) => {
@@ -261,8 +280,8 @@ impl State {
                 },
             }
             // One that can't be drawn is tried again when the design changes, or when a page asks.
-            if let Ok((drawn, png)) = self.drawn(db, &head.id) {
-                out.part(json!({"copy": path, "tag": drawn_tag(&drawn)}), &png)?;
+            if let Ok(Some(drawn)) = self.drawn(db, &head.id, None) {
+                out.part(json!({"copy": path, "tag": drawn.tag()}), &drawn.png)?;
             }
             seen.thumbnails.insert(head.id.clone(), Drawn { of, at: Instant::now() });
         }
