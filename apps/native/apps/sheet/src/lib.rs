@@ -1069,7 +1069,7 @@ fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn on_modifiers(s: &mut App, mods: rune::Mods, _: &mut Tx) {
     s.zoom_alt = mods.alt;
-    s.with_editor(|e, _| e.free_move(mods.cmd || mods.ctrl));
+    s.with_editor(|e, _| e.drag_modifiers(mods));
 }
 
 fn with_window_input(app: rune::App<App>) -> rune::App<App> {

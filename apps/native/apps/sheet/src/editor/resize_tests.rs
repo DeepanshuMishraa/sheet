@@ -1,6 +1,6 @@
 use super::{Editor, Gesture};
 use crate::App;
-use rune::{Env, Runtime};
+use rune::{Env, Mods, PhysicalInput, Runtime};
 use sheet_icons::Library;
 
 fn point(rt: &Runtime<App>, handle: [i8; 2]) -> [f32; 2] {
@@ -140,12 +140,11 @@ fn resize_edges_snap_to_a_sibling_and_can_be_let_go() {
         };
         assert_eq!(guides, [crate::snapping::Guide { vertical: true, at: 160., from: 40., to: 320. }]);
         // Cmd/Ctrl lets the edge go without another pointer move.
-        assert!(ed.preview_resize_with([-136., 0.], false, true));
+        ed.drag_modifiers(Mods::CMD);
         assert_eq!(selected(ed), [164., 260., 256., 60.]);
         assert!(!ed.snap_guides_showing());
         // Shift changes nothing on a side handle, so the edge catches again.
-        ed.preview_resize([-136., 0.], false);
-        ed.preview_resize([-136., 0.], true);
+        ed.drag_modifiers(Mods::SHIFT);
         assert_eq!(selected(ed), [160., 260., 260., 60.]);
         assert!(ed.snap_guides_showing());
         ed.end_resize(db, true);
@@ -164,6 +163,93 @@ fn resize_edges_snap_to_a_sibling_and_can_be_let_go() {
         ed.end_resize(db, false);
         assert_eq!(selected(ed), [160., 260., 260., 60.]);
     });
+}
+
+#[test]
+fn resize_guides_follow_the_edges_layout_can_draw() {
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| {
+        ed.add_rect(db, [90., 90., 40., 40.]);
+        ed.add_rect(db, [0., 0., 100., 100.]);
+        for axis in ["width", "height"] {
+            ed.set_style(db, &format!("min-{axis}"), Some("100px".into()));
+            ed.set_style(db, &format!("max-{axis}"), Some("120px".into()));
+        }
+        ed.begin_resize([1, 1]);
+        // The target's edges at 90 and 130 are out of bounds. Its centre at 110 is reachable.
+        for (delta, size, vertical) in [
+            ([-8., 28.], [100., 120.], None),
+            ([28., -8.], [120., 100.], None),
+            ([-8., 8.], [100., 110.], Some(false)),
+            ([8., 28.], [110., 120.], Some(true)),
+        ] {
+            ed.preview_resize(delta, false);
+            assert!(!ed.preview_resize(delta, false), "reusing the preview leaves guides unchanged");
+            assert_eq!(selected(ed)[2..], size);
+            let Gesture::Resizing { snap, .. } = &ed.gesture else { panic!("resizing") };
+            assert_eq!(snap.guides.len(), usize::from(vertical.is_some()), "{delta:?}");
+            if let Some(vertical) = vertical {
+                assert_eq!((snap.guides[0].vertical, snap.guides[0].at), (vertical, 110.));
+            }
+        }
+        ed.end_resize(db, true);
+    });
+}
+
+fn resize_runtime() -> Runtime<App> {
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| {
+        ed.add_rect(db, [204., 240., 60., 80.]);
+        ed.add_rect(db, [100., 100., 100., 50.]);
+        ed.fitted = true;
+        ed.set_camera([60., 60.], 1.);
+    });
+    let mut rt = Runtime::new(app, crate::view, (1440., 900.), Env::default());
+    rt.hooks.on_mods = Some(crate::on_modifiers);
+    rt.frame(0.);
+    rt.frame(0.001);
+    rt
+}
+
+#[test]
+fn modifiers_before_the_first_resize_move_do_not_save_a_snap() {
+    let mut rt = resize_runtime();
+    let revision = rt.state.editor().expect("editor").revision();
+    let [x, y] = point(&rt, [1, 0]);
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    for mods in [Mods::CTRL, Mods::NONE] {
+        rt.physical_input(PhysicalInput::Modifiers(mods));
+        rt.frame(0.016);
+        assert!(rt.find("snap-guide/0").is_none());
+    }
+    rt.pointer_up(x, y);
+    rt.frame(0.016);
+    let ed = rt.state.editor().expect("editor");
+    assert_eq!(ed.revision(), revision);
+    assert_eq!(selected(ed), [100., 100., 100., 50.]);
+}
+
+#[test]
+fn shift_toggles_a_corner_between_snapping_and_ratio_lock_with_the_pointer_still() {
+    let mut rt = resize_runtime();
+    let [x, y] = point(&rt, [1, 1]);
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x + 8., y + 15.);
+    rt.frame(0.016);
+    assert!(rt.find("snap-guide/0").is_some());
+    for (mods, width) in [(Mods::SHIFT, 130.), (Mods::NONE, 104.)] {
+        rt.physical_input(PhysicalInput::Modifiers(mods));
+        rt.frame(0.016);
+        assert_eq!(rt.find("snap-guide/0").is_some(), !mods.shift);
+        assert_eq!(selected(rt.state.editor().expect("editor")), [100., 100., width, 65.]);
+    }
+    rt.pointer_up(x + 8., y + 15.);
+    rt.frame(0.016);
+    assert_eq!(selected(rt.state.editor().expect("editor")), [100., 100., 104., 65.]);
 }
 
 #[test]

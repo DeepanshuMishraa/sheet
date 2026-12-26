@@ -61,15 +61,13 @@ impl Snapping {
         out
     }
 
-    /// The resize delta to use when dragging `handle` so its moving edges catch the nearest
-    /// edges and centres of the targets. Only the dragged edges snap; the opposite edges stay
-    /// put. Guides are rebuilt for the axes that caught.
-    pub fn apply_resize(&mut self, handle: [i8; 2], delta: [f32; 2], reach: f32) -> [f32; 2] {
+    /// The adjusted resize delta and the target line each dragged edge caught, if any.
+    pub fn apply_resize(&self, handle: [i8; 2], delta: [f32; 2], reach: f32) -> ([f32; 2], [Option<f32>; 2]) {
         let start = self.rect;
         // One screen point, in page points: the most a guide may miss by without showing it.
         let slack = (reach / REACH).min(OFF);
         let mut out = delta;
-        let mut caught = [false; 2];
+        let mut caught = [None; 2];
         for axis in [0, 1] {
             let h = handle[axis];
             if h == 0 { continue; }
@@ -81,52 +79,40 @@ impl Snapping {
                     let to_line = line - moving;
                     if to_line.abs() > reach { continue; }
                     let candidate = line - at_rest;
-                    let size = resized_side(start[2 + axis], h, candidate);
+                    let size = (start[2 + axis] + f32::from(h) * candidate).max(MIN_SIZE).round();
                     let final_edge = if h > 0 { start[axis] + size } else { start[axis] + start[2 + axis] - size };
                     if (final_edge - line).abs() > slack { continue; }
                     if best.is_none_or(|(distance, _)| to_line.abs() < distance) {
-                        best = Some((to_line.abs(), candidate));
+                        best = Some((to_line.abs(), line));
                     }
                 }
             }
-            if let Some((_, candidate)) = best {
-                out[axis] = candidate;
-                caught[axis] = true;
+            if let Some((_, line)) = best {
+                out[axis] = line - at_rest;
+                caught[axis] = Some(line);
             }
         }
+        (out, caught)
+    }
+
+    /// CSS can constrain either dimension. Check the dragged edges and span the guides
+    /// using the actual border box from the live layout.
+    pub fn guide_resize(&mut self, handle: [i8; 2], caught: [Option<f32>; 2], rect: Option<Rect>, reach: f32) {
         self.guides.clear();
-        if caught[0] || caught[1] {
-            let rect = resize_rect(start, handle, out);
-            for axis in [0, 1] {
-                if !caught[axis] { continue; }
-                let edge = if handle[axis] > 0 { rect[axis] + rect[2 + axis] } else { rect[axis] };
+        let Some(rect) = rect else { return };
+        let slack = (reach / REACH).min(OFF);
+        for axis in [0, 1] {
+            let Some(line) = caught[axis] else { continue };
+            let edge = if handle[axis] > 0 { rect[axis] + rect[2 + axis] } else { rect[axis] };
+            if (edge - line).abs() <= slack {
                 resize_guides(rect, &self.targets, axis, edge, slack, &mut self.guides);
             }
         }
-        out
     }
 
     pub fn release(&mut self) {
         self.guides.clear();
     }
-}
-
-/// The size of one axis after a resize, rounded and clamped the way layout draws it.
-fn resized_side(size: f32, handle: i8, delta: f32) -> f32 {
-    (size + f32::from(handle) * delta).max(MIN_SIZE).round()
-}
-
-/// The box a resize would show for `delta`, in page points.
-fn resize_rect(start: Rect, handle: [i8; 2], delta: [f32; 2]) -> Rect {
-    let mut rect = start;
-    for axis in [0, 1] {
-        let h = handle[axis];
-        if h == 0 { continue; }
-        let size = resized_side(start[2 + axis], h, delta[axis]);
-        rect[2 + axis] = size;
-        if h < 0 { rect[axis] = start[axis] + start[2 + axis] - size; }
-    }
-    rect
 }
 
 /// One guide for each target line the dragged edge of `rect` now shares, joining their boxes.
@@ -217,17 +203,13 @@ impl Editor {
         guided
     }
 
-    /// ⌘ or Ctrl went down or came up while the pointer was still.
-    pub fn free_move(&mut self, free: bool) {
-        let (travel, resize) = match &self.gesture {
-            Gesture::Moving { snap, .. } => (Some(snap.travel), None),
-            Gesture::Resizing { last, keep_ratio, .. } => (None, Some((*last, *keep_ratio))),
-            _ => return,
-        };
-        if let Some(travel) = travel {
-            self.steer_move(travel, free);
-        } else if let Some((last, keep_ratio)) = resize {
-            self.preview_resize_with(last, keep_ratio, free);
+    /// Reapply the modifiers at the last pointer move, if the drag is underway.
+    pub fn drag_modifiers(&mut self, mods: rune::Mods) {
+        let free = mods.cmd || mods.ctrl;
+        match &self.gesture {
+            Gesture::Moving { snap, .. } => { self.steer_move(snap.travel, free); }
+            Gesture::Resizing { last: Some(delta), .. } => { self.preview_resize_with(*delta, mods.shift, free); }
+            _ => {}
         }
     }
 
