@@ -1153,7 +1153,7 @@ fn nothing_newer_than_svg_1_1_gets_out() {
         (format!("<path {line} vector-effect='none' paint-order='normal'/>"), true, None),
         (format!("<path {line} vector-effect='fixed-position'/>"), false, Some("vector-effect")),
         (format!("<g transform='skewX(20)'><path {line} vector-effect='non-scaling-stroke'/></g>"), false, Some("vector-effect")),
-        (format!("<g transform='skewX(20)'><path {line} style='vector-effect:non-scaling-stroke'/></g>"), true, Some("vector-effect")),
+        (format!("<g transform='skewX(20)'><path {line} style='vector-effect:non-scaling-stroke'/></g>"), false, Some("vector-effect")),
         ("<g transform='scale(1 2)'><path d='M9 9a9 5 30 0 1 9 9' stroke='red' vector-effect='non-scaling-stroke'/></g>".into(), false, Some("vector-effect")),
         ("<linearGradient id='g'><stop stop-color='red'/></linearGradient><g transform='scale(1 2)'><path d='M9 9h9' stroke='url(#g)' vector-effect='non-scaling-stroke'/></g>".into(), false, Some("vector-effect")),
         (format!("<path {line} paint-order='stroke'/>"), true, None),

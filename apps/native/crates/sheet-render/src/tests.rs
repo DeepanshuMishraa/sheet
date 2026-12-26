@@ -949,6 +949,339 @@ fn dash_lists_parse_by_the_svg_grammar() {
     }
 }
 
+/// A line with dashes far outside the picture. One in an SVG has all of it drawn as paths, also what
+/// would otherwise be a picture.
+const AS_PATHS: &str = "<path d='M-90 -90h9' stroke='#000' stroke-dasharray='1'/>";
+
+/// The pixels an SVG with this view and `body` draws on white, one to a point, and as paths or as a
+/// picture, whichever the test is about.
+fn svg_pixels([w, h]: [u32; 2], view: &str, body: &str, paths: bool) -> Option<image::RgbaImage> {
+    let base = Document::empty("svg", "SVG", 0.);
+    let html = format!("<div style='position:absolute;width:{w}px;height:{h}px;background:#fff;overflow:hidden'>\
+        <svg width='{w}' height='{h}' {view} style='display:block'>{body}</svg></div>");
+    let plan = base.import_html(&html, sheet_model::html::Target::Append { parent: None }).expect("markup");
+    let doc = base.apply(&sheet_model::Transaction::new("SVG", plan.operations)).expect("insert").document;
+    let (styled, layout) = lay_out(&doc, &None, no_images());
+    let at = layout.boxes.iter().find(|b| b.content == sheet_layout::Content::Svg).expect("SVG");
+    assert_eq!(!crate::paint::picture::is_rich(&styled, at), paths, "another painter draws {body}");
+    Some(decode(&capture_or_skip(doc, &opts(Some(&plan.roots[0]), 1.0))?))
+}
+
+const WHITE: [u8; 3] = [255; 3];
+const BLUE: [u8; 3] = [0, 0, 255];
+
+#[track_caller]
+fn assert_pixels(page: &image::RgbaImage, wanted: &[(u32, u32, [u8; 3], &str)]) {
+    let wrong: Vec<String> = wanted.iter().filter(|(x, y, want, _)| !near(page.get_pixel(*x, *y), *want))
+        .map(|(x, y, want, what)| format!("{what}: {:?} and not {want:?} at {x}, {y}", &page.get_pixel(*x, *y).0[..3])).collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Compares a page with one worked out by hand: `past(x, y)` is how many pixels the middle of a pixel
+/// is past the edge of the ink, negative inside of it. The edge itself may be soft.
+#[track_caller]
+fn assert_inked(page: &image::RgbaImage, ink: [u8; 3], case: &str, past: impl Fn(f32, f32) -> f32) {
+    let wrong: Vec<_> = page.enumerate_pixels().filter_map(|(x, y, p)| {
+        let past = past(x as f32 + 0.5, y as f32 + 0.5);
+        let want = if past < 0.0 { ink } else { WHITE };
+        (past.abs() > 1.0 && !near(p, want)).then(|| format!("{:?} and not {want:?} at {x}, {y}, {past} past the edge", &p.0[..3]))
+    }).collect();
+    assert!(wrong.is_empty(), "{case}: {} pixels are wrong, the first {}", wrong.len(), wrong[0]);
+}
+
+#[test]
+fn svg_stops_joins_and_steady_lines_follow_css() {
+    let stops = "<defs><linearGradient id='own'><stop style='stop-color:#f00;stop-opacity:.5'/></linearGradient>\
+        <linearGradient id='rule'><stop class='cool'/></linearGradient>\
+        <linearGradient id='both'><stop stop-color='#0f0' style='stop-color:#f0f'/></linearGradient></defs>\
+        <rect width='20' height='20' fill='url(#own)'/><rect x='20' width='20' height='20' fill='url(#rule)'/><rect x='40' width='20' height='20' fill='url(#both)'/>";
+    let css = "<style>.cool{stop-color:var(--cool,#00f)}.bevel{stroke-linejoin:bevel}.steady{vector-effect:non-scaling-stroke}</style>";
+    let Some(page) = svg_pixels([60, 20], "", &format!("{css}{stops}"), false) else { return };
+    assert_pixels(&page, &[(10, 10, [255, 128, 128], "a style with an opacity"), (30, 10, BLUE, "a rule with a variable"), (50, 10, [255, 0, 255], "a style over an attribute")]);
+
+    // A corner at 20, 20 with its line 20 wide, and a line 10 wide in a view 10 times as small.
+    for (steady, bevel) in [("vector-effect='non-scaling-stroke'", "stroke-linejoin='bevel'"), ("style='vector-effect:non-scaling-stroke'", "style='stroke-linejoin:bevel'"), ("class='steady'", "class='bevel'")] {
+        let body = format!("{css}<g {bevel}><path d='M2 9V2H9' fill='none' stroke='#00f' stroke-width='2'/></g><path d='M12 5H18' stroke='#00f' stroke-width='10' {steady}/>");
+        let Some(page) = svg_pixels([200, 100], "viewBox='0 0 20 10'", &body, true) else { return };
+        assert_pixels(&page, &[(11, 11, WHITE, bevel), (22, 22, BLUE, bevel), (150, 43, WHITE, steady), (150, 47, BLUE, steady), (150, 53, BLUE, steady), (150, 57, WHITE, steady)]);
+        // As a picture, by what the same styles come to.
+        let Some(page) = svg_pixels([200, 100], "viewBox='0 0 20 10'", &format!("<g transform='scale(1 .5)'>{}</g>", body.replace("M12 5H18", "M12 10H18")), false) else { return };
+        assert_pixels(&page, &[(150, 43, WHITE, steady), (150, 47, BLUE, steady), (150, 53, BLUE, steady), (150, 57, WHITE, steady)]);
+    }
+}
+
+#[test]
+fn svg_numbers_split_at_signs_and_points() {
+    let square = |place: &str, color: &str| format!("<rect width='10' height='10' fill='{color}' transform='{place}'/>");
+    let body = square("translate(50-0)", "#f00") + &square("translate(20.5.5)", "#00f") + &square("matrix(1 0 0 1-5-5)", "#0a0") + &square("translate(1e1+30)", "#a0a")
+        // What isn't a list of numbers does nothing.
+        + &square("translate(45px 0)", "#0aa")
+        + "<polygon points='-5-5-5 10 10 10 10-5' fill='#880' transform='translate(80 80)'/><polyline points='.5.5.5 20.5 20.5 20.5' fill='#00f' transform='translate(0 60)'/>\
+           <path d='M50.5.5l9 0 0 9-9 0z' fill='#f0f' transform='translate(0 60)'/>";
+    let Some(page) = svg_pixels([100, 100], "", &body, true) else { return };
+    assert_pixels(&page, &[
+        (55, 5, [255, 0, 0], "translate(50-0)"), (25, 5, BLUE, "translate(20.5.5)"), (2, 2, [0, 170, 170], "translate(45px 0)"), (15, 35, [170, 0, 170], "translate(1e1+30)"),
+        (77, 77, [136, 136, 0], "a polygon"), (88, 88, [136, 136, 0], "a polygon"), (73, 77, WHITE, "a polygon"), (3, 78, BLUE, "a polyline"), (17, 64, WHITE, "a polyline"),
+        (55, 65, [255, 0, 255], "a path"), (48, 65, WHITE, "a path"),
+    ]);
+    let Some(page) = svg_pixels([20, 20], "", &square("matrix(1 0 0 1-5-5)", "#0a0"), true) else { return };
+    assert_pixels(&page, &[(2, 2, [0, 170, 0], "matrix(1 0 0 1-5-5)"), (7, 2, WHITE, "matrix(1 0 0 1-5-5)")]);
+}
+
+/// Both painters draw the same, and each transform picks the one it should.
+#[test]
+fn svg_transforms_are_the_same_as_paths_and_as_a_picture() {
+    for (transform, picture, m) in [
+        ("skewX(45)", true, [1.0, 0.0, 1.0, 1.0, 0.0, 0.0]),
+        ("skewY(45)", true, [1.0, 1.0, 0.0, 1.0, 0.0, 0.0]),
+        ("translate(50-0) skewX(-45)", true, [1.0, 0.0, -1.0, 1.0, 50.0, 0.0]),
+        ("skewX(45)skewY(-45)", true, [0.0, -1.0, 1.0, 1.0, 0.0, 0.0]),
+        ("scale(2-1)translate(0-50)", true, [2.0, 0.0, 0.0, -1.0, 0.0, 50.0]),
+        ("matrix(.5 0 0-1 10 60)", true, [0.5, 0.0, 0.0, -1.0, 10.0, 60.0]),
+        ("matrix(1 0 0 1-5-5)", false, [1.0, 0.0, 0.0, 1.0, -5.0, -5.0]),
+        ("translate(80)scale(-1 1)", false, [-1.0, 0.0, 0.0, 1.0, 80.0, 0.0]),
+        ("skewX(0)", false, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+        ("skewX(20) skewX(-20)", false, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+    ] {
+        let [a, b, c, d, e, f] = m;
+        let det: f32 = a * d - b * c;
+        let shape = format!("<rect x='10' y='15' width='30' height='20' fill='#00f' transform='{transform}'/>");
+        for (body, paths) in [(shape.clone(), !picture), (AS_PATHS.to_owned() + &shape, true)] {
+            let Some(page) = svg_pixels([100, 100], "", &body, paths) else { return };
+            assert_inked(&page, BLUE, transform, |x, y| {
+                let (x, y) = (x - e, y - f);
+                let (u, v) = ((d * x - c * y) / det, (a * y - b * x) / det);
+                // How far past each pair of sides, in pixels.
+                (((u - 25.0).abs() - 15.0) * det.abs() / c.hypot(d)).max(((v - 25.0).abs() - 10.0) * det.abs() / a.hypot(b))
+            });
+        }
+    }
+}
+
+/// Arcs stay on the ellipse they are from, seen through any transform.
+#[test]
+fn svg_arcs_keep_their_ellipse_through_any_transform() {
+    let (rx, ry, tilt) = (36.0f32, 12.0f32, 30.0f32);
+    let (sin, cos) = tilt.to_radians().sin_cos();
+    let at = |t: f32| [50.0 + rx * t.cos() * cos - ry * t.sin() * sin, 50.0 + rx * t.cos() * sin + ry * t.sin() * cos];
+    let ([x0, y0], [x1, y1]) = (at(0.4), at(2.4));
+    let arcs = format!("<path d='M{x0} {y0}A{rx} {ry} {tilt} 0 1 {x1} {y1}A{rx} {ry} {tilt} 1 1 {x0} {y0}Z' fill='#00f'/>");
+    for (transform, [a, b, c, d, e, f]) in [
+        ("rotate(90 50 50)", [0.0, 1.0, -1.0, 0.0, 100.0, 0.0]),
+        ("translate(100 0) scale(-1 1)", [-1.0, 0.0, 0.0, 1.0, 100.0, 0.0]),
+        ("scale(1-1)translate(0-100)", [1.0, 0.0, 0.0, -1.0, 0.0, 100.0]),
+        ("translate(-15 20) scale(1.3 .6)", [1.3, 0.0, 0.0, 0.6, -15.0, 20.0]),
+        ("translate(-50) skewX(45)", [1.0, 0.0, 1.0, 1.0, -50.0, 0.0]),
+        ("matrix(-.8 .3 .4 .9 65 -10)", [-0.8, 0.3, 0.4, 0.9, 65.0, -10.0]),
+    ] {
+        let det: f32 = a * d - b * c;
+        let Some(page) = svg_pixels([100, 100], "", &format!("{AS_PATHS}<g transform='{transform}'>{arcs}</g>"), true) else { return };
+        assert_inked(&page, BLUE, transform, |x, y| {
+            let (x, y) = (x - e, y - f);
+            let (u, v) = ((d * x - c * y) / det - 50.0, (a * y - b * x) / det - 50.0);
+            // On the ellipse this is 1, and how fast it grows there makes pixels of it.
+            let (p, q) = ((u * cos + v * sin) / rx, (v * cos - u * sin) / ry);
+            let (du, dv) = (p * cos / rx - q * sin / ry, p * sin / rx + q * cos / ry);
+            let r = p.hypot(q).max(1e-6);
+            (r - 1.0) * r / ((d * du - b * dv) / det).hypot((a * dv - c * du) / det).max(1e-6)
+        });
+    }
+}
+
+/// Curves are cut into lines for the size they are drawn at, and thick ones have no gaps between those
+/// and no spike where they close.
+#[test]
+fn svg_curves_stay_smooth_in_a_small_view() {
+    let from_center = |x: f32, y: f32| (x - 100.0).hypot(y - 100.0);
+    let Some(page) = svg_pixels([200, 200], "viewBox='0 0 2 2'", "<circle cx='1' cy='1' r='.9' fill='#00f'/>", true) else { return };
+    assert_inked(&page, BLUE, "a disc", |x, y| from_center(x, y) - 90.0);
+    // As a picture too, which a view that goes past its box always is.
+    let flat = "<linearGradient id='flat'><stop stop-color='#00f'/></linearGradient>";
+    for (view, body) in [
+        ("viewBox='0 0 2 2'", format!("{flat}<circle cx='1' cy='1' r='.9' fill='url(#flat)'/>")),
+        ("viewBox='0 0 2 2'", format!("{flat}<ellipse cx='1' cy='1' rx='.9' ry='.9' fill='url(#flat)'/>")),
+        ("viewBox='0 0 4 2' preserveAspectRatio='xMinYMin slice'", "<circle cx='1' cy='1' r='.9' fill='#00f'/>".to_owned()),
+    ] {
+        let Some(page) = svg_pixels([200, 200], view, &body, false) else { return };
+        assert_inked(&page, BLUE, &body, |x, y| from_center(x, y) - 90.0);
+    }
+    for (view, r) in [(2.0f32, 0.63f32), (20.0, 6.3), (24.0, 7.1), (200.0, 63.7), (2000.0, 611.0)] {
+        for cap in ["butt", "round"] {
+            let k = 200.0 / view;
+            let ring = format!("<circle cx='{0}' cy='{0}' r='{r}' fill='none' stroke='#00f' stroke-width='{1}' stroke-linecap='{cap}'/>", view / 2.0, 40.0 / k);
+            let Some(page) = svg_pixels([200, 200], &format!("viewBox='0 0 {view} {view}'"), &ring, true) else { return };
+            assert_inked(&page, BLUE, &format!("a ring in a view of {view}"), |x, y| (from_center(x, y) - r * k).abs() - 20.0);
+        }
+    }
+}
+
+/// A line goes through everything its shape does, and gets as thick in each direction as that makes it.
+#[test]
+fn svg_lines_scale_with_their_view_and_transforms() {
+    let square = |attributes: &str| format!("<rect x='5' y='10' width='15' height='20' fill='none' stroke='#00f' stroke-width='2' {attributes}/>");
+    let dashed = "<path d='M0 38H100' stroke='#f00' stroke-width='2' stroke-dasharray='10'/>";
+    // Every one is drawn from 20 to 80 and from 10 to 30.
+    for (view, body, across, down) in [
+        // The dashed line next to it has this drawn as paths.
+        ("viewBox='0 0 100 40'", dashed.to_owned() + &square("transform='scale(4 1)'"), 4.0, 1.0),
+        ("viewBox='0 0 100 40'", format!("{dashed}<g transform='matrix(-4 0 0 1 100 0)'>{}</g>", square("")), 4.0, 1.0),
+        ("viewBox='0 0 100 40'", format!("{dashed}<g transform='scale(4 1)'>{}</g>", square("vector-effect='non-scaling-stroke'")), 1.0, 1.0),
+        ("viewBox='0 0 100 40'", format!("{dashed}<g transform='scale(4 1)'>{}</g>", square("style='vector-effect:non-scaling-stroke'")), 1.0, 1.0),
+        ("viewBox='0 0 25 40' preserveAspectRatio='none'", square(""), 4.0, 1.0),
+        ("viewBox='0 0 25 40' preserveAspectRatio='none'", square("vector-effect='non-scaling-stroke'"), 1.0, 1.0),
+        ("viewBox='0 0 25 40' preserveAspectRatio='none'", square("style='vector-effect:non-scaling-stroke'"), 1.0, 1.0),
+        // Without dashes to measure a scaled shape is a picture, which has to look the same.
+        ("viewBox='0 0 100 40'", square("transform='scale(4 1)'"), 4.0, 1.0),
+    ] {
+        let paths = body.contains("dash") || view.contains("none");
+        let Some(page) = svg_pixels([100, 40], view, &body, paths) else { return };
+        for (x, y, p) in page.enumerate_pixels().filter(|(_, y, _)| *y < 35) {
+            let [past_x, past_y] = [((x as f32 - 49.5).abs() - 30.0), ((y as f32 - 19.5).abs() - 10.0)];
+            let inside = |by: f32| past_x < by * across && past_y < by * down;
+            let want = if inside(1.0) && !inside(-1.0) { BLUE } else { WHITE };
+            assert!(near(p, want), "{view} {body}: {p:?} and not {want:?} at {x}, {y}");
+        }
+        assert!(!body.contains("dash") || near(page.get_pixel(5, 37), [255, 0, 0]) && near(page.get_pixel(15, 37), WHITE), "{body}: the dashes stay");
+    }
+    // A view that keeps its shape scales lines alike, and sits where it says.
+    for (size, place, [left, top]) in [
+        ([200, 100], "", [50.0, 0.0]), ([100, 200], "", [0.0, 50.0]),
+        ([200, 100], "preserveAspectRatio='xMaxYMin meet'", [100.0, 0.0]), ([100, 200], "preserveAspectRatio='xMaxYMin meet'", [0.0, 0.0]),
+    ] {
+        let Some(page) = svg_pixels(size, &format!("viewBox='0 0 10 10' {place}"), "<path d='M0 5H10' stroke='#00f' stroke-width='2'/>", true) else { return };
+        assert_inked(&page, BLUE, &format!("{size:?} {place}"), |x, y| ((x - left - 50.0).abs() - 50.0).max((y - top - 50.0).abs() - 10.0));
+    }
+}
+
+/// Through any transform the line of a circle is what lies between two circles, seen through that
+/// transform, in one even layer.
+#[test]
+fn svg_lines_keep_their_outline_through_skews() {
+    for [a, b, c, d] in [[4.0f32, 0.0, 0.0, 1.0], [1.0, 0.0, 1.2, 1.0], [-2.0, 0.5, 0.3, 1.5], [0.6, 2.4, -1.4, 0.2], [12.0, 0.0, 0.0, 0.4]] {
+        for (ink, opacity) in [(BLUE, 1.0), ([128, 128, 255], 0.5)] {
+            let ring = format!("{AS_PATHS}<circle r='7' fill='none' stroke='#00f' stroke-opacity='{opacity}' stroke-width='4' transform='matrix({a} {b} {c} {d} 100 100)'/>");
+            let Some(page) = svg_pixels([200, 200], "", &ring, true) else { return };
+            let det = a * d - b * c;
+            assert_inked(&page, ink, &format!("{a} {b} {c} {d}"), |x, y| {
+                let (x, y) = (x - 100.0, y - 100.0);
+                let (u, v) = ((d * x - c * y) / det, (a * y - b * x) / det);
+                let r = u.hypot(v);
+                // From units to pixels by how fast the distance grows there.
+                let slope = ((d * u - b * v) / det).hypot((a * v - c * u) / det) / r.max(1e-6);
+                ((r - 7.0).abs() - 2.0) / slope
+            });
+        }
+    }
+}
+
+#[test]
+fn svg_lines_join_as_they_say() {
+    let corner = |around: &str, own: &str| {
+        svg_pixels([100, 100], "viewBox='0 0 10 10'", &format!("<g {around}><path d='M2 9V2H9' fill='none' stroke='#00f' stroke-width='2' {own}/></g>"), true)
+    };
+    // The tip of the corner, and halfway from there to where a cut goes.
+    for (around, own, tip, half) in [
+        ("", "", true, true), ("", "stroke-linejoin='round'", false, true), ("", "stroke-linejoin='bevel'", false, false), ("stroke-linejoin='round'", "", false, true),
+        ("style='stroke-linejoin:bevel'", "", false, false), ("stroke-linejoin='bevel'", "stroke-linejoin='miter'", true, true), ("stroke-linejoin='bevel'", "stroke-linejoin='inherit'", false, false),
+        ("stroke-linejoin='bevel'", "stroke-linecap='round'", false, false), ("stroke-miterlimit='1'", "", false, false), ("stroke-miterlimit='1'", "stroke-miterlimit='2'", true, true),
+    ] {
+        let Some(page) = corner(around, own) else { return };
+        let case = format!("{around} {own}");
+        let ink = |drawn: bool| if drawn { BLUE } else { WHITE };
+        assert_pixels(&page, &[(11, 11, ink(tip), &case), (14, 14, ink(half), &case), (17, 17, BLUE, &case), (31, 31, WHITE, &case)]);
+    }
+    // Through a scale of its own a corner is joined as it is before that.
+    for (join, tip) in [("miter", BLUE), ("bevel", WHITE)] {
+        let body = format!("{AS_PATHS}<path d='M2 9V2H9' fill='none' stroke='#00f' stroke-width='2' stroke-linejoin='{join}' transform='scale(20 10)'/>");
+        let Some(page) = svg_pixels([200, 100], "", &body, true) else { return };
+        assert_pixels(&page, &[(22, 11, tip, join), (36, 18, BLUE, join)]);
+    }
+}
+
+/// A line with many corners is joined at each of them, whatever pieces it is drawn in, and ends as it says.
+#[test]
+fn svg_lines_with_many_corners_are_joined_at_all_of_them() {
+    // 12 to the right, 20 down, 12 to the right, 20 up, and so on.
+    let points: Vec<[f32; 2]> = (0..600usize).map(|i| [10.0 + 12.0 * i.div_ceil(2) as f32, if i / 2 % 2 == 0 { 20.0 } else { 40.0 }]).collect();
+    let line: String = points.iter().map(|[x, y]| format!("{x},{y} ")).collect();
+    for (join, cap) in [("miter", "butt"), ("miter", "round"), ("bevel", "round"), ("round", "round"), ("round", "butt")] {
+        for squeeze in [1.0f32, 0.75] {
+            let body = format!("{AS_PATHS}<polyline points='{line}' fill='none' stroke='#00f' stroke-width='6' stroke-linejoin='{join}' stroke-linecap='{cap}' transform='scale(1 {squeeze})'/>");
+            let Some(page) = svg_pixels([3630, 60], "", &body, true) else { return };
+            assert_inked(&page, BLUE, &format!("{join} {cap} {squeeze}"), |x, y| {
+                let edge = |[ax, ay]: [f32; 2], [bx, by]: [f32; 2]| {
+                    let (dx, dy) = ((ax.min(bx) - x).max(x - ax.max(bx)), (ay.min(by) - y / squeeze).max(y / squeeze - ay.max(by)));
+                    if ay == by { dx.max(dy - 3.0) } else { dy.max(dx - 3.0) }
+                };
+                let corner = |i: usize, [px, py]: [f32; 2]| {
+                    let (dx, dy) = ((x - px).abs(), (y / squeeze - py).abs());
+                    match if i == 0 || i == points.len() - 1 { cap } else { join } {
+                        "miter" => dx.max(dy) - 3.0,
+                        "bevel" => (dx + dy - 3.0) / 2.0f32.sqrt(),
+                        "round" => dx.hypot(dy) - 3.0,
+                        _ => f32::MAX,
+                    }
+                };
+                // Only what is around the pixel can be the closest.
+                let from = (((x - 10.0) / 6.0) as usize).saturating_sub(6).min(points.len() - 14);
+                let edges = points[from..from + 14].windows(2).map(|ends| edge(ends[0], ends[1]));
+                edges.chain((from..from + 14).map(|i| corner(i, points[i]))).fold(f32::MAX, f32::min) * squeeze
+            });
+        }
+    }
+    // One thinner than a pixel is as faint all along, also where its pieces meet.
+    let level: String = (0..600).map(|i| format!("{},10.5 ", i * 5)).collect();
+    let Some(page) = svg_pixels([3000, 20], "", &format!("<polyline points='{level}' fill='none' stroke='#000' stroke-width='.5'/>"), true) else { return };
+    let tones: Vec<u8> = (2..2990).map(|x| page.get_pixel(x, 10).0[0]).collect();
+    let (dark, light) = (tones.iter().min().copied().unwrap_or(0), tones.iter().max().copied().unwrap_or(255));
+    assert!((90..=165).contains(&dark) && (90..=165).contains(&light), "from {dark} to {light}");
+}
+
+/// Thousands of samples in a line that crosses itself all the time are drawn right away.
+#[test]
+fn svg_lines_with_thousands_of_corners_are_drawn_right_away() {
+    let points: String = (0..40_000).map(|i| format!("{},{} ", i as f32 / 100.0, 20 + i * 7919 % 61)).collect();
+    for (view, more) in [("viewBox='0 0 400 100'", ""), ("viewBox='0 0 400 50' preserveAspectRatio='none'", ""), ("viewBox='0 0 400 50' preserveAspectRatio='none'", "vector-effect='non-scaling-stroke'")] {
+        let start = std::time::Instant::now();
+        let Some(page) = svg_pixels([400, 100], view, &format!("<polyline points='{points}' fill='none' stroke='#00f' {more}/>"), true) else { return };
+        let took = start.elapsed();
+        assert!(near(page.get_pixel(200, 50), BLUE), "{view} {more}");
+        assert!(took < std::time::Duration::from_secs(5), "{view} {more} took {took:?}");
+    }
+}
+
+/// A chart may be millions of units long and drawn a millionth as wide.
+#[test]
+fn svg_lines_of_a_long_axis_are_drawn() {
+    let view = "viewBox='0 0 86400000 100' preserveAspectRatio='none'";
+    for (line, dashed) in [("M0 50H86400000", false), ("M0 50H43200000 86400000", false), ("M0 50H86400000' stroke-dasharray='8640000", true), ("M0 50L86400000 50' vector-effect='non-scaling-stroke", false)] {
+        let Some(page) = svg_pixels([200, 100], view, &format!("<path d='{line}' fill='none' stroke='#00f' stroke-width='10'/>"), true) else { return };
+        assert_inked(&page, BLUE, line, |x, y| {
+            let gap = if dashed { 10.0 - (x.rem_euclid(40.0) - 10.0).abs() } else { 10.0 };
+            ((y - 50.0).abs() - 5.0).max(-gap)
+        });
+    }
+    // Up and down by the hour. Every line is as thick from top to bottom as one that is level.
+    let points: String = (0..=24).map(|hour| format!("{},{} ", hour * 3_600_000, if hour % 2 == 0 { 30 } else { 70 })).collect();
+    let Some(page) = svg_pixels([240, 100], view, &format!("<polyline points='{points}' fill='none' stroke='#00f' stroke-width='10'/>"), true) else { return };
+    for x in 0..240 {
+        let along = (x as f32 + 0.5) / 10.0;
+        let middle = 30.0 + 40.0 * (1.0 - (along.rem_euclid(2.0) - 1.0).abs());
+        for y in 0..100 {
+            let past = (y as f32 + 0.5 - middle).abs() - 5.0;
+            let p = page.get_pixel(x, y);
+            // A line that climbs four pixels in one is soft over that many.
+            assert!(past.abs() < 3.0 || near(p, if past < 0.0 { BLUE } else { WHITE }), "{p:?} at {x}, {y}, {past} past the line");
+        }
+    }
+    // One that goes far past the picture, with corners outside of it, at its own size.
+    for more in ["", "stroke-dasharray='300000'"] {
+        let line = format!("<path d='M-150000 50V60M-150000 50H150000V60H-150000' fill='none' stroke='#00f' stroke-width='4' {more}/>");
+        let Some(page) = svg_pixels([100, 100], "", &line, true) else { return };
+        assert_pixels(&page, &[(50, 50, BLUE, more), (50, 55, WHITE, more)]);
+    }
+}
+
 #[test]
 fn css_matrix_reaches_raster_and_vector_exports() {
     let mut d = doc();

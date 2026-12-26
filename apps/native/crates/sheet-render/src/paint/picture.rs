@@ -81,7 +81,7 @@ fn has_dashes(styled: &StyledTree, i: usize) -> bool {
     node.attributes.get("stroke-dasharray").is_some_and(|v| !svg_dashes(v).is_empty()) || node.children.iter().any(|&child| has_dashes(styled, child))
 }
 
-/// Whether a transform changes how thick a line is, which the path painter doesn't follow.
+/// Whether a transform changes how thick a line is, or how thick it is in some direction.
 fn reshapes_lines(transform: Option<&String>) -> bool {
     let [a, b, c, d, ..] = parse_svg_transform(transform);
     [a.hypot(b) - 1.0, c.hypot(d) - 1.0, a * c + b * d].iter().any(|off| off.abs() > 0.001)
@@ -125,13 +125,15 @@ fn needs_picture(styled: &StyledTree, i: usize, root: bool, dashed: bool) -> boo
     let shifted = root && node.attributes.get("viewBox").is_some_and(|v| {
         v.split(|c: char| c == ',' || c.is_whitespace()).filter(|n| !n.is_empty()).take(2).any(|n| n.parse() != Ok(0.0f32))
     });
+    // Such a view goes past the box, where a picture ends and paths go on.
+    let slice = root && node.attributes.contains_key("viewBox") && node.attributes.get("preserveAspectRatio").is_some_and(|v| v.contains("slice"));
     matches!(tag, "text" | "image" | "use" | "foreignobject")
         // The path painter measures dashes by SVG's own rules, through any transform.
         || !root && !dashed && reshapes_lines(node.attributes.get("transform"))
         || ["clip-path", "mask", "filter", "marker-start", "marker-mid", "marker-end"].into_iter().any(set)
         || server("fill") || server("stroke")
         || node.attributes.get("fill-rule").is_some_and(|v| v.trim() == "evenodd")
-        || shifted
+        || shifted || slice
         || node.children.iter().any(|&child| needs_picture(styled, child, false, dashed))
 }
 
@@ -171,9 +173,23 @@ fn follows(node: &Styled, name: &str) -> Option<bool> {
 
 /// Whether element `i` keeps its line as wide however it is scaled. This isn't inherited, and only
 /// shapes and text have a line.
-fn is_steady(node: &Styled) -> bool {
+pub(super) fn is_steady(node: &Styled) -> bool {
     matches!(node.tag(), Some("path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "text"))
         && node.attributes.get("vector-effect").is_some_and(|v| v.trim() == "non-scaling-stroke")
+}
+
+/// The path data of a circle or an ellipse. Rune draws one with a radius of few units as a square with
+/// round corners, however large a unit is, and an arc as it should.
+fn round_d(node: &Styled) -> Option<String> {
+    let length = |name: &str| node.attributes.get(name).map_or(Some(0.0), |v| svg_length(v));
+    let [rx, ry] = match node.tag()? {
+        "circle" => [length("r")?; 2],
+        "ellipse" => [length("rx")?, length("ry")?],
+        _ => return None,
+    };
+    let (cx, cy) = (length("cx")?, length("cy")?);
+    let (left, right) = (cx - rx, cx + rx);
+    (rx > 0.0 && ry > 0.0).then(|| format!("M{right} {cy}A{rx} {ry} 0 0 1 {left} {cy}A{rx} {ry} 0 0 1 {right} {cy}z"))
 }
 
 impl<'a> Writer<'a> {
@@ -276,6 +292,8 @@ impl<'a> Writer<'a> {
             *own = svg_own(node, name).or(*own);
         }
         let copy = self.copied(node, line);
+        let round = round_d(node);
+        let tag = if round.is_some() { "path" } else { tag };
         let _ = write!(out, "<{tag}");
         let mut set = |name: &str, value: &str| {
             let _ = write!(out, " {name}=\"");
@@ -292,8 +310,9 @@ impl<'a> Writer<'a> {
             let renamed = name == "id" && matches!(role, Role::Copy(_)) || matches!(name, "href" | "xlink:href") && copy.is_some();
             // The box is masked by what CSS says, which goes over the attribute.
             let masked = root && name == "mask" && !mask_layers(s).is_empty();
+            let rounded = round.is_some() && matches!(name, "cx" | "cy" | "r" | "rx" | "ry" | "d");
             // An event handler or a style could only be ignored, or repeat what is resolved here.
-            if sized || typed || renamed || masked || steady.iter().any(|(own, _)| *own == name) || matches!(name, "style" | "class" | "visibility") || inherits[0] && name == "fill" || inherits[1] && name == "stroke" || name.starts_with("on") || name.starts_with("data-") {
+            if sized || typed || renamed || masked || rounded || steady.iter().any(|(own, _)| *own == name) || matches!(name, "style" | "class" | "visibility") || inherits[0] && name == "fill" || inherits[1] && name == "stroke" || name.starts_with("on") || name.starts_with("data-") {
                 continue;
             }
             if value.trim().eq_ignore_ascii_case("currentcolor") {
@@ -309,6 +328,9 @@ impl<'a> Writer<'a> {
         }
         for (name, value) in &steady {
             set(name, value);
+        }
+        if let Some(d) = &round {
+            set("d", d);
         }
         if let Some(copy) = copy {
             set("href", &format!("#{copy}"));
