@@ -215,6 +215,8 @@ fn a_rastered_frame_keeps_its_words_for_screen_readers() {
         ed.frame_cache.connect(Arc::new(|| {}));
         assert!(ed.paste_html(db, "<main style='position:absolute;left:0;top:0;width:360px;height:230px;overflow:hidden;background:#d8e4f8'>\
             <aside style='position:absolute;left:24px;top:35px;width:300px;height:160px;backdrop-filter:blur(16px)'>Glass words</aside></main>"));
+        // Off macOS the layers panel starts open, and its row has the same words.
+        ed.left_open = false;
         ed.select(None);
         ed.fitted = true;
         ed.set_camera([80., 100.], 1.0);
