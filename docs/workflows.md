@@ -30,6 +30,12 @@ Every layer in Sheet is a real web element styled with authored CSS — there is
 - **CSS and Taffy layout:** Full block, flexbox, and grid layout with `calc()`, per-side borders, border radii, shadows, linear/radial/conic gradients (including tiled `background-size`), opacity, clipping, transforms, blur, `@container` queries, and inline rich text with horizontally padded inline boxes (badges/chips). The **CSS** section in the inspector lists every rule styling the selection, including `:hover` styles and `@keyframes`.
 - **View aids:** Toggle **Rulers**, **Pixel Grid**, and **Toggle UI** from the View menu; these are view-only aids and never modify the document.
 
+### Phone mockups
+
+Agents get a mockup and an editable status bar automatically when they create an iPhone or Google Pixel preset. For manual inserts, turn on **Show device frames** in the frame picker. Select the phone frame and open **Design → Status bar** to edit the time, battery level, signal strength, Wi-Fi and icon colour. **Auto** uses the background under the clock and indicators. For photos, choose **Light** or **Dark**.
+
+Let the background reach the screen edges and keep controls inside the dashed safe area. The mockup stays out of artwork exports. See [both devices](./images/phone-mockups.png), the [Pixel controls on a light ticket](./images/phone-status-bar.png) and the [iPhone controls on a dark running dashboard](./images/phone-dark-status.png).
+
 ## Variables, icons, shaders, and assets
 
 - **Design variables and modes:** Author CSS custom properties and switchable variable modes (for example, Light/Dark themes) in the Variables panel or via MCP.
@@ -92,7 +98,8 @@ Select an interactive layer or frame and click **Play** in the titlebar (or pres
 
 - **Scoped to interactive selections:** Play appears when the selected layer or frame has native controls, prototype interactions, interactive CSS states (`:hover`, `:focus`, etc.), or playable animations. Selecting a nested control plays it inside its own screen, with no fallback to an unrelated screen.
 - **Native Play:** Test clicks, pointer hover/press, Tab focus traversal, form input values (preserved across navigation), timed `afterDelay` triggers, combined CSS states, resized `@container` query containers, and frame-to-frame transitions (`instant`, `dissolve`, `slide`, `push`, `back`). Press `Esc` to return to your editing camera and selection.
-- **Browser preview & Compare:** While in Play, open **Browser previews** to launch **Open in browser** or **Compare**. Browser Play runs on a signed loopback URL (`/api/play/:token`) and refreshes automatically whenever Sheet or an agent saves edits. Switch between preview sizes (Phone `402 × 874`, Tablet `820 × 1180`, Desktop `1440 × 900`) and use **Compare** to view a native Sheet capture side-by-side with the browser render at the exact same size.
+- In Play, open **Browser previews** to launch **Open in browser** or **Compare**. Browser Play runs on a signed loopback URL (`/api/play/:token`) and refreshes whenever Sheet or an agent saves edits. **Compare** shows a native Sheet capture and the browser render side by side at the same size.
+- **Phone** uses the frame’s width and the selected phone’s proportions. Long designs scroll vertically. A phone-sized frame without a preset uses iPhone proportions. Larger drawings default to `402 × 874` when you switch to Phone. You can also choose **Frame size**, **Tablet** (`820 × 1180`) or **Desktop** (`1440 × 900`).
 - **UI kit controls:** Comboboxes, selects, menus, popovers, dialogs, tooltips, tabs, accordions, checkboxes, switches, radios and toggles from a UI kit work in both native and browser Play. What a closed control opens is a hidden layer beside it. Their motion comes too: opening and closing animations, transitions, loops, and what the `motion` package animates on load, hover and press. Place the **Closed** example of a dialog to open it from its button. Controls placed with an earlier version of Sheet have to be placed again.
 - **No JavaScript execution:** Imported JSX layers play through Sheet's native interaction records and CSS engine, not a JS runtime.
 

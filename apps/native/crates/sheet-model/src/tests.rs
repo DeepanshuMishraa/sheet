@@ -3118,6 +3118,86 @@ fn moni73_removing_a_refused_attribute_is_allowed_and_deleting_legacy_content_un
 }
 
 #[test]
+fn phone_status_is_shared_only_while_the_layer_has_a_known_device() {
+    use crate::frames::{DEVICE_ATTRIBUTE, FrameSpec, frame_node, status};
+    use crate::guest::Change;
+    let node = frame_node(FrameSpec { name: "Card", parent: None, order: 1., width: 402., height: 874., left: 0., top: 0. });
+    let id = node.id().to_owned();
+    let mut doc = Document::empty("d", "Mobile", 0.).apply(&Transaction::new("Insert", vec![Operation::NodeInsert { node }])).unwrap().document;
+    let mut guest = doc.for_guests();
+    for (device, time) in [(None, "5:01"), (Some("unknown"), "5:02"), (Some("pixel-tablet"), "5:06"), (Some("pixel-11"), "5:03"), (Some("pixel-11"), "99:99"), (Some("iphone-18-pro"), "5:04"), (None, "5:05")] {
+        let attributes = [(DEVICE_ATTRIBUTE.into(), device.map(str::to_owned)), (status::TIME.into(), Some(time.into()))].into();
+        let patch = NodePatch::Element { tag: None, attributes, styles: Default::default() };
+        doc = doc.apply(&Transaction::new("Edit", vec![Operation::NodePatch { id: id.clone(), patch }])).unwrap().document;
+        let next = doc.for_guests();
+        let public = matches!(time, "5:03" | "5:04");
+        assert_eq!(next.element(&id).unwrap().attributes.contains_key(status::TIME), public);
+        if let Some(delta) = Change::between(&guest, &next) {
+            assert_eq!(serde_json::to_string(&delta).unwrap().contains(time), public);
+            delta.apply(&mut guest);
+        }
+        assert_eq!(guest, next);
+    }
+}
+
+#[test]
+fn phone_viewports_fit_the_play_limit_and_stay_stable_on_repeated_resizes() {
+    use crate::frames::{FRAME_PRESET_GROUPS, FrameSpec, frame_node_with_device};
+    use crate::interactions::PreviewDevice;
+    let phones = FRAME_PRESET_GROUPS.iter().find(|group| group.id == "phone").unwrap();
+    for preset in phones.presets {
+        let Node::Element(mut frame) = frame_node_with_device(FrameSpec {
+            name: "Oversized", parent: None, order: 1., width: 8000., height: 9000., left: 0., top: 0.,
+        }, preset.device()) else { panic!("expected an element") };
+        let (w, h) = PreviewDevice::Phone.viewport(Some(&frame));
+        assert_eq!(w.max(h), 4096.);
+        let scale = 4096. / preset.width.max(preset.height);
+        assert!((f64::from(w) - preset.width * scale).abs() <= 0.5, "{}", preset.name);
+        assert!((f64::from(h) - preset.height * scale).abs() <= 0.5, "{}", preset.name);
+        PreviewDevice::Phone.apply(&mut frame);
+        assert_eq!(PreviewDevice::Phone.viewport(Some(&frame)), (w, h), "{}", preset.name);
+    }
+}
+
+#[test]
+fn phone_presets_have_stable_hardware_and_editable_chrome_only_on_the_frame() {
+    use crate::frames::{DeviceFrame, FRAME_PRESET_GROUPS, FrameSpec, IPHONE_18_PRO, PIXEL_11, frame_node_with_device, status};
+    for group in FRAME_PRESET_GROUPS {
+        for preset in group.presets {
+            assert_eq!(preset.device().is_some(), group.id == "phone", "{}", preset.name);
+            if let Some(device) = preset.device() {
+                assert_eq!(DeviceFrame::by_id(device.id), Some(device));
+                assert_eq!(device.android(), preset.name.starts_with("Google Pixel"));
+            }
+        }
+    }
+    for preset in [IPHONE_18_PRO, PIXEL_11] {
+        let device = preset.device().expect("phone");
+        let node = frame_node_with_device(FrameSpec {
+            parent: None, order: 1., name: "Home", width: preset.width, height: preset.height, left: 80., top: 80.,
+        }, Some(device));
+        let id = node.id().to_owned();
+        let doc = Document::empty("d", "Mobile", 0.).apply(&Transaction::new("Insert", vec![Operation::NodeInsert { node }])).unwrap().document;
+        let before = doc.element(&id).unwrap();
+        assert_eq!(device.status_bar(&before.attributes).time, if device.android() { "9:30" } else { "9:41" });
+        let attributes = [(status::TIME, "14:05"), (status::BATTERY, "28"), (status::TONE, "light"), (status::WIFI, "off"), (status::SIGNAL, "2")]
+            .map(|(key, value)| (key.to_owned(), Some(value.to_owned()))).into();
+        let patch = NodePatch::Element { tag: None, attributes, styles: Default::default() };
+        let edited = doc.apply(&Transaction::new("Edit", vec![Operation::NodePatch { id: id.clone(), patch }])).unwrap();
+        let saved = Document::parse(&edited.document.to_json()).unwrap();
+        assert_eq!(saved.nodes.len(), 1);
+        assert_eq!(saved.element(&id).unwrap().styles, before.styles);
+        assert_eq!(saved.to_html(), doc.to_html());
+        assert_eq!(saved.to_tailwind_page(), doc.to_tailwind_page());
+        for view in [&saved, &saved.for_guests()] {
+            assert_eq!(device.status_bar(&view.element(&id).unwrap().attributes),
+                status::Bar { time: "14:05", battery: 28, signal: 2, wifi: false, tone: "light" });
+        }
+        assert_eq!(saved.apply(&edited.inverse).unwrap().document, doc);
+    }
+}
+
+#[test]
 fn frame_picker_device_ids_round_trip_and_leave_exported_markup_clean() {
     use crate::frames::{DEVICE_ATTRIBUTE, DeviceFrame, FrameSpec, FRAME_PRESET_GROUPS, frame_node_with_device};
     let mut ids = std::collections::HashSet::new();

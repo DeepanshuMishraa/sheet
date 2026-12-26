@@ -118,6 +118,17 @@ impl<'a> Placement<'a> {
 }
 
 impl Tiles {
+    /// Map a point in the box to the tile that covers it, if any.
+    fn local(&self, (x, y): (f32, f32)) -> Option<(f32, f32)> {
+        let [tx, ty, tw, th] = self.rect;
+        if tw <= 0. || th <= 0. { return None; }
+        let (across, down) = self.repeat.tiles();
+        let (mut x, mut y) = (x - tx, y - ty);
+        if across { x = x.rem_euclid(tw) }
+        if down { y = y.rem_euclid(th) }
+        (x >= 0. && y >= 0. && x <= tw && y <= th).then_some((x, y))
+    }
+
     /// The corners of every tile that shows in a `w`×`h` box.
     pub fn corners(&self, w: f32, h: f32) -> Vec<[f32; 2]> {
         let [columns, rows] = self.grid(w, h);
@@ -1149,17 +1160,61 @@ fn coverage(([left, top, w, h], radii): &Clip, (x, y): (f32, f32), [sx, sy]: [f3
     inside
 }
 
+/// Sample one point without decoding images or rasterizing the entire background.
+pub(crate) fn background_at(s: &ComputedStyle, b: &LaidBox, point: (f32, f32), mut bg: Color) -> Color {
+    let Some(fx) = s.effects.as_deref() else {
+        return s.box_color().map_or(bg, |fill| bg.mix(color(fill), fill.a));
+    };
+    let [_, _, w, h] = b.rect;
+    let placement = Placement::background(s, fx, b.padding);
+    if blends(fx) {
+        // Blend the box's own layers in isolation before compositing onto its parent.
+        let mut sample = [[0.; 4]];
+        compose_into(&fx.background_images, &placement, &fx.background_blend, Part::Box, s,
+            [w, h], &[], [1., 1.], |_| point, &mut sample);
+        let [r, g, b, a] = sample[0];
+        if a <= 0. { return bg; }
+        return bg.mix(color(sheet_css::Rgba { r: r / a, g: g / a, b: b / a, a }), a);
+    }
+    if let Some((fill, clip)) = placement.ground(Part::Box, w, h) {
+        bg = bg.mix(color(fill), fill.a * coverage(&clip, point, [1., 1.]));
+    }
+    for (k, image, _) in box_images(fx).rev() {
+        if matches!(image, Image::Url(_)) { continue; }
+        let Some(clip) = placement.clip(k, Part::Box, w, h) else { continue };
+        let tiles = placement.tiles(k, w, h, None);
+        let Some((x, y)) = tiles.local(point) else { continue };
+        let [_, _, tw, th] = tiles.rect;
+        let [r, g, b, a] = sampler(image, None, s, tw, th, Some(MAX_STOPS))(x, y);
+        if a > 0. {
+            let fill = color(sheet_css::Rgba { r: r / a, g: g / a, b: b / a, a });
+            bg = bg.mix(fill, a * coverage(&clip, point, [1., 1.]));
+        }
+    }
+    bg
+}
+
 /// The layers of `part` painted over each other and over the color below them, the first on top,
 /// as premultiplied pixels.
 #[allow(clippy::too_many_arguments)]
 fn compose(layers: &[Image], placement: &Placement, blends: &[Blend], part: Part, s: &ComputedStyle, [w, h]: [f32; 2], size: (u32, u32), pictures: &[Option<Picture>]) -> Vec<[f32; 4]> {
     let pixel @ [sx, sy] = [w / size.0 as f32, h / size.1 as f32];
     let point = |i: usize| ((i as u32 % size.0) as f32 * sx + sx / 2.0, (i as u32 / size.0) as f32 * sy + sy / 2.0);
-    let count = (size.0 * size.1) as usize;
-    let mut out: Vec<[f32; 4]> = match placement.ground(part, w, h) {
-        Some((color, clip)) => (0..count).map(|i| premultiplied(color).map(|v| v * coverage(&clip, point(i), pixel))).collect(),
-        None => vec![[0.0; 4]; count],
-    };
+    let mut out = vec![[0.0; 4]; (size.0 * size.1) as usize];
+    compose_into(layers, placement, blends, part, s, [w, h], pictures, pixel, point, &mut out);
+    out
+}
+
+/// Paint into transparent samples at the requested points, for a full raster or a status icon.
+#[allow(clippy::too_many_arguments)]
+fn compose_into(layers: &[Image], placement: &Placement, blends: &[Blend], part: Part, s: &ComputedStyle,
+    [w, h]: [f32; 2], pictures: &[Option<Picture>], pixel: [f32; 2], point: impl Fn(usize) -> (f32, f32), out: &mut [[f32; 4]]) {
+    if let Some((color, clip)) = placement.ground(part, w, h) {
+        let fill = premultiplied(color);
+        for (i, sample) in out.iter_mut().enumerate() {
+            *sample = fill.map(|v| v * coverage(&clip, point(i), pixel));
+        }
+    }
     for (k, image) in layers.iter().enumerate().rev() {
         let blend = if blends.is_empty() { Blend::Normal } else { blends[placement.layer(k) % blends.len()] };
         let picture = pictures.get(k).and_then(Option::as_ref);
@@ -1167,8 +1222,7 @@ fn compose(layers: &[Image], placement: &Placement, blends: &[Blend], part: Part
             Some(Picture { natural: None, .. }) => Tiles { rect: [0.0, 0.0, w, h], repeat: BackgroundRepeat::NoRepeat },
             _ => placement.tiles(k, w, h, picture.and_then(|picture| picture.natural)),
         };
-        let [tx, ty, tw, th] = tiles.rect;
-        let (across, down) = tiles.repeat.tiles();
+        let [_, _, tw, th] = tiles.rect;
         if tw <= 0.0 || th <= 0.0 {
             continue;
         }
@@ -1180,15 +1234,11 @@ fn compose(layers: &[Image], placement: &Placement, blends: &[Blend], part: Part
             if covered <= 0.0 {
                 continue;
             }
-            let (mut x, mut y) = (at.0 - tx, at.1 - ty);
-            if across { x = x.rem_euclid(tw) }
-            if down { y = y.rem_euclid(th) }
-            if x >= 0.0 && y >= 0.0 && x <= tw && y <= th {
+            if let Some((x, y)) = tiles.local(at) {
                 *out = blend_over(blend, *out, sample(x, y).map(|v| v * covered));
             }
         }
     }
-    out
 }
 
 /// One layer alone, its tiles where `tiles` puts them, as straight RGBA: `ratio` pixels to a point

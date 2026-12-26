@@ -115,7 +115,7 @@ The table lists unconditional schema requirements. Choose the other inputs by in
 | `createPage` | `designId` | `name`, `width`, `height`, `background`, `open` |
 | `listFramePresets` | — | `group` |
 | `captureWebsite` | `designId`, `url` | `pageId`, `replaceId`, `expectedRevision`, `width`, `height`, `fullPage`, `waitMs` |
-| `createFrame` | `designId` | `preset`, `width`, `height`, `name`, `pageId`, `left`, `top` |
+| `createFrame` | `designId` | `preset`, [`statusBar`](web-authoring.md#phone-mockups), `width`, `height`, `name`, `pageId`, `left`, `top` |
 | `finishWork` | `designId` | — |
 
 ## Shaders and assets

@@ -43,6 +43,19 @@ impl PreviewDevice {
         Self::OPTIONS.into_iter().find(|device| device.key() == key)
     }
 
+    /// Infer a device for frames without hardware metadata. Small labels keep their own size.
+    pub fn for_screen(width: f32, height: f32) -> Self {
+        if width < 240.0 || height < 300.0 {
+            Self::Frame
+        } else if width <= 600.0 {
+            Self::Phone
+        } else if width <= 1100.0 {
+            Self::Tablet
+        } else {
+            Self::Desktop
+        }
+    }
+
     pub fn size(self) -> Option<(f32, f32)> {
         match self {
             Self::Frame => None,
@@ -52,10 +65,43 @@ impl PreviewDevice {
         }
     }
 
-    pub fn apply(self, element: &mut crate::ElementNode) {
-        let Some((width, height)) = self.size() else {
-            return;
+    /// The browser shell, HTML frame and reference image must agree on the viewport.
+    pub fn viewport(self, element: Option<&crate::ElementNode>) -> (f32, f32) {
+        let length = |name, fallback| {
+            element
+                .and_then(|e| e.styles.get(name))
+                .and_then(|value| value.split("!important").next()?.trim().strip_suffix("px"))
+                .and_then(|value| value.parse::<f32>().ok())
+                .filter(|value| value.is_finite() && *value >= 1.0)
+                .unwrap_or(fallback)
         };
+        if self == Self::Phone {
+            if let Some(phone) = element.and_then(|e| crate::frames::DeviceFrame::phone_from_attributes(&e.attributes)) {
+                return phone.preset.screen_size(length("width", phone.preset.width as f32));
+            }
+            let width = length("width", 0.);
+            if Self::for_screen(width.round(), length("height", 0.).round()) == Self::Phone {
+                return crate::frames::IPHONE_18_PRO.screen_size(width);
+            }
+        }
+        self.size().unwrap_or_else(|| {
+            let axis = |key, fallback| length(key, fallback).min(4096.).round();
+            (axis("width", 1440.), axis("height", 900.))
+        })
+    }
+
+    pub fn apply(self, element: &mut crate::ElementNode) {
+        let size = self.viewport(Some(element));
+        self.apply_viewport(element, size);
+    }
+
+    /// Apply a viewport already measured by the layout engine or the browser shell.
+    pub fn apply_viewport(self, element: &mut crate::ElementNode, (width, height): (f32, f32)) {
+        if self == Self::Frame { return; }
+        if self == Self::Phone {
+            element.styles.insert("overflow-x".into(), "hidden !important".into());
+            element.styles.insert("overflow-y".into(), "scroll !important".into());
+        }
         for (key, value) in [
             ("width", format!("{width}px")),
             ("height", format!("{height}px")),

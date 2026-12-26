@@ -119,6 +119,8 @@ pub(crate) struct Scene {
     pub(crate) layout: Layout,
     lists: Mutex<DisplayLists>,
     record_page: bool,
+    /// Agent screenshots include status bars and cameras. Artwork exports stay clean.
+    preview_devices: bool,
     /// Isolate one device screen or cover frame from the rest of the canvas.
     screen: Option<usize>,
     /// The region captured, in page CSS px.
@@ -190,7 +192,7 @@ pub fn thumbnail_prepared(doc: Arc<Document>, prepared: (StyledTree, Layout, Dis
         .unwrap_or_default();
     #[cfg(target_arch = "wasm32")]
     let shaders = Frames::default();
-    let scene = Scene { doc, styled, layout, lists: Mutex::new(lists), record_page: false, screen, region, background: stage.unwrap_or(Color::TRANSPARENT), shaders, images: images.clone(), markup: Vec::new() };
+    let scene = Scene { doc, styled, layout, lists: Mutex::new(lists), record_page: false, preview_devices: false, screen, region, background: stage.unwrap_or(Color::TRANSPARENT), shaders, images: images.clone(), markup: Vec::new() };
     let (pw, ph) = ((w * ratio).ceil() as u32, (h * ratio).ceil() as u32);
     // The scene lays out at page size and the device scale shrinks it into the thumbnail.
     let mut rt = Runtime::new(scene, view, (region[2], region[3]), rune::Env::new(false, k * ratio));
@@ -330,11 +332,14 @@ fn view(s: &Scene, cx: &mut Cx<Scene>) -> El {
 fn scene_element(s: &Scene, scale: f32) -> El {
     let paint = Paint { layout: &s.layout, styled: &s.styled, doc: &s.doc, media: &s.shaders, images: &s.images, skip: None, scale };
     let mut lists = std::mem::take(&mut *s.lists.lock().unwrap_or_else(|e| e.into_inner()));
+    let wrap = |id: &str, rect, _clips, content| {
+        if s.preview_devices { paint.preview_screen(id, rect, content) } else { content }
+    };
     let world = match s.screen {
-        Some(i) => el().child(lists.paint(&paint, i, [0.0, 0.0], &|_| None, &|_, _, _, e| e).unwrap_or_else(el)),
+        Some(i) => el().child(lists.paint(&paint, i, [0.0, 0.0], &|_| None, &wrap).unwrap_or_else(el)),
         None => {
             let [x, y, w, h] = s.region;
-            paint.world_in(None, &|_| None, Some([x, y, x + w, y + h]), &mut lists)
+            paint.world_in(None, &|_| None, Some([x, y, x + w, y + h]), &mut lists, &wrap)
         }
     }.absolute(-s.region[0], -s.region[1]);
     let mut crop = el().size(s.region[2], s.region[3]).fill(s.background).clip_rounded(0.0).child(world);
@@ -429,7 +434,7 @@ pub(crate) fn scene_for_roots(doc: Arc<Document>, opts: &CaptureOptions<'_>, roo
     let background = if one_screen { Color::TRANSPARENT } else { stage(&doc, &page).unwrap_or(Color::WHITE) };
     let named = |ids: &[&str]| ids.first().map_or_else(|| "Page 1".to_owned(), |id| (*id).to_owned());
     let scene = Scene {
-        doc, styled, layout, lists: Default::default(), record_page: false, screen: None, region: [0.0; 4], background,
+        doc, styled, layout, lists: Default::default(), record_page: false, preview_devices: false, screen: None, region: [0.0; 4], background,
         shaders: Frames::default(), images: opts.images.clone(), markup: Vec::new(),
     };
     let declared = crate::vector::media::declarations(&scene, &page, viewport);
@@ -510,7 +515,7 @@ pub(crate) fn scene(doc: Arc<Document>, opts: &CaptureOptions<'_>, record: bool)
         _ => page_region(&doc, &page, &layout, size),
     };
     let background = if screen.is_some() { Color::TRANSPARENT } else { stage.unwrap_or(Color::WHITE) };
-    Ok(Scene { doc, styled, layout, lists: Default::default(), record_page, screen, region, background, shaders: Frames::default(), images: opts.images.clone(), markup: Vec::new() })
+    Ok(Scene { doc, styled, layout, lists: Default::default(), record_page, preview_devices: false, screen, region, background, shaders: Frames::default(), images: opts.images.clone(), markup: Vec::new() })
 }
 
 /// Renders `opts.root` (or Page 1) of `doc` to an encoded image. A layer keeps its transparency
@@ -537,7 +542,7 @@ pub fn capture_play(doc: Arc<Document>, root: &str, viewport: (f32, f32), images
         .map(|c| color(c.resolve(sheet_css::Rgba::BLACK)))
         .unwrap_or(Color::WHITE);
     let scene = Scene {
-        doc, styled, layout, lists: Default::default(), record_page: false, screen: Some(screen),
+        doc, styled, layout, lists: Default::default(), record_page: false, preview_devices: false, screen: Some(screen),
         region: [x, y, viewport.0, viewport.1], background,
         shaders: Frames::default(), images: images.clone(), markup: Vec::new(),
     };
@@ -570,7 +575,7 @@ pub fn capture_region(doc: Arc<Document>, page: &PageId, region: [f32; 4], marku
     }
     let (styled, layout) = lay_out_in(&doc, page, page_box(&doc, page), images);
     let background = doc.stage_color(page).and_then(parse_color).map(|c| color(c.resolve(sheet_css::Rgba::BLACK))).unwrap_or(Color::WHITE);
-    let scene = Scene { doc, styled, layout, lists: Default::default(), record_page: false, region, background, screen: None, shaders: Frames::default(), images: images.clone(), markup: markup.to_vec() };
+    let scene = Scene { doc, styled, layout, lists: Default::default(), record_page: false, preview_devices: false, region, background, screen: None, shaders: Frames::default(), images: images.clone(), markup: markup.to_vec() };
     let ratio = (1400.0 / region[2].max(region[3])).min(1.0);
     draw(scene, ratio, ImageFormat::Png)
 }

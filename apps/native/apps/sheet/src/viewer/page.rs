@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rune::{El, ElementShader, Pixels, ShaderSpec, el, memo};
 use sheet_css::StyledTree;
 use sheet_layout::Layout;
-use sheet_model::{Document, NodeId, PageId, frames::DeviceFrame};
+use sheet_model::{Document, NodeId, PageId};
 use sheet_render::outline::{Outline, outline};
 use sheet_render::paint::{Media, MediaFrame};
 use sheet_render::{Images, Paint};
@@ -119,10 +119,7 @@ impl PageView {
         let lod = sheet_render::canvas_lod(zoom, visible.len());
         let cached = lod.is_none() && visible.len() <= 24;
         let live = |_: &str| None;
-        let wrap = |id: &str, rect, clips, content| match doc.nodes.get(id).and_then(DeviceFrame::of) {
-            Some(device) => sheet_render::device::wrap(device, rect, clips, content, None),
-            None => content,
-        };
+        let wrap = |id: &str, rect, clips, content| paint.with_device(id, rect, clips, content, None);
         let mut waits = false;
         let mut world = el().key("world").size(self.layout.size.0, self.layout.size.1);
         for &(n, r) in &visible {

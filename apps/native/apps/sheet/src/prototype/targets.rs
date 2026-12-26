@@ -4,7 +4,7 @@ use sheet_css::cascade::{DynamicState, LiveInput};
 use sheet_css::style::{Display, Overflow};
 use sheet_model::{ElementNode, NodeId};
 
-use super::{Device, Editor, Playback, Prototype, focusable, frame_for, parent_chain, phone_height, tree_ids, web_url};
+use super::{Device, Editor, Playback, Prototype, focusable, frame_for, parent_chain, phone_size, tree_ids, web_url};
 
 #[derive(Default)]
 pub(crate) struct Targets {
@@ -92,10 +92,10 @@ impl Editor {
             if let Some(&i) = self.layout.by_node.get(id) {
                 let b = &self.layout.boxes[i];
                 let style = &self.styled.nodes[b.styled].style;
-                let phone = id == frame && Device::of(w, h) == Some(Device::Phone);
+                let phone = id == frame && self.screen_device(frame) == Some(Device::Phone);
                 if phone || style.overflow_x == Overflow::Scroll || style.overflow_y == Overflow::Scroll {
                     let [width, height] = content_extent(&self.layout, i);
-                    if (phone && height > phone_height(&self.doc, frame, w)) || (!phone &&
+                    if (phone && height > phone_size(&self.doc, frame, w).1) || (!phone &&
                         ((style.overflow_x == Overflow::Scroll && width > b.rect[2])
                         || (style.overflow_y == Overflow::Scroll && height > b.rect[3]))) {
                         return true;
@@ -199,6 +199,15 @@ impl Editor {
 
     pub(super) fn screen_device(&self, id: &str) -> Option<Device> {
         let [_, _, w, h] = self.layout.boxes[*self.layout.by_node.get(id)?].rect;
+        if let Some(device) = self.doc.nodes.get(id).and_then(sheet_model::frames::DeviceFrame::of) {
+            use sheet_model::frames::DeviceKind::*;
+            return match device.kind {
+                IPad | IPadMini | PixelTablet | Surface => Some(Device::Tablet),
+                MacBookAir | MacBookPro | IMac | StudioDisplay | Monitor => Some(Device::Desktop),
+                Watch | Ultra => None,
+                _ => Some(Device::Phone),
+            };
+        }
         Device::of(w, h)
     }
 }

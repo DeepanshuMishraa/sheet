@@ -18,6 +18,7 @@ pub struct PreviewOptions {
     max_pixels: Option<u32>,
     region: Option<[f32; 4]>,
     preserve_alpha: bool,
+    preview_devices: bool,
     check_nested_svg: bool,
     pdf_pixel_budget: Option<u64>,
 }
@@ -64,7 +65,7 @@ pub fn page_preview(doc: Arc<Document>, page: &sheet_model::PageId, images: &cra
     }).collect();
     let background = doc.stage_color(page).and_then(sheet_css::color::parse_color)
         .map(|c| crate::color(c.resolve(sheet_css::Rgba::BLACK))).unwrap_or(rune::Color::TRANSPARENT);
-    let scene = Scene { doc, styled, layout, lists: Default::default(), record_page: false, screen: None, region, background, shaders: Default::default(), images: images.clone(), markup: vec![] };
+    let scene = Scene { doc, styled, layout, lists: Default::default(), record_page: false, preview_devices: false, screen: None, region, background, shaders: Default::default(), images: images.clone(), markup: vec![] };
     let (surfaces, shader_pixels) = motion::surfaces(&scene);
     PagePreview { scene, layers, surfaces, shader_pixels, stills: OnceLock::new() }
 }
@@ -147,7 +148,7 @@ impl PagePreview {
             super::Frames::default()
         };
         Ok(Scene {
-            doc: s.doc.clone(), styled: s.styled.clone(), layout: s.layout.clone(), lists: Default::default(), record_page: false,
+            doc: s.doc.clone(), styled: s.styled.clone(), layout: s.layout.clone(), lists: Default::default(), record_page: false, preview_devices: false,
             region, background: s.background, images: s.images.clone(),
             screen: None, shaders, markup: vec![],
         })
@@ -201,6 +202,7 @@ fn overview_scale(w: f32, h: f32) -> Result<f32, CaptureError> {
 /// Apply the root-local crop and output scale after layout, just before rasterization.
 pub fn preview(doc: Arc<Document>, opts: &CaptureOptions<'_>, request: PreviewOptions) -> Result<Preview, CaptureError> {
     let mut scene = scene(doc, opts, request.region.is_none())?;
+    scene.preview_devices = request.preview_devices;
     let [left, top, w, h] = scene.region;
     let (region, scale) = request.fit(w, h, opts.pixel_ratio)?;
     scene.region = [left + region[0], top + region[1], region[2], region[3]];
@@ -216,10 +218,14 @@ pub fn preview(doc: Arc<Document>, opts: &CaptureOptions<'_>, request: PreviewOp
 }
 
 impl PreviewOptions {
+    pub fn with_devices(self) -> Self {
+        Self { preview_devices: true, ..self }
+    }
+
     /// Full-size capture with the same layer transparency as `capture`, plus
     /// diagnostics from the frame that produced the exported bytes.
     pub fn for_export() -> Self {
-        Self { scale: 1., max_pixels: None, region: None, preserve_alpha: true, check_nested_svg: false, pdf_pixel_budget: None }
+        Self { scale: 1., max_pixels: None, region: None, preserve_alpha: true, preview_devices: false, check_nested_svg: false, pdf_pixel_budget: None }
     }
 
     /// Report nested SVG images whose presence in a flattened PDF cannot be verified.
@@ -242,7 +248,7 @@ impl PreviewOptions {
         if region.is_some_and(|r| r.iter().any(|n| !n.is_finite()) || r[2] <= 0. || r[3] <= 0.) {
             return Err(CaptureError::InvalidPreview("Use finite region coordinates and positive width and height in CSS pixels."));
         }
-        Ok(Self { scale, max_pixels, region, preserve_alpha: false, check_nested_svg: false, pdf_pixel_budget: None })
+        Ok(Self { scale, max_pixels, region, preserve_alpha: false, preview_devices: false, check_nested_svg: false, pdf_pixel_budget: None })
     }
 
     fn fit(self, width: f32, height: f32, ratio: f32) -> Result<([f32; 4], f32), CaptureError> {
