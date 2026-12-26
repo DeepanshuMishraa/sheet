@@ -2158,6 +2158,50 @@ fn dragging_a_layer_snaps_it_to_a_sibling_and_command_moves_it_freely() {
 }
 
 #[test]
+fn resizing_an_edge_snaps_to_a_sibling_and_command_lets_it_go() {
+    use rune::{Mods, PhysicalInput};
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| {
+        ed.add_rect(db, [60., 40., 100., 80.]);
+        ed.add_rect(db, [300., 260., 120., 60.]);
+        ed.fitted = true;
+        ed.set_camera([60., 60.], 1.);
+    });
+    let mut rt = rune::Runtime::new(app, crate::view, (1440., 900.), rune::Env::default());
+    rt.hooks.on_mods = Some(crate::on_modifiers);
+    rt.frame(0.);
+    rt.frame(0.001);
+    let rect = |rt: &rune::Runtime<App>| {
+        let ed = rt.state.editor().expect("editor");
+        ed.displayed_rect(ed.selected.as_deref().expect("selected")).expect("box")
+    };
+    let (x, y) = rt.find("resize:-10").expect("left resize handle");
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    // Four points short of the first rectangle's right edge at x=160.
+    rt.pointer_move(x - 136., y);
+    rt.frame(1.);
+    assert!(rt.find("snap-guide/0").is_some(), "the caught edge shows a guide");
+    assert_eq!(rect(&rt), [160., 260., 260., 60.]);
+    // Holding Cmd/Ctrl mid-drag lets go without another pointer move.
+    let command = Mods { cmd: true, ..Mods::default() };
+    rt.physical_input(PhysicalInput::Modifiers(command));
+    rt.frame(1.1);
+    assert!(rt.find("snap-guide/0").is_none());
+    assert_eq!(rect(&rt), [164., 260., 256., 60.]);
+    // Releasing it catches the same guide again.
+    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+    rt.frame(1.2);
+    assert!(rt.find("snap-guide/0").is_some());
+    assert_eq!(rect(&rt), [160., 260., 260., 60.]);
+    rt.pointer_up(x - 136., y);
+    rt.frame(1.5);
+    assert!(rt.find("snap-guide/0").is_none(), "guides leave with the drag");
+    assert_eq!(rect(&rt), [160., 260., 260., 60.]);
+}
+
+#[test]
 fn a_layer_snapped_to_an_odd_centre_stays_where_the_preview_showed_it() {
     let mut app = App::init_at(":memory:".into(), true);
     app.create();

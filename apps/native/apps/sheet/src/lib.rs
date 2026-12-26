@@ -738,9 +738,14 @@ impl App {
         self.with_editor(|e, db| match d.phase {
             rune::Phase::Down => e.begin_resize(handle),
             rune::Phase::Move => {
-                if !e.preview_resize([d.dx / e.zoom, d.dy / e.zoom], shift) {
+                let zoom = e.zoom;
+                let free = tx.mods().cmd || tx.mods().ctrl;
+                let guided = e.snap_guides_showing();
+                let changed = e.preview_resize_with([d.dx / zoom, d.dy / zoom], shift, free);
+                let guided = guided || e.snap_guides_showing();
+                if !changed && !guided {
                     tx.live_only();
-                } else if !e.rulers && let Some(token) = e.resize_region.mount_token() {
+                } else if !e.rulers && !guided && let Some(token) = e.resize_region.mount_token() {
                     tx.retained_only(token);
                 }
             }
@@ -1065,7 +1070,7 @@ fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn on_modifiers(s: &mut App, mods: rune::Mods, _: &mut Tx) {
     s.zoom_alt = mods.alt;
-    s.with_editor(|e, _| e.free_move(mods.cmd || mods.ctrl));
+    s.with_editor(|e, _| e.drag_modifiers(mods));
 }
 
 fn with_window_input(app: rune::App<App>) -> rune::App<App> {

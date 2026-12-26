@@ -60,8 +60,10 @@ pub enum Gesture {
     /// Resizing from a handle. `handle` is -1, 0 or 1 per axis (left/none/right, top/none/bottom);
     /// `start` is the box in page points at the press, `origin` its authored left/top when it
     /// is free-positioned, `base` the document the preview is drawn from, and `content_box`
-    /// whether its width and height exclude padding and borders at the press.
-    Resizing { id: NodeId, handle: [i8; 2], start: [f32; 4], origin: Option<(f32, f32)>, content_box: bool, base: Arc<Document>, styles: BTreeMap<String, Option<String>> },
+    /// whether its width and height exclude padding and borders at the press. `snap` holds the
+    /// sibling guides the dragged edges can catch. `last` is the raw pointer delta for modifier
+    /// changes, absent until the first drag move.
+    Resizing { id: NodeId, handle: [i8; 2], start: [f32; 4], origin: Option<(f32, f32)>, content_box: bool, base: Arc<Document>, styles: BTreeMap<String, Option<String>>, snap: crate::snapping::Snapping, last: Option<[f32; 2]> },
     /// Drawing a rectangle from `start` to `now`, both in page points.
     Drawing { start: [f32; 2], now: [f32; 2] },
     /// Hold-Z marquee: pointer preview only. `start`/`now` are page points; release zooms to fit
@@ -3717,13 +3719,17 @@ impl Editor {
         let start = self.layout.boxes[i].rect;
         let origin = self.movable(&id);
         let content_box = self.styled.by_id.get(&id).is_some_and(|&s| !self.styled.nodes[s].style.box_sizing_border);
+        let snap = if origin.is_some() { self.resize_snapping(&id, start) } else { crate::snapping::Snapping::default() };
         self.agent_motion.clear();
         self.live_base = self.open_page_resize_base(&id);
         if let Some((styled, layout)) = &self.live_base {
             self.styled = styled.clone();
             self.layout = layout.clone();
         }
-        self.gesture = Gesture::Resizing { id, handle, start, origin, content_box, base: self.doc.clone(), styles: BTreeMap::new() };
+        self.gesture = Gesture::Resizing {
+            id, handle, start, origin, content_box, base: self.doc.clone(),
+            styles: BTreeMap::new(), snap, last: None,
+        };
     }
 
     fn open_page_resize_base(&self, id: &str) -> Option<(Arc<StyledTree>, Arc<Layout>)> {
@@ -3764,7 +3770,33 @@ impl Editor {
 
     /// Redraws the resized box from the press-time document, without saving.
     pub fn preview_resize(&mut self, delta: [f32; 2], keep_ratio: bool) -> bool {
-        let Gesture::Resizing { id, handle, start, origin, content_box, base, styles } = &mut self.gesture else { return false };
+        self.preview_resize_with(delta, keep_ratio, false)
+    }
+
+    /// `free` holds Cmd or Ctrl, which lets the edge go of guides. A corner with Shift keeps the
+    /// aspect ratio and does not snap, because a snap on one axis would have to bend the ratio on
+    /// the other; side handles are unaffected by Shift and keep snapping.
+    pub fn preview_resize_with(&mut self, delta: [f32; 2], keep_ratio: bool, free: bool) -> bool {
+        let reach = crate::snapping::REACH / self.zoom;
+        let Gesture::Resizing { handle, origin, snap, last, .. } = &mut self.gesture else { return false };
+        *last = Some(delta);
+        let ratio_locked = keep_ratio && handle[0] != 0 && handle[1] != 0;
+        let (delta, lines) = if origin.is_some() && !free && !ratio_locked {
+            snap.apply_resize(*handle, delta, reach)
+        } else {
+            (delta, [None; 2])
+        };
+        let changed = self.preview_resize_styles(delta, keep_ratio);
+        // Even when the styles didn't change, a modifier can release or restore a guide.
+        let Gesture::Resizing { id, handle, snap, .. } = &mut self.gesture else { return changed };
+        let before = snap.guides.clone();
+        let rect = self.layout.by_node.get(id).map(|&i| self.layout.boxes[i].rect);
+        snap.guide_resize(*handle, lines, rect, reach);
+        changed || snap.guides != before
+    }
+
+    fn preview_resize_styles(&mut self, delta: [f32; 2], keep_ratio: bool) -> bool {
+        let Gesture::Resizing { id, handle, start, origin, content_box, base, styles, .. } = &mut self.gesture else { return false };
         let mut next = resize_styles(*handle, *start, *origin, delta, keep_ratio);
         // The handles drag the border box; a content-box size would jump by the padding.
         if *content_box && !next.is_empty() {
