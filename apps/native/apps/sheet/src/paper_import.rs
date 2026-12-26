@@ -71,6 +71,106 @@ pub(crate) fn file_pictures(sources: &[String]) -> Vec<Picture> {
     })
 }
 
+/// Project files can be opened in another library without this machine's
+/// guest source list. Keep only embedded pictures and assets saved by this import.
+#[cfg(not(target_arch = "wasm32"))]
+struct LocalPictures<'a> {
+    saved: std::collections::BTreeMap<&'a str, String>,
+    omitted: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LocalPictures<'_> {
+    fn picture(&mut self, src: &str) -> Option<String> {
+        let src = src.trim();
+        if let Some(local) = self.saved.get(src) { return Some(local.clone()); }
+        if src.starts_with("data:image/") { return Some(src.to_owned()); }
+        self.omitted |= !src.is_empty();
+        None
+    }
+
+    fn attributes(&mut self, element: &mut sheet_model::ElementNode) {
+        use serde_json::Value;
+        element.attributes.retain(|key, value| {
+            match key.to_ascii_lowercase().as_str() {
+                "href" | "xlink:href" if value.trim().starts_with('#') => true,
+                "href" if element.tag == "a" && ["https://", "http://", "mailto:"].iter().any(|prefix| value.starts_with(prefix)) => true,
+                "src" | "href" | "xlink:href" | "poster" => {
+                    let Some(local) = self.picture(value) else { return false };
+                    *value = local;
+                    true
+                }
+                // Paper's image fills use src. Never let a second source override it.
+                "srcset" => { self.omitted = true; false }
+                "data-shader-params" => {
+                    let Ok(Value::Object(mut params)) = serde_json::from_str(value) else { return false };
+                    if let Some(image) = params.remove("image") {
+                        if let Some(local) = image.as_str().and_then(|src| self.picture(src)) {
+                            params.insert("image".into(), Value::String(local));
+                        }
+                        *value = Value::Object(params).to_string();
+                    }
+                    true
+                }
+                "fill" | "stroke" | "filter" | "mask" | "clip-path" => self.css(key, value),
+                _ => true,
+            }
+        });
+    }
+
+    fn declarations(&mut self, styles: &mut sheet_model::Props) {
+        // A shorthand containing a single color token can keep its binding
+        // without ever being interpreted as an image by the cascade.
+        if let Some(value) = styles.get("background")
+            && value.starts_with("var(--") && value.ends_with(')') && !value.contains(',')
+            && value.matches('(').count() == 1
+            && let Some(color) = styles.remove("background")
+        {
+            styles.entry("background-color".into()).or_insert(color);
+        }
+        styles.retain(|key, value| self.css(key, value));
+    }
+
+    fn css(&mut self, key: &str, value: &mut String) -> bool {
+        use sheet_css::tokens::{function, split_top};
+        let image = matches!(key, "background" | "background-image" | "mask" | "mask-image" | "-webkit-mask" | "-webkit-mask-image");
+        let has_url = |s: &str| s.match_indices('(').any(|(i, _)| {
+            let prefix = s[..i].trim_end().as_bytes();
+            prefix.len() >= 3 && prefix[prefix.len() - 3..].eq_ignore_ascii_case(b"url")
+        });
+        if !has_url(value) {
+            if key.starts_with("--") && (value.contains("asset:") || value.contains("/api/asset/") || value.contains("://")) {
+                self.omitted = true;
+                return false;
+            }
+            if !image || !value.contains("var(") { return true; }
+        }
+
+        // Fills are separate layers. A missing picture must not remove its
+        // neighbouring gradients or shift their size and position lists.
+        let layers = split_top(value, ',').into_iter().map(|layer| {
+            match function(layer) {
+                Some((name, body)) if name == "url" => {
+                    let src = body.trim().trim_matches(['"', '\'']).trim();
+                    if !src.contains(['(', ')', '"', '\'']) {
+                        if src.starts_with('#') && !key.starts_with("background") { return layer.to_owned(); }
+                        if let Some(local) = self.picture(src) { return format!("url('{local}')"); }
+                    }
+                }
+                // var() in an image position could resolve to an existing
+                // library asset. Color stops inside a gradient remain editable.
+                Some((name, _)) if name.ends_with("gradient") && !has_url(layer) => return layer.to_owned(),
+                _ if !(has_url(layer) || image && layer.contains("var(")) => return layer.to_owned(),
+                _ => {}
+            }
+            self.omitted = true;
+            "none".into()
+        }).collect::<Vec<_>>();
+        *value = layers.join(", ");
+        true
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn prepare(mut plan: sheet_paper::file::Plan, pictures: &[Picture]) -> crate::figma_import::Prepared<'_> {
     use sheet_db::ImportAsset;
@@ -85,31 +185,19 @@ pub(crate) fn prepare(mut plan: sheet_paper::file::Plan, pictures: &[Picture]) -
         sources.insert(src.as_str(), format!("/api/asset/{}", asset.id()));
         assets.push(asset);
     }
-    // Only touch picture references. A label or text run can itself be a URL.
+    let mut local = LocalPictures { saved: sources, omitted: plan.pictures.len() > assets.len() };
     for op in &mut plan.operations {
-        let Operation::NodeInsert { node: Node::Element(e) } = op else { continue };
-        if let Some(src) = e.attributes.get_mut("src") && let Some(local) = sources.get(src.as_str()) {
-            src.clone_from(local);
-        }
-        for value in e.styles.values_mut().filter(|v| v.contains("https://")) {
-            let replacements: Vec<_> = sheet_model::assets::urls(value)
-                .filter_map(|(range, url)| Some((range, sources.get(url)?))).collect();
-            for (range, local) in replacements.into_iter().rev() {
-                value.replace_range(range, local);
+        match op {
+            Operation::NodeInsert { node: Node::Element(e) } => {
+                local.attributes(e);
+                local.declarations(&mut e.styles);
             }
-        }
-        if let Some(params) = e.attributes.get_mut("data-shader-params")
-            && let Ok(mut json) = serde_json::from_str::<serde_json::Value>(params)
-            && let Some(local) = json["image"].as_str().and_then(|src| sources.get(src))
-        {
-            json["image"] = local.clone().into();
-            *params = json.to_string();
+            Operation::RuleInsert { rule, .. } => local.declarations(&mut rule.declarations),
+            _ => {}
         }
     }
-    match plan.pictures.len().saturating_sub(assets.len()) {
-        0 => {}
-        1 => plan.warnings.push("One picture couldn't be saved in the design. It still loads from Paper.".into()),
-        n => plan.warnings.push(format!("{n} pictures couldn't be saved in the design. They still load from Paper.")),
+    if local.omitted {
+        plan.warnings.push("Sheet left out pictures it couldn’t save locally. Add them from your computer to keep them in the design.".into());
     }
     let summary = match (plan.layer_count, plan.page_count) {
         (1, 1) => "Imported 1 Paper layer.".to_owned(),
@@ -198,6 +286,57 @@ mod tests {
         let html = after.portable_node_html(&prepared.roots[0]);
         assert_eq!(html.matches(prepared.assets[0].id()).count(), 3, "{html}");
         assert_eq!(html.matches(src).count(), 2, "text and layer names are unchanged");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn public_paper_pictures_are_local_to_the_import_in_a_fresh_project_library() {
+        use sheet_db::{Applied, Db, repository::projects::Scope};
+        use sheet_model::{assets, html::Target};
+
+        let project = tempfile::tempdir().unwrap();
+        let db = Db::in_memory().unwrap();
+        db.open_project(project.path()).unwrap();
+        let design = db.create_in_project("Paper", Some(project.path())).unwrap().id;
+        let old = db.create_asset(None, "library.png", "image/png", b"unrelated").unwrap();
+        let (_, before) = db.current_design(&design).unwrap();
+        let src = "https://app.paper.design/file-assets/Test/Photo.png";
+        let lost = "https://app.paper.design/file-assets/Test/Missing.png";
+        let html = format!(r##"<style>:root{{--poster:url(asset:{old});--ink:#123456}}</style>
+            <div style="background-image:url('{src}'),url('{lost}'),linear-gradient(red,blue);color:var(--ink)">
+            <img src="{lost}" srcset="asset:{old} 2x"><img src="/api/asset/{old}">
+            <img src="file:///tmp/private.png"><img src="data:image/png;base64,AAAA">
+            <div style="background:url(var(--poster));mask-image:URL (asset:{old})"></div>
+            <svg><image href="http://127.0.0.1/image"/><use xlink:href="#shape"/></svg>
+            <div data-shader="water" data-shader-params='{{"image":"asset:{old}","speed":2}}'></div>
+            </div>"##);
+        let tree = before.import_html(&html, Target::Append { parent: None }).unwrap();
+        let plan = sheet_paper::file::Plan {
+            operations: tree.operations, roots: tree.roots, warnings: vec![],
+            pictures: vec![src.into(), lost.into()], page_count: 1, layer_count: tree.node_count,
+        };
+        let pictures = [Picture { src: src.into(), media: "image/png", bytes: PIXEL.to_vec() }];
+        let prepared = prepare(plan, &pictures);
+        let local = prepared.assets[0].id();
+        assert!(prepared.report.details.iter().any(|d| d.contains("left out")));
+        let result = db.apply_public_import(&design, (0, &before), &prepared.tx, &prepared.assets, &mut |_, _| {}).unwrap();
+        assert!(matches!(result, Applied::Applied { .. }));
+        assert!(!db.sync_projects(Scope::Everything).unwrap());
+
+        let other = Db::in_memory().unwrap();
+        other.open_project(project.path()).unwrap();
+        let saved = other.get(&design).unwrap().document;
+        assert!(assets::outside(&saved).is_empty(), "{:?}", assets::outside(&saved));
+        assert_eq!(assets::references(&saved).into_iter().collect::<Vec<_>>(), [local]);
+        assert_eq!(other.asset_bytes(local).unwrap().unwrap().1, PIXEL);
+        assert!(other.asset_bytes(&old).unwrap().is_none());
+        let json = saved.to_json();
+        for removed in [&old, lost, "file:///tmp/private.png", "127.0.0.1", "url(var(--poster))"] {
+            assert!(!json.contains(removed), "{removed}");
+        }
+        for kept in ["linear-gradient(red,blue)", "var(--ink)", "#shape", "data:image/png;base64,AAAA", "speed"] {
+            assert!(json.contains(kept), "{kept}");
+        }
     }
 
     #[test]

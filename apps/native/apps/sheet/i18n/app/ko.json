@@ -1594,6 +1594,7 @@
   "Imported 1 Paper layer across {{0}} pages.": "페이지 {{0}}개에서 Paper 레이어 1개를 가져왔습니다.",
   "Imported {{0}} Paper layers across {{1}} pages.": "페이지 {{1}}개에서 Paper 레이어 {{0}}개를 가져왔습니다.",
   "Imported {{0}} Paper layers.": "Paper 레이어 {{0}}개를 가져왔습니다.",
+  "Sheet left out pictures it couldn’t save locally. Add them from your computer to keep them in the design.": "로컬에 저장할 수 없는 이미지는 제외했습니다. 디자인에 저장하려면 컴퓨터에서 이미지를 추가하세요.",
   "Paper components came over as plain layers.": "Paper 컴포넌트를 일반 레이어로 가져왔습니다.",
   "An import is already running.": "이미 가져오기가 진행 중입니다.",
   "Couldn’t start the import ({{0}}).": "가져오기를 시작할 수 없습니다({{0}}).",

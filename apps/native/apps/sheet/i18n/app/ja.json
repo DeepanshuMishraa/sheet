@@ -1594,6 +1594,7 @@
   "Imported 1 Paper layer across {{0}} pages.": "{{0}} ページから 1 個の Paper レイヤーを読み込みました。",
   "Imported {{0}} Paper layers across {{1}} pages.": "{{1}} ページから {{0}} 個の Paper レイヤーを読み込みました。",
   "Imported {{0}} Paper layers.": "{{0}} 個の Paper レイヤーを読み込みました。",
+  "Sheet left out pictures it couldn’t save locally. Add them from your computer to keep them in the design.": "ローカルに保存できなかった画像は除外されました。デザインに保存するには、コンピューターから画像を追加してください。",
   "Paper components came over as plain layers.": "Paper コンポーネントは通常のレイヤーとして読み込まれました。",
   "An import is already running.": "すでに読み込み中です。",
   "Couldn’t start the import ({{0}}).": "読み込みを開始できませんでした（{{0}}）。",

@@ -1594,6 +1594,7 @@
   "Imported 1 Paper layer across {{0}} pages.": "Imported 1 Paper layer across {{0}} pages.",
   "Imported {{0}} Paper layers across {{1}} pages.": "Imported {{0}} Paper layers across {{1}} pages.",
   "Imported {{0}} Paper layers.": "Imported {{0}} Paper layers.",
+  "Sheet left out pictures it couldn’t save locally. Add them from your computer to keep them in the design.": "Sheet left out pictures it couldn’t save locally. Add them from your computer to keep them in the design.",
   "Paper components came over as plain layers.": "Paper components came over as plain layers.",
   "An import is already running.": "An import is already running.",
   "Couldn’t start the import ({{0}}).": "Couldn’t start the import ({{0}}).",

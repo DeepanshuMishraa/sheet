@@ -1594,6 +1594,7 @@
   "Imported 1 Paper layer across {{0}} pages.": "已导入 {{0}} 个页面上的 1 个 Paper 图层。",
   "Imported {{0}} Paper layers across {{1}} pages.": "已导入 {{1}} 个页面上的 {{0}} 个 Paper 图层。",
   "Imported {{0}} Paper layers.": "已导入 {{0}} 个 Paper 图层。",
+  "Sheet left out pictures it couldn’t save locally. Add them from your computer to keep them in the design.": "Sheet 已略过无法保存到本地的图片。请从电脑添加这些图片，以便将其保存在设计中。",
   "Paper components came over as plain layers.": "Paper 组件已作为普通图层导入。",
   "An import is already running.": "已有导入任务正在进行。",
   "Couldn’t start the import ({{0}}).": "无法开始导入（{{0}}）。",
