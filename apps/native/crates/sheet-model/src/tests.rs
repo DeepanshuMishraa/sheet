@@ -3378,6 +3378,29 @@ mod component_packs {
     }
 
     #[test]
+    fn placing_an_older_library_entry_scopes_its_saved_styles() {
+        let (source, id) = jsx_component(&page("<p>Source</p>"), "Panel",
+            "function Panel() { return <article className='panel' />; }", Some(".panel, article { color: red }"));
+        let component = &source.components[&id];
+        // The original library format saved the source stylesheet and template verbatim.
+        let snapshot: Snapshot = serde_json::from_value(serde_json::json!({
+            "key": crate::new_id("pack"), "context": [],
+            "definitions": [{
+                "component": component, "instances": [],
+                "template": [source.nodes[&component.template_root_ids[0]]],
+                "stylesheet": source.stylesheets[component.stylesheet_id.as_ref().unwrap()]
+            }]
+        })).unwrap();
+        let dest = page("<article class='panel'>Mine</article>");
+        let (id, mut ops) = snapshot.plan(&dest).unwrap();
+        ops.push(insert(id, "placed", &[]));
+        let view = dest.apply(&Transaction::new("Place", ops)).unwrap().document;
+        let markers = crate::html::scope_markers(&view.nodes["placed"]).collect();
+        let rule = view.stylesheets.values().flat_map(|s| s.rules.values()).find(|r| r.selector.contains(".panel")).unwrap();
+        assert!(crate::html::needs_marker(&rule.selector, &markers), "{}", rule.selector);
+    }
+
+    #[test]
     fn packed_css_styles_the_pack_and_no_other_layer() {
         let source = Document::empty("source", "Source", 0.);
         let (source, _) = jsx_component(&source, "Panel", "function Panel() { return <article className='panel'>Inside</article>; }",
@@ -3408,6 +3431,28 @@ mod component_packs {
         for rule in copy.stylesheets.values().flat_map(|s| s.rules.values()).filter(|r| r.selector.starts_with(".panel:where")) {
             assert_eq!(rule.selector.matches(":where").count(), rule.selector.matches(".panel").count(), "{}", rule.selector);
         }
+    }
+
+    #[test]
+    fn packed_nested_svg_attribute_props_keep_paint_and_literal_labels() {
+        use crate::{PropDef, PropKind};
+        let (source, id) = jsx_component(&page("<style>:root { --ink: blue }</style><p>Source</p>"),
+            "Mark", "function Mark() { return <svg />; }", None);
+        let target = &source.components[&id].template_root_ids[0];
+        let props = [("ink", "fill"), ("label", "aria-label")].into_iter().map(|(name, attribute)| PropDef {
+            name: name.into(), kind: PropKind::Attribute { target: target.clone(), attribute: attribute.into() },
+        }).collect();
+        let source = source.apply(&Transaction::new("Bind", vec![Operation::ComponentSetProps { id, props }])).unwrap().document;
+        let (source, card) = jsx_component(&source, "Card",
+            "function Card() { return <main><Mark ink='var(--ink)' label='var(--ink)' /></main>; }", None);
+        let dest = page("<style>:root { --ink: red }</style><p>Destination</p>");
+        let (id, mut ops) = Snapshot::capture(&source, &card).unwrap().plan(&dest).unwrap();
+        ops.push(insert(id, "placed", &[]));
+        let view = dest.apply(&Transaction::new("Place", ops)).unwrap().document;
+        let attrs = &view.element(&view.index().children("placed")[0]).unwrap().attributes;
+        let ink = attrs["fill"].strip_prefix("var(--").and_then(|v| v.strip_suffix(')')).unwrap();
+        assert_eq!(view.variables()[ink], "blue");
+        assert_eq!(attrs["aria-label"], "var(--ink)");
     }
 
     #[test]

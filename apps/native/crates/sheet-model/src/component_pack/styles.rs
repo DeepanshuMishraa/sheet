@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use sheet_jsx::{Expr, Value};
 
 use super::Definition;
-use crate::{Condition, Document, Instance, Namespace, Node, Override, PropKind, PropValue, StyleSheet, html, variables};
+use crate::{Condition, Document, Instance, Namespace, Node, Operation, Override, PropKind, PropValue, StyleSheet, html, new_id, variables};
 
 pub(super) fn capture(doc: &Document, key: &str, definitions: &mut [Definition]) -> Vec<StyleSheet> {
     let markers: BTreeSet<_> = definitions.iter().flat_map(|def| &def.template).flat_map(html::scope_markers).map(str::to_owned).collect();
@@ -74,7 +74,7 @@ pub(super) fn capture(doc: &Document, key: &str, definitions: &mut [Definition])
             rest.push(copy);
         }
     }
-    for def in &mut *definitions {
+    for def in definitions {
         visit_values(def, &inputs, &mut |value| rewrite(value, &names));
         if let Some(sheet) = &mut def.stylesheet {
             rewrite_sheet(sheet, &names, &markers);
@@ -101,33 +101,39 @@ pub(super) fn capture(doc: &Document, key: &str, definitions: &mut [Definition])
             }
         }
     }
-    scope_owned(definitions, key, &markers);
     rest
 }
 
-/// Keeps the components' own rules to the pack, so `.panel` in one never styles a `.panel` in
-/// the design it lands in. Every component gets the marker, so each also keeps its look when
-/// it is placed without the others. Rules a marker already holds stay as they are.
-fn scope_owned(definitions: &mut [Definition], key: &str, markers: &[(String, String)]) {
-    if definitions.iter().all(|def| def.stylesheet.is_none()) { return }
-    let marker = format!("{}{key}", html::SCOPE_MARKER);
-    let held = markers.iter().map(|(_, new)| new.as_str()).collect::<HashSet<_>>();
-    for def in definitions {
-        for rule in def.stylesheet.iter_mut().flat_map(|s| s.rules.values_mut()) {
+/// Scope the copies at placement, including libraries saved with unscoped selectors.
+/// Context stylesheets carry their own markers and document-wide theme variables.
+pub(super) fn scope_owned(definitions: &[Definition], ops: &mut [Operation]) {
+    let held = definitions.iter().flat_map(|def| &def.template).flat_map(html::scope_markers).collect();
+    let mut scope = None;
+    for op in &mut *ops {
+        let Operation::ComponentDefine { stylesheet: Some(sheet), .. } = op else { continue };
+        for rule in sheet.rules.values_mut() {
             if rule.conditions.iter().any(|c| matches!(c, Condition::Keyframes { .. })) || html::needs_marker(&rule.selector, &held) {
                 continue;
             }
+            let marker = scope.get_or_insert_with(|| new_id(html::SCOPE_MARKER.trim_end_matches('_')));
             rule.selector = if variables::mode_of(&rule.selector).is_some() {
                 // A mode is set above the component, or on it.
                 format!("{0} :where([{marker}]), {0}:where([{marker}])", rule.selector.trim())
             } else {
-                html::scope_selector(&rule.selector, &marker)
+                html::scope_selector(&rule.selector, marker)
             };
         }
-        // A nested instance's root mirrors its own component's template root.
-        let roots: HashSet<_> = def.component.template_root_ids.iter().chain(def.instances.iter().map(|i| &i.root_id)).cloned().collect();
-        for node in &mut def.template {
-            if let Node::Element(e) = node && roots.contains(&e.id) {
+    }
+    let Some(marker) = scope else { return };
+    // A nested instance's root mirrors its own component's template root.
+    let nested: HashSet<_> = ops.iter().filter_map(|op| match op {
+        Operation::InstanceRestore { instance } => Some(instance.root_id.clone()),
+        _ => None,
+    }).collect();
+    for op in ops {
+        let Operation::ComponentDefine { template, .. } = op else { continue };
+        for node in template {
+            if let Node::Element(e) = node && (e.parent_id.is_none() || nested.contains(&e.id)) {
                 e.attributes.insert(marker.as_str().into(), String::new());
             }
         }
@@ -140,11 +146,18 @@ fn css_inputs(definitions: &[Definition]) -> HashMap<String, BTreeSet<String>> {
     let mut inputs = HashMap::<String, BTreeSet<String>>::new();
     // Dependencies come first, so a nested component's props are known by now.
     for def in definitions {
+        let svg = svg_ids(&def.template);
         let mut names = BTreeSet::new();
+        for prop in &def.component.props {
+            if let PropKind::Attribute { target, attribute } = &prop.kind && svg.contains(target) && paint(attribute) {
+                names.insert(prop.name.clone());
+            }
+        }
         for (id, part) in def.component.program.iter().flat_map(|p| &p.parts) {
-            let svg = def.template.iter().any(|n| n.as_element().is_some_and(|e| e.id == *id && e.namespace == Namespace::Svg));
             part.styles.values().for_each(|expr| props_in_expr(expr, &mut names));
-            part.attrs.iter().filter(|(name, _)| svg && paint(name)).for_each(|(_, expr)| props_in_expr(expr, &mut names));
+            if svg.contains(id) {
+                part.attrs.iter().filter(|(name, _)| paint(name)).for_each(|(_, expr)| props_in_expr(expr, &mut names));
+            }
             if let Some(nested) = nested_inputs(&def.instances, id, &inputs) {
                 part.forward.iter().filter(|(name, _)| nested.contains(*name)).for_each(|(_, expr)| props_in_expr(expr, &mut names));
             }
@@ -170,6 +183,10 @@ fn props_in_expr(expr: &Expr, names: &mut BTreeSet<String>) {
     }
 }
 
+fn svg_ids(template: &[Node]) -> HashSet<String> {
+    template.iter().filter_map(Node::as_element).filter(|e| e.namespace == Namespace::Svg).map(|e| e.id.clone()).collect()
+}
+
 fn paint(name: &str) -> bool {
     variables::SVG_PAINT_ATTRIBUTES.contains(&name)
 }
@@ -190,7 +207,7 @@ fn visit_values(def: &mut Definition, inputs: &HashMap<String, BTreeSet<String>>
             if let PropValue::Text(text) = value { visit(text) }
         }
     }
-    let svg: HashSet<_> = def.template.iter().filter_map(|node| node.as_element().filter(|e| e.namespace == Namespace::Svg).map(|e| e.id.clone())).collect();
+    let svg = svg_ids(&def.template);
     for node in &mut def.template {
         if let Node::Element(e) = node {
             e.styles.values_mut().for_each(&mut *visit);

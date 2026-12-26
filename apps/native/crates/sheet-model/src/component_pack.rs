@@ -154,6 +154,7 @@ impl Snapshot {
                 ops.push(Operation::InstanceRestore { instance });
             }
         }
+        styles::scope_owned(&self.definitions, &mut ops);
         Ok((id, ops))
     }
 }
