@@ -304,3 +304,48 @@ fn the_worker_syncs_both_ways() {
     edit(&frame_file(&root.join("designs/home")), "300px", "512px");
     until(&|| text(&db, &id).contains("512px"));
 }
+
+#[cfg(unix)]
+#[test]
+fn project_operations_accept_symlinked_paths() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let real = tmp.path().join("real");
+    let alias = tmp.path().join("alias");
+    fs::create_dir(&real).expect("dir");
+    std::os::unix::fs::symlink(&real, &alias).expect("symlink");
+    let db = Db::in_memory().expect("db");
+
+    let opened = db.open_project(&alias).expect("open via symlink");
+    assert_eq!(opened.root, real.canonicalize().expect("canonical"));
+
+    let created = db.create_in_project("Card", Some(&alias)).expect("create via symlink");
+    let loose = db.create("Moved").expect("library design");
+    db.add_to_project(&loose.id, &alias).expect("add via symlink");
+    assert_eq!(db.heads_in(Some(&alias)).expect("heads via symlink").len(), 2);
+
+    db.set_current_project(None).expect("clear current");
+    assert!(db.current_project().expect("none").is_none());
+    db.set_current_project(Some(&alias)).expect("select via symlink");
+    assert_eq!(db.current_project().expect("selected").map(|p| p.root), Some(opened.root));
+
+    db.close_project(&alias).expect("close via symlink");
+    assert!(db.projects().expect("closed").is_empty());
+    assert!(db.design_files(&created.id).expect("unlinked").is_none());
+
+    // A stored project root that is later replaced by a symlink to another open project must still
+    // resolve to itself rather than redirecting operations to the other project.
+    let dir_a = tmp.path().join("project_a");
+    let dir_b = tmp.path().join("project_b");
+    fs::create_dir(&dir_a).expect("dir a");
+    fs::create_dir(&dir_b).expect("dir b");
+    let proj_a = db.open_project(&dir_a).expect("open a");
+    let proj_b = db.open_project(&dir_b).expect("open b");
+    let b_design = db.create_in_project("Keep", Some(&proj_b.root)).expect("create in b");
+    fs::remove_dir_all(&proj_a.root).expect("remove a");
+    std::os::unix::fs::symlink(&proj_b.root, &proj_a.root).expect("replace a with symlink to b");
+    db.close_project(&proj_a.root).expect("close a");
+    let remaining = db.projects().expect("remaining");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].root, proj_b.root);
+    assert!(db.design_files(&b_design.id).expect("b design still linked").is_some());
+}

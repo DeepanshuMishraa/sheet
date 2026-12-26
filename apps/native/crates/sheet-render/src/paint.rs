@@ -737,21 +737,21 @@ pub(crate) fn transform_svg_path(d: &str, m: [f32; 6]) -> String {
 
     let mut out = String::with_capacity(d.len() + 32);
     let (mut cx, mut cy, mut sx0, mut sy0) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let mut cmd = b' ';
+    let mut cmd = b'\0';
     loop {
         skip_ws(&mut i);
         if i >= bytes.len() { break; }
         if bytes[i].is_ascii_alphabetic() {
             cmd = bytes[i];
             i += 1;
-        } else if cmd == b' ' {
+        } else if cmd == b'\0' {
             break;
         }
         match cmd {
             b'Z' | b'z' => {
                 out.push('Z');
                 cx = sx0; cy = sy0;
-                cmd = b' ';
+                cmd = b'\0';
             }
             b'M' | b'm' => {
                 let Some(x) = read_num(&mut i) else { break };
