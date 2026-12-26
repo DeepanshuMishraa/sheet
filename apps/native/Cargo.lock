@@ -3918,6 +3918,7 @@ dependencies = [
  "rune-host",
  "rune-image",
  "rune-staging",
+ "serde_json",
  "sheet-appkit",
  "sheet-css",
  "sheet-db",

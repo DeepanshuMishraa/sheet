@@ -2042,7 +2042,6 @@ impl Paint<'_> {
             Some(frame) => frame.next(i)?,
             None => Op::new(self.doc, self.styled, self.layout, i),
         };
-        let media = id.and_then(|id| self.media_frame(id, node, w, h));
         let base = || {
             let e = el().absolute(rect[0], rect[1]).size(w.max(0.0), h.max(0.0));
             match id {
@@ -2074,7 +2073,7 @@ impl Paint<'_> {
                 let Content::Text(run) = &child.content else { return None };
                 let [tx, ty, tw, th] = child.rect;
                 let text = self.text(text, run, b.children[0], tw, th);
-                let text = if let Some(px) = media {
+                let text = if let Some(px) = self.media_frame(id, node, w, h) {
                     base().child(media_layer(px, w, h, &corners_elliptical(s, w, h))).child(text.absolute(tx - x, ty - y))
                 } else {
                     text.key(id.to_owned()).absolute(tx - parent[0], ty - parent[1])
@@ -2087,6 +2086,7 @@ impl Paint<'_> {
             }
             Op::Group(group) => group,
         };
+        let media = id.and_then(|id| self.media_frame(id, node, w, h));
         let radii = group.radii;
         let mut content = Vec::with_capacity(b.children.len() + 1);
         content.extend(media.map(|px| media_layer(px, w, h, &radii)));

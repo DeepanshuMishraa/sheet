@@ -3635,17 +3635,17 @@ fn three_stills_are_cached_and_play_uses_depth_orbit_and_zoom() {
     behind.position[2] = -1.;
     scene.objects.push(behind);
     let mut renderer = Renderer::new(scene);
-    let frame = renderer.render([128,128],View::default());
+    let frame = renderer.render([128,128],View::default()).rgba();
     let center = (64*128+64)*4;
     assert_eq!(&frame[center..center+4], &[255,102,0,255]);
     assert_eq!(frame[3], 0);
     assert_eq!(frame,first.rgba());
-    let turn = renderer.render([128,128],View { yaw: 1., ..Default::default() });
+    let turn = renderer.render([128,128],View { yaw: 1., ..Default::default() }).rgba();
     assert_ne!(frame,turn);
-    let close = renderer.render([128,128],View { zoom: 2., ..Default::default() });
+    let close = renderer.render([128,128],View { zoom: 2., ..Default::default() }).rgba();
     let count = |rgba: &[u8]| rgba.chunks_exact(4).filter(|p| p[3]>0).count();
     assert!(count(&close)>count(&frame)*3);
-    assert_eq!(frame,renderer.render([128,128],View::default()));
+    assert_eq!(frame,renderer.render([128,128],View::default()).rgba());
 
     // Keep alternating between views so stale spans show up in either buffer.
     let live = rune::Pixels::new();
@@ -3673,9 +3673,9 @@ fn three_geometry_is_visible_and_can_cross_the_camera_plane() {
         scene.objects[0].mesh.as_mut().expect("mesh").geometry = shape;
         scene.objects[0].spin = [0.2,0.7,0.];
         let mut renderer = Renderer::new(scene);
-        let frame = renderer.render([100,100],View::default());
+        let frame = renderer.render([100,100],View::default()).rgba();
         assert!(frame.chunks_exact(4).filter(|p| p[3]>0).count()>200);
-        assert_ne!(frame, renderer.render([100,100],View { seconds: 1., ..Default::default() }));
+        assert_ne!(frame, renderer.render([100,100],View { seconds: 1., ..Default::default() }).rgba());
     }
     let mut scene = Scene::parse(include_str!("../../sheet-model/tests/fixtures/three.json")).expect("scene");
     scene.camera.position[2] = 0.3;
@@ -3715,4 +3715,67 @@ fn three_svg_export_embeds_the_rendered_layer() {
     let svg = svg_of(&format!("<div data-sheet-three='{data}' style='width:120px;height:90px'></div>"));
     assert!(svg.contains("data:image/png;base64,"));
     assert!(!svg.contains("BoxGeometry"));
+}
+
+#[test]
+fn three_hidden_layers_do_not_warm_the_still_cache() {
+    let data = include_str!("../../sheet-model/tests/fixtures/three.json");
+    for rule in ["visibility:hidden", "opacity:0"] {
+        let doc = Document::empty("hidden", "Hidden", 0.);
+        let html = format!("<div data-sheet-three='{data}' style='width:120px;height:90px;{rule}'></div>");
+        let plan = doc.import_html(&html, sheet_model::html::Target::Append { parent: None }).expect("markup");
+        let doc = doc.apply(&sheet_model::Transaction::new("Insert", plan.operations)).expect("insert").document;
+        let images = Images::default();
+        let (styled, layout) = lay_out(&doc, &None, &images);
+        let paint = Paint { doc: &doc, styled: &styled, layout: &layout, media: &NoMedia, images: &images, scale: 1., skip: None };
+        assert!(paint.boxed(paint.roots()[0], [0., 0.], &|_| None).is_none());
+        assert!(images.three.get().is_none(), "{rule}");
+    }
+}
+
+#[test]
+fn three_overdraw_retries_before_caching_or_presenting_nearer_geometry() {
+    use crate::three::{Renderer, Stills, View};
+    use sheet_model::three::{Geometry, Scene};
+    let fixture = include_str!("../../sheet-model/tests/fixtures/three.json");
+    let mut scene = Scene::parse(fixture).expect("scene");
+    let mut front = scene.objects.remove(0);
+    for _ in 0..24 {
+        let mut plane = Scene::parse(fixture).expect("plane").objects.remove(0);
+        plane.mesh.as_mut().expect("material").geometry = Geometry::PlaneGeometry(20., 20., 1, 1);
+        scene.objects.push(plane);
+    }
+    front.position[2] = 1.;
+    front.mesh.as_mut().expect("front").color = 0x00ff00;
+    scene.objects.push(front);
+    let data = serde_json::to_string(&scene).expect("data");
+    let cache = Stills::default();
+    let still = || cache.get(&data, 256., 256., 1.).expect("still");
+    let pixels = still();
+    assert_eq!(pixels.signature(), still().signature());
+    let (w, h) = pixels.size();
+    assert!(w < 256 && w == h, "expected a reduced render");
+    let center = ((h / 2 * w + w / 2) * 4) as usize;
+    let rgba = pixels.rgba();
+    assert_eq!(&rgba[center..center + 4], &[0, 255, 0, 255]);
+    assert_eq!(&rgba[..4], &[255, 102, 0, 255]);
+    let live = rune::Pixels::new();
+    Renderer::new(scene).present([256, 256], View::default(), &live);
+    assert_eq!(live.size(), pixels.size());
+    assert_eq!(live.rgba(), rgba);
+}
+
+#[test]
+fn three_wireframes_clip_long_edges_before_sampling() {
+    use sheet_model::three::{Geometry, Scene};
+    let mut scene = Scene::parse(include_str!("../../sheet-model/tests/fixtures/three.json")).expect("scene");
+    scene.objects[0].position = [0.; 3];
+    let mesh = scene.objects[0].mesh.as_mut().expect("plane");
+    mesh.geometry = Geometry::PlaneGeometry(100., 100., 1, 1);
+    mesh.wireframe = true;
+    let frame = crate::three::Renderer::new(scene).render([1000, 1000], Default::default());
+    assert_eq!(frame.size(), (1000, 1000));
+    for (y, row) in frame.rgba().chunks_exact(4000).enumerate() {
+        assert!(row.chunks_exact(4).any(|pixel| pixel[3] == 255), "gap at row {y}");
+    }
 }

@@ -35,6 +35,7 @@ impl<'a> Target<'a> {
         camera: &Camera,
         zoom: f32,
         background: Option<u32>,
+        budget: usize,
     ) -> Self {
         let n = (w * h) as usize;
         depth.resize(n, 0.);
@@ -58,9 +59,12 @@ impl<'a> Target<'a> {
             far: camera.far,
             depth,
             rgba,
-            // Bound pathological overdraw, even for hand-edited documents.
-            budget: (n * 16).clamp(500_000, 12_000_000),
+            budget,
         }
+    }
+
+    pub fn exhausted(&self) -> bool {
+        self.budget == 0
     }
 
     pub fn triangle(&mut self, mut tri: [Vertex; 3], wire: bool) {
@@ -156,11 +160,33 @@ impl<'a> Target<'a> {
     }
 
     fn line(&mut self, a: Vertex, b: Vertex) {
+        // Clip the parameter interval first. Depth and colour use the same
+        // endpoints as the screen coordinates, even on very long edges.
+        let (mut enter, mut exit) = (0.0_f32, 1.0_f32);
+        for (start, end, limit) in [(a.p.x, b.p.x, self.width), (a.p.y, b.p.y, self.height)] {
+            if start == end {
+                if start < 0. || start >= limit as f32 {
+                    return;
+                }
+                continue;
+            }
+            let t0 = -start / (end - start);
+            let t1 = (limit as f32 - start) / (end - start);
+            enter = enter.max(t0.min(t1));
+            exit = exit.min(t0.max(t1));
+            if enter > exit {
+                return;
+            }
+        }
+        let (a, b) = (a.lerp(b, enter), a.lerp(b, exit));
         let len = (b.p - a.p).truncate().abs().max_element().ceil() as usize;
-        let steps = len.clamp(1, 4096).min(self.budget);
-        self.budget -= steps;
+        let steps = len.clamp(1, self.width.max(self.height));
+        self.budget = self.budget.saturating_sub(steps);
+        if self.exhausted() {
+            return;
+        }
         for i in 0..steps {
-            let v = a.lerp(b, i as f32 / steps as f32);
+            let v = a.lerp(b, (i as f32 + 0.5) / steps as f32);
             let x = v.p.x as usize;
             let y = v.p.y as usize;
             if v.p.x >= 0. && v.p.y >= 0. && x < self.width && y < self.height {

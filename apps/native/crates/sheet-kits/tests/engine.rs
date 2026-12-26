@@ -180,8 +180,9 @@ fn main() {
     if std::env::args().any(|a| a == engine::WORKER) {
         std::process::exit(engine::worker());
     }
-    let checks: [(&str, fn()); 10] = [
+    let checks: [(&str, fn()); 11] = [
         ("three_scene", three_scene),
+        ("three_parent_transforms", three_parent_transforms),
         ("an_older_drawing_is_drawn_again", an_older_drawing_is_drawn_again),
         ("what_a_control_opens_is_kept", what_a_control_opens_is_kept),
         ("motion_comes_along", motion_comes_along),
@@ -218,4 +219,37 @@ fn three_scene() {
     assert!(engine::three("return { update() {} }", 1.).expect_err("no callbacks").contains("spin"));
     assert!(engine::three(&" ".repeat(65537), 1.).is_err());
     assert!(engine::three("while(true){}", 1.).is_err());
+}
+
+fn three_parent_transforms() {
+    let source = r#"
+        scene.position.set(1, 2, -1);
+        scene.scale.set(2, 3, 1);
+        const parent = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());
+        parent.material.visible = false;
+        parent.position.y = 4;
+        parent.add(new THREE.Mesh(new THREE.SphereGeometry(), new THREE.MeshNormalMaterial()));
+        const hidden = new THREE.Group();
+        hidden.visible = false;
+        hidden.add(new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshNormalMaterial()));
+        const point = new THREE.PointLight();
+        point.position.set(1, 2, 3);
+        const sun = new THREE.DirectionalLight();
+        sun.position.set(1, 0, 1);
+        sun.target.position.set(1, 1, 1);
+        scene.add(parent, hidden, point, sun, sun.target);
+    "#;
+    let data = engine::three(source, 1.).expect("transformed scene");
+    let scene: Value = serde_json::from_str(&data).expect("scene");
+    let objects = scene["objects"].as_array().expect("objects");
+    assert_eq!(objects.len(), 4, "root, hidden material, visible child and target");
+    assert_eq!(objects[0]["position"], serde_json::json!([1, 2, -1]));
+    assert_eq!(objects[0]["scale"], serde_json::json!([2, 3, 1]));
+    assert_eq!(objects[1]["parent"], 0);
+    assert_eq!(objects[1]["position"][1], 4);
+    assert!(objects[1]["mesh"].is_null());
+    assert_eq!(objects[2]["parent"], 1);
+    assert!(objects[2]["mesh"]["geometry"]["SphereGeometry"].is_array());
+    assert_eq!(scene["lights"][0]["position"], serde_json::json!([3, 8, 2]));
+    assert_eq!(scene["lights"][1]["position"], serde_json::json!([0, -1, 0]));
 }

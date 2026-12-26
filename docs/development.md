@@ -48,6 +48,8 @@ The MCP operation [`insertThree`](mcp-and-agents.md#build-a-threejs-scene) uses 
 
 `sheet-render/src/three` projects and depth-tests triangles into a cached still. Play owns the camera, geometry and depth buffers separately. On desktop it sends only the latest requested pose to the existing worker pool. The paired editor uses the same renderer in Wasm. Up to 16 visible layers share a 1.5 megapixel live budget. Static layers redraw on input. Animated layers request frames during visible Play, subject to reduced motion.
 
+If overlapping geometry exhausts the raster budget, the renderer retries the whole scene at a lower resolution. Only complete frames reach the still cache, Play or image exports. The layer dimensions and exported TypeScript stay unchanged.
+
 From `apps/native`, run `cargo test -p sheet-render --lib three_frame_cost -- --ignored --nocapture` for the CPU rendering time of a lit 21,120-triangle knot at 1035 × 816. This excludes compositing, presentation and input latency.
 
 ### Web version

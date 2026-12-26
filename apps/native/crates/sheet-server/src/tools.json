@@ -236,7 +236,7 @@
     }},
     "operations":[
       {"op":"insertIcon","required":["designId","library","name"],"optional":["parentId","pageId","color","size","variant","strokeWidth"]},
-      {"op":"insertThree","required":["designId","code"],"optional":["name","parentId","pageId","replaceId","width","height","left","top","expectedRevision","idempotencyKey"],"note":"Three.js TS body with THREE, scene, camera (z=5). Add Mesh/Group, Box/Plane/Sphere/Cylinder/Cone/Torus/TorusKnot/Icosahedron/Octahedron/TetrahedronGeometry, opaque Basic/Standard/Normal, ambient/directional/point lights. userData.spin=[x,y,z] rad/s. No imports, DOM or loop."},
+      {"op":"insertThree","required":["designId","code"],"optional":["name","parentId","pageId","replaceId","width","height","left","top","expectedRevision","idempotencyKey"],"note":"Three.js TS body with THREE, scene, camera (z=5). Add Mesh/Group, Box/Plane/Sphere/Cylinder/Cone/Torus/TorusKnot/Icosahedron/Octahedron/TetrahedronGeometry, opaque Basic/Standard/Normal, ambient/directional/point lights. userData.spin=[x,y,z] rad/s. No imports, DOM or animation callbacks."},
       {"op":"insertShader","required":["designId","shader"],"optional":["parentId","pageId","width","height","left","top","params"]},
       {"op":"insertSvg","required":["designId","svg"],"optional":["name","parentId","pageId","size","color","left","top"]},
       {"op":"captureWebsite","required":["designId","url"],"optional":["pageId","replaceId","expectedRevision","width","height","fullPage","waitMs"]},

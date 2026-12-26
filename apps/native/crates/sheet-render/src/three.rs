@@ -64,14 +64,37 @@ impl Renderer {
     /// Reclaim the previous frame when the compositor has finished with it.
     /// The initial canvas still may be larger than the live resolution.
     pub fn present(&mut self, size: [u32; 2], view: View, pixels: &Pixels) {
-        let rgba = self.render(size, view);
+        let (size, rgba) = self.rasterize(size, view);
         let previous = pixels.replace(size[0], size[1], rgba);
         if previous.len() == (size[0] * size[1] * 4) as usize {
             self.spare = previous;
         }
     }
 
-    pub fn render(&mut self, size: [u32; 2], view: View) -> Vec<u8> {
+    pub fn render(&mut self, size: [u32; 2], view: View) -> Pixels {
+        let ([w, h], rgba) = self.rasterize(size, view);
+        Pixels::from_rgba(w, h, rgba)
+    }
+
+    // Never publish partial geometry. Halving both axes quarters the pixel
+    // work while the allowance halves, bounding total work across retries.
+    fn rasterize(&mut self, mut size: [u32; 2], view: View) -> ([u32; 2], Vec<u8>) {
+        let mut budget = (size[0] as usize * size[1] as usize * 16).clamp(500_000, 12_000_000);
+        loop {
+            // At one pixel the triangle limit alone bounds work: at most two
+            // clipped triangles and three wire samples each per source face.
+            if size == [1, 1] {
+                budget = usize::MAX;
+            }
+            if let Some(rgba) = self.try_render(size, view, budget) {
+                return (size, rgba);
+            }
+            size = size.map(|side| side.div_ceil(2).max(1));
+            budget = (budget / 2).max(500_000);
+        }
+    }
+
+    fn try_render(&mut self, size: [u32; 2], view: View, budget: usize) -> Option<Vec<u8>> {
         if self.shapes.is_empty() {
             self.shapes.extend(self.scene.objects.iter().map(|o| o.mesh.as_ref().map(|m| Shape::new(m.geometry))));
         }
@@ -80,7 +103,7 @@ impl Renderer {
         let eye = orbit * Vec3::from(camera.position);
         let to_eye = (orbit * Quat::from_array(camera.rotation)).conjugate();
         let mut target =
-            Target::new(&mut self.depth, std::mem::take(&mut self.spare), size, camera, view.zoom, self.scene.background);
+            Target::new(&mut self.depth, std::mem::take(&mut self.spare), size, camera, view.zoom, self.scene.background, budget);
         let lights: Vec<_> = self
             .scene
             .lights
@@ -170,9 +193,13 @@ impl Renderer {
                     }
                 }
                 target.triangle(tri, mesh.wireframe);
+                if target.exhausted() {
+                    self.spare = target.rgba;
+                    return None;
+                }
             }
         }
-        target.rgba
+        Some(target.rgba)
     }
 }
 
@@ -213,7 +240,7 @@ impl Stills {
             }
         }
         let mut renderer = Renderer::new(Scene::parse(data).ok()?);
-        let pixels = Pixels::from_rgba(size[0], size[1], renderer.render(size, View::default()));
+        let pixels = renderer.render(size, View::default());
         let mut cache = self.0.lock().ok()?;
         cache.push_front((data.to_owned(), size, pixels.clone()));
         let mut total = 0;

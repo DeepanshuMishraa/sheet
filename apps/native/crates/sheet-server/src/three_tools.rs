@@ -39,10 +39,16 @@ impl Call<'_> {
                     styles.insert(key.into(), format!("{n}px"));
                 }
             }
-            let home = parent.or(page);
-            let free = replace.is_none() && home.is_none_or(|id| doc.is_page_node(id));
+            let home = parent.or(page).map(str::to_owned);
+            let free = replace.is_none() && home.as_deref().is_none_or(|id| doc.is_page_node(id));
             if free || left.is_some() || top.is_some() {
-                let (x, y) = if free { doc.free_frame_spot(home) } else { (0., 0.) };
+                let (x, y) = match home.as_deref() {
+                    Some(id) if free && doc.is_bounded_page(&home) => {
+                        doc.bounded_frame_spot(id, width.unwrap_or(640.), height.unwrap_or(480.), left, top)?
+                    }
+                    _ if free => doc.free_frame_spot(home.as_deref()),
+                    _ => (0., 0.),
+                };
                 styles.insert("position".into(), "absolute".into());
                 for (key, coordinate, default) in [("left", left, x), ("top", top, y)] {
                     if let Some(n) = coordinate.or(replace.is_none().then_some(default)) {
@@ -74,8 +80,8 @@ impl Call<'_> {
                 Operation::NodeInsert {
                     node: Node::Element(ElementNode {
                         id: id.clone(),
-                        parent_id: home.map(str::to_owned),
-                        order: doc.next_order(home),
+                        order: doc.next_order(home.as_deref()),
+                        parent_id: home,
                         namespace: Namespace::Html,
                         tag: "div".into(),
                         attributes,

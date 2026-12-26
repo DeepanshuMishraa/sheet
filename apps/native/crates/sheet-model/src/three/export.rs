@@ -90,7 +90,7 @@ impl Scene {
                         writeln!(out, "      emissive: new THREE.Color({r}, {g}, {b}),")?;
                     }
                 }
-                if m.flat {
+                if m.flat && m.material != Material::MeshBasicMaterial {
                     writeln!(out, "      flatShading: true,")?;
                 }
                 if m.double {

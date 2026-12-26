@@ -112,9 +112,9 @@ impl Geometry {
             }
             TorusGeometry(r, t, x, y, a) if valid(r) && valid(t) && x.min(y) >= 3 && angle(a) => 2 * area(x, y),
             TorusKnotGeometry(r, t, x, y, p, q) if valid(r) && valid(t) && x.min(y) >= 3 && p.min(q) > 0 => 2 * area(x, y),
-            IcosahedronGeometry(r, d) | OctahedronGeometry(r, d) | TetrahedronGeometry(r, d) if valid(r) => {
-                20 * (u64::from(d) + 1).pow(2)
-            }
+            IcosahedronGeometry(r, d) if valid(r) => 20 * (u64::from(d) + 1).pow(2),
+            OctahedronGeometry(r, d) if valid(r) => 8 * (u64::from(d) + 1).pow(2),
+            TetrahedronGeometry(r, d) if valid(r) => 4 * (u64::from(d) + 1).pow(2),
             _ => return Err("Check positive dimensions and segment counts on the Three.js geometry.".into()),
         };
         Ok(count)

@@ -12,6 +12,7 @@ use sheet_model::{
 };
 use sheet_render::{
     Images, Media, MediaFrame,
+    paint::BoxTransform,
     three::{Renderer, View, resolution},
 };
 
@@ -33,10 +34,16 @@ struct Layer {
     frames: Arc<Frames>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct Request {
+    size: [u32; 2],
+    view: View,
+}
+
 struct Frames {
     pixels: Pixels,
     renderer: Mutex<Renderer>,
-    pending: Mutex<Option<View>>,
+    pending: Mutex<Option<Request>>,
 }
 
 impl Layer {
@@ -50,7 +57,7 @@ impl Layer {
             let (w, h) = p.size();
             w < size[0] || h < size[1] || (w * size[1]).abs_diff(h * size[0]) > w.max(h)
         });
-        let pixels = poster.unwrap_or_else(|| Pixels::from_rgba(size[0], size[1], renderer.render(size, view)));
+        let pixels = poster.unwrap_or_else(|| renderer.render(size, view));
         let layer = Self {
             data: data.into(),
             size,
@@ -67,30 +74,30 @@ impl Layer {
 
     fn draw(&self) {
         let Ok(mut pending) = self.frames.pending.lock() else { return };
-        if pending.replace(self.view).is_some() {
+        if pending.replace(Request { size: self.size, view: self.view }).is_some() {
             return;
         }
         drop(pending);
-        self.frames.schedule(self.size);
+        self.frames.schedule();
     }
 }
 
 impl Frames {
-    fn schedule(self: &Arc<Self>, size: [u32; 2]) {
+    fn schedule(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         let result = sheet_render::workers::spawn_background(move || {
             let Some(frames) = weak.upgrade() else { return };
-            let Some(view) = frames.pending.lock().ok().and_then(|v| *v) else { return };
+            let Some(request) = frames.pending.lock().ok().and_then(|v| *v) else { return };
             let Ok(mut renderer) = frames.renderer.lock() else { return };
-            renderer.present(size, view, &frames.pixels);
+            renderer.present(request.size, request.view, &frames.pixels);
             drop(renderer);
             let Ok(mut pending) = frames.pending.lock() else { return };
-            if *pending == Some(view) {
+            if *pending == Some(request) {
                 *pending = None;
             } else {
                 // Yield the worker to other layers before taking the latest pose.
                 drop(pending);
-                frames.schedule(size);
+                frames.schedule();
             }
         });
         if result.is_err() && let Ok(mut pending) = self.pending.lock() {
@@ -110,11 +117,13 @@ impl Scenes {
         }
         let (doc, styled, layout) = frame;
         let mut old = std::mem::take(&mut self.layers);
-        let Some(&i) = layout.by_node.get(root) else { return };
-        let viewport = layout.boxes[i].rect;
+        let Some(&root_index) = layout.by_node.get(root) else { return };
+        let viewport = layout.boxes[root_index].rect;
         let visible = |id: &str| {
             let b = &layout.boxes[*layout.by_node.get(id)?];
-            let mut rect = clipped_rect(b.rect, viewport)?;
+            // Walk outwards. A parent's overflow clips in its local box before
+            // the parent's transform maps the result into the next space.
+            let mut rect = b.rect;
             for i in std::iter::successors(Some(b.styled), |&i| styled.nodes[i].parent) {
                 let node = &styled.nodes[i];
                 let s = &node.style;
@@ -130,8 +139,15 @@ impl Scenes {
                         [y, h] = [rect[1], rect[3]];
                     }
                     rect = clipped_rect(rect, [x, y, w, h])?;
+                    if !s.transforms().is_empty() {
+                        rect = BoxTransform::new(layout.boxes[j].rect, s).bounds(rect);
+                    }
+                    if j == root_index {
+                        break;
+                    }
                 }
             }
+            clipped_rect(rect, viewport)?;
             Some(b.rect)
         };
         // Share the budget so a large first layer cannot starve the next one.
@@ -142,11 +158,20 @@ impl Scenes {
         for (id, [_, _, w, h]) in visible {
             let Some(data) = doc.element(id).and_then(|n| n.attributes.get(ATTRIBUTE)) else { continue };
             let size = resolution(w, h, 1.5, demand(w, h) * share);
-            if let Some(layer) =
-                old.remove(id).filter(|l| l.size == size && l.data == *data).or_else(|| Layer::new(data, size, clock, images))
-            {
-                self.layers.insert(id.clone(), layer);
-            }
+            let layer = match old.remove(id).filter(|l| l.data == *data) {
+                Some(mut layer) => {
+                    if layer.size != size {
+                        layer.size = size;
+                        layer.draw();
+                    }
+                    layer
+                }
+                None => {
+                    let Some(layer) = Layer::new(data, size, clock, images) else { continue };
+                    layer
+                }
+            };
+            self.layers.insert(id.clone(), layer);
         }
     }
 
@@ -201,3 +226,6 @@ impl Media for Editor {
         self.shader_frames.frame(id)
     }
 }
+
+#[cfg(test)]
+mod tests;

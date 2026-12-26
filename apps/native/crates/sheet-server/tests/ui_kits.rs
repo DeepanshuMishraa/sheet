@@ -136,3 +136,36 @@ fn three_native_reader_and_export_agree_on_primitive_constructors() {
         assert!(ts.contains("new THREE.IcosahedronGeometry(1, 0)"));
     });
 }
+
+#[test]
+fn three_scenes_wrap_on_bounded_pages_and_stop_when_full() {
+    with_server(|call| {
+        let design = call("design", json!({"op":"createDesign","name":"Placement"})).expect("design");
+        let id = &design["id"];
+        let code = "scene.add(new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshNormalMaterial()));";
+        for open in [false, true] {
+            let page = call("design", json!({"op":"createPage","designId":id,"open":open,"width":768,"height":600})).expect("page");
+            let args = json!({"op":"insertThree","designId":id,"pageId":page["pageId"],"code":code});
+            let first = call("insert", args.clone()).expect("first scene");
+            let second = call("insert", args.clone());
+            let doc = call("inspect", json!({"op":"getWebDocument","designId":id})).expect("document");
+            let style = |receipt: &Value| &doc["document"]["nodes"][receipt["nodeId"].as_str().expect("id")]["styles"];
+            if open {
+                assert_eq!(style(&first)["left"], "80px");
+                assert_eq!(style(&second.expect("open page"))["left"], "768px");
+            } else {
+                assert_eq!(style(&first)["left"], "0px");
+                assert_eq!(style(&first)["top"], "0px");
+                assert!(second.expect_err("full page").contains("fit"));
+                assert_eq!(doc["revision"], first["revision"]);
+                let mut small = args;
+                small["height"] = json!(100);
+                let wrapped = call("insert", small).expect("room on a second row");
+                let doc = call("inspect", json!({"op":"getWebDocument","designId":id})).expect("updated");
+                let style = &doc["document"]["nodes"][wrapped["nodeId"].as_str().expect("id")]["styles"];
+                assert_eq!(style["left"], "0px");
+                assert_eq!(style["top"], "480px");
+            }
+        }
+    });
+}

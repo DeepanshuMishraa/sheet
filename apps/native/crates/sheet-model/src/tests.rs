@@ -3269,3 +3269,30 @@ fn three_checks_external_scene_data_before_allocating_geometry_or_exporting() {
         assert!(three::Scene::parse(&invalid).is_err(), "{invalid}");
     }
 }
+
+#[test]
+fn three_polyhedra_use_their_own_face_count_at_the_triangle_limit() {
+    let source = include_str!("../tests/fixtures/three.json");
+    for (shape, last) in [("Tetrahedron", 127), ("Octahedron", 89), ("Icosahedron", 56)] {
+        let scene = |detail| {
+            let geometry = format!("{shape}Geometry\":[1,{detail}]");
+            three::Scene::parse(&source.replace("BoxGeometry\":[2,1.5,0.5,1,1,1]", &geometry))
+        };
+        assert!(scene(last).is_ok(), "{shape} at detail {last}");
+        assert!(scene(last + 1).is_err(), "{shape} over the limit");
+    }
+}
+
+#[test]
+fn three_typescript_only_sets_flat_shading_on_materials_that_accept_it() {
+    let source = include_str!("../tests/fixtures/three.json").replace("\"flat\":false", "\"flat\":true");
+    for material in ["MeshBasicMaterial", "MeshNormalMaterial", "MeshStandardMaterial"] {
+        let data = source.replace("MeshBasicMaterial", material);
+        let patch = NodePatch::Element {
+            tag: None, styles: Default::default(), attributes: [(three::ATTRIBUTE.into(), Some(data))].into(),
+        };
+        let tx = Transaction::new("Insert", vec![Operation::NodePatch { id: "b".into(), patch }]);
+        let code = sample().apply(&tx).expect("patch").document.to_three(Some("b")).expect("module");
+        assert_eq!(code.contains("flatShading: true"), material != "MeshBasicMaterial", "{material}");
+    }
+}
