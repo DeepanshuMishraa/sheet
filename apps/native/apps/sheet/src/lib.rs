@@ -510,6 +510,7 @@ impl App {
                 // It missed agents' writes and its shaders while it was behind.
                 ed.observe_agents(&self.presence, sheet_db::now_ms());
                 ed.reload_external(db);
+                ed.load_canvas_guides(db);
                 // The player drew another screen meanwhile: hand it this one's plan again.
                 ed.sync_shaders();
                 if !ed.refresh_comments(db) {

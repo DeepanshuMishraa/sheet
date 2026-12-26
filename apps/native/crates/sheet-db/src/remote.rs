@@ -379,8 +379,10 @@ impl Db {
                         if old.is_empty() { break; }
                         let skip = old.len().saturating_sub(len - i);
                         let offset = old[..=skip].iter().position(|g| {
+                            (g.spacing, g.rgb, g.opacity, g.visible) == (row.spacing, row.rgb, row.opacity, row.visible)
+                        }).or_else(|| old[..=skip].iter().position(|g| {
                             (g.spacing, g.rgb, g.opacity) == (row.spacing, row.rgb, row.opacity)
-                        }).unwrap_or(0);
+                        })).unwrap_or(0);
                         if grids[i].legacy {
                             *row = Grid { spacing: row.spacing, rgb: row.rgb, opacity: row.opacity,
                                 visible: row.visible, ..old[offset] };
@@ -672,6 +674,12 @@ mod tests {
         assert_eq!(rows[1], hidden);
         assert_eq!(edit(r#"[{"spacing":40,"rgb":1,"opacity":20,"visible":false}]"#), [hidden]);
         assert_eq!(edit(r#"[{"kind":"grid","spacing":40,"rgb":1,"opacity":20,"visible":false}]"#)[0].kind, GridKind::Grid);
+        // Deleting a visible Columns row while a hidden Rows row shares spacing/colour/opacity keeps Rows.
+        let cols = Grid { kind: GridKind::Columns, count: 12, gutter: 20, margin: 0, align: GridAlign::Stretch,
+            spacing: 8, rgb: 0, opacity: 10, visible: true };
+        let hidden_rows = Grid { kind: GridKind::Rows, count: 6, visible: false, ..cols };
+        db.set_frame_grids(&id, "f", &[cols, hidden_rows]).expect("save two");
+        assert_eq!(edit(r#"[{"spacing":8,"rgb":0,"opacity":10,"visible":false}]"#), [hidden_rows]);
     }
 
     #[test]

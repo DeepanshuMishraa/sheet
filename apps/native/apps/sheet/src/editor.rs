@@ -377,6 +377,8 @@ pub struct Editor {
     /// View > Design grids. The grids themselves belong to their frames.
     pub layout_grids: bool,
     pub(crate) canvas_guides: HashMap<PageId, Vec<sheet_db::guides::CanvasGuide>>,
+    /// False when the last `design_guides` read failed, blocking writes so empty state cannot wipe saved guides.
+    pub(crate) canvas_guides_loaded: bool,
     pub(crate) frame_grids: crate::frame_grids::FrameGrids,
     /// The Components panel's height at the press while the rule above it is dragged; the
     /// height itself is a preference (`Prefs::components_h`), kept across launches.
@@ -899,6 +901,7 @@ impl Editor {
             pixel_grid: true,
             layout_grids: true,
             canvas_guides: Default::default(),
+            canvas_guides_loaded: true,
             frame_grids: Default::default(),
             components_resize: None,
             css_open: false,
@@ -2988,6 +2991,10 @@ impl Editor {
 
     fn commit_step(&mut self, db: &Db, tx: &Transaction, change: Option<crate::guides::PageChange>) -> Option<Step> {
         let Some(change) = change else { return self.commit(db, tx).map(|tx| Step::Edit(tx, None)) };
+        if !self.canvas_guides_loaded {
+            self.load_canvas_guides(db);
+            if !self.canvas_guides_loaded { return None; }
+        }
         let (pages, reverse) = change.plan(self);
         let inverse = self.commit_edit(db, tx, &[], true, &pages)?;
         for (page, guides) in pages { self.replace_guides(page, guides); }

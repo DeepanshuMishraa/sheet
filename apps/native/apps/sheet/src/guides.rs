@@ -52,8 +52,14 @@ fn on_ruler(vertical: bool, pointer: [f32; 2]) -> bool {
 impl Editor {
     pub(crate) fn load_canvas_guides(&mut self, db: &Db) {
         match db.canvas_guides(&self.design.id) {
-            Ok(pages) => self.canvas_guides = pages,
-            Err(e) => self.status = Some(tr!("Could not read ruler guides ({{0}}). Reopen the design to try again.", e)),
+            Ok(pages) => {
+                self.canvas_guides = pages;
+                self.canvas_guides_loaded = true;
+            }
+            Err(e) => {
+                self.canvas_guides_loaded = false;
+                self.status = Some(tr!("Could not read ruler guides ({{0}}). Reopen the design to try again.", e));
+            }
         }
     }
 
@@ -73,7 +79,7 @@ impl Editor {
     pub(crate) fn ruler_drag(&mut self, db: &Db, vertical: bool, d: &Drag) {
         let pointer = if vertical { [d.x, d.y + RULER] } else { [d.x + RULER_SIDE, d.y] };
         if d.phase == Phase::Down {
-            if !self.gesture.is_idle() || !self.rulers || self.prototype.is_some() { return; }
+            if !self.gesture.is_idle() || !self.rulers || !self.canvas_guides_loaded || self.prototype.is_some() { return; }
             if self.page_guides().len() >= LIMIT {
                 self.status = Some(tr!("Each page can have up to {{0}} guides. Drag a guide back to its ruler to remove it.", LIMIT));
                 return;
@@ -87,7 +93,7 @@ impl Editor {
 
     /// Called only on a press that reached the canvas, never on a resize handle.
     pub(crate) fn grab_guide(&mut self, pointer: [f32; 2]) -> bool {
-        if !self.rulers || !self.gesture.is_idle() { return false; }
+        if !self.rulers || !self.canvas_guides_loaded || !self.gesture.is_idle() { return false; }
         let distance = |g: &CanvasGuide| {
             let i = axis(g.vertical);
             (pointer[i] - (g.at * self.zoom + self.pan[i])).abs()
@@ -108,7 +114,7 @@ impl Editor {
             return;
         }
         self.gesture = Gesture::Idle;
-        if d.cancelled() || !self.rulers || !preview.at.is_finite() { return; }
+        if d.cancelled() || !self.rulers || !self.canvas_guides_loaded || !preview.at.is_finite() { return; }
         let mut guides = self.page_guides().to_vec();
         let remove = on_ruler(preview.vertical, pointer);
         match index {

@@ -3759,3 +3759,59 @@ fn ruler_guides_follow_page_promotion_undo_redo_and_restoration() {
         assert_eq!(db.canvas_guides(&ed.design.id).expect("restored"), ed.canvas_guides);
     });
 }
+
+#[test]
+fn failed_guide_load_blocks_overwrites_and_tab_reactivation_reloads_guides() {
+    use sheet_db::guides::CanvasGuide;
+    let dir = tempfile::tempdir().expect("sandbox");
+    let path = dir.path().join("test.db");
+    let mut app = App::init_at(path.clone(), true);
+    app.create();
+    let first_id = app.editor().expect("first").design.id.clone();
+    let first = CanvasGuide { vertical: true, at: 50. };
+    let second_guide = CanvasGuide { vertical: false, at: 90. };
+    let mut second = None;
+    app.with_editor(|ed, db| {
+        ed.add_page(db);
+        second = ed.page.clone();
+        db.set_canvas_guides(&ed.design.id, None, &[first]).expect("first");
+        db.set_canvas_guides(&ed.design.id, second.as_deref(), &[second_guide]).expect("second");
+        ed.load_canvas_guides(db);
+        ed.delete_page(db, &None);
+        assert_eq!(ed.page_guides(), [second_guide]);
+    });
+    // Park the first tab, make design_guides unreadable, then reactivate and try to undo.
+    app.create();
+    let conn = rusqlite::Connection::open(&path).expect("conn");
+    conn.execute("ALTER TABLE design_guides RENAME TO design_guides_hidden", []).expect("hide");
+    app.open(&first_id);
+    app.with_editor(|ed, db| {
+        assert!(!ed.canvas_guides_loaded);
+        let pages_before = ed.doc.pages().len();
+        // Undo of a page deletion refuses while guides are unreadable without dropping the undo entry.
+        ed.undo(db);
+        assert_eq!(ed.doc.pages().len(), pages_before);
+        // Ordinary document edits still work while guides are unreadable.
+        ed.add_rect(db, [10., 10., 40., 40.]);
+        assert!(ed.selected.is_some());
+        ed.undo(db);
+    });
+    // Once design_guides is readable again, undoing the page delete reloads guides and restores both pages.
+    conn.execute("ALTER TABLE design_guides_hidden RENAME TO design_guides", []).expect("restore");
+    app.with_editor(|ed, db| {
+        ed.undo(db);
+        assert!(ed.canvas_guides_loaded);
+        assert_eq!(ed.doc.pages().len(), 2);
+        assert_eq!(ed.page_guides(), [first]);
+        assert_eq!(ed.canvas_guides.get(&second).map(Vec::as_slice), Some(&[second_guide][..]));
+        assert_eq!(db.canvas_guides(&ed.design.id).expect("restored"), ed.canvas_guides);
+    });
+    // Park again, update guides externally in the db, then reactivate and confirm the fresh guides load.
+    app.create();
+    let updated = CanvasGuide { vertical: false, at: 120. };
+    app.db.as_ref().expect("db").set_canvas_guides(&first_id, None, &[updated]).expect("external update");
+    app.open(&first_id);
+    let ed = app.editor().expect("reactivated");
+    assert!(ed.canvas_guides_loaded);
+    assert_eq!(ed.page_guides(), [updated]);
+}
