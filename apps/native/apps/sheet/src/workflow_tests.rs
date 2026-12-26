@@ -2405,6 +2405,40 @@ fn shift_dragging_an_instance_along_a_frame_edge_keeps_it_inside() {
 }
 
 #[test]
+fn shift_dragging_an_instance_keeps_it_in_frame_after_panning_mid_drag() {
+    use rune::{Mods, PhysicalInput};
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| {
+        ed.add_rect(db, [80., 80., 480., 300.]);
+        ed.add_rect(db, [110., 90., 60., 30.]);
+        ed.define_component(db);
+        ed.fitted = true;
+        ed.set_camera([60., 60.], 1.);
+    });
+    let mut rt = rune::Runtime::new(app, crate::view, (1440., 900.), rune::Env::default());
+    rt.hooks.on_mods = Some(crate::on_modifiers);
+    rt.frame(0.);
+    rt.frame(0.001);
+    let ed = rt.state.editor().expect("editor");
+    let id = ed.selected_instance().expect("instance").0.root_id.clone();
+    let frame = ed.doc.roots[0].clone();
+    let (x, y) = (ed.viewport[0] + ed.pan[0] + 140., ed.viewport[1] + ed.pan[1] + 105.);
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::SHIFT));
+    rt.pointer_move(x + 150., y - 35.);
+    rt.frame(1.);
+    // Wheel panning mid-drag shifts the camera, not the press point on the locked axis.
+    rt.update(|s, _| s.editor_mut().expect("pan").set_camera([60., 160.], 1.));
+    rt.pointer_up(x + 150., y - 35.);
+    rt.frame(2.);
+    let ed = rt.state.editor().expect("drop");
+    assert_eq!(ed.doc.nodes[&id].parent_id(), Some(frame.as_str()));
+    assert_eq!(ed.displayed_rect(&id), Some([260., 90., 60., 30.]));
+}
+
+#[test]
 fn shift_projects_the_slot_preview_and_drop_even_without_pointer_motion() {
     use rune::{Mods, PhysicalInput};
     // Either the raw pointer or the locked pointer is over the slot, never both.

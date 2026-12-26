@@ -2511,7 +2511,7 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx, sp
             if !(mods.cmd || mods.ctrl)
                 && let Some(id) = deepest.as_deref().and_then(|id| ed.held_layer(id))
             {
-                let gesture = ed.begin_move(&id);
+                let gesture = ed.begin_move(&id, p);
                 if gesture != Gesture::Inert {
                     ed.gesture = gesture;
                     return;
@@ -2522,7 +2522,7 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx, sp
             if (!cfg!(target_os = "macos") || ed.left_open) && let Some(id) = hit.as_deref() {
                 navigation::reveal_row(ed, id, tx);
             }
-            ed.gesture = hit.as_deref().map_or(Gesture::Inert, |id| ed.begin_move(id));
+            ed.gesture = hit.as_deref().map_or(Gesture::Inert, |id| ed.begin_move(id, p));
         }
         Phase::Move if matches!(ed.gesture, Gesture::Reordering { .. }) => {
             let moved = [d.dx / ed.zoom, d.dy / ed.zoom];

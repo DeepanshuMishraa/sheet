@@ -214,6 +214,15 @@ fn closest_catch_wins_with_stable_line_priority_on_ties() {
     assert_eq!(snap.apply([110., 0.], 6., None)[0], 112.);
     assert_eq!(snap.guides.len(), 1);
     assert_eq!(snap.gaps.len(), 2);
+    // Compare the rounded alignment landing (117), not the unrounded centre (116.5),
+    // against the closer spacing landing (112).
+    let mut rounded = snapping([0., 10., 40., 20.], &[
+        [0., 0., 40., 60.], [56., 0., 40., 60.], [96., 150., 81., 20.],
+    ]);
+    let zoom = 0.77_f32;
+    assert_eq!(rounded.apply([88. / zoom, 0.], super::REACH / zoom, None)[0], 112.);
+    assert_eq!(rounded.gaps.len(), 2);
+    assert!(rounded.guides.is_empty());
 }
 
 #[test]
@@ -251,7 +260,7 @@ fn selected_siblings_snap_by_their_union_not_the_held_box_or_its_contents() {
         ed.select(Some(ids[2].clone()));
         ed.select_pointer(ids[3].clone(), true);
         for held in &ids[2..] {
-            let super::Gesture::Moving { mut snap, .. } = ed.begin_move(held) else { panic!("moving") };
+            let super::Gesture::Moving { mut snap, .. } = ed.begin_move(held, [0., 0.]) else { panic!("moving") };
             assert_eq!(snap.rect, [340., 90., 100., 20.]);
             assert_eq!(snap.siblings, [[60., 80., 40., 60.], [116., 80., 40., 60.]]);
             assert_eq!(snap.parent, Some([20., 20., 600., 400.]));
@@ -279,7 +288,7 @@ fn spacing_respects_screen_slop_reach_and_live_modifiers() {
         ed.add_rect(db, [56., 0., 40., 60.]);
         ed.add_rect(db, [107., 10., 40., 20.]);
         ed.set_camera([0., 0.], 2.);
-        ed.gesture = ed.begin_move(ed.selected.as_deref().expect("layer"));
+        ed.gesture = ed.begin_move(ed.selected.as_deref().expect("layer"), [0., 0.]);
         let preview = |ed: &super::Editor| {
             let super::Gesture::Moving { moved, snap, .. } = &ed.gesture else { panic!("moving") };
             (*moved, snap.gaps.len())

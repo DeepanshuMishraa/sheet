@@ -50,6 +50,8 @@ pub struct Snapping {
     parent: Option<Rect>,
     /// Built on the first move past slop, never for a click or resize.
     spaces: Option<[Vec<Spacing>; 2]>,
+    /// Page position of the press that started a move, fixed across mid-drag camera pans.
+    pub(crate) press: [f32; 2],
     /// Replay the same pointer when a modifier changes without motion.
     last: Option<MovePointer>,
     pub guides: Vec<Guide>,
@@ -76,13 +78,16 @@ impl Snapping {
             if locked == Some(axis) { continue; }
             let line = nearest(rect, targets.clone(), moved[axis], axis, reach, slack);
             aligned[axis] = line.map(|d| (moved[axis] + d).round());
-            // A line wins a tie. Compare whole-point landings, not the corrections
-            // from different edges, which can round differently at fractional zoom.
+            // A line wins a tie. Compare resolved whole-point landings, not unrounded
+            // corrections, which can round farther away or differ at fractional zoom.
             let distance = |s: &Spacing| (s.start - rect[axis]).abs();
             spaced[axis] = spaces[axis].iter().copied()
                 .filter(|s| distance(s) <= reach && s.overlap(rect, axis).is_some())
                 .min_by(|a, b| distance(a).total_cmp(&distance(b)))
-                .filter(|s| line.is_none_or(|l| distance(s) < l.abs() || aligned[axis] == Some(s.start - self.rect[axis])));
+                .filter(|s| aligned[axis].is_none_or(|a| {
+                    let landing = s.start - self.rect[axis];
+                    (landing - moved[axis]).abs() < (a - moved[axis]).abs() || landing == a
+                }));
             out[axis] = spaced[axis].map(|s| s.start - self.rect[axis]).or(aligned[axis]).unwrap_or(moved[axis]);
         }
         rect[0] = self.rect[0] + out[0];
@@ -377,25 +382,23 @@ fn guides(rect: Rect, targets: impl Iterator<Item = Rect>, axis: usize, slack: f
     }
 }
 
-/// Pointer travel in screen points and both ends of the drag in page points.
+/// Pointer travel in screen points and current pointer position in page points.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct MovePointer {
     travel: [f32; 2],
-    press: [f32; 2],
     at: [f32; 2],
 }
 
 impl Editor {
     /// The drop point follows the axis lock, but not the pull of a nearby guide.
     pub fn preview_move(&mut self, d: &rune::Drag, at: [f32; 2], mods: Mods) -> ([f32; 2], bool) {
-        let pointer = MovePointer { travel: [d.dx, d.dy], press: self.to_page([d.start_x, d.start_y]), at };
-        self.steer_move(pointer, mods)
+        self.steer_move(MovePointer { travel: [d.dx, d.dy], at }, mods)
     }
 
     /// Return the drop point and whether a guide or a slot needs redrawing.
     fn steer_move(&mut self, pointer: MovePointer, mods: Mods) -> ([f32; 2], bool) {
         let zoom = self.zoom;
-        let MovePointer { travel, press, mut at } = pointer;
+        let MovePointer { travel, mut at } = pointer;
         let Gesture::Moving { id, rest, moved, snap, .. } = &mut self.gesture else { return (at, false) };
         let guided = snap.showing();
         snap.last = Some(pointer);
@@ -403,7 +406,7 @@ impl Editor {
         let locked = mods.shift.then(|| usize::from(travel[0].abs() >= travel[1].abs()));
         if let Some(axis) = locked {
             moved[axis] = 0.0;
-            at[axis] = press[axis];
+            at[axis] = snap.press[axis];
         }
         if !(mods.cmd || mods.ctrl) && travel[0].hypot(travel[1]) > SLOP {
             *moved = snap.apply(*moved, REACH / zoom, locked);
