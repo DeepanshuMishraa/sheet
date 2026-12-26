@@ -82,9 +82,38 @@ enum Output {
 
 type ResultOfJob = Result<Output, Message>;
 
+struct PreviewTarget {
+    doc: std::sync::Weak<sheet_model::Document>,
+    scope: Scope,
+    format: ExportFormat,
+    svg: Option<(f32, bool)>,
+    embed_fonts: bool,
+}
+
+impl PreviewTarget {
+    fn of(ed: &Editor) -> Self {
+        Self {
+            doc: Arc::downgrade(&ed.doc),
+            scope: ed.export_scope(Source::Panel),
+            format: ed.export_format,
+            svg: (ed.export_format == ExportFormat::Svg).then_some((ed.export_scale, ed.export_outline_text)),
+            embed_fonts: ed.export_format == ExportFormat::Html && ed.export_embed_fonts,
+        }
+    }
+
+    fn current(&self, ed: &Editor) -> bool {
+        self.doc.ptr_eq(&Arc::downgrade(&ed.doc))
+            && self.scope == ed.export_scope(Source::Panel)
+            && self.format == ed.export_format
+            && self.svg == (ed.export_format == ExportFormat::Svg).then_some((ed.export_scale, ed.export_outline_text))
+            && self.embed_fonts == (ed.export_format == ExportFormat::Html && ed.export_embed_fonts)
+    }
+}
+
 struct Job {
     generation: u64,
     kind: Kind,
+    preview: Option<PreviewTarget>,
     done: mpsc::Receiver<ResultOfJob>,
 }
 
@@ -151,7 +180,8 @@ impl App {
             ed.exports.pending.retain(|job| job.kind != kind);
         }
         if kind == Kind::Copy { ed.exports.copy = Some(generation); }
-        ed.exports.pending.push(Job { generation, kind, done });
+        let preview = (kind == Kind::Preview).then(|| PreviewTarget::of(ed));
+        ed.exports.pending.push(Job { generation, kind, preview, done });
         ed.set_notice(notice!("Preparing export…"));
         tx.wake_after(Duration::from_millis(16));
 
@@ -184,13 +214,17 @@ impl App {
                 let images = images.synchronous();
                 let mut made = Made::default();
                 let many = files.len() > 1;
-                let result = files.into_iter().try_for_each(|(name, request)| {
-                    let file = request.image(&doc, &images).map_err(|e| if many {
-                        notice!("{{0}} failed ({{1}}). Nothing was saved.", name, e)
-                    } else { Message::Plain(e) })?;
-                    made.push(name, file);
-                    Ok(())
-                });
+                let ((result, pending), missing) = sheet_render::Images::failing(|| sheet_render::Images::awaiting(|| {
+                    files.into_iter().try_for_each(|(name, request)| {
+                        let file = request.image(&doc, &images).map_err(|e| if many {
+                            notice!("{{0}} failed ({{1}}). Nothing was saved.", name, e)
+                        } else { Message::Plain(e) })?;
+                        made.push(name, file);
+                        Ok(())
+                    })
+                }));
+                made.notes.images_pending |= pending;
+                made.notes.images_missing |= missing;
                 let _ = worker.send(match result {
                     Ok(()) => finish(made),
                     Err(message) => Err(made.notes.failure(message)),
@@ -380,7 +414,9 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         match result {
             Err(e) => {
                 if job.kind == Kind::Copy { ed.exports.copy = None; }
-                ed.set_notice(Message::Series(vec![notice!("Could not prepare the export."), e]));
+                if job.preview.as_ref().is_none_or(|target| target.current(ed)) {
+                    ed.set_notice(Message::Series(vec![notice!("Could not prepare the export."), e]));
+                }
             }
             #[cfg(target_arch = "wasm32")]
             Ok(Output::WebSvg(svg, notes)) => copy_web_svg(app, job.generation, svg, notes),

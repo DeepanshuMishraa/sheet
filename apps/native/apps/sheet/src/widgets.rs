@@ -545,7 +545,10 @@ impl Notice {
     /// else a plain note.
     pub fn of(message: &str) -> Notice {
         // The name of a design or folder, or attached SVG fidelity notes, must not colour a confirmation as an error.
-        if ["Saved to ", "Restored “", "Switched to ", "Exported ", "Downloaded ", "Copied as SVG.", "Resolved the conflict"].iter().any(|done| message.starts_with(done)) {
+        if [
+            "Saved to ", "Restored “", "Switched to ", "Exported ", "Downloaded ",
+            "Copied as SVG.", "The browser copied the SVG as plain text only.", "Resolved the conflict",
+        ].iter().any(|done| message.starts_with(done)) {
             return Notice::Success;
         }
         let m = format!(" {} ", message.to_ascii_lowercase());

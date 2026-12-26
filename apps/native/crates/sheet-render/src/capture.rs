@@ -420,7 +420,10 @@ pub(crate) fn scene_for_roots(doc: Arc<Document>, opts: &CaptureOptions<'_>, roo
     let layers: Vec<&str> = layers.iter().copied().filter(|id| !inside(id)).collect();
     let whole = layers.is_empty() || page.as_deref().is_some_and(|page| layers == [page]);
     let viewport = viewport(&doc, &page, opts);
-    let (styled, layout) = lay_out_in(&doc, &page, viewport, opts.images);
+    // Layout probes natural sizes across the whole page; only the selected artwork's draws
+    // should contribute to loading/failure diagnostics, while external layout probes still count.
+    let ((styled, layout), (_, _, external)) = crate::Images::observe(|| lay_out_in(&doc, &page, viewport, opts.images));
+    crate::Images::note_observations((false, false, external));
     let boxes: Vec<usize> = match layers.as_slice() {
         [] => layout.boxes.first().map(|page| page.children.clone()).unwrap_or_default(),
         ids => ids.iter().filter_map(|id| layout.by_node.get(*id).copied()).collect(),
@@ -486,7 +489,8 @@ pub(crate) fn scene(doc: Arc<Document>, opts: &CaptureOptions<'_>, record: bool)
         None => None,
     };
     let size = viewport(&doc, &page, opts);
-    let (styled, layout) = lay_out_in(&doc, &page, size, opts.images);
+    let ((styled, layout), (_, _, external)) = crate::Images::observe(|| lay_out_in(&doc, &page, size, opts.images));
+    crate::Images::note_observations((false, false, external));
     let record_page = record && opts.root.is_none() && doc.nodes.len() >= crate::PARALLEL_NODES && crate::independent_part(&styled);
     let screen = opts.root
         .filter(|id| doc.nodes.get(*id).and_then(sheet_model::frames::DeviceFrame::of).is_some())

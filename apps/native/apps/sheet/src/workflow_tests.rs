@@ -2481,6 +2481,11 @@ fn svg_copies_files_and_layer_presets_report_the_exporters_notes() {
         crate::widgets::Notice::of("Downloaded a.svg. Backdrop blur was left out: SVG 1.1 can't blur what is behind a layer."),
         crate::widgets::Notice::Success
     );
+    assert_eq!(
+        crate::widgets::Notice::of("The browser copied the SVG as plain text only. Backdrop blur was left out: SVG 1.1 can't blur what is behind a layer."),
+        crate::widgets::Notice::Success
+    );
+    assert_eq!(crate::widgets::Notice::of("Could not copy as SVG."), crate::widgets::Notice::Error);
 }
 
 #[test]
@@ -2837,4 +2842,71 @@ fn loading_svg_preview_requests_an_svg_refresh_instead_of_drawing_a_canvas_previ
         assert!(!crate::panels::refresh_awaiting_export_preview(ed));
         assert!(ed.export_preview.is_none());
     });
+}
+
+#[test]
+fn native_svg_preview_reports_missing_css_background_images_and_drops_stale_preview_errors() {
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    let mut app = svg_editor();
+    let (bg_layer, healthy_layer) = {
+        let mut ids = None;
+        app.with_editor(|ed, db| {
+            let first = ed.doc.roots[0].clone();
+            let second = ed.doc.roots[1].clone();
+            ed.patch_styles(db, &first, [("background-image".into(), Some("url('/api/asset/missing_bg')".into()))].into(), "Missing bg");
+            ed.select(None);
+            assert!(ed.paste_html(db, "<img src='/api/asset/unrelated_broken' style='width:32px;height:32px'>"));
+            ed.select(Some(second.clone()));
+            ed.export_format = crate::editor::ExportFormat::Svg;
+            ed.export_selection = true;
+            ids = Some((first, second));
+        });
+        ids.expect("layers")
+    };
+    let (mut rt, _) = export_runtime(app);
+    // An unrelated broken <img> elsewhere on the page must not taint a healthy selection's preview.
+    rt.update(|app, tx| app.preview_svg(tx));
+    settle_export(&mut rt, |rt| rt.state.editor().and_then(|e| e.export_preview.as_ref()).is_some());
+    let ed = rt.state.editor().expect("editor");
+    assert_eq!(ed.export_preview.as_ref().expect("healthy preview").images, crate::panels::ImagesShown::All);
+    assert_eq!(ed.status.as_deref(), None);
+    let _ = healthy_layer;
+
+    // Previewing a layer whose own CSS background-image fails reports Failed and the missing-image note.
+    rt.update(|app, tx| {
+        let ed = app.editor_mut().expect("editor");
+        ed.select(Some(bg_layer));
+        ed.export_preview = None;
+        app.preview_svg(tx);
+    });
+    settle_export(&mut rt, |rt| rt.state.editor().and_then(|e| e.export_preview.as_ref()).is_some());
+    let ed = rt.state.editor().expect("editor");
+    assert_eq!(ed.export_preview.as_ref().expect("preview").images, crate::panels::ImagesShown::Failed);
+    let status = ed.status.as_deref().expect("missing-image status");
+    assert!(status.contains("Some pictures could not be loaded"), "{status}");
+
+    // Request a preview for a zero-sized layer, switch selection before polling, wait for the worker
+    // to finish returning Err(NotDrawn), and verify the stale preview error is discarded.
+    let timeout = Duration::from_secs(20);
+    let (completed, finished) = mpsc::channel();
+    rt.update(|app, tx| {
+        let (hidden, other) = {
+            let ed = app.editor_mut().expect("editor");
+            ed.set_notice(None);
+            (ed.doc.roots[0].clone(), ed.doc.roots[1].clone())
+        };
+        app.with_editor(|ed, db| {
+            ed.patch_styles(db, &hidden, [("width".into(), Some("0px".into())), ("height".into(), Some("0px".into()))].into(), "Zero");
+            ed.select(Some(hidden));
+        });
+        app.save_wake = Some(Arc::new(move || { let _ = completed.send(()); }));
+        app.preview_svg(tx);
+        app.save_wake = None;
+        app.editor_mut().expect("editor").select(Some(other));
+    });
+    finished.recv_timeout(timeout).expect("stale preview worker finished");
+    rt.frame(0.1);
+    assert_eq!(rt.state.editor().and_then(|e| e.status.as_deref()), None);
 }
