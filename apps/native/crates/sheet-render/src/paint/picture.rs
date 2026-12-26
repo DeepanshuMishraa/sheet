@@ -63,13 +63,14 @@ pub(crate) fn mask(doc: &Document, styled: &StyledTree, b: &LaidBox, id: &str) -
 fn raster(doc: &Document, styled: &StyledTree, b: &LaidBox, side: f32, whole: impl FnOnce(String) -> String) -> Option<rune::Pixels> {
     let [_, _, w, h] = b.rect;
     let side = side as u32;
+    let (view, to_box) = svg_view(&styled.nodes[b.styled].attributes, w, h);
     let mut writer = Writer {
-        doc, styled, view: svg_view(&styled.nodes[b.styled].attributes, w, h).0, sharp: side as f32 / w.max(h).max(f32::MIN_POSITIVE), fonts: Vec::new(),
+        doc, styled, view, sharp: side as f32 / w.max(h).max(f32::MIN_POSITIVE), fonts: Vec::new(),
         named: HashMap::new(), copies: HashMap::new(), next_copy: 0, queue: Vec::new(),
     };
     writer.name(b.styled, [false; 2]);
     let mut svg = String::new();
-    writer.write(b.styled, Role::Root(w, h), [None; 3], [false; 2], &mut svg);
+    writer.write(b.styled, Role::Root(w, h), [None; 3], [false; 2], to_box, &mut svg);
     let svg = whole(svg);
     effect::kept(format!("{side} {svg}"), || {
         let options = writer.fonts.into_iter().fold(rune::SvgRasterOptions::new(side), rune::SvgRasterOptions::font_bytes);
@@ -161,11 +162,11 @@ struct Writer<'a> {
     /// The element with each id, and whether the fill and stroke around it follow the text color.
     named: HashMap<&'a str, (usize, [bool; 2])>,
     /// The copy of an element that a `<use>` with this line draws, if it needs one.
-    copies: HashMap<(usize, Line<'a>), Option<String>>,
+    copies: HashMap<(usize, Line<'a>, [u32; 4]), Option<String>>,
     /// The first number that no copy has been named after.
     next_copy: usize,
     /// The copies that aren't written yet. A copy may use another, however many times over.
-    queue: Vec<(usize, Line<'a>, [bool; 2], String)>,
+    queue: Vec<(usize, Line<'a>, [bool; 2], [f32; 6], String)>,
 }
 
 /// Whether element `i` sets the paint `name`, and if so whether to the text color.
@@ -247,9 +248,10 @@ impl<'a> Writer<'a> {
     /// The id of what a `<use>` with this line draws, where that isn't what it points at. A steady
     /// line is written in pixels, and dashes by the length of their shape, so a shape can't leave them
     /// to each element that uses it.
-    fn copied(&mut self, node: &Styled, line: Line<'a>) -> Option<String> {
+    fn copied(&mut self, node: &Styled, line: Line<'a>, to_box: [f32; 6]) -> Option<String> {
         let (i, current) = self.target(node)?;
-        if let Some(copy) = self.copies.get(&(i, line)) {
+        let key = (i, line, [to_box[0], to_box[1], to_box[2], to_box[3]].map(f32::to_bits));
+        if let Some(copy) = self.copies.get(&key) {
             return copy.clone();
         }
         let copy = (self.measures(i) && !self.circles(i)).then(|| loop {
@@ -259,31 +261,56 @@ impl<'a> Writer<'a> {
                 break id;
             }
         });
-        self.copies.insert((i, line), copy.clone());
+        self.copies.insert(key, copy.clone());
         if let Some(id) = &copy {
-            self.queue.push((i, line, current, id.clone()));
+            self.queue.push((i, line, current, to_box, id.clone()));
         }
         copy
     }
 
+    fn view_length(&self, value: &str) -> Option<f32> {
+        let raw = value.trim();
+        if let Some(pct) = raw.strip_suffix('%') {
+            let diag = self.view[0].hypot(self.view[1]) / std::f32::consts::SQRT_2;
+            pct.trim().parse::<f32>().ok().filter(|v| v.is_finite()).map(|p| p * diag / 100.0)
+        } else {
+            svg_length(raw)
+        }
+    }
+
+    fn view_dashes(&self, value: &str) -> Vec<f32> {
+        if value.split(',').any(|part| part.trim().is_empty()) {
+            return Vec::new();
+        }
+        value.split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|v| !v.is_empty())
+            .map(|v| self.view_length(v))
+            .collect::<Option<_>>()
+            .unwrap_or_default()
+    }
+
     /// What the line of an element is written with where Rune would measure it otherwise. It takes one that
     /// stays as wide in pixels of the picture, and knows nothing of `pathLength`.
-    fn measured(&self, node: &Styled, [width, dashes, offset]: Line) -> Vec<(&'static str, String)> {
+    fn measured(&self, node: &Styled, [width, dashes, offset]: Line, to_box: [f32; 6]) -> Vec<(&'static str, String)> {
         let steady = is_steady(node);
         let sharp = if steady { self.sharp } else { 1.0 };
-        let width = width.map_or(Some(1.0), svg_length).filter(|_| steady);
+        let width = width.map_or(Some(1.0), |v| self.view_length(v)).filter(|_| steady);
         let mut out: Vec<_> = width.map(|width| ("stroke-width", (width * sharp).to_string())).into_iter().collect();
-        let dashes = dashes.map(svg_dashes).unwrap_or_default();
+        let dashes = dashes.map(|v| self.view_dashes(v)).unwrap_or_default();
         if dashes.is_empty() {
             return out;
         }
         let shape = node.tag().and_then(|tag| shape_d_in(tag, self.view, &node.attributes));
-        let (length, unit) = shape.map_or((0.0, 1.0), |d| (path_length(&d), dash_unit(node, &d)));
+        let (length, unit) = shape.map_or((0.0, 1.0), |d| {
+            let unit = dash_unit(node, &d);
+            let length = if steady { path_length(&transform_svg_path(&d, to_box)) } else { path_length(&d) };
+            (length, unit)
+        });
         let period = dashes.iter().sum::<f32>() * unit;
         if !period.is_finite() || period <= 0.0 || length / period * dashes.len() as f32 / 2.0 > MOST_DASHES {
             out.push(("stroke-dasharray", "none".to_owned()));
         } else if steady || unit != 1.0 {
-            let offset = offset.and_then(svg_length).unwrap_or(0.0);
+            let offset = offset.and_then(|v| self.view_length(v)).unwrap_or(0.0);
             out.push(("stroke-dasharray", dashes.iter().map(|v| (v * unit * sharp).to_string()).collect::<Vec<_>>().join(" ")));
             out.push(("stroke-dashoffset", (offset * unit * sharp).to_string()));
         }
@@ -292,7 +319,7 @@ impl<'a> Writer<'a> {
 
     /// Writes element `i` and what is in it. `line` is what it inherits, and `current` says whether
     /// its parent's fill and stroke follow the text color, which each element inside reads anew.
-    fn write(&mut self, i: usize, role: Role, mut line: Line<'a>, mut current: [bool; 2], out: &mut String) {
+    fn write(&mut self, i: usize, role: Role, mut line: Line<'a>, mut current: [bool; 2], mut to_box: [f32; 6], out: &mut String) {
         use std::fmt::Write;
         let (doc, styled) = (self.doc, self.styled);
         let node: &Styled = &styled.nodes[i];
@@ -320,7 +347,10 @@ impl<'a> Writer<'a> {
         for (own, name) in line.iter_mut().zip(LINE) {
             *own = svg_own(node, name).or(*own);
         }
-        let copy = self.copied(node, line);
+        if !root {
+            to_box = mat_mul(to_box, parse_svg_transform(node.attributes.get("transform")));
+        }
+        let copy = self.copied(node, line, to_box);
         let round = round_d(node);
         let tag = if round.is_some() { "path" } else { tag };
         let _ = write!(out, "<{tag}");
@@ -330,7 +360,7 @@ impl<'a> Writer<'a> {
             out.push('"');
         };
         let text = matches!(node.tag(), Some("text" | "tspan"));
-        let measured = self.measured(node, line);
+        let measured = self.measured(node, line, to_box);
         let written = |name: &str| measured.iter().any(|(own, _)| *own == name);
         for (name, value) in &node.attributes {
             let name = name.as_str();
@@ -404,12 +434,12 @@ impl<'a> Writer<'a> {
         out.push('>');
         let inside = if let Role::Copy(_) = role { Role::Copy(None) } else { Role::Own };
         for &child in &node.children {
-            self.write(child, inside, line, current, out);
+            self.write(child, inside, line, current, to_box, out);
         }
         if root && !self.queue.is_empty() {
             out.push_str("<defs>");
-            while let Some((i, line, current, id)) = self.queue.pop() && out.len() < MOST_BYTES {
-                self.write(i, Role::Copy(Some(&id)), line, current, out);
+            while let Some((i, line, current, copy_box, id)) = self.queue.pop() && out.len() < MOST_BYTES {
+                self.write(i, Role::Copy(Some(&id)), line, current, copy_box, out);
             }
             out.push_str("</defs>");
         }

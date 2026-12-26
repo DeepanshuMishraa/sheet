@@ -1348,6 +1348,49 @@ fn svg_lines_of_a_long_axis_are_drawn() {
 }
 
 #[test]
+fn svg_picture_dashes_resolve_percent_offset_and_non_scaling_budget() {
+    // Percentage stroke-dashoffset and stroke-dasharray under pathLength normalization in picture mode.
+    let Some(page) = svg_pixels(
+        [100, 100],
+        "viewBox='0 0 100 100' preserveAspectRatio='xMinYMin slice'",
+        "<path d='M0 50H100' fill='none' stroke='#00f' stroke-width='10' pathLength='50' stroke-dasharray='10' stroke-dashoffset='10%'/>",
+        false,
+    ) else { return };
+    assert_pixels(&page, &[
+        (10, 50, WHITE, "first 20px shifted into gap by 10% offset"),
+        (30, 50, BLUE, "dash from 20..40"),
+        (50, 50, WHITE, "gap from 40..60"),
+        (70, 50, BLUE, "dash from 60..80"),
+        (90, 50, WHITE, "gap from 80..100"),
+    ]);
+
+    let Some(pct_dash) = svg_pixels(
+        [100, 100],
+        "viewBox='0 0 100 100' preserveAspectRatio='xMinYMin slice'",
+        "<path d='M0 50H100' fill='none' stroke='#00f' stroke-width='10' pathLength='50' stroke-dasharray='10%'/>",
+        false,
+    ) else { return };
+    assert_pixels(&pct_dash, &[
+        (10, 50, BLUE, "10% dash scaled by 2x pathLength -> 0..20"),
+        (30, 50, WHITE, "gap from 20..40"),
+    ]);
+
+    // Non-scaling-stroke dash budget must use transformed length, not source length.
+    let Some(scaled) = svg_pixels(
+        [100, 100],
+        "viewBox='0 0 1000000 1000000' preserveAspectRatio='xMinYMin slice'",
+        "<path d='M0 500000H1000000' fill='none' stroke='#00f' stroke-width='10' vector-effect='non-scaling-stroke' stroke-dasharray='5 3'/>",
+        false,
+    ) else { return };
+    assert_pixels(&scaled, &[
+        (2, 50, BLUE, "first 5px dash"),
+        (6, 50, WHITE, "3px gap must not turn solid"),
+        (10, 50, BLUE, "second 5px dash"),
+        (14, 50, WHITE, "second 3px gap must not turn solid"),
+    ]);
+}
+
+#[test]
 fn css_matrix_reaches_raster_and_vector_exports() {
     let mut d = doc();
     let Some(sheet_model::Node::Element(node)) = d.nodes.get_mut("b") else { panic!("missing child") };
