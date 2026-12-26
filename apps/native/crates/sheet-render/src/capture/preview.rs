@@ -1,6 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
-use sheet_css::style::Overflow;
+use super::visibility::intersection;
 use sheet_model::Document;
 
 use super::{BoxTransform, CaptureError, CaptureOptions, Captured, ImageFormat, MAX_SIDE, Scene, draw_observed, scene};
@@ -84,9 +84,10 @@ struct AtlasCell {
 
 fn atlas_view(cells: &Vec<AtlasCell>, _: &mut rune::Cx<Vec<AtlasCell>>) -> rune::El {
     let mut atlas = rune::el();
+    let budget = crate::three::StillBudget::default();
     for cell in cells {
         let [x, y, w, h] = cell.crop;
-        let page = super::scene_element(&cell.scene, cell.scale)
+        let page = super::scene_element(&cell.scene, cell.scale, &budget)
             .absolute(0., 0.).origin(0., 0.).scale(cell.scale);
         atlas = atlas.child(rune::el().absolute(x as f32, y as f32).size(w as f32, h as f32).clip_rounded(0.).child(page));
     }
@@ -125,10 +126,11 @@ fn page_atlas_with(gpu: Option<Arc<rune::render::Gpu>>, doc: Arc<Document>, page
     }
     let mut rt = rune::Runtime::new(cells, atlas_view, (width as f32, height as f32), rune::Env::new(false, 1.));
     rt.set_transparent(true);
-    let super::Drawn { mut rgba, approximate, .. } = super::draw_pixels(gpu.as_ref(), width, height, &mut rt, true)?;
+    let (drawn, painted) = crate::Images::painted(|| super::draw_pixels(gpu.as_ref(), width, height, &mut rt, true));
+    let super::Drawn { mut rgba, approximate, .. } = drawn?;
     super::straight_alpha(&mut rgba);
     let bytes = super::webp_bytes(&rgba, width, height, 72., 2)?;
-    Ok((Captured { bytes, width, height, format: ImageFormat::Webp, approximate: approximate || shaders_missing }, metadata))
+    Ok((Captured::painted(bytes, width, height, ImageFormat::Webp, approximate || shaders_missing, &painted), metadata))
 }
 
 impl PagePreview {
@@ -285,30 +287,8 @@ impl PreviewOptions {
     }
 }
 
-fn intersection([x, y, w, h]: [f32; 4], [l, t, a, b]: [f32; 4]) -> Option<[f32; 4]> {
-    let (left, top) = (x.max(l), y.max(t));
-    let (width, height) = ((x + w).min(l + a) - left, (y + h).min(t + b) - top);
-    (width > 0. && height > 0.).then_some([left, top, width, height])
-}
-
-fn in_frame(scene: &Scene, styled: usize, mut rect: [f32; 4]) -> bool {
-    let screen = scene.screen.map(|i| scene.layout.boxes[i].styled);
-    for i in std::iter::successors(Some(styled), |&i| scene.styled.nodes[i].parent) {
-        let node = &scene.styled.nodes[i];
-        let Some(&slot) = node.node_id().and_then(|id| scene.layout.by_node.get(id)) else { continue };
-        let s = &node.style;
-        if !s.visible || s.opacity <= 0.001 { return false; }
-        let bounds = scene.layout.boxes[slot].rect;
-        if i != styled && (s.overflow_x != Overflow::Visible || s.overflow_y != Overflow::Visible) {
-            let Some(clipped) = intersection(rect, bounds) else { return false };
-            rect = clipped;
-        }
-        if !s.transforms().is_empty() {
-            rect = BoxTransform::new(bounds, s).bounds(rect);
-        }
-        if screen == Some(i) { return intersection(scene.region, rect).is_some(); }
-    }
-    screen.is_none() && intersection(scene.region, rect).is_some()
+fn in_frame(scene: &Scene, styled: usize, rect: [f32; 4]) -> bool {
+    scene.shows_layer(styled, rect, |_| true)
 }
 
 /// Whether a shader that shows in the frame has no still to draw.
@@ -323,11 +303,13 @@ pub(super) fn shader_missing(scene: &Scene) -> bool {
 }
 
 fn skipped_images(scene: &Scene, painted: &crate::images::Painted, check_nested_svg: bool) -> Vec<SkippedImage> {
-    let reason = |src: &str| match painted.get(src.trim()) {
+    let reason = |src: &str| match painted.sources.get(src.trim()) {
         Some(reason) => *reason,
         None => scene.images.skipped(src),
     };
-    image_issues(&scene.styled, &scene.layout, check_nested_svg.then_some(scene.doc.as_ref()), reason, |id, rect| in_frame(scene, id, rect))
+    let mut skipped = image_issues(&scene.styled, &scene.layout, check_nested_svg.then_some(scene.doc.as_ref()), reason, |id, rect| in_frame(scene, id, rect));
+    skipped.extend(painted.rejected_layers.iter().map(|(id, &reason)| SkippedImage { node_id: id.clone(), reason }));
+    skipped
 }
 
 #[cfg(test)]
@@ -345,6 +327,23 @@ mod tests {
         ] {
             let (atlas, _) = page_atlas_with(None, Arc::new(sample), &[None], &crate::Images::default()).expect(name);
             assert_eq!(atlas.approximate, approximate, "{name}");
+        }
+    }
+
+    #[test]
+    fn three_atlas_shares_the_layer_limit_and_reports_omissions_across_pages() {
+        let scene = include_str!("../../../sheet-model/tests/fixtures/three.json");
+        let layer = format!("<div data-sheet-three='{scene}' style='position:absolute;left:0;top:0;width:16px;height:16px'></div>");
+        let mut sample = doc();
+        let pages = [None, Some("p".into())];
+        for (parent, count) in [("f", 8), ("p", 8), ("p", 1)] {
+            let plan = sample.import_html(&layer.repeat(count), sheet_model::html::Target::Append { parent: Some(parent) }).expect("layers");
+            sample = sample.apply(&sheet_model::Transaction::new("Insert", plan.operations)).expect("insert").document;
+            if parent == "f" { continue; }
+            let (atlas, cells) = page_atlas_with(None, Arc::new(sample.clone()), &pages, &crate::Images::default()).expect("atlas");
+            assert_eq!(cells.len(), 2);
+            assert_eq!(atlas.approximate, count == 1, "only the seventeenth layer is omitted");
+            assert!(!atlas.gpu_limited);
         }
     }
 
@@ -427,9 +426,9 @@ mod tests {
         }
         assert!(!drawn);
         assert_ne!(images.skipped("asset:late"), Some("pending"));
-        assert_eq!(painted.get("asset:late"), Some(&Some("pending")));
+        assert_eq!(painted.sources.get("asset:late"), Some(&Some("pending")));
         let (_, empty) = crate::Images::painted(|| ());
-        assert!(empty.is_empty());
+        assert!(empty.sources.is_empty());
     }
 }
 

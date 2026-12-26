@@ -66,6 +66,9 @@ pub enum Operation {
     SubtreeRestore { id: NodeId, previous: Option<crate::clipboard::Layers> },
     #[serde(rename = "node.patch")]
     NodePatch { id: NodeId, patch: NodePatch },
+    /// Undo only. A scene saved before validation cannot go through node.patch.
+    #[serde(rename = "node.restoreThree")]
+    NodeRestoreThree { id: NodeId, previous: String },
     #[serde(rename = "interaction.set")]
     InteractionSet { id: NodeId, interactions: Vec<Interaction> },
     #[serde(rename = "interaction.add")]
@@ -253,7 +256,7 @@ fn comp(reason: impl Into<String>) -> ApplyError {
 
 /// Layers keep the same rules at every door: `html.rs` and `jsx.rs` refuse event handlers,
 /// inline `style`, embedded documents and renderer ids, and the ops path must not let them in.
-fn check_attribute_key(key: &str) -> Result<(), ApplyError> {
+fn check_attribute(key: &str, value: &str) -> Result<(), ApplyError> {
     let lower = key.to_ascii_lowercase();
     if lower == "style" {
         return Err(comp(format!("`{key}` is not an attribute: put CSS in `styles`")));
@@ -267,22 +270,26 @@ fn check_attribute_key(key: &str) -> Result<(), ApplyError> {
     if lower == "data-sheet-node" {
         return Err(comp(format!("`{key}` is the node id, not an attribute")));
     }
+    if lower == crate::three::ATTRIBUTE && crate::three::Scene::parse(value).is_err() {
+        // Parser errors can include the supplied scene data.
+        return Err(comp("Invalid `data-sheet-three` value. Supply a valid Three.js scene or remove the attribute."));
+    }
     Ok(())
 }
 
 /// A key being set is refused; a `None` removal is how an older design is cleaned up.
 fn check_attribute_patch<K: AsRef<str>>(attributes: &BTreeMap<K, Option<String>>) -> Result<(), ApplyError> {
     for (raw, value) in attributes {
-        if value.is_some() {
-            check_attribute_key(raw.as_ref())?;
+        if let Some(value) = value {
+            check_attribute(raw.as_ref(), value)?;
         }
     }
     Ok(())
 }
 
 fn check_layer_attributes(attributes: &crate::Props) -> Result<(), ApplyError> {
-    for raw in attributes.keys() {
-        check_attribute_key(raw.as_ref())?;
+    for (raw, value) in attributes {
+        check_attribute(raw.as_ref(), value)?;
     }
     Ok(())
 }
@@ -480,28 +487,48 @@ impl Document {
                     }
                     inverse.push(Operation::NodeDelete { id: node.id().into() });
                 }
-                Operation::NodePatch { id, patch } => {
+                Operation::NodePatch { id, .. } | Operation::NodeRestoreThree { id, .. } => {
                     if doc.is_bound(id) {
                         return Err(ApplyError::BoundToComponent { id: id.clone() });
                     }
                     let current = doc.nodes.content_mut(id).ok_or_else(|| ApplyError::MissingNode { id: id.clone(), op: "node.patch" })?;
-                    match (current, patch) {
-                        (Node::Text(t), NodePatch::Text { text }) => {
+                    match (current, op) {
+                        (Node::Element(e), Operation::NodeRestoreThree { previous, .. }) => {
+                            let key = crate::three::ATTRIBUTE;
+                            let replaced = e.attributes.insert(key.into(), previous.clone());
+                            inverse.push(Operation::NodePatch {
+                                id: id.clone(),
+                                patch: NodePatch::Element {
+                                    tag: None, attributes: [(key.into(), replaced)].into(), styles: BTreeMap::new(),
+                                },
+                            });
+                        }
+                        (Node::Text(t), Operation::NodePatch { patch: NodePatch::Text { text }, .. }) => {
                             let prev = std::mem::replace(&mut t.text, text.clone());
                             inverse.push(Operation::NodePatch { id: id.clone(), patch: NodePatch::Text { text: prev } });
                         }
-                        (Node::Element(e), NodePatch::Element { tag, attributes, styles }) => {
+                        (Node::Element(e), Operation::NodePatch { patch: NodePatch::Element { tag, attributes, styles }, .. }) => {
                             if let Some(tag) = tag {
                                 check_layer_tag(tag)?;
                             }
                             check_attribute_patch(attributes)?;
                             let prev_tag = tag.as_ref().map(|t| std::mem::replace(&mut e.tag, t.clone()));
-                            let prev_attrs = merge(&mut e.attributes, attributes);
+                            let mut prev_attrs = merge(&mut e.attributes, attributes);
                             let prev_styles = merge(&mut e.styles, styles);
-                            inverse.push(Operation::NodePatch {
-                                id: id.clone(),
-                                patch: NodePatch::Element { tag: prev_tag, attributes: prev_attrs, styles: prev_styles },
-                            });
+                            // Keep valid edits on the ordinary inverse path. Only an old
+                            // malformed scene needs the restore operation reserved for undo.
+                            if let Some(Some(old)) = prev_attrs.get(crate::three::ATTRIBUTE)
+                                && crate::three::Scene::parse(old).is_err()
+                            {
+                                inverse.push(Operation::NodeRestoreThree { id: id.clone(), previous: old.clone() });
+                                prev_attrs.remove(crate::three::ATTRIBUTE);
+                            }
+                            if inverse.len() == start || prev_tag.is_some() || !prev_attrs.is_empty() || !prev_styles.is_empty() {
+                                inverse.push(Operation::NodePatch {
+                                    id: id.clone(),
+                                    patch: NodePatch::Element { tag: prev_tag, attributes: prev_attrs, styles: prev_styles },
+                                });
+                            }
                         }
                         _ => return Err(ApplyError::PatchKindMismatch { id: id.clone() }),
                     }

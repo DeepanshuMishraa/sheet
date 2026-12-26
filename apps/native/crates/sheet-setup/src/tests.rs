@@ -207,7 +207,7 @@ fn installed_tool_catalog_matches_the_server_schema() {
             .map(|key| key.as_str().expect("argument name").to_owned()).collect()
     };
     assert_eq!(tools.len(), 19);
-    assert_eq!(documented_fields.len(), 66);
+    assert_eq!(documented_fields.len(), 67);
     for tool in &tools {
         let name = tool["name"].as_str().expect("tool name");
         if let Some(operations) = tool["operations"].as_array() {

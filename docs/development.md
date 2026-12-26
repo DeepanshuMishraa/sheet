@@ -42,6 +42,20 @@ QuickJS is C, so it runs only in child processes, which the app starts and never
 - Added kits live in `ui-kits/` beside the database, one `.kit` file each: how it looks, then its source, both compressed.
 - A paired browser hears which kits there are on the `/library` stream and fetches each from `/kit/<id>`. `POST /kits` adds one and `POST /kit/<id>/delete` removes one, both on the desktop.
 
+### Three.js scenes
+
+The MCP operation [`insertThree`](mcp-and-agents.md#build-a-threejs-scene) uses a separate entry point in the kit reader. From `apps/native/crates/sheet-kits/js`, run `bun install --frozen-lockfile && bun run build:three` to regenerate the checked-in `../src/three.js`. The interpreter exits after one builder. It has no host callbacks. The model validates the graph again when reading a design, including shapes, segment counts and parent indices. The layer holds this data in `data-sheet-three`. Export writes constructors from these values.
+
+`sheet-render/src/three` projects and depth-tests triangles into a cached still. Play owns the camera, geometry and depth buffers separately. On desktop it sends only the latest requested pose to the existing worker pool. The paired editor uses the same renderer in Wasm. Up to 16 visible layers share a 1.5 megapixel live budget. Static layers redraw on input. Animated layers request frames during visible Play, subject to reduced motion.
+
+If overlapping geometry exhausts the raster budget, the renderer retries the whole scene at a lower resolution. The still cache looks up the requested size and counts the pixels actually retained toward its 4 megapixel limit. The layer dimensions and exported TypeScript stay unchanged.
+
+A capture checks the crop, transforms, filters and ancestor clips before requesting a Three.js still. A frame, including a multi-page atlas, admits up to 16 distinct visible layers and 8 million pixels of stills. Layers with identical scene data count separately. When blending repaints a layer, it reuses that layer's first result. Each new request must fit before rendering. If the renderer reduces a still, later layers can use the remaining pixels.
+
+Plain raster captures and page atlases set `approximate` when they omit a scene. MCP screenshots and image exports report budget omissions in `skippedImages` with reason `three-capture-budget`. A malformed scene from an older document gets `invalid-three-scene`. New inserts and attribute patches validate scene data before committing.
+
+From `apps/native`, run `cargo test -p sheet-render --lib three_frame_cost -- --ignored --nocapture` for the CPU rendering time of a lit 21,120-triangle knot at 1035 × 816. This excludes compositing, presentation and input latency.
+
 ### Web version
 
 The browser keeps two Cache Storage caches: `sheet-program` (the WebAssembly, by build) and `sheet-kept` (the library, thumbnails, designs and pictures, each with its revision). `web.rs` shows a kept copy at once and `Remote` holds edits until the owner's live copy arrives. `boot.js` asks for the library, and a linked design, before the program starts. The relay sends compressed streams when asked with `gzip`; its cloud copy answers while a desktop is silent.

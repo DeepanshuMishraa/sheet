@@ -903,8 +903,8 @@ impl Call<'_> {
                 if args.get("rootIds").is_some() && (format != "pdf" || args.get("rootId").is_some()) {
                     return Err(ToolError("Use rootIds with pdf-deck and omit rootId.".into()));
                 }
-                if !matches!(format, "html" | "png" | "jpg" | "webp" | "svg" | "pdf" | "json" | "tsx" | "jsx" | "effect-ui") {
-                    return Err(ToolError(format!("`format` must be html, tsx, jsx, effect-ui, png, jpg, webp, svg, pdf, pdf-deck or json, not \"{format}\". Nothing was exported.")));
+                if !matches!(format, "html" | "png" | "jpg" | "webp" | "svg" | "pdf" | "json" | "tsx" | "jsx" | "effect-ui" | "three") {
+                    return Err(ToolError(format!("`format` must be html, tsx, jsx, effect-ui, three, png, jpg, webp, svg, pdf, pdf-deck or json, not \"{format}\". Nothing was exported.")));
                 }
                 let tailwind = match opt_str(args, "styling").unwrap_or("css") {
                     "css" => false,
@@ -931,7 +931,7 @@ impl Call<'_> {
                 }
                 let options = crate::web_export::Options::from_args(args, format).map_err(ToolError)?;
                 let (document, revision) = load(db, design)?;
-                let ext = if format == "effect-ui" { "ts" } else { format };
+                let ext = if matches!(format,"effect-ui" | "three") { "ts" } else { format };
                 let filename = format!("{}.{ext}", slug(&document.name));
                 let mut meta = json!({ "filename": filename, "revision": revision });
                 let (mime, bytes, size) = match format {
@@ -946,6 +946,8 @@ impl Call<'_> {
                             ("application/pdf", view.pdf(db, document, &mut meta)?, None)
                         }
                     }
+                    "three" if tailwind => return Err("Omit Tailwind styling for a Three.js module.".into()),
+                    "three" => ("text/plain", document.to_three(opt_str(args,"rootId"))?.into_bytes(), None),
                     "html" | "tsx" | "jsx" | "effect-ui" => {
                         let styling = if tailwind { sheet_model::code::Styling::Tailwind } else { sheet_model::code::Styling::Inline };
                         let target = match format {
@@ -1245,6 +1247,7 @@ impl Call<'_> {
                     else { json!({"name":s.name,"label":s.label,"description":s.description,"params":s.param_specs_json()}) }
                 }).collect()))
             }
+            "insertThree" => self.insert_three(args),
             "insertShader" => self.insert_shader(args),
             "styleShader" => {
                 let design = str_arg(args, "designId")?;
@@ -1328,7 +1331,7 @@ impl Call<'_> {
         }
         if tx.operations.iter().any(|op| matches!(op,
             Operation::InstanceRestore { .. } | Operation::InstanceRelink { .. } | Operation::InstanceBindLayers { .. } | Operation::ComponentSetProgram { .. } | Operation::InstanceSetSource { .. }
-            | Operation::SubtreeInsert { .. } | Operation::SubtreeRestore { .. }
+            | Operation::SubtreeInsert { .. } | Operation::SubtreeRestore { .. } | Operation::NodeRestoreThree { .. }
             | Operation::ComponentDefine { component: sheet_model::Component { program: Some(_), .. }, .. }
         )) {
             return Err(ToolError("Use importComponent or linkComponentUsage to set source links. Restore records are reserved for undo.".into()));
@@ -1404,7 +1407,7 @@ fn canvas_intent(name: &str, args: &Value, nodes: &[String]) -> Option<Intent> {
         "getTreeSummary" | "getWebDocument" | "getWebScreenshot" | "getWebHTML" | "getWebCSS" => {
             opt_str(args, "rootId").map_or(CanvasTarget::Canvas, |id| CanvasTarget::Layers(vec![id.into()]))
         }
-        "writeHtml" | "editLayer" | "styleTextRange" | "setText" | "insertIcon" | "insertSvg" | "insertShader" | "insertUiKit" | "styleIcon" | "replaceIcon" | "styleShader"
+        "writeHtml" | "editLayer" | "styleTextRange" | "setText" | "insertIcon" | "insertSvg" | "insertShader" | "insertThree" | "insertUiKit" | "styleIcon" | "replaceIcon" | "styleShader"
         | "setVariables" | "setInteractions" | "captureWebsite" => {
             let mut ids = nodes.to_vec();
             if ids.is_empty() && let Some(parent) = opt_str(args, "parentId") { ids.push(parent.into()); }
@@ -1428,7 +1431,7 @@ pub fn touched_nodes(name: &str, args: &Value) -> Vec<String> {
                 out.push(id.to_owned());
             }
         }
-    } else if matches!(name, "writeHtml" | "captureWebsite") {
+    } else if matches!(name, "writeHtml" | "captureWebsite" | "insertThree") {
         out.extend(["replaceId", "parentId"].iter().filter_map(|k| args.get(*k).and_then(Value::as_str).map(str::to_owned)));
     } else if let Some(id) = args.get("nodeId").and_then(Value::as_str) {
         out.push(id.to_owned());

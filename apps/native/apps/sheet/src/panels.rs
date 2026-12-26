@@ -331,15 +331,16 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
         });
     let formats: Vec<_> = ExportFormat::ALL.into_iter()
         .filter(|f| f.is_image() == image)
-        .map(|f| Seg { id: f.ext().to_owned(), icon: None, label: f.label().to_owned(), help: None })
+        .map(|f| Seg { id: f.key().to_owned(), icon: None, label: f.label().to_owned(), help: None })
         .collect();
-    let formats = segmented(t, "export/format", formats, ed.export_format.ext(), |s: &mut App, id, _| {
-        if let (Some(e), Some(f)) = (s.editor_mut(), ExportFormat::ALL.into_iter().find(|f| f.ext() == id)) {
+    let formats = segmented(t, "export/format", formats, ed.export_format.key(), |s: &mut App, id, _| {
+        if let (Some(e), Some(f)) = (s.editor_mut(), ExportFormat::ALL.into_iter().find(|f| f.key() == id)) {
             e.export_format = f;
         }
     });
     let mut body = col().key("export/body").w_full().gap(10.0).px(12.0).py(10.0).child(group).child(formats);
-    if image || matches!(ed.export_format, ExportFormat::Html | ExportFormat::EffectUi) {
+    let three = ed.export_format == ExportFormat::Three;
+    if ed.export_format != ExportFormat::Json {
         let what = segmented(t, "export/what", segs(&[("page", tr!("Page")), ("selection", tr!("Selection"))]), if ed.export_selection { "selection" } else { "page" }, |s: &mut App, id, _| {
             if let Some(e) = s.editor_mut() {
                 e.export_selection = id == "selection";
@@ -370,7 +371,9 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
                 .child(ghost(t, "export/group-layers", tr!("Group selection")).on_press(|a: &mut App| a.with_editor(|e, db| e.group(db))));
             return col().key("export").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body);
         }
-        if !image {
+        if three {
+            body = body.child(label(tr!("Export one scene as TypeScript. Install three and call mount(canvas)."), ty::XS, t.muted_fg).key("export/three-note").wrap().w_full());
+        } else if !image {
             let description = match &scope {
                 Scope::Selection { .. } => tr!("Only the selected layer and its contents.").to_owned(),
                 Scope::Page(id) => {
@@ -389,7 +392,7 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
             }
         }
         if let Ok(root) = scope.single() {
-            body = body.children(export_check(t, ed, root, !image));
+            if !three { body = body.children(export_check(t, ed, root, !image)); }
         } else if let Scope::Selection { rest, .. } = &scope {
             body = body.child(label(tr!("{{0}} layers in one SVG, without the stage background.", rest.len() + 1), ty::SM, t.ink).key("export/multi").wrap().w_full());
         }

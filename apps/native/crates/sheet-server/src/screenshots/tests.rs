@@ -52,7 +52,7 @@ fn cache_requires_same_crop_scale_budget_target_revision_and_assets() {
     let capture = |args, revision, degraded| {
         let request = Request::from_args(&args, revision).unwrap_or_else(|e| panic!("{}", e.0));
         cache.get_or_draw(&db, &doc, request, |_| Ok(Preview {
-            image: Captured { bytes: vec![1], width: 1, height: 1, format: ImageFormat::Png, approximate: false },
+            image: Captured { bytes: vec![1], width: 1, height: 1, format: ImageFormat::Png, approximate: false, gpu_limited: false },
             scale: 1., region: [0., 0., 1., 1.],
             skipped_images: if degraded { vec![SkippedImage { node_id: "d".into(), reason: "blocked" }] } else { vec![] },
         })).unwrap_or_else(|e| panic!("{}", e.0))
@@ -83,7 +83,7 @@ fn an_approximate_capture_is_incomplete_and_drawn_again() {
     let capture = |approximate| {
         let request = Request::from_args(&json!({}), 1).unwrap_or_else(|e| panic!("{}", e.0));
         cache.get_or_draw(&db, &doc, request, |_| Ok(Preview {
-            image: Captured { bytes: vec![1], width: 1, height: 1, format: ImageFormat::Png, approximate },
+            image: Captured { bytes: vec![1], width: 1, height: 1, format: ImageFormat::Png, approximate, gpu_limited: approximate },
             scale: 1., region: [0., 0., 1., 1.], skipped_images: vec![],
         })).unwrap_or_else(|e| panic!("{}", e.0))
     };
@@ -170,6 +170,118 @@ fn screenshot_reports_visible_nodes_not_image_sources_and_a_repair_clears_the_wa
     let fixed = shot(crop);
     assert_eq!(fixed["skippedImages"], json!([]));
     assert_eq!(fixed["complete"], true);
+}
+
+#[test]
+fn three_svg_reports_only_layers_that_survive_ancestor_clips() {
+    let db = Db::in_memory().expect("db");
+    for (style, visible) in [
+        ("", false),
+        ("transform:translateX(-60px)", true),
+        ("filter:drop-shadow(-80px 0 0 red)", true),
+        ("filter:drop-shadow(80px 0 0 red)", false),
+    ] {
+        let (doc, root) = sample(&format!(r#"<section style="position:relative;width:60px;height:80px;overflow:hidden">
+            <div data-legacy-three="invalid" style="position:absolute;left:100px;top:10px;width:60px;height:60px;{style}"></div>
+        </section>"#));
+        let doc = Arc::new(legacy_three_doc(&doc));
+        let child = doc.index().children(&root)[0].clone();
+        let view = View::from_args(&json!({"rootId":root}));
+        let mut meta = json!({});
+        view.svg(&db, doc, &mut meta).unwrap_or_else(|e| panic!("{}", e.0));
+        let skipped = if visible { json!([{"nodeId":child, "reason":"invalid-three-scene"}]) } else { json!([]) };
+        assert_eq!(meta["skippedImages"], skipped, "{style}");
+        assert_eq!(meta["complete"], !visible, "{style}: {meta}");
+        assert_eq!(meta["warnings"] == json!([]), !visible, "{style}");
+    }
+}
+
+#[test]
+fn three_capture_reports_the_layer_over_budget_and_a_crop_can_render_it() {
+    let db = Db::in_memory().expect("db");
+    let data = include_str!("../../../sheet-model/tests/fixtures/three.json");
+    let mut html = String::from("<section style='position:relative;width:340px;height:20px'>");
+    for i in 0..17 {
+        let scene = data.replace("16737792", &i.to_string());
+        html.push_str(&format!("<div data-sheet-three='{scene}' style='position:absolute;left:{}px;top:0;width:20px;height:20px'></div>", i * 20));
+    }
+    let (doc, root) = sample(&(html + "</section>"));
+    let last = doc.index().children(&root)[16].clone();
+    let view = View::from_args(&json!({"rootId":root}));
+    let images = design_images(&db, &doc);
+    let opts = view.options(ImageFormat::Png, &images);
+    let shot = |crop| preview(doc.clone(), &opts, PreviewOptions::new(1., None, crop).expect("options")).expect("capture");
+    let rejected = |meta: &Value| {
+        assert_eq!(meta["complete"], false);
+        assert_eq!(meta["skippedImages"], json!([{"nodeId":last, "reason":"three-capture-budget"}]));
+        assert!(meta.get("limitation").is_none());
+    };
+    let full = shot(None);
+    assert!(full.image.approximate && !full.image.gpu_limited);
+    rejected(&metadata(&full));
+    let crop = shot(Some([320., 0., 20., 20.]));
+    assert_eq!(metadata(&crop)["complete"], true);
+    assert!(images.three_poster(&data.replace("16737792", "16")).is_some());
+    rejected(&metadata(&shot(None)));
+    let mut meta = json!({});
+    view.svg(&db, doc, &mut meta).unwrap_or_else(|e| panic!("{}", e.0));
+    rejected(&meta);
+    assert!(meta["warnings"][0].as_str().is_some_and(|s| s.contains("capture budget")));
+}
+
+// Existing designs can predate validation of scene attributes on writes.
+fn legacy_three_doc(doc: &Document) -> Document {
+    Document::parse(&doc.to_json().replace("data-legacy-three", sheet_model::three::ATTRIBUTE)).expect("legacy design")
+}
+
+#[test]
+fn three_invalid_scene_is_reported_until_repaired_without_exposing_its_contents() {
+    let db = Db::in_memory().expect("db");
+    let design = db.create("Three.js").expect("design").id;
+    let agent = crate::Agent { session: "test".into(), kind: crate::AgentKind::Other, name: "Test".into() };
+    let ctx = crate::tools::Ctx { db: &db, addr: None, screenshots: &Default::default(), pages: &Default::default(), agent: &agent, presence: &Default::default() };
+    let call = |name, mut args: Value| {
+        args["designId"] = json!(design);
+        ctx.call(name, &args).unwrap_or_else(|e| panic!("{name}: {}", e.0))
+    };
+    let html = r#"<section style="position:relative;width:180px;height:80px">
+        <div data-name="Broken" data-legacy-three='{"PRIVATE":true}' style="position:absolute;left:100px;top:10px;width:60px;height:60px"></div>
+        <div data-legacy-three="hidden" style="opacity:0;width:10px;height:10px"></div>
+    </section>"#;
+    let inserted = call("writeHtml", json!({"html":html}));
+    let root = &inserted["rootIds"][0];
+    let broken = &inserted["namedIds"]["Broken"];
+    let record = db.get(&design).expect("design");
+    db.save(&design, &legacy_three_doc(&record.document), record.summary.revision).expect("legacy row");
+    let written = call("writeHtml", json!({"parentId":root,"html":"<span/>","preview":"final"}));
+    let rejected = |meta: &Value| {
+        assert_eq!(meta["complete"], false);
+        assert_eq!(meta["skippedImages"], json!([{"nodeId":broken, "reason":"invalid-three-scene"}]));
+        assert!(!meta.to_string().contains("PRIVATE"));
+        assert!(meta.get("limitation").is_none(), "scene validation is independent of GPU support");
+    };
+    rejected(&written["preview"]);
+    assert_ne!(written["finished"], true);
+    let screenshot = |mut args: Value| {
+        args["rootId"] = root.clone();
+        let response = call("getWebScreenshot", args);
+        serde_json::from_str::<Value>(response[CONTENT_KEY][1]["text"].as_str().expect("metadata")).expect("JSON")
+    };
+    rejected(&screenshot(json!({})));
+    let crop = screenshot(json!({"region":{"x":0,"y":0,"width":80,"height":80}}));
+    assert_eq!(crop["complete"], true);
+    assert_eq!(crop["skippedImages"], json!([]));
+    let dir = tempfile::tempdir().expect("exports");
+    for format in ["png", "jpg", "webp", "pdf", "svg"] {
+        let path = dir.path().join(format!("frame.{format}"));
+        rejected(&call("exportDesign", json!({"rootId":root,"format":format,"path":path})));
+    }
+    let scene = include_str!("../../../sheet-model/tests/fixtures/three.json");
+    let fixed = format!("<div data-sheet-three='{scene}' style='width:60px;height:60px'></div>");
+    call("writeHtml", json!({"replaceId":broken,"html":fixed}));
+    let after = screenshot(json!({}));
+    assert_eq!(after["complete"], true);
+    assert_eq!(after["skippedImages"], json!([]));
 }
 
 #[test]

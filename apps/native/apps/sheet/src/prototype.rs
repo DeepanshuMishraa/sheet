@@ -16,6 +16,7 @@ use crate::{App, editor::Editor, icons::solid, playback::Playback};
 
 mod restyle;
 mod targets;
+mod three;
 pub(crate) use targets::Targets;
 
 type Frame = (
@@ -28,6 +29,8 @@ type Declarations = HashMap<NodeId, BTreeMap<String, String>>;
 pub(crate) struct Prototype {
     pub current: NodeId,
     pub hovered: Option<NodeId>,
+    pub(crate) scenes: three::Scenes,
+    scene_ids: Vec<NodeId>,
     pub focused: Option<NodeId>,
     active: Option<NodeId>,
     key_focus: bool,
@@ -163,6 +166,8 @@ impl Prototype {
         Self {
             current: frame,
             hovered: None,
+            scenes: Default::default(),
+            scene_ids: Vec::new(),
             focused: None,
             active: None,
             key_focus: false,
@@ -208,6 +213,7 @@ impl Prototype {
 
     fn reset_frame(&mut self, doc: &Document, clock: f64) {
         for id in std::mem::take(&mut self.leaving).into_keys() { self.set(id, "hidden", Some(String::new())); }
+        self.scenes = Default::default();
         self.hovered = None;
         self.focused = None;
         self.active = None;
@@ -338,10 +344,12 @@ impl Prototype {
         let scroll_triggers = elements.iter().filter(|id| {
             doc.interactions(id).iter().any(|item| item.trigger == Trigger::ScrollInto)
         }).cloned().collect();
-        let ids = elements
-            .into_iter()
-            .filter(|id| doc.element(id).is_some())
-            .collect();
+        let mut scene_ids = Vec::new();
+        let ids = elements.into_iter().filter(|id| {
+            let Some(e) = doc.element(id) else { return false };
+            if e.attributes.contains_key(sheet_model::three::ATTRIBUTE) { scene_ids.push(id.clone()); }
+            true
+        }).collect();
         let roots = if local {
             vec![self.current.clone()]
         } else {
@@ -349,6 +357,7 @@ impl Prototype {
         };
         let live = sheet_css::StyledTree::live_styles(&doc, &roots, env, &sizes, state, &ids);
         self.local = local;
+        self.scene_ids = scene_ids;
         self.scroll_triggers = scroll_triggers;
         self.hovers = hovers;
         self.inputs = live.inputs;
@@ -524,6 +533,7 @@ impl Prototype {
             offset(lay, &render.1, &self.scroll, 0, [0.0, 0.0]);
             lay.recompute_bounds(&render.1);
         }
+        self.scenes.sync(&render, &self.current, &self.scene_ids, clock, &ed.images);
         self.render = Some(render);
     }
 
@@ -1024,6 +1034,14 @@ impl Editor {
     }
 
     pub(crate) fn prototype_drag(&mut self, point: [f32; 2], drag: &Drag, tx: &mut Tx) {
+        if self.prototype.as_ref().is_some_and(|play| play.scenes.any()) {
+            let hit = self.prototype.as_ref().filter(|_| drag.phase == Phase::Down).and_then(|play| self.play_hit(play, point));
+            // Preserve ordinary Press, Release and Click actions on a scene or its parent.
+            if let Some(play) = self.prototype.as_mut() && play.scenes.drag(hit.as_deref(), drag) && drag.phase == Phase::Move {
+                tx.live_only();
+                return;
+            }
+        }
         if drag.phase == Phase::Move {
             self.prototype_hover(Some(point), tx);
             return;
@@ -1141,9 +1159,12 @@ impl Editor {
         let Some(mut play) = self.prototype.take() else {
             return false;
         };
-        let changed = self
-            .play_hit(&play, at)
-            .is_some_and(|hit| play.scroll_container(&hit, movement));
+        let hit = self.play_hit(&play, at);
+        if hit.as_ref().is_some_and(|id| play.scenes.wheel(id, movement[1] * self.zoom)) {
+            self.show_prototype(play);
+            return false; // Pixels wake the view, no new layout.
+        }
+        let changed = hit.is_some_and(|hit| play.scroll_container(&hit, movement));
         if changed {
             play.sample(self, clock);
             let actions = play.visible_actions();
@@ -1321,6 +1342,7 @@ impl Editor {
             play.sample(self, clock);
             changed = true;
         }
+        play.scenes.step(clock, tx, self.agent_motion.reduced.get());
         if let Some(delay) = play.transitions.values().filter_map(|track| track.next_wake(clock)).min() {
             tx.wake_after(delay);
         }
@@ -1510,6 +1532,11 @@ pub(crate) fn play_bar(t: &crate::theme::Theme, ed: &Editor) -> rune::El {
         })))
         .pin(None, Some(16.0), Some(16.0), None);
     let mut bar = el().w_full().h_full().child(exit).child(previews);
+    if play.scenes.any() {
+        let hint = chrome_glass(t, row().h(28.).px(12.).radius(10.).items_center(), 10.)
+            .child(label(tr!("Drag to orbit · Scroll to zoom"), ty::SM, t.ink));
+        bar = bar.child(col().pin(Some(0.), None, Some(0.), Some(16.)).items_center().child(hint));
+    }
     if devices.len() > 1 {
         let mut capsule = chrome_glass(t, row().key("prototype/device").h(32.0).padding(3.0).gap(2.0).radius(10.0).continuous_corners().items_center(), 10.0)
             .animated_changes();

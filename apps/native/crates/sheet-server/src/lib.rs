@@ -30,6 +30,8 @@ pub mod handoff;
 #[cfg(not(target_arch = "wasm32"))]
 mod kit_tools;
 #[cfg(not(target_arch = "wasm32"))]
+mod three_tools;
+#[cfg(not(target_arch = "wasm32"))]
 mod links;
 #[cfg(not(target_arch = "wasm32"))]
 mod share;
@@ -144,6 +146,7 @@ Build in few calls:
 - For phones use the requested preset. Default to "iPhone 18 Pro", or "Google Pixel 11" for Android. The mockup includes an editable status bar. Fill to the edges, inset controls by device.safeArea once and check contrast in the preview. Never draw a second bar or camera.
 - Keep markup lean: <sheet-icon name='search'/> for icons, <i class='bar' data-sheet-repeat='height:14 28 20'/> for repeated marks, CSS gradients, and simple inline <svg> (no <defs>, url(#...) or clip-path).
 - Match nearby icons. Use catalog op=listIconLibraries for styles, searchIcons for names and previewIcons to compare ambiguous choices. Pick a familiar action, not decoration. Use insert op=insertIcon, edit op=styleIcon or a confirmed replaceIcon on the SVG root.
+- For procedural 3D, insert op=insertThree takes TypeScript with THREE, scene and camera provided. Add meshes to scene. Use mesh.userData.spin = [0, 0.5, 0] for Play. Export with format=three.
 - When asked for shadcn/ui or another UI kit: catalog op=listUiKits, then insert op=insertUiKit with the kit's own JSX (<Card><Button variant="outline">Save</Button></Card>). insert op=addUiKit adds a kit from shadcn's directory.
 - A separate screen or variant: omit parentId and replaceId, use cssScope:"local".
 

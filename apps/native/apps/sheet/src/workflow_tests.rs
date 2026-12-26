@@ -3819,3 +3819,92 @@ fn failed_guide_load_blocks_overwrites_and_tab_reactivation_reloads_guides() {
     assert!(ed.canvas_guides_loaded);
     assert_eq!(ed.page_guides(), [updated]);
 }
+
+#[test]
+fn three_play_orbits_and_zooms_without_editing_the_document() {
+    use sheet_render::{Media, MediaFrame};
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| {
+        ed.add_frame(db, 800., 540., "Three");
+        let data = include_str!("../../../crates/sheet-model/tests/fixtures/three.json");
+        assert!(ed.paste_html(db, &format!("<div data-sheet-three='{data}' style='width:320px;height:240px'></div>")));
+    });
+    let mut rt = rune::Runtime::new(app, crate::view, (1440., 900.), rune::Env::default());
+    rt.poll = Some(crate::poll);
+    rt.frame(0.);
+    let ed = rt.state.editor().expect("editor");
+    let id = ed.selected.clone().expect("layer");
+    let revision = ed.revision();
+    assert!(ed.frame(&id).is_none());
+    rt.click("titlebar/play");
+    rt.settle_all();
+    let ed = rt.state.editor().expect("editor");
+    let Some(MediaFrame::Pixels(pixels)) = ed.frame(&id) else { panic!("no live frame") };
+    let [x, y, w, h] = ed.displayed_rect(&id).expect("layer bounds");
+    let center = [x + w / 2., y + h / 2.];
+    let x = ed.viewport[0] + ed.pan[0] + center[0] * ed.zoom;
+    let y = ed.viewport[1] + ed.pan[1] + center[1] * ed.zoom;
+    let changed = |before| {
+        let start = std::time::Instant::now();
+        while pixels.signature() == before && start.elapsed().as_secs() < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_ne!(before, pixels.signature());
+    };
+    let before = pixels.signature();
+    rt.frame(0.1);
+    assert_eq!(pixels.signature(), before, "a static scene has no animation loop");
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x + 75., y + 15.);
+    rt.pointer_up(x + 75., y + 15.);
+    rt.frame(0.016);
+    changed(before);
+    let orbit = pixels.signature();
+    rt.update(|app, _| {
+        app.editor_mut().expect("editor").prototype_wheel(center, [0., -240.], 0.2);
+    });
+    changed(orbit);
+    rt.click("prototype/stop");
+    let ed = rt.state.editor().expect("editor");
+    assert!(ed.frame(&id).is_none());
+    assert_eq!(ed.revision(), revision);
+}
+
+#[test]
+fn three_spin_respects_visibility_and_reduced_motion() {
+    use sheet_render::{Media, MediaFrame};
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| {
+        let data = include_str!("../../../crates/sheet-model/tests/fixtures/three.json")
+            .replace("\"spin\":[0,0,0]", "\"spin\":[0,1,0]");
+        assert!(ed.paste_html(db, &format!("<div data-sheet-three='{data}' style='width:640px;height:420px'></div>")));
+    });
+    let mut rt = rune::Runtime::new(app, crate::view, (1440., 900.), rune::Env::default());
+    rt.frame(0.);
+    rt.click("titlebar/play");
+    let ed = rt.state.editor().expect("editor");
+    let id = ed.selected.as_ref().expect("layer");
+    let Some(MediaFrame::Pixels(pixels)) = ed.frame(id) else { panic!("no live frame") };
+    let before = pixels.signature();
+    rt.update(|app, tx| {
+        let play = app.editor_mut().expect("editor").prototype.as_mut().expect("Play");
+        play.scenes.step(tx.clock() + 0.25, tx, true);
+        play.scenes.hidden = true;
+        play.scenes.step(tx.clock() + 0.50, tx, false);
+    });
+    sheet_render::workers::background(|| {});
+    assert_eq!(pixels.signature(), before);
+    rt.update(|app, tx| {
+        let play = app.editor_mut().expect("editor").prototype.as_mut().expect("Play");
+        play.scenes.hidden = false;
+        play.scenes.step(tx.clock() + 0.75, tx, false);
+    });
+    let start = std::time::Instant::now();
+    while pixels.signature() == before && start.elapsed().as_secs() < 3 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_ne!(pixels.signature(), before);
+}

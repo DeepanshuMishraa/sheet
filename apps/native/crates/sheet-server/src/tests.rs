@@ -593,6 +593,34 @@ fn concurrent_retries_return_one_set_of_roots() {
 }
 
 #[test]
+fn three_transactions_refuse_bad_scene_writes_and_undo_records_atomically() {
+    let db = sheet_db::Db::in_memory().expect("db");
+    let agent = crate::Agent { session: "test".into(), kind: crate::AgentKind::Other, name: "Test".into() };
+    let ctx = crate::tools::Ctx { db: &db, addr: None, agent: &agent, presence: &Default::default(), screenshots: &Default::default(), pages: &Default::default() };
+    let design = db.create("Three.js").expect("design").id;
+    let frame = ctx.call("createFrame", &json!({"designId":design})).unwrap_or_else(|e| panic!("{}", e.0))["frameId"].clone();
+    let before = db.get(&design).expect("frame");
+    let bad = r#"{"PRIVATE":true}"#;
+    for (op, reason) in [
+        (json!({"type":"node.patch","id":frame,"patch":{"kind":"element","attributes":{"data-sheet-three":bad}}}), "data-sheet-three"),
+        (json!({"type":"node.insert","node":{"kind":"element","id":"new","parentId":frame,"order":1,"namespace":"html","tag":"div",
+            "attributes":{"data-sheet-three":bad},"styles":{}}}), "data-sheet-three"),
+        (json!({"type":"node.restoreThree","id":frame,"previous":bad}), "reserved for undo"),
+    ] {
+        let error = ctx.call("applyWebTransaction", &json!({
+            "designId":design, "expectedRevision":before.summary.revision,
+            "transaction":{"id":"invalid","label":"Invalid scene","operations":[
+                {"type":"node.patch","id":frame,"patch":{"kind":"element","styles":{"color":"red"}}}, op
+            ]}
+        })).expect_err("reject transaction");
+        assert!(error.0.contains(reason) && !error.0.contains("PRIVATE"), "{}", error.0);
+        let after = db.get(&design).expect("unchanged design");
+        assert_eq!(after.summary.revision, before.summary.revision);
+        assert_eq!(after.document, before.document);
+    }
+}
+
+#[test]
 fn dry_runs_check_freshness_without_claiming_ids_and_retries_compare_typed_bodies() {
     let dir = tempfile::tempdir().expect("directory");
     let addr = crate::spawn("127.0.0.1:0", dir.path().join("keys.db"), Default::default()).expect("server");
@@ -1594,8 +1622,9 @@ fn mcp_catalog_is_flat_compact_and_covers_each_operation() {
     assert_eq!(tools.as_array().expect("tools").len(), 19);
     assert_eq!(expected_tools().count(), 19);
     let bytes = serde_json::to_vec(tools).expect("serialize tools").len();
-    // Scale the original 19,500-byte budget for 56 operations to 66 operations.
-    const BUDGET: usize = (19_500_usize * 66).div_ceil(56);
+    // Scale the original 19,500-byte budget for 56 operations.
+    const OPERATIONS: usize = 67;
+    const BUDGET: usize = (19_500_usize * OPERATIONS).div_ceil(56);
     assert!(bytes <= BUDGET, "compact tools/list catalog is {bytes} bytes, budget is {BUDGET}");
 
     let fields = |csv: &'static str| csv.split(',').map(str::trim).filter(|s| !s.is_empty()).collect::<BTreeSet<_>>();
@@ -1650,7 +1679,7 @@ fn mcp_catalog_is_flat_compact_and_covers_each_operation() {
         }
         assert_eq!(props.keys().map(String::as_str).collect::<BTreeSet<_>>(), keys, "{name}");
     }
-    assert_eq!(seen.len(), 66);
+    assert_eq!(seen.len(), OPERATIONS);
     let props = |name| &listed_tool(name)["inputSchema"]["properties"];
     assert_eq!(props("edit")["color"]["type"], "string");
     assert!(props("edit")["color"].get("pattern").is_none(), "icon colors are not limited to text-range colors");
@@ -1684,9 +1713,9 @@ fn mcp_catalog_is_flat_compact_and_covers_each_operation() {
         "readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false
     }));
     assert_eq!(props("catalog")["format"]["enum"], json!(["tsx","effect-ui"]));
-    assert_eq!(props("exportCode")["format"]["enum"], json!(["react","tailwind","effect-ui"]));
+    assert_eq!(props("exportCode")["format"]["enum"], json!(["react","tailwind","effect-ui","three"]));
     assert_eq!(props("exportCode")["language"]["enum"], json!(["tsx","jsx","effect-ui"]));
-    assert_eq!(props("exportDesign")["format"]["enum"], json!(["html","tsx","jsx","effect-ui","png","jpg","webp","svg","pdf","pdf-deck","json"]));
+    assert_eq!(props("exportDesign")["format"]["enum"], json!(["html","tsx","jsx","effect-ui","three","png","jpg","webp","svg","pdf","pdf-deck","json"]));
     let roots = &props("exportDesign")["rootIds"];
     assert_eq!((roots["minItems"].as_u64(), roots["maxItems"].as_u64()), (Some(1), Some(32)));
     assert_eq!(roots["items"]["anyOf"], json!([{"type":"string","minLength":1},{"type":"null"}]));

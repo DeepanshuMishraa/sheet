@@ -20,9 +20,12 @@ use sheet_model::Document;
 use sheet_model::{annotations::Markup, pages::PageId};
 
 use crate::outline::page_region;
-use crate::paint::{BoxTransform, DisplayLists, Paint, content_bounds};
+use crate::paint::{BoxTransform, DisplayLists, Media, MediaFrame, Paint, content_bounds};
+use crate::three::StillBudget;
 use crate::text_host::color;
 use crate::{lay_out_in, page_box, page_of};
+
+mod visibility;
 
 #[cfg(target_arch = "wasm32")]
 #[path = "capture_web.rs"]
@@ -77,8 +80,17 @@ pub struct Captured {
     pub width: u32,
     pub height: u32,
     pub format: ImageFormat,
-    /// Something in the design is missing or simplified because no usable GPU drew it.
+    /// The renderer simplified an effect or omitted a generated layer.
     pub approximate: bool,
+    /// Only this subset of approximations warrants a GPU warning.
+    pub gpu_limited: bool,
+}
+
+impl Captured {
+    fn painted(bytes: Vec<u8>, width: u32, height: u32, format: ImageFormat, gpu_limited: bool, painted: &crate::images::Painted) -> Self {
+        let approximate = gpu_limited || !painted.rejected_layers.is_empty();
+        Self { bytes, width, height, format, approximate, gpu_limited }
+    }
 }
 
 #[derive(Debug)]
@@ -223,7 +235,7 @@ pub fn box_pixels(
     {
         return None;
     }
-    let media = Frames::default();
+    let media = CaptureMedia { scene: None, budget: &StillBudget::default() };
     let paint = Paint { doc, styled, layout, images, media: &media, skip: None, scale };
     let ((content, awaits), failed) = crate::Images::failing(|| {
         crate::Images::awaiting(|| paint.boxed(root, [x, y], &|_| None))
@@ -325,12 +337,33 @@ fn surface_stills(gpu: &Gpu, doc: &Document, styled: &StyledTree, layout: &Layou
     out
 }
 
-fn view(s: &Scene, cx: &mut Cx<Scene>) -> El {
-    scene_element(s, cx.env().scale)
+struct CaptureMedia<'a> {
+    scene: Option<&'a Scene>,
+    budget: &'a StillBudget,
 }
 
-fn scene_element(s: &Scene, scale: f32) -> El {
-    let paint = Paint { layout: &s.layout, styled: &s.styled, doc: &s.doc, media: &s.shaders, images: &s.images, skip: None, scale };
+impl Media for CaptureMedia<'_> {
+    fn frame(&self, node: &str) -> Option<MediaFrame> {
+        self.scene?.shaders.frame(node)
+    }
+
+    fn three_still(&self, node: &str, images: &crate::Images, data: &str, size: [u32; 2]) -> Result<Option<rune::Pixels>, &'static str> {
+        if let Some(scene) = self.scene {
+            let Some(&slot) = scene.layout.by_node.get(node) else { return Ok(None) };
+            let b = &scene.layout.boxes[slot];
+            if !scene.shows_layer(b.styled, b.rect, |_| true) { return Ok(None); }
+        }
+        self.budget.get(images, node, data, size).map(Some)
+    }
+}
+
+fn view(s: &Scene, cx: &mut Cx<Scene>) -> El {
+    scene_element(s, cx.env().scale, &StillBudget::default())
+}
+
+fn scene_element(s: &Scene, scale: f32, budget: &StillBudget) -> El {
+    let media = CaptureMedia { scene: Some(s), budget };
+    let paint = Paint { layout: &s.layout, styled: &s.styled, doc: &s.doc, media: &media, images: &s.images, skip: None, scale };
     let mut lists = std::mem::take(&mut *s.lists.lock().unwrap_or_else(|e| e.into_inner()));
     let wrap = |id: &str, rect, _clips, content| {
         if s.preview_devices { paint.preview_screen(id, rect, content) } else { content }
@@ -569,7 +602,7 @@ pub fn capture_surface(doc: &Document, id: &str, viewport: (f32, f32), images: &
     retain_gpu(&device);
     let (width, height) = pixels.size();
     let format = ImageFormat::Png;
-    encode(&pixels.rgba(), width, height, format).map(|bytes| Captured { bytes, width, height, format, approximate: false })
+    encode(&pixels.rgba(), width, height, format).map(|bytes| Captured { bytes, width, height, format, approximate: false, gpu_limited: false })
 }
 
 /// Capture an explicit page crop with optional review markup.
@@ -640,15 +673,15 @@ pub(crate) fn draw_with<T>(gpu: Result<Arc<Gpu>, CaptureError>, mut scene: Scene
     let _large = (pw * ph > 12_000_000).then(|| LARGE.lock().unwrap_or_else(|e| e.into_inner()));
     let opaque_bg = rt.state.background.a >= 1.0;
     let (drawn, mut painted) = crate::Images::painted(|| draw_pixels(adapter.as_ref(), pw, ph, &mut rt, transparent));
-    for (src, reason) in sampled {
-        let slot = painted.entry(src).or_insert(reason);
+    for (src, reason) in sampled.sources {
+        let slot = painted.sources.entry(src).or_insert(reason);
         if reason.is_some() { *slot = reason; }
     }
     let Drawn { mut rgba, approximate, .. } = drawn?;
-    let approximate = approximate || shader_missing;
+    let gpu_limited = approximate || shader_missing;
     if transparent && !opaque_bg { straight_alpha(&mut rgba); }
     let evidence = inspect(&rt.state, &painted);
-    encode(&rgba, pw, ph, format).map(|bytes| (Captured { bytes, width: pw, height: ph, format, approximate }, evidence))
+    encode(&rgba, pw, ph, format).map(|bytes| (Captured::painted(bytes, pw, ph, format, gpu_limited, &painted), evidence))
 }
 
 /// The frame's pixels in straight RGBA, painted by Rune's software painter the way a window

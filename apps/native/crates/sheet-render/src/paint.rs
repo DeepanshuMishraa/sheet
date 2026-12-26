@@ -140,7 +140,7 @@ pub struct Paint<'a> {
     pub styled: &'a StyledTree,
     pub doc: &'a Document,
     pub scale: f32,
-    /// Pixels for shaders, by node ID.
+    /// Live frames for shaders and Three.js layers, by node ID.
     pub media: &'a dyn Media,
     pub images: &'a crate::Images,
     /// What the editor draws itself, over the page.
@@ -158,6 +158,11 @@ pub enum Skip<'a> {
 /// The current frame of a box with dedicated rendering.
 pub trait Media {
     fn frame(&self, node: &str) -> Option<MediaFrame>;
+
+    /// Captures can cull and budget a still before it is built.
+    fn three_still(&self, _node: &str, images: &crate::Images, data: &str, size: [u32; 2]) -> Result<Option<rune::Pixels>, &'static str> {
+        images.three.get_or_init(Default::default).get(data, size).map(Some)
+    }
 }
 
 /// What a box with dedicated rendering shows.
@@ -1774,6 +1779,21 @@ fn outside(b: &LaidBox, [left, top, right, bottom]: [f32; 4]) -> bool {
 }
 
 impl Paint<'_> {
+    fn media_frame(&self, id: &str, node: &Styled, w: f32, h: f32) -> Option<MediaFrame> {
+        self.media.frame(id).or_else(|| {
+            let data = node.attributes.get(sheet_model::three::ATTRIBUTE)?;
+            // Supersample silhouettes on a 1x display. The still cache caps large layers.
+            let size = crate::three::still_size(w, h, self.scale.max(2.));
+            match self.media.three_still(id, self.images, data, size) {
+                Ok(frame) => frame.map(MediaFrame::Pixels),
+                Err(reason) => {
+                    crate::Images::rejected_layer(id, reason);
+                    None
+                }
+            }
+        })
+    }
+
     /// The color and the backgrounds of an inline element on one line.
     fn chip(&self, Chip { rect: [x, y, w, h], padding, style: s }: &Chip) -> El {
         el().absolute(*x, *y).size(*w, *h).children(self.coat(own_fill(s, *padding), s, *w, *h, *padding))
@@ -1821,6 +1841,7 @@ impl Paint<'_> {
         let node = &self.styled.nodes[b.styled];
         matches!(b.content, Content::Image { .. } | Content::Svg)
             || !b.anonymous && (node.attributes.contains_key(sheet_shaders::NAME_ATTRIBUTE)
+                || node.attributes.contains_key(sheet_model::three::ATTRIBUTE)
                 || node.style.background_images().iter().any(|image| matches!(image, Image::Url(_)))
                 || node.style.effects.as_deref().is_some_and(blends))
             || b.children.iter().any(|&c| self.holds_pictures(c))
@@ -1911,7 +1932,7 @@ impl Paint<'_> {
         if matches!(b.content, Content::Svg) && depth > 0 && (sw < 3.0 || sh < 3.0) {
             return None;
         }
-        let media = id.and_then(|id| self.media.frame(id));
+        let media = id.and_then(|id| self.media_frame(id, node, w, h));
         let clips = s.overflow_x != sheet_css::style::Overflow::Visible
             || s.overflow_y != sheet_css::style::Overflow::Visible;
         let sides = [s.border.top, s.border.right, s.border.bottom, s.border.left];
@@ -2033,7 +2054,6 @@ impl Paint<'_> {
             Some(frame) => frame.next(i)?,
             None => Op::new(self.doc, self.styled, self.layout, i),
         };
-        let media = id.and_then(|id| self.media.frame(id));
         let base = || {
             let e = el().absolute(rect[0], rect[1]).size(w.max(0.0), h.max(0.0));
             match id {
@@ -2065,7 +2085,7 @@ impl Paint<'_> {
                 let Content::Text(run) = &child.content else { return None };
                 let [tx, ty, tw, th] = child.rect;
                 let text = self.text(text, run, b.children[0], tw, th);
-                let text = if let Some(px) = media {
+                let text = if let Some(px) = self.media_frame(id, node, w, h) {
                     base().child(media_layer(px, w, h, &corners_elliptical(s, w, h))).child(text.absolute(tx - x, ty - y))
                 } else {
                     text.key(id.to_owned()).absolute(tx - parent[0], ty - parent[1])
@@ -2078,6 +2098,7 @@ impl Paint<'_> {
             }
             Op::Group(group) => group,
         };
+        let media = id.and_then(|id| self.media_frame(id, node, w, h));
         let radii = group.radii;
         let mut content = Vec::with_capacity(b.children.len() + 1);
         content.extend(media.map(|px| media_layer(px, w, h, &radii)));

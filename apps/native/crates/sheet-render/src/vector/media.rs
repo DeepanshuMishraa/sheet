@@ -353,6 +353,10 @@ impl Writer<'_> {
             return Vec::new();
         };
         self.note("Shaders were rasterized as still frames.");
+        self.still_pixels(frame, rect, radii)
+    }
+
+    pub(super) fn still_pixels(&mut self, frame: rune::Pixels, rect: [f32; 4], radii: &Radii) -> Vec<Element> {
         let (w, h) = frame.size();
         let Some(data) = self.png(&frame.rgba(), w, h) else { return Vec::new() };
         let e = image(rect, data);

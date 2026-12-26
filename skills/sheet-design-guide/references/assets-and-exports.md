@@ -33,6 +33,34 @@
 Large library files live alongside the database, so backups need both
 `sheet.db` and its adjacent `assets` directory.
 
+## Three.js scenes
+
+Use `insert` with `op: "insertThree"`, `designId`, optional `parentId`, dimensions
+(default 640 × 480) and `code` containing a TypeScript function body. Sheet
+provides `THREE`, `scene` and a perspective `camera` at (0, 0, 5).
+
+```ts
+const mesh = new THREE.Mesh(
+  new THREE.TorusKnotGeometry(1, 0.3, 160, 24),
+  new THREE.MeshStandardMaterial({ color: 0x4263ee, roughness: 0.35 })
+)
+mesh.userData.spin = [0.1, 0.55, 0]
+const key = new THREE.DirectionalLight(0xffffff, 3)
+key.position.set(-3, 5, 4)
+scene.add(mesh, key, new THREE.AmbientLight(0xffffff, 1))
+```
+
+Use Box, Plane, Sphere, Cylinder, Cone, Torus, TorusKnot, Icosahedron,
+Octahedron or Tetrahedron geometry and opaque Basic, Standard or Normal
+mesh materials. Transform meshes and groups. Add ambient, directional or
+point lights directly to the scene. Spin is optional, in radians per second.
+Stay within 256 objects, eight lights and 65,536 triangles. The builder runs
+once without imports, DOM, textures, network or a render loop. Keep the
+builder if you need its source. Sheet stores the scene it produced.
+
+Pass the returned `nodeId` as `replaceId` for another iteration. Check
+`getWebScreenshot` and tell the person they can orbit and zoom in Play.
+
 ## Pick an export
 
 | Output | Route and behavior |
@@ -40,6 +68,7 @@ Large library files live alongside the database, so backups need both
 | PNG / JPG / WebP | `getWebScreenshot` for a PNG check, or `exportDesign` with `format: "png"`, `"jpg"` or `"webp"`. WebP keeps transparency like PNG. Use `rootId` for a frame crop. Set `pixelRatio` between 1 and 3 |
 | HTML | `exportDesign` with `format: "html"`. Defaults to Page 1. Pass `rootId` for a page, frame or layer. Local images are embedded. The optional Tailwind browser script needs network access |
 | React / Tailwind | `exportCode` with `format: "react"` or `"tailwind"`, `language: "tsx"` or `"jsx"`, and optional `rootId`. Or use `exportDesign` with `format: "tsx"` or `"jsx"` and optional `styling` |
+| Three.js | `exportCode` or `exportDesign` with `format: "three"` and a `rootId` containing one scene. Save as `.ts`, install `three`, call the default `mount(canvas)` and keep its cleanup function |
 | Effect UI | `exportCode` with `format: "effect-ui"` (or `format: "tailwind"`, `language: "effect-ui"`), or `exportDesign` with `format: "effect-ui"` and optional `styling: "css"` or `"tailwind"`. Outputs TypeScript for `effect/ui` and `effect/ui/html` |
 | JSON | `exportDesign` with `format: "json"` for the **whole document** including other pages, regardless of `rootId`. Local assets stay references. Don't send it for a frame-only request. |
 | SVG / PDF | Use `exportDesign` with `format: "svg"` or `"pdf"` and optional `rootId`. SVG retains supported vectors. PDF captures the region as a flattened image on one page, including overlapping artwork. A device frame is captured alone, without artwork that overlaps it |

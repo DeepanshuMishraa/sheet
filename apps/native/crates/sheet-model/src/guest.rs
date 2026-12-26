@@ -120,6 +120,7 @@ fn draws(e: &ElementNode, key: &str, value: &str) -> bool {
         "id" | "class" | "width" | "height" | "colspan" | "rowspan" | "dir" | "lang" | "type" | "checked" | "disabled"
         | "data-name" | "data-sheet-page" | "data-sheet-device" | "data-theme" | "data-tailwind"
         | "data-shader" | "data-shader-params" => true,
+        crate::three::ATTRIBUTE => crate::three::Scene::parse(value).is_ok(),
         _ if crate::frames::status::attribute(key) => {
             crate::frames::DeviceFrame::phone_from_attributes(&e.attributes).is_some() && crate::frames::status::valid(key, value)
         }

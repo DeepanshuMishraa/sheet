@@ -33,6 +33,7 @@ pub mod ops;
 pub mod pages;
 pub mod tailwind;
 pub mod text_range;
+pub mod three;
 pub mod variables;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
