@@ -509,8 +509,7 @@ fn page_row(t: &Theme, ed: &Editor, i: usize) -> El {
                 .on_press(move |s: &mut App| {
                     s.with_editor(|e, db| {
                         e.rename_page(db);
-                        e.agent_motion.pause_follow();
-                        e.set_page(id.clone());
+                        e.switch_page(id.clone());
                     });
                 })
                 .on_double_press(move |s: &mut App| {

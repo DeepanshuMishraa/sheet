@@ -3852,8 +3852,11 @@ name = "sheet-paper"
 version = "1.0.6"
 dependencies = [
  "boa_engine",
+ "rustls",
  "serde_json",
  "sheet-css",
+ "sheet-model",
+ "tungstenite",
  "web-time",
 ]
 

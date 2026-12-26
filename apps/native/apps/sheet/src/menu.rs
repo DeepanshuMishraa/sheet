@@ -142,6 +142,7 @@ pub(crate) const NEW_DESIGN: FileAction = ("file/new-design", "New Design", |app
     crate::tabs::reveal_active(app, tx);
 });
 pub(crate) const FIGMA_LINK: FileAction = ("file/import-figma-link", "Import Figma Link…", App::show_figma_link_dialog);
+pub(crate) const PAPER_LINK: FileAction = ("file/import-paper-link", "Import Paper Link…", App::show_paper_link_dialog);
 pub(crate) const FIGMA_FILE: FileAction = ("file/import-figma-file", "Import Figma File…", App::choose_figma_files);
 pub(crate) const SKETCH_FILE: FileAction = ("file/import-sketch-file", "Import Sketch File…", crate::sketch_import::choose_file);
 const RELINK: FileAction = ("file/relink", "Review Component Links…", crate::relink::open);
@@ -165,7 +166,7 @@ pub(crate) const HTML: FileAction = ("file/import-html", "Import HTML…", |_, t
         |s: &mut App, parent, files, _| { s.with_editor(|e, db| e.open_html(db, &files, parent.as_deref())); });
 });
 #[cfg(not(target_os = "macos"))]
-const IMPORTS: [FileAction; 6] = [PROJECT, FIGMA_LINK, FIGMA_FILE, SKETCH_FILE, RELINK, HTML];
+const IMPORTS: [FileAction; 7] = [PROJECT, FIGMA_LINK, FIGMA_FILE, PAPER_LINK, SKETCH_FILE, RELINK, HTML];
 
 #[cfg(target_os = "macos")]
 pub fn install_file_menu(app: rune::App<App>) -> rune::App<App> {
@@ -188,6 +189,7 @@ pub fn menu_bar() -> Vec<rune::MenuItem<App>> {
         rune::MenuItem::separator().menu("File"),
         item(FIGMA_LINK),
         item(FIGMA_FILE),
+        item(PAPER_LINK),
         item(SKETCH_FILE),
         item(RELINK),
         item(HTML),
@@ -300,6 +302,7 @@ pub fn file_button(t: &Theme) -> El {
                 .separator()
                 .item(item(FIGMA_LINK).icon(&solid::LINK).keys(keys, Command::FigmaLink))
                 .item(item(FIGMA_FILE).icon(&solid::FILE_IMPORT).keys(keys, Command::FigmaFile))
+                .item(item(PAPER_LINK).icon(&solid::LINK).keys(keys, Command::PaperLink))
                 .item(item(RELINK).icon(&solid::LINK))
         };
         let menu = menu.item(item(SKETCH_FILE).icon(&solid::FILE_IMPORT))

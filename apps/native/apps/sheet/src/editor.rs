@@ -1803,6 +1803,14 @@ impl Editor {
         true
     }
 
+    /// Sidebar and keyboard navigation can keep the same viewport, so a layout
+    /// callback may never arrive to fit a page that has no saved camera yet.
+    pub fn switch_page(&mut self, page: PageId) {
+        self.agent_motion.pause_follow();
+        self.set_page(page);
+        if !self.fitted { self.fit_or_restore(); }
+    }
+
     pub fn set_page(&mut self, page: PageId) {
         self.stop_prototype();
         if self.page == page {

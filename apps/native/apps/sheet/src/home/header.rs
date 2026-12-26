@@ -5,7 +5,7 @@ use rune::{El, Tx, col, row};
 use super::Home;
 use crate::App;
 use crate::icons::{icon, solid};
-use crate::menu::{FIGMA_FILE, FIGMA_LINK, Item, Menu};
+use crate::menu::{FIGMA_FILE, FIGMA_LINK, PAPER_LINK, Item, Menu};
 use crate::shortcuts::Command;
 use crate::theme::{Theme, ty};
 use crate::widgets::{accent_shell, icon_button, label};
@@ -28,7 +28,7 @@ pub(super) fn options(t: &Theme, h: &Home) -> El {
     icon_button(t, "home/options", "more", tr!("Sort, layout and import")).on_press(move |s: &mut App| {
         let keys = &s.prefs.shortcuts;
         let menu = Menu::new("home/options", |s, id, tx| {
-            if let Some((_, _, import)) = [FIGMA_LINK, FIGMA_FILE].into_iter().find(|(key, _, _)| *key == id) {
+            if let Some((_, _, import)) = [FIGMA_LINK, FIGMA_FILE, PAPER_LINK].into_iter().find(|(key, _, _)| *key == id) {
                 return import(s, tx);
             }
             s.with_home(|h, _| {
@@ -49,6 +49,7 @@ pub(super) fn options(t: &Theme, h: &Home) -> El {
             .separator();
         let menu = if crate::LINKED { menu } else { menu.item(Item::new(FIGMA_LINK.0, crate::i18n::text(FIGMA_LINK.1)).icon(&solid::LINK).keys(keys, Command::FigmaLink)) };
         let menu = menu.item(Item::new(FIGMA_FILE.0, crate::i18n::text(FIGMA_FILE.1)).icon(&solid::FILE_IMPORT).keys(keys, Command::FigmaFile));
+        let menu = if crate::LINKED { menu } else { menu.item(Item::new(PAPER_LINK.0, crate::i18n::text(PAPER_LINK.1)).icon(&solid::LINK).keys(keys, Command::PaperLink)) };
         s.open_menu(menu);
     })
 }

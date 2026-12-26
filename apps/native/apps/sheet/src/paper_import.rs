@@ -1,5 +1,5 @@
-//! Layers copied in Paper. The clipboard only names their pictures, so a worker fetches those
-//! first; the layers and the pictures then land in one undo step.
+//! Layers from public Paper files and the clipboard. A worker fetches their pictures
+//! so the layers and the pictures land in one undo step.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -49,6 +49,76 @@ fn fetch(sources: &[String], get: impl Fn(&str) -> Option<Vec<u8>> + Sync) -> Ve
         let fetchers: Vec<_> = (0..FETCHERS.min(sources.len())).map(|_| scope.spawn(fetcher)).collect();
         fetchers.into_iter().filter_map(|f| f.join().ok()).flatten().collect()
     })
+}
+
+/// A file can reference far more pictures than a clipboard selection. Keep the
+/// worker's memory bounded even if every image approaches the per-image limit.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn file_pictures(sources: &[String]) -> Vec<Picture> {
+    use std::io::Read;
+    use sheet_render::images::{MAX_REMOTE_BYTES, public_agent};
+
+    if sources.is_empty() { return Vec::new(); }
+    let agent = public_agent();
+    let remaining = AtomicUsize::new(256 * 1024 * 1024);
+    fetch(sources, |src| {
+        if remaining.load(Ordering::Relaxed) == 0 { return None; }
+        let mut bytes = Vec::new();
+        agent.get(src).call().ok()?.into_reader().take(MAX_REMOTE_BYTES).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 >= MAX_REMOTE_BYTES { return None; }
+        remaining.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(bytes.len())).ok()?;
+        Some(bytes)
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn prepare(mut plan: sheet_paper::file::Plan, pictures: &[Picture]) -> crate::figma_import::Prepared<'_> {
+    use sheet_db::ImportAsset;
+    use sheet_model::{Node, Operation, Transaction};
+    use crate::figma_import::{Prepared, Report};
+
+    let mut assets = Vec::new();
+    let mut sources = std::collections::BTreeMap::new();
+    for Picture { src, media, bytes } in pictures {
+        let name = src.rsplit('/').next().unwrap_or(src);
+        let asset = ImportAsset::new(format!("Paper {name}"), media, bytes);
+        sources.insert(src.as_str(), format!("/api/asset/{}", asset.id()));
+        assets.push(asset);
+    }
+    // Only touch picture references. A label or text run can itself be a URL.
+    for op in &mut plan.operations {
+        let Operation::NodeInsert { node: Node::Element(e) } = op else { continue };
+        if let Some(src) = e.attributes.get_mut("src") && let Some(local) = sources.get(src.as_str()) {
+            src.clone_from(local);
+        }
+        for value in e.styles.values_mut().filter(|v| v.contains("https://")) {
+            let replacements: Vec<_> = sheet_model::assets::urls(value)
+                .filter_map(|(range, url)| Some((range, sources.get(url)?))).collect();
+            for (range, local) in replacements.into_iter().rev() {
+                value.replace_range(range, local);
+            }
+        }
+        if let Some(params) = e.attributes.get_mut("data-shader-params")
+            && let Ok(mut json) = serde_json::from_str::<serde_json::Value>(params)
+            && let Some(local) = json["image"].as_str().and_then(|src| sources.get(src))
+        {
+            json["image"] = local.clone().into();
+            *params = json.to_string();
+        }
+    }
+    match plan.pictures.len().saturating_sub(assets.len()) {
+        0 => {}
+        1 => plan.warnings.push("One picture couldn't be saved in the design. It still loads from Paper.".into()),
+        n => plan.warnings.push(format!("{n} pictures couldn't be saved in the design. They still load from Paper.")),
+    }
+    let summary = match (plan.layer_count, plan.page_count) {
+        (1, 1) => "Imported 1 Paper layer.".to_owned(),
+        (n, 1) => format!("Imported {n} Paper layers."),
+        (1, pages) => format!("Imported 1 Paper layer across {pages} pages."),
+        (n, pages) => format!("Imported {n} Paper layers across {pages} pages."),
+    };
+    let report = Report { summary, details: plan.warnings, ..Default::default() };
+    Prepared { tx: Transaction::new("Import from Paper", plan.operations), roots: plan.roots, report, assets }
 }
 
 impl App {
@@ -105,6 +175,30 @@ mod tests {
 
     const SAMPLE: &str = include_str!("../../../crates/sheet-paper/fixtures/sample.html");
     const PIXEL: &[u8] = b"\x89PNG\r\n\x1a\nrest";
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_file_saves_one_picture_for_shared_fills_images_and_shaders() {
+        use sheet_model::html::Target;
+        let src = "https://app.paper.design/file-assets/Test/Photo.png";
+        let doc = sheet_model::Document::empty("test", "Before", 0.);
+        let html = format!(r#"<div data-name="{src}" style="background-image:url('{src}')">
+            <img src="{src}"><div data-shader="water" data-shader-params='{{"image":"{src}"}}'></div>{src}</div>"#);
+        let tree = doc.import_html(&html, Target::Append { parent: None }).unwrap();
+        let plan = sheet_paper::file::Plan {
+            operations: tree.operations, roots: tree.roots, warnings: vec![],
+            pictures: vec![src.into(), "https://app.paper.design/file-assets/Test/Missing.png".into()],
+            page_count: 1, layer_count: tree.node_count,
+        };
+        let pictures = [Picture { src: src.into(), media: "image/png", bytes: PIXEL.to_vec() }];
+        let prepared = prepare(plan, &pictures);
+        assert_eq!(prepared.assets.len(), 1);
+        assert_eq!(prepared.report.details.len(), 1);
+        let after = doc.apply(&prepared.tx).unwrap().document;
+        let html = after.portable_node_html(&prepared.roots[0]);
+        assert_eq!(html.matches(prepared.assets[0].id()).count(), 3, "{html}");
+        assert_eq!(html.matches(src).count(), 2, "text and layer names are unchanged");
+    }
 
     #[test]
     fn every_picture_is_asked_for_once_and_only_pictures_are_kept() {

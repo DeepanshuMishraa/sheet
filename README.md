@@ -27,7 +27,7 @@ Sheet is a native desktop design app for macOS, Windows, and Linux built in Rust
 - **Design with real web layout and CSS.** Arrange frames, pages, text, vector paths, and nested boxes on an infinite canvas powered by a CSS cascade engine and [Taffy](https://github.com/DioxusLabs/taffy) layout (block, flexbox, grid, `calc()`, `@container` queries, CSS custom properties, and variable modes).
 - **Build reusable components and sync with JSX/TSX.** Author components with props, variants, and slots; paste a named JSX or TSX function directly onto the canvas without executing JavaScript; or use an agent to import project components and review scoped code sync patches.
 - **Test interactions and motion in Play.** Select any interactive layer or frame and launch **Play** (`⌘↩` on macOS) to exercise navigation flows, native controls, combined CSS states (`:hover`, `:focus`), `@container` resizes, and `transition`/`@keyframes` animations on the canvas — or open a live-refreshing loopback browser preview with side-by-side **Compare**.
-- **Import existing designs and websites.** Paste layers from Figma, drop a local `.fig` file, import a Figma Design URL with a personal access token, import HTML, or capture live websites into editable layers with the Chrome extension or the `captureWebsite` MCP tool.
+- **Import existing designs and websites.** Paste layers from Paper or Figma, import a public Paper link, drop a local `.fig` file, import a Figma Design URL with a personal access token, import HTML, or capture live websites into editable layers with the Chrome extension or the `captureWebsite` MCP tool.
 - **Start from a UI kit.** Place any shadcn/ui component and variant from the **UI kits** tab as editable layers, and add other shadcn-compatible kits from the directory or a link.
 - **Use built-in icons, GPU shaders, and local assets.** Search 6,990 Hugeicons, 2,100 Lucide and 1,512 Phosphor icons (in all six weights), drop in 30 live GPU Paper shaders, and manage per-design or shared image assets locally.
 - **Review with comments.** Pin comments, regions, markup, and image attachments to the canvas and assign threads to an agent, which fixes the design and resolves them.
@@ -146,7 +146,7 @@ Back up both `sheet.db` and the adjacent `assets/` directory (which stores conte
 | --- | --- |
 | [Documentation Index](./docs/README.md) | Map of every guide, benchmark, skill reference, and legal page |
 | [Installation & Packaging](./docs/installation.md) | OS prerequisites, building from source, macOS DMG/updates, Linux desktop install, optional website |
-| [Editor Workflows](./docs/workflows.md) | Canvas, CSS/Taffy layout, components & JSX/TSX sync, Play & motion, Figma/HTML import, comments, history, exports, shortcuts |
+| [Editor Workflows](./docs/workflows.md) | Canvas, CSS/Taffy layout, components & JSX/TSX sync, Play & motion, Figma/Paper/HTML import, comments, history, exports, shortcuts |
 | [MCP Server & Agents](./docs/mcp-and-agents.md) | HTTP & stdio MCP setup, all 7 agent configs, skill installation, tool catalog, data storage, environment variables |
 | [Browser Capture](./docs/browser-capture.md) | [Sheet Web Capture](https://chromewebstore.google.com/detail/sheet-web-capture/icmnokbonindkmpchfhdepkjoeahejjh) Chrome extension and `captureWebsite` MCP tool |
 | [Developer & Testing Guide](./docs/development.md) | Rust + Rune workspace, crate map, rendering & compositor notes, tests, headless snapshots, Play smoke replay |

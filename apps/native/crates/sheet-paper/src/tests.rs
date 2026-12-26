@@ -481,3 +481,196 @@ fn text_inside_an_edited_layer_inherits_the_edit() {
     has(tag("One"), "color:#ff0000");
     has(tag("Two"), "font-size:10px");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod files {
+    use super::*;
+    use file::{file_link, from_snapshot};
+    use sheet_model::{Document, Transaction};
+
+    const ID: &str = "01K09J6V2R7YADZ1M0W6JBRJ0A";
+    const URL: &str = "https://app.paper.design/file/01K09J6V2R7YADZ1M0W6JBRJ0A";
+
+    fn snapshot() -> Value {
+        json!({
+            "$t": 4, "resource": {"name": "  Print shop  "}, "accessLevel": 1,
+            "file": {
+                "id": ID, "theme":{"tokens":{
+                    "t:1":{"type":"color","name":"ink","value":"#202020"},
+                    "t:2":{"type":"color","name":"gone","value":"#abcdef","~":true}
+                }},
+                "pages":[
+                    {"id":"p","label":"Posters","canvasColor":"t:1"},
+                    {"id":"gone","~":true}, {"id":"blank","label":"Empty"}, {"id":"q","label":"Tickets"}
+                ],
+                "nodes":{
+                    "root_node_p":{}, "root_node_blank":{}, "root_node_q":{}, "root_node_gone":{},
+                    "z":{"component":"Frame","label":"First","styles":{"left":"-340px","top":-40,"width":200,"height":120}},
+                    "a":{"component":"Frame","label":"Second","styles":{"left":"42.5px","top":"5px"},"isLocked":true},
+                    "c":{"component":"Text","label":"Greeting","b":{"0":["O",["Hello <guest>"]]},
+                         "styleMeta":{"fill":[{"type":"solid","color":"t:1"}]}},
+                    "b":{"component":"Rectangle","label":"Below","isVisible":false},
+                    "d":{"component":"Frame","label":"Ticket","styles":{"left":-11,"top":17},"ref":{"~":true}},
+                    "old":{"~":true}, "archived":{"label":"Deleted page content","component":"Text"}
+                },
+                "nodeRelationships":{
+                    "a":"root_node_p:f","z":"root_node_p:O","c":"z:=","b":"z:Z","d":"root_node_q:O",
+                    "old":"root_node_p:1","archived":"root_node_gone:O"
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn only_a_paper_file_link_is_accepted() {
+        for suffix in ["", "/", "/Pa1", "/Pa1/a2/", "?utm_source=share#page", "/Pa1/a2?foo=bar"] {
+            assert!(file_link(&format!("  {URL}{suffix}\n")).is_ok());
+        }
+        for bad in ["", "http://app.paper.design", "https://paper.design", "https://app.paper.design.evil",
+            "https://app.paper.design@evil.test", "https://example.com/?next=https://app.paper.design"]
+        {
+            assert!(file_link(&format!("{bad}/file/{ID}")).is_err());
+        }
+        for bad in [format!("{URL}0"), format!("{URL}/../file"), format!("{URL}//Pa2"),
+            format!("{URL}/a/b/c"), format!("{URL}/Pa1\nX"), URL.replace("/file/", "/folder/"), URL.replace(ID, "ab"),
+            URL.replace("J0A", "%20")]
+        {
+            assert!(file_link(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn pages_sibling_order_coordinates_and_states_survive_one_undoable_import() {
+        let file = from_snapshot(&file_link(URL).unwrap(), &snapshot().to_string()).unwrap();
+        assert_eq!(file.name, "Print shop");
+        let before = Document::empty("test", "Before", 0.);
+        let plan = file.plan(&before).unwrap();
+        let roots = plan.roots;
+        let result = before.apply(&Transaction::new("Paper", plan.operations)).unwrap();
+        let doc = &result.document;
+        let pages = doc.pages();
+        assert_eq!(pages.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Posters", "Empty", "Tickets"]);
+        assert_eq!(doc.stage_color(&None), Some("#202020"));
+        assert_eq!(doc.variables().len(), 1);
+        assert_eq!(doc.visible_roots(&None), roots[..2]);
+        assert_eq!(doc.layer_name(&roots[0]), "First");
+        assert_eq!(doc.element(&roots[0]).unwrap().styles["left"], "-340px");
+        assert_eq!(doc.element(&roots[1]).unwrap().styles["left"], "42.5px");
+        assert!(doc.layer_state(&roots[1]).locked);
+        let children = doc.ordered_children(Some(&roots[0]));
+        assert_eq!(doc.layer_name(children[0].id()), "Greeting");
+        assert!(doc.layer_state(children[1].id()).hidden);
+        let html = doc.portable_node_html(&roots[0]);
+        has(&html, "Hello &lt;guest&gt;");
+        has(&html, "var(--ink)");
+        assert!(!html.contains("data-paper-state"));
+        assert_eq!(doc.nodes[&roots[2]].parent_id(), pages[2].id.as_deref());
+        assert_eq!(doc.element(&roots[2]).unwrap().styles["left"], "-11px");
+        assert!(!doc.is_bounded_page(&pages[2].id));
+        let undone = doc.apply(&result.inverse).unwrap().document;
+        assert_eq!(undone.nodes, before.nodes);
+        assert_eq!(undone.pages(), before.pages());
+        assert_eq!(undone.variables(), before.variables());
+        assert_eq!(undone.metadata.layer_states, before.metadata.layer_states);
+        assert_eq!(undone.stage_color(&None), None);
+    }
+
+    #[test]
+    fn importing_again_appends_pages_and_preserves_existing_variables() {
+        let file = from_snapshot(&file_link(URL).unwrap(), &snapshot().to_string()).unwrap();
+        let mut doc = Document::empty("test", "Before", 0.);
+        let original = doc.import_html("<style>:root{--ink:#ff0000}</style><div>Original</div>", sheet_model::html::Target::Append { parent: None }).unwrap();
+        doc = doc.apply(&Transaction::new("Existing", original.operations)).unwrap().document;
+        for pages in [4, 7] {
+            let plan = file.plan(&doc).unwrap();
+            let root = &plan.roots[0];
+            doc = doc.apply(&Transaction::new("Paper", plan.operations)).unwrap().document;
+            assert_eq!(doc.pages().len(), pages);
+            assert_eq!(doc.visible_roots(&None), original.roots);
+            assert_eq!(doc.variables()["ink"], "#ff0000");
+            assert_eq!(doc.variables()["ink-2"], "#202020");
+            assert_eq!(doc.variables().len(), 2);
+            has(&doc.portable_node_html(root), "var(--ink-2)");
+        }
+    }
+
+    #[test]
+    fn private_empty_mismatched_and_malformed_files_do_not_produce_an_import() {
+        let link = file_link(URL).unwrap();
+        for bad in ["", "null", "[]", "{}", r#"{"$t":8,"teamId":"unavailable"}"#, "not json"] {
+            assert!(from_snapshot(&link, bad).is_err());
+        }
+        for (path, bad) in [
+            ("/accessLevel", json!(0)), ("/file/id", json!("wrong")), ("/file/nodes", Value::Null),
+            ("/file/pages", json!([])), ("/file/nodeRelationships", json!({})),
+            ("/file/nodeRelationships/a", json!("broken")), ("/file/nodeRelationships/a", json!("a:O"))
+        ] {
+            let mut data = snapshot();
+            *data.pointer_mut(path).unwrap() = bad;
+            assert!(from_snapshot(&link, &data.to_string()).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn pictures_use_the_file_id_and_survive_reopening_with_a_custom_page() {
+        let mut data = snapshot();
+        data["file"]["images"] = json!({"photo":{"extension":"png"}});
+        data["file"]["pages"][0]["canvasColor"] = json!("#abc123");
+        data["file"]["nodes"]["a"]["tag"] = json!("img");
+        for node in ["a", "b"] {
+            data["file"]["nodes"][node]["styleMeta"] = json!({"fill":[{"type":"image","imageId":"photo"}]});
+        }
+        let file = from_snapshot(&file_link(URL).unwrap(), &data.to_string()).unwrap();
+        let mut before = Document::empty("test", "Before", 0.);
+        before.metadata.page_one_name = Some("Keep this".into());
+        let plan = file.plan(&before).unwrap();
+        let src = format!("https://app.paper.design/file-assets/{ID}/photo.png");
+        assert_eq!(plan.pictures, [src.clone()]);
+        let doc = before.apply(&Transaction::new("Paper", plan.operations)).unwrap().document;
+        let doc = Document::parse(&doc.to_json()).unwrap();
+        assert_eq!(doc.pages()[0].name, "Keep this");
+        assert_eq!(doc.stage_color(&doc.pages()[1].id), Some("#abc123"));
+        assert_eq!(doc.element(&plan.roots[1]).unwrap().attributes["src"], src);
+        let hidden = doc.ordered_children(Some(&plan.roots[0]))[1].id();
+        assert!(doc.layer_state(hidden).hidden);
+        has(&doc.element(hidden).unwrap().styles["background-image"], &src);
+    }
+
+    #[test]
+    fn one_large_file_can_span_several_artboards_but_an_oversized_board_is_rejected() {
+        let link = file_link(URL).unwrap();
+        let mut data = snapshot();
+        let doc = Document::empty("test", "Before", 0.);
+        for i in 0..sheet_model::html::MAX_IMPORT_NODES {
+            let id = format!("box{i}");
+            let parent = if i % 2 == 0 { "z" } else { "d" };
+            data["file"]["nodes"][&id] = json!({"component":"Rectangle"});
+            data["file"]["nodeRelationships"][&id] = json!(format!("{parent}:{i}"));
+        }
+        let plan = from_snapshot(&link, &data.to_string()).unwrap().plan(&doc).unwrap();
+        assert!(plan.layer_count > sheet_model::html::MAX_IMPORT_NODES);
+        for i in 0..sheet_model::html::MAX_IMPORT_NODES {
+            data["file"]["nodeRelationships"][format!("box{i}")] = json!(format!("z:{i}"));
+        }
+        assert!(from_snapshot(&link, &data.to_string()).unwrap().plan(&doc).is_err());
+    }
+
+    #[test]
+    fn named_slots_come_from_the_relationship_and_use_the_file_component() {
+        let mut data = snapshot();
+        data["file"]["components"] = json!({"Card":{
+            "name":"Card","compiled":{"code":"exports.default = ({title}) => $j('div', {}, 'Card', title)",
+            "propDeclarations":[{"name":"title","type":"slot","multiple":false}]}
+        }});
+        data["file"]["nodes"]["z"]["ref"] = json!({"id":"Card","props":{"title":null}});
+        data["file"]["nodeRelationships"]["c"] = json!("z#title:O");
+        let file = from_snapshot(&file_link(URL).unwrap(), &data.to_string()).unwrap();
+        let doc = Document::empty("test", "Before", 0.);
+        let plan = file.plan(&doc).unwrap();
+        let result = doc.apply(&Transaction::new("Paper", plan.operations)).unwrap();
+        let html = result.document.portable_node_html(&plan.roots[0]);
+        has(&html, "Hello &lt;guest&gt;");
+        has(&html, "Card");
+        assert!(plan.warnings.iter().any(|w| w.contains("plain layers")), "{:?}", plan.warnings);
+    }
+}

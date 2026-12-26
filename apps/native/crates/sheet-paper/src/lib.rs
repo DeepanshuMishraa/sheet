@@ -1,9 +1,11 @@
-//! Layers copied in Paper (paper.design), as HTML for Sheet's importer. Paper puts its layer
-//! tree on the clipboard as JSON inside an HTML comment. Reading it never mutates a design.
+//! Paper layers, from a public file or the JSON embedded in a clipboard HTML comment.
+//! Both sources use the same writer. Reading them never mutates a design.
 
 #![forbid(unsafe_code)]
 
 mod component;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod file;
 mod script;
 mod shader;
 mod style;
@@ -56,7 +58,7 @@ pub fn from_clipboard_as(html: &str, variables: &BTreeMap<String, String>, origi
     if !data["nodes"].is_object() || roots.is_empty() {
         return Err(UNREADABLE.into());
     }
-    let mut out = Writer { data: &data, tokens: BTreeMap::new(), warnings: BTreeSet::new(), pictures: BTreeSet::new(), seen: BTreeSet::new(), html: String::new(), no_italic: false, interpreter: None, namespace, drawings: 0, drawn: 0 };
+    let mut out = Writer::new(&data, namespace);
     let root_rule = out.name_tokens(variables);
     let position = |id: &str| Some((data["positions"][id][0].as_f64()?, data["positions"][id][1].as_f64()?));
     let corner = roots.iter().filter_map(|id| position(id)).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)));
@@ -118,6 +120,8 @@ struct Writer<'a> {
     pictures: BTreeSet<String>,
     seen: BTreeSet<&'a str>,
     html: String,
+    /// File imports carry visibility and locks through to Sheet layer states.
+    layer_states: bool,
     /// Whether the font of the text being written has no italic.
     no_italic: bool,
     /// Started by the first component.
@@ -131,6 +135,13 @@ struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
+    fn new(data: &'a Value, namespace: &'a str) -> Self {
+        Self {
+            data, namespace, layer_states: false, tokens: BTreeMap::new(), warnings: BTreeSet::new(), pictures: BTreeSet::new(),
+            seen: BTreeSet::new(), html: String::new(), no_italic: false, interpreter: None, drawings: 0, drawn: 0,
+        }
+    }
+
     /// Names every token as a variable and returns the declarations the design lacks.
     fn name_tokens(&mut self, variables: &BTreeMap<String, String>) -> String {
         let mut taken: BTreeMap<String, String> = variables.clone();
@@ -227,19 +238,32 @@ impl<'a> Writer<'a> {
 
     fn node(&mut self, id: &'a str, parent: Parent, depth: usize) -> Result<(), String> {
         if depth > MAX_DEPTH {
-            return Err("The Paper layers are nested too deeply to paste.".into());
+            return Err(if self.layer_states { "The Paper layers are nested too deeply to import." } else { "The Paper layers are nested too deeply to paste." }.into());
         }
         let node = &self.data["nodes"][id];
         if !node.is_object() || !self.seen.insert(id) {
             return Ok(());
         }
+        let start = self.html.len();
+        self.write_node(id, node, parent, depth)?;
+        if self.layer_states && (node["isVisible"] == false || node["isLocked"] == true)
+            && let Some(tag) = self.html[start..].strip_prefix('<')
+        {
+            // The marker is consumed when planning the insert. It never enters the document.
+            let end = tag.find([' ', '>']).unwrap_or(tag.len());
+            self.html.insert_str(start + 1 + end, &format!(" data-paper-state=\"{}\"", escape(id)));
+        }
+        Ok(())
+    }
+
+    fn write_node(&mut self, id: &'a str, node: &'a Value, parent: Parent, depth: usize) -> Result<(), String> {
         let kind = node["component"].as_str().unwrap_or_default();
         let mut styles = self.styles(node, kind);
         if freeform(node) {
             styles.remove("display");
         }
         self.columns(id, &mut styles);
-        if node["isVisible"] == false {
+        if !self.layer_states && node["isVisible"] == false {
             styles.set("display", "none");
         }
         match parent {
