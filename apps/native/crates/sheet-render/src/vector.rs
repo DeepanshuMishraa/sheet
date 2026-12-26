@@ -104,7 +104,7 @@ fn export(doc: Arc<Document>, opts: &CaptureOptions<'_>, svg_opts: &SvgOptions<'
     let [x, y, w, h] = selection.scene.region;
     let scene = &selection.scene;
     let mut writer = Writer {
-        scene, images: opts.images, origin: [exact(x), exact(y)], ratio, outline_text: svg_opts.outline_text, allow,
+        scene, images: opts.images, three: Default::default(), origin: [exact(x), exact(y)], ratio, outline_text: svg_opts.outline_text, allow,
         declared: &selection.declared, picked: selection.boxes.iter().copied().collect(), holds: HashSet::new(),
         ids: Ids::default(), defs: Vec::new(), made: HashMap::new(), notes: Vec::new(), skipped: Vec::new(), inlined: 0, own_masks: HashMap::new(),
     };
@@ -233,6 +233,7 @@ const BLENDED: &str = "Blended backgrounds were flattened to pictures: SVG 1.1 c
 struct Writer<'a> {
     scene: &'a Scene,
     images: &'a crate::Images,
+    three: crate::three::StillBudget,
     /// Where the top left of the file is on the page.
     origin: [f64; 2],
     /// Pixels to a point in the pictures it holds.
@@ -386,14 +387,21 @@ impl Writer<'_> {
         let mut content = Vec::new();
         if let Some(own) = node.node_id().filter(|_| node.attributes.contains_key(sheet_shaders::NAME_ATTRIBUTE)) {
             content.extend(self.still(own, rect, &radii));
-        } else if let Some(data) = node.attributes.get(sheet_model::three::ATTRIBUTE) {
-            match self.images.three.get_or_init(Default::default).get(data, rect[2], rect[3], self.ratio) {
+        } else if let Some(data) = node.attributes.get(sheet_model::three::ATTRIBUTE)
+            && scene.shows_layer(b.styled, b.rect, |slot| !self.holds.contains(&slot))
+        {
+            let size = crate::three::still_size(rect[2], rect[3], self.ratio);
+            match self.three.get(self.images, data, size) {
                 Ok(frame) => content.extend(self.still_pixels(frame, rect, &radii)),
                 Err(reason) => {
                     if let Some(id) = node.node_id() {
                         self.skipped.push(SkippedImage { node_id: id.to_owned(), reason });
                     }
-                    self.note("A Three.js scene could not be rendered and was left out.");
+                    if reason == crate::three::CAPTURE_LIMIT {
+                        self.note("Some Three.js layers exceeded the capture budget. Export fewer layers at a time.");
+                    } else {
+                        self.note("A Three.js scene could not be rendered and was left out.");
+                    }
                 }
             }
         }

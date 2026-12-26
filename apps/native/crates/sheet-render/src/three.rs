@@ -4,6 +4,7 @@
 mod raster;
 mod shape;
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
@@ -72,7 +73,12 @@ impl Renderer {
     }
 
     pub fn render(&mut self, size: [u32; 2], view: View) -> Pixels {
-        let ([w, h], rgba) = self.rasterize(size, view);
+        let ([w, h], mut rgba) = self.rasterize(size, view);
+        // A retry can reuse a larger opaque background buffer. Release its
+        // spare capacity before the still enters a cache or a display list.
+        if [w, h] != size {
+            rgba.shrink_to_fit();
+        }
         Pixels::from_rgba(w, h, rgba)
     }
 
@@ -215,6 +221,33 @@ pub fn resolution(width: f32, height: f32, scale: f32, budget: f32) -> [u32; 2] 
 #[derive(Default)]
 pub(crate) struct Stills(Mutex<VecDeque<(String, [u32; 2], Pixels)>>);
 
+pub(crate) fn still_size(w: f32, h: f32, scale: f32) -> [u32; 2] {
+    resolution(w, h, scale, 1_600_000.)
+}
+
+pub(crate) const CAPTURE_LIMIT: &str = "three-capture-budget";
+
+/// One capture can hold every frame it draws past LRU eviction. Admit work
+/// before parsing or allocating, with the same limits on warm and cold draws.
+#[derive(Default)]
+pub(crate) struct StillBudget {
+    layers: Cell<u32>,
+    pixels: Cell<u32>,
+}
+
+impl StillBudget {
+    pub fn get(&self, images: &crate::Images, data: &str, size: [u32; 2]) -> Result<Pixels, &'static str> {
+        if self.layers.get() >= 16 || self.pixels.get() + size[0] * size[1] > 8_000_000 {
+            return Err(CAPTURE_LIMIT);
+        }
+        self.layers.set(self.layers.get() + 1);
+        let frame = images.three.get_or_init(Default::default).get(data, size)?;
+        let (w, h) = frame.size();
+        self.pixels.set(self.pixels.get() + w * h);
+        Ok(frame)
+    }
+}
+
 impl crate::Images {
     /// Start Play with a private copy of the last canvas image. Its live pixels
     /// can change without altering stills used in the editor or another layer.
@@ -233,8 +266,7 @@ impl Stills {
     }
 
     /// Return a source-free reason. Validation errors can quote private scene data.
-    pub fn get(&self, data: &str, w: f32, h: f32, scale: f32) -> Result<Pixels, &'static str> {
-        let size = resolution(w, h, scale, 1_600_000.);
+    pub fn get(&self, data: &str, size: [u32; 2]) -> Result<Pixels, &'static str> {
         {
             let mut cache = self.0.lock().map_err(|_| "unavailable")?;
             if let Some(i) = cache.iter().position(|(s, d, _)| *d == size && s == data) {
@@ -250,7 +282,8 @@ impl Stills {
         cache.push_front((data.to_owned(), size, pixels.clone()));
         let mut total = 0;
         cache.truncate(16);
-        cache.retain(|(_, [w, h], _)| {
+        cache.retain(|(_, _, frame)| {
+            let (w, h) = frame.size();
             total += w * h;
             total <= 4_000_000
         });

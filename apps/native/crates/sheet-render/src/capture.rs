@@ -20,9 +20,12 @@ use sheet_model::Document;
 use sheet_model::{annotations::Markup, pages::PageId};
 
 use crate::outline::page_region;
-use crate::paint::{BoxTransform, DisplayLists, Paint, content_bounds};
+use crate::paint::{BoxTransform, DisplayLists, Media, MediaFrame, Paint, content_bounds};
+use crate::three::StillBudget;
 use crate::text_host::color;
 use crate::{lay_out_in, page_box, page_of};
+
+mod visibility;
 
 #[cfg(target_arch = "wasm32")]
 #[path = "capture_web.rs"]
@@ -223,7 +226,7 @@ pub fn box_pixels(
     {
         return None;
     }
-    let media = Frames::default();
+    let media = CaptureMedia { scene: None, budget: &StillBudget::default() };
     let paint = Paint { doc, styled, layout, images, media: &media, skip: None, scale };
     let ((content, awaits), failed) = crate::Images::failing(|| {
         crate::Images::awaiting(|| paint.boxed(root, [x, y], &|_| None))
@@ -325,12 +328,33 @@ fn surface_stills(gpu: &Gpu, doc: &Document, styled: &StyledTree, layout: &Layou
     out
 }
 
-fn view(s: &Scene, cx: &mut Cx<Scene>) -> El {
-    scene_element(s, cx.env().scale)
+struct CaptureMedia<'a> {
+    scene: Option<&'a Scene>,
+    budget: &'a StillBudget,
 }
 
-fn scene_element(s: &Scene, scale: f32) -> El {
-    let paint = Paint { layout: &s.layout, styled: &s.styled, doc: &s.doc, media: &s.shaders, images: &s.images, skip: None, scale };
+impl Media for CaptureMedia<'_> {
+    fn frame(&self, node: &str) -> Option<MediaFrame> {
+        self.scene?.shaders.frame(node)
+    }
+
+    fn three_still(&self, node: &str, images: &crate::Images, data: &str, size: [u32; 2]) -> Result<Option<rune::Pixels>, &'static str> {
+        if let Some(scene) = self.scene {
+            let Some(&slot) = scene.layout.by_node.get(node) else { return Ok(None) };
+            let b = &scene.layout.boxes[slot];
+            if !scene.shows_layer(b.styled, b.rect, |_| true) { return Ok(None); }
+        }
+        self.budget.get(images, data, size).map(Some)
+    }
+}
+
+fn view(s: &Scene, cx: &mut Cx<Scene>) -> El {
+    scene_element(s, cx.env().scale, &StillBudget::default())
+}
+
+fn scene_element(s: &Scene, scale: f32, budget: &StillBudget) -> El {
+    let media = CaptureMedia { scene: Some(s), budget };
+    let paint = Paint { layout: &s.layout, styled: &s.styled, doc: &s.doc, media: &media, images: &s.images, skip: None, scale };
     let mut lists = std::mem::take(&mut *s.lists.lock().unwrap_or_else(|e| e.into_inner()));
     let wrap = |id: &str, rect, _clips, content| {
         if s.preview_devices { paint.preview_screen(id, rect, content) } else { content }
@@ -644,12 +668,6 @@ pub(crate) fn draw_with<T>(gpu: Result<Arc<Gpu>, CaptureError>, mut scene: Scene
         let slot = painted.sources.entry(src).or_insert(reason);
         if reason.is_some() { *slot = reason; }
     }
-    painted.rejected_layers.retain(|id, _| {
-        rt.state.layout.by_node.get(id).is_some_and(|&i| {
-            let b = &rt.state.layout.boxes[i];
-            preview::in_frame(&rt.state, b.styled, b.rect)
-        })
-    });
     if !painted.rejected_layers.is_empty() {
         crate::Images::note_observations((false, true, false));
     }

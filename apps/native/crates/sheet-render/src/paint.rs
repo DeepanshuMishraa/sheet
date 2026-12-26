@@ -158,6 +158,11 @@ pub enum Skip<'a> {
 /// The current frame of a box with dedicated rendering.
 pub trait Media {
     fn frame(&self, node: &str) -> Option<MediaFrame>;
+
+    /// Captures can cull and budget a still before it is built.
+    fn three_still(&self, _node: &str, images: &crate::Images, data: &str, size: [u32; 2]) -> Result<Option<rune::Pixels>, &'static str> {
+        images.three.get_or_init(Default::default).get(data, size).map(Some)
+    }
 }
 
 /// What a box with dedicated rendering shows.
@@ -1778,9 +1783,9 @@ impl Paint<'_> {
         self.media.frame(id).or_else(|| {
             let data = node.attributes.get(sheet_model::three::ATTRIBUTE)?;
             // Supersample silhouettes on a 1x display. The still cache caps large layers.
-            let stills = self.images.three.get_or_init(Default::default);
-            match stills.get(data, w, h, self.scale.max(2.)) {
-                Ok(frame) => Some(MediaFrame::Pixels(frame)),
+            let size = crate::three::still_size(w, h, self.scale.max(2.));
+            match self.media.three_still(id, self.images, data, size) {
+                Ok(frame) => frame.map(MediaFrame::Pixels),
                 Err(reason) => {
                     crate::Images::rejected_layer(id, reason);
                     None

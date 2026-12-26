@@ -429,8 +429,6 @@ impl Images {
     pub(crate) fn rejected_layer(id: &str, reason: &'static str) {
         PAINTED.with_borrow_mut(|painted| {
             if let Some(painted) = painted {
-                // A capture may paint a whole subtree for a small crop. Wait
-                // until it checks which failures intersect its region.
                 painted.rejected_layers.insert(id.to_owned(), reason);
             } else {
                 FAILED.set(true);

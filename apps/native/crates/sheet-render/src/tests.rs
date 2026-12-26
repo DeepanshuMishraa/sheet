@@ -3657,7 +3657,7 @@ fn three_stills_are_cached_and_play_uses_depth_orbit_and_zoom() {
     use crate::three::{Renderer, Stills, View};
     let data = include_str!("../../sheet-model/tests/fixtures/three.json");
     let cache = Stills::default();
-    let still = || cache.get(data,128.,128.,1.).expect("still");
+    let still = || cache.get(data, [128, 128]).expect("still");
     let first = still();
     assert_eq!(first.signature(),still().signature());
     let mut scene = Scene::parse(data).expect("box");
@@ -3791,8 +3791,51 @@ fn three_capture_reports_only_rejected_layers_visible_in_the_current_crop() {
 }
 
 #[test]
+fn three_capture_counts_filtered_pixels_and_preserves_a_gap_before_the_shadow() {
+    use crate::capture::{PreviewOptions, preview};
+    for (own, parent, left, expected) in [
+        ("drop-shadow(-100px 0 0 red)", "none", 0., true),
+        ("drop-shadow(-100px 0 0 red)", "none", 45., false),
+        ("none", "drop-shadow(-100px 0 0 red)", 0., true),
+        ("none", "drop-shadow(-100px 0 0 red)", 45., false),
+        ("drop-shadow(-100px 0 0 transparent)", "none", 0., false),
+        ("blur(5px)", "none", 70., true),
+        ("none", "blur(5px)", 70., true),
+        ("none", "blur(5px)", 45., false),
+    ] {
+        let doc = Document::empty("invalid", "Scene capture", 0.);
+        let html = format!(r#"<section style="position:relative;width:160px;height:80px;filter:{parent}">
+            <div data-sheet-three="invalid" style="position:absolute;left:100px;top:10px;width:20px;height:20px;filter:{own}"></div>
+        </section>"#);
+        let plan = doc.import_html(&html, sheet_model::html::Target::Append { parent: None }).expect("markup");
+        let doc = Arc::new(doc.apply(&sheet_model::Transaction::new("Insert", plan.operations)).expect("insert").document);
+        let images = Images::default();
+        let opts = CaptureOptions { root: Some(&plan.roots[0]), width: 320., pixel_ratio: 1., format: ImageFormat::Png, images: &images };
+        let request = PreviewOptions::new(1., None, Some([left, 0., 20., 80.])).expect("options");
+        let shot = preview(doc, &opts, request).expect("capture");
+        assert_eq!(shot.skipped_images.len(), usize::from(expected), "{own} / {parent} at {left}");
+        assert_eq!(images.three.get().is_some(), expected, "cull before validation");
+    }
+}
+
+#[test]
+fn three_capture_budgets_still_pixels_even_on_cache_hits() {
+    use crate::three::{CAPTURE_LIMIT, StillBudget};
+    let data = include_str!("../../sheet-model/tests/fixtures/three.json");
+    let images = Images::default();
+    let budget = StillBudget::default();
+    for _ in 0..5 {
+        let frame = budget.get(&images, data, [1600, 1000]).expect("fits");
+        assert_eq!(frame.size(), (1600, 1000));
+    }
+    assert_eq!(budget.get(&images, "invalid", [1, 1]).err(), Some(CAPTURE_LIMIT), "before parsing");
+    assert_eq!(budget.get(&images, data, [1600, 1000]).err(), Some(CAPTURE_LIMIT));
+    assert!(StillBudget::default().get(&images, data, [1600, 1000]).is_ok());
+}
+
+#[test]
 fn three_overdraw_retries_before_caching_or_presenting_nearer_geometry() {
-    use crate::three::{Renderer, Stills, View};
+    use crate::three::{Renderer, StillBudget, Stills, View};
     use sheet_model::three::{Geometry, Scene};
     let fixture = include_str!("../../sheet-model/tests/fixtures/three.json");
     let mut scene = Scene::parse(fixture).expect("scene");
@@ -3806,8 +3849,9 @@ fn three_overdraw_retries_before_caching_or_presenting_nearer_geometry() {
     front.mesh.as_mut().expect("front").color = 0x00ff00;
     scene.objects.push(front);
     let data = serde_json::to_string(&scene).expect("data");
-    let cache = Stills::default();
-    let still = || cache.get(&data, 256., 256., 1.).expect("still");
+    let images = Images::default();
+    let cache = images.three.get_or_init(Stills::default);
+    let still = || cache.get(&data, [256, 256]).expect("still");
     let pixels = still();
     assert_eq!(pixels.signature(), still().signature());
     let (w, h) = pixels.size();
@@ -3820,6 +3864,29 @@ fn three_overdraw_retries_before_caching_or_presenting_nearer_geometry() {
     Renderer::new(scene).present([256, 256], View::default(), &live);
     assert_eq!(live.size(), pixels.size());
     assert_eq!(live.rgba(), rgba);
+
+    // Three requested frames exceed 4 MP together, but their reduced stills fit.
+    let large = || cache.get(&data, [1600, 1000]).expect("large still");
+    let first = large();
+    assert!(first.size().0 < 1600);
+    for background in [0x00ff00, 0xff0000] {
+        let mut opaque = Scene::parse(&data).expect("opaque");
+        opaque.background = Some(background);
+        let painted = cache.get(&serde_json::to_string(&opaque).expect("scene"), [1600, 1000]).expect("still");
+        assert_eq!(painted.size(), first.size());
+    }
+    assert_eq!(first.signature(), large().signature(), "reuse reduced still at its requested size");
+    let budget = StillBudget::default();
+    for _ in 0..6 {
+        let frame = budget.get(&images, &data, [1600, 1000]).expect("reduced frames share the capture");
+        assert_eq!(frame.signature(), first.signature());
+    }
+
+    let full = |w| cache.get(fixture, [w, 1000]).expect("full size");
+    let oldest = full(1600);
+    full(1500);
+    full(1400);
+    assert_ne!(oldest.signature(), full(1600).signature(), "evict when actual pixels exceed 4 MP");
 }
 
 #[test]

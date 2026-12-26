@@ -1,6 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
-use sheet_css::style::Overflow;
+use super::visibility::intersection;
 use sheet_model::Document;
 
 use super::{BoxTransform, CaptureError, CaptureOptions, Captured, ImageFormat, MAX_SIDE, Scene, draw_observed, scene};
@@ -84,9 +84,10 @@ struct AtlasCell {
 
 fn atlas_view(cells: &Vec<AtlasCell>, _: &mut rune::Cx<Vec<AtlasCell>>) -> rune::El {
     let mut atlas = rune::el();
+    let budget = crate::three::StillBudget::default();
     for cell in cells {
         let [x, y, w, h] = cell.crop;
-        let page = super::scene_element(&cell.scene, cell.scale)
+        let page = super::scene_element(&cell.scene, cell.scale, &budget)
             .absolute(0., 0.).origin(0., 0.).scale(cell.scale);
         atlas = atlas.child(rune::el().absolute(x as f32, y as f32).size(w as f32, h as f32).clip_rounded(0.).child(page));
     }
@@ -285,30 +286,8 @@ impl PreviewOptions {
     }
 }
 
-fn intersection([x, y, w, h]: [f32; 4], [l, t, a, b]: [f32; 4]) -> Option<[f32; 4]> {
-    let (left, top) = (x.max(l), y.max(t));
-    let (width, height) = ((x + w).min(l + a) - left, (y + h).min(t + b) - top);
-    (width > 0. && height > 0.).then_some([left, top, width, height])
-}
-
-pub(super) fn in_frame(scene: &Scene, styled: usize, mut rect: [f32; 4]) -> bool {
-    let screen = scene.screen.map(|i| scene.layout.boxes[i].styled);
-    for i in std::iter::successors(Some(styled), |&i| scene.styled.nodes[i].parent) {
-        let node = &scene.styled.nodes[i];
-        let Some(&slot) = node.node_id().and_then(|id| scene.layout.by_node.get(id)) else { continue };
-        let s = &node.style;
-        if !s.visible || s.opacity <= 0.001 { return false; }
-        let bounds = scene.layout.boxes[slot].rect;
-        if i != styled && (s.overflow_x != Overflow::Visible || s.overflow_y != Overflow::Visible) {
-            let Some(clipped) = intersection(rect, bounds) else { return false };
-            rect = clipped;
-        }
-        if !s.transforms().is_empty() {
-            rect = BoxTransform::new(bounds, s).bounds(rect);
-        }
-        if screen == Some(i) { return intersection(scene.region, rect).is_some(); }
-    }
-    screen.is_none() && intersection(scene.region, rect).is_some()
+fn in_frame(scene: &Scene, styled: usize, rect: [f32; 4]) -> bool {
+    scene.shows_layer(styled, rect, |_| true)
 }
 
 /// Whether a shader that shows in the frame has no still to draw.
