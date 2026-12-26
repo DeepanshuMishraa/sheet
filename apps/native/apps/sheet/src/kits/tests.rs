@@ -28,6 +28,41 @@ fn a_press_places_a_component_and_undo_takes_it_back() {
 }
 
 #[test]
+fn component_search_spans_the_design_and_libraries_without_importing_until_placed() {
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    let mut second = sheet_kits::shadcn().clone();
+    second.id = "another".into();
+    second.name = "Another library".into();
+    app.kits.put(sheet_kits::Saved { id: second.id.clone(), at: 1 }, second);
+    app.kits.query = rune::TextEdit::new(" BuTToN ");
+    let mut rt = rune::Runtime::new(app, crate::view, (1440., 1000.), rune::Env::default());
+    rt.frame(0.);
+    crate::workflow_tests::show_layers(&mut rt);
+    rt.click("left-tabs/components");
+    rt.frame(0.016);
+    assert!(rt.find("kit/shadcn/button/standard").is_some());
+    assert!(rt.find("kit/another/button/standard").is_some());
+    assert!(rt.find("kit/shadcn/dialog/standard").is_none());
+    assert!(rt.state.editor().expect("design").doc.components.is_empty());
+    rt.click("kit/shadcn/button/standard");
+    rt.frame(0.016);
+    assert!(rt.find("kits/back").is_some());
+    assert!(rt.state.editor().expect("design").doc.components.is_empty());
+    rt.click("kits/back");
+    rt.frame(0.016);
+    rt.click("kit-add/shadcn/button/standard");
+    rt.frame(0.016);
+    let doc = &rt.state.editor().expect("design").doc;
+    let id = doc.components.keys().next().expect("local Button");
+    rt.click(&format!("component/{id}/insert"));
+    rt.frame(0.016);
+    let doc = &rt.state.editor().expect("design").doc;
+    assert_eq!(doc.components.len(), 1);
+    assert_eq!(doc.instances.len(), 2);
+}
+
+#[test]
 fn a_component_page_shows_every_variant() {
     let kit = sheet_kits::shadcn();
     let sections = sections(kit, "button");
@@ -309,4 +344,160 @@ fn a_spinner_keeps_turning() {
     rt.frame(5.);
     rt.frame(0.1);
     assert!(was.is_some() && turn(&rt) != was, "{was:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_custom_library_survives_restart_and_inserts_independent_components() {
+    let dir = tempfile::tempdir().expect("sandbox");
+    let path = dir.path().join("sheet.db");
+    let editor = || {
+        let mut app = App::init_at(path.clone(), true);
+        app.create();
+        let mut rt = rune::Runtime::new(app, crate::view, (1280., 800.), rune::Env::default());
+        rt.frame(0.);
+        crate::workflow_tests::show_layers(&mut rt);
+        rt.click("left-tabs/components");
+        rt.frame(0.016);
+        rt
+    };
+    {
+        let mut rt = editor();
+        rt.update(|s, _| s.with_editor(|e, db| {
+            e.new_component(db);
+            e.new_component(db);
+            e.select(None);
+        }));
+        rt.frame(0.016);
+        rt.click("kits/add");
+        rt.frame(0.016);
+        rt.click("menu/item/0/create");
+        rt.frame(0.016);
+        rt.click("packs/save");
+        rt.frame(0.016);
+        assert!(rt.find("packs/error").is_some());
+        rt.frame(0.016);
+        rt.click("packs/name");
+        rt.key(rune::KeyEvent { key: rune::Key::Text("Essentials".into()), mods: Default::default() });
+        rt.frame(0.016);
+        assert!(rt.find("packs/error").is_none());
+        rt.click("packs/save");
+        rt.frame(0.016);
+        rt.click("pack/0/add");
+        rt.frame(0.016);
+        rt.click("packs/choice/0");
+        rt.frame(0.016);
+        rt.click("packs/save");
+        rt.frame(0.016);
+        assert!(rt.find("pack/0/0").is_some());
+        assert!(rt.find("pack/0/1").is_none());
+    }
+    let mut rt = editor();
+    assert!(rt.state.editor().expect("new design").doc.components.is_empty());
+    rt.click("pack/0");
+    rt.frame(0.016);
+    rt.click("pack/0/0");
+    rt.frame(0.016);
+    rt.click("pack/0/0");
+    rt.frame(0.016);
+    rt.click("pack/0/menu");
+    rt.frame(0.016);
+    rt.click("menu/item/1/delete");
+    rt.frame(0.016);
+    rt.click("packs/save");
+    rt.frame(0.016);
+    assert!(rt.find("pack/0").is_none());
+    rt.update(|s, _| s.with_editor(|e, db| {
+        assert_eq!(e.doc.components.len(), 1);
+        assert_eq!(e.doc.instances.len(), 2);
+        e.undo(db);
+        assert_eq!(e.doc.instances.len(), 1);
+        e.undo(db);
+        assert!(e.doc.components.is_empty() && e.doc.nodes.is_empty());
+    }));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn library_picker_filters_fifty_components_and_keeps_hidden_selections() {
+    let dir = tempfile::tempdir().expect("sandbox");
+    let mut app = App::init_at(dir.path().join("sheet.db"), true);
+    app.create();
+    app.with_editor(|e, db| {
+        for _ in 0..50 { e.new_component(db); }
+        e.select(None);
+    });
+    let ed = app.editor().expect("design");
+    let row = |name: &str| {
+        let i = ed.lists().components.iter().position(|id| ed.doc.components[id].name == name).expect("component");
+        format!("packs/choice/{i}")
+    };
+    let (one, ten, fifty) = (row("Component 1"), row("Component 10"), row("Component 50"));
+    let mut rt = rune::Runtime::new(app, crate::view, (1280., 800.), rune::Env::default());
+    rt.frame(0.);
+    crate::workflow_tests::show_layers(&mut rt);
+    let click = |rt: &mut rune::Runtime<App>, key: &str| { rt.click(key); rt.frame(0.016); };
+    let enter = |rt: &mut rune::Runtime<App>, value: &str| {
+        rt.key(rune::KeyEvent { key: rune::Key::Text(value.into()), mods: Default::default() });
+        rt.frame(0.016);
+    };
+    click(&mut rt, "left-tabs/components");
+    click(&mut rt, "kits/add");
+    click(&mut rt, "menu/item/0/create");
+    click(&mut rt, "packs/name");
+    enter(&mut rt, "Controls");
+    click(&mut rt, "packs/search");
+    enter(&mut rt, "component 1");
+    click(&mut rt, "packs/all");
+    click(&mut rt, "packs/search");
+    enter(&mut rt, "0");
+    assert!(rt.find(&ten).is_some());
+    click(&mut rt, "packs/clear");
+    click(&mut rt, "packs/review");
+    assert!(rt.find(&one).is_some());
+    assert!(rt.find(&ten).is_none() && rt.find(&fifty).is_none());
+    click(&mut rt, "packs/save");
+    let entries: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("sheet.db.packs.json")).expect("saved")).expect("library");
+    assert_eq!(entries[0]["entries"].as_array().expect("selection").len(), 10);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn right_click_adds_only_the_chosen_component_to_a_library() {
+    let dir = tempfile::tempdir().expect("sandbox");
+    let mut app = App::init_at(dir.path().join("sheet.db"), true);
+    app.create();
+    app.with_editor(|e, db| { e.new_component(db); e.new_component(db); });
+    let ed = app.editor().expect("design");
+    let selected = ed.selected_instance().expect("selected").0.component_id.clone();
+    let other = ed.doc.components.keys().find(|id| **id != selected).expect("other").clone();
+    let mut rt = rune::Runtime::new(app, crate::view, (1280., 800.), rune::Env::default());
+    rt.frame(0.);
+    crate::workflow_tests::show_layers(&mut rt);
+    rt.click("left-tabs/components");
+    rt.frame(0.016);
+    let menu = |rt: &mut rune::Runtime<App>, id: &str| {
+        let (x, y) = rt.find(&format!("component/{id}")).expect("component row");
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(0.032);
+    };
+    menu(&mut rt, &other);
+    rt.click("menu/item/1/library/new");
+    rt.frame(0.016);
+    rt.click("packs/name");
+    rt.key(rune::KeyEvent { key: rune::Key::Text("Controls".into()), mods: Default::default() });
+    rt.frame(0.016);
+    rt.click("packs/save");
+    rt.frame(0.016);
+    assert!(rt.find("pack/0/0").is_some() && rt.find("pack/0/1").is_none());
+    menu(&mut rt, &selected);
+    rt.click("menu/item/1/libraries");
+    rt.frame(0.032);
+    rt.click("menu/item/1/library/0");
+    rt.frame(0.016);
+    assert!(rt.find("pack/0/1").is_some());
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("sheet.db.packs.json")).expect("saved")).expect("library");
+    assert_eq!(saved[0]["entries"][0]["name"], "Component 1");
+    assert_eq!(saved[0]["entries"][1]["name"], "Component 2");
 }

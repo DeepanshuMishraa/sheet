@@ -1,4 +1,4 @@
-//! The UI kits tab: browse a component library, see every variant drawn live, and place any of
+//! The Components tab: browse a component library, see every variant drawn live, and place any of
 //! it as layers. Kits other than shadcn/ui come from shadcn registries, one press away.
 
 use std::cell::RefCell;
@@ -17,13 +17,22 @@ use crate::App;
 use crate::editor::Editor;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::editor::LeftTab;
-use crate::icons::{icon, solid};
+use crate::icons::icon;
 use crate::menu::{Item, Menu};
 use crate::theme::{Theme, ty};
 use crate::widgets::{Felt, field_input, icon_button, label};
 
 mod add;
-pub(crate) use add::add_dialog;
+#[cfg(not(target_arch = "wasm32"))]
+mod packs;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use packs::{library_action, library_item};
+
+pub(crate) fn add_dialog(t: &Theme, kits: &Kits) -> Option<El> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(dialog) = packs::dialog(t, kits) { return Some(dialog) }
+    add::add_dialog(t, kits)
+}
 
 const PAD: f32 = 12.0;
 const GAP: f32 = 8.0;
@@ -47,13 +56,16 @@ pub struct Kits {
     /// Kits on their way from the desktop.
     #[cfg(target_arch = "wasm32")]
     asked: Vec<Saved>,
-    pub current: String,
-    pub query: TextEdit,
+    current: String,
+    collapsed: bool,
+    query: TextEdit,
     /// The component whose variants show, or the whole kit.
-    pub item: Option<String>,
+    item: Option<String>,
     previews: RefCell<HashMap<String, Shown>>,
     images_seen: std::cell::Cell<u64>,
     pub adding: add::Adding,
+    #[cfg(not(target_arch = "wasm32"))]
+    packs: packs::Packs,
 }
 
 /// A component laid out once, painted at whatever size its tile has.
@@ -168,6 +180,12 @@ fn sections(kit: &Kit, name: &str) -> Vec<Section> {
 }
 
 impl Kits {
+    pub(crate) fn dialog_open(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.packs.showing() { return true }
+        self.adding.showing()
+    }
+
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     pub fn new(database: Option<std::path::PathBuf>) -> Kits {
         Kits {
@@ -181,17 +199,24 @@ impl Kits {
             #[cfg(target_arch = "wasm32")]
             asked: Vec::new(),
             current: sheet_kits::DEFAULT.into(),
+            collapsed: false,
             query: TextEdit::new(""),
             item: None,
             previews: Default::default(),
             images_seen: Default::default(),
             adding: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            packs: packs::Packs::load(database.as_deref()),
         }
     }
 
-    pub fn kit(&self) -> Rc<Kit> {
+    fn builtin() -> Rc<Kit> {
         thread_local!(static SHADCN: Rc<Kit> = Rc::new(sheet_kits::shadcn().clone()));
-        self.kits.iter().find(|(k, _)| k.id == self.current).map(|(_, kit)| kit.clone()).unwrap_or_else(|| SHADCN.with(Rc::clone))
+        SHADCN.with(Rc::clone)
+    }
+
+    pub fn kit(&self) -> Rc<Kit> {
+        self.kits.iter().find(|(k, _)| k.id == self.current).map(|(_, kit)| kit.clone()).unwrap_or_else(Self::builtin)
     }
 
     fn has(&self, id: &str) -> bool {
@@ -277,6 +302,11 @@ impl Kits {
 
     fn show(&mut self, id: &str) {
         self.current = id.to_owned();
+        self.collapsed = false;
+        self.reset_browser();
+    }
+
+    pub(crate) fn reset_browser(&mut self) {
         self.item = None;
         self.query = TextEdit::new("");
     }
@@ -300,7 +330,7 @@ impl Kits {
 pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     let mut changed = add::poll(s, tx);
     #[cfg(not(target_arch = "wasm32"))]
-    if s.editor().is_some_and(|e| e.left == LeftTab::Kits) {
+    if s.editor().is_some_and(|e| e.left == LeftTab::Components) {
         changed |= s.kits.refresh();
     }
     let _ = &mut changed;
@@ -356,32 +386,90 @@ impl Editor {
     }
 }
 
-/// The UI kits tab.
-pub(crate) fn panel(t: &Theme, kits: &Kits, width: f32) -> El {
-    let kit = kits.kit();
-    let body = match kits.item.as_deref().filter(|n| kit.item(n).is_some()) {
-        Some(name) => component(t, &kit, name, width),
-        None => browse(t, kits, &kit, width),
-    };
-    col().key("kits-panel").w_full().grow(1.0).min_h(0.0).child(body)
+fn section_title(t: &Theme, name: &str, toggle: Option<(&str, bool, impl Fn(&mut App) + 'static)>) -> El {
+    let title = row().grow(1.).min_w(0.).items_center().h(28.).gap(6.);
+    let title = if let Some((key, open, press)) = toggle {
+        title.key(key.to_owned()).focusable(true).felt().expanded(open).label(name.to_owned()).radius(6.).hover(t.hover)
+            .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., t.muted_fg)).on_press(press)
+    } else { title.child(el().w(14.)) };
+    title.child(label(name.to_owned(), ty::MEDIUM, t.ink).truncate().grow(1.).min_w(0.))
 }
 
-fn kit_menu(kits: &Kits) -> Menu {
-    let mut menu = Menu::new("kits/kit", |s: &mut App, id, _| match id {
-        "+add" => add::open(s),
-        "+update" => add::update(s),
-        "+remove" => { let id = s.kits.current.clone(); remove(s, &id) }
-        id => s.kits.show(id),
-    });
-    menu = menu.item(Item::new(sheet_kits::DEFAULT, sheet_kits::shadcn().name.clone()).checked(kits.current == sheet_kits::DEFAULT));
-    for (_, kit) in &kits.kits {
-        menu = menu.item(Item::new(kit.id.clone(), kit.name.clone()).checked(kits.current == kit.id));
+pub(crate) fn panel(t: &Theme, ed: &Editor, kits: &Kits, width: f32) -> El {
+    if let Some(name) = &kits.item {
+        let kit = kits.kit();
+        if kit.item(name).is_some() { return component(t, &kit, name, width) }
     }
-    menu = menu.separator().item(Item::new("+add", tr!("Add a UI kit…")).icon(&solid::PLUS));
-    if kits.current != sheet_kits::DEFAULT {
-        menu = menu.item(Item::new("+update", tr!("Update this kit"))).item(Item::new("+remove", tr!("Remove this kit")).destructive());
+    let hint = tr!("Search components");
+    let search = field_input(t, text_input(&kits.query, ty::SM).key("components/search").single_line().w_full().color(t.ink)
+        .placeholder(hint, t.muted_fg).label(hint).on_edit(|s: &mut App| &mut s.kits.query), "components/search");
+    let query = kits.query.text.trim().to_lowercase();
+    let show_local = !query.is_empty() || !ed.components_collapsed;
+    let local = if show_local { crate::editor_view::local_components(ed, &query) } else { None };
+    let mut any = local.is_some();
+    let mut list = col().w_full().px(PAD).pb(16.0);
+    if query.is_empty() || any {
+        let toggle = (query.is_empty() && !ed.doc.components.is_empty()).then_some(("components/toggle", show_local, move |s: &mut App| {
+            if let Some(e) = s.editor_mut() { e.components_collapsed = show_local; }
+        }));
+        list = list.child(row().w_full().items_center().h(34.).gap(4.)
+            .child(section_title(t, tr!("This design"), toggle))
+            .child(crate::editor_view::new_component(t, ed))).children(local);
     }
-    menu
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(rows) = packs::sections(t, &kits.packs, &query, query.is_empty() || any) {
+        list = list.child(rows);
+        any = true;
+    }
+    let libraries = std::iter::once(Kits::builtin()).chain(kits.kits.iter().map(|(_, kit)| kit.clone()));
+    for kit in libraries {
+        let open = !query.is_empty() || (kits.current == kit.id && !kits.collapsed);
+        let items = open.then(|| browse(t, &kit, &query)).flatten();
+        if !query.is_empty() && items.is_none() { continue }
+        let separated = query.is_empty() || any;
+        any = true;
+        let id = kit.id.clone();
+        let key = format!("library/{id}");
+        let toggle = query.is_empty().then_some((key.as_str(), open, move |s: &mut App| {
+            if open { s.kits.collapsed = true } else { s.kits.show(&id) }
+        }));
+        let title = section_title(t, &kit.name, toggle);
+        let mut header = row().w_full().items_center().h(34.).gap(4.).child(title);
+        if kit.id != sheet_kits::DEFAULT {
+            let key = format!("library/{}/menu", kit.id);
+            let id = kit.id.clone();
+            header = header.child(icon_button(t, &key, "more", tr!("More")).on_press(move |s: &mut App| {
+                let id = id.clone();
+                let menu = Menu::new(key.as_str(), move |s: &mut App, action, _| match action {
+                    "update" => { s.kits.show(&id); add::update(s); }
+                    "remove" => remove(s, &id),
+                    _ => {}
+                }).item(Item::new("update", tr!("Update library"))).item(Item::new("remove", tr!("Remove library")).destructive());
+                s.open_menu(menu);
+            }));
+        }
+        if separated { list = list.child(el().w_full().h(1.).fill(t.edge).my(4.)); }
+        list = list.child(header).children(items);
+    }
+    if !any { list = list.child(label(tr!("No components match."), ty::SM, t.muted_fg)); }
+    #[cfg(not(target_arch = "wasm32"))]
+    let show_sources = |s: &mut App| {
+        let menu = Menu::new("kits/add", |s: &mut App, action, _| match action {
+            "create" => packs::start(s, None),
+            "browse" => add::open(s),
+            _ => {}
+        }).item(Item::new("create", tr!("Create library")))
+          .item(Item::new("browse", tr!("Browse libraries")));
+        s.open_menu(menu);
+    };
+    #[cfg(target_arch = "wasm32")]
+    let show_sources = add::open;
+    let add = row().key("kits/add").w_full().h(34.).px(PAD).gap(6.).items_center().hover(t.hover).focusable(true).felt()
+        .label(tr!("Add library")).child(icon("plus", 14., t.muted_fg)).child(label(tr!("Add library"), ty::SM, t.ink)).on_press(show_sources);
+    col().key("components/panel").w_full().grow(1.).min_h(0.)
+        .child(col().w_full().px(PAD).py(6.).child(search))
+        .child(col().key(format!("components/scroll/{}/{query}", kits.current)).w_full().grow(1.).min_h(0.).scroll(ScrollSpec::default()).child(list))
+        .child(crate::widgets::inset_rule(t)).child(add)
 }
 
 /// Forgets an added kit. What designs already hold is theirs, and adding it again is one press.
@@ -407,59 +495,33 @@ fn remove(s: &mut App, id: &str) {
     crate::web::remove_kit(s, id.to_owned(), finish);
 }
 
-fn browse(t: &Theme, kits: &Kits, kit: &Rc<Kit>, width: f32) -> El {
-    let picker = crate::inspector::dropdown(t, "kits/kit", kit.name.clone(), tr!("UI kit"), |s: &mut App| {
-        let menu = kit_menu(&s.kits);
-        s.open_menu(menu);
-    }).has_popup(rune::HasPopup::Menu);
-    let mut head = row().w_full().gap(6.0).items_center().child(col().grow(1.0).min_w(0.0).child(picker));
-    if kit.id != sheet_kits::DEFAULT {
-        let id = kit.id.clone();
-        head = head.child(icon_button(t, "kits/remove", "trash", tr!("Remove this kit")).on_press(move |s: &mut App| remove(s, &id)));
-    }
-    head = head.child(icon_button(t, "kits/add", "plus", tr!("Add a UI kit")).on_press(add::open));
-    let hint = tr!("Search {{0}} components", kit.items.len());
-    let search = field_input(t, text_input(&kits.query, ty::SM).key("kits/search").w_full().color(t.ink)
-        .placeholder(hint.clone(), t.muted_fg).label(hint).on_edit(|s: &mut App| &mut s.kits.query), "kits/search");
-    let top = col().w_full().gap(6.0).px(PAD).pt(8.0).pb(8.0).child(head).child(search);
-
-    let query = kits.query.text.trim().to_lowercase();
-    let found = |name: &str, title: &str| query.is_empty() || name.contains(&query) || title.to_lowercase().contains(&query);
-    let mut list = col().key("kits/list").w_full().px(PAD).pb(16.0);
+fn browse(t: &Theme, kit: &Rc<Kit>, query: &str) -> Option<El> {
+    let found = |name: &str, title: &str| query.is_empty() || name.to_lowercase().contains(query) || title.to_lowercase().contains(query);
+    let mut list = col().key(format!("kits/list/{}", kit.id)).w_full();
     let mut any = false;
     for group in kit.groups() {
         let names: Rc<Vec<String>> = Rc::new(kit.items.iter().filter(|i| i.group == group && found(&i.name, &i.title)).map(|i| i.name.clone()).collect());
         if names.is_empty() { continue }
         any = true;
-        let (columns, w) = grid(width);
+        let library = kit.id.clone();
         let (row_names, row_kit) = (names.clone(), kit.clone());
-        list = list.child(heading(t, group_label(group), names.len())).child(
-            col().key(format!("kits/group/{group}")).w_full().growth(rune::GrowthSpec::default()).virtual_rows(
-                names.len().div_ceil(columns), w * TILE + CAPTION + GAP,
-                move |_: &App, i| std::borrow::Cow::Owned(format!("kits/row/{}", names[i * columns])),
-                move |s: &App, i| {
-                    let t = &s.view_theme.get();
-                    let mut cells = row().w_full().gap(GAP).pb(GAP);
-                    for name in row_names.iter().skip(i * columns).take(columns) {
-                        let Some(item) = row_kit.item(name) else { continue };
-                        let choice = Choice { key: format!("{name}/standard"), caption: item.title.clone(), layers: row_kit.standard(item) };
-                        let open = name.clone();
-                        cells = cells.child(tile(t, s, &row_kit, choice, w, w * TILE, true, move |s: &mut App| s.kits.item = Some(open.clone())));
-                    }
-                    cells
-                },
-            ).virtual_rows_version((Rc::as_ptr(kit), group, &query, columns, w.to_bits(), kits.images_seen.get())),
+        let category = row().w_full().h(26.).items_center().gap(6.).px(6.)
+            .child(label(group_label(group), ty::XS, t.muted_fg))
+            .child(label(names.len().to_string(), ty::MONO_XS, t.muted_fg));
+        list = list.child(category).child(
+            col().key(format!("kits/group/{}/{group}", kit.id)).w_full().growth(rune::GrowthSpec::default()).virtual_rows(
+                names.len(), crate::editor_view::LAYER_ROW + 1.,
+                move |_: &App, i| std::borrow::Cow::Owned(format!("kits/row/{library}/{}", names[i])),
+                move |s: &App, i| library_row(&s.view_theme.get(), &row_kit, &row_names[i]),
+            ).virtual_rows_version((Rc::as_ptr(kit), group, query, t.dark)),
         );
     }
-    if !any {
-        list = list.child(label(tr!("No components match."), ty::SM, t.muted_fg).pt(4.0));
-    }
+    if !any && !query.is_empty() { return None }
     if query.is_empty() && !kit.skipped.is_empty() {
         let names = kit.skipped.iter().take(24).map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ");
         list = list.child(label(tr!("{{0}} more only work in a browser, so they are not listed.", kit.skipped.len()), ty::XS, t.muted_fg).wrap().w_full().pt(8.0).help(names));
     }
-    col().w_full().grow(1.0).min_h(0.0).child(top)
-        .child(col().key(format!("kits/scroll/{}/{query}", kit.id)).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list))
+    Some(list)
 }
 
 fn group_label(group: &str) -> &'static str {
@@ -508,8 +570,7 @@ fn component(t: &Theme, kit: &Rc<Kit>, name: &str, width: f32) -> El {
                     let t = &s.view_theme.get();
                     let mut cells = row().w_full().gap(GAP).pb(GAP);
                     for choice in choices.iter().skip(i * columns).take(columns) {
-                        let add = place(row_kit.clone(), choice.clone());
-                        cells = cells.child(tile(t, s, &row_kit, choice.clone(), w, h, false, move |s: &mut App| add(s, None)));
+                        cells = cells.child(tile(t, s, &row_kit, choice.clone(), w, h));
                     }
                     cells
                 },
@@ -520,9 +581,25 @@ fn component(t: &Theme, kit: &Rc<Kit>, name: &str, width: f32) -> El {
         .child(col().key(format!("kits/component/{}/{name}", kit.id)).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list))
 }
 
-/// A live preview with its name. `quick` adds a corner button that places it without opening it.
-#[allow(clippy::too_many_arguments)]
-fn tile(t: &Theme, s: &App, kit: &Rc<Kit>, choice: Choice, w: f32, h: f32, quick: bool, press: impl Fn(&mut App) + 'static) -> El {
+fn library_row(t: &Theme, kit: &Rc<Kit>, name: &str) -> El {
+    let Some(item) = kit.item(name) else { return el() };
+    let choice = Choice { key: format!("{name}/standard"), caption: item.title.clone(), layers: kit.standard(item) };
+    let add = place(kit.clone(), choice.clone());
+    let (id, open) = (kit.id.clone(), name.to_owned());
+    let entry = crate::editor_view::component_entry(t, &item.title).key(format!("kit/{id}/{}", choice.key))
+        .label(item.title.clone())
+        .child(el().key(format!("kit-add/{id}/{}", choice.key)).size(22., 22.).radius(6.).center().hover(t.component.alpha(0.12))
+            .focusable(true).label(tr!("Add {{0}}", item.title)).help(tr!("Add {{0}} to the canvas", item.title))
+            .child(icon("plus", 14., t.component)).on_press(move |s: &mut App| add(s, None)))
+        .on_press(move |s: &mut App| {
+            s.kits.current = id.clone();
+            s.kits.item = Some(open.clone());
+        });
+    el().w_full().pb(1.).child(draggable(entry, kit, choice))
+}
+
+/// Live previews are reserved for the variants and examples of an open component.
+fn tile(t: &Theme, s: &App, kit: &Rc<Kit>, choice: Choice, w: f32, h: f32) -> El {
     let preview = s.kits.preview(kit, &choice, &s.images);
     // Kits draw on their own light page, as they land on the canvas.
     let mut stage = el().size(w, h).radius(8.0).continuous_corners().clip_rounded(8.0).fill(Color::WHITE)
@@ -531,38 +608,38 @@ fn tile(t: &Theme, s: &App, kit: &Rc<Kit>, choice: Choice, w: f32, h: f32, quick
         Some(p) => stage.child(el().absolute(0.0, 0.0).size(w, h).inert().a11y_hidden().child(p.paint(&s.images, w, h))),
         None => stage.center().child(icon("component", 18.0, Color::BLACK.alpha(0.2))),
     };
-    let caption = choice.caption.clone();
-    if quick {
-        let add = place(kit.clone(), choice.clone());
-        stage = stage.child(el().key(format!("kit-add/{}", choice.key)).absolute(w - 28.0, 4.0).size(24.0, 24.0).radius(7.0).center()
-            .group_fill(t.component).focusable(true).label(tr!("Add {{0}}", caption)).help(tr!("Add {{0}} to the canvas", caption))
-            .child(icon("plus", 14.0, Color::TRANSPARENT).group_color(Color::WHITE))
-            .on_press(move |s: &mut App| add(s, None)));
-    }
-    let drop = place(kit.clone(), choice.clone());
-    let name = caption.clone();
-    col().key(format!("kit/{}", choice.key)).w(w).gap(4.0).focusable(true).label(caption.clone()).hover_group_pointer()
-        .felt()
-        .child(stage)
-        .child(label(caption, ty::XS, t.muted_fg).w(w).h(CAPTION - 4.0).truncate().group_color(t.ink))
-        .on_press(press)
-        .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| {
-            let Some(ed) = s.editor_mut() else { return };
-            let [x, y] = d.window_point();
-            let [vx, vy, w, h] = ed.viewport;
-            let at = (x >= vx && x < vx + w && y >= vy && y < vy + h).then(|| ed.to_page([x - vx, y - vy]));
-            match d.phase {
-                Phase::Down => ed.kit_drag = None,
-                Phase::Move => ed.kit_drag = at.map(|p| (name.clone(), p)),
-                Phase::Up => {
-                    let dragged = ed.kit_drag.take().is_some() && !d.cancelled();
-                    if let Some(at) = at.filter(|_| dragged) {
-                        crate::widgets::thud(tx);
-                        drop(s, Some(at));
-                    }
+    let add = place(kit.clone(), choice.clone());
+    let tile = col().key(format!("kit/{}/{}", kit.id, choice.key)).w(w).gap(4.0).focusable(true).label(choice.caption.clone()).hover_group_pointer()
+        .felt().child(stage)
+        .child(label(choice.caption.clone(), ty::XS, t.muted_fg).w(w).h(CAPTION - 4.0).truncate().group_color(t.ink))
+        .on_press(move |s: &mut App| add(s, None));
+    draggable(tile, kit, choice)
+}
+
+fn draggable(entry: El, kit: &Rc<Kit>, choice: Choice) -> El {
+    let name = choice.caption.clone();
+    let drop = place(kit.clone(), choice);
+    with_drop(entry, name, drop)
+}
+
+fn with_drop(entry: El, name: String, drop: impl Fn(&mut App, Option<[f32; 2]>) + 'static) -> El {
+    entry.on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| {
+        let Some(ed) = s.editor_mut() else { return };
+        let [x, y] = d.window_point();
+        let [vx, vy, w, h] = ed.viewport;
+        let at = (x >= vx && x < vx + w && y >= vy && y < vy + h).then(|| ed.to_page([x - vx, y - vy]));
+        match d.phase {
+            Phase::Down => ed.kit_drag = None,
+            Phase::Move => ed.kit_drag = at.map(|p| (name.clone(), p)),
+            Phase::Up => {
+                let dragged = ed.kit_drag.take().is_some() && !d.cancelled();
+                if let Some(at) = at.filter(|_| dragged) {
+                    crate::widgets::thud(tx);
+                    drop(s, Some(at));
                 }
             }
-        })
+        }
+    })
 }
 
 /// The tab on a copy of a library: `SHEET_SCENE_KIT` picks the kit and `SHEET_SCENE_COMPONENT`
@@ -590,7 +667,7 @@ pub(crate) fn scene(s: &mut App, dark: bool) {
     }
     if let Some(e) = s.editor_mut() {
         e.left_open = true;
-        e.set_left(LeftTab::Kits);
+        e.set_left(LeftTab::Components);
     }
 }
 

@@ -1,4 +1,4 @@
-//! The "Add a UI kit" sheet: shadcn's public directory, searchable, and a field that also takes
+//! The "Add library" sheet: shadcn's public directory, searchable, and a field that also takes
 //! a registry link or the `npx shadcn add` line a kit's page shows.
 
 use std::sync::Arc;
@@ -74,7 +74,7 @@ pub fn open(s: &mut App) {
 #[cfg(not(target_arch = "wasm32"))]
 fn make(s: &App, asked: String, at: Arc<AtomicU32>, halt: Arc<AtomicBool>, send: Sender<Result<Kit, String>>) {
     let Some(store) = s.kits.store.clone() else {
-        let _ = send.send(Err("This library is not saved to disk, so it cannot keep a kit.".into()));
+        let _ = send.send(Err("Save to disk before adding a component library.".into()));
         return;
     };
     std::thread::spawn(move || {
@@ -170,7 +170,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
         }
         Err(TryRecvError::Disconnected) => {
             adding.job = None;
-            if let Some(d) = &mut adding.dialog { d.error = Some("The kit could not be read. Try again.".into()) }
+            if let Some(d) = &mut adding.dialog { d.error = Some("The component library could not be read. Try again.".into()) }
         }
         Ok(Err(e)) => {
             adding.job = None;
@@ -240,11 +240,11 @@ pub fn add_dialog(t: &Theme, kits: &Kits) -> Option<El> {
     let head = col().w_full().px(20.0).pt(18.0).pb(14.0).gap(12.0)
         .child(row().w_full().items_start()
             .child(col().grow(1.0).min_w(0.0).gap(3.0)
-                .child(label(tr!("Add a UI kit"), ty::TITLE, t.ink))
+                .child(label(tr!("Add library"), ty::TITLE, t.ink))
                 .child(label(tr!("Pick a library, and its components become layers you can edit."), ty::SM, t.muted_fg).wrap().w_full()))
             .child(icon_button(t, "kits/close", "close", tr!("Close")).on_press(close)))
         .child(field_input(t, text_input(&dialog.query, ty::SM).key("kits/find").single_line().autofocus().w_full().color(t.ink)
-            .placeholder(tr!("Search kits, or paste a registry link"), t.muted_fg).label(tr!("Search kits, or paste a registry link"))
+            .placeholder(tr!("Search libraries, or paste a registry link"), t.muted_fg).label(tr!("Search libraries, or paste a registry link"))
             .on_edit(|s: &mut App| match &mut s.kits.adding.dialog { Some(d) => &mut d.query, None => &mut s.scratch })
             .on_submit(|s: &mut App, _: &mut Tx| submit(s)), "kits/find").h(34.0));
     let note = |text: String, ink| label(text, ty::SM, ink).wrap().w_full().px(20.0).py(12.0);
@@ -258,7 +258,7 @@ pub fn add_dialog(t: &Theme, kits: &Kits) -> Option<El> {
     } else if adding.directory.is_none() {
         note(tr!("Loading shadcn’s directory…").into(), t.muted_fg)
     } else if hits.is_empty() {
-        note(tr!("No kit matches. Paste the kit’s registry link to add it.").into(), t.muted_fg)
+        note(tr!("No libraries found. Paste a registry link to add one.").into(), t.muted_fg)
     } else {
         let (count, keys) = (hits.len(), hits.clone());
         col().w_full().growth(rune::GrowthSpec::default()).virtual_rows(count, ROW,
@@ -274,5 +274,5 @@ pub fn add_dialog(t: &Theme, kits: &Kits) -> Option<El> {
         panel = panel.child(col().w_full().px(20.0).py(14.0).border_sides([1.0, 0.0, 0.0, 0.0], t.line)
             .child(label(crate::i18n::message(error), ty::SM, t.destructive).key("kits/error").wrap().w_full()));
     }
-    Some(modal(t, "kits/add-dialog", panel, |_| {}).role("dialog").label(tr!("Add a UI kit")).modal(false, close))
+    Some(modal(t, "kits/add-dialog", panel, |_| {}).role("dialog").label(tr!("Add library")).modal(false, close))
 }

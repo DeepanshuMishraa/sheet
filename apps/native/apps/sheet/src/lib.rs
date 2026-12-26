@@ -187,7 +187,7 @@ pub struct App {
     pub figma_import: figma_import::ImportState,
     /// Paper pastes whose pictures are still on their way.
     pub paper_imports: Vec<paper_import::Job>,
-    /// The UI kits tab and the kits it lists.
+    /// Component libraries and their browser state.
     pub kits: kits::Kits,
     /// The theme the last view was built with, for rows a virtual list builds later.
     pub view_theme: std::cell::Cell<Theme>,
@@ -1101,7 +1101,7 @@ fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    if s.palette.is_some() || s.menu.is_some() || s.paint_picker.is_some() || s.new_branch.is_some() || s.kits.adding.showing() || s.figma_import.link_dialog.is_some() || s.figma_import.review.as_ref().is_some_and(relink::Dialog::visible)
+    if s.palette.is_some() || s.menu.is_some() || s.paint_picker.is_some() || s.new_branch.is_some() || s.kits.dialog_open() || s.figma_import.link_dialog.is_some() || s.figma_import.review.as_ref().is_some_and(relink::Dialog::visible)
         || s.editor().is_some_and(|e| e.property_editor.is_some() || e.layout_preview.is_some() || e.reset_preview.is_some() || e.svg_draft.is_some() || e.frame_picker.is_some())
     {
         return false;
@@ -1166,7 +1166,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.editor().is_some_and(|e| e.visual_review.is_some() || e.comment_picture_open() || e.frame_picker.is_some()) {
         return false;
     }
-    if s.new_branch.is_some() || s.kits.adding.showing() || s.figma_import.link_dialog.is_some() || s.figma_import.review.as_ref().is_some_and(relink::Dialog::visible) {
+    if s.new_branch.is_some() || s.kits.dialog_open() || s.figma_import.link_dialog.is_some() || s.figma_import.review.as_ref().is_some_and(relink::Dialog::visible) {
         return false;
     }
     if onboarding::on_key(s, ev, tx) || git_tour::on_key(s, ev, tx) {

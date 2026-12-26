@@ -31,11 +31,9 @@ use crate::files::{DropFiles, extension};
 
 #[cfg(not(target_os = "macos"))]
 const BAR: f32 = crate::window_material::HEADER;
-const LAYER_ROW: f32 = 28.0;
+pub(crate) const LAYER_ROW: f32 = 28.0;
 /// Room before a top-level layer's chevron.
 const ROW_PAD: f32 = 8.0;
-/// The Components panel's shortest height: its header and a row.
-const COMPONENTS_MIN: f32 = 72.0;
 /// How far each level of the layers tree steps in.
 const INDENT: f32 = 14.0;
 
@@ -585,7 +583,7 @@ fn layers(t: &Theme, ed: &Editor, keys: &Bindings, page_control: Option<El>) -> 
             )
             .child(el().w_full().h(2.0).radius(1.0).fill(if top_level { t.selection } else { Color::TRANSPARENT }))
     };
-    // Reserve one page, a search field and a layer above the resizable Components pane.
+    // Reserve one page, a search field and a layer above the Components shortcut.
     col().w_full().grow(1.0).min_h(144.)
         .child(pages(t, ed, keys, page_control))
         .children(navigation::find_bar(t, ed))
@@ -593,12 +591,24 @@ fn layers(t: &Theme, ed: &Editor, keys: &Bindings, page_control: Option<El>) -> 
         .child(col().key("layers").w_full().grow(1.0).min_h(LAYER_ROW + 2.).px(8.0).scroll(ScrollSpec::default()).child(tree))
 }
 
-/// Components under the layers: make one from the selection, insert an instance.
-fn components(t: &Theme, ed: &Editor, height: f32) -> El {
-    let empty = ed.doc.components.is_empty();
-    let open = !empty && !ed.components_collapsed;
+fn components_link(t: &Theme) -> El {
+    row().key("components/open").w_full().h(34.).items_center().px(12.).gap(8.).hover(t.hover)
+        .focusable(true).felt().label(tr!("Show components"))
+        .child(icon("component", 14., t.component))
+        .child(label(tr!("Components"), ty::SM, t.ink).grow(1.))
+        .child(icon("chevron-right", 14., t.muted_fg))
+        .on_press(|s: &mut App| {
+            s.kits.reset_browser();
+            if let Some(e) = s.editor_mut() {
+                e.components_collapsed = false;
+                e.set_left(LeftTab::Components);
+            }
+        })
+}
+
+pub(crate) fn new_component(t: &Theme, ed: &Editor) -> El {
     let selected = ed.can_define_component();
-    let add = bar_icon(t, "component/new", "plus", false, tr!("New component")).on_press(move |s: &mut App| {
+    bar_icon(t, "component/new", "plus", false, tr!("New component")).on_press(move |s: &mut App| {
         let m = Menu::new("component/new", |s: &mut App, picked, tx| {
             let cmd = match picked {
                 "blank" => Command::NewComponent,
@@ -612,59 +622,25 @@ fn components(t: &Theme, ed: &Editor, height: f32) -> El {
         .item(Item::new("selection", tr!("From selection")).icon(&solid::LAYERS).keys(&s.prefs.shortcuts, Command::Component).enabled(selected))
         .item(Item::new("paste", tr!("Paste JSX or TSX")).icon(&solid::CODE_XML).keys(&s.prefs.shortcuts, Command::PasteComponent));
         s.open_menu(m);
-    });
-    let title = row().h(28.).items_center().gap(8.).px(8.).radius(8.)
-        .child(icon(if empty { "component" } else if open { "chevron-down" } else { "chevron-right" }, 14., t.muted_fg))
-        .child(label(tr!("Components"), ty::SM, if open { t.ink } else { t.muted_fg }));
-    let title = if empty { title } else {
-        title.key("components/toggle").hover(t.hover).focusable(true).felt().expanded(open)
-            .label(tr!("Components")).help(if open { tr!("Collapse components") } else { tr!("Show components") })
-            .on_press(move |s: &mut App| {
-                if let Some(e) = s.editor_mut() { e.components_collapsed = open; }
-            })
-    };
-    let header = row().w_full().px(8.).h(34.).items_center()
-        .child(title).child(el().grow(1.)).child(add);
-    let held = ed.components_resize.is_some();
-    let grip = el().key("components/resize").w_full().h(9.).px(12.).center()
-        .child(el().key("components/divider").w_full().h(1.).fill(if held { t.selection } else { t.edge })
-            .group_fill(t.muted_fg.alpha(0.45)));
-    let panel = col().key("components/panel").w_full();
-    if !open { return panel.child(grip).child(header); }
-    let grip = grip.hit().cursor(Cursor::ResizeNs).label(tr!("Resize components")).hover_group_pointer()
-        .on_drag(|s: &mut App, d: &mut Drag, _tx: &mut Tx| {
-            let now = s.prefs.components_h;
-            let Some(e) = s.editor_mut() else { return };
-            match d.phase {
-                Phase::Down => e.components_resize = Some(now),
-                Phase::Move => {
-                    if let Some(from) = e.components_resize {
-                        // Leave the layers at least their header and a few rows. The height
-                        // follows live and is saved once, on release.
-                        let most = (e.viewport[3] - 200.0).max(COMPONENTS_MIN);
-                        s.prefs.components_h = (from - d.dy).clamp(COMPONENTS_MIN, most);
-                    }
-                }
-                Phase::Up => {
-                    let Some(from) = e.components_resize.take() else { return };
-                    let h = if d.cancelled() { from } else { s.prefs.components_h };
-                    s.set_prefs(|p| p.components_h = h);
-                }
-            }
-        });
-    let list = col().key("component-rows").w_full().growth(GrowthSpec::default())
+    })
+}
+
+pub(crate) fn local_components(ed: &Editor, query: &str) -> Option<El> {
+    let lists = ed.lists();
+    let rows: Vec<_> = lists.components.iter().enumerate().filter_map(|(i, id)| {
+        (query.is_empty() || ed.doc.components.get(id)?.name.to_lowercase().contains(query)).then_some(i)
+    }).collect();
+    if rows.is_empty() { return None }
+    let indices = rows.clone();
+    Some(col().key("component-rows").w_full().growth(GrowthSpec::default())
         .virtual_rows(
-            ed.lists().components.len(),
-            LAYER_ROW + 1.0,
-            |s: &App, i| std::borrow::Cow::Owned(format!("component-row/{}", s.editor().and_then(|e| e.lists().components.get(i).cloned()).as_deref().unwrap_or("none"))),
-            |s: &App, i| match s.editor() {
-                Some(e) => component_row(&s.view_theme.get(), e, i),
+            rows.len(), LAYER_ROW + 1.0,
+            move |_: &App, i| std::borrow::Cow::Owned(format!("component-row/{}", lists.components[indices[i]])),
+            move |s: &App, i| match s.editor() {
+                Some(e) => component_row(&s.view_theme.get(), e, rows[i]),
                 None => el(),
             },
-        )
-        .virtual_rows_version((&ed.design.id, ed.design.revision));
-    panel.h(height).shrink().min_h(COMPONENTS_MIN).child(grip).child(header)
-        .child(col().key("components").w_full().grow(1.).min_h(0.).px(8.).scroll(ScrollSpec::default()).child(list))
+        ).virtual_rows_version((&ed.design.id, ed.revision(), query, &ed.selected, &ed.component_edit.as_ref().map(|(id, _)| id))))
 }
 
 fn insert_destination(ed: &Editor) -> String {
@@ -673,6 +649,12 @@ fn insert_destination(ed: &Editor) -> String {
         Some(id) => tr!("{{0}} · free position", ed.doc.layer_name(&id)),
         None => ed.doc.metadata.page_one_name.clone().unwrap_or_else(|| sheet_model::pages::IMPLICIT_PAGE_NAME.into()),
     }
+}
+
+pub(crate) fn component_entry(t: &Theme, name: &str) -> El {
+    row().w_full().h(LAYER_ROW).px(6.).gap(7.).items_center().radius(6.).hover(t.component.alpha(0.08)).focusable(true).felt().press_scale(mo::PRESS)
+        .child(el().size(14., 14.).center().child(icon("component", 12., t.component)))
+        .child(label(name.to_owned(), ty::SM, t.ink).truncate().grow(1.).min_w(0.))
 }
 
 /// Row `i` of the components list: the component, or its name field while it is renamed.
@@ -701,10 +683,8 @@ fn component_row(t: &Theme, ed: &Editor, i: usize) -> El {
     let duplicate = lists.duplicate_components.contains(&c.id);
     let generic = matches!(c.name.as_str(), "div" | "span" | "a" | "p" | "svg" | "nav" | "button");
     el().w_full().pb(1.0).child(
-        row().key(format!("component/{}", c.id)).w_full().h(LAYER_ROW).px(6.0).gap(7.0).items_center().radius(6.0).hover(t.component.alpha(0.08)).focusable(true).felt().press_scale(mo::PRESS)
+        component_entry(t, &c.name).key(format!("component/{}", c.id))
             .help(tr!("Drag to insert · click to find the next use · right-click for more"))
-            .child(el().size(14.0, 14.0).center().child(icon("component", 12.0, t.component)))
-            .child(label(c.name.clone(), ty::SM, t.ink).truncate().grow(1.0).min_w(0.0))
             .children(c.source().map(|source| icon("code-xml", 14.0, t.muted_fg).help(format!("{} · {}", source.path, source.symbol))))
             .children((duplicate || generic).then(|| icon("warning-triangle", 13.0, t.destructive)
                 .help(if duplicate { tr!("Another component has this name") } else { tr!("Name this component for what it does") })))
@@ -735,14 +715,16 @@ fn component_row(t: &Theme, ed: &Editor, i: usize) -> El {
                     }
                 }
             })
-            .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut Tx| s.open_menu(component_menu(&menu_id, p.into()))),
+            .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut Tx| s.open_menu(component_menu(&s.kits, &menu_id, p.into()))),
     )
 }
 
 /// A component's menu: place it, copy its code, or delete it.
-fn component_menu(id: &str, at: crate::menu::Anchor) -> Menu {
+fn component_menu(_kits: &crate::kits::Kits, id: &str, at: crate::menu::Anchor) -> Menu {
     let id = id.to_owned();
-    Menu::new(at, move |s: &mut App, picked, tx: &mut Tx| match picked {
+    let menu = Menu::new(at, move |s: &mut App, picked, tx: &mut Tx| match picked {
+        #[cfg(not(target_arch = "wasm32"))]
+        key if key.starts_with("library/") => crate::kits::library_action(s, &id, key),
         "insert" => s.with_editor(|e, db| e.insert_instance(db, &id)),
         "tsx" => {
             let Some(e) = s.editor_mut() else { return };
@@ -784,8 +766,10 @@ fn component_menu(id: &str, at: crate::menu::Anchor) -> Menu {
         "delete" => s.with_editor(|e, db| e.delete_component(db, &id)),
         _ => {}
     })
-    .item(Item::new("insert", tr!("Insert instance")).icon(&solid::PLUS))
-    .item(Item::new("rename", tr!("Rename")).icon(&solid::PENCIL))
+    .item(Item::new("insert", tr!("Insert instance")).icon(&solid::PLUS));
+    #[cfg(not(target_arch = "wasm32"))]
+    let menu = menu.item(crate::kits::library_item(_kits));
+    menu.item(Item::new("rename", tr!("Rename")).icon(&solid::PENCIL))
     .item(Item::new("tsx", tr!("Copy as TSX")).icon(&solid::CODE_XML))
     .item(Item::new("effect-ui", tr!("Copy as Effect UI")).icon(&solid::CODE_XML))
     .item(Item::new("code", tr!("Copy as HTML")).icon(&solid::CODE_XML))
@@ -793,13 +777,13 @@ fn component_menu(id: &str, at: crate::menu::Anchor) -> Menu {
     .item(Item::new("delete", tr!("Delete component")).icon(&solid::TRASH).destructive())
 }
 
-fn left_panel(t: &Theme, ed: &Editor, kits: &crate::kits::Kits, keys: &Bindings, width: f32, components_h: f32, page_control: Option<El>) -> El {
+fn left_panel(t: &Theme, ed: &Editor, kits: &crate::kits::Kits, keys: &Bindings, width: f32, page_control: Option<El>) -> El {
     let mut tabs = sidebars::tabs("left-tabs", tr!("Navigator")).w_full().px(10.);
     for (tab, key, glyph, name) in [
         (LeftTab::Layers, "left-tabs/layers", "layers", tr!("Layers")),
         (LeftTab::Assets, "left-tabs/assets", "images", tr!("Assets")),
         (LeftTab::Icons, "left-tabs/icons", "shapes", tr!("Icons")),
-        (LeftTab::Kits, "left-tabs/kits", "component", tr!("UI kits")),
+        (LeftTab::Components, "left-tabs/components", "component", tr!("Components")),
         (LeftTab::Shaders, "left-tabs/shaders", "sparkles", tr!("Shaders")),
     ] {
         tabs = tabs.child(sidebars::tab(t, "left-tabs/pill", key, glyph, name, ed.left == tab)
@@ -810,10 +794,10 @@ fn left_panel(t: &Theme, ed: &Editor, kits: &crate::kits::Kits, keys: &Bindings,
             })));
     }
     let (key, body) = match ed.left {
-        LeftTab::Layers => ("navigator/layers", col().child(layers(t, ed, keys, page_control)).child(components(t, ed, components_h))),
+        LeftTab::Layers => ("navigator/layers", col().child(layers(t, ed, keys, page_control)).child(components_link(t))),
         LeftTab::Assets => ("navigator/assets", assets(t, ed, width)),
         LeftTab::Icons => ("navigator/icons", icons(t, ed)),
-        LeftTab::Kits => ("navigator/kits", crate::kits::panel(t, kits, width)),
+        LeftTab::Components => ("navigator/components", crate::kits::panel(t, ed, kits, width)),
         LeftTab::Shaders => ("navigator/shaders", shaders(t, ed)),
     };
     col().w(width).h_full().min_h(0.).child(tabs.mt(8.).mb(8.)).child(sidebars::tab_content(key, body).grow(1.))
@@ -1158,7 +1142,7 @@ fn workspace(t: &Theme, s: &App, ed: &Editor, chrome: rune::ChromeInsets, layout
     let mut panels = row().w_full().grow(1.0).min_h(0.0).px(GUTTER).pb(GUTTER);
     if let Some(width) = layout.layers {
         panels = panels
-            .child(crate::theme::island(t, left_panel(t, ed, &s.kits, &s.prefs.shortcuts, width, s.prefs.components_h, None)).key("left-island"))
+            .child(crate::theme::island(t, left_panel(t, ed, &s.kits, &s.prefs.shortcuts, width, None)).key("left-island"))
             .child(Sidebar::Layers.divider(t, width, layout.canvas));
     }
     panels = panels.child(center);

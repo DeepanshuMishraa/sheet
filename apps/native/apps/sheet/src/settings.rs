@@ -105,8 +105,6 @@ pub struct Prefs {
     pub global_assets: bool,
     /// Include hardware when inserting a device from either frame picker.
     pub device_frames: bool,
-    /// The editor's Components panel height, as last dragged.
-    pub components_h: f32,
     /// Preferred sidebar widths. A narrow window can show them smaller without saving over them.
     pub layers_w: f32,
     pub inspector_w: f32,
@@ -153,8 +151,6 @@ impl Prefs {
     }
 }
 
-/// The Components panel's height before anyone drags it.
-pub const COMPONENTS_H: f32 = 160.0;
 pub const LAYERS_W: f32 = 260.0;
 pub const INSPECTOR_W: f32 = 288.0;
 
@@ -163,7 +159,7 @@ impl Default for Prefs {
         Prefs {
             shortcuts: Default::default(),
             theme: ThemeChoice::System, accent: Accent::Mono, language: Language::default(), app_icon: AppIcon::default(), automatic_updates: true, background_agents: true, vibrancy: true,
-            liquid_glass: true, always_show_title_bar: true, global_assets: false, device_frames: false, components_h: COMPONENTS_H, layers_w: LAYERS_W,
+            liquid_glass: true, always_show_title_bar: true, global_assets: false, device_frames: false, layers_w: LAYERS_W,
             inspector_w: INSPECTOR_W, onboarded: false, git_tour_seen: false, web_capture_opened: false, ui_scale: 1.0,
         }
     }
@@ -193,7 +189,6 @@ impl Prefs {
             always_show_title_bar: v["alwaysShowTitleBar"].as_bool().unwrap_or(true),
             global_assets: v["globalAssets"].as_bool().unwrap_or(false),
             device_frames: v["deviceFrames"].as_bool().unwrap_or(false),
-            components_h: dimension("componentsHeight", COMPONENTS_H),
             layers_w: dimension("layersWidth", LAYERS_W),
             inspector_w: dimension("inspectorWidth", INSPECTOR_W),
             onboarded: v["onboarded"].as_bool().unwrap_or(false),
@@ -215,7 +210,7 @@ impl Prefs {
             "theme": theme, "accent": self.accent.id(), "language": self.language.id(), "appIcon": self.app_icon.id(), "automaticUpdates": self.automatic_updates, "backgroundAgents": self.background_agents,
             "vibrancy": self.vibrancy, "liquidGlass": self.liquid_glass, "globalAssets": self.global_assets, "deviceFrames": self.device_frames,
             "alwaysShowTitleBar": self.always_show_title_bar,
-            "componentsHeight": self.components_h.round(), "layersWidth": self.layers_w.round(),
+            "layersWidth": self.layers_w.round(),
             "inspectorWidth": self.inspector_w.round(), "onboarded": self.onboarded, "gitTourSeen": self.git_tour_seen, "uiScale": self.ui_scale,
             "webCaptureOpened": self.web_capture_opened,
         })).map_err(|e| e.to_string())?;

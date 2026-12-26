@@ -197,7 +197,7 @@ fn layers(t: &Theme, s: &App, ed: &Editor, width: f32, layout: &Layout) -> El {
         .unwrap_or_else(|| el().size(28., 28.).center().child(crate::icons::icon("file", 14., t.muted_fg)));
     let body = col()
         .child(header)
-        .child(el().w_full().min_h(0.).grow(1.).child(super::left_panel(t, ed, &s.kits, &s.prefs.shortcuts, width, s.prefs.components_h, Some(page))));
+        .child(el().w_full().min_h(0.).grow(1.).child(super::left_panel(t, ed, &s.kits, &s.prefs.shortcuts, width, Some(page))));
     panel(t, Sidebar::Layers, width, body)
 }
 
@@ -868,7 +868,7 @@ mod tests {
         rt.frame(0.016);
         let controls = rt.elements();
         let rect = |key: &str| controls.iter().find(|el| el.key.as_deref() == Some(key)).expect("control").rect;
-        for (above, below) in [("pages", "layer-search/well"), ("layer-search/well", "layers"), ("layers", "components/resize")] {
+        for (above, below) in [("pages", "layer-search/well"), ("layer-search/well", "layers"), ("layers", "components/open")] {
             let [_, y, _, height] = rect(above);
             assert!(height >= super::super::LAYER_ROW, "{above} height {height}");
             assert!(y + height <= rect(below)[1] + 1., "{above} overlaps {below}");
