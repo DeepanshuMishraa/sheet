@@ -2853,7 +2853,7 @@ impl Editor {
         }
         // A layer pinned right, bottom, centre or by scale has no px offset to read; take it
         // from where it is laid out in its frame.
-        let laid = || self.spans(id).map(|spans| spans.map(|span| span.at.round()));
+        let laid = || self.spans(id).map(|spans| spans.map(|span| span.at));
         let left = px(e.styles.get("left")).or_else(|| computed.inset.left.fixed()).or_else(|| laid().map(|at| at[0])).unwrap_or(0.0);
         let top = px(e.styles.get("top")).or_else(|| computed.inset.top.fixed()).or_else(|| laid().map(|at| at[1])).unwrap_or(0.0);
         Some((left, top))
@@ -5374,6 +5374,29 @@ mod tests {
                 assert_eq!(at(&ed), before, "{pin:?} {axis:?}: {:?}", ed.doc.element(&kid).map(|e| &e.styles));
             }
         }
+    }
+
+    #[test]
+    fn nudge_fractional_margin_and_free_drop_basis_shift_stay_exact() {
+        let (db, mut ed) = editor();
+        // S4a: 250px frame with left:min(100%,40px);margin-left:5% (52.5 -> rounded 53).
+        // A one-point nudge must land at 54, not 55.
+        assert!(ed.paste_html(&db, "<main style='position:absolute;left:0;top:0;width:250px;height:200px'><div style='position:absolute;left:min(100%,40px);top:0;width:50px;height:40px;margin-left:5%'></div></main>"));
+        let kid = ed.index.children(ed.selected.as_deref().expect("frame"))[0].clone();
+        ed.select(Some(kid.clone()));
+        assert_eq!(ed.layout.boxes[ed.layout.by_node[&kid]].rect[0], 53.0);
+        ed.nudge(&db, 1.0, 0.0);
+        assert_eq!(ed.layout.boxes[ed.layout.by_node[&kid]].rect[0], 54.0);
+
+        // S4b: Alt-drag of a flow child in a 200px content-box flex frame with 20px padding
+        // shifts margin-left:min(10%,30px) from 20px (flow) to 24px (absolute padding box).
+        // Dragging 30px from x=40 must land at 70, not 74.
+        let (db, mut ed) = editor();
+        assert!(ed.paste_html(&db, "<main style='position:absolute;left:0;top:0;display:flex;width:200px;height:200px;padding:20px;box-sizing:content-box'><div style='width:50px;height:40px;margin-left:min(10%,30px)'></div></main>"));
+        let kid = ed.index.children(ed.selected.as_deref().expect("frame"))[0].clone();
+        assert_eq!(ed.layout.boxes[ed.layout.by_node[&kid]].rect[0], 40.0);
+        ed.commit_free_drop(&db, &kid, [30.0, 0.0]);
+        assert_eq!(ed.layout.boxes[ed.layout.by_node[&kid]].rect[0], 70.0);
     }
 
     #[test]

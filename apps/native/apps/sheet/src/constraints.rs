@@ -164,19 +164,22 @@ impl Editor {
     /// from the page's own corner.
     pub(crate) fn spans(&self, id: &str) -> Option<[Span; 2]> {
         let b = &self.layout.boxes[*self.layout.by_node.get(id)?];
-        let [x, y, w, h] = b.rect;
+        let [x, y, w, h] = b.unrounded;
         // Insets start inside the border of the frame.
-        let [fx, fy, fw, fh] = self.frame_of(id).map_or([0.0, 0.0, self.layout.size.0, self.layout.size.1], |frame| {
-            let border = &self.styled.nodes[frame.styled].style.border;
-            let [left, top] = [border.left.used_width(), border.top.used_width()];
-            let [x, y, w, h] = frame.rect;
-            [x + left, y + top, w - left - border.right.used_width(), h - top - border.bottom.used_width()]
-        });
-        // An `auto` margin takes the room left between two insets. Any other pin leaves it none.
+        let [fx, fy, fw, fh] = self.frame_of(id).map_or_else(
+            || self.layout.boxes.first().map_or([0.0, 0.0, self.layout.size.0, self.layout.size.1], |page| [0.0, 0.0, page.unrounded[2], page.unrounded[3]]),
+            |frame| {
+                let border = &self.styled.nodes[frame.styled].style.border;
+                let [left, top] = [border.left.used_width(), border.top.used_width()];
+                let [x, y, w, h] = frame.unrounded;
+                [x + left, y + top, w - left - border.right.used_width(), h - top - border.bottom.used_width()]
+            },
+        );
+        // Resolve non-`auto` margins against the containing block's padding-box width so both
+        // already-absolute layers and flow layers being placed freely use the outgoing margin.
         let margin = &self.styled.nodes[b.styled].style.margin;
-        let used = |side: &Length, points: f32| if side.is_auto() { 0.0 } else { points };
-        let [top, right, bottom, left] = b.margin;
-        let (top, right, bottom, left) = (used(&margin.top, top), used(&margin.right, right), used(&margin.bottom, bottom), used(&margin.left, left));
+        let used = |side: &Length| side.resolve(fw).unwrap_or(0.0);
+        let (top, right, bottom, left) = (used(&margin.top), used(&margin.right), used(&margin.bottom), used(&margin.left));
         Some([
             Span { at: x - fx - left, size: w, margins: left + right, frame: fw },
             Span { at: y - fy - top, size: h, margins: top + bottom, frame: fh },

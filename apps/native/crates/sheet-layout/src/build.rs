@@ -64,8 +64,8 @@ pub struct LaidBox {
     /// coordinates (including shadows, blur, unclipped children, device chrome, and this
     /// box's transform) for universal viewport culling.
     pub paint_bounds: [f32; 4],
-    /// The border box as it was before its edges were put on whole points, from the corner of the
-    /// box around it.
+    /// The border box as it was before its edges were put on whole points, in page coordinates,
+    /// with relative offsets applied.
     pub unrounded: [f32; 4],
     /// The padding on each side: top, right, bottom, left. Percentages are resolved.
     pub padding: [f32; 4],
@@ -551,7 +551,7 @@ pub fn layout(styled: &StyledTree, page: (f32, f32), host: &mut dyn Host) -> Lay
             }
         }
     }
-    collect(&b.tree, &mut b.meta, styled, root, (0.0, 0.0), &mut boxes, &mut by_node);
+    collect(&b.tree, &mut b.meta, styled, root, (0.0, 0.0), (0.0, 0.0), &mut boxes, &mut by_node);
     let size = boxes.first().map_or(page, |first| (first.rect[2], first.rect[3]));
     compute_bounds(&mut boxes, styled);
     Layout {
@@ -796,6 +796,7 @@ fn collect(
     st: &StyledTree,
     id: NodeId,
     origin: (f32, f32),
+    exact_origin: (f32, f32),
     boxes: &mut Vec<LaidBox>,
     by_node: &mut HashMap<String, usize>,
 ) -> Option<usize> {
@@ -819,14 +820,16 @@ fn collect(
     // Borders are drawn at the width they are authored with, and so is the padding inside them.
     let exact = tree.unrounded(id);
     let [padding, margin] = [exact.padding, exact.margin].map(|sides| [sides.top, sides.right, sides.bottom, sides.left]);
-    let unrounded = [exact.location.x + dx, exact.location.y + dy, exact.size.width, exact.size.height];
+    let ex = exact_origin.0 + exact.location.x + dx;
+    let ey = exact_origin.1 + exact.location.y + dy;
+    let unrounded = [ex, ey, exact.size.width, exact.size.height];
     let rect = [x, y, l.size.width, l.size.height];
     let own = [x, y, x + l.size.width.max(0.0), y + l.size.height.max(0.0)];
     boxes.push(LaidBox { unrounded, padding, margin, content_size, styled: m.styled, anonymous: m.anonymous, unclipped_svg: false, content: m.content, rect, hit_bounds: own, paint_bounds: own, children: Vec::new() });
     let kids = tree.children(id);
     let mut child_indices = Vec::with_capacity(kids.len());
     for &k in kids {
-        if let Some(c) = collect(tree, meta, st, k, (x, y), boxes, by_node) {
+        if let Some(c) = collect(tree, meta, st, k, (x, y), (ex, ey), boxes, by_node) {
             child_indices.push(c);
         }
     }
