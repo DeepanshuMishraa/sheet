@@ -79,6 +79,48 @@ pub(crate) enum Raw {
 pub const VOID: [&str; 14] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
 pub(crate) const DROPPED: [&str; 6] = ["script", "noscript", "template", "iframe", "object", "title"];
 
+/// Start tags that end an open `<p>`: HTML Standard 13.1.2.4 lets `</p>` be omitted before these.
+const P_CLOSERS: [&str; 32] = [
+    "address", "article", "aside", "blockquote", "details", "dialog", "div", "dl", "fieldset",
+    "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header",
+    "hgroup", "hr", "main", "menu", "nav", "ol", "p", "pre", "search", "section", "table", "ul",
+];
+
+/// Whether a tag names a registered component (`<P>`), whose markup the native HTML rules leave alone.
+fn is_component_tag(tag: &str, components: &HashSet<String>) -> bool {
+    tag.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && components.contains(&squash(tag))
+}
+
+type OpenElement = (String, Vec<(String, String)>, Vec<Raw>);
+
+/// Find the outermost element ended by this start tag within its container.
+/// For example, a new `li` can end both a paragraph and the item containing it.
+fn implied_close(stack: &[OpenElement], next: &str, components: &HashSet<String>) -> Option<usize> {
+    let (ends, boundaries): (&[&str], &[&str]) = match next {
+        "li" => (&["p", "li"], &["ul", "ol", "menu"]),
+        "dt" | "dd" => (&["p", "dt", "dd"], &["dl"]),
+        "option" => (&["option"], &["select", "datalist", "optgroup"]),
+        "optgroup" => (&["option", "optgroup"], &["select", "datalist"]),
+        "tbody" | "tfoot" => (&["thead", "tbody"], &[]),
+        "tr" => (&["tr"], &["thead", "tbody", "tfoot"]),
+        "td" | "th" => (&["td", "th"], &["tr"]),
+        _ if P_CLOSERS.contains(&next) => (&["p"], &["button"]),
+        _ => return None,
+    };
+    let mut at = None;
+    for (i, (open, ..)) in stack.iter().enumerate().rev() {
+        if is_component_tag(open, components) || open.eq_ignore_ascii_case("table")
+            || boundaries.iter().any(|name| open.eq_ignore_ascii_case(name))
+        {
+            break;
+        }
+        if ends.iter().any(|name| open.eq_ignore_ascii_case(name)) {
+            at = Some(i);
+        }
+    }
+    at
+}
+
 fn expand_icon(attrs: &mut Vec<(String, String)>, children: &mut Vec<Raw>, resolve: IconResolver, remaining: &mut usize) -> Result<(), String> {
     if !children.iter().all(|c| matches!(c, Raw::Text(t) if t.trim().is_empty())) {
         return Err("Use an empty <sheet-icon name='search'/>. Place labels beside it. Nothing was imported.".into());
@@ -162,15 +204,15 @@ fn push_raw(out: &mut Vec<Raw>, mut raw: Raw, remaining: &mut usize, icons: Opti
 }
 
 /// Markup parsed into raw elements, plus the CSS of its `<style>` blocks.
-fn parse(html: &str, warnings: &mut Vec<String>, icons: Option<IconResolver>) -> Result<(Vec<Raw>, String), String> {
+fn parse(html: &str, warnings: &mut Vec<String>, icons: Option<IconResolver>, components: &HashSet<String>) -> Result<(Vec<Raw>, String), String> {
     let lower = html.to_ascii_lowercase();
     let b = html.as_bytes();
     let mut css = String::new();
     // Open elements: (tag, attrs, children). The bottom one collects the top level.
-    let mut stack: Vec<(String, Vec<(String, String)>, Vec<Raw>)> = vec![(String::new(), Vec::new(), Vec::new())];
+    let mut stack: Vec<OpenElement> = vec![(String::new(), Vec::new(), Vec::new())];
     let mut i = 0;
     let mut remaining = MAX_IMPORT_NODES;
-    let mut push = |stack: &mut Vec<(String, Vec<(String, String)>, Vec<Raw>)>, raw: Raw| {
+    let mut push = |stack: &mut Vec<OpenElement>, raw: Raw| {
         let top = stack.last_mut().ok_or("Missing import root.")?;
         push_raw(&mut top.2, raw, &mut remaining, icons)
     };
@@ -282,6 +324,15 @@ fn parse(html: &str, warnings: &mut Vec<String>, icons: Option<IconResolver>) ->
         if low == "link" && attrs.iter().any(|(k, v)| k.eq_ignore_ascii_case("rel") && v.eq_ignore_ascii_case("stylesheet")) {
             warnings.push("A <link rel=stylesheet> was left out: put the CSS in a <style> block.".into());
             continue;
+        }
+        if !is_component_tag(&tag, components)
+            && let Some(at) = implied_close(&stack, &low, components)
+        {
+            while stack.len() > at {
+                if let Some((tag, attrs, children)) = stack.pop() {
+                    push(&mut stack, Raw::El { tag, attrs, children })?;
+                }
+            }
         }
         if stack.len() > MAX_ELEMENT_DEPTH {
             return Err(format!("The markup exceeds {MAX_ELEMENT_DEPTH} nested elements. Flatten the wrappers and try again. Nothing was imported."));
@@ -1176,7 +1227,8 @@ impl Document {
 
     pub fn plan_html(&self, html: &str, target: Target<'_>, scope: CssScope, icons: Option<IconResolver>, positioning: FramePositioning) -> Result<Import, String> {
         let mut warnings = Vec::new();
-        let (raws, css) = parse(html, &mut warnings, icons)?;
+        let components: HashSet<String> = self.components.values().map(|c| squash(&c.name)).collect();
+        let (raws, css) = parse(html, &mut warnings, icons, &components)?;
         self.import_raw(&raws, &css, target, scope, warnings, positioning)
     }
 

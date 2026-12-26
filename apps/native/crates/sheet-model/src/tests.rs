@@ -1660,6 +1660,8 @@ fn html_limits_nesting_before_building_the_raw_tree_but_allows_wide_imports() {
         let error = import(&format!("{open}{extra}{close}")).expect_err("too deep");
         assert!(error.contains("nested elements"), "{error}");
     }
+    let wrappers = "<div>".repeat(MAX_ELEMENT_DEPTH - 1);
+    import(&format!("{wrappers}<p>one<p>two")).expect("sibling paragraphs at the depth limit");
     let wide = "<i/>".repeat(html::MAX_IMPORT_NODES);
     assert_eq!(import(&wide).expect("siblings").node_count, html::MAX_IMPORT_NODES);
 }
@@ -1859,6 +1861,97 @@ fn markup_and_style_blocks_become_nodes_and_rules() {
     assert!(sheet.rules.values().any(|r| r.conditions == vec![Condition::Media { query: "(max-width: 600px)".into() }]));
     assert!(plan.warnings.iter().any(|w| w.contains("font-face")) && plan.warnings.iter().any(|w| w.contains("onclick")));
     assert_eq!(doc.ordered_roots(), plan.roots);
+}
+
+#[test]
+fn moni73_import_closes_optional_end_tags() {
+    let import = |html: &str| {
+        let empty = Document::empty("d", "D", 0.0);
+        let plan = empty.import_html(html, crate::html::Target::Append { parent: None }).expect("import");
+        empty.apply(&Transaction::new("Import", plan.operations)).expect("apply").document
+    };
+    let tags = |doc: &Document, id: &str| -> Vec<String> {
+        doc.index().children(id).into_iter().filter_map(|id| doc.element(&id).map(|e| e.tag.clone())).collect()
+    };
+    let doc = import("<div><p>One<p>Two<ul><li>a<li>b</ul></div>");
+    let block = doc.ordered_roots()[0].clone();
+    assert_eq!(tags(&doc, &block), ["p", "p", "ul"], "block children are {:?}", tags(&doc, &block));
+    let list = doc.index().children(&block)[2].clone();
+    assert_eq!(tags(&doc, &list), ["li", "li"], "list items are {:?}", tags(&doc, &list));
+    let doc = import("<dl><dt>a<dd>b<dt>c</dl><select><option>x<option>y</select><table><tr><td>1<td>2<tr><td>3</table>");
+    let roots = doc.ordered_roots();
+    assert_eq!(tags(&doc, &roots[0]), ["dt", "dd", "dt"]);
+    assert_eq!(tags(&doc, &roots[1]), ["option", "option"]);
+    let index = doc.index();
+    let rows = index.children(&roots[2]);
+    assert_eq!(tags(&doc, &rows[0]), ["td", "td"]);
+    assert_eq!(tags(&doc, &rows[1]), ["td"]);
+}
+
+// Import under a frame so the subtree has no canvas positioning styles.
+fn imported_subtree(doc: &Document, markup: &str) -> String {
+    let plan = doc.import_html(&format!("<main>{markup}</main>"), html::Target::Append { parent: None }).expect("import");
+    let doc = doc.apply(&Transaction::new("Import", plan.operations)).expect("apply").document;
+    let index = doc.index();
+    let children = index.children(&plan.roots[0]);
+    assert_eq!(children.len(), 1, "{markup}");
+    doc.portable_node_html(&children[0])
+}
+
+#[test]
+fn implied_end_tags_do_not_cross_nested_containers() {
+    let doc = Document::empty("d", "D", 0.);
+    for markup in [
+        "<ul><li>a<ul><li>b</li></ul></li></ul>",
+        "<ol><li>a<ol><li>b</li></ol></li></ol>",
+        "<dl><dd><dl><dt>term</dt><dd>value</dd></dl></dd></dl>",
+        "<table><tbody><tr><td><table><tbody><tr><td>cell</td></tr></tbody></table></td></tr></tbody></table>",
+    ] {
+        assert_eq!(imported_subtree(&doc, markup), markup);
+    }
+    assert_eq!(
+        imported_subtree(&doc, "<ol><li><UL><LI>a<Li>b</UL></li></ol>"),
+        "<ol><li><ul><li>a</li><li>b</li></ul></li></ol>",
+    );
+}
+
+#[test]
+fn one_start_tag_can_close_multiple_open_elements() {
+    let doc = Document::empty("d", "D", 0.);
+    assert_eq!(imported_subtree(&doc, "<ul><li><p>a<li>b</ul>"), "<ul><li><p>a</p></li><li>b</li></ul>");
+    assert_eq!(
+        imported_subtree(&doc, "<select><optgroup><option>x<optgroup><option>y</select>"),
+        "<select><optgroup><option>x</option></optgroup><optgroup><option>y</option></optgroup></select>",
+    );
+}
+
+#[test]
+fn component_tags_keep_their_nesting_when_their_names_match_html_tags() {
+    let element = |id: &str, parent: Option<&str>, tag: &str| Node::Element(ElementNode {
+        id: id.into(), parent_id: parent.map(str::to_owned), order: 1.0, namespace: Namespace::Html, tag: tag.into(),
+        attributes: Default::default(), styles: Default::default(),
+    });
+    let comp = Operation::ComponentDefine {
+        component: Component {
+            id: "c".into(), name: "P".into(), template_root_ids: vec!["pt".into()], stylesheet_id: None,
+            description: None, program: None,
+            props: vec![crate::components::PropDef { name: "content".into(), kind: PropKind::Slot { target: "pbody".into() } }],
+        },
+        template: vec![element("pt", None, "section"), element("pbody", Some("pt"), "div")],
+        stylesheet: None,
+    };
+    let empty = Document::empty("d", "D", 0.0);
+    let doc = empty.apply(&Transaction::new("Component", vec![comp])).expect("define").document;
+    assert_eq!(imported_subtree(&doc, "<p><P><div>body</div></P></p>"), "<p><section><div><div>body</div></div></section></p>");
+    assert_eq!(
+        imported_subtree(&doc, "<p><P><p>one<p>two</p></P></p>"),
+        "<p><section><div><p>one</p><p>two</p></div></section></p>",
+    );
+    let plan = doc.import_html("<div><P><b>one</b><P><b>two</b></div>", crate::html::Target::Append { parent: None }).expect("import");
+    let doc = doc.apply(&Transaction::new("Import", plan.operations)).expect("apply").document;
+    let block = doc.ordered_roots()[0].clone();
+    assert_eq!(doc.index().children(&block).len(), 1, "a <P> component tag does not close the previous <P>");
+    assert_eq!(doc.instances.len(), 2, "both component tags become instances");
 }
 
 #[test]
@@ -2352,6 +2445,28 @@ fn a_replacement_cannot_take_an_id_from_elsewhere_or_use_one_twice() {
     let copy = doc.import_html(&doc.node_html(root), crate::html::Target::Append { parent: None }).expect("copy");
     let copied = doc.apply(&Transaction::new("Copy", copy.operations)).expect("apply").document;
     assert_eq!(copied.nodes.len(), doc.nodes.len() + 4);
+}
+
+#[test]
+fn replacing_a_nested_list_preserves_inherited_visibility() {
+    use crate::html::Target;
+    let blank = Document::empty("d", "List", 0.);
+    let outer = blank.import_html("<ul><li></li></ul>", Target::Append { parent: None }).expect("outer list");
+    let doc = blank.apply(&Transaction::new("Import", outer.operations)).expect("apply").document;
+    let root = &outer.roots[0];
+    let parent = doc.index().children(root)[0].clone();
+    // Append separately so only the replacement parses nested lists.
+    let mut inner = doc.import_html("<ul><li>Private</li></ul>", Target::Append { parent: Some(&parent) }).expect("inner list");
+    inner.operations.push(Operation::LayerSetState { id: parent.clone(), state: LayerState { hidden: true, locked: false } });
+    let doc = doc.apply(&Transaction::new("Nest and hide", inner.operations)).expect("apply").document;
+    let index = doc.index();
+    let item = &index.children(&inner.roots[0])[0];
+    let markup = doc.node_html(root);
+    assert!(markup.contains("Private"));
+    let (done, _) = replaced(&doc, root, &markup);
+    assert_eq!(done.document.nodes[item].parent_id(), Some(inner.roots[0].as_str()));
+    assert_eq!(done.document.hidden_by(item), Some(parent.as_str()));
+    assert!(!done.document.portable_html().contains("Private"));
 }
 
 #[test]
