@@ -87,7 +87,7 @@ scripts/build-web.sh
 cargo test --workspace
 ```
 
-Commit the regenerated `crates/sheet-server/web/` alongside its sources. Cargo embeds the page, compressed bindings and Wasm, so ordinary native builds and installed apps need no browser build tools. To stage the same assets with fonts and shaders for the hosted Worker:
+Commit the regenerated `crates/sheet-server/web/` alongside its sources. Cargo embeds the page, compressed bindings and Wasm, so ordinary native builds and installed apps need no browser build tools. Released apps embed a copy that the release workflow builds from the tag, but the hosted Worker still serves the committed one. Run `scripts/build-web.sh --check` to typecheck the web version without building it. With only Xcode’s tools on macOS, set `AR_wasm32_unknown_unknown` to LLVM’s `llvm-ar`: Apple’s `ar` drops the C code, and linking then fails with undefined `sqlite3_*` symbols. To stage the same assets with fonts and shaders for the hosted Worker:
 
 ```sh
 cargo run -p sheet-server --example web_assets
@@ -96,6 +96,8 @@ wrangler dev --port 8790
 # In a second terminal in apps/web:
 bun test --timeout 12000 worker.test.mjs sync.test.mjs
 ```
+
+The tests named `store: …` need no Worker, so CI runs those. Start a new test’s name that way only if it needs neither the Worker nor the network.
 
 To exercise the full flow against that local Worker, run `SHEET_DATA_DIR="$(mktemp -d)" SHEET_LOCAL_RELAY=1 cargo run -p sheet` from `apps/native` and use `http://127.0.0.1:8790` instead of the address shown in Pair. The loopback override is a debug-only compile-time setting; never use your real library. Enable cloud sync before copying the code. Open a design, quit the app, edit in the browser, reload after **Saved to cloud**, then restart the same debug build with the same data directory.
 
@@ -209,11 +211,14 @@ bun run build
 
 ## CI and release workflow
 
+[.github/workflows/ci.yml](../.github/workflows/ci.yml) runs on pull requests and `main` when the native app, embedded skill or capture assets, or the workflow changes. It typechecks the web version and runs `cargo test --workspace` on Ubuntu 22.04 and macOS. Linux runners have no GPU, so it installs Mesa's software Vulkan driver. `RUNE_ALLOW_NO_GPU=1` is not enough there: captures then use the CPU painter, which leaves out blends and skews, and the tests that compare pixels fail. [.github/workflows/web-relay.yml](../.github/workflows/web-relay.yml) runs the relay syntax checks and `store: …` tests when `apps/web/` changes without starting native Rust builds.
+
 [.github/workflows/release.yml](../.github/workflows/release.yml) runs only when a `vX.Y.Z` tag is pushed:
 
 1. **Verify** checks the tag equals `[workspace.package] version` in `apps/native/Cargo.toml` and that every Sheet crate in `apps/native/Cargo.lock` carries the same version. A mismatch fails in seconds, before any build starts.
-2. **Build** packages macOS arm64, macOS x64 (cross-compiled on Apple silicon), Windows x64 and Linux x64 in parallel (and signs each platform's updates with `TAURI_SIGNING_PRIVATE_KEY`). One failed platform cancels the others.
-3. **Publish** creates the GitHub release with all artifacts in one step, so a release never appears half-built. A rerun finishes and publishes a draft left by a cancelled run, but refuses to touch an already published release (delete it or release a new version). Only the highest version is marked Latest, so an older tag published late never replaces it.
+2. **Web** builds the browser editor from the tag. Each platform downloads that build by artifact ID and embeds its three files. When updating `wasm-bindgen` in `Cargo.lock`, check that the pinned `taiki-e/install-action` revision includes the new version in its manifest.
+3. **Build** packages macOS arm64, macOS x64 (cross-compiled on Apple silicon), Windows x64 and Linux x64 in parallel (and signs each platform's updates with `TAURI_SIGNING_PRIVATE_KEY`). One failed platform cancels the others.
+4. **Publish** downloads only the artifact IDs returned by the four platform builds and checks that every expected file is present and nonempty. It uses the same file list for new releases and interrupted drafts. A rerun can finish a draft but never changes a published release. Only the highest version is marked Latest, so an older tag published late never replaces it.
 
 To release:
 

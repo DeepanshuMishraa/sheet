@@ -1942,7 +1942,7 @@ fn window_buttons_leave_room_for_home_and_editor_actions() {
                 assert!(y >= 48. || (x >= leading && x + w <= 960. - trailing), "{key} overlaps a window button");
             }
         };
-        check(&mut rt, ["file/menu", "commit/open", "right-tabs/export"]);
+        check(&mut rt, ["file/menu", "titlebar/new", "right-tabs/export"]);
         rt.click("titlebar/home");
         check(&mut rt, ["file/menu", "search", "settings"]);
     }

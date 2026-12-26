@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Builds the browser editor into crates/sheet-server/web. With --check, only typechecks it.
 cd "$(dirname "$0")/.."
 
-export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_STRIP=none
+# Every setting that shapes the program is here, since CI sets faster ones for the desktop app.
+export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 target=wasm32-unknown-unknown
 cargo fetch --locked --target $target
 # The editor compiles SQLite and tree-sitter from C, which have no libc in a page. The parser
@@ -11,6 +13,10 @@ registry=${CARGO_HOME:-$HOME/.cargo}/registry/src
 version=$(cargo metadata --locked --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "tree-sitter-language"))')
 headers=$(ls -d "$registry"/*/tree-sitter-language-"$version"/wasm/include | head -1)
 export CFLAGS_wasm32_unknown_unknown="-ffreestanding -include stddef.h -idirafter $headers"
+
+if [[ "${1:-}" == --check ]]; then
+  exec cargo check --locked -p sheet-web-editor --target $target
+fi
 
 out=crates/sheet-server/web
 work=$(mktemp -d crates/sheet-server/.web.XXXXXXXX)

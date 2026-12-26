@@ -12,6 +12,7 @@ const data = obj => `data: ${JSON.stringify(obj)}\n\n`
 const rename = (name, id) => Buffer.from(JSON.stringify({ id, edit: { kind: 'rename', name }, files: [] }) + '\n')
 
 // Run the relay's synchronous queries against SQLite with controlled acceptance and expiry times.
+// Tests that need only this are named `store: …`. CI runs those; the rest talk to a running Worker.
 function syncOver(db) {
   db.exec('PRAGMA foreign_keys = ON')
   return new Sync({
@@ -26,7 +27,7 @@ function syncOver(db) {
   })
 }
 
-test('upgrading existing tags keeps older copy writes working and blocks revoked roster inserts', () => {
+test('store: upgrading existing tags keeps older copy writes working and blocks revoked roster inserts', () => {
   const db = new Database(':memory:')
   try {
     db.exec(`CREATE TABLE copies(path TEXT PRIMARY KEY, type TEXT, size INTEGER, expires INTEGER, epoch TEXT, turn INTEGER, tag TEXT);
@@ -44,7 +45,7 @@ test('upgrading existing tags keeps older copy writes working and blocks revoked
   } finally { db.close() }
 })
 
-test('a refused replacement keeps the library, designs, tags and delivered overlays together', () => {
+test('store: a refused replacement keeps the library, designs, tags and delivered overlays together', () => {
   const db = new Database(':memory:')
   try {
     const sync = syncOver(db)
@@ -90,7 +91,7 @@ test('a refused replacement keeps the library, designs, tags and delivered overl
   } finally { db.close() }
 })
 
-test('a delayed live stream cannot retire an edit acknowledged after the request', () => {
+test('store: a delayed live stream cannot retire an edit acknowledged after the request', () => {
   const db = new Database(':memory:')
   try {
     const sync = syncOver(db)
@@ -112,7 +113,7 @@ test('a delayed live stream cannot retire an edit acknowledged after the request
   } finally { db.close() }
 })
 
-test('recovery reserves bytes and row capacity across pairings without evicting accepted work', () => {
+test('store: recovery reserves bytes and row capacity across pairings without evicting accepted work', () => {
   const db = new Database(':memory:')
   try {
     const sync = syncOver(db)
@@ -141,7 +142,7 @@ test('recovery reserves bytes and row capacity across pairings without evicting 
   } finally { db.close() }
 })
 
-test('a later refusal cannot change the contents or size of an advertised recovery file', () => {
+test('store: a later refusal cannot change the contents or size of an advertised recovery file', () => {
   const db = new Database(':memory:')
   try {
     const sync = syncOver(db)
@@ -164,7 +165,7 @@ test('a later refusal cannot change the contents or size of an advertised recove
   } finally { db.close() }
 })
 
-test('an accepted batch survives expiry during download and later ranges do not shift', async () => {
+test('store: an accepted batch survives expiry during download and later ranges do not shift', async () => {
   const db = new Database(':memory:')
   try {
     const sync = syncOver(db)
