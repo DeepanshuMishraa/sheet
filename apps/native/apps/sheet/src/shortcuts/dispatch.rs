@@ -110,6 +110,7 @@ impl Command {
                 }
             }
             Rulers => (menu::RULERS.2)(s, tx),
+            LayoutGrids => (menu::LAYOUT_GRIDS.2)(s, tx),
             PixelGrid => (menu::PIXEL_GRID.2)(s, tx),
             ToggleUi => (menu::TOGGLE_UI.2)(s, tx),
             Stage => s.with_editor(|e, db| e.toggle_stage_visible(db)),

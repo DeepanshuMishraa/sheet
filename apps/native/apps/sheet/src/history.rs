@@ -4,13 +4,13 @@ use sheet_model::{Document, Node, Operation, Transaction, ops::NodePatch};
 
 /// Keep a marker so one press of Undo cannot silently skip to an earlier edit.
 pub enum Step {
-    Edit(Transaction),
+    Edit(Transaction, Option<crate::guides::PageChange>),
     Superseded,
 }
 
 impl Step {
     pub fn rebase(&mut self, before: &Document, after: &Document) {
-        if let Self::Edit(tx) = self
+        if let Self::Edit(tx, _) = self
             && !can_rebase(tx, before, after)
         {
             *self = Self::Superseded;
@@ -20,7 +20,7 @@ impl Step {
     /// Rebases a step that sits below newer local steps on the stack, deferring move-cycle
     /// checks until replay because undoing a newer step can break a temporary cycle.
     pub fn rebase_stacked(&mut self, before: &Document, after: &Document) {
-        if let Self::Edit(tx) = self
+        if let Self::Edit(tx, _) = self
             && !can_rebase_inner(tx, before, after, false)
         {
             *self = Self::Superseded;
@@ -226,10 +226,10 @@ mod tests {
         // External client moves home inside box, creating a temporary cycle for undo_card
         // (home -> box -> card) that disappears once undo_box moves box back to root.
         let (after, _) = edit(&before, vec![put("home", "box")]);
-        let mut stack = [Step::Edit(undo_card), Step::Edit(undo_box)];
+        let mut stack = [Step::Edit(undo_card, None), Step::Edit(undo_box, None)];
         stack[0].rebase_stacked(&before, &after);
         stack[1].rebase(&before, &after);
-        let [Step::Edit(undo_card), Step::Edit(undo_box)] = stack else {
+        let [Step::Edit(undo_card, _), Step::Edit(undo_box, _)] = stack else {
             panic!("neither move should be superseded while the newer undo breaks the cycle");
         };
         let (after_box_undo, _) = edit(&after, undo_box.operations);

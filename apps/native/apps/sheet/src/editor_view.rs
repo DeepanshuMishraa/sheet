@@ -12,6 +12,7 @@ use crate::App;
 use crate::shortcuts::{Bindings, Command};
 use crate::editor::{Editor, Gesture, IconFilter, LeftTab, RightTab, Tool};
 use crate::frame_cache::{self, FrameKey, Source};
+use crate::guides::{RULER, RULER_SIDE};
 use sheet_icons::{Library, Variant};
 use crate::icons::{icon, solid};
 use crate::menu::{Item, Menu};
@@ -1812,7 +1813,7 @@ fn overlay(t: &Theme, ed: &Editor, scale: f32) -> El {
 /// Positions zoom with the canvas, but the strokes, end ticks and distance pills
 /// stay the same size on screen.
 fn snap_overlay(mut layer: El, snap: &crate::snapping::Snapping, zoom: f32) -> El {
-    let pink = Color::srgb(0xff3b7f);
+    let pink = Color::srgb(crate::snapping::PINK);
     let line = |vertical, at: f32, from: f32, to: f32| {
         let length = ((to - from) * zoom).max(1.0);
         let stroke = el().fill(pink);
@@ -1923,8 +1924,6 @@ fn pen_preview(t: &Theme, ed: &Editor) -> El {
 
 /// The zoom at which the pixel grid appears: one page pixel is 8 screen points.
 pub const PIXEL_GRID_ZOOM: f32 = 8.0;
-const RULER: f32 = 20.0;
-const RULER_SIDE: f32 = 34.0;
 
 /// The page pixels between ruler ticks: the first step at least 50 points apart on screen.
 pub fn ruler_step(zoom: f32) -> f32 {
@@ -1957,14 +1956,19 @@ fn guides(t: &Theme, ed: &Editor) -> El {
     if !ed.rulers || vw <= 0.0 || vh <= 0.0 {
         return layer;
     }
+    layer = crate::guides::paint(t, ed, layer);
     let step = ruler_step(zoom);
     let edge = t.line;
     let tick = t.muted_fg.alpha(0.6);
     let selected = ed.selected.as_deref().and_then(|id| ed.displayed_rect(id));
     // The top ruler starts right of the left one, which is wide enough for `-2.5k`.
     let (side, high) = (RULER_SIDE, RULER);
-    let mut top = el().key("ruler/top").pin(Some(side), Some(0.0), Some(0.0), None).h(high).fill(t.card).border_sides([0.0, 0.0, 1.0, 0.0], edge).clip_rounded(0.0).label(tr!("Horizontal ruler"));
-    let mut left = el().key("ruler/left").pin(Some(0.0), Some(high), None, Some(0.0)).w(side).fill(t.card).border_sides([0.0, 1.0, 0.0, 0.0], edge).clip_rounded(0.0).label(tr!("Vertical ruler"));
+    let mut top = el().key("ruler/top").pin(Some(side), Some(0.0), Some(0.0), None).h(high).fill(t.card).border_sides([0.0, 0.0, 1.0, 0.0], edge).clip_rounded(0.0).label(tr!("Horizontal ruler"))
+        .wheel_passes_below().cursor(Cursor::ResizeNs)
+        .on_drag(|s: &mut App, d: &mut Drag, _: &mut Tx| s.with_editor(|ed, db| ed.ruler_drag(db, false, d)));
+    let mut left = el().key("ruler/left").pin(Some(0.0), Some(high), None, Some(0.0)).w(side).fill(t.card).border_sides([0.0, 1.0, 0.0, 0.0], edge).clip_rounded(0.0).label(tr!("Vertical ruler"))
+        .wheel_passes_below().cursor(Cursor::ResizeEw)
+        .on_drag(|s: &mut App, d: &mut Drag, _: &mut Tx| s.with_editor(|ed, db| ed.ruler_drag(db, true, d)));
     if let Some([x, y, w, h]) = selected {
         top = top.child(el().absolute(x * zoom + px - side, 0.0).size((w * zoom).max(1.0), high).fill(t.selection.alpha(0.18)));
         left = left.child(el().absolute(0.0, y * zoom + py - high).size(side, (h * zoom).max(1.0)).fill(t.selection.alpha(0.18)));
@@ -2083,7 +2087,7 @@ fn canvas(t: &Theme, ed: &Editor, scale: f32, zoom_held: bool, zoom_out: bool, r
     let stage_bits = [raster_stage.r, raster_stage.g, raster_stage.b].map(f32::to_bits);
     let frame_gens_sum = ed.frame_gens.values().copied().fold(0u64, u64::wrapping_add);
     let world_version = (
-        (&ed.design.id, &ed.page, ed.canvas_gen, frame_gens_sum),
+        (&ed.design.id, &ed.page, ed.canvas_gen, frame_gens_sum, ed.layout_grids),
         (ed.live_root.as_deref(), ed.live_gen, ed.motion_root.as_deref(), ed.motion_gen),
         (selected.as_deref(), &dragged, lifted, &edited, playing.as_ref().and_then(|p| p.as_deref())),
         (lod.map(f32::to_bits), allow_cache, visible_hash, visible.len(), t.dark, scale.to_bits(), ed.agent_motion.has_reveal()),
@@ -2136,7 +2140,7 @@ fn canvas(t: &Theme, ed: &Editor, scale: f32, zoom_held: bool, zoom_out: bool, r
                 });
             let version = (
                 (&ed.design.id, &ed.page, ed.canvas_gen, frame_gen, live_gen, motion_gen, holds_selection, t.dark, (lifting, editing)),
-                (scale.to_bits(), lod.map(f32::to_bits), cache_frame),
+                (scale.to_bits(), lod.map(f32::to_bits), cache_frame, ed.layout_grids),
                 use_raster.then_some((raster_scale.to_bits(), raster_gen, stage_bits)),
             );
             let paint_awaits = &ed.paint_awaits;
@@ -2448,6 +2452,10 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx, sp
         ed.gesture = Gesture::Panning { pan_at_press: ed.pan };
         return;
     }
+    if d.phase != Phase::Down && matches!(ed.gesture, Gesture::Guide { .. }) {
+        ed.guide_drag(db, d, [d.x, d.y]);
+        return;
+    }
     if crate::comments::drag(ed, db, d, tx, at) {
         return;
     }
@@ -2479,6 +2487,9 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx, sp
                     return;
                 }
                 Tool::Select | Tool::Hand | Tool::Comment => {}
+            }
+            if ed.tool == Tool::Select && tx.button() == PointerButton::Primary && ed.grab_guide([d.x, d.y]) {
+                return;
             }
             let deepest = ed.hit(p);
             ed.stop_motion();

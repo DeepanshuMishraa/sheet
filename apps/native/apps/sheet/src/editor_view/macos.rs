@@ -253,7 +253,8 @@ fn window_controls(t: &Theme, s: &App, ed: &Editor, cx: &mut Cx<App>, layout: &L
         (tab_x + path.width, (tab_y + PILL).max(button_y + CONTROL))
     };
     let mut corner = el().key("editor/corner").absolute(0., 0.)
-        .size(hot_w + GAP, hot_h + 12.)
+        // The hover zone overlaps the top ruler. Let wheels reach the canvas below both.
+        .size(hot_w + GAP, hot_h + 12.).wheel_passes_below()
         .on_hover_change(|s: &mut App, inside, _| s.editor_corner_hovered = inside);
     if !show { return corner; }
     if !fullscreen {

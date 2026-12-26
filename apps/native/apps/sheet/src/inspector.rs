@@ -1424,8 +1424,8 @@ fn captioned(t: &Theme, caption: &str, field: El) -> El {
 
 /// A dropdown well: the current choice and a chevron; pressing it runs `open`, which opens a
 /// menu anchored to `key`.
-pub(crate) fn dropdown(t: &Theme, key: &'static str, text: String, help: &str, open: impl Fn(&mut App) + 'static) -> El {
-    row().key(key).w_full().h(28.0).px(8.0).gap(6.0).items_center().radius(7.0).fill(t.field).border(1.0, t.field_edge)
+pub(crate) fn dropdown(t: &Theme, key: &str, text: String, help: &str, open: impl Fn(&mut App) + 'static) -> El {
+    row().key(key.to_owned()).w_full().h(28.0).px(8.0).gap(6.0).items_center().radius(7.0).fill(t.field).border(1.0, t.field_edge)
         .focusable(true).label(help.to_owned()).cursor(Cursor::Pointer)
         .child(label(text, ty::SM, t.ink).truncate().grow(1.0).min_w(0.0))
         .child(icon("chevron-down", 10.0, t.muted_fg))

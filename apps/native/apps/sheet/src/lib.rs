@@ -36,6 +36,7 @@ mod repository;
 mod editor_view;
 mod frame_cache;
 mod frame_grids;
+mod guides;
 mod frame_picker;
 mod home;
 mod icons;
@@ -534,6 +535,7 @@ impl App {
                 ed.refresh_files(db);
                 ed.load_cameras(db);
                 ed.load_frame_grids(db);
+                ed.load_canvas_guides(db);
                 if self.last_canvas_size[0] > 0.0 && self.last_canvas_size[1] > 0.0 {
                     let has_saved_camera = ed.has_saved_camera();
                     ed.viewport = [0.0, 0.0, self.last_canvas_size[0], self.last_canvas_size[1]];

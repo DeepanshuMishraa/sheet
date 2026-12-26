@@ -3640,3 +3640,122 @@ fn frame_picker_keeps_the_draft_when_the_pen_or_text_save_fails() {
         assert!(ed.doc.to_html().contains("Still editing"));
     });
 }
+
+#[test]
+fn ruler_guides_drag_in_page_points_and_do_not_steal_wheels_or_resize_handles() {
+    use crate::editor::Gesture;
+    use sheet_db::guides::CanvasGuide;
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| {
+        ed.add_rect(db, [100., 100., 80., 60.]);
+        ed.rulers = true;
+        ed.set_camera([80., 60.], 2.);
+        ed.fitted = true;
+    });
+    let mut rt = rune::Runtime::new(app, crate::view, (1440., 900.), rune::Env::default());
+    rt.frame(0.);
+    rt.frame(0.016);
+    let ed = rt.state.editor().expect("editor");
+    let [x, y, ..] = ed.viewport;
+    let revision = ed.revision();
+    let top = rt.find("ruler/top").expect("horizontal ruler");
+    let left = rt.find("ruler/left").expect("vertical ruler");
+    let horizontal = CanvasGuide { vertical: false, at: 215. };
+    let vertical = CanvasGuide { vertical: true, at: 180. };
+    let saved = |rt: &rune::Runtime<App>| {
+        let ed = rt.state.editor().expect("editor");
+        assert_eq!(ed.revision(), revision);
+        rt.state.db.as_ref().expect("db").canvas_guides(&ed.design.id).expect("guides").remove(&None).unwrap_or_default()
+    };
+    for (from, to, guide) in [(top, (x + 514., y + 490.4), horizontal), (left, (x + 440.4, y + 340.), vertical)] {
+        let before = saved(&rt);
+        rt.pointer_move(from.0, from.1);
+        rt.pointer_down(from.0, from.1);
+        rt.pointer_move(to.0, to.1);
+        rt.frame(0.016);
+        let ed = rt.state.editor().expect("editor");
+        let Gesture::Guide { preview, pointer, .. } = ed.gesture else { panic!("expected guide: {:?}", ed.gesture) };
+        assert_eq!(preview, guide);
+        assert!((pointer[0] + x - to.0).abs() < 0.1 && (pointer[1] + y - to.1).abs() < 0.1);
+        assert!(rt.find("canvas-guide/position").is_some());
+        assert_eq!(saved(&rt), before);
+        rt.pointer_up(to.0, to.1);
+        rt.frame(0.016);
+        assert_eq!(saved(&rt).last(), Some(&guide));
+    }
+    let (hx, hy) = rt.find("resize:10").expect("right edge");
+    assert!((hx - (x + 440.)).abs() < 1.);
+    rt.pointer_move(hx, hy);
+    rt.pointer_down(hx, hy);
+    rt.pointer_move(hx + 24., hy);
+    rt.frame(0.016);
+    assert!(matches!(rt.state.editor().expect("editor").gesture, Gesture::Resizing { .. }));
+    rt.cancel_pointer();
+    rt.frame(0.016);
+    for cancel in [true, false] {
+        rt.pointer_move(x + 440., y + 420.);
+        rt.pointer_down(x + 440., y + 420.);
+        rt.pointer_move(x + 520., y + 420.);
+        rt.frame(0.016);
+        assert!(rt.find("canvas-guide/position").is_some());
+        assert_eq!(saved(&rt), [horizontal, vertical]);
+        if cancel { rt.cancel_pointer(); } else { rt.pointer_up(x + 520., y + 420.); }
+        rt.frame(0.016);
+        assert!(rt.state.editor().expect("editor").gesture.is_idle());
+        assert_eq!(saved(&rt)[1].at, if cancel { 180. } else { 220. });
+    }
+    for (from, to) in [((x + 520., y + 420.), left), ((x + 600., y + 490.), top)] {
+        rt.pointer_move(from.0, from.1);
+        rt.pointer_down(from.0, from.1);
+        rt.pointer_move(to.0, to.1);
+        rt.pointer_up(to.0, to.1);
+        rt.frame(0.016);
+    }
+    assert!(saved(&rt).is_empty());
+    for (rx, ry) in [top, left] {
+        let before = rt.state.editor().expect("editor").pan;
+        // Each ruler gets a fresh gesture, not a continuation locked to the previous target.
+        rt.frame(0.2);
+        rt.wheel_event(rune::WheelEvent::new(0., 28.).at(rx, ry));
+        rt.frame(0.016);
+        assert_eq!(rt.state.editor().expect("editor").pan, [before[0], before[1] + 28.], "wheel at {rx}, {ry}");
+    }
+}
+
+#[test]
+fn ruler_guides_follow_page_promotion_undo_redo_and_restoration() {
+    use sheet_db::guides::CanvasGuide;
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| {
+        ed.add_page(db);
+        let second = ed.page.clone();
+        let first = CanvasGuide { vertical: true, at: 20. };
+        let other = CanvasGuide { vertical: false, at: 45. };
+        let moved = CanvasGuide { at: 60., ..other };
+        db.set_canvas_guides(&ed.design.id, None, &[first]).expect("first");
+        db.set_canvas_guides(&ed.design.id, second.as_deref(), &[other]).expect("second");
+        ed.load_canvas_guides(db);
+        ed.delete_page(db, &None);
+        assert_eq!(ed.page_guides(), [other]);
+        assert_eq!(db.canvas_guides(&ed.design.id).expect("only promoted"), ed.canvas_guides);
+        assert_eq!(ed.canvas_guides.len(), 1);
+        db.set_canvas_guides(&ed.design.id, None, &[moved]).expect("move");
+        ed.load_canvas_guides(db);
+        ed.undo(db);
+        assert_eq!(ed.page_guides(), [first]);
+        assert_eq!(ed.canvas_guides[&second], [moved]);
+        assert_eq!(db.canvas_guides(&ed.design.id).expect("restored"), ed.canvas_guides);
+        ed.redo(db);
+        assert_eq!(ed.page_guides(), [moved]);
+        ed.undo(db);
+        ed.delete_page(db, &second);
+        assert_eq!(ed.page_guides(), [first]);
+        assert!(!db.canvas_guides(&ed.design.id).expect("removed").contains_key(&second));
+        ed.undo(db);
+        ed.set_page(second);
+        assert_eq!(ed.page_guides(), [moved]);
+        assert_eq!(db.canvas_guides(&ed.design.id).expect("restored"), ed.canvas_guides);
+    });
+}

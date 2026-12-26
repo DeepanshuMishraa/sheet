@@ -1,7 +1,9 @@
 //! Smart guides: a free-positioned selection catches on its siblings' and parent's edges
-//! and centres, and matches the gaps between siblings. Resizing catches only on lines.
+//! and centres, visible design grids and ruler guides, and matches the gaps between
+//! siblings. Resizing catches only on lines.
 
 use rune::Mods;
+use sheet_db::frame_grids::GridKind;
 use sheet_model::Node;
 
 use crate::editor::{Editor, Gesture, MIN_SIZE};
@@ -9,6 +11,7 @@ use crate::editor::{Editor, Gesture, MIN_SIZE};
 /// How close, in screen points, an edge has to come to catch. Dividing by the zoom keeps the
 /// pull the same under the pointer: fine detail zoomed in, whole frames zoomed out.
 pub const REACH: f32 = 6.0;
+pub(crate) const PINK: u32 = 0xff3b7f;
 /// A press that barely travels is a click, which must never move a layer onto a guide.
 pub const SLOP: f32 = 3.0;
 
@@ -42,12 +45,48 @@ impl GapGuide {
 /// Layout puts boxes on whole points, so a centre can come to rest this far off its line.
 const OFF: f32 = 0.5;
 
+/// Guides are lines, never boxes: they cannot take part in the sibling gap sweep.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct AxisLines {
+    fixed: Vec<f32>,
+    squares: Vec<GridStep>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GridStep {
+    origin: f32,
+    len: f32,
+    step: f32,
+}
+
+impl GridStep {
+    /// Constant work even for a one-point grid across a very large board.
+    fn nearest(self, at: f32) -> f32 {
+        self.origin + ((at - self.origin) / self.step).round().clamp(0., (self.len / self.step).floor()) * self.step
+    }
+}
+
+impl AxisLines {
+    fn draw(&self, rect: Rect, axis: usize, mine: &[f32], square: bool, slack: f32, out: &mut Vec<Guide>) {
+        let cross = 1 - axis;
+        for &at in mine {
+            let steps = self.squares.iter().filter(|_| square).map(|s| s.nearest(at));
+            for line in self.fixed.iter().copied().chain(steps) {
+                if (line - at).abs() <= slack && !out.iter().any(|g| g.vertical == (axis == 0) && g.at == line) {
+                    out.push(Guide { vertical: axis == 0, at: line, from: rect[cross], to: rect[cross] + rect[cross + 2] });
+                }
+            }
+        }
+    }
+}
+
 /// One move's snapping: what was there at the press, and what the layer caught on last.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapping {
     rect: Rect,
     siblings: Vec<Rect>,
     parent: Option<Rect>,
+    extra: [AxisLines; 2],
     /// Built on the first move past slop, never for a click or resize.
     spaces: Option<[Vec<Spacing>; 2]>,
     /// Page position of the press that started a move, fixed across mid-drag camera pans.
@@ -73,11 +112,24 @@ impl Snapping {
         }));
         let mut aligned = [None; 2];
         let mut spaced = [None; 2];
+        let mut fallback = [None; 2];
         let mut out = moved;
         for axis in [0, 1] {
             if locked == Some(axis) { continue; }
-            let line = nearest(rect, targets.clone(), moved[axis], axis, reach, slack);
-            aligned[axis] = line.map(|d| (moved[axis] + d).round());
+            let mine = lines(rect, axis);
+            let extra = &self.extra[axis];
+            let boxes = targets.clone().flat_map(|target| {
+                let theirs = lines(target, axis);
+                PAIRS.map(|(a, b)| theirs[b] - mine[a])
+            });
+            let fixed = extra.fixed.iter().flat_map(|&line| mine.map(|at| line - at));
+            let landing = |d: f32| (moved[axis] + d).round();
+            aligned[axis] = nearest(boxes.chain(fixed), moved[axis], reach, slack).map(landing);
+            // Keep the square landing in reserve if a gap loses its overlap.
+            if aligned[axis].is_none() {
+                let steps = extra.squares.iter().flat_map(|s| mine.map(|at| s.nearest(at) - at));
+                fallback[axis] = nearest(steps, moved[axis], reach, slack).map(landing);
+            }
             // A line wins a tie. Compare resolved whole-point landings, not unrounded
             // corrections, which can round farther away or differ at fractional zoom.
             let distance = |s: &Spacing| (s.start - rect[axis]).abs();
@@ -88,7 +140,7 @@ impl Snapping {
                     let landing = s.start - self.rect[axis];
                     (landing - moved[axis]).abs() < (a - moved[axis]).abs() || landing == a
                 }));
-            out[axis] = spaced[axis].map(|s| s.start - self.rect[axis]).or(aligned[axis]).unwrap_or(moved[axis]);
+            out[axis] = spaced[axis].map(|s| s.start - self.rect[axis]).or(aligned[axis]).or(fallback[axis]).unwrap_or(moved[axis]);
         }
         rect[0] = self.rect[0] + out[0];
         rect[1] = self.rect[1] + out[1];
@@ -96,12 +148,14 @@ impl Snapping {
         // Fall back to the best line rather than drawing a gap through empty space.
         while let Some(axis) = (0..2).find(|&axis| spaced[axis].is_some_and(|s| s.overlap(rect, axis).is_none())) {
             spaced[axis] = None;
-            out[axis] = aligned[axis].unwrap_or(moved[axis]);
+            out[axis] = aligned[axis].or(fallback[axis]).unwrap_or(moved[axis]);
             rect[axis] = self.rect[axis] + out[axis];
         }
         for axis in [0, 1] {
-            if aligned[axis].is_some() || spaced[axis].is_some() {
+            let square = fallback[axis].is_some() && spaced[axis].is_none();
+            if aligned[axis].is_some() || spaced[axis].is_some() || square {
                 guides(rect, targets.clone(), axis, slack, &mut self.guides);
+                self.extra[axis].draw(rect, axis, &lines(rect, axis), square, slack, &mut self.guides);
             }
             if let Some(s) = spaced[axis] && let Some(at) = s.overlap(rect, axis) {
                 self.gaps.extend(s.spans.map(|[from, to]| GapGuide { vertical: axis == 1, at, from, to }));
@@ -122,21 +176,20 @@ impl Snapping {
             if h == 0 { continue; }
             let at_rest = if h > 0 { start[axis] + start[2 + axis] } else { start[axis] };
             let moving = at_rest + delta[axis];
-            let mut best: Option<(f32, f32)> = None;
-            for target in self.siblings.iter().copied().chain(self.parent) {
-                for line in lines(target, axis) {
-                    let to_line = line - moving;
-                    if to_line.abs() > reach { continue; }
-                    let candidate = line - at_rest;
-                    let size = (start[2 + axis] + f32::from(h) * candidate).max(MIN_SIZE).round();
-                    let final_edge = if h > 0 { start[axis] + size } else { start[axis] + start[2 + axis] - size };
-                    if (final_edge - line).abs() > slack { continue; }
-                    if best.is_none_or(|(distance, _)| to_line.abs() < distance) {
-                        best = Some((to_line.abs(), line));
-                    }
-                }
-            }
-            if let Some((_, line)) = best {
+            let distance = |line: f32| (line - moving).abs();
+            let reachable = |&line: &f32| {
+                if distance(line) > reach { return false; }
+                let candidate = line - at_rest;
+                let size = (start[2 + axis] + f32::from(h) * candidate).max(MIN_SIZE).round();
+                let final_edge = if h > 0 { start[axis] + size } else { start[axis] + start[2 + axis] - size };
+                (final_edge - line).abs() <= slack
+            };
+            let closest = |&a: &f32, &b: &f32| distance(a).total_cmp(&distance(b));
+            let extra = &self.extra[axis];
+            let boxes = self.siblings.iter().copied().chain(self.parent).flat_map(|r| lines(r, axis));
+            let best = boxes.chain(extra.fixed.iter().copied()).filter(reachable).min_by(closest)
+                .or_else(|| extra.squares.iter().map(|s| s.nearest(moving)).filter(reachable).min_by(closest));
+            if let Some(line) = best {
                 out[axis] = line - at_rest;
                 caught[axis] = Some(line);
             }
@@ -155,6 +208,7 @@ impl Snapping {
             let edge = if handle[axis] > 0 { rect[axis] + rect[2 + axis] } else { rect[axis] };
             if (edge - line).abs() <= slack {
                 resize_guides(rect, self.siblings.iter().copied().chain(self.parent), axis, edge, slack, &mut self.guides);
+                self.extra[axis].draw(rect, axis, &[line], true, 0., &mut self.guides);
             }
         }
     }
@@ -205,13 +259,8 @@ const PAIRS: [(usize, usize); 5] = [(0, 0), (0, 2), (1, 1), (2, 0), (2, 2)];
 
 /// The correction to the nearest line before rounding. A line that no whole move gets
 /// within `slack` of (a half-point centre, zoomed in) is passed over.
-fn nearest(rect: Rect, targets: impl Iterator<Item = Rect>, moved: f32, axis: usize, reach: f32, slack: f32) -> Option<f32> {
-    let mine = lines(rect, axis);
-    targets
-        .flat_map(|target| {
-            let theirs = lines(target, axis);
-            PAIRS.map(|(a, b)| theirs[b] - mine[a])
-        })
+fn nearest(corrections: impl Iterator<Item = f32>, moved: f32, reach: f32, slack: f32) -> Option<f32> {
+    corrections
         .filter(|d| d.abs() <= reach && ((moved + d).round() - (moved + d)).abs() <= slack)
         .min_by(|a, b| a.abs().total_cmp(&b.abs()))
 }
@@ -481,7 +530,66 @@ impl Editor {
             .collect();
         // The parent contributes alignment lines, never a sibling gap.
         let parent = parent.and_then(|p| self.displayed_rect(p)).filter(|r| r[2] > 0.0 && r[3] > 0.0);
-        Snapping { rect, siblings, parent, ..Default::default() }
+        Snapping { rect, siblings, parent, extra: self.snap_lines(id), ..Default::default() }
+    }
+
+    /// View shortcuts can change the targets while the pointer is held still.
+    pub(crate) fn refresh_snap_lines(&mut self, mods: Mods) {
+        let id = match &self.gesture {
+            Gesture::Moving { id, .. } | Gesture::Resizing { id, .. } => id,
+            Gesture::Guide { .. } if !self.rulers => {
+                self.gesture = Gesture::Idle;
+                return;
+            }
+            _ => return,
+        };
+        let extra = self.snap_lines(id);
+        if let Gesture::Moving { snap, .. } | Gesture::Resizing { snap, .. } = &mut self.gesture {
+            snap.extra = extra;
+        }
+        self.drag_modifiers(mods);
+    }
+
+    fn snap_lines(&self, id: &str) -> [AxisLines; 2] {
+        let mut extra: [AxisLines; 2] = Default::default();
+        if self.prototype.is_some() { return extra; }
+        if self.rulers {
+            for guide in self.page_guides() {
+                extra[usize::from(!guide.vertical)].fixed.push(guide.at);
+            }
+        }
+        if self.layout_grids && !self.frame_grids.is_empty() && let Some(board) = self.enclosing_board(id)
+            && board != id && !self.is_selected(&board) && let Some(bounds) = self.displayed_rect(&board)
+        {
+            for grid in self.frame_grids.visible_grids(&board) {
+                if grid.kind == GridKind::Grid {
+                    for axis in [0, 1] {
+                        extra[axis].squares.push(GridStep {
+                            origin: bounds[axis], len: bounds[axis + 2], step: f32::from(grid.spacing),
+                        });
+                    }
+                } else {
+                    let axis = usize::from(grid.kind == GridKind::Rows);
+                    let bands = crate::frame_grids::bands(grid, bounds[axis + 2]);
+                    extra[axis].fixed.extend(bands.into_iter().flatten().map(|edge| bounds[axis] + edge));
+                }
+            }
+        }
+        extra
+    }
+
+    fn enclosing_board(&self, id: &str) -> Option<String> {
+        let mut root = self.top_root(&self.layout, id)?;
+        // An added page can itself be the layout root. Its direct children are the boards.
+        if self.page.as_ref() == Some(&root) {
+            let mut child = id;
+            while let Some(parent) = self.doc.nodes.get(child)?.parent_id() {
+                if parent == root { break; }
+                child = parent;
+            }
+            root = child.to_owned();
+        }
+        crate::frame_grids::is_board(self, &root).then_some(root)
     }
 
     /// An element the person can see; a guide to anything else would point at nothing.

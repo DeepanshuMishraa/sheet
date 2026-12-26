@@ -65,6 +65,7 @@ commands! {
         NextFrame "next-frame" "Next frame" "n";
         PrevFrame "prev-frame" "Previous frame" "shift+n";
         Rulers "rulers" "Toggle rulers" "shift+r";
+        LayoutGrids "layout-grids" "Toggle design grids" "shift+g";
         PixelGrid "pixel-grid" "Toggle pixel grid";
         Stage "stage" "Toggle stage background";
         ToggleUi "toggle-ui" "Show or hide panels" "mod+backslash";

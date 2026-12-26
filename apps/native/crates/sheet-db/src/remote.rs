@@ -39,6 +39,29 @@ pub struct Picture {
     pub name: String,
 }
 
+/// Only edits need to distinguish a missing pattern (legacy browser) from an
+/// explicit switch to squares. Snapshots and SQLite always contain ordinary grids.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct GridEdit {
+    grid: Grid,
+    #[serde(skip)]
+    legacy: bool,
+}
+
+impl From<Grid> for GridEdit {
+    fn from(grid: Grid) -> Self { Self { grid, legacy: false } }
+}
+
+impl<'de> Deserialize<'de> for GridEdit {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        let row = serde_json::Value::deserialize(from)?;
+        let legacy = row.get("kind").is_none();
+        let grid = serde_json::from_value(row).map_err(serde::de::Error::custom)?;
+        Ok(Self { grid, legacy })
+    }
+}
+
 /// One change to a design. Ids are chosen where the edit is made, so both copies agree on them.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -49,7 +72,7 @@ pub enum Edit {
     AddAsset { asset: AssetInfo },
     DeleteAsset { id: String },
     Rename { name: String },
-    Grids { frame: String, grids: Vec<Grid> },
+    Grids { frame: String, grids: Vec<GridEdit> },
     /// Followed by each picture and then its thumbnail.
     Comment { id: String, message: String, anchor: Anchor, label: String, body: String, #[serde(default)] markup: Vec<Markup>, #[serde(default)] pictures: Vec<Picture>, #[serde(default)] assign: Option<String> },
     /// Followed by each picture and then its thumbnail.
@@ -344,7 +367,28 @@ impl Db {
             }
             Edit::Grids { frame, grids } => {
                 none()?;
-                self.set_frame_grids(design, frame, grids)
+                let mut rows: Vec<_> = grids.iter().map(|g| g.grid).collect();
+                if grids.iter().any(|g| g.legacy)
+                    && let Some(previous) = self.frame_grids(design)?.get(frame)
+                {
+                    // Legacy clients can edit the four square fields or remove a row.
+                    // Keep the remaining rows in order, accounting for removals.
+                    let mut old = previous.as_slice();
+                    let len = rows.len();
+                    for (i, row) in rows.iter_mut().enumerate() {
+                        if old.is_empty() { break; }
+                        let skip = old.len().saturating_sub(len - i);
+                        let offset = old[..=skip].iter().position(|g| {
+                            (g.spacing, g.rgb, g.opacity) == (row.spacing, row.rgb, row.opacity)
+                        }).unwrap_or(0);
+                        if grids[i].legacy {
+                            *row = Grid { spacing: row.spacing, rgb: row.rgb, opacity: row.opacity,
+                                visible: row.visible, ..old[offset] };
+                        }
+                        old = &old[offset + 1..];
+                    }
+                }
+                self.set_frame_grids(design, frame, &rows)
             }
             Edit::Comment { id, message, anchor, label, body, markup, pictures, assign } => {
                 if !valid_id(id) || !valid_id(message) || !pictures.iter().all(|p| valid_id(&p.id)) { return Err(missing()); }
@@ -588,6 +632,47 @@ fn import<'a>(asset: &'a AssetInfo, bytes: &'a [u8]) -> Result<ImportAsset<'a>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshots_and_outgoing_edits_round_trip_grid_patterns() {
+        use crate::frame_grids::{GridAlign, GridKind};
+        let mut db = Db::in_memory().expect("db");
+        let id = db.create("Design").expect("design").id;
+        db.record_edits();
+        let grid = Grid { kind: GridKind::Columns, count: 8, margin: 24, gutter: 16, align: GridAlign::Center, ..Grid::default() };
+        db.set_frame_grids(&id, "f", &[grid]).expect("write");
+        let out = db.take_edits(&id).pop().expect("edit");
+        let bytes = out.encode().expect("wire");
+        let decoded = Outgoing::decode(&bytes).expect("read");
+        assert_eq!(decoded, out);
+        let beside: Beside = serde_json::from_value(serde_json::json!({"grids": {"f": [grid]}})).expect("snapshot");
+        assert_eq!(beside.grids["f"], [grid]);
+        assert_eq!(serde_json::to_value(beside).expect("snapshot")["grids"]["f"][0]["kind"], "columns");
+        db.set_frame_grids(&id, "f", &[]).expect("clear");
+        db.apply_outgoing(&id, &decoded, "browser").expect("apply");
+        assert_eq!(db.frame_grids(&id).expect("read")["f"], [grid]);
+    }
+
+    #[test]
+    fn legacy_grid_edits_preserve_tracks_but_an_explicit_square_replaces_them() {
+        use crate::frame_grids::{GridAlign, GridKind};
+        let db = Db::in_memory().expect("db");
+        let id = db.create("Design").expect("design").id;
+        let tracks = Grid { kind: GridKind::Rows, count: 6, gutter: 12, margin: 4, align: GridAlign::End,
+            spacing: 40, rgb: 1, opacity: 20, visible: true };
+        db.set_frame_grids(&id, "f", &[Grid::default(), tracks]).expect("save");
+        let edit = |rows: &str| {
+            let edit: Edit = serde_json::from_str(&format!(r#"{{"kind":"grids","frame":"f","grids":{rows}}}"#)).expect("edit");
+            db.apply_edit(&id, &edit, &[], "browser").expect("apply");
+            db.frame_grids(&id).expect("read")["f"].clone()
+        };
+        let hidden = Grid { visible: false, ..tracks };
+        let rows = edit(r#"[{"spacing":16,"rgb":0,"opacity":30,"visible":true},{"spacing":40,"rgb":1,"opacity":20,"visible":false}]"#);
+        assert_eq!(rows[0].spacing, 16);
+        assert_eq!(rows[1], hidden);
+        assert_eq!(edit(r#"[{"spacing":40,"rgb":1,"opacity":20,"visible":false}]"#), [hidden]);
+        assert_eq!(edit(r#"[{"kind":"grid","spacing":40,"rgb":1,"opacity":20,"visible":false}]"#)[0].kind, GridKind::Grid);
+    }
 
     #[test]
     fn an_edit_with_more_files_than_it_uses_is_not_read() {
