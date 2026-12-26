@@ -29,6 +29,12 @@ Every layer in Sheet is a real web element styled with authored CSS — there is
 - **CSS and Taffy layout:** Full block, flexbox, and grid layout with `calc()`, per-side borders, border radii, shadows, linear/radial/conic gradients (including tiled `background-size`), opacity, clipping, transforms, blur, `@container` queries, and inline rich text with horizontally padded inline boxes (badges/chips). The **CSS** section in the inspector lists every rule styling the selection, including `:hover` styles and `@keyframes`.
 - **View aids:** Toggle **Rulers**, **Pixel Grid**, and **Toggle UI** from the View menu; these are view-only aids and never modify the document.
 
+### Phone mockups
+
+Choose an iPhone or Google Pixel preset. Select its frame and open **Design → Status bar** to edit the time, battery level, signal strength, Wi-Fi and icon colour. **Auto** uses the background under the clock and indicators. For photos, choose **Light** or **Dark**.
+
+Let the background reach the screen edges and keep controls inside the dashed safe area. The mockup stays out of artwork exports. See [both devices](./images/phone-mockups.png), the [Pixel controls on a light ticket](./images/phone-status-bar.png) and the [iPhone controls on a dark running dashboard](./images/phone-dark-status.png).
+
 ## Variables, icons, shaders, and assets
 
 - **Design variables and modes:** Author CSS custom properties and switchable variable modes (for example, Light/Dark themes) in the Variables panel or via MCP.

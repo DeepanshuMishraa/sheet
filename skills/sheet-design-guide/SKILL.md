@@ -58,9 +58,13 @@ Show progress on the canvas without burning turns on tiny fragments or ID lookup
    root (`<div data-name="…" style="width:1200px;height:800px">`) with shared
    `<style>` (`:root` theme variables + shared classes) in one `writeHtml` call
    with `preview:"final"`.
-2. For mobile (call `createFrame` with the requested `preset`, default
-   `iPhone 18 Pro`, and respect `device.safeArea`) or multi-section pages, call
-   `createFrame` first (omit `left`/`top` for free space), then build inside
+2. For mobile or multi-section pages, call `createFrame` first. Omit
+   `left`/`top` for free space. Pick the requested phone preset. Default to
+   `iPhone 18 Pro`, or `Google Pixel 11` for Android. The mockup already
+   includes an editable status bar and camera. Extend backgrounds to the edges,
+   inset text and controls by `device.safeArea` once, and check contrast in
+   the preview. [Adjust the existing bar](references/web-authoring.md#phone-mockups)
+   instead of drawing another one. Build inside
    `frameId` in **1–2 cohesive `writeHtml` calls** with `preview:"final"` on the
    last call. Give major containers `data-name` attributes — `writeHtml` returns
    `namedIds` and `stylesheetIds` so you never need extra `getTreeSummary` calls.

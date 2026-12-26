@@ -3,58 +3,14 @@
 
 use crate::{Document, ElementNode, NAME_ATTRIBUTE, Namespace, Node, NodeId, PAGE_ATTRIBUTE};
 
-/// Persisted editor presentation metadata. Markup exports omit this attribute.
-pub const DEVICE_ATTRIBUTE: &str = "data-sheet-device";
-pub const IPHONE_18_PRO: FramePreset = p("iPhone 18 Pro", 402.0, 874.0);
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DeviceFrame {
-    pub id: &'static str,
-    pub preset: FramePreset,
-    pub corner_radius: f32,
-    /// Space outside the logical screen for the body and hardware buttons.
-    pub outset: f64,
-    pub safe_top: f32,
-    pub safe_bottom: f32,
-}
-
-const IPHONE_18_PRO_DEVICE: DeviceFrame = DeviceFrame {
-    id: "iphone-18-pro",
-    preset: IPHONE_18_PRO,
-    corner_radius: 62.0,
-    outset: 21.0,
-    safe_top: 62.0,
-    safe_bottom: 34.0,
-};
-
-impl DeviceFrame {
-    pub fn by_id(id: &str) -> Option<Self> {
-        (id == IPHONE_18_PRO_DEVICE.id).then_some(IPHONE_18_PRO_DEVICE)
-    }
-
-    pub fn of(node: &Node) -> Option<Self> {
-        match node {
-            Node::Element(e) => e.attributes.get(DEVICE_ATTRIBUTE).and_then(|id| Self::by_id(id)),
-            _ => None,
-        }
-    }
-
-    pub fn scale(self, width: f64, height: f64) -> f64 {
-        (width / self.preset.width).min(height / self.preset.height)
-    }
-}
+mod phone;
+pub use phone::{DEVICE_ATTRIBUTE, DeviceFrame, Hardware, IPHONE_18_PRO, PIXEL_11, status};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FramePreset {
     pub name: &'static str,
     pub width: f64,
     pub height: f64,
-}
-
-impl FramePreset {
-    pub fn device(self) -> Option<DeviceFrame> {
-        (self == IPHONE_18_PRO).then_some(IPHONE_18_PRO_DEVICE)
-    }
 }
 
 pub struct FramePresetGroup {
@@ -68,13 +24,7 @@ const fn p(name: &'static str, width: f64, height: f64) -> FramePreset {
 }
 
 pub const FRAME_PRESET_GROUPS: &[FramePresetGroup] = &[
-    FramePresetGroup { id: "phone", label: "Phone", presets: &[
-        IPHONE_18_PRO, p("iPhone 18 Pro Max", 440.0, 956.0), p("iPhone Duo", 466.0, 678.0),
-        p("iPhone Duo unfolded", 890.0, 626.0), p("iPhone 17", 402.0, 874.0), p("iPhone Air", 420.0, 912.0),
-        p("iPhone 16", 393.0, 852.0), p("iPhone 16 Plus", 430.0, 932.0), p("iPhone 16e", 390.0, 844.0),
-        p("iPhone 13 mini", 375.0, 812.0), p("iPhone SE", 375.0, 667.0), p("Google Pixel 11", 412.0, 924.0),
-        p("Google Pixel 11 Pro", 410.0, 914.0), p("Google Pixel 11 Pro XL", 448.0, 997.0), p("Google Pixel 11 Pro Fold", 791.0, 820.0),
-    ] },
+    FramePresetGroup { id: "phone", label: "Phone", presets: &phone::PRESETS },
     FramePresetGroup { id: "tablet", label: "Tablet", presets: &[
         p("iPad mini 8.3″", 744.0, 1133.0), p("iPad Air 11″", 820.0, 1180.0), p("iPad Air 13″", 1024.0, 1366.0),
         p("iPad Pro 11″", 834.0, 1210.0), p("iPad Pro 13″", 1032.0, 1376.0), p("Google Pixel Tablet", 1280.0, 800.0),
@@ -109,6 +59,11 @@ pub const FIRST_FRAME_ORIGIN: (f64, f64) = (80.0, 80.0);
 
 pub fn find_preset(name: &str) -> Option<FramePreset> {
     let wanted = name.trim().to_lowercase();
+    match wanted.as_str() {
+        "android" | "pixel" => return Some(PIXEL_11),
+        "ios" | "iphone" => return Some(IPHONE_18_PRO),
+        _ => {}
+    }
     FRAME_PRESET_GROUPS.iter().flat_map(|g| g.presets.iter()).find(|p| p.name.to_lowercase() == wanted).copied()
 }
 

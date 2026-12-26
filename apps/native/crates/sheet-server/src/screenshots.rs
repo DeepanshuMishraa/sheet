@@ -174,7 +174,7 @@ impl Request {
         }).transpose()?;
         Ok(Self {
             view: View::from_args(args),
-            preview: PreviewOptions::new(scale, limit, region)?,
+            preview: PreviewOptions::new(scale, limit, region)?.with_devices(),
             revision,
         })
     }

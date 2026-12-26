@@ -3116,3 +3116,41 @@ fn moni73_removing_a_refused_attribute_is_allowed_and_deleting_legacy_content_un
     let undone = deleted.document.apply(&deleted.inverse).expect("undo of a legacy delete applies");
     assert!(undone.document.element("legacy").is_some());
 }
+
+#[test]
+fn phone_presets_have_stable_hardware_and_editable_chrome_only_on_the_frame() {
+    use crate::frames::{DeviceFrame, FRAME_PRESET_GROUPS, FrameSpec, IPHONE_18_PRO, PIXEL_11, frame_node_with_device, status};
+    for group in FRAME_PRESET_GROUPS {
+        for preset in group.presets {
+            assert_eq!(preset.device().is_some(), group.id == "phone", "{}", preset.name);
+            if let Some(device) = preset.device() {
+                assert_eq!(DeviceFrame::by_id(device.id), Some(device));
+                assert_eq!(device.android(), preset.name.starts_with("Google Pixel"));
+            }
+        }
+    }
+    for preset in [IPHONE_18_PRO, PIXEL_11] {
+        let device = preset.device().expect("phone");
+        let node = frame_node_with_device(FrameSpec {
+            parent: None, order: 1., name: "Home", width: preset.width, height: preset.height, left: 80., top: 80.,
+        }, Some(device));
+        let id = node.id().to_owned();
+        let doc = Document::empty("d", "Mobile", 0.).apply(&Transaction::new("Insert", vec![Operation::NodeInsert { node }])).unwrap().document;
+        let before = doc.element(&id).unwrap();
+        assert_eq!(device.status_bar(&before.attributes).time, if device.android() { "9:30" } else { "9:41" });
+        let attributes = [(status::TIME, "14:05"), (status::BATTERY, "28"), (status::TONE, "light"), (status::WIFI, "off"), (status::SIGNAL, "2")]
+            .map(|(key, value)| (key.to_owned(), Some(value.to_owned()))).into();
+        let patch = NodePatch::Element { tag: None, attributes, styles: Default::default() };
+        let edited = doc.apply(&Transaction::new("Edit", vec![Operation::NodePatch { id: id.clone(), patch }])).unwrap();
+        let saved = Document::parse(&edited.document.to_json()).unwrap();
+        assert_eq!(saved.nodes.len(), 1);
+        assert_eq!(saved.element(&id).unwrap().styles, before.styles);
+        assert_eq!(saved.to_html(), doc.to_html());
+        assert_eq!(saved.to_tailwind_page(), doc.to_tailwind_page());
+        for view in [&saved, &saved.for_guests()] {
+            assert_eq!(device.status_bar(&view.element(&id).unwrap().attributes),
+                status::Bar { time: "14:05", battery: 28, signal: 2, wifi: false, tone: "light" });
+        }
+        assert_eq!(saved.apply(&edited.inverse).unwrap().document, doc);
+    }
+}

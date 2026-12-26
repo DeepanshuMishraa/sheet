@@ -144,9 +144,10 @@ pub const INSTRUCTIONS: &str = r#"Use getSelection for the current editor or sel
 Design: one dominant idea, 2-3 restrained grounds plus one accent, aligned spacing, clear type hierarchy, >=4.5:1 body contrast, no decorative clutter. Size frames with no dead space or clipping.
 
 Build in few calls:
-- New design, or blank:true: skip discovery and go straight to writeHtml.
+- New design, or blank:true: skip discovery and start building.
 - Desktop screen: one writeHtml with a sized root (<div data-name="…" style="width:1200px;height:800px">), shared <style> classes and preview:"final".
-- Mobile or multi-section: createFrame (omit left/top; respect device.safeArea), then 1-2 writeHtml calls inside frameId, preview:"final" on the last.
+- Mobile or multi-section: createFrame (omit left/top), then 1-2 writeHtml calls inside frameId, preview:"final" on the last.
+- For phones use the requested preset. Default to "iPhone 18 Pro", or "Google Pixel 11" for Android. The mockup includes an editable status bar. Fill to the edges, inset controls by device.safeArea once and check contrast in the preview. Never draw a second bar or camera.
 - Keep markup lean: <sheet-icon name='search'/> for icons, <i class='bar' data-sheet-repeat='height:14 28 20'/> for repeated marks, CSS gradients, and simple inline <svg> (no <defs>, url(#...) or clip-path).
 - Match nearby icons. Use listIconLibraries for styles, searchIcons for names and previewIcons to compare ambiguous choices. Pick a familiar action, not decoration. Use insertIcon, styleIcon or a confirmed replaceIcon on the SVG root.
 - When asked for shadcn/ui or another UI kit: listUiKits, then insertUiKit with the kit's own JSX (<Card><Button variant="outline">Save</Button></Card>). addUiKit adds a kit from shadcn's directory.

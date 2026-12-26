@@ -92,6 +92,8 @@ layer name and preset suffix. Keep names distinct and suffixes free of path
 characters. The image in the Export tab is a **Canvas preview**. Inspect the
 actual SVG, PDF, or browser output for format-specific differences.
 
-Use `rootId: frameId` for a mobile screen without device chrome. At 3× the
+Phone screenshots from `getWebScreenshot` and `writeHtml` previews show the
+status bar and camera inside the screen so you can check spacing and contrast.
+Use `exportDesign` with `rootId: frameId` for clean artwork. At 3× the
 default 402 × 874 screen exports at 1206 × 2622 pixels. Paper shaders render
 a still in PNG/JPG/WebP, so author a fallback background when delivering HTML.

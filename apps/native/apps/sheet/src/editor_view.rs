@@ -2087,10 +2087,7 @@ fn canvas(t: &Theme, ed: &Editor, scale: f32, zoom_held: bool, zoom_out: bool, r
         };
         let wrap = |id: &str, rect, clips, content| {
             let content = ed.frame_grids.paint(ed, id, rect, content);
-            match doc.nodes.get(id).and_then(sheet_model::frames::DeviceFrame::of) {
-                Some(device) => sheet_render::device::wrap(device, rect, clips, content, (selected.as_deref() == Some(id)).then_some(t.selection)),
-                None => content,
-            }
+            paint.with_device(id, rect, clips, content, (selected.as_deref() == Some(id)).then_some(t.selection))
         };
         let mut world = el().key("canvas/world").size(layout.size.0, layout.size.1);
         let mut raster_budget = frame_cache::PIXEL_BUDGET;

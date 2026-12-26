@@ -29,6 +29,7 @@ use sheet_css::StyledTree;
 use sheet_db::{Db, DesignSummary, ImportAsset};
 use sheet_layout::Layout;
 use sheet_model::ops::NodePatch;
+use sheet_model::frames::{DeviceFrame, status};
 use sheet_model::clipboard::{Layers, layer_style_operation};
 use sheet_model::export_presets::{self, ExportPreset, PresetFormat};
 use sheet_model::{ApplyError, Document, Node, NodeId, Operation, PageId, Transaction};
@@ -2499,6 +2500,12 @@ impl Editor {
             let original = value(k, kind);
             PropField { name: k.to_owned(), edit: TextEdit::new(original.clone()), original }
         }).collect();
+        if let Some(device) = self.doc.nodes.get(&id).and_then(DeviceFrame::of) {
+            let bar = device.status_bar(&e.attributes);
+            for (name, original) in [(status::TIME, bar.time.to_owned()), (status::BATTERY, bar.battery.to_string()), (status::SIGNAL, bar.signal.to_string())] {
+                self.quick.push(PropField { name: name.into(), edit: TextEdit::new(original.clone()), original });
+            }
+        }
         self.fields = e.styles.iter().map(|(k, v)| PropField { name: k.to_string(), edit: TextEdit::new(v.clone()), original: v.clone() }).collect();
     }
 
@@ -3915,8 +3922,34 @@ impl Editor {
         self.patch_styles(db, &id, styles, "Edit style");
     }
 
+    pub fn edit_status_bar(&mut self, db: &Db, key: &str, value: &str) {
+        let Some(id) = self.selected.clone() else { return };
+        if self.doc.nodes.get(&id).and_then(DeviceFrame::of).is_none() { return; }
+        let value = if key == status::BATTERY { value.trim_end_matches('%').trim() } else { value };
+        if !status::valid(key, value) {
+            self.status = Some(match key {
+                status::TIME => tr!("Enter a time from 0:00 to 23:59."),
+                status::BATTERY => tr!("Enter a battery level from 0 to 100%."),
+                _ => tr!("Enter a signal strength from 0 to 4."),
+            }.into());
+            self.sync_fields();
+            return;
+        }
+        let attributes = BTreeMap::from([(key.to_owned(), Some(value.to_owned()))]);
+        let patch = NodePatch::Element { tag: None, attributes, styles: BTreeMap::new() };
+        self.transact(db, Transaction::new("Edit status bar", vec![Operation::NodePatch { id, patch }]));
+    }
+
     /// A structured inspector field: a bare number for a length gets `px`; empty removes it.
     pub fn commit_quick(&mut self, db: &Db, name: &str) {
+        if status::attribute(name) {
+            if let Some(field) = self.quick.iter().find(|f| f.name == name)
+                && field.original != field.edit.text.trim()
+            {
+                self.edit_status_bar(db, name, &field.edit.text.trim().to_owned());
+            }
+            return;
+        }
         let Some(&(_, kind)) = QUICK.iter().find(|(k, _)| *k == name) else { return };
         let text = |n: &str| self.quick.iter().find(|f| f.name == n).map(|f| f.edit.text.trim().to_owned()).unwrap_or_default();
         let value = text(name);

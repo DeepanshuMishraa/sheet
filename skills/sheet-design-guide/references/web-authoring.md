@@ -113,18 +113,45 @@ For a small single-element graphic or standalone card, you can also omit
 `parentId`, `replaceId` and root insets in `writeHtml` so Sheet places that
 sized root in free space on the page.
 
-For mobile, default to `preset: "iPhone 18 Pro"` and pass its returned
-`frameId` as `parentId` for its content. The preset creates a 402 × 874
-logical screen and accounts for editor hardware in automatic spacing.
-The screen supports inline-size container queries. Use the returned
-`device.safeArea` for interactive content and let backgrounds fill the screen.
-Don't redraw the editor's bezel or camera. Extra pages (`createPage`) are for
+Extra pages (`createPage`) are for
 separate canvases, not adjacent screens. Use `open: true` for an unbounded
 page, or size a bounded page to fit its frames. Each has its own layers;
 rules and tokens can still affect other pages.
 
 Name layers you will want to find again with `data-name` (`"Nav"`, `"Hero"`,
 `"Pricing card"`). Unnamed frames show as "Frame" and text shows its own copy.
+
+### Phone mockups
+
+Use `createFrame` with the requested phone preset. Default to `iPhone 18 Pro`
+(402 × 874) or `Google Pixel 11` (412 × 924) for Android. Pass `frameId` as
+`parentId` to `writeHtml` and keep the frame itself when replacing content.
+The screen supports inline-size container queries. Its body, camera and editable
+status bar draw automatically, even on a blank frame.
+
+Read `device.safeArea` from the response. Fill the entire screen with the app
+background. Apply the top inset once inside the header and the bottom inset
+once below the last control. For example, on the Pixel, 60 px above content
+plus 12 px of breathing room means 72 px of header padding. Keep the clock,
+connection icons and camera clear. Check both ends of the bar in the final
+preview, especially over a photo. Never add duplicate system UI.
+
+The default icon colour adapts to solid and linear-gradient headers. For a
+dark photograph you can specify light icons when creating the frame.
+
+```json
+{"designId":"D","preset":"Google Pixel 11","statusBar":{"tone":"light","time":"9:30","battery":86,"signal":4,"wifi":true}}
+```
+
+Designers can select the frame and edit **Design → Status bar**. Agents can
+use a [transaction](web-schema.md) to change a single frame attribute. Valid
+suffixes for `data-sheet-status-` are `time` (0:00–23:59), `battery` (0–100),
+`signal` (0–4), `wifi` (`on` or `off`) and `tone` (`auto`, `light` or `dark`).
+Use strings, or `null` to reset an override.
+
+```json
+{"type":"node.patch","id":"F","patch":{"kind":"element","attributes":{"data-sheet-status-tone":"light"}}}
+```
 
 ## Set up the system first
 

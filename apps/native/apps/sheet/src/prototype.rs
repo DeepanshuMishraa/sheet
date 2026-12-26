@@ -7,6 +7,7 @@ use std::time::Duration;
 use rune::{Drag, Key, KeyEvent, Phase, Tx};
 use sheet_css::cascade::{DynamicState, LiveInputs};
 use sheet_css::style::Overflow;
+use sheet_model::frames::{DeviceFrame, IPHONE_18_PRO};
 use sheet_model::controls::{Change, Controls};
 use sheet_model::interactions::{Action, Transition, Trigger, web_url};
 use sheet_model::{Document, Node, NodeId, PageId};
@@ -109,9 +110,9 @@ impl Device {
     }
 }
 
-/// The screen height a phone mockup gives a frame `width` wide, at the iPhone's aspect.
-fn phone_height(width: f32) -> f32 {
-    let phone = sheet_model::frames::IPHONE_18_PRO;
+/// Preserve the chosen hardware's aspect, even for an extended scrolling design.
+fn phone_height(doc: &Document, frame: &str, width: f32) -> f32 {
+    let phone = doc.nodes.get(frame).and_then(DeviceFrame::of).map_or(IPHONE_18_PRO, |d| d.preset);
     (width as f64 * phone.height / phone.width).round() as f32
 }
 
@@ -233,8 +234,8 @@ impl Prototype {
     /// The authored width of the playing frame when it is a phone screen, which Play shows
     /// in the phone mockup.
     fn phone_width(&self, ed: &Editor) -> Option<f32> {
-        let [_, _, w, h] = ed.layout.boxes[*ed.layout.by_node.get(&self.current)?].rect;
-        (Device::of(w, h) == Some(Device::Phone)).then_some(w)
+        let [_, _, w, _] = ed.layout.boxes[*ed.layout.by_node.get(&self.current)?].rect;
+        (ed.screen_device(&self.current) == Some(Device::Phone)).then_some(w)
     }
 
     fn runtime_doc(&self, ed: &Editor) -> Document {
@@ -242,10 +243,10 @@ impl Prototype {
         let mut live = doc.clone();
         // A phone screen plays inside the phone mockup, at the phone's shape, scrolling.
         if let Some(width) = self.phone_width(ed)
-            && let Some(device) = sheet_model::frames::IPHONE_18_PRO.device()
+            && let Some(device) = IPHONE_18_PRO.device()
             && let Some(Node::Element(root)) = live.nodes.get_mut(&self.current)
         {
-            let height = phone_height(width);
+            let height = phone_height(doc, &self.current, width);
             root.attributes
                 .entry(sheet_model::frames::DEVICE_ATTRIBUTE.into())
                 .or_insert_with(|| device.id.into());
@@ -313,7 +314,7 @@ impl Prototype {
 
     fn viewport(&self, ed: &Editor) -> (f32, f32) {
         if let Some(width) = self.phone_width(ed) {
-            return (width, phone_height(width));
+            return (width, phone_height(&ed.doc, &self.current, width));
         }
         (|| {
             let layout = &ed.layout;
@@ -825,9 +826,9 @@ impl Editor {
         }
         // Clear of the top bar (Exit and the device switcher) and, for a phone, of its bezel.
         let (top, bottom, side) = (68.0, 28.0, 32.0);
-        let bezel = if self.doc.nodes.get(&play.current).and_then(sheet_model::frames::DeviceFrame::of).is_some()
-            || play.phone_width(self).is_some()
-        {
+        let bezel = if let Some(device) = self.doc.nodes.get(&play.current).and_then(DeviceFrame::of) {
+            (device.outset * device.scale(w.into(), h.into())) as f32
+        } else if play.phone_width(self).is_some() {
             0.06 * w
         } else {
             0.0
@@ -1440,7 +1441,10 @@ impl App {
                 BrowserPlay::Html => "",
                 BrowserPlay::Compare => "/compare",
             });
-            if let Some(device) = ed.screen_device(frame) {
+            // The browser's generic Phone size would replace a Pixel's viewport with an iPhone's.
+            if ed.doc.nodes.get(frame).and_then(DeviceFrame::of).is_none()
+                && let Some(device) = ed.screen_device(frame)
+            {
                 url.push_str("?device=");
                 url.push_str(device.key());
             }

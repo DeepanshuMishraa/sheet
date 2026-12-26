@@ -3704,3 +3704,35 @@ fn the_app_takes_the_address_from_a_background_server_and_agents_keep_their_sess
     assert!(matches!(refused, Err(ureq::Error::Status(404, _))));
     assert!(crate::background::claim(&next.to_string(), path, Default::default()).is_err());
 }
+
+#[test]
+fn phone_frames_report_scaled_insets_and_validate_overrides_before_writing() {
+    let db = sheet_db::Db::in_memory().expect("database");
+    let design = db.create("Mobile").expect("design").id;
+    let agent = crate::Agent { session: String::new(), kind: crate::AgentKind::Other, name: "Agent".into() };
+    let ctx = crate::tools::Ctx { db: &db, addr: None, agent: &agent, presence: &Default::default(), screenshots: &Default::default(), pages: &Default::default() };
+    let call = |name, args: Value| ctx.call(name, &args).unwrap_or_else(|e| panic!("{name}: {}", e.0));
+    let presets = call("listFramePresets", json!({"group":"phone"}));
+    assert!(presets[0]["presets"].as_array().unwrap().iter().any(|p| p["name"] == "Google Pixel 11" && p["device"]["platform"] == "Android"));
+    let ios = call("createFrame", json!({"designId":design,"preset":"iPhone 18 Pro"}));
+    assert_eq!(ios["device"]["statusBar"], json!({"time":"9:41","battery":100,"signal":4,"wifi":true,"tone":"auto"}));
+    assert_eq!(ios["device"]["safeArea"]["top"], 62.);
+    let bar = json!({"time":"21:05","battery":61,"signal":2,"wifi":false,"tone":"light"});
+    let pixel = call("createFrame", json!({"designId":design,"preset":"Android","width":206,"height":462,"statusBar":bar}));
+    assert_eq!(pixel["device"]["statusBar"], bar);
+    assert_eq!(pixel["device"]["safeArea"], json!({"top":30.0,"bottom":12.0,"left":0,"right":0}));
+    assert_eq!(pixel["device"]["id"], "pixel-11");
+    let id = pixel["frameId"].as_str().unwrap();
+    let (doc, revision) = crate::tools::load(&db, &design).unwrap_or_else(|e| panic!("{}", e.0));
+    assert_eq!(revision, 2);
+    assert_eq!(doc.element(id).unwrap().attributes["data-sheet-status-time"], "21:05");
+    for bad in [json!({"time":"24:00"}), json!({"time":"9:60"}), json!({"battery":101}), json!({"signal":5}),
+        json!({"tone":"blue"}), json!({"wifi":"yes"}), json!({"visible":false}), json!(false)]
+    {
+        assert!(ctx.call("createFrame", &json!({"designId":design, "preset":"Google Pixel 11", "statusBar":bad})).is_err(), "{bad}");
+    }
+    assert!(ctx.call("createFrame", &json!({"designId":design, "preset":"Desktop", "statusBar":bar})).is_err());
+    let desktop = call("createFrame", json!({"designId":design,"preset":"Desktop"}));
+    assert_eq!(desktop["revision"], 3);
+    assert!(desktop.get("device").is_none());
+}
