@@ -102,16 +102,26 @@ impl Packs {
             saved.insert(draft.editing.unwrap_or(0), Rc::new(Pack { name: name.into(), entries }));
         }
         let text = serde_json::to_string(&saved.iter().map(Rc::as_ref).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
-        // Avoid overwriting changes another desktop window saved since we opened.
-        let current = match std::fs::read_to_string(path) {
-            Ok(text) => Some(digest(&text)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(tr!("Could not load component libraries: {{0}}", e)),
-        };
-        if current != self.stamp { return Err(tr!("Libraries changed in another window. Reopen Sheet and try again.").into()) }
-        sheet_setup::write_atomic(path, &text).map_err(|e| tr!("Could not save component libraries: {{0}}", e))?;
-        Ok((saved, digest(&text)))
+        let stamp = replace(path, self.stamp.as_deref(), &text)?;
+        Ok((saved, stamp))
     }
+}
+
+/// Replaces the library file if it still is the one `stamp` names (none for no file), and
+/// returns the new stamp. Every window saves through here: the lock covers the check and the
+/// write, so of two windows saving at once the second is told instead of undoing the first.
+fn replace(path: &Path, stamp: Option<&str>, text: &str) -> Result<String, String> {
+    let failed = |e: std::io::Error| tr!("Could not save component libraries: {{0}}", e);
+    let lock = std::fs::File::options().create(true).truncate(false).write(true).open(path.with_extension("lock")).map_err(failed)?;
+    lock.lock().map_err(failed)?;
+    let current = match std::fs::read_to_string(path) {
+        Ok(text) => Some(digest(&text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(tr!("Could not load component libraries: {{0}}", e)),
+    };
+    if current.as_deref() != stamp { return Err(tr!("Libraries changed in another window. Reopen Sheet and try again.").into()) }
+    sheet_setup::write_atomic(path, text).map_err(failed)?;
+    Ok(digest(text))
 }
 
 pub(super) fn start(s: &mut App, editing: Option<usize>) {
@@ -360,4 +370,33 @@ fn place(s: &mut App, entry: &Entry, at: Option<[f32; 2]>) {
         Ok((id, ops)) => ed.place_component(db, &id, at, ops),
         Err(error) => ed.status = Some(error),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn of_windows_saving_at_once_one_wins_and_the_rest_are_told() {
+        let dir = tempfile::tempdir().expect("sandbox");
+        let path = dir.path().join("sheet.db.packs.json");
+        let mut stamp = None;
+        for round in 0..20 {
+            let start = std::sync::Barrier::new(8);
+            let saved: Vec<_> = std::thread::scope(|scope| {
+                let windows: Vec<_> = (0..8).map(|window| {
+                    let (path, stamp, start) = (&path, &stamp, &start);
+                    scope.spawn(move || {
+                        let text = format!("{round}/{window}");
+                        start.wait();
+                        replace(path, Option::as_deref(stamp), &text).map(|stamp| (text, stamp)).ok()
+                    })
+                }).collect();
+                windows.into_iter().filter_map(|w| w.join().expect("window")).collect()
+            });
+            let [(text, new)] = saved.as_slice() else { panic!("{} saves succeeded in round {round}", saved.len()) };
+            assert_eq!(&std::fs::read_to_string(&path).expect("file"), text);
+            stamp = Some(new.clone());
+        }
+    }
 }

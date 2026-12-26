@@ -501,3 +501,38 @@ fn right_click_adds_only_the_chosen_component_to_a_library() {
     assert_eq!(saved[0]["entries"][0]["name"], "Component 1");
     assert_eq!(saved[0]["entries"][1]["name"], "Component 2");
 }
+
+#[test]
+fn a_packed_component_looks_the_same_in_a_design_with_its_class_names() {
+    use sheet_model::{Transaction, component_pack::Snapshot};
+    let look = |doc: &Document, id: &str| {
+        let (styled, _) = sheet_render::lay_out(doc, &None, &sheet_render::Images::default());
+        let mut style = (*styled.nodes[styled.by_id[id]].style).clone();
+        // Where it was put is not how it looks.
+        (style.position, style.inset) = Default::default();
+        style
+    };
+    let kit = sheet_kits::shadcn();
+    let source = sheet_kits::stage(kit, &kit.standard(kit.item("button").expect("button")), false).expect("source");
+    let button = source.instances.values().next().expect("linked button");
+    let snapshot = Snapshot::capture(&source, &button.component_id).expect("snapshot");
+
+    let empty = Document::empty("other", "Other", 0.0);
+    let class = source.element(&button.root_id).expect("button").attributes["class"].clone();
+    let mine = empty.import_html(&format!("<div class='{class}'>Mine</div>"), sheet_model::html::Target::Append { parent: None }).expect("mine");
+    let root = mine.roots[0].clone();
+    let before = empty.apply_owned(&Transaction::new("Mine", mine.operations)).expect("mine").document;
+    let (component_id, mut operations) = snapshot.plan(&before).expect("plan");
+    operations.push(sheet_model::Operation::InstanceCreate {
+        id: Some("use".into()), root_id: Some("placed".into()), component_id, parent_id: None, order: 9.0, props: button.props.clone(), slots: Default::default(),
+    });
+    operations.push(sheet_model::Operation::InstanceSetOverride {
+        instance_id: "use".into(), id: "placed".into(),
+        value: sheet_model::Override::CustomProperties { properties: [("position".into(), Some("absolute".to_owned()))].into() },
+    });
+    let after = before.clone().apply_owned(&Transaction::new("Place", operations)).expect("place").document;
+
+    assert_eq!(look(&after, &root), look(&before, &root), "the design's own layer is left alone");
+    assert_eq!(look(&after, "placed"), look(&source, &button.root_id));
+    assert_ne!(look(&after, "placed").padding, Default::default(), "the kit's rules apply");
+}

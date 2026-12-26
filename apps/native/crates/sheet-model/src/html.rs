@@ -23,7 +23,7 @@ pub const IMPORT_STYLESHEET: &str = "Imported CSS";
 /// node stores it.
 const NODE_ATTRIBUTE: &str = "data-sheet-node";
 /// How the attribute that marks a local import's roots starts; its rules match under it.
-const SCOPE_MARKER: &str = "data-scope_";
+pub(crate) const SCOPE_MARKER: &str = "data-scope_";
 const GAP: f64 = 80.0;
 
 /// Where imported markup goes.
@@ -507,6 +507,38 @@ fn bind_root(selector: &str, marker: &str) -> (String, bool) {
         out.push(c);
     }
     (out, top)
+}
+
+/// `selector`, matching only layers marked `marker` and what is inside them. The specificity
+/// stays the same.
+pub(crate) fn scope_selector(selector: &str, marker: &str) -> String {
+    split_top(selector, ',').into_iter().map(|part| {
+        let part = part.trim();
+        if matches!(part, "html" | "body") {
+            return format!(":where([{marker}])");
+        }
+        let (bound, _) = bind_root(part, marker);
+        if bound == format!("[{marker}]") || bound == format!(":where([{marker}])") {
+            return bound;
+        }
+        // Nothing may follow a pseudo-element, so the scope goes before it.
+        let end = pseudo_element(&bound);
+        format!("{}:where([{marker}], [{marker}] *){}", &bound[..end], &bound[end..])
+    }).collect::<Vec<_>>().join(", ")
+}
+
+/// Where `selector`'s pseudo-element starts, or its end.
+fn pseudo_element(selector: &str) -> usize {
+    let parts = split_top(selector, ':');
+    let mut at = parts[0].len();
+    for part in &parts[1..] {
+        // `part` follows a colon; an empty one is the first colon of `::`.
+        if part.is_empty() || ["before", "after", "first-line", "first-letter"].iter().any(|n| part.eq_ignore_ascii_case(n)) {
+            return at;
+        }
+        at += 1 + part.len();
+    }
+    selector.len()
 }
 
 fn block_end(s: &str, open: usize) -> usize {
@@ -1316,21 +1348,7 @@ impl Document {
                 if conditions.iter().any(|c| matches!(c, Condition::Keyframes { .. })) {
                     return Err("Keyframes are document-wide. Remove them or explicitly choose global CSS.".into());
                 }
-                let parts = split_top(selector, ',').into_iter().map(|part| {
-                    let part = part.trim();
-                    match part {
-                        "html" | "body" => format!(":where([{marker}])"),
-                        _ => {
-                            let (bound, _) = bind_root(part, &marker);
-                            if bound == format!("[{marker}]") || bound == format!(":where([{marker}])") {
-                                bound
-                            } else {
-                                format!("{bound}:where([{marker}], [{marker}] *)")
-                            }
-                        }
-                    }
-                }).collect::<Vec<_>>();
-                *selector = parts.join(", ");
+                *selector = scope_selector(selector, &marker);
             }
             Some(marker)
         } else { None };

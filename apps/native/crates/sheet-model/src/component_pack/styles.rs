@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use sheet_jsx::{Expr, Value};
 
 use super::Definition;
-use crate::{Document, Namespace, Node, Override, StyleSheet, html, variables};
+use crate::{Condition, Document, Instance, Namespace, Node, Override, PropKind, PropValue, StyleSheet, html, variables};
 
 pub(super) fn capture(doc: &Document, key: &str, definitions: &mut [Definition]) -> Vec<StyleSheet> {
     let markers: BTreeSet<_> = definitions.iter().flat_map(|def| &def.template).flat_map(html::scope_markers).map(str::to_owned).collect();
@@ -38,13 +38,14 @@ pub(super) fn capture(doc: &Document, key: &str, definitions: &mut [Definition])
         sheets.push((sheet, copy));
     }
     let mut collect = |value: &str| references(value, |name| { needed.insert(name.to_owned()); });
+    let inputs = css_inputs(definitions);
     for def in &mut *definitions {
         if let Some(sheet) = &def.stylesheet {
             for value in sheet.rules.values().flat_map(|r| r.declarations.values()) {
                 collect(value);
             }
         }
-        visit_values(def, &mut |value| collect(value));
+        visit_values(def, &inputs, &mut |value| collect(value));
     }
     let mut queue: VecDeque<_> = needed.iter().cloned().collect();
     while let Some(name) = queue.pop_front() {
@@ -73,8 +74,8 @@ pub(super) fn capture(doc: &Document, key: &str, definitions: &mut [Definition])
             rest.push(copy);
         }
     }
-    for def in definitions {
-        visit_values(def, &mut |value| rewrite(value, &names));
+    for def in &mut *definitions {
+        visit_values(def, &inputs, &mut |value| rewrite(value, &names));
         if let Some(sheet) = &mut def.stylesheet {
             rewrite_sheet(sheet, &names, &markers);
         }
@@ -100,12 +101,96 @@ pub(super) fn capture(doc: &Document, key: &str, definitions: &mut [Definition])
             }
         }
     }
+    scope_owned(definitions, key, &markers);
     rest
 }
 
-fn visit_values(def: &mut Definition, visit: &mut impl FnMut(&mut String)) {
+/// Keeps the components' own rules to the pack, so `.panel` in one never styles a `.panel` in
+/// the design it lands in. Every component gets the marker, so each also keeps its look when
+/// it is placed without the others. Rules a marker already holds stay as they are.
+fn scope_owned(definitions: &mut [Definition], key: &str, markers: &[(String, String)]) {
+    if definitions.iter().all(|def| def.stylesheet.is_none()) { return }
+    let marker = format!("{}{key}", html::SCOPE_MARKER);
+    let held = markers.iter().map(|(_, new)| new.as_str()).collect::<HashSet<_>>();
+    for def in definitions {
+        for rule in def.stylesheet.iter_mut().flat_map(|s| s.rules.values_mut()) {
+            if rule.conditions.iter().any(|c| matches!(c, Condition::Keyframes { .. })) || html::needs_marker(&rule.selector, &held) {
+                continue;
+            }
+            rule.selector = if variables::mode_of(&rule.selector).is_some() {
+                // A mode is set above the component, or on it.
+                format!("{0} :where([{marker}]), {0}:where([{marker}])", rule.selector.trim())
+            } else {
+                html::scope_selector(&rule.selector, &marker)
+            };
+        }
+        // A nested instance's root mirrors its own component's template root.
+        let roots: HashSet<_> = def.component.template_root_ids.iter().chain(def.instances.iter().map(|i| &i.root_id)).cloned().collect();
+        for node in &mut def.template {
+            if let Node::Element(e) = node && roots.contains(&e.id) {
+                e.attributes.insert(marker.as_str().into(), String::new());
+            }
+        }
+    }
+}
+
+/// The props of each component whose values end up in CSS, directly or through a nested
+/// component. Only their values are CSS: another prop's `var(--x)` is text.
+fn css_inputs(definitions: &[Definition]) -> HashMap<String, BTreeSet<String>> {
+    let mut inputs = HashMap::<String, BTreeSet<String>>::new();
+    // Dependencies come first, so a nested component's props are known by now.
+    for def in definitions {
+        let mut names = BTreeSet::new();
+        for (id, part) in def.component.program.iter().flat_map(|p| &p.parts) {
+            let svg = def.template.iter().any(|n| n.as_element().is_some_and(|e| e.id == *id && e.namespace == Namespace::Svg));
+            part.styles.values().for_each(|expr| props_in_expr(expr, &mut names));
+            part.attrs.iter().filter(|(name, _)| svg && paint(name)).for_each(|(_, expr)| props_in_expr(expr, &mut names));
+            if let Some(nested) = nested_inputs(&def.instances, id, &inputs) {
+                part.forward.iter().filter(|(name, _)| nested.contains(*name)).for_each(|(_, expr)| props_in_expr(expr, &mut names));
+            }
+        }
+        inputs.insert(def.component.id.clone(), names);
+    }
+    inputs
+}
+
+fn nested_inputs<'a>(instances: &[Instance], root: &str, inputs: &'a HashMap<String, BTreeSet<String>>) -> Option<&'a BTreeSet<String>> {
+    inputs.get(&instances.iter().find(|i| i.root_id == root)?.component_id)
+}
+
+fn props_in_expr(expr: &Expr, names: &mut BTreeSet<String>) {
+    match expr {
+        Expr::Prop(name) => { names.insert(name.clone()); }
+        Expr::Coalesce(a, b) | Expr::If(_, a, b) => {
+            props_in_expr(a, names);
+            props_in_expr(b, names);
+        }
+        Expr::Concat(parts) => parts.iter().for_each(|part| props_in_expr(part, names)),
+        _ => {}
+    }
+}
+
+fn paint(name: &str) -> bool {
+    variables::SVG_PAINT_ATTRIBUTES.contains(&name)
+}
+
+fn visit_values(def: &mut Definition, inputs: &HashMap<String, BTreeSet<String>>, visit: &mut impl FnMut(&mut String)) {
+    let own = inputs.get(&def.component.id);
+    let is_css = |name: &str| own.is_some_and(|names| names.contains(name));
+    for prop in def.component.props.iter_mut().filter(|p| is_css(&p.name)) {
+        match &mut prop.kind {
+            PropKind::String { default } => visit(default),
+            PropKind::Variant { options, default } => options.iter_mut().chain([default]).for_each(&mut *visit),
+            _ => {}
+        }
+    }
+    for instance in &mut def.instances {
+        let Some(names) = inputs.get(&instance.component_id) else { continue };
+        for (_, value) in instance.props.iter_mut().filter(|(name, _)| names.contains(*name)) {
+            if let PropValue::Text(text) = value { visit(text) }
+        }
+    }
     let svg: HashSet<_> = def.template.iter().filter_map(|node| node.as_element().filter(|e| e.namespace == Namespace::Svg).map(|e| e.id.clone())).collect();
-    let paint = |name: &str| variables::SVG_PAINT_ATTRIBUTES.contains(&name);
     for node in &mut def.template {
         if let Node::Element(e) = node {
             e.styles.values_mut().for_each(&mut *visit);
@@ -134,6 +219,15 @@ fn visit_values(def: &mut Definition, visit: &mut impl FnMut(&mut String)) {
             for expr in part.styles.values_mut() {
                 values_in_expr(expr, visit);
             }
+            if let Some(nested) = nested_inputs(&def.instances, id, inputs) {
+                for (_, expr) in part.forward.iter_mut().filter(|(name, _)| nested.contains(*name)) {
+                    values_in_expr(expr, visit);
+                }
+            }
+            // A test such as `color === 'var(--brand)'` has to follow the prop's new value.
+            for expr in part.text.iter_mut().chain(&mut part.show).chain(part.attrs.values_mut()).chain(part.styles.values_mut()).chain(part.forward.values_mut()) {
+                tests_in_expr(expr, &is_css, visit);
+            }
         }
     }
 }
@@ -146,6 +240,27 @@ fn values_in_expr(expr: &mut Expr, visit: &mut impl FnMut(&mut String)) {
             values_in_expr(b, visit);
         }
         Expr::Concat(parts) => parts.iter_mut().for_each(|part| values_in_expr(part, visit)),
+        _ => {}
+    }
+}
+
+/// The text a CSS prop is compared with.
+fn tests_in_expr(expr: &mut Expr, is_css: &impl Fn(&str) -> bool, visit: &mut impl FnMut(&mut String)) {
+    match expr {
+        Expr::Equal(a, b) => match (&mut **a, &mut **b) {
+            (Expr::Prop(name), Expr::Literal(Value::Text(text))) | (Expr::Literal(Value::Text(text)), Expr::Prop(name)) if is_css(name) => visit(text),
+            (a, b) => {
+                tests_in_expr(a, is_css, visit);
+                tests_in_expr(b, is_css, visit);
+            }
+        },
+        Expr::Not(a) => tests_in_expr(a, is_css, visit),
+        Expr::Coalesce(a, b) => {
+            tests_in_expr(a, is_css, visit);
+            tests_in_expr(b, is_css, visit);
+        }
+        Expr::If(test, a, b) => [test, a, b].into_iter().for_each(|e| tests_in_expr(e, is_css, visit)),
+        Expr::Concat(parts) => parts.iter_mut().for_each(|part| tests_in_expr(part, is_css, visit)),
         _ => {}
     }
 }
