@@ -339,6 +339,9 @@ test('desktop closed: scoped snapshots, binary edits, ordered replay and clean r
   expect(state.guests).toBeUndefined()
   expect(state.git).toBeUndefined()
   expect(state.cloudEdits).toEqual([first.toString('base64'), second.toString('base64')])
+  const preview = await app.get(path + '/live', { 'X-Sheet-Stream': 'once' })
+  expect(preview.headers.get('X-Sheet-Sync')).toBe('cloud')
+  expect(await preview.text()).toBe(data(state))
   const down = await app.connect()
   try {
     await Bun.sleep(100)

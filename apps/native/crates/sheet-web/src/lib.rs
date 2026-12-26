@@ -13,6 +13,8 @@ use web_sys::{AbortController, Response};
 
 /// The desktop writes at least every four seconds.
 const SILENCE_MS: i32 = 12_000;
+/// Allow the relay's four-second cloud fallback before retrying a silent connection.
+pub const CONNECT_MS: i32 = 6_000;
 const MAX_SIDE: f64 = 2048.0;
 /// The largest picture kept between visits.
 const MAX_KEPT: f64 = 8.0 * 1024.0 * 1024.0;
@@ -29,6 +31,7 @@ pub struct Access {
     pub token: Arc<str>,
     /// Names this browser among the pages that have a design open.
     pub guest: Arc<str>,
+    tab: Arc<str>,
 }
 
 pub enum Trouble {
@@ -78,7 +81,8 @@ pub fn access() -> Option<Access> {
             key
         }
     };
-    Some(Access { token: token.into(), guest: guest.into() })
+    let tab = page("tab", &JsValue::UNDEFINED).and_then(|v| v.as_string()).unwrap_or_default();
+    Some(Access { token: token.into(), guest: guest.into(), tab: tab.into() })
 }
 
 /// Goes back to the page's code screen.
@@ -140,6 +144,14 @@ pub fn ready() { page("ready", &JsValue::UNDEFINED); }
 
 /// Covers the app with why it can't go on.
 pub fn fail(reason: &str) { page("fail", &reason.into()); }
+
+/// The next retry, brought forward when the page or network returns.
+pub async fn retry(ms: i32) {
+    let delay = page("retry", &ms.into()).and_then(|v| v.dyn_into::<Promise>().ok()).unwrap_or_else(|| pause(ms));
+    let _ = JsFuture::from(delay).await;
+}
+
+pub fn retry_now() { page("retryNow", &JsValue::UNDEFINED); }
 
 pub fn pause(ms: i32) -> Promise {
     Promise::new(&mut |done, _| { let _ = window().set_timeout_with_callback_and_timeout_and_arguments_0(&done, ms); })
@@ -256,7 +268,12 @@ pub async fn post(access: &Access, url: &str, body: &[u8], limit: i32) -> Result
 
 /// Follows `url` until its stream ends, and says why it did.
 pub async fn listen<T: DeserializeOwned>(access: &Access, url: &str, show: impl FnMut(Vec<T>, StreamInfo) -> bool) -> Trouble {
-    stream(&[("Authorization", &bearer(access)), ("X-Sheet-Guest", &access.guest)], url, show).await
+    stream(&[("Authorization", &bearer(access)), ("X-Sheet-Guest", &access.guest), ("X-Sheet-Stream", &access.tab)], url, show).await
+}
+
+/// Home only needs the first state and must never replace a tab's live subscription.
+pub async fn preview<T: DeserializeOwned>(access: &Access, url: &str, show: impl FnMut(Vec<T>, StreamInfo) -> bool) {
+    stream(&[("Authorization", &bearer(access)), ("X-Sheet-Guest", &access.guest), ("X-Sheet-Stream", "once")], url, show).await;
 }
 
 pub async fn listen_public<T: DeserializeOwned>(url: &str, mut show: impl FnMut(Vec<T>) -> bool) -> Trouble {
@@ -272,8 +289,8 @@ async fn stream<T: DeserializeOwned>(headers: &[(&str, &str)], url: &str, mut sh
         },
     };
     let response = match asked {
-        Some(response) => timed(async { JsFuture::from(response).await?.dyn_into() }, &stop).await,
-        None => timed(fetch(url, headers, Some(&stop.signal())), &stop).await,
+        Some(response) => within(CONNECT_MS, async { JsFuture::from(response).await?.dyn_into() }, &stop).await,
+        None => within(CONNECT_MS, fetch(url, headers, Some(&stop.signal())), &stop).await,
     };
     let trouble = match response {
         Ok(response) => read(response, &mut show, &stop).await.err().unwrap_or(Trouble::Lost),

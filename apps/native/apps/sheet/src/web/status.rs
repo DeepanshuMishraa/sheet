@@ -17,7 +17,20 @@ fn pill(t: &Theme, color: rune::Color, text: &'static str, help: String) -> El {
         .child(label(text, ty::SM, t.muted_fg))
 }
 
-const AWAY: &str = "Sheet on your computer isn’t answering. Keep this page open: your edits are sent once it is back.";
+fn offline(t: &Theme, pending: bool) -> El {
+    let help = if pending { tr!("Keep this page open until your edits sync. Click to retry now.") }
+        else { tr!("Open Sheet on your computer. Click to retry now.") };
+    pill(t, t.destructive, tr!("Offline"), help.into())
+        .role("button").focusable(true).hover(t.hover).on_press(|_: &mut App| sheet_web::retry_now())
+}
+
+/// A missing list isn't an empty library. Keep the rest of the home screen usable.
+pub fn unavailable(t: &Theme, s: &App) -> Option<El> {
+    let page = s.page.as_ref()?;
+    (!page.listed && page.line == Line::Offline).then(|| col().w_full().gap(12.).items_center()
+        .child(label(tr!("Open Sheet on your computer to load your designs."), ty::MEDIUM, t.muted_fg).wrap())
+        .child(ghost(t, "remote/retry", tr!("Try again")).on_press(|_: &mut App| sheet_web::retry_now())))
+}
 
 fn cloud_help() -> &'static str { tr!("Sheet on your computer is offline. Cloud edits sync when it reconnects.") }
 
@@ -38,9 +51,10 @@ pub fn button(t: &Theme, s: &App, ed: &Editor) -> El {
         (Line::Live, n) if remote.cloud => (t.success, if n == 0 { tr!("Saved to cloud") } else { tr!("Saving…") }, cloud_help().into()),
         (Line::Live, n) => (t.success, if n == 0 { tr!("Saved") } else { tr!("Saving…") }, if others.is_empty() { tr!("Edits save to Sheet on your computer.").into() }
             else { format!("Edits save to Sheet on your computer. Also open in {}.", others.join(", ")) }),
-        (Line::Opening, 0) => (t.muted_fg, tr!("Connecting to Sheet…"), String::new()),
+        (Line::Opening, 0) if !session.creating => (t.muted_fg, tr!("Connecting to Sheet…"), String::new()),
         (Line::Opening, _) => (t.muted_fg, tr!("Saving…"), tr!("Edits save to Sheet on your computer.").into()),
-        (Line::Reconnecting, _) => (t.destructive, tr!("Offline"), AWAY.into()),
+        (Line::Reconnecting, _) => (t.muted_fg, tr!("Reconnecting…"), String::new()),
+        (Line::Offline, n) => return offline(t, n > 0 || session.creating),
     };
     pill(t, color, text, help)
         .children((!others.is_empty()).then(|| row().items_center().gap(3.)
@@ -51,9 +65,7 @@ pub fn button(t: &Theme, s: &App, ed: &Editor) -> El {
 pub fn connection(t: &Theme, s: &App) -> Option<El> {
     let page = s.page.as_ref()?;
     if page.cloud && page.line == Line::Live { return Some(pill(t, t.success, tr!("Cloud"), cloud_help().into())); }
-    if page.line != Line::Reconnecting { return None; }
-    let help = if page.unsaved() > 0 { AWAY } else { "Sheet on your computer isn’t answering. Check that it is open; this page reconnects by itself." };
-    Some(pill(t, t.destructive, tr!("Offline"), help.into()))
+    (page.line == Line::Offline).then(|| offline(t, page.unsaved() > 0))
 }
 
 /// Asks before the browser is logged out.
@@ -88,11 +100,11 @@ pub fn cover(t: &Theme, s: &App, page: &Page) -> Option<El> {
     }
     let Some((id, session)) = page.opening.as_ref().and_then(|id| Some((id, page.sessions.get(id)?))) else {
         // The list is on its way for the first time. Without the desktop, the home screen says so.
-        return (!page.listed && page.line != Line::Reconnecting).then(|| shell().fill(t.background).child(waiting(t, tr!("Opening your designs…"))));
+        return (!page.listed && page.line != Line::Offline).then(|| shell().fill(t.background).child(waiting(t, tr!("Opening your designs…"))));
     };
     // A design that is here in a moment opens with nothing in between.
     if !page.slow && page.listed { return None; }
-    let away = session.remote.line == Line::Reconnecting;
+    let away = session.remote.line == Line::Offline;
     let notice = if !away { "" }
         else if page.cloud { tr!("This design isn’t available in the cloud yet. Open Sheet on your computer to sync it.") }
         else { tr!("Sheet on your computer isn’t answering. This page keeps trying.") };
@@ -103,9 +115,11 @@ pub fn cover(t: &Theme, s: &App, page: &Page) -> Option<El> {
         .children(picture.map(|pixels| el().w(288.).h(162.).radius(12.).continuous_corners().clip_rounded(12.)
             .fill(t.canvas).border(1., t.edge).child(el().w_full().h_full().pixels(pixels))))
         .children(name.map(|name| label(name, ty::TITLE, t.ink).truncate().max_w(320.)))
-        .child(waiting(t, tr!("Opening the design…")))
-        .children((!notice.is_empty()).then(|| label(notice, ty::SM, t.muted_fg).wrap().align(rune::Align::Center)))
-        .child(ghost(t, "remote/cancel", tr!("Cancel")).on_press(|s: &mut App| if let Some(page) = &mut s.page { page.opening = None; }));
+        .child(if away { label(notice, ty::SM, t.muted_fg).wrap().align(rune::Align::Center) }
+            else { waiting(t, tr!("Opening the design…")) })
+        .child(row().gap(8.)
+            .child(ghost(t, "remote/cancel", tr!("Cancel")).on_press(|s: &mut App| if let Some(page) = &mut s.page { page.opening = None; }))
+            .children(away.then(|| primary(t, "remote/retry", tr!("Try again")).on_press(|_: &mut App| sheet_web::retry_now()))));
     Some(shell().fill(t.background).child(card))
 }
 

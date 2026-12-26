@@ -177,8 +177,11 @@ const kept = {
 
 /** Requests the editor is sure to make, sent while it is still starting. */
 const early = new Map()
+// The guest is shared across tabs. A reconnect should replace only this page's stream.
+const tab = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('')
 function ask(path, token) {
   const headers = headersFor(token)
+  if (path.endsWith('/live')) headers['X-Sheet-Stream'] = tab
   const guest = localStorage.getItem('sheet-guest')
   if (guest) headers['X-Sheet-Guest'] = guest
   else if (path !== '/library') return
@@ -523,7 +526,7 @@ function askForCode() {
       if (button.disabled) return
       button.disabled = true
       try {
-        const response = await fetch('/pair', { method: 'POST', body: JSON.stringify({ code: form.code.value, name: browserName() }) })
+        const response = await fetch('/pair', { method: 'POST', signal: AbortSignal.timeout(12000), body: JSON.stringify({ code: form.code.value, name: browserName() }) })
         if (response.ok) {
           const { token, expiresAt: deadline = Date.now() + WEEK } = await response.json()
           const expiresAt = Math.min(deadline, Date.now() + WEEK)
@@ -582,6 +585,14 @@ async function enter() {
   await askForCode()
 }
 
+// Don't make a page that just came back online wait out its retry timer.
+const retries = new Set()
+function retryNow() {
+  for (const resume of retries) resume()
+}
+window.addEventListener('online', retryNow)
+document.addEventListener('visibilitychange', () => { if (!document.hidden) retryNow() })
+
 /** The editor calls these: `ready` once it draws, `fail` if the graphics card stops. */
 window.sheetPage = {
   ready: () => {
@@ -590,6 +601,17 @@ window.sheetPage = {
     home.end()
   },
   logOut,
+  tab: () => tab,
+  retryNow,
+  retry: ms => new Promise(resolve => {
+    const resume = () => {
+      clearTimeout(timer)
+      retries.delete(resume)
+      resolve()
+    }
+    const timer = setTimeout(resume, ms)
+    retries.add(resume)
+  }),
   fail,
   read: key => kept.read(key),
   write: (key, bytes) => { kept.write(key, bytes) },

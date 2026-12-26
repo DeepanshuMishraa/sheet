@@ -49,7 +49,14 @@ struct Visitor {
     key: String,
     guest: Guest,
     seen: Instant,
-    streams: usize,
+    streams: Vec<Arc<Subscription>>,
+}
+
+/// A tab may reconnect before the old HTTP writer notices the disconnect.
+#[derive(Default)]
+struct Subscription {
+    tab: Option<String>,
+    replaced: AtomicBool,
 }
 
 #[derive(Default)]
@@ -57,7 +64,7 @@ struct Room(Vec<Visitor>);
 
 impl Room {
     fn prune(&mut self, now: Instant) {
-        self.0.retain(|v| v.streams != 0 || now.saturating_duration_since(v.seen) < GUEST_TTL);
+        self.0.retain(|v| !v.streams.is_empty() || now.saturating_duration_since(v.seen) < GUEST_TTL);
     }
 
     fn active(&mut self, now: Instant) -> Vec<Guest> {
@@ -74,23 +81,32 @@ impl Room {
         if self.0.len() >= 64 { return None; }
         let color = (0..8).min_by_key(|&c| self.0.iter().filter(|v| v.guest.color == c).count())?;
         let guest = Guest { name: name.into(), color };
-        self.0.push(Visitor { key: key.into(), guest: guest.clone(), seen: now, streams: 0 });
+        self.0.push(Visitor { key: key.into(), guest: guest.clone(), seen: now, streams: Vec::new() });
         Some(guest)
     }
 
-    /// A page with an open stream.
-    fn join(&mut self, key: &str, name: &str, now: Instant) -> Option<Guest> {
-        if self.0.iter().map(|v| v.streams).sum::<usize>() >= DESIGN_STREAMS { return None; }
+    /// Reconnecting the same tab replaces its writer without taking another slot.
+    fn join(&mut self, key: &str, name: &str, now: Instant, stream: &Arc<Subscription>) -> Option<Guest> {
+        if stream.tab.is_some() && let Some(v) = self.0.iter_mut().find(|v| v.key == key)
+            && let Some(old) = v.streams.iter_mut().find(|other| other.tab == stream.tab)
+        {
+            old.replaced.store(true, Ordering::Release);
+            *old = stream.clone();
+            v.seen = now;
+            return Some(v.guest.clone());
+        }
+        if self.0.iter().map(|v| v.streams.len()).sum::<usize>() >= DESIGN_STREAMS { return None; }
         let guest = self.visit(key, name, now)?;
-        let visitor = self.0.iter_mut().find(|v| v.key == key).filter(|v| v.streams < MAX_STREAMS)?;
-        visitor.streams += 1;
+        let visitor = self.0.iter_mut().find(|v| v.key == key).filter(|v| v.streams.len() < MAX_STREAMS)?;
+        visitor.streams.push(stream.clone());
         Some(guest)
     }
 
-    fn leave(&mut self, key: &str) {
+    fn leave(&mut self, key: &str, stream: &Arc<Subscription>) {
         self.0.retain_mut(|v| {
-            if v.key == key { v.streams = v.streams.saturating_sub(1); }
-            v.key != key || v.streams > 0
+            if v.key != key { return true; }
+            v.streams.retain(|other| !Arc::ptr_eq(other, stream));
+            !v.streams.is_empty()
         });
     }
 }
@@ -112,7 +128,9 @@ struct State {
     pictures: Mutex<image::Remote>,
     stopped: AtomicBool,
     online: AtomicBool,
-    registered: Mutex<Option<String>>,
+    /// An open pairing panel should not wait out a background reconnect delay.
+    code_changed: Condvar,
+    pairing_wake: OnceLock<Arc<dyn Fn() + Send + Sync>>,
     /// Signalled when the first stream opens, so a library nobody has open is never polled.
     streams: (Mutex<usize>, Condvar),
 }
@@ -205,7 +223,8 @@ impl Web {
             pictures: Mutex::default(),
             stopped: AtomicBool::new(false),
             online: AtomicBool::new(false),
-            registered: Mutex::default(),
+            code_changed: Condvar::new(),
+            pairing_wake: OnceLock::new(),
             streams: Default::default(),
         });
         let web = Self { state, server };
@@ -247,6 +266,8 @@ impl Web {
 impl Drop for Web {
     fn drop(&mut self) {
         self.state.stopped.store(true, Ordering::Release);
+        self.end_code();
+        self.state.code_changed.notify_all();
         let waiting = lock(&self.state.streams.0);
         self.state.streams.1.notify_all();
         drop(waiting);

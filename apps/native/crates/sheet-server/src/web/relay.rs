@@ -18,7 +18,7 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 type Failure = Box<dyn std::error::Error>;
 
-fn digest(value: &str) -> String {
+pub(super) fn digest(value: &str) -> String {
     format!("{:x}", Sha256::digest(value))
 }
 
@@ -40,10 +40,14 @@ impl Web {
                     retry = 1;
                     state.online.store(true, Ordering::Release);
                     let _ = state.serve(socket, addr);
+                    if let Some(code) = lock(&state.code).as_mut() { code.disconnected(); }
                     state.online.store(false, Ordering::Release);
-                    *lock(&state.registered) = None;
+                    state.wake_pairing();
                 }
-                std::thread::sleep(Duration::from_secs(retry));
+                let code = lock(&state.code);
+                if state.stopped.load(Ordering::Acquire) { break; }
+                let delay = if code.is_some() { retry.min(4) } else { retry };
+                drop(state.code_changed.wait_timeout(code, Duration::from_secs(delay)));
                 retry = (retry * 2).min(15);
             }
         }).map_err(|_| "Could not start the web connection. Close other apps and try again.")?;
@@ -53,11 +57,6 @@ impl Web {
     pub fn online(&self) -> bool {
         self.host() != HOST || self.state.online.load(Ordering::Acquire)
     }
-
-    pub fn ready_code(&self) -> Option<(String, Duration)> {
-        self.code().filter(|(code, _)| self.host() != HOST ||
-            lock(&self.state.registered).as_ref() == Some(&digest(&code.replace('-', ""))))
-    }
 }
 
 fn connect(secret: &str) -> Result<Socket, Failure> {
@@ -65,7 +64,8 @@ fn connect(secret: &str) -> Result<Socket, Failure> {
     let (protocol, host, port) = if local { ("ws", "127.0.0.1", 8790) } else { ("wss", HOST, 443) };
     let mut request = format!("{protocol}://{host}:{port}/connect").into_client_request()?;
     request.headers_mut().insert("Authorization", format!("Bearer {secret}").parse()?);
-    let stream = (host, port).to_socket_addrs()?.find_map(|addr| TcpStream::connect_timeout(&addr, TIMEOUT).ok())
+    // Give the next address a chance on networks with an unreachable IP family.
+    let stream = (host, port).to_socket_addrs()?.find_map(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(3)).ok())
         .ok_or("Could not reach Sheet")?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
@@ -85,6 +85,8 @@ struct RequestHead {
     #[serde(default)]
     have: String,
     guest: String,
+    #[serde(default)]
+    stream: String,
     replay: Option<Replay>,
     /// The relay passes a compressed answer on as it is.
     #[serde(default)]
@@ -124,7 +126,7 @@ enum Incoming {
     Ack { ack: usize },
     Removal { removed: String },
     Code { registered: String },
-    Conflict { conflict: bool },
+    Conflict { conflict: bool, register: Option<String> },
     Request(RequestHead),
     Ready { id: u32, ready: bool },
     Cancel { id: u32, cancel: bool },
@@ -190,10 +192,13 @@ impl State {
                 socket.send(Message::text("ping"))?;
                 ping = Instant::now();
             }
-            let code = lock(&self.code).as_ref().map(|c| digest(&c.text));
-            if code != announced {
-                if let Some(hash) = &code { socket.send(Message::text(json!({"register": hash}).to_string()))?; }
-                announced = code;
+            let (pairing, registration) = {
+                let mut code = lock(&self.code);
+                (code.is_some(), code.as_mut().and_then(pair::Code::registration))
+            };
+            if let Some(hash) = registration {
+                socket.send(Message::text(json!({"register": hash}).to_string()))?;
+                announced = Some(hash);
             }
             let batch: Vec<_> = receive.try_iter().take(128).collect();
             if let Some(frame) = self.roster(&mut roster) { socket.send(frame)?; }
@@ -224,7 +229,7 @@ impl State {
                 }
             }
             socket.flush()?;
-            let wait = Duration::from_millis(if running.is_empty() && !copying { 250 } else { 15 });
+            let wait = Duration::from_millis(if !pairing && running.is_empty() && !copying { 250 } else { 15 });
             if timeout != Some(wait) {
                 let stream = match socket.get_ref() {
                     MaybeTlsStream::Rustls(tls) => tls.get_ref(),
@@ -272,8 +277,10 @@ impl State {
                     Incoming::Removal { removed } => {
                         Db::open_worker(&self.path)?.confirm_web_removal(&removed)?;
                     }
-                    Incoming::Code { registered } => *lock(&self.registered) = Some(registered),
-                    Incoming::Conflict { conflict: true } => *lock(&self.code) = None,
+                    Incoming::Code { registered } => self.registration_result(&registered, true),
+                    Incoming::Conflict { conflict: true, register } => {
+                        if let Some(hash) = register.as_ref().or(announced.as_ref()) { self.registration_result(hash, false); }
+                    }
                     Incoming::Request(req) => {
                         if uploads.len() + running.len() >= 128 { return Err("Too many requests".into()); }
                         uploads.insert(req.id, req);
@@ -338,7 +345,8 @@ impl RequestHead {
         if !self.allowed() { return Err("Unexpected request".into()); }
         let req = agent.request(&self.method, &format!("http://{addr}{}", self.path))
             .set("Host", HOST).set("Authorization", &self.auth).set("X-Sheet-Image", &self.image)
-            .set("X-Sheet-Have", &self.have).set("X-Sheet-Guest", &self.guest).set("Accept-Encoding", "identity");
+            .set("X-Sheet-Have", &self.have).set("X-Sheet-Guest", &self.guest)
+            .set("X-Sheet-Stream", &self.stream).set("Accept-Encoding", "identity");
         let reply = if self.method == "POST" { req.send_bytes(&self.bytes) } else { req.call() };
         let reply = match reply {
             Ok(r) | Err(ureq::Error::Status(_, r)) => r,
@@ -384,7 +392,7 @@ mod tests {
 
     fn request(path: &str, method: &str) -> RequestHead {
         RequestHead { id: 17, path: path.into(), method: method.into(), auth: String::new(),
-            guest: String::new(), image: String::new(), have: String::new(), replay: None, gzip: false, too_large: false, bytes: Vec::new() }
+            guest: String::new(), stream: String::new(), image: String::new(), have: String::new(), replay: None, gzip: false, too_large: false, bytes: Vec::new() }
     }
 
     #[test]
@@ -566,31 +574,32 @@ mod tests {
             assert_eq!(&bytes[..4], &17u32.to_be_bytes());
             (head["status"].as_u64().expect("status"), bytes.slice(4..))
         };
-        web.new_code().expect("new");
-        // Tests share the process-wide slots, so this can find them busy.
-        let (status, bytes) = loop {
-            let mut pair = request("/pair", "POST");
-            pair.bytes = json!({"code":web.code().expect("code").0,"name":"Browser"}).to_string().into_bytes();
-            let answered = answer(pair);
-            if answered.0 != 503 { break answered; }
-            std::thread::sleep(Duration::from_millis(20));
+        // Tests share the process-wide slots for both pairing and publishing.
+        let admitted = |make: &dyn Fn() -> RequestHead| {
+            (0..50).map(|_| answer(make())).find(|(status, _)| {
+                if *status == 503 { std::thread::sleep(Duration::from_millis(100)); }
+                *status != 503
+            }).expect("the desktop stayed busy")
         };
+        web.new_code().expect("new");
+        let code = web.code().expect("code").0;
+        let (status, bytes) = admitted(&|| {
+            let mut pair = request("/pair", "POST");
+            pair.bytes = json!({"code":code,"name":"Browser"}).to_string().into_bytes();
+            pair
+        });
         assert_eq!(status, 200);
         let token: serde_json::Value = serde_json::from_slice(&bytes).expect("credential");
         let id = db.create("Sample").expect("design").id;
         let route = format!("/design/{id}/visibility");
         assert_eq!(answer(request(&route, "POST")).0, 403);
-        // Tests share the process-wide slots, so this can find them busy.
-        let status = (0..50).map(|_| {
+        let (status, _) = admitted(&|| {
             let mut publish = request(&route, "POST");
             publish.auth = format!("Bearer {}", token["token"].as_str().expect("token"));
             publish.bytes = b"true".to_vec();
-            answer(publish).0
-        }).find(|status| {
-            if *status == 503 { std::thread::sleep(std::time::Duration::from_millis(100)); }
-            *status != 503
+            publish
         });
-        assert_eq!(status, Some(200));
+        assert_eq!(status, 200);
         assert!(db.is_public(&id).expect("published"));
 
         // Relay forwards the SVG marker on SVG-option 409 refusals and omits it on legacy requests.

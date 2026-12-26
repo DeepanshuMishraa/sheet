@@ -156,6 +156,7 @@ pub(crate) const FIGMA_FILE: FileAction = ("file/import-figma-file", "Import Fig
 pub(crate) const SKETCH_FILE: FileAction = ("file/import-sketch-file", "Import Sketch File…", App::choose_sketch_files);
 const PENPOT_FILE: FileAction = ("file/import-penpot-file", "Import Penpot File…", App::choose_penpot_files);
 const RELINK: FileAction = ("file/relink", "Review Component Links…", crate::relink::open);
+#[cfg(target_os = "macos")]
 const PROJECT: FileAction = ("file/open-project", "Open Folder…", crate::projects::open);
 
 pub(crate) const HTML: FileAction = ("file/import-html", "Import HTML…", |_, tx| {
@@ -176,7 +177,7 @@ pub(crate) const HTML: FileAction = ("file/import-html", "Import HTML…", |_, t
         |s: &mut App, parent, files, _| { s.with_editor(|e, db| e.open_html(db, &files, parent.as_deref())); });
 });
 #[cfg(not(target_os = "macos"))]
-const IMPORTS: [FileAction; 8] = [PROJECT, FIGMA_LINK, FIGMA_FILE, PAPER_LINK, SKETCH_FILE, PENPOT_FILE, RELINK, HTML];
+const IMPORTS: [FileAction; 7] = [FIGMA_LINK, FIGMA_FILE, PAPER_LINK, SKETCH_FILE, PENPOT_FILE, RELINK, HTML];
 
 #[cfg(target_os = "macos")]
 pub fn install_file_menu(app: rune::App<App>) -> rune::App<App> {
@@ -293,48 +294,52 @@ fn open_link(s: &mut App, tx: &mut Tx, url: &str) {
 // Rune's native menu bar is unavailable with Sheet's custom titlebar off macOS.
 #[cfg(not(target_os = "macos"))]
 pub fn file_button(t: &Theme) -> El {
-    use crate::icons::imports;
     crate::widgets::ghost(t, "file/menu", tr!("File")).on_press(|app: &mut App| {
-        let item = |(id, title, _): FileAction| Item::new(id, crate::i18n::text(title));
-        let keys = &app.prefs.shortcuts;
-        let editing = app.editor().is_some();
-        let menu = Menu::new("file/menu", |app, picked, tx| {
-            #[cfg(target_arch = "wasm32")]
-            if picked == "log-out" { return crate::web::ask_log_out(app); }
-            if let Some((_, _, action)) = std::iter::once(NEW_DESIGN).chain(IMPORTS).chain(MORE)
-                .find(|(id, _, _)| *id == picked)
-            {
-                action(app, tx);
-            }
-        });
-        let menu = if crate::LINKED {
-            menu.item(item(NEW_DESIGN).icon(&solid::FILE_PLUS).keys(keys, Command::New))
-                .separator()
-                .item(item(FIGMA_FILE).logo(&imports::FIGMA).keys(keys, Command::FigmaFile))
-        } else {
-            menu.item(item(NEW_DESIGN).icon(&solid::FILE_PLUS).keys(keys, Command::New))
-                .separator()
-                .item(item(FIGMA_LINK).logo(&imports::FIGMA).keys(keys, Command::FigmaLink))
-                .item(item(FIGMA_FILE).logo(&imports::FIGMA).keys(keys, Command::FigmaFile))
-                .item(item(PAPER_LINK).logo(&imports::PAPER).keys(keys, Command::PaperLink))
-                .item(item(RELINK).icon(&solid::LINK))
-        };
-        let menu = menu.item(item(SKETCH_FILE).logo(&imports::SKETCH))
-            .item(item(PENPOT_FILE).logo(&imports::PENPOT))
-            .item(item(HTML).icon(&solid::CODE_XML).keys(keys, Command::Html))
-        .separator()
-        .item(item(RULERS).icon(&solid::RULER).keys(keys, Command::Rulers))
-        .item(item(PIXEL_GRID).icon(&solid::GRID_3X3).keys(keys, Command::PixelGrid))
-        .item(item(TOGGLE_UI).icon(&solid::SIDEBAR_BOTH).keys(keys, Command::ToggleUi))
-        .item(item(FRAME_SELECTION).icon(&solid::FRAME).keys(keys, Command::FrameSelection))
-        .item(item(WRAP_LAYOUT).icon(&solid::FRAME).keys(keys, Command::Wrap).enabled(editing))
-        .separator()
+        app.open_menu(file_menu(&app.prefs.shortcuts, app.editor().is_some(), crate::LINKED));
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn file_menu(keys: &Bindings, editing: bool, linked: bool) -> Menu {
+    use crate::icons::imports;
+    let item = |(id, title, _): FileAction| Item::new(id, crate::i18n::text(title));
+    let mut menu = Menu::new("file/menu", |app, picked, tx| {
+        #[cfg(target_arch = "wasm32")]
+        if picked == "log-out" { return crate::web::ask_log_out(app); }
+        if let Some((_, _, action)) = std::iter::once(NEW_DESIGN).chain(IMPORTS).chain(MORE)
+            .find(|(id, _, _)| *id == picked)
+        {
+            action(app, tx);
+        }
+    })
+    .item(item(NEW_DESIGN).icon(&solid::FILE_PLUS).keys(keys, Command::New))
+    .separator();
+    if !linked {
+        menu = menu.item(item(FIGMA_LINK).logo(&imports::FIGMA).keys(keys, Command::FigmaLink));
+    }
+    menu = menu.item(item(FIGMA_FILE).logo(&imports::FIGMA).keys(keys, Command::FigmaFile));
+    if !linked {
+        menu = menu.item(item(PAPER_LINK).logo(&imports::PAPER).keys(keys, Command::PaperLink));
+    }
+    menu = menu.item(item(SKETCH_FILE).logo(&imports::SKETCH))
+        .item(item(PENPOT_FILE).logo(&imports::PENPOT))
+        .item(item(HTML).icon(&solid::CODE_XML).keys(keys, Command::Html));
+    if editing {
+        if !linked { menu = menu.item(item(RELINK).icon(&solid::LINK)); }
+        menu = menu.separator()
+            .item(item(RULERS).icon(&solid::RULER).keys(keys, Command::Rulers))
+            .item(item(PIXEL_GRID).icon(&solid::GRID_3X3).keys(keys, Command::PixelGrid))
+            .item(item(TOGGLE_UI).icon(&solid::SIDEBAR_BOTH).keys(keys, Command::ToggleUi))
+            .item(item(FRAME_SELECTION).icon(&solid::FRAME).keys(keys, Command::FrameSelection))
+            .item(item(WRAP_LAYOUT).icon(&solid::FRAME).keys(keys, Command::Wrap));
+    }
+    menu = menu.separator()
         .item(item(DOCS).icon(&solid::BOOK_OPEN))
         .item(item(REPORT_BUG).icon(&solid::BUG));
-        #[cfg(target_arch = "wasm32")]
-        let menu = menu.separator().item(Item::new("log-out", tr!("Log out…")).icon(&solid::LINK));
-        app.open_menu(menu);
-    })
+    if linked {
+        menu = menu.separator().item(Item::new("log-out", tr!("Log out…")).icon(&solid::LINK));
+    }
+    menu
 }
 
 pub struct Menu {
@@ -591,6 +596,30 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn file_menu_only_offers_commands_for_the_current_screen_and_platform() {
+        let keys = Bindings::default();
+        for linked in [false, true] {
+            for editing in [false, true] {
+                let menu = file_menu(&keys, editing, linked);
+                let mut expected = vec![NEW_DESIGN.0];
+                if !linked { expected.push(FIGMA_LINK.0); }
+                expected.push(FIGMA_FILE.0);
+                if !linked { expected.push(PAPER_LINK.0); }
+                expected.extend([SKETCH_FILE.0, PENPOT_FILE.0, HTML.0]);
+                if editing && !linked { expected.push(RELINK.0); }
+                if editing {
+                    expected.extend([RULERS.0, PIXEL_GRID.0, TOGGLE_UI.0, FRAME_SELECTION.0, WRAP_LAYOUT.0]);
+                }
+                expected.extend([DOCS.0, REPORT_BUG.0]);
+                if linked { expected.push("log-out"); }
+                assert_eq!(menu.ids().collect::<Vec<_>>(), expected);
+                assert!(!menu.entries.windows(2).any(|pair| matches!(pair, [Entry::Separator, Entry::Separator])));
+            }
+        }
+    }
 
     #[test]
     fn a_right_click_near_the_bottom_shows_the_whole_menu() {

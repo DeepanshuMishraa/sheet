@@ -27,7 +27,7 @@ use crate::remote::{Answer, Kept, Line, Remote};
 use crate::{App, Screen, Startup};
 
 mod status;
-pub use status::{button, connection};
+pub use status::{button, connection, unavailable};
 
 const RETRY_MS: i32 = 1_500;
 /// How long a thumbnail that did not come is left alone the first time.
@@ -165,7 +165,10 @@ async fn wait(ms: i32) {
     let _ = JsFuture::from(pause(ms)).await;
 }
 
-fn backoff(failures: i32) -> i32 { if failures <= 1 { 250 } else { RETRY_MS * failures.min(8) } }
+async fn retry(failures: i32) {
+    let delay = match failures { 1 => 150, 2 => 500, 3 => 1_000, 4 => 2_000, _ => 4_000 };
+    sheet_web::retry(delay).await;
+}
 
 /// The design the page's address names.
 fn addressed() -> Option<String> {
@@ -308,6 +311,7 @@ async fn follow_library(handle: Handle, access: Access) {
     let mut failures = 0;
     loop {
         let trouble = listen(&access, "/library", |lists: Vec<Library>, info| {
+            if lists.is_empty() { return true; }
             failures = 0;
             handle.change_if(move |s, _| s.receive_library(lists, info.cloud));
             true
@@ -315,11 +319,11 @@ async fn follow_library(handle: Handle, access: Access) {
         match trouble {
             Trouble::Removed => return handle.change(|s, _| s.removed()),
             Trouble::Fatal(message) => return sheet_web::fail(message),
-            Trouble::Gone | Trouble::Lost => handle.change(|s, _| if let Some(page) = &mut s.page { page.line = Line::Reconnecting; }),
+            Trouble::Gone | Trouble::Lost => handle.change_if(|s, _| s.page.as_mut().is_some_and(|page| page.line.lost())),
         }
         failures += 1;
         // The computer may be asleep for a while. Edits made meanwhile are kept.
-        wait(backoff(failures)).await;
+        retry(failures).await;
     }
 }
 
@@ -328,11 +332,11 @@ async fn follow_design(handle: Handle, access: Access, design: String, closed: A
     let mut failures = 0;
     while !closed.load(Ordering::Relaxed) {
         let trouble = listen(&access, &url, |updates: Vec<Update>, info| {
-            failures = 0;
             let going = !closed.load(Ordering::Relaxed);
-            if going {
-                let design = design.clone();
-                handle.change_if(move |s, _| s.receive(&design, updates, info));
+            if going && !updates.is_empty() {
+                failures = 0;
+                let (design, closed) = (design.clone(), closed.clone());
+                handle.change_if(move |s, _| !closed.load(Ordering::Relaxed) && s.receive(&design, updates, info));
             }
             going
         }).await;
@@ -342,10 +346,10 @@ async fn follow_design(handle: Handle, access: Access, design: String, closed: A
             Trouble::Removed => return handle.change(|s, _| s.removed()),
             Trouble::Gone => return handle.change(move |s, _| s.gone(&id)),
             Trouble::Fatal(message) => return sheet_web::fail(message),
-            Trouble::Lost => handle.change(move |s, _| if let Some(session) = s.session(&id) { session.remote.line = Line::Reconnecting; }),
+            Trouble::Lost => handle.change_if(move |s, _| s.session(&id).is_some_and(|session| session.remote.line.lost())),
         }
         failures += 1;
-        wait(backoff(failures)).await;
+        retry(failures).await;
     }
 }
 
@@ -355,8 +359,8 @@ async fn make(handle: Handle, access: Access, design: String, name: String, clos
     if closed.load(Ordering::Relaxed) { return; }
     let body = serde_json::json!({ "id": design, "name": name }).to_string();
     let mut failures = 0;
-    loop {
-        match post(&access, "/designs", body.as_bytes(), EDIT_MS).await.map(|(response, text)| (response.status(), text)) {
+    while !closed.load(Ordering::Relaxed) {
+        match post(&access, "/designs", body.as_bytes(), sheet_web::CONNECT_MS).await.map(|(response, text)| (response.status(), text)) {
             Ok((200 | 202, _)) => {
                 let id = design.clone();
                 handle.change(move |s, _| if let Some(session) = s.session(&id) { session.creating = false; });
@@ -366,6 +370,7 @@ async fn make(handle: Handle, access: Access, design: String, name: String, clos
                 handle.change(|s, _| s.show_error(tr!("Cloud storage is full. Keep this page open and reconnect your computer.").into()));
             }
             Ok((403, _)) => return handle.change(|s, _| s.removed()),
+            Ok((429, _)) => {}
             Ok((400..=499, reason)) => {
                 let reason = String::from_utf8_lossy(&reason).into_owned();
                 return handle.change(move |s, _| {
@@ -375,8 +380,10 @@ async fn make(handle: Handle, access: Access, design: String, name: String, clos
             }
             _ => {}
         }
+        let id = design.clone();
+        handle.change_if(move |s, _| s.session(&id).is_some_and(|session| session.remote.line.lost()));
         failures += 1;
-        wait(backoff(failures)).await;
+        retry(failures).await;
     }
 }
 
@@ -621,7 +628,7 @@ async fn recall(handle: Handle, access: Access, design: String) {
 async fn fetch_ahead(handle: Handle, access: Access, design: String, revision: i64) {
     let key = format!("design/{design}");
     if recalled(&key).await.is_none_or(|(of, _)| of != revision) {
-        listen(&access, &format!("/design/{design}/live"), |updates: Vec<Update>, info| {
+        sheet_web::preview(&access, &format!("/design/{design}/live"), |updates: Vec<Update>, info| {
             if !updates.iter().any(|u| u.document.is_some()) { return true; }
             let mut remote = Remote::new(design.clone());
             let edits = info.edits.iter().filter_map(|s| Outgoing::decode(&sheet_db::b64::decode(s)?).ok()).collect();
@@ -784,9 +791,10 @@ impl App {
 
     fn receive_library(&mut self, mut lists: Vec<Library>, cloud: bool) -> bool {
         let App { page: Some(page), kits: shelf, .. } = self else { return false };
-        let changed = std::mem::replace(&mut page.line, Line::Live) != Line::Live || page.cloud != cloud;
+        let Some(library) = lists.pop() else { return false };
+        if page.line != Line::Live { sheet_web::retry_now(); }
+        page.line = Line::Live;
         page.cloud = cloud;
-        let Some(library) = lists.pop() else { return changed };
         let kits = library.kits.iter().map(|k| sheet_kits::Saved { id: k.id.clone(), at: k.at }).collect();
         for kit in shelf.follow(kits) { spawn_local(bring_kit(page.handle.clone(), page.access.clone(), kit)); }
         if let Ok(bytes) = serde_json::to_vec(&library) { sheet_web::keep_bytes("library", &bytes); }

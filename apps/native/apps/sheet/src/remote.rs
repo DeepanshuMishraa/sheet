@@ -27,6 +27,18 @@ pub enum Line {
     Opening,
     Live,
     Reconnecting,
+    Offline,
+}
+
+impl Line {
+    /// A live connection can end normally when the relay switches between cloud and desktop.
+    /// Pause edits immediately, but allow one quick retry before announcing an outage.
+    pub fn lost(&mut self) -> bool {
+        let next = if *self == Self::Live { Self::Reconnecting } else { Self::Offline };
+        if *self == next { return false; }
+        *self = next;
+        true
+    }
 }
 
 /// How the owner answered an edit.
