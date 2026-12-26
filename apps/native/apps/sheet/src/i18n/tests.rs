@@ -202,3 +202,33 @@ fn choosing_a_language_in_settings_changes_the_open_window() {
     assert_eq!(tr!("Settings"), "設定");
     assert!(rt.elements().iter().any(|e| e.label.as_deref() == Some("言語, 日本語")));
 }
+
+#[test]
+fn home_import_and_figma_choices_fit_every_interface_language() {
+    for language in Language::ALL {
+        let mut app = crate::App::init_at(":memory:".into(), true);
+        app.choose_language(language);
+        // Smallest desktop window at 150% UI scale, including the window buttons.
+        let mut rt = rune::Runtime::new(app, crate::view, (640., 413.), rune::Env::default());
+        let trailing = if cfg!(target_os = "macos") { 0. } else { 92. };
+        rt.set_chrome_insets(rune::ChromeInsets::new(0., trailing, 32.));
+        rt.frame(0.);
+        let ([x, _, w, _], _) = rt.presented("home/import").unwrap();
+        let ([next, _, width, _], _) = rt.presented("home/new").unwrap();
+        assert!(x > 0. && x + w <= next && next + width <= 640. - trailing, "{language:?}");
+        rt.click("home/import");
+        rt.frame(0.016);
+        rt.click("menu/item/0/figma");
+        rt.frame(0.016);
+        rt.settle_all();
+        rt.frame(0.016);
+        let ([left, top, width, height], _) = rt.presented("figma/link-dialog").unwrap();
+        assert!(top >= 0. && top + height <= 413., "{language:?}");
+        let mut right = left;
+        for key in ["figma/choose-file", "figma/cancel", "figma/submit"] {
+            let ([x, _, w, _], _) = rt.presented(key).unwrap();
+            assert!(x >= right && x + w <= left + width, "{language:?} {key}");
+            right = x + w;
+        }
+    }
+}

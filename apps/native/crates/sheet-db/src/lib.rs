@@ -656,14 +656,21 @@ impl Db {
     /// Only a pristine scratch file may leave the active list on tab close. Check
     /// the store in the same statement as the write: a parked tab can be stale.
     pub fn archive_untouched(&self, id: &str) -> Result<bool, DbError> {
+        self.archive_untouched_named(id, "Untitled")
+    }
+
+    /// A failed import can start with a file name. Match the name supplied at
+    /// creation so a concurrent rename protects it even within the same millisecond.
+    pub fn archive_untouched_named(&self, id: &str, original_name: &str) -> Result<bool, DbError> {
         let changed = self.conn.execute(
             "UPDATE design SET archived_at = ?3
              WHERE id = ?1 AND user_id = ?2 AND archived_at IS NULL AND revision = 0
-               AND name = 'Untitled' AND created_at = updated_at
+               AND name = ?4 AND created_at = updated_at
                AND NOT EXISTS (SELECT 1 FROM design_comment WHERE design_id = ?1 AND user_id = ?2)
+               AND NOT EXISTS (SELECT 1 FROM comment_thread WHERE design_id = ?1 AND user_id = ?2)
                AND NOT EXISTS (SELECT 1 FROM asset WHERE design_id = ?1 AND user_id = ?2)
                AND NOT EXISTS (SELECT 1 FROM canvas_transaction WHERE design_id = ?1 AND user_id = ?2)",
-            params![id, LOCAL_USER, now_ms()],
+            params![id, LOCAL_USER, now_ms(), original_name],
         ).map_err(sql("archive an untouched design"))?;
         if changed > 0 {
             self.signal_if_committed();
@@ -999,7 +1006,7 @@ impl Db {
         &self, design: &str, expected: i64, tx: &sheet_model::Transaction, author: &str, assets: &[ImportAsset<'_>],
         read: impl FnOnce(&Self) -> Result<Option<T>, DbError>,
     ) -> Result<(Applied, Option<T>), DbError> {
-        self.import(design, expected, tx, author, assets, &mut |_, _| {}, read)
+        self.import(design, expected, tx, author, assets, &mut |_, _| {}, |db, _| read(db))
     }
 
     /// Like `apply_import`, with operation progress for a background import worker.
@@ -1011,13 +1018,25 @@ impl Db {
     /// Like `apply_import_with_progress`, logged as the work of `author`.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_import_with_progress_as(&self, design: &str, expected: i64, tx: &sheet_model::Transaction, author: &str, assets: &[ImportAsset<'_>], progress: &mut dyn FnMut(usize, usize)) -> Result<Applied, DbError> {
-        Ok(self.import(design, expected, tx, author, assets, progress, |_| Ok(None::<()>))?.0)
+        Ok(self.import(design, expected, tx, author, assets, progress, |_, _| Ok(None::<()>))?.0)
+    }
+
+    /// Public links can bring arbitrary image references through CSS, SVG or components.
+    /// Guard them like guest images before any reader can see the new revision.
+    pub fn apply_public_import(
+        &self, design: &str, base: (i64, &Document), tx: &sheet_model::Transaction,
+        assets: &[ImportAsset<'_>], progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<Applied, DbError> {
+        Ok(self.import(design, base.0, tx, "editor", assets, progress, |db, after| {
+            db.guard_sources(design, base.1, after)?;
+            Ok(None::<()>)
+        })?.0)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn import<T>(
         &self, design: &str, expected: i64, tx: &sheet_model::Transaction, author: &str, assets: &[ImportAsset<'_>],
-        progress: &mut dyn FnMut(usize, usize), read: impl FnOnce(&Self) -> Result<Option<T>, DbError>,
+        progress: &mut dyn FnMut(usize, usize), read: impl FnOnce(&Self, &Document) -> Result<Option<T>, DbError>,
     ) -> Result<(Applied, Option<T>), DbError> {
         let writer = self.shared.writer();
         let write = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate).map_err(sql("begin import"))?;
@@ -1025,11 +1044,11 @@ impl Db {
         let mut files = Vec::new();
         let result = (|| {
             let mut found = None;
-            if matches!(applied, Applied::Applied { .. }) {
+            if let Applied::Applied { document, .. } = &applied {
                 for asset in assets {
                     self.save_asset(Some(design), &asset.id, &asset.name, asset.media_type, asset.bytes, &mut files)?;
                 }
-                found = read(self)?;
+                found = read(self, document)?;
             }
             write.commit().map_err(sql("commit import"))?;
             if matches!(applied, Applied::Applied { .. }) {
@@ -1627,6 +1646,33 @@ mod tests {
     }
 
     #[test]
+    fn failed_import_cleanup_protects_named_tabs_and_concurrent_changes() {
+        let db = Db::in_memory().unwrap();
+        let blank = db.create("Card").unwrap();
+        assert!(!db.archive_untouched(&blank.id).unwrap());
+        assert!(!db.archive_untouched_named(&blank.id, "Other").unwrap());
+        assert!(db.archive_untouched_named(&blank.id, "Card").unwrap());
+
+        let renamed = db.create("Card").unwrap();
+        db.rename(&renamed.id, "Keep").unwrap();
+        assert!(!db.archive_untouched_named(&renamed.id, "Card").unwrap());
+
+        let edited = db.create("Card").unwrap();
+        let mut doc = db.get(&edited.id).unwrap().document;
+        doc.name = "Changed".into();
+        db.save(&edited.id, &doc, 0).unwrap();
+        assert!(!db.archive_untouched_named(&edited.id, "Card").unwrap());
+
+        let commented = db.create("Card").unwrap();
+        db.create_comment(&commented.id, "layer", "Card", "Keep this").unwrap();
+        assert!(!db.archive_untouched_named(&commented.id, "Card").unwrap());
+
+        let illustrated = db.create("Card").unwrap();
+        db.create_asset(Some(&illustrated.id), "Picture", "image/png", b"picture").unwrap();
+        assert!(!db.archive_untouched_named(&illustrated.id, "Card").unwrap());
+    }
+
+    #[test]
     fn renames_reach_warm_snapshots_without_changing_revision() {
         let db = Db::in_memory().expect("db");
         let id = db.create("Untitled").expect("new").id;
@@ -1696,6 +1742,31 @@ mod tests {
             assert!(db.receipt(&design, &tx.id, &[41; 32]).is_err());
             assert!(db.apply_canvas(&design, 0, &tx, "agent", None).is_err());
         }
+    }
+
+    #[test]
+    fn public_import_guards_new_picture_sources_only_on_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sheet.db");
+        let db = Db::open(&path).unwrap();
+        let id = db.create("Import").unwrap().id;
+        let (_, before) = db.current_design(&id).unwrap();
+        let plan = before.import_html(r#"<img src="local.png">"#, sheet_model::html::Target::Append { parent: None }).unwrap();
+        db.apply_import(&id, 0, &sheet_model::Transaction::new("Existing", plan.operations), &[]).unwrap();
+        let (_, before) = db.current_design(&id).unwrap();
+        let other = db.create("Other").unwrap().id;
+        let existing = before.import_html(r#"<img src="existing.png">"#, sheet_model::html::Target::Append { parent: None }).unwrap();
+        db.apply_import(&other, 0, &sheet_model::Transaction::new("Other", existing.operations), &[]).unwrap();
+        let plan = before.import_html(r#"<div style="background:url('shared.png')"><img src="existing.png"></div>"#, sheet_model::html::Target::Append { parent: None }).unwrap();
+        let tx = sheet_model::Transaction::new("Public", plan.operations);
+        let import = |rev| db.apply_public_import(&id, (rev, &before), &tx, &[], &mut |_, _| {});
+        assert!(matches!(import(0), Ok(Applied::Stale { .. })));
+        assert!(!Db::is_guest_source(&path, "shared.png"));
+        assert!(matches!(import(1), Ok(Applied::Applied { .. })));
+        assert!(Db::is_guest_source(&path, "shared.png"));
+        assert!(Db::is_guest_source(&path, "computed.png"));
+        assert!(!Db::is_guest_source(&path, "local.png"));
+        assert!(!Db::is_guest_source(&path, "existing.png"));
     }
 
     #[test]

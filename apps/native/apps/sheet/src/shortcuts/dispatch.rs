@@ -55,6 +55,7 @@ impl Command {
             GitTour => s.open_git_tour(),
             Theme => s.toggle_theme(s.view_theme.get().dark, tx),
             FigmaLink => (menu::FIGMA_LINK.2)(s, tx),
+            PaperLink => (menu::PAPER_LINK.2)(s, tx),
             FigmaFile => (menu::FIGMA_FILE.2)(s, tx),
             Html => (menu::HTML.2)(s, tx),
             NextTab | PreviousTab | Tab1 | Tab2 | Tab3 | Tab4 | Tab5 | Tab6 | Tab7 | Tab8 | LastTab => {
@@ -211,8 +212,7 @@ impl Command {
                     let pages = e.doc.pages();
                     if let Some(i) = pages.iter().position(|page| page.id == e.page) {
                         let next = if self == NextPage { i + 1 } else { i + pages.len() - 1 };
-                        e.agent_motion.pause_follow();
-                        e.set_page(pages[next % pages.len()].id.clone());
+                        e.switch_page(pages[next % pages.len()].id.clone());
                     }
                 }
             }

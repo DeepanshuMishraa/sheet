@@ -1,9 +1,11 @@
-//! Layers copied in Paper (paper.design), as HTML for Sheet's importer. Paper puts its layer
-//! tree on the clipboard as JSON inside an HTML comment. Reading it never mutates a design.
+//! Paper layers, from a public file or the JSON embedded in a clipboard HTML comment.
+//! Both sources use the same writer. Reading them never mutates a design.
 
 #![forbid(unsafe_code)]
 
 mod component;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod file;
 mod script;
 mod shader;
 mod style;
@@ -11,6 +13,7 @@ mod style;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
+use sheet_model::LayerState;
 
 use style::{Styles, escape};
 
@@ -56,7 +59,7 @@ pub fn from_clipboard_as(html: &str, variables: &BTreeMap<String, String>, origi
     if !data["nodes"].is_object() || roots.is_empty() {
         return Err(UNREADABLE.into());
     }
-    let mut out = Writer { data: &data, tokens: BTreeMap::new(), warnings: BTreeSet::new(), pictures: BTreeSet::new(), seen: BTreeSet::new(), html: String::new(), no_italic: false, interpreter: None, namespace, drawings: 0, drawn: 0 };
+    let mut out = Writer::new(&data, namespace);
     let root_rule = out.name_tokens(variables);
     let position = |id: &str| Some((data["positions"][id][0].as_f64()?, data["positions"][id][1].as_f64()?));
     let corner = roots.iter().filter_map(|id| position(id)).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)));
@@ -65,7 +68,7 @@ pub fn from_clipboard_as(html: &str, variables: &BTreeMap<String, String>, origi
             (Some(o), Some(c), Some(p)) if roots.len() > 1 => Some((o.0 + p.0 - c.0, o.1 + p.1 - c.1)),
             _ => None,
         };
-        out.node(id, Parent::Canvas(place), 0)?;
+        out.node(id, Parent::Canvas(place), 0, LayerState::default())?;
     }
     if out.html.is_empty() {
         return Err(UNREADABLE.into());
@@ -110,6 +113,17 @@ impl Holder {
     }
 }
 
+/// Carried only through the temporary markup. A component can emit several
+/// roots, each of which needs the instance's state on its own opening tag.
+fn state_attribute(state: LayerState) -> &'static str {
+    match (state.locked, state.hidden) {
+        (true, true) => r#" data-paper-state="locked hidden""#,
+        (true, false) => r#" data-paper-state="locked""#,
+        (false, true) => r#" data-paper-state="hidden""#,
+        (false, false) => "",
+    }
+}
+
 struct Writer<'a> {
     data: &'a Value,
     /// Token id → its CSS: a `var()` for a color, or the value itself.
@@ -118,6 +132,8 @@ struct Writer<'a> {
     pictures: BTreeSet<String>,
     seen: BTreeSet<&'a str>,
     html: String,
+    /// File imports carry visibility and locks through to Sheet layer states.
+    layer_states: bool,
     /// Whether the font of the text being written has no italic.
     no_italic: bool,
     /// Started by the first component.
@@ -131,6 +147,13 @@ struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
+    fn new(data: &'a Value, namespace: &'a str) -> Self {
+        Self {
+            data, namespace, layer_states: false, tokens: BTreeMap::new(), warnings: BTreeSet::new(), pictures: BTreeSet::new(),
+            seen: BTreeSet::new(), html: String::new(), no_italic: false, interpreter: None, drawings: 0, drawn: 0,
+        }
+    }
+
     /// Names every token as a variable and returns the declarations the design lacks.
     fn name_tokens(&mut self, variables: &BTreeMap<String, String>) -> String {
         let mut taken: BTreeMap<String, String> = variables.clone();
@@ -225,13 +248,17 @@ impl<'a> Writer<'a> {
         self.data["parentToChildrenIndex"][id].as_array().into_iter().flatten().filter_map(Value::as_str)
     }
 
-    fn node(&mut self, id: &'a str, parent: Parent, depth: usize) -> Result<(), String> {
+    fn node(&mut self, id: &'a str, parent: Parent, depth: usize, mut state: LayerState) -> Result<(), String> {
         if depth > MAX_DEPTH {
-            return Err("The Paper layers are nested too deeply to paste.".into());
+            return Err(if self.layer_states { "The Paper layers are nested too deeply to import." } else { "The Paper layers are nested too deeply to paste." }.into());
         }
         let node = &self.data["nodes"][id];
         if !node.is_object() || !self.seen.insert(id) {
             return Ok(());
+        }
+        if self.layer_states {
+            state.locked |= node["isLocked"] == true;
+            state.hidden |= node["isVisible"] == false;
         }
         let kind = node["component"].as_str().unwrap_or_default();
         let mut styles = self.styles(node, kind);
@@ -239,7 +266,7 @@ impl<'a> Writer<'a> {
             styles.remove("display");
         }
         self.columns(id, &mut styles);
-        if node["isVisible"] == false {
+        if !self.layer_states && node["isVisible"] == false {
             styles.set("display", "none");
         }
         match parent {
@@ -273,14 +300,14 @@ impl<'a> Writer<'a> {
         }
         if node["ref"].is_object() {
             let holder = if let Parent::Layer(holder) = parent { holder } else { Holder::default() };
-            return self.instance(id, node, &styles, holder, depth);
+            return self.instance(id, node, &styles, holder, depth, state);
         }
         if let Some(name) = kind.strip_prefix("Shader").filter(|name| *name != "Mount") {
             let label = node["label"].as_str().map_or_else(|| component::spaced(name), str::to_owned);
             let props = node["props"].as_object().cloned().unwrap_or_default();
             let mut params = self.shader_params(name, &props);
             self.shader_colors(&node["propMeta"], &mut params);
-            self.shader(name, &label, params, &styles);
+            self.shader(name, &label, params, &styles, state);
             return Ok(());
         }
         let picture = if node["tag"] == "img" { self.picture(node) } else { None };
@@ -290,7 +317,7 @@ impl<'a> Writer<'a> {
             "SVGVisualElement" => "g",
             _ => "div",
         });
-        let mut attrs = String::new();
+        let mut attrs = state_attribute(state).to_owned();
         if let Some(label) = node["label"].as_str() {
             attrs.push_str(&format!(" data-name=\"{}\"", escape(label)));
         }
@@ -327,7 +354,7 @@ impl<'a> Writer<'a> {
         }
         let holder = Holder { freeform: freeform(node), ..Holder::of(&styles) };
         for child in self.children(id) {
-            self.node(child, Parent::Layer(holder), depth + 1)?;
+            self.node(child, Parent::Layer(holder), depth + 1, LayerState::default())?;
         }
         self.html.push_str(&format!("</{tag}>"));
         Ok(())

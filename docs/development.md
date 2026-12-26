@@ -16,7 +16,10 @@ Keep workspace crates acyclic (`sheet-model` imports no database, rendering, or 
 | `apps/native/crates/sheet-render` | Paints laid-out boxes as Rune elements (`paint.rs`) for the canvas, thumbnails, and icon previews, plus offscreen GPU PNG/JPG/WebP captures of a page or node |
 | `apps/native/crates/sheet-db` | SQLite schema (`rusqlite`), designs, project files and their Git history, comments & attachments, content-addressed large assets (`> 8 MiB`), compare-and-swap saves, idempotent `canvas_transaction` log |
 | `apps/native/crates/sheet-server` | Loopback Streamable HTTP (port 4101 in dev, 4100 in release) and `--stdio` MCP server (`sheet-mcp`), 66 tools (`tools.json`), agent sessions & presence, `/ready`, `/api/asset/:id`, `/api/handoff/:token`, `/api/play/:token`, `/api/capture` |
+| `apps/native/crates/sheet-paper` | Paper clipboard conversion and desktop public file import. The importer reads the first guest snapshot from `sync.paper.design` and converts the file’s layer relationships to the clipboard format. |
 | `apps/native/crates/sheet-figma` | Figma clipboard, `.fig` file, and REST API import into editable layers, components, and variable modes |
+| `apps/native/crates/sheet-sketch` | Sketch archives to editable pages, with warnings for unsupported effects |
+| `apps/native/crates/sheet-penpot` | Penpot verbose archives (manifest version 1) to editable pages |
 | `apps/native/crates/sheet-icons` | Compressed Hugeicons (6,990), Lucide (2,100) and Phosphor (1,512 in six weights) data: search, editable `svg` node generation, restyling |
 | `apps/native/crates/sheet-kits` | UI kits from shadcn registries: the built-in shadcn/ui, reading and drawing other kits in a separate process, placing components as operations |
 | `apps/native/crates/sheet-shaders` | 30 Paper shaders: parameter registry, GLSL-to-WGSL translation via `naga`, GPU renderer, live player thread |
@@ -183,6 +186,8 @@ SHEET_DATA_DIR=/path/to/temp-copy SHEET_SCENE_DESIGN=system \
 The script selects `Desktop` by its canvas label, enters and exits Play twice, prints `rune-script-done` on completion, and leaves the editor window open.
 
 ## Specialized verification suites
+
+- **Public Paper links** can be tested with `SHEET_TEST_PAPER_URL='https://app.paper.design/file/…' cargo test -p sheet --lib live_paper_link -- --ignored --nocapture`. Use a public file with layers. This opens the link as a guest, checks the saved layers in a temporary library and exercises undo and redo. Paper’s guest snapshot format can change independently of Sheet.
 
 - **Large Figma imports:** `cargo run -p sheet-figma --example check_large_import -- /path/to/library.fig` decodes local files, plans and applies each import in memory, and checks that the resulting document survives a JSON save/reopen. It reports node, component and instance counts and every import warning, including any instances flattened into editable layers without opening or changing your Sheet library. This does not measure interactive editing or rendering performance.
 

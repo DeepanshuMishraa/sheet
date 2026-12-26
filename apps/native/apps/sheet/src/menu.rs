@@ -18,6 +18,8 @@ use crate::widgets::{Felt, label};
 pub enum Anchor {
     /// Below the element with this key (a button, a chip).
     Key(String),
+    /// A dropdown aligned to the trailing edge of a toolbar button.
+    BelowEnd(String),
     /// Centred above a button in the floating toolbar.
     Above(String),
     /// At a point in window points (a right-click).
@@ -51,6 +53,7 @@ pub enum Tone {
 #[derive(Clone, Debug)]
 enum Mark {
     Glyph(&'static rune::Icon),
+    Logo(&'static rune::Icon),
     Library(sheet_icons::Library, String, sheet_icons::Variant),
     Agent(sheet_setup::Agent),
     #[cfg(target_os = "macos")]
@@ -82,6 +85,10 @@ impl Item {
     }
     pub fn icon(mut self, glyph: &'static rune::Icon) -> Item {
         self.mark = Some(Mark::Glyph(glyph));
+        self
+    }
+    pub fn logo(mut self, logo: &'static rune::Icon) -> Item {
+        self.mark = Some(Mark::Logo(logo));
         self
     }
     pub fn library_icon(mut self, library: sheet_icons::Library, name: &str, variant: sheet_icons::Variant) -> Item {
@@ -144,8 +151,10 @@ pub(crate) const NEW_DESIGN: FileAction = ("file/new-design", "New Design", |app
     crate::tabs::reveal_active(app, tx);
 });
 pub(crate) const FIGMA_LINK: FileAction = ("file/import-figma-link", "Import Figma Link…", App::show_figma_link_dialog);
+pub(crate) const PAPER_LINK: FileAction = ("file/import-paper-link", "Import Paper Link…", App::show_paper_link_dialog);
 pub(crate) const FIGMA_FILE: FileAction = ("file/import-figma-file", "Import Figma File…", App::choose_figma_files);
-pub(crate) const SKETCH_FILE: FileAction = ("file/import-sketch-file", "Import Sketch File…", crate::sketch_import::choose_file);
+pub(crate) const SKETCH_FILE: FileAction = ("file/import-sketch-file", "Import Sketch File…", App::choose_sketch_files);
+const PENPOT_FILE: FileAction = ("file/import-penpot-file", "Import Penpot File…", App::choose_penpot_files);
 const RELINK: FileAction = ("file/relink", "Review Component Links…", crate::relink::open);
 const PROJECT: FileAction = ("file/open-project", "Open Folder…", crate::projects::open);
 
@@ -167,7 +176,7 @@ pub(crate) const HTML: FileAction = ("file/import-html", "Import HTML…", |_, t
         |s: &mut App, parent, files, _| { s.with_editor(|e, db| e.open_html(db, &files, parent.as_deref())); });
 });
 #[cfg(not(target_os = "macos"))]
-const IMPORTS: [FileAction; 6] = [PROJECT, FIGMA_LINK, FIGMA_FILE, SKETCH_FILE, RELINK, HTML];
+const IMPORTS: [FileAction; 8] = [PROJECT, FIGMA_LINK, FIGMA_FILE, PAPER_LINK, SKETCH_FILE, PENPOT_FILE, RELINK, HTML];
 
 #[cfg(target_os = "macos")]
 pub fn install_file_menu(app: rune::App<App>) -> rune::App<App> {
@@ -190,7 +199,9 @@ pub fn menu_bar() -> Vec<rune::MenuItem<App>> {
         rune::MenuItem::separator().menu("File"),
         item(FIGMA_LINK),
         item(FIGMA_FILE),
+        item(PAPER_LINK),
         item(SKETCH_FILE),
+        item(PENPOT_FILE),
         item(RELINK),
         item(HTML),
         item(("file/close-tab", "Close Tab", |s, _| {
@@ -282,6 +293,7 @@ fn open_link(s: &mut App, tx: &mut Tx, url: &str) {
 // Rune's native menu bar is unavailable with Sheet's custom titlebar off macOS.
 #[cfg(not(target_os = "macos"))]
 pub fn file_button(t: &Theme) -> El {
+    use crate::icons::imports;
     crate::widgets::ghost(t, "file/menu", tr!("File")).on_press(|app: &mut App| {
         let item = |(id, title, _): FileAction| Item::new(id, crate::i18n::text(title));
         let keys = &app.prefs.shortcuts;
@@ -298,15 +310,17 @@ pub fn file_button(t: &Theme) -> El {
         let menu = if crate::LINKED {
             menu.item(item(NEW_DESIGN).icon(&solid::FILE_PLUS).keys(keys, Command::New))
                 .separator()
-                .item(item(FIGMA_FILE).icon(&solid::FILE_IMPORT).keys(keys, Command::FigmaFile))
+                .item(item(FIGMA_FILE).logo(&imports::FIGMA).keys(keys, Command::FigmaFile))
         } else {
             menu.item(item(NEW_DESIGN).icon(&solid::FILE_PLUS).keys(keys, Command::New))
                 .separator()
-                .item(item(FIGMA_LINK).icon(&solid::LINK).keys(keys, Command::FigmaLink))
-                .item(item(FIGMA_FILE).icon(&solid::FILE_IMPORT).keys(keys, Command::FigmaFile))
+                .item(item(FIGMA_LINK).logo(&imports::FIGMA).keys(keys, Command::FigmaLink))
+                .item(item(FIGMA_FILE).logo(&imports::FIGMA).keys(keys, Command::FigmaFile))
+                .item(item(PAPER_LINK).logo(&imports::PAPER).keys(keys, Command::PaperLink))
                 .item(item(RELINK).icon(&solid::LINK))
         };
-        let menu = menu.item(item(SKETCH_FILE).icon(&solid::FILE_IMPORT))
+        let menu = menu.item(item(SKETCH_FILE).logo(&imports::SKETCH))
+            .item(item(PENPOT_FILE).logo(&imports::PENPOT))
             .item(item(HTML).icon(&solid::CODE_XML).keys(keys, Command::Html))
         .separator()
         .item(item(RULERS).icon(&solid::RULER).keys(keys, Command::Rulers))
@@ -373,7 +387,7 @@ const LABEL: rune::TextStyle = rune::TextStyle { weight: 475.0, ..ty::MEDIUM };
 /// keeping the type and glyphs fully opaque even on a vibrant window.
 fn surface(t: &Theme, panel: El) -> El {
     let [highlight, contact, ambient] = elevation(t);
-    let panel = panel.radius(RADIUS).continuous_corners().clip_rounded(RADIUS)
+    let panel = panel.radius(RADIUS).continuous_corners()
         .border(0.5, if t.dark { Color::WHITE.alpha(0.14) } else { Color::BLACK.alpha(0.11) })
         .box_shadow(highlight).box_shadow(contact).box_shadow(ambient);
     if t.vibrancy {
@@ -394,7 +408,7 @@ pub fn view(t: &Theme, menu: &Menu, app: &App, window: f32) -> El {
     // Near the bottom a right-click menu moves up instead of shrinking to a scroll.
     let lowest = (window - height.min(MAX_HEIGHT) - GAP - 14.0).max(0.0);
     let (anchor_key, point) = match &menu.anchor {
-        Anchor::Key(k) | Anchor::Above(k) => (k.clone(), None),
+        Anchor::Key(k) | Anchor::Above(k) | Anchor::BelowEnd(k) => (k.clone(), None),
         Anchor::Point([x, y]) => (POINT_KEY.to_owned(), Some(el().key(POINT_KEY).absolute(*x, y.min(lowest)).size(1.0, 1.0))),
     };
     let branches = menu.entries.iter().any(|e| matches!(e, Entry::Item(i) if !i.children.is_empty()));
@@ -440,17 +454,21 @@ pub fn view(t: &Theme, menu: &Menu, app: &App, window: f32) -> El {
         list = list.child(footer(t, app));
     }
     let mut panel = col().key("menu/panel").role("menu").min_w(min_width).max_w(MAX_WIDTH);
-    if branches {
+    let dropdown = matches!(menu.anchor, Anchor::BelowEnd(_));
+    if !dropdown { panel = panel.clip_rounded(RADIUS); }
+    if branches || dropdown {
         panel = panel.focus_group().on_focus_group_move(|s: &mut App, _, _| {
             if let Some(m) = &mut s.menu { m.expanded = None; }
         }).on_escape(|s: &mut App, tx| {
-            if let Some(Menu { anchor: Anchor::Key(key), .. }) = s.menu.take() { tx.focus(key, true); }
+            if let Some(Menu { anchor: Anchor::Key(key) | Anchor::BelowEnd(key), .. }) = s.menu.take() { tx.focus(key, true); }
         });
     }
     let (side, align, gap) = if matches!(menu.anchor, Anchor::Above(_)) {
         panel = panel.focus_group().focus_return(anchor_key.clone()).modal(true, |s: &mut App| s.menu = None);
         // The toolbar extends six points beyond its buttons.
         (Side::Top, Align::Center, 6.0 + 8.0)
+    } else if dropdown {
+        (Side::Bottom, Align::End, GAP)
     } else {
         (Side::Bottom, Align::Start, GAP)
     };
@@ -473,7 +491,7 @@ pub fn view(t: &Theme, menu: &Menu, app: &App, window: f32) -> El {
 
 fn submenu(t: &Theme, parent: &Item, key: String, menu: &Menu, app: &App) -> El {
     let items = parent.children.iter().enumerate().map(|(n, item)| item_row(t, item, n, menu, app));
-    let panel = surface(t, col().key(SUBMENU).role("menu").label(parent.label.clone()).focus_group()
+    let panel = surface(t, col().clip_rounded(RADIUS).key(SUBMENU).role("menu").label(parent.label.clone()).focus_group()
         .w(154.0).padding(INSET).children(items))
         .anchored(key.clone(), Side::Right, Align::Center, INSET + 3.0);
     let close = move |s: &mut App, tx: &mut Tx| {
@@ -506,7 +524,7 @@ fn item_row(t: &Theme, item: &Item, n: usize, menu: &Menu, _app: &App) -> El {
     };
     if let Some(mark) = &item.mark {
         let glyph = match mark {
-            Mark::Glyph(symbol) => rune::icon(symbol, 16.0).color(ink),
+            Mark::Glyph(symbol) | Mark::Logo(symbol) => rune::icon(symbol, 16.0).color(ink),
             Mark::Library(lib, name, variant) => crate::icons::library_icon(*lib, name, *variant, 16.0, ink),
             Mark::Agent(agent) => agent_logo(*agent, 16.0, ink),
             #[cfg(target_os = "macos")]
@@ -514,7 +532,7 @@ fn item_row(t: &Theme, item: &Item, n: usize, menu: &Menu, _app: &App) -> El {
                 _app, id, "picker", _app.editor().is_some_and(|ed| ed.agent_motion.reduced.get()),
             )),
         };
-        r = r.child(glyph.opacity(if danger { 1.0 } else { 0.76 }));
+        r = r.child(glyph.opacity(if danger || matches!(mark, Mark::Logo(_)) { 1.0 } else { 0.76 }));
     }
     r = r.child(label(item.label.clone(), LABEL, ink)
         .truncate().help_when_truncated(item.label.clone()).grow(1.0).min_w(0.0));

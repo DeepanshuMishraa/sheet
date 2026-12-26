@@ -18,7 +18,6 @@ mod code_clipboard;
 mod figma_import;
 mod files;
 mod paper_import;
-mod sketch_import;
 mod relink;
 mod component_props;
 mod comments;
@@ -617,6 +616,15 @@ impl App {
     /// Closes design `id`'s tab, freeing its document, layout and history.
     /// Closing the tab shows the next one, or the files.
     pub fn close_tab(&mut self, id: &str) {
+        self.close_tab_inner(id, None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn close_failed_import(&mut self, id: &str, original_name: &str) {
+        self.close_tab_inner(id, Some(original_name));
+    }
+
+    fn close_tab_inner(&mut self, id: &str, failed_import: Option<&str>) {
         if self.figma_import.is_importing() { return; }
         self.menu = None;
         let Some(at) = self.tab_order.iter().position(|t| t == id) else { return };
@@ -653,7 +661,11 @@ impl App {
             // A confirmed delete owns its entire transaction, including for a blank tab.
             && !matches!(&self.screen, Screen::Home(h) if h.confirm_delete.as_ref().is_some_and(|c| c.id == id))
         {
-            match db.archive_untouched(id) {
+            let archived = match failed_import {
+                Some(name) => db.archive_untouched_named(id, name),
+                None => db.archive_untouched(id),
+            };
+            match archived {
                 Ok(true) => self.with_home(|h, db| h.refresh(db)),
                 Ok(false) => {}
                 Err(e) => failures.push(format!("Could not hide the blank design ({e}). It remains in your files.")),

@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 
 use crate::script::Interpreter;
 use crate::style::{Styles, escape, kebab, number, reset, safe, svg_name};
-use crate::{Holder, MAX_DEPTH, Parent, Writer, tag_allowed};
+use crate::{Holder, LayerState, MAX_DEPTH, Parent, Writer, state_attribute, tag_allowed};
 
 /// Layers one paste may draw from components.
 const MAX_DRAWN: usize = 50_000;
@@ -49,6 +49,7 @@ impl<'s> Scope<'s> {
 /// How the instance itself is styled where it was placed, for its outermost layer.
 #[derive(Clone, Default)]
 struct Outer<'o> {
+    state: LayerState,
     name: Option<String>,
     styles: Option<&'o Styles>,
     edits: Vec<&'o Value>,
@@ -64,7 +65,7 @@ struct Place<'p> {
 
 impl<'a> Writer<'a> {
     /// A pasted instance. `styles` are the ones it has on the canvas.
-    pub(crate) fn instance(&mut self, id: &'a str, node: &'a Value, styles: &Styles, holder: Holder, depth: usize) -> Result<(), String> {
+    pub(crate) fn instance(&mut self, id: &'a str, node: &'a Value, styles: &Styles, holder: Holder, depth: usize, state: LayerState) -> Result<(), String> {
         let reference = &node["ref"];
         let component = reference["id"].as_str().unwrap_or_default();
         let name = self.data["components"][component]["name"].as_str().unwrap_or("component").to_owned();
@@ -83,7 +84,7 @@ impl<'a> Writer<'a> {
         let start = self.html.len();
         let seen = self.seen.clone();
         let scope = Scope { path: "", edits: &reference["overrides"], seed: id };
-        let outer = Outer { name: Some(label), styles: Some(styles), edits: vec![&reference["overrides"]["$root"]] };
+        let outer = Outer { state, name: Some(label), styles: Some(styles), edits: vec![&reference["overrides"]["$root"]] };
         let place = Place { text: &Styles::default(), holder, depth };
         match self.render(component, &props, &scope, &outer, place) {
             Ok(()) => {
@@ -93,9 +94,9 @@ impl<'a> Writer<'a> {
                 self.html.truncate(start);
                 self.seen = seen;
                 self.warnings.insert(format!("The “{name}” component couldn't be drawn, so only the layers placed inside it came over."));
-                self.html.push_str(&format!("<div data-name=\"{}\"{}>", escape(&name), styles.attribute()));
+                self.html.push_str(&format!("<div{} data-name=\"{}\"{}>", state_attribute(state), escape(&name), styles.attribute()));
                 for child in self.children(id) {
-                    self.node(child, Parent::Layer(Holder::default()), depth + 1)?;
+                    self.node(child, Parent::Layer(Holder::default()), depth + 1, state)?;
                 }
                 self.html.push_str("</div>");
             }
@@ -190,6 +191,7 @@ impl<'a> Writer<'a> {
     /// `outer` is set for the outermost layers of an instance. `within` is the id of the layer
     /// that holds these, and `slot` marks text that came through a slot.
     fn drawn_children(&mut self, children: &[Value], within: &str, slot: &str, scope: &Scope<'_>, outer: Option<&Outer<'_>>, place: Place<'_>) -> Result<(), String> {
+        let state = outer.map(|o| o.state).unwrap_or_default();
         let (mut texts, mut slots) = (0, 0);
         for child in children {
             self.drawn += 1;
@@ -204,7 +206,7 @@ impl<'a> Writer<'a> {
                     edits.extend(outer.iter().flat_map(|o| o.edits.iter().copied()));
                     let mut styles = place.text.clone();
                     styles.set("display", "inline-block");
-                    self.letters("span", "", styles, std::slice::from_ref(child), &edits, place.holder);
+                    self.letters("span", state_attribute(state), styles, std::slice::from_ref(child), &edits, place.holder);
                 }
                 Some("slot") => {
                     let slot = format!("{slot}S{slots}-");
@@ -214,7 +216,7 @@ impl<'a> Writer<'a> {
                 Some("layer") => {
                     let id = child["id"].as_str().and_then(|id| self.data["nodes"].as_object()?.get_key_value(id)).map(|(id, _)| id.as_str());
                     if let Some(id) = id {
-                        self.node(id, Parent::Layer(place.holder), place.depth + 1)?;
+                        self.node(id, Parent::Layer(place.holder), place.depth + 1, state)?;
                     }
                 }
                 Some("instance") => self.nested(child, scope, outer, place)?,
@@ -228,6 +230,7 @@ impl<'a> Writer<'a> {
     /// An instance drawn by another component.
     fn nested(&mut self, drawn: &Value, scope: &Scope<'_>, outer: Option<&Outer<'_>>, place: Place<'_>) -> Result<(), String> {
         let path = scope.path(drawn["id"].as_str().unwrap_or_default());
+        let state = outer.map(|o| o.state).unwrap_or_default();
         let component = drawn["component"].as_str().unwrap_or_default();
         let own = [scope.edit(&path), scope.edit(&format!("{path}.$root"))];
         let mut props = drawn["props"].as_object().cloned().unwrap_or_default();
@@ -258,7 +261,7 @@ impl<'a> Writer<'a> {
             for edit in &edits {
                 self.shader_colors(&edit["propMeta"], &mut params);
             }
-            self.shader(name, &label, params, &styles);
+            self.shader(name, &label, params, &styles, state);
             return Ok(());
         }
         // What the component is given: its layers, unless a named prop holds some.
@@ -291,7 +294,7 @@ impl<'a> Writer<'a> {
         let mut edits = own.to_vec();
         edits.extend(outer.iter().flat_map(|o| o.edits.iter().copied()));
         let name = self.label(drawn, outer, &edits).or_else(|| self.data["components"][component]["name"].as_str().map(str::to_owned));
-        let outer = Outer { name, styles: outer.and_then(|o| o.styles), edits };
+        let outer = Outer { state, name, styles: outer.and_then(|o| o.styles), edits };
         let scope = Scope { path: &path, ..*scope };
         self.render(component, &props, &scope, &outer, Place { depth: place.depth + 1, ..place })
     }
@@ -337,6 +340,7 @@ impl<'a> Writer<'a> {
             self.drawings += 1;
         }
         let mut attrs = self.label(drawn, outer, &edits).map(|name| format!(" data-name=\"{}\"", escape(&name))).unwrap_or_default();
+        if let Some(outer) = outer { attrs.push_str(state_attribute(outer.state)); }
         for (key, value) in props.into_iter().flatten() {
             if matches!(key.as_str(), "style" | "id" | "className" | "class" | "data-name" | "hidden" | "children" | "dangerouslySetInnerHTML") {
                 continue;

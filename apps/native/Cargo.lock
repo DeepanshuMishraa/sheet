@@ -3742,6 +3742,7 @@ dependencies = [
  "sheet-layout",
  "sheet-model",
  "sheet-paper",
+ "sheet-penpot",
  "sheet-render",
  "sheet-server",
  "sheet-setup",
@@ -3754,6 +3755,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "zip",
 ]
 
 [[package]]
@@ -3877,8 +3879,11 @@ name = "sheet-paper"
 version = "1.0.6"
 dependencies = [
  "boa_engine",
+ "rustls",
  "serde_json",
  "sheet-css",
+ "sheet-model",
+ "tungstenite",
  "web-time",
 ]
 

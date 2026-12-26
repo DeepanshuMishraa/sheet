@@ -57,6 +57,7 @@ sheet-icons = { path = "crates/sheet-icons" }
 sheet-kits = { path = "crates/sheet-kits" }
 sheet-appkit = { path = "crates/sheet-appkit" }
 sheet-figma = { path = "crates/sheet-figma" }
+sheet-penpot = { path = "crates/sheet-penpot" }
 sheet-sketch = { path = "crates/sheet-sketch" }
 sheet-paper = { path = "crates/sheet-paper" }
 sheet-render = { path = "crates/sheet-render" }

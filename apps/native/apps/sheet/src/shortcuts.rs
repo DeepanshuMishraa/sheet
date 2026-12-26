@@ -150,6 +150,7 @@ commands! {
     }
     "Import" "file-import" {
         FigmaLink "figma-link" "Import Figma link";
+        PaperLink "paper-link" "Import Paper link";
         FigmaFile "figma-file" "Import Figma file";
         Html "html" "Import HTML";
         Svg "svg" "Create icon from SVG";
@@ -171,10 +172,10 @@ commands! {
 }
 
 impl Command {
-    /// Whether it can be used here. Tours and links to Figma stay on the desktop.
+    /// Whether it can be used here. Tours and link imports stay on the desktop.
     pub fn available(self) -> bool {
         use Command::*;
-        !crate::LINKED || !matches!(self, Welcome | GitTour | FigmaLink)
+        !crate::LINKED || !matches!(self, Welcome | GitTour | FigmaLink | PaperLink)
     }
 
     pub const TABS: [Self; 9] = [Self::Tab1, Self::Tab2, Self::Tab3, Self::Tab4, Self::Tab5,

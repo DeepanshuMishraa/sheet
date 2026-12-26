@@ -248,10 +248,10 @@ pub(super) fn pictures(images: &[NewImage], ids: &[String]) -> (Vec<Picture>, Ve
 }
 
 /// Whether a design names this picture address or path as it is.
-fn named(conn: &Connection, src: &str) -> rusqlite::Result<bool> {
+fn named(conn: &Connection, src: &str, except: Option<&str>) -> rusqlite::Result<bool> {
     let quoted = serde_json::Value::from(src).to_string();
-    let mut found = conn.prepare("SELECT canvas_document FROM design WHERE instr(canvas_document, ?1)")?;
-    let mut rows = found.query([&quoted[1..quoted.len() - 1]])?;
+    let mut found = conn.prepare("SELECT canvas_document FROM design WHERE id IS NOT ?2 AND instr(canvas_document, ?1)")?;
+    let mut rows = found.query((&quoted[1..quoted.len() - 1], except))?;
     while let Some(row) = rows.next()? {
         if Document::parse(&row.get::<_, String>(0)?).is_ok_and(|doc| assets::outside(&doc).contains(src)) { return Ok(true); }
     }
@@ -434,13 +434,19 @@ impl Db {
     fn check_sources(&self, design: &str, before: &Document, transaction: &Transaction) -> Result<Vec<String>, DbError> {
         let after = Document::clone(before).apply_indexed_with_progress(transaction, &mut |_, _| {})
             .map_err(|(operation, source)| DbError::Apply { design: design.into(), operation, source })?.document;
+        self.guard_sources(design, before, &after)
+    }
+
+    /// Check other designs separately so this works both before applying a guest
+    /// edit and inside an import transaction after the new document was written.
+    pub(super) fn guard_sources(&self, design: &str, before: &Document, after: &Document) -> Result<Vec<String>, DbError> {
         let had = assets::outside(before);
         let note = |src: &str| self.conn.execute("INSERT OR IGNORE INTO guest_source (src) VALUES (?1)", [src]).map_err(sql("note a guest's picture"));
         // Says that guests have edited designs here, whatever they brought.
         note("")?;
         let mut noted = Vec::new();
-        for src in assets::outside(&after).difference(&had) {
-            if !named(&self.conn, src).map_err(sql("look for a picture"))? && note(src)? > 0 { noted.push(src.clone().into_owned()); }
+        for src in assets::outside(after).difference(&had) {
+            if !named(&self.conn, src, Some(design)).map_err(sql("look for a picture"))? && note(src)? > 0 { noted.push(src.clone().into_owned()); }
         }
         Ok(noted)
     }
@@ -453,7 +459,7 @@ impl Db {
                 conn.busy_timeout(crate::BUSY_TIMEOUT)?;
                 let (edited, brought): (bool, bool) = conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM guest_source), EXISTS(SELECT 1 FROM guest_source WHERE src = ?1)", [src], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                Ok(brought || (edited && !named(&conn, src)?))
+                Ok(brought || (edited && !named(&conn, src, None)?))
             }).unwrap_or(true)
     }
 

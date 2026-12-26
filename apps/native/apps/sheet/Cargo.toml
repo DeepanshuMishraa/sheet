@@ -20,6 +20,7 @@ sheet-db = { workspace = true }
 sheet-icons = { workspace = true }
 sheet-kits = { workspace = true }
 sheet-figma = { workspace = true }
+sheet-penpot = { workspace = true }
 sheet-sketch = { workspace = true }
 sheet-paper = { workspace = true }
 sheet-render = { workspace = true }
@@ -57,6 +58,7 @@ rune-i18n = { workspace = true, features = ["codegen"] }
 [dev-dependencies]
 rusqlite = { workspace = true }
 tempfile = "3"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
 
 [features]
 # Rune's headless tooling (--snap, --script, --trace) in release builds, for profiling.
