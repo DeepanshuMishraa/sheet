@@ -239,7 +239,8 @@ struct Job {
     progress: SharedProgress,
     names: Vec<String>,
     started: Instant,
-    new_design: bool,
+    /// Only the file that created this target may archive it on failure.
+    created_name: Option<String>,
     target: Option<Target>,
     into: Destination,
     receiver: Receiver<(Option<String>, Result<Decoded, String>)>,
@@ -392,7 +393,7 @@ impl App {
                     progress: Default::default(),
                     names,
                     started: Instant::now(),
-                    new_design: false,
+                    created_name: None,
                     target,
                     into,
                     receiver,
@@ -511,8 +512,7 @@ impl App {
         result: Result<Decoded, String>,
         tx: &mut Tx,
     ) {
-        let new_design = job.target.is_none();
-        if new_design {
+        if job.target.is_none() {
             if let Err(error) = &result {
                 job.failures += 1;
                 job.reports.extend([name.unwrap_or(job.format.name()).to_owned(), error.clone()]);
@@ -532,12 +532,12 @@ impl App {
                 self.import_error("Couldn't create a design for the import.".into());
                 return;
             };
+            job.created_name = Some(design_name.to_owned());
             job.target = Some(Target::of(editor));
             crate::tabs::reveal_active(self, tx);
         }
         #[cfg(target_arch = "wasm32")]
         {
-            job.new_design = new_design;
             let Some(target) = &job.target else { return };
             let editor = match &mut self.screen {
                 Screen::Editor(editor) if editor.design.id == target.design => Some(editor.as_mut()),
@@ -555,11 +555,11 @@ impl App {
             self.finish_import_apply(job, result);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        self.apply_on_worker(job, new_design, result);
+        self.apply_on_worker(job, result);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn apply_on_worker(&mut self, job: &mut Job, new_design: bool, result: Result<Decoded, String>) {
+    fn apply_on_worker(&mut self, job: &mut Job, result: Result<Decoded, String>) {
         let Some(target) = &job.target else { return };
         let editor = match &mut self.screen {
             Screen::Editor(editor) if editor.design.id == target.design => Some(editor.as_mut()),
@@ -576,7 +576,6 @@ impl App {
             }
             _ => Err("The import's design was closed. Reopen it and import again.".into()),
         };
-        job.new_design = new_design;
         let (sender, receiver) = mpsc::sync_channel(1);
         let target = target.clone();
         let into = job.into.clone();
@@ -611,6 +610,7 @@ impl App {
             };
             editor
         });
+        let created_name = job.created_name.take();
         match result {
             Ok(done) => {
                 job.revisions.push(done.revision);
@@ -640,8 +640,10 @@ impl App {
             Err(reason) => {
                 job.failures += 1;
                 job.reports.push(reason.clone());
-                if job.new_design {
-                    if let Some(target) = job.target.take() { self.close_tab(&target.design); }
+                if let Some(name) = created_name {
+                    if let Some(target) = job.target.take() {
+                        self.close_failed_import(&target.design, &name);
+                    }
                     self.import_error(reason);
                 } else if let Some(editor) = editor {
                     editor.status = Some(reason.clone());
@@ -1017,7 +1019,7 @@ mod tests {
             target: Some(target), into: Destination::Pages, receiver, applying: None,
             received: true, imported: 2, revisions: vec![], failures: 0, reports,
             advisories: vec![early.clone(), late.clone()], progress: Default::default(),
-            names: vec!["first.fig".into(), "second.fig".into()], started: Instant::now(), new_design: false,
+            names: vec!["first.fig".into(), "second.fig".into()], started: Instant::now(), created_name: None,
         });
         let report = app.editor().unwrap().figma_report.as_ref().unwrap();
         assert_eq!(report.advisories, vec![early, late]);
@@ -1059,7 +1061,7 @@ mod tests {
             format: Format::Figma,
             target: Some(target), into: Destination::Pages, receiver, applying: Some(applying),
             received: true, imported: 0, revisions: Vec::new(), failures: 0, reports: Vec::new(), advisories: Vec::new(),
-            progress: progress.clone(), names: vec!["test.fig".into()], started: Instant::now(), new_design: false,
+            progress: progress.clone(), names: vec!["test.fig".into()], started: Instant::now(), created_name: None,
         });
         let mut rt = Runtime::new(app, crate::view, (1100., 760.), rune::Env::default());
         let started = Instant::now();
@@ -1177,7 +1179,7 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         rt.state.figma_import.job = Some(Job {
             format: Format::Paper, applying: None, progress: Default::default(), names: vec!["Paper link".into()],
-            started: Instant::now(), new_design: false, target: None, into: Destination::Pages,
+            started: Instant::now(), created_name: None, target: None, into: Destination::Pages,
             receiver, received: false, imported: 0, revisions: vec![], failures: 0, reports: vec![], advisories: vec![],
         });
         sender.send((None, Ok(Decoded::Paper(file)))).unwrap();
@@ -1239,7 +1241,7 @@ mod tests {
             progress: Default::default(),
             names: vec!["broken.fig".into(), "good.fig".into()],
             started: Instant::now(),
-            new_design: false,
+            created_name: None,
             target: None,
             into: Destination::Pages,
             receiver,
@@ -1317,7 +1319,7 @@ mod tests {
                 rt.state.figma_import.job = Some(Job {
                     format: Format::Figma,
                     applying: None, progress: Default::default(), names: vec![],
-                    started: Instant::now(), new_design: false, target: Some(target),
+                    started: Instant::now(), created_name: None, target: Some(target),
                     into: Destination::Pages, receiver, received: false, imported: 0,
                     revisions: vec![], failures: 0, reports: vec![], advisories: vec![],
                 });
@@ -1503,7 +1505,7 @@ mod tests {
         app.figma_import.job = Some(Job {
             format: Format::Figma,
             applying: None, progress: Default::default(), names: vec!["card.fig".into()], started: Instant::now(),
-            new_design: false, target: Some(target.clone()), into: Destination::Pages, receiver, received: false,
+            created_name: None, target: Some(target.clone()), into: Destination::Pages, receiver, received: false,
             imported: 0, revisions: Vec::new(), failures: 0, reports: Vec::new(), advisories: Vec::new(),
         });
 

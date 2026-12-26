@@ -121,7 +121,6 @@ impl Mapper {
         let id = node.id().to_owned();
         self.operations.push(Operation::NodeInsert { node });
         self.node_count += 1;
-        self.layer_count += 1;
         Ok(id)
     }
 
@@ -276,6 +275,8 @@ impl Mapper {
 
         self.apply_appearance(shape, label, kind, &mut node);
         let element_id = self.push(node)?;
+        // A page container uses a node slot, but only shapes count as imported layers.
+        self.layer_count += 1;
 
         match kind {
             "frame" | "group" => {

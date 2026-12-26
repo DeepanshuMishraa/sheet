@@ -188,12 +188,70 @@ mod tests {
         assert!(report.summary.contains("Sketch"));
     }
 
+    fn empty_penpot(dir: &std::path::Path) -> PathBuf {
+        use std::io::Write;
+        let path = dir.join("Empty.penpot");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for (entry, json) in [
+            ("manifest.json", r#"{"type":"penpot/export-files","version":1,"files":[{"id":"file","name":"Empty"}]}"#),
+            ("files/file/pages/page.json", r#"{"name":"Blank","index":0}"#),
+        ] {
+            zip.start_file(entry, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(json.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        path
+    }
+
+    fn penpot_card() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/sheet-penpot/tests/fixtures/penpot-library-card.penpot")
+    }
+
+    #[test]
+    fn failed_import_archives_only_the_new_blank_design() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::init_at(dir.path().join("sheet.db"), true);
+        let prior = app.db.as_ref().unwrap().create("Empty").unwrap();
+        let rt = pick(app, "menu/item/3/penpot", "penpot", Some(vec![empty_penpot(dir.path())]));
+        let crate::Screen::Home(home) = &rt.state.screen else { panic!("expected Home") };
+        assert!(home.error.as_deref().is_some_and(|e| e.contains("No editable Penpot layers")), "{:?}", home.error);
+        assert!(rt.state.tab_order.is_empty());
+        assert_eq!(home.designs.len(), 1);
+        assert_eq!(home.designs[0].id, prior.id);
+        let db = rt.state.db.as_ref().unwrap();
+        let active = db.list(sheet_db::Listing::Active).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, prior.id);
+        let archived = db.list(sheet_db::Listing::Archived).unwrap();
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].name, "Empty");
+    }
+
+    #[test]
+    fn failed_import_in_a_batch_keeps_the_successful_file_open_in_either_order() {
+        for empty_first in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let app = App::init_at(dir.path().join("sheet.db"), true);
+            let mut paths = vec![empty_penpot(dir.path()), penpot_card()];
+            if !empty_first { paths.reverse(); }
+            let rt = pick(app, "menu/item/3/penpot", "penpot", Some(paths));
+            let editor = rt.state.editor().expect("imported card");
+            assert!(!editor.doc.nodes.is_empty());
+            let db = rt.state.db.as_ref().unwrap();
+            let active = db.list(sheet_db::Listing::Active).unwrap();
+            assert_eq!(active.len(), 1);
+            assert_eq!(active[0].id, editor.design.id);
+            assert_eq!(active[0].revision, 1);
+            assert_eq!(db.list(sheet_db::Listing::Archived).unwrap().len(), usize::from(empty_first));
+        }
+    }
+
     #[test]
     fn penpot_from_home_saves_editable_layers_in_one_undo_step() {
         let dir = tempfile::tempdir().expect("library");
         let app = App::init_at(dir.path().join("sheet.db"), true);
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../crates/sheet-penpot/tests/fixtures/penpot-library-card.penpot");
+        let path = penpot_card();
         let mut rt = pick(app, "menu/item/3/penpot", "penpot", Some(vec![path]));
         let editor = rt.state.editor().expect("new design");
         let saved = rt.state.db.as_ref().unwrap().get(&editor.design.id).unwrap();

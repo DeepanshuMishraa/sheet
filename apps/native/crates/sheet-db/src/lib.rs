@@ -656,14 +656,21 @@ impl Db {
     /// Only a pristine scratch file may leave the active list on tab close. Check
     /// the store in the same statement as the write: a parked tab can be stale.
     pub fn archive_untouched(&self, id: &str) -> Result<bool, DbError> {
+        self.archive_untouched_named(id, "Untitled")
+    }
+
+    /// A failed import can start with a file name. Match the name supplied at
+    /// creation so a concurrent rename protects it even within the same millisecond.
+    pub fn archive_untouched_named(&self, id: &str, original_name: &str) -> Result<bool, DbError> {
         let changed = self.conn.execute(
             "UPDATE design SET archived_at = ?3
              WHERE id = ?1 AND user_id = ?2 AND archived_at IS NULL AND revision = 0
-               AND name = 'Untitled' AND created_at = updated_at
+               AND name = ?4 AND created_at = updated_at
                AND NOT EXISTS (SELECT 1 FROM design_comment WHERE design_id = ?1 AND user_id = ?2)
+               AND NOT EXISTS (SELECT 1 FROM comment_thread WHERE design_id = ?1 AND user_id = ?2)
                AND NOT EXISTS (SELECT 1 FROM asset WHERE design_id = ?1 AND user_id = ?2)
                AND NOT EXISTS (SELECT 1 FROM canvas_transaction WHERE design_id = ?1 AND user_id = ?2)",
-            params![id, LOCAL_USER, now_ms()],
+            params![id, LOCAL_USER, now_ms(), original_name],
         ).map_err(sql("archive an untouched design"))?;
         if changed > 0 {
             self.signal_if_committed();
@@ -1636,6 +1643,33 @@ mod tests {
         assert!(second.editor_focus().expect("archived").is_none());
         first.delete(&id).expect("delete");
         assert!(second.editor_focus().expect("deleted").is_none());
+    }
+
+    #[test]
+    fn failed_import_cleanup_protects_named_tabs_and_concurrent_changes() {
+        let db = Db::in_memory().unwrap();
+        let blank = db.create("Card").unwrap();
+        assert!(!db.archive_untouched(&blank.id).unwrap());
+        assert!(!db.archive_untouched_named(&blank.id, "Other").unwrap());
+        assert!(db.archive_untouched_named(&blank.id, "Card").unwrap());
+
+        let renamed = db.create("Card").unwrap();
+        db.rename(&renamed.id, "Keep").unwrap();
+        assert!(!db.archive_untouched_named(&renamed.id, "Card").unwrap());
+
+        let edited = db.create("Card").unwrap();
+        let mut doc = db.get(&edited.id).unwrap().document;
+        doc.name = "Changed".into();
+        db.save(&edited.id, &doc, 0).unwrap();
+        assert!(!db.archive_untouched_named(&edited.id, "Card").unwrap());
+
+        let commented = db.create("Card").unwrap();
+        db.create_comment(&commented.id, "layer", "Card", "Keep this").unwrap();
+        assert!(!db.archive_untouched_named(&commented.id, "Card").unwrap());
+
+        let illustrated = db.create("Card").unwrap();
+        db.create_asset(Some(&illustrated.id), "Picture", "image/png", b"picture").unwrap();
+        assert!(!db.archive_untouched_named(&illustrated.id, "Card").unwrap());
     }
 
     #[test]

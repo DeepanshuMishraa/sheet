@@ -350,6 +350,8 @@ async fn follow_design(handle: Handle, access: Access, design: String, closed: A
 
 /// Has the desktop make a design the page already shows, then follows it.
 async fn make(handle: Handle, access: Access, design: String, name: String, closed: Arc<AtomicBool>) {
+    // A synchronous file import can discard the local copy before this task starts.
+    if closed.load(Ordering::Relaxed) { return; }
     let body = serde_json::json!({ "id": design, "name": name }).to_string();
     let mut failures = 0;
     loop {
@@ -763,6 +765,11 @@ impl App {
     fn gone(&mut self, design: &str) {
         self.drop_design(design);
         self.show_error("That design was deleted on your computer.".into());
+    }
+
+    pub(super) fn close_failed_import(&mut self, id: &str, _original_name: &str) {
+        // Browser imports finish in the same turn as create(), before make() runs.
+        self.drop_design(id);
     }
 
     fn drop_design(&mut self, design: &str) {

@@ -729,6 +729,26 @@ fn synthetic_root_is_never_imported_and_dropped_roots_do_not_shift_the_page() {
 }
 
 #[test]
+fn empty_pages_alone_do_not_count_as_editable_layers() {
+    let bytes = archive(
+        manifest(1),
+        &[
+            page_entry("page", "One"),
+            (
+                "files/file/pages/second.json",
+                json!({ "name": "Two", "index": 1 }),
+            ),
+        ],
+    );
+    let import = from_bytes(&bytes).expect("two blank pages");
+    let doc = Document::empty("design", "Design", 1.0);
+    assert!(matches!(
+        import.plan(&doc, Placement::Pages),
+        Err(message) if message.contains("No editable Penpot layers")
+    ));
+}
+
+#[test]
 fn open_pages_keep_their_penpot_background() {
     let bytes = archive(
         manifest(1),
@@ -771,6 +791,7 @@ fn open_pages_keep_their_penpot_background() {
     let import = from_bytes(&bytes).expect("pages archive");
     let original = Document::empty("design", "Design", 1.0);
     let plan = import.plan(&original, Placement::Pages).expect("plan");
+    assert_eq!(plan.layer_count, 2, "one shape on each page");
     let applied = original
         .apply(&Transaction::new("Import Penpot", plan.operations))
         .expect("apply");

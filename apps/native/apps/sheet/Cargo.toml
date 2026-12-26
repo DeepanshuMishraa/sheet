@@ -58,6 +58,7 @@ rune-i18n = { workspace = true, features = ["codegen"] }
 [dev-dependencies]
 rusqlite = { workspace = true }
 tempfile = "3"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
 
 [features]
 # Rune's headless tooling (--snap, --script, --trace) in release builds, for profiling.
