@@ -65,6 +65,38 @@ fn packed_theme_modes_apply_above_on_and_inside_the_component_only() {
 }
 
 #[test]
+fn packed_animation_names_leave_shared_colour_variables_intact() {
+    use sheet_model::{Condition, Operation, Transaction, component_pack::Snapshot, jsx};
+    let source = Document::empty("source", "Source", 0.);
+    let panel = source.import_component(&jsx::Import {
+        symbol: "Panel".into(),
+        code: "function Panel() { return <article className='panel'><span /></article>; }".into(),
+        css: Some("@keyframes red { to { opacity: 0 } }
+            .panel { --token: red; color: var(--token); animation: var(--token) 1s }
+            span { --alias: var(--token); color: var(--alias); animation-name: var(--alias) }".into()),
+        ..Default::default()
+    }).unwrap();
+    let source = source.apply(&Transaction::new("Panel", panel.operations)).unwrap().document;
+    let dest = Document::empty("dest", "Destination", 0.);
+    let (id, mut ops) = Snapshot::capture(&source, &panel.component_id).unwrap().plan(&dest).unwrap();
+    ops.push(Operation::InstanceCreate {
+        id: None, component_id: id, root_id: Some("placed".into()), parent_id: None, order: 1.,
+        props: Default::default(), slots: Default::default(),
+    });
+    let doc = dest.apply(&Transaction::new("Place", ops)).unwrap().document;
+    let name = doc.stylesheets.values().flat_map(|s| s.rules.values()).flat_map(|r| &r.conditions)
+        .find_map(|c| match c { Condition::Keyframes { name, .. } => Some(name), _ => None }).unwrap();
+    assert_ne!(name, "red");
+    let child = doc.index().children("placed")[0].clone();
+    let ids = ["placed".to_owned(), child.clone()].into();
+    let styles = StyledTree::matched_declarations(&doc, &None, Env { viewport: (800., 600.) }, &ids, &Default::default());
+    assert_eq!(styles["placed"]["color"], "red");
+    assert_eq!(styles["placed"]["animation"], format!("{name} 1s"));
+    assert_eq!(styles[&child]["color"], "red");
+    assert_eq!(&styles[&child]["animation-name"], name);
+}
+
+#[test]
 fn repeated_cards_match_the_uncached_inspection_cascade() {
     use crate::cascade::DynamicState;
     let html = "<style>

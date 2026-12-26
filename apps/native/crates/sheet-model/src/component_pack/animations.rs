@@ -1,5 +1,5 @@
 //! Keyframe names are global in exported HTML, even for rules with scoped selectors.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{Definition, inputs, styles};
 use crate::{Condition, Node, Operation, Override, new_id};
@@ -33,40 +33,83 @@ pub(super) fn scope(definitions: &[Definition], mapped: &HashMap<String, String>
     let inputs = inputs::values(definitions).into_iter().filter_map(|(id, values)| {
         mapped.get(&id).map(|id| (id.as_str(), values))
     }).collect();
-    // Follow var() links only from animation properties. A colour or font with
-    // the same spelling as a keyframe must keep its original value.
-    let mut refs = HashMap::<String, Vec<String>>::new();
-    visit(ops, &inputs, |key, value| {
-        styles::references(value, |name| refs.entry(key.to_owned()).or_default().push(format!("--{name}")));
-    });
-    let mut properties = HashMap::new();
+    // A name like "linear" can be a keyframe in animation-name and an easing
+    // in the shorthand. Give each grammar its own copies of affected variables.
     for (property, longhand) in [("animation-name", true), ("animation", false)] {
-        let mut queue = vec![property.to_owned(), format!("-webkit-{property}")];
-        while let Some(key) = queue.pop() {
-            if let Some(deps) = refs.remove(&key) { queue.extend(deps); }
-            properties.insert(key, longhand);
+        let prefixed = format!("-webkit-{property}");
+        let animation = |key: &str| key == property || key == prefixed;
+        let mut refs = HashMap::<String, Vec<String>>::new();
+        let mut users = HashMap::<String, Vec<String>>::new();
+        let mut changed = Vec::new();
+        visit(ops, &inputs, &Names::new(), |key, value| {
+            if !animation(key) && !key.starts_with("--") { return }
+            styles::references(value, |name| {
+                refs.entry(key.into()).or_default().push(format!("--{name}"));
+                users.entry(format!("--{name}")).or_default().push(key.into());
+            });
+            if key.starts_with("--") {
+                let mut copy = value.clone();
+                rewrite(&mut copy, names, longhand);
+                if copy != *value { changed.push(key.to_owned()); }
+            }
+        });
+        // Copy only the paths from an animation to a renamed keyframe. Other
+        // inputs (e.g. duration) stay live, and colour consumers keep the originals.
+        let mut affected = HashSet::new();
+        while let Some(key) = changed.pop() {
+            if let Some(parents) = users.remove(&key) { changed.extend(parents); }
+            affected.insert(key);
         }
+        let mut copies = Names::new();
+        let mut queue = vec![property.to_owned(), prefixed.clone()];
+        while let Some(key) = queue.pop() {
+            if !affected.remove(&key) { continue }
+            if let Some(deps) = refs.remove(&key) { queue.extend(deps); }
+            if let Some(name) = key.strip_prefix("--") { copies.insert(name.into(), new_id("motion")); }
+        }
+        visit(ops, &inputs, &copies, |key, value| {
+            if animation(key) || key.strip_prefix("--").is_some_and(|name| copies.contains_key(name)) {
+                styles::rewrite(value, &copies);
+                rewrite(value, names, longhand);
+            }
+        });
     }
-    visit(ops, &inputs, |key, value| {
-        if let Some(&longhand) = properties.get(key) { rewrite(value, names, longhand); }
-    });
 }
 
-fn visit(ops: &mut [Operation], inputs: &HashMap<&str, inputs::Values>, mut apply: impl FnMut(&str, &mut String)) {
+/// Keep each copy beside its original so selectors, inheritance, overrides and
+/// JSX bindings still determine the winning value.
+fn declarations<K: AsRef<str> + From<String> + Ord, V: Clone>(
+    values: &mut BTreeMap<K, V>, copies: &Names, mut apply: impl FnMut(&str, &mut V),
+) {
+    let mut extra = Vec::new();
+    for (key, value) in &mut *values {
+        let key = key.as_ref();
+        if let Some(new) = key.strip_prefix("--").and_then(|name| copies.get(name)) {
+            let mut copy = value.clone();
+            apply(key, &mut copy);
+            extra.push((K::from(format!("--{new}")), copy));
+        } else {
+            apply(key, value);
+        }
+    }
+    values.extend(extra);
+}
+
+fn visit(ops: &mut [Operation], inputs: &HashMap<&str, inputs::Values>, copies: &Names, mut apply: impl FnMut(&str, &mut String)) {
     for op in ops {
         let sheet = match op {
             Operation::StylesheetInsert { stylesheet } => Some(stylesheet),
             Operation::ComponentDefine { component, template, stylesheet } => {
                 for node in template {
                     if let Node::Element(e) = node {
-                        for (key, value) in &mut e.styles { apply(key, value); }
+                        declarations(&mut e.styles, copies, &mut apply);
                     }
                 }
                 if let Some(program) = &mut component.program {
                     for part in program.parts.values_mut() {
-                        for (key, expr) in &mut part.styles {
+                        declarations(&mut part.styles, copies, |key, expr| {
                             inputs::visit(expr, &inputs[component.id.as_str()], &mut |value| apply(key, value));
-                        }
+                        });
                     }
                 }
                 stylesheet.as_mut()
@@ -74,9 +117,9 @@ fn visit(ops: &mut [Operation], inputs: &HashMap<&str, inputs::Values>, mut appl
             Operation::InstanceRestore { instance } => {
                 for item in instance.overrides.values_mut() {
                     if let Override::Attributes { properties, .. } | Override::CustomProperties { properties } = item {
-                        for (key, value) in properties {
+                        declarations(properties, copies, |key, value| {
                             if let Some(value) = value { apply(key, value); }
-                        }
+                        });
                     }
                 }
                 None
@@ -85,7 +128,7 @@ fn visit(ops: &mut [Operation], inputs: &HashMap<&str, inputs::Values>, mut appl
         };
         if let Some(sheet) = sheet {
             for rule in sheet.rules.values_mut() {
-                for (key, value) in &mut rule.declarations { apply(key, value); }
+                declarations(&mut rule.declarations, copies, &mut apply);
             }
         }
     }

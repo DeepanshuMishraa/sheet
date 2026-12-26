@@ -216,7 +216,7 @@ fn reference_ranges(value: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
-fn rewrite(value: &mut String, names: &HashMap<String, String>) {
+pub(super) fn rewrite(value: &mut String, names: &HashMap<String, String>) {
     let mut last = 0;
     let mut out = String::new();
     for (start, name) in reference_ranges(value) {
