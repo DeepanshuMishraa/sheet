@@ -185,10 +185,12 @@ The table lists unconditional schema requirements. Choose the other inputs by in
 
 ## Read results before continuing
 
-- `context` with `op:"listDesigns"` and `name` returns `designId`, `revision`,
-  and `outline` on a unique exact name match. Otherwise, or with `name`
-  omitted, it returns the design list (entries have `id`, `name`, `revision`,
-  and agents). `blank: true` marks an empty canvas.
+- `context` with `op:"listDesigns"` and `name` returns `designId`, `revision`
+  and `outline` from one snapshot for a unique exact match. Zero or multiple
+  matches, or omitting `name`, return the design list (entries have `id`,
+  `name`, `revision` and agents). If the outline fails, omit `name` to recover
+  the ID. See [nesting repair](tool-workflows.md#repair-a-deeply-nested-design).
+  `blank: true` marks an empty canvas.
   The macOS app bundle also returns a local `openUrl`
   for the design. You can always open a design by pasting its ID into Sheet’s
   search palette (⌘K on macOS, Ctrl+K elsewhere). `getWebDocument` returns `status: "ready"`,

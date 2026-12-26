@@ -248,3 +248,17 @@ unless the last call already returned a complete final preview.
 | Styling didn't change | Inspect `inline`, winning declarations, `var()` values, actual container width and selector matches. Patch the winning source rather than stacking overrides. |
 | Missing ID or bound-node rejection | Refresh the outline and bindings. Use an instance prop, override or slot, or edit the template when a shared change is intended. |
 | Too large / no drawn area | Narrow `rootId`, use a drawn ancestor or lower `pixelRatio` (8192 px per side limit). If rendering still fails, keep valid work and report what remains unchecked. |
+
+### Repair a deeply nested design
+
+If an older design exceeds 128 nested elements, back up the library and assets
+before repair. With the ID from `context` (`{"op":"listDesigns"}`), call `inspect`
+with `op:"getWebDocument"`, `designId` and `fields:["roots","nodes"]` to read
+the revision and `parentId` links without rendering.
+
+Call `edit` with `op:"applyWebTransaction"`, `designId`, the revision you read
+as `expectedRevision`, `dryRun:true` and a `transaction` containing only
+`node.move` operations. Bring every branch within the limit in one transaction.
+Omit `checkOverflowIn` because it requires layout.
+When both `valid` and `fresh` are true, apply the same transaction without
+`dryRun` and check the layout.

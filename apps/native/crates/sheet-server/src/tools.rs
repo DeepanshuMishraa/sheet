@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use sheet_db::{Applied, Db, DesignHead, Listing, now_ms};
+use sheet_db::{Applied, Db, DesignHead, DesignLookup, Listing, now_ms};
 use sheet_model::frames::{DeviceFrame, FRAME_PRESET_GROUPS, FrameSpec, NEW_FRAME_SIZE, PageSpec, find_preset, frame_node_with_device, page_node, status};
 use sheet_model::{Document, Node, Operation, Transaction};
 
@@ -393,6 +393,7 @@ impl<'a> std::ops::Deref for Call<'a> {
 }
 
 impl Ctx<'_> {
+    #[cfg(test)]
     pub(crate) fn call(&self, name: &str, args: &Value) -> Out {
         Call { ctx: self, commit: OnceCell::new(), id: None }.execute(name, args)
     }
@@ -465,27 +466,32 @@ fn ops_outcome(applied: Applied) -> Result<(i64, Vec<String>), ToolError> {
 
 impl crate::Shared {
     pub(super) fn call_named_design(&self, ctx: &Ctx<'_>, name: &str) -> (Out, Option<Company>) {
-        let list = match ctx.db.design_heads(Listing::Active) {
-            Ok(list) => list,
+        let (found, doc) = match ctx.db.lookup_design(name) {
+            Ok(DesignLookup::Unique(found, doc)) => (found, doc),
+            Ok(DesignLookup::List(list)) => return (Ok(ctx.list_designs(list)), None),
+            Err(error @ sheet_db::DbError::Document { source: sheet_model::ParseError::TooDeep, .. }) => {
+                return (Err(ToolError(format!("{error}. To find the design ID, retry `context` with `op: \"listDesigns\"` and omit `name`."))), None);
+            }
             Err(error) => return (Err(error.into()), None),
         };
-        let mut matches = list.iter().filter(|d| d.name == name);
-        let Some(found) = matches.next() else { return (Ok(ctx.list_designs(list)), None) };
-        if matches.next().is_some() {
-            return (Ok(ctx.list_designs(list)), None);
-        }
-        let (outline, company) = self.call_tool(ctx, "getTreeSummary", &json!({"designId":found.id}));
-        (outline.map(|mut summary| {
+        let args = json!({"designId":found.id});
+        self.with_presence(ctx, "getTreeSummary", &args, |call| {
+            let mut summary = call.tree_summary_at(&args, doc, found.revision)?;
             summary["designId"] = json!(found.id);
             summary["name"] = json!(found.name);
-            summary
-        }), company)
+            Ok(summary)
+        })
     }
 
     pub(super) fn call_tool(&self, ctx: &Ctx<'_>, name: &str, args: &Value) -> (Out, Option<Company>) {
         if let Err(error) = refuse_draft(args) { return (Err(error), None); }
+        self.with_presence(ctx, name, args, |call| call.execute(name, args))
+    }
+
+    fn with_presence(&self, ctx: &Ctx<'_>, name: &str, args: &Value, execute: impl FnOnce(&Call<'_>) -> Out) -> (Out, Option<Company>) {
+        let mut call = Call { ctx, commit: OnceCell::new(), id: None };
         if ctx.agent.session.is_empty() || name == "finishWork" {
-            return (ctx.call(name, args), None);
+            return (execute(&call), None);
         }
         // getSelection normally has no designId. Resolve it once so the signal
         // and the actual read refer to the same editor, even across tab switches.
@@ -503,7 +509,7 @@ impl crate::Shared {
             Some((f, _)) => f.design_id.as_str(),
             None => match opt_str(args, "designId") {
                 Some(design) => design,
-                None => return (ctx.call(name, args), None),
+                None => return (execute(&call), None),
             },
         };
         let nodes = touched_nodes(name, args);
@@ -517,11 +523,11 @@ impl crate::Shared {
         };
         let keyed_upload = name == "uploadAsset" && args.get("idempotencyKey").is_some();
         let id = self.begin_call(ctx.agent, design, name, &nodes, intent, keyed_upload);
-        let call = Call { ctx, commit: OnceCell::new(), id };
+        call.id = id;
         let result = if let Some(focus) = &focus {
             ctx.selection_at(args, Some(focus))
         } else {
-            call.execute(name, args)
+            execute(&call)
         };
         let success = result.as_ref().is_ok_and(|v| v["reason"] != "stale" && v["unresolved"].as_array().is_none_or(Vec::is_empty));
         let inactive = result.as_ref().is_ok_and(|v| v["applied"] == false || v["duplicate"] == true);

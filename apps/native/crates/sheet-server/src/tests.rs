@@ -1197,7 +1197,13 @@ fn legacy_deep_design_can_be_inspected_and_repaired_without_rendering() {
         }));
     }
     let revision = db.save(&design, &doc, 0).expect("legacy row");
-    let read = ctx.call("getWebDocument", &json!({"designId":design,"nodeIds":["2"]})).unwrap_or_else(|e| panic!("{}", e.0));
+    let shared = crate::Shared::new(Default::default(), ctx.presence.clone());
+    let lookup = |args| crate::tool_catalog::call(&shared, &ctx, "context", &args).0;
+    let error = lookup(json!({"op":"listDesigns","name":"Legacy"})).expect_err("cannot outline a deep tree");
+    assert!(error.0.contains("nested elements") && error.0.contains("listDesigns") && error.0.contains("omit `name`"), "{}", error.0);
+    let list = lookup(json!({"op":"listDesigns"})).unwrap_or_else(|e| panic!("{}", e.0));
+    assert_eq!(list[0]["id"], design);
+    let read = ctx.call("getWebDocument", &json!({"designId":list[0]["id"],"nodeIds":["2"]})).unwrap_or_else(|e| panic!("{}", e.0));
     assert_eq!(read["nodes"]["2"]["parentId"], "1");
     let apply = |id: &str, dry_run| ctx.call("applyWebTransaction", &json!({
         "designId":design,"expectedRevision":read["revision"],"dryRun":dry_run,
@@ -1826,6 +1832,41 @@ fn hybrid_stdio_named_design_returns_outline_only_for_an_exact_unique_match() {
     assert_eq!(result(4), all, "ambiguous results return the usual list");
     assert_eq!(result(6)["revision"], named["revision"]);
     assert_eq!(replies[7]["result"]["isError"], true);
+}
+
+#[test]
+fn named_lookup_keeps_the_match_and_outline_on_one_snapshot() {
+    let dir = tempfile::tempdir().expect("db directory");
+    let path = dir.path().join("sheet.db");
+    let db = sheet_db::Db::open(&path).expect("db");
+    let original = db.create("Board").expect("board").id;
+    let replacement = db.create("Other").expect("other board").id;
+    let presence = crate::Presence::default();
+    let addr = crate::spawn("127.0.0.1:0", path.clone(), presence.clone()).expect("server");
+    let sid = client(addr, "codex");
+
+    // The presence notification runs after choosing the ID and before building the outline.
+    let once = std::sync::Once::new();
+    let (old, new) = (original.clone(), replacement.clone());
+    presence.on_change(move || once.call_once(|| {
+        let writer = sheet_db::Db::open_worker(&path).expect("writer");
+        writer.rename(&old, "Renamed").expect("release name");
+        writer.rename(&new, "Board").expect("reuse name");
+        let doc = writer.get(&old).expect("renamed design").document;
+        let plan = doc.import_html("<div>After rename</div>", sheet_model::html::Target::Append { parent: None }).expect("import");
+        writer.apply(&old, 0, &sheet_model::Transaction::new("Edit", plan.operations), "other").expect("edit");
+    }));
+
+    let lookup = || mcp_call(addr, &sid, "context", json!({"op":"listDesigns","name":"Board"}));
+    let (found, failed) = lookup();
+    assert!(!failed, "{found}");
+    assert_eq!(db.revision(&original).expect("edited"), Some(1));
+    assert_eq!(found["designId"], original);
+    assert_eq!(found["name"], "Board");
+    assert_eq!(found["revision"], 0);
+    assert_eq!(found["outline"], "");
+    assert_eq!(lookup().0["designId"], replacement);
+    disconnect(addr, &sid);
 }
 
 #[test]

@@ -126,6 +126,13 @@ pub struct DesignRecord {
     pub document: Document,
 }
 
+/// A unique local match with its document, or the active listing to choose from.
+#[derive(Debug)]
+pub enum DesignLookup {
+    Unique(DesignSummary, Arc<Document>),
+    List(Vec<DesignHead>),
+}
+
 pub use comments::Comment;
 pub use pairing::PairedBrowser;
 
@@ -485,6 +492,25 @@ impl Db {
             .query_map(params![LOCAL_USER], |r| Ok(DesignHead { id: r.get(0)?, name: r.get(1)?, revision: r.get(2)?, created_at: r.get(3)?, updated_at: r.get(4)? }))
             .map_err(sql("list design heads"))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(sql("read design heads"))
+    }
+
+    /// Resolve the name and load the document in one SQLite snapshot. A rename or
+    /// archive can change which design matches without advancing its revision.
+    pub fn lookup_design(&self, name: &str) -> Result<DesignLookup, DbError> {
+        // A web editor's remote listing and its local copy have no shared snapshot.
+        if let Some(list) = self.outbox.listed() { return Ok(DesignLookup::List(list)); }
+        let tx = self.conn.unchecked_transaction().map_err(sql("begin design lookup"))?;
+        let list = self.design_heads(Listing::Active)?;
+        let mut matches = list.iter().filter(|head| head.name == name);
+        let lookup = match (matches.next(), matches.next()) {
+            (Some(head), None) => {
+                let (summary, document) = self.current_design(&head.id)?;
+                DesignLookup::Unique(summary, document)
+            }
+            _ => DesignLookup::List(list),
+        };
+        tx.commit().map_err(sql("finish design lookup"))?;
+        Ok(lookup)
     }
 
     /// SQLite's per-connection data version: increments when any other connection commits.
@@ -1670,6 +1696,23 @@ mod tests {
         let illustrated = db.create("Card").unwrap();
         db.create_asset(Some(&illustrated.id), "Picture", "image/png", b"picture").unwrap();
         assert!(!db.archive_untouched_named(&illustrated.id, "Card").unwrap());
+    }
+
+    #[test]
+    fn named_lookup_only_pairs_a_local_active_match_with_its_document() {
+        let mut db = Db::in_memory().expect("db");
+        let design = db.create("Board").expect("design");
+        let other = db.create("Board").expect("duplicate");
+        db.set_archived(&other.id, true).expect("archive duplicate");
+        let DesignLookup::Unique(summary, doc) = db.lookup_design("Board").expect("lookup") else { panic!("unique active name") };
+        assert_eq!(summary.id, design.id);
+        assert_eq!(doc.name, "Board");
+
+        let listed = db.design_heads(Listing::Active).expect("owner's list");
+        db.record_edits();
+        db.take_list(listed.clone());
+        db.rename(&design.id, "Local rename").expect("rename local copy");
+        assert!(matches!(db.lookup_design("Board"), Ok(DesignLookup::List(rows)) if rows == listed));
     }
 
     #[test]

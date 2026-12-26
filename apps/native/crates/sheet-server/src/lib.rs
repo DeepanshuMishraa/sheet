@@ -133,7 +133,7 @@ const MAX_BODY: usize = 8 * 1024 * 1024;
 const WORKERS: usize = 16;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub const INSTRUCTIONS: &str = r#"For a named design use context({op:"listDesigns",name}) for ID, revision and outline, or the design list if not unique. Use context op=getSelection only for an active editor or selection. Grouped calls take flat fields next to op, never an args object. Standalone tools take no op.
+pub const INSTRUCTIONS: &str = r#"Use context({op:"listDesigns",name}) for a unique match's ID, revision and outline, or the list if ambiguous or missing. Renames keep the revision. If edit permission depends on the name, confirm the ID independently. Use context op=getSelection only for an active editor or selection. Grouped calls take flat fields next to op, never an args object. Standalone tools take no op.
 
 Design: one dominant idea, 2-3 restrained grounds plus one accent, aligned spacing, clear hierarchy, >=4.5:1 body contrast. No dead space or clipping.
 

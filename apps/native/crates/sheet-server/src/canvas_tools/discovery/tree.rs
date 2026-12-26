@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use sheet_model::{Document, Index, Instance, Node, Override, PropKind, PropValue};
@@ -147,6 +148,10 @@ impl Ctx<'_> {
     pub fn get_tree_summary(&self, args: &Value) -> Out {
         let design = str_arg(args, "designId")?;
         let (doc, revision) = load(self.db, design)?;
+        self.tree_summary_at(args, doc, revision)
+    }
+
+    pub(crate) fn tree_summary_at(&self, args: &Value, doc: Arc<Document>, revision: i64) -> Out {
         let page = Page::new(args, ("getTreeSummary", revision))?;
         let query = optional_id(args, "query")?;
         let depth = match args.get("depth") {
