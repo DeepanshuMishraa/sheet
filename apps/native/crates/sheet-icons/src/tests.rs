@@ -1,4 +1,25 @@
 #[test]
+fn failed_web_icon_requests_stay_distinct_from_the_initial_search_until_retry() {
+    use crate::{FILES, Library, Variant, late};
+    let status = || (late::loading(), late::arrived(), late::failed(None, Variant::Regular));
+    late::on_missing(|_| {});
+    assert_eq!(status(), (false, 0, false));
+    late::want_all();
+    assert_eq!(status(), (true, 0, false));
+    for file in FILES { late::supply(file, None); }
+    late::want_all();
+    assert_eq!(status(), (false, 0, true));
+    late::retry();
+    assert_eq!(status(), (true, 0, false));
+    for file in FILES { late::supply(file, (file != "lucide.json.z").then(Vec::new)); }
+    assert!(late::failed(Some(Library::Lucide), Variant::Regular));
+    assert!(!late::failed(Some(Library::Hugeicons), Variant::Regular));
+    late::retry();
+    late::supply("lucide.json.z", Some(Vec::new()));
+    assert_eq!(status(), (false, FILES.len(), false));
+}
+
+#[test]
 fn library_index_searches_and_decodes_on_demand() {
     for lib in crate::Library::ALL {
         assert!(crate::count(lib) > 1_000, "{} should have >1000 icons", lib.id());

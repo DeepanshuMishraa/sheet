@@ -29,6 +29,10 @@ mod status;
 pub use status::{button, connection};
 
 const RETRY_MS: i32 = 1_500;
+/// How long a thumbnail that did not come is left alone the first time.
+const REST_MS: i32 = 2_000;
+/// How long after the first design opens its icons are fetched, so they never hold it up.
+const ICONS_MS: i32 = 2_000;
 /// How long an answer may take before the page asks again.
 const EDIT_MS: i32 = 30_000;
 const UPLOAD_BYTES_PER_MS: usize = 50;
@@ -65,6 +69,16 @@ impl Session {
     }
 }
 
+/// How far logging out has come.
+#[derive(Clone, Copy, PartialEq)]
+enum Leaving {
+    Asked,
+    /// It can't be taken back while it is on its way.
+    Going,
+    /// Neither the cloud nor the desktop could be told.
+    Failed,
+}
+
 /// Where the page is connected, and how it draws again when something arrives.
 pub struct Page {
     access: Access,
@@ -86,10 +100,16 @@ pub struct Page {
     fetching: usize,
     /// Comment pictures asked for once already.
     asked: HashSet<String>,
-    /// Designs whose kept thumbnail was looked for, and whether that is done.
+    /// Designs whose kept thumbnail is being looked for, or was not found.
     looked: HashMap<String, bool>,
     /// Thumbnails on their way.
     drawing: HashSet<String>,
+    /// Thumbnails that did not come, by how often. They rest a while before they are asked for again.
+    resting: HashSet<String>,
+    missed: HashMap<String, u32>,
+    /// The icons were asked for.
+    icons: bool,
+    leaving: Option<Leaving>,
     /// The address and title the browser shows.
     place: (String, String),
     /// Something arrived that no view has drawn yet.
@@ -122,6 +142,21 @@ impl Change for Handle {
 }
 
 impl Page {
+    pub fn hosted(&self) -> bool { self.access.token.contains('.') }
+
+    /// Leaves a thumbnail that did not come alone for a while, longer each time.
+    fn miss(&mut self, design: String) {
+        let times = self.missed.entry(design.clone()).or_default();
+        let rest = REST_MS << (*times).min(5);
+        *times += 1;
+        self.resting.insert(design.clone());
+        let handle = self.handle.clone();
+        spawn_local(async move {
+            wait(rest).await;
+            handle.change(move |s, _| if let Some(page) = &mut s.page { page.resting.remove(&design); });
+        });
+    }
+
     fn unsaved(&self) -> usize { self.sessions.values().map(|s| s.remote.unsaved() + usize::from(s.creating)).sum() }
 }
 
@@ -180,6 +215,8 @@ fn state(access: Access, handle: Handle) -> App {
     app.headless = false;
     let programs = handle.clone();
     app.player.on_missing(move |name| spawn_local(program(programs.clone(), name)));
+    let icons = handle.clone();
+    sheet_icons::on_missing(move |name| spawn_local(bring_icons(icons.clone(), name)));
     let wake = handle.clone();
     app.images.on_ready(move || wake.wake());
     if let Ok(db) = &app.db {
@@ -189,7 +226,7 @@ fn state(access: Access, handle: Handle) -> App {
     spawn_local(follow_library(handle.clone(), access.clone()));
     app.page = Some(Page {
         access, handle: handle.clone(), line: Line::Opening, listed: false, cloud: false, removed: false, sessions: HashMap::new(), opening: None, slow: false, ahead: HashMap::new(), fetching: 0,
-        asked: HashSet::new(), looked: HashMap::new(), drawing: HashSet::new(), place: (window().location().pathname().unwrap_or_default(), String::new()),
+        asked: HashSet::new(), looked: HashMap::new(), drawing: HashSet::new(), resting: HashSet::new(), missed: HashMap::new(), icons: false, leaving: None, place: (window().location().pathname().unwrap_or_default(), String::new()),
         undrawn: Cell::new(false),
     });
     reduced_motion(&handle, &app);
@@ -230,6 +267,16 @@ async fn program(handle: Handle, name: &'static str) {
         s.player.supply(name, source);
         if let Some(ed) = s.editor_mut() { ed.redraw_shaders(); }
     });
+}
+
+async fn bring_icons(handle: Handle, name: &'static str) {
+    let mut found = None;
+    for delay in [0, RETRY_MS, 4 * RETRY_MS] {
+        if delay > 0 { wait(delay).await; }
+        found = sheet_web::file(&format!("/icons/{name}")).await.ok();
+        if found.is_some() { break; }
+    }
+    handle.change(move |_, _| sheet_icons::supply(name, found));
 }
 
 /// A picture the page added itself is in its own copy. Any other comes from the desktop, which
@@ -402,14 +449,66 @@ pub fn remove_kit(s: &App, id: String, done: impl FnOnce(&mut App, Result<(), St
     });
 }
 
-fn recover(s: &mut App, design: &str) {
+#[derive(serde::Deserialize)]
+struct RecoveryBatch {
+    first: u64,
+    last: u64,
+    bytes: usize,
+}
+
+/// Home can recover edits even when the desktop has deleted the design and closed its tab.
+pub fn recover(s: &mut App, design: Option<&str>) {
+    use crate::menu::{Item, Menu};
     let Some(page) = &s.page else { return };
-    let (access, handle, id) = (page.access.clone(), page.handle.clone(), design.to_owned());
+    let (access, handle) = (page.access.clone(), page.handle.clone());
+    let (path, stem, anchor) = match design {
+        Some(id) => (format!("/design/{id}/recovery"), format!("{id}-recovery"), "remote/recover"),
+        None => ("/recovery".into(), "sheet-recovery".into(), "home/options"),
+    };
     spawn_local(async move {
-        if let Ok((200, data)) = get(&access, &format!("/design/{id}/recovery"), None).await
-            && sheet_web::download(&format!("{id}-recovery.json"), &data).is_ok() { return; }
-        handle.change(|s, _| s.show_error(tr!("Could not download your cloud edits. Try again.").into()));
+        let answer = get(&access, &format!("{path}/batches"), None).await.ok();
+        handle.change(move |s, _| {
+            let batches = match answer {
+                Some((200, bytes)) => serde_json::from_slice::<Vec<RecoveryBatch>>(&bytes).ok(),
+                // A relay from before batches offered only the full file.
+                Some((404, _)) => return download_edits(s, path, format!("{stem}.json")),
+                Some((status, _)) => return recovery_error(s, Some(status)),
+                None => None,
+            };
+            let Some(batches) = batches else { return recovery_error(s, None) };
+            if batches.is_empty() { return recovery_error(s, Some(204)); }
+            if let [batch] = batches.as_slice() {
+                return download_edits(s, format!("{path}/{}-{}", batch.first, batch.last), format!("{stem}.json"));
+            }
+            let mut menu = Menu::new(anchor, move |s, range, _| {
+                download_edits(s, format!("{path}/{range}"), format!("{stem}-{range}.json"));
+            }).heading(tr!("Recover edits"));
+            for (i, batch) in batches.iter().enumerate() {
+                let size = format!("{} KiB", batch.bytes.div_ceil(1024));
+                let label = tr!("File {{0}} of {{1}} · {{2}}", i + 1, batches.len(), size);
+                menu = menu.item(Item::new(format!("{}-{}", batch.first, batch.last), label));
+            }
+            s.open_menu(menu);
+        });
     });
+}
+
+fn download_edits(s: &App, path: String, name: String) {
+    let Some(page) = &s.page else { return };
+    let (access, handle) = (page.access.clone(), page.handle.clone());
+    spawn_local(async move {
+        let status = sheet_web::download_from(&access, &path, &name).await.ok();
+        if status != Some(200) { handle.change(move |s, _| recovery_error(s, status)); }
+    });
+}
+
+fn recovery_error(s: &mut App, status: Option<u16>) {
+    let message = match status {
+        Some(204) => tr!("There are no cloud edits to recover."),
+        Some(403) => tr!("Pair with cloud sync enabled to recover edits."),
+        _ => tr!("Could not download your cloud edits. Try again."),
+    };
+    s.show_error(message.into());
 }
 
 /// What was kept as `key` and the revision it is of.
@@ -433,28 +532,37 @@ fn preview_of(png: &[u8]) -> Option<Preview> {
     sheet_render::capture::decode_png(png).ok().map(Preview::Image)
 }
 
-/// Shows the picture this browser kept. The desktop is asked for a newer one afterwards, if there is any.
+/// A project picture can change without a revision bump. Show yesterday's thumbnail
+/// immediately, but let the relay check its pictures once on this visit.
 async fn recall_thumbnail(handle: Handle, design: String) {
-    let kept = recalled(&format!("thumbnail/{design}")).await.and_then(|(of, png)| Some((of, preview_of(&png)?)));
+    let kept = recalled(&format!("thumbnail/{design}")).await.and_then(|(_, png)| preview_of(&png));
     handle.change(move |s, _| {
-        if let Some(page) = &mut s.page { page.looked.insert(design.clone(), true); }
-        if let (Some((of, preview)), Screen::Home(home)) = (kept, &mut s.screen) && home.preview(&design).is_none() {
-            home.supply(design, of, Some(preview));
+        // One that is found is looked for again whenever the grid has let go of it.
+        if let Some(page) = &mut s.page {
+            if kept.is_some() { page.looked.remove(&design); } else { page.looked.insert(design.clone(), true); }
+        }
+        if let (Some(preview), Screen::Home(home)) = (kept, &mut s.screen) && home.preview(&design).is_none() {
+            home.supply(design, UNKNOWN, Some(preview));
         }
     });
 }
 
 async fn thumbnail(handle: Handle, access: Access, design: String, revision: i64) {
     let key = format!("thumbnail/{design}");
-    let preview = match get(&access, &format!("/design/{design}/thumbnail"), None).await {
-        Ok((200, png)) => {
-            keep_at(&key, revision, &png);
-            Some(preview_of(&png))
+    let (preview, of) = match sheet_web::thumbnail(&access, &design, revision).await {
+        Ok((status @ (200 | 204), shows, png)) => {
+            // The design may have moved on since it was listed.
+            let of = shows.unwrap_or(revision);
+            let preview = if status == 204 { Some(Preview::Empty) } else { preview_of(&png) };
+            if preview.is_some() { keep_at(&key, of, &png); }
+            (preview, of)
         }
-        Ok((203, state)) => {
+        Ok((203, _, state)) => {
             handle.change(move |s, _| {
-                if let Some(page) = &mut s.page { page.drawing.remove(&design); }
-                let Screen::Home(home) = &mut s.screen else { return };
+                let Screen::Home(home) = &mut s.screen else {
+                    if let Some(page) = &mut s.page { page.drawing.remove(&design); }
+                    return;
+                };
                 let (preview, missing) = sheet_render::Images::awaiting(|| cloud_preview(&state, &s.images));
                 match &preview {
                     // A picture it shows is still on its way.
@@ -463,27 +571,42 @@ async fn thumbnail(handle: Handle, access: Access, design: String, revision: i64
                     Some(Preview::Image(pixels)) => if let Ok(png) = sheet_render::capture::encode_png(pixels) { keep_at(&key, revision, &png); },
                     None => {}
                 }
+                if let Some(page) = &mut s.page {
+                    page.drawing.remove(&design);
+                    page.looked.remove(&design);
+                }
                 home.supply(design, revision, preview);
             });
             return;
         }
-        Ok((204, _)) => {
-            keep_at(&key, revision, &[]);
-            Some(Some(Preview::Empty))
-        }
-        Ok((500, _)) => Some(None),
-        _ => { wait(RETRY_MS).await; None }
+        _ => (None, revision),
     };
     handle.change(move |s, _| {
-        if let Some(page) = &mut s.page { page.drawing.remove(&design); }
-        if let (Some(preview), Screen::Home(home)) = (preview, &mut s.screen) { home.supply(design, revision, preview); }
+        let Some(page) = &mut s.page else { return };
+        page.drawing.remove(&design);
+        let Some(preview) = preview else { return page.miss(design) };
+        page.looked.remove(&design);
+        // An older one is shown until the one that was asked for is there.
+        if of < revision { page.miss(design.clone()); } else { page.missed.remove(&design); }
+        if let Screen::Home(home) = &mut s.screen { home.supply(design, of, Some(preview)); }
     });
 }
 
-/// Opens the copy this browser kept. The desktop's state replaces it when it comes.
-async fn recall(handle: Handle, design: String) {
-    let Some((_, bytes)) = recalled(&format!("design/{design}")).await else { return };
-    let Ok(kept) = serde_json::from_slice::<Kept>(&bytes) else { return };
+/// The cloud's copy of a design, with the edits the desktop doesn't have yet.
+async fn cloud_copy(access: &Access, design: &str) -> Option<Kept> {
+    let Ok((200, bytes)) = get(access, &format!("/copy/design/{design}"), None).await else { return None };
+    let copy: sheet_web::Snapshot<Update> = serde_json::from_slice(&bytes).ok()?;
+    let edits = copy.cloud_edits.iter().filter_map(|s| Outgoing::decode(&sheet_db::b64::decode(s)?).ok()).collect();
+    Remote::new(design.to_owned()).preview(vec![copy.state], edits)
+}
+
+/// Opens the copy this browser kept, or else the cloud's. The desktop's state replaces it when it comes.
+async fn recall(handle: Handle, access: Access, design: String) {
+    let kept = recalled(&format!("design/{design}")).await.and_then(|(_, bytes)| serde_json::from_slice::<Kept>(&bytes).ok());
+    let Some(kept) = (match kept {
+        Some(kept) => Some(kept),
+        None => cloud_copy(&access, &design).await,
+    }) else { return };
     handle.change(move |s, _| {
         let App { page: Some(page), db: Ok(db), .. } = s else { return };
         let Some(session) = page.sessions.get_mut(&design).filter(|session| !session.remote.open()) else { return };
@@ -544,7 +667,7 @@ pub fn arrived(s: &mut App, id: &str) -> bool {
     page.opening = Some(id.to_owned());
     if !page.sessions.contains_key(id) {
         let session = Session::new(Remote::new(id.to_owned()), false);
-        spawn_local(recall(page.handle.clone(), id.to_owned()));
+        spawn_local(recall(page.handle.clone(), page.access.clone(), id.to_owned()));
         spawn_local(follow_design(page.handle.clone(), page.access.clone(), id.to_owned(), session.closed.clone()));
         page.sessions.insert(id.to_owned(), session);
     }
@@ -805,14 +928,15 @@ impl App {
         let App { page: Some(page), screen: Screen::Home(home), .. } = self else { return };
         if !page.listed { return; }
         for (id, revision) in home.wanted() {
+            if page.resting.contains(&id) { continue; }
             match page.looked.get(&id) {
-                None => {
+                None if home.preview(&id).is_none() => {
                     page.looked.insert(id.clone(), false);
                     spawn_local(recall_thumbnail(page.handle.clone(), id));
                 }
-                Some(true) if page.line == Line::Live && page.drawing.len() < THUMBNAILS && page.drawing.insert(id.clone()) =>
+                None | Some(true) if page.line == Line::Live && page.drawing.len() < THUMBNAILS && page.drawing.insert(id.clone()) =>
                     spawn_local(thumbnail(page.handle.clone(), page.access.clone(), id, revision)),
-                Some(_) => {}
+                _ => {}
             }
         }
     }
@@ -959,6 +1083,35 @@ fn fetch_comment_thumbnails(s: &mut App) {
     }
 }
 
+/// Has the icons ready before the panel is opened or an icon changes its weight.
+fn fetch_icons(s: &mut App) {
+    if s.editor().is_none() { return; }
+    let Some(page) = s.page.as_mut().filter(|page| !page.icons) else { return };
+    page.icons = true;
+    let handle = page.handle.clone();
+    spawn_local(async move {
+        wait(ICONS_MS).await;
+        handle.change_if(|_, _| {
+            sheet_icons::want_all();
+            false
+        });
+    });
+}
+
+/// Asks before this browser is logged out.
+pub fn ask_log_out(s: &mut App) { if let Some(page) = &mut s.page { page.leaving = Some(Leaving::Asked); } }
+
+fn log_out(s: &mut App, only_here: bool) {
+    let Some(page) = &mut s.page else { return };
+    if page.leaving.replace(Leaving::Going) == Some(Leaving::Going) { return; }
+    let handle = page.handle.clone();
+    spawn_local(async move {
+        if !sheet_web::log_out(only_here).await {
+            handle.change(|s, _| if let Some(page) = &mut s.page { page.leaving = Some(Leaving::Failed); });
+        }
+    });
+}
+
 fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let waits = |s: &App| s.page.as_ref().map(|p| p.unsaved() > 0);
     let before = waits(s);
@@ -969,6 +1122,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     s.fetch_thumbnails();
     s.look_ahead();
     fetch_comment_thumbnails(s);
+    fetch_icons(s);
     s.show_place(tx);
     let stale = s.page.as_ref().is_some_and(|page| page.undrawn.get());
     changed || stale || before != waits(s)
@@ -979,5 +1133,5 @@ fn view(s: &App, cx: &mut rune::Cx<App>) -> El {
     let root = crate::view(s, cx);
     let Some(page) = &s.page else { return root };
     page.undrawn.set(false);
-    root.children(status::cover(&t, s, page))
+    root.children(status::cover(&t, s, page)).children(status::log_out(&t, page))
 }

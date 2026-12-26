@@ -21,17 +21,23 @@ wasm-bindgen --target web --no-typescript --remove-name-section --remove-produce
   "${CARGO_TARGET_DIR:-target}/$target/release/sheet_web_editor.wasm"
 cp apps/web-editor/boot.js "$work/app/boot.js"
 esbuild "$work/app/boot.js" --bundle --format=esm --minify --log-override:duplicate-object-key=silent --outfile="$work/app.js"
-gzip -9nc "$work/app/app_bg.wasm" > "$work/app.wasm.gz"
+# Brotli at its best makes the program about a fifth smaller than gzip does.
+bun -e '
+const { brotliCompressSync, constants: c } = require("zlib"), fs = require("fs"), [from, to] = process.argv.slice(-2)
+const raw = fs.readFileSync(from)
+fs.writeFileSync(to, brotliCompressSync(raw, { params: { [c.BROTLI_PARAM_QUALITY]: 11, [c.BROTLI_PARAM_LGWIN]: 24, [c.BROTLI_PARAM_SIZE_HINT]: raw.length } }))
+' "$work/app/app_bg.wasm" "$work/app.wasm.br"
 gzip -9nc "$work/app.js" > "$work/app.js.gz"
 python3 - "$work" "$out" <<'PY'
 import hashlib, pathlib, shutil, sys
 work, out = map(pathlib.Path, sys.argv[1:])
-names = ['app.js.gz', 'app.wasm.gz', 'index.html']
+names = ['app.js.gz', 'app.wasm.br', 'index.html']
 build = hashlib.sha256()
 for name in names[:2]:
     build.update((work / name).read_bytes())
 page = pathlib.Path('apps/web-editor/index.html').read_text()
-(work / 'index.html').write_text(page.replace('BUILD_ID', build.hexdigest()[:16]))
+(work / 'index.html').write_text(page.replace('BUILD_ID', build.hexdigest()[:16])
+    .replace('PROGRAM_BYTES', str((work / 'app/app_bg.wasm').stat().st_size)))
 
 out.mkdir(exist_ok=True)
 published = []
@@ -50,4 +56,4 @@ except BaseException:
             dest.unlink()
     raise
 PY
-wc -c "$out"/*.gz
+wc -c "$out"/*.gz "$out"/*.br

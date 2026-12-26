@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use sheet_db::{Applied, Db, Listing, now_ms};
-use sheet_model::frames::{DeviceFrame, FRAME_PRESET_GROUPS, FrameSpec, NEW_FRAME_SIZE, PageSpec, find_preset, frame_node_with_device, page_node};
+use sheet_model::frames::{DeviceFrame, FRAME_PRESET_GROUPS, FrameSpec, NEW_FRAME_SIZE, PageSpec, find_preset, frame_node_with_device, page_node, status};
 use sheet_model::{Document, Node, Operation, Transaction};
 
 use sheet_render::ImageFormat;
@@ -21,8 +21,33 @@ fn device_json(device: DeviceFrame, scale: f64) -> Value {
     let inset = |px: f32| (f64::from(px) * scale).round();
     json!({
         "id": device.id,
+        "platform": if device.android() { "Android" } else { "iOS" },
         "safeArea": { "top": inset(device.safe_top), "bottom": inset(device.safe_bottom), "left": 0, "right": 0 },
     })
+}
+
+/// Optional overrides travel on the same node.insert as the frame. Later edits can
+/// patch individual attributes without replacing any content.
+fn configure_bar(node: &mut Node, options: &Value) -> Result<(), ToolError> {
+    let (Some(_), Node::Element(frame)) = (DeviceFrame::of(node).filter(|d| d.is_phone()), node) else {
+        return Err(ToolError("Choose a phone preset to set `statusBar`. Nothing was inserted.".into()));
+    };
+    let options = options.as_object().ok_or("Pass statusBar as an object with time, battery, signal, wifi or tone.")?;
+    for (name, value) in options {
+        let (key, value) = match name.as_str() {
+            "time" => (status::TIME, value.as_str().map(str::to_owned)),
+            "battery" => (status::BATTERY, value.as_u64().map(|n| n.to_string())),
+            "signal" => (status::SIGNAL, value.as_u64().map(|n| n.to_string())),
+            "wifi" => (status::WIFI, value.as_bool().map(|on| if on { "on".into() } else { "off".into() })),
+            "tone" => (status::TONE, value.as_str().map(str::to_owned)),
+            _ => return Err(ToolError(format!("Unknown statusBar field `{name}`. Use time, battery, signal, wifi or tone."))),
+        };
+        let Some(value) = value.filter(|v| status::valid(key, v)) else {
+            return Err(ToolError(format!("Invalid statusBar.{name}. Use H:MM (0:00–23:59), battery 0–100, signal 0–4, wifi true/false or tone auto/light/dark. Nothing was inserted.")));
+        };
+        frame.attributes.insert(key.into(), value);
+    }
+    Ok(())
 }
 
 pub struct ToolError(pub String);
@@ -1090,11 +1115,20 @@ impl Call<'_> {
                 if device.is_some() && let Node::Element(frame) = &mut node {
                     frame.styles.insert("container-type".into(), "inline-size".into());
                 }
+                if let Some(options) = args.get("statusBar") {
+                    configure_bar(&mut node, options)?;
+                }
+                let mockup = device.zip(node.as_element()).map(|(device, frame)| {
+                    let mut info = device_json(device, device.scale(width, height).max(0.));
+                    info["statusBar"] = json!(device.status_bar(&frame.attributes));
+                    info["layout"] = json!("Status bar included. Extend backgrounds to the edges, inset controls by safeArea once and check icon contrast in the preview.");
+                    info
+                });
                 let id = node.id().to_owned();
                 let (revision, changed) = self.apply_ops(design, read_at, "Create frame", vec![Operation::NodeInsert { node }])?;
                 let mut result = json!({ "frameId": id, "name": name, "left": left, "top": top, "width": width, "height": height, "revision": revision, "changedNodeIds": changed });
-                if let Some(device) = device {
-                    result["device"] = device_json(device, device.scale(width, height).max(0.));
+                if let Some(info) = mockup {
+                    result["device"] = info;
                 }
                 Ok(result)
             }
@@ -1330,7 +1364,8 @@ impl Call<'_> {
 fn frame_placement(args: &Value, preset: Option<sheet_model::frames::FramePreset>) -> FramePlacement {
     let width = args["width"].as_f64().or(preset.map(|p| p.width)).unwrap_or(NEW_FRAME_SIZE.0);
     let height = args["height"].as_f64().or(preset.map(|p| p.height)).unwrap_or(NEW_FRAME_SIZE.1);
-    let outset = preset.and_then(|p| p.device()).map_or(0., |d| d.outset * d.scale(width, height).max(0.));
+    // The home-button phone has more casing above and below than at the sides.
+    let outset = preset.and_then(|p| p.device()).map_or(0., |d| d.outsets(width, height).into_iter().fold(0., f64::max));
     FramePlacement { left: args["left"].as_f64(), top: args["top"].as_f64(), width, height, outset }
 }
 

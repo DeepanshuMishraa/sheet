@@ -31,7 +31,7 @@ use sheet_layout::Layout;
 use sheet_model::ops::NodePatch;
 use sheet_model::clipboard::{Layers, layer_style_operation};
 use sheet_model::export_presets::{self, ExportPreset, PresetFormat};
-use sheet_model::frames::{DeviceFrame, FramePreset};
+use sheet_model::frames::{DeviceFrame, FramePreset, status};
 use sheet_model::{ApplyError, Document, Node, NodeId, Operation, PageId, Transaction};
 
 use sheet_render::lay_out;
@@ -2523,6 +2523,12 @@ impl Editor {
             let original = value(k, kind);
             PropField { name: k.to_owned(), edit: TextEdit::new(original.clone()), original }
         }).collect();
+        if let Some(device) = DeviceFrame::phone_from_attributes(&e.attributes) {
+            let bar = device.status_bar(&e.attributes);
+            for (name, original) in [(status::TIME, bar.time.to_owned()), (status::BATTERY, bar.battery.to_string()), (status::SIGNAL, bar.signal.to_string())] {
+                self.quick.push(PropField { name: name.into(), edit: TextEdit::new(original.clone()), original });
+            }
+        }
         self.fields = e.styles.iter().map(|(k, v)| PropField { name: k.to_string(), edit: TextEdit::new(v.clone()), original: v.clone() }).collect();
     }
 
@@ -3939,8 +3945,53 @@ impl Editor {
         self.patch_styles(db, &id, styles, "Edit style");
     }
 
+    pub fn edit_status_bar(&mut self, db: &Db, key: &str, value: &str) {
+        let Some(id) = self.selected.clone() else { return };
+        if self.doc.element(&id).and_then(|e| DeviceFrame::phone_from_attributes(&e.attributes)).is_none() { return; }
+        let value = if key == status::BATTERY { value.trim_end_matches('%').trim() } else { value };
+        if !status::valid(key, value) {
+            self.status = Some(match key {
+                status::TIME => tr!("Enter a time from 0:00 to 23:59."),
+                status::BATTERY => tr!("Enter a battery level from 0 to 100%."),
+                _ => tr!("Enter a signal strength from 0 to 4."),
+            }.into());
+            self.sync_fields();
+            return;
+        }
+        let mut ops = Vec::new();
+        if let Some(instance) = bound_instance(&self.doc, &id) {
+            use sheet_model::Override;
+            let instance_id = instance.id.clone();
+            let (mut attributes, properties) = match instance.overrides.get(&id) {
+                Some(Override::Attributes { attributes, properties }) => (attributes.clone(), properties.clone()),
+                Some(Override::CustomProperties { properties }) => {
+                    // The first attribute edit changes the override kind. Keep placement and styles.
+                    ops.push(Operation::InstanceClearOverride { instance_id: instance_id.clone(), id: id.clone() });
+                    (BTreeMap::new(), properties.clone())
+                }
+                Some(Override::Text { .. }) => return,
+                None => (BTreeMap::new(), BTreeMap::new()),
+            };
+            attributes.insert(key.to_owned(), Some(value.to_owned()));
+            ops.push(Operation::InstanceSetOverride { instance_id, id, value: Override::Attributes { attributes, properties } });
+        } else {
+            let attributes = BTreeMap::from([(key.to_owned(), Some(value.to_owned()))]);
+            let patch = NodePatch::Element { tag: None, attributes, styles: BTreeMap::new() };
+            ops.push(Operation::NodePatch { id, patch });
+        }
+        self.transact(db, Transaction::new("Edit status bar", ops));
+    }
+
     /// A structured inspector field: a bare number for a length gets `px`; empty removes it.
     pub fn commit_quick(&mut self, db: &Db, name: &str) {
+        if status::attribute(name) {
+            if let Some(field) = self.quick.iter().find(|f| f.name == name)
+                && field.original != field.edit.text.trim()
+            {
+                self.edit_status_bar(db, name, &field.edit.text.trim().to_owned());
+            }
+            return;
+        }
         let Some(&(_, kind)) = QUICK.iter().find(|(k, _)| *k == name) else { return };
         let text = |n: &str| self.quick.iter().find(|f| f.name == n).map(|f| f.edit.text.trim().to_owned()).unwrap_or_default();
         let value = text(name);
@@ -5724,6 +5775,35 @@ mod tests {
         ed.submit_property(&db);
         assert!(ed.property_editor.is_none());
         assert_eq!(ed.revision(), revision + 2);
+    }
+
+    #[test]
+    fn phone_instance_status_edits_keep_placement_and_undo_in_one_step() {
+        use sheet_model::frames::{PIXEL_11, status};
+        let (db, mut ed) = editor();
+        ed.add_preset_frame(&db, PIXEL_11, true);
+        ed.define_component(&db);
+        let id = ed.selected.clone().expect("instance");
+        ed.set_style(&db, "opacity", Some("0.8".into()));
+        let before = ed.doc.element(&id).expect("phone").clone();
+        let instance = ed.selected_instance().expect("bound phone").0.clone();
+        assert!(matches!(instance.overrides[&id], sheet_model::Override::CustomProperties { .. }));
+        let rev = ed.revision();
+        ed.edit_status_bar(&db, status::TIME, "12:04");
+        assert_eq!(ed.revision(), rev + 1);
+        assert_eq!(ed.doc.element(&id).unwrap().attributes[status::TIME], "12:04");
+        ed.undo(&db);
+        assert_eq!(ed.doc.instances[&instance.id], instance);
+        assert_eq!(ed.doc.element(&id), Some(&before));
+        ed.redo(&db);
+        for (key, value) in [(status::WIFI, "off"), (status::BATTERY, "23"), (status::TONE, "dark"), (status::SIGNAL, "2")] {
+            ed.edit_status_bar(&db, key, value);
+        }
+        let phone = ed.doc.element(&id).unwrap();
+        assert_eq!(phone.styles, before.styles);
+        assert_eq!(PIXEL_11.device().unwrap().status_bar(&phone.attributes),
+            status::Bar { time: "12:04", battery: 23, signal: 2, wifi: false, tone: "dark" });
+        assert!(!ed.doc.element(&instance.bindings[&id]).unwrap().attributes.contains_key(status::TIME));
     }
 
     #[test]

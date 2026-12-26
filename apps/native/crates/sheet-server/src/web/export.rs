@@ -12,6 +12,19 @@ static EXPORTING: AtomicUsize = AtomicUsize::new(0);
 /// Drawing takes the owner's GPU, so pages wait for each other.
 pub(super) static DRAWING: Mutex<()> = Mutex::new(());
 
+/// Thumbnails for the cloud take the same turn and are quick, so a file waits a little for its own.
+fn turn() -> Option<MutexGuard<'static, ()>> {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        match DRAWING.try_lock() {
+            Ok(turn) => return Some(turn),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        }
+    }
+}
+
 impl State {
     pub(super) fn export(self: &Arc<Self>, browser: Arc<Browser>, id: &str, req: Request) {
         let id = id.to_owned();
@@ -31,7 +44,7 @@ impl State {
         let body = body(req, MAX_REQUEST)?;
         let wanted: Wanted = serde_json::from_slice(&body).map_err(|_| error(400))?;
         if !(0.1..=4.0).contains(&wanted.scale) { return Err(error(400)); }
-        let Ok(_drawing) = DRAWING.try_lock() else { return Err(busy()) };
+        let _drawing = turn().ok_or_else(busy)?;
         let db = Db::open_worker(&self.path).map_err(|_| error(503))?;
         let (_, doc) = db.live_document(id).map_err(|e| error(unread(&e)))?;
         let images = self.images();

@@ -299,6 +299,8 @@ pub fn file_button(t: &Theme) -> El {
         let keys = &app.prefs.shortcuts;
         let editing = app.editor().is_some();
         let menu = Menu::new("file/menu", |app, picked, tx| {
+            #[cfg(target_arch = "wasm32")]
+            if picked == "log-out" { return crate::web::ask_log_out(app); }
             if let Some((_, _, action)) = std::iter::once(NEW_DESIGN).chain(IMPORTS).chain(MORE)
                 .find(|(id, _, _)| *id == picked)
             {
@@ -329,6 +331,8 @@ pub fn file_button(t: &Theme) -> El {
         .separator()
         .item(item(DOCS).icon(&solid::BOOK_OPEN))
         .item(item(REPORT_BUG).icon(&solid::BUG));
+        #[cfg(target_arch = "wasm32")]
+        let menu = menu.separator().item(Item::new("log-out", tr!("Log out…")).icon(&solid::LINK));
         app.open_menu(menu);
     })
 }

@@ -174,6 +174,35 @@ fn until(reader: &mut BufReader<TcpStream>, accept: impl Fn(&Update) -> bool) ->
 }
 
 #[test]
+fn phone_status_only_reaches_public_viewers_when_the_layer_draws_a_box() {
+    use sheet_model::{frames::status, ops::NodePatch};
+    let rig = Rig::new();
+    rig.insert("<style>.flat {display:contents}</style>
+        <div class='flat' data-sheet-device='pixel-11' data-sheet-status-time='7:23'>
+            <div style='height:120px'>Visible child</div>
+        </div>");
+    let (_, doc) = rig.db.live_document(&rig.id).expect("document");
+    let id = doc.ordered_roots()[0].clone();
+    assert_eq!(doc.element(&id).unwrap().attributes[status::TIME], "7:23");
+    rig.db.set_public(&rig.id, true).expect("publish");
+    let (_, mut stream) = request(&rig.web, "GET", &format!("/public/{}/live", rig.id), "", 0, "", b"");
+    let mut public = event(&mut stream).expect("initial").document.expect("document");
+    assert!(public.to_json().contains("Visible child"));
+    assert!(!public.to_json().contains("7:23"));
+    for (class, time, visible) in [("box", "8:24", true), ("flat", "9:25", false)] {
+        let (revision, _) = rig.db.live_document(&rig.id).expect("document");
+        let attributes = [("class".into(), Some(class.into())), (status::TIME.into(), Some(time.into()))].into();
+        let patch = NodePatch::Element { tag: None, attributes, styles: Default::default() };
+        let edit = Transaction::new("Change display", vec![Operation::NodePatch { id: id.clone(), patch }]);
+        rig.db.apply(&rig.id, revision, &edit, "user").expect("save");
+        let update = event(&mut stream).expect("live");
+        assert_eq!(serde_json::to_string(&update).unwrap().contains(time), visible);
+        update.change.expect("change").apply(&mut public);
+        assert_eq!(public.element(&id).unwrap().attributes.contains_key(status::TIME), visible);
+    }
+}
+
+#[test]
 fn public_streams_follow_only_visible_edits_and_close_when_access_ends() {
     let rig = Rig::new();
     let public = |action: &str| format!("/public/{}/{action}", rig.id);
@@ -437,14 +466,14 @@ fn cloud_mirror_sends_unopened_active_designs_without_a_browser_stream() {
     rig.db.set_archived(&archived, true).expect("archive");
     let (send, receive) = std::sync::mpsc::sync_channel(2);
     let cancelled = AtomicBool::new(false);
-    rig.web.state.mirror(send.clone(), &cancelled);
+    rig.web.state.mirror(send.clone(), &cancelled, whole());
     assert!(receive.try_recv().is_err());
     rig.web.set_appearance("blue", "ko");
     rig.web.new_code_with_sync(true).expect("sync code");
     assert_eq!(redeem(&rig.web, &rig.web.code().expect("shown").0, "Tablet").0, 200);
     let state = &rig.web.state;
     let frames = std::thread::scope(|scope| {
-        scope.spawn(|| state.mirror(send, &cancelled));
+        scope.spawn(|| state.mirror(send, &cancelled, whole()));
         let frames = [(); 2].map(|_| receive.recv_timeout(Duration::from_secs(5)));
         cancelled.store(true, Ordering::Release);
         drop(receive);
@@ -452,7 +481,8 @@ fn cloud_mirror_sends_unopened_active_designs_without_a_browser_stream() {
         frames
     });
     let [list, snapshot] = frames.map(|msg| {
-        serde_json::from_str::<serde_json::Value>(msg.expect("mirror").to_text().expect("text")).expect("json")
+        let snapshot::Copy::Whole(msg) = msg.expect("mirror") else { panic!("an older relay takes no parts") };
+        serde_json::from_str::<serde_json::Value>(msg.to_text().expect("text")).expect("json")
     });
     assert_eq!(list["copy"], "/library");
     let list: Library = serde_json::from_value(list["data"].clone()).expect("library");
@@ -463,6 +493,316 @@ fn cloud_mirror_sends_unopened_active_designs_without_a_browser_stream() {
     let event: Update = serde_json::from_value(snapshot["data"].clone()).expect("browser update");
     assert_eq!(*event.document.expect("document"), *expected);
     assert!(event.guests.is_none() && event.git.is_none());
+}
+
+/// What a relay from before copies came in parts asks for.
+fn whole() -> snapshot::Wanted {
+    snapshot::Wanted { parts: false, have: HashMap::new(), receipts: HashMap::new(), room: 0, answers: std::sync::mpsc::channel().1 }
+}
+
+/// What the relay is sent when it holds `have`. It answers each list of pictures with the next of `rooms`.
+fn mirrored(rig: &Rig, have: HashMap<String, String>, rooms: &[usize], during: impl FnOnce()) -> Vec<(String, String, usize)> {
+    let (send, receive) = std::sync::mpsc::sync_channel(4);
+    let (answer, answers) = std::sync::mpsc::channel();
+    let cancelled = AtomicBool::new(false);
+    let state = &rig.web.state;
+    let mut stored: HashMap<_, _> = have.iter().filter(|(key, _)| key.starts_with("asset:")).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let mut rooms = rooms.iter().copied();
+    let mut room = rooms.next().expect("room");
+    std::thread::scope(|scope| {
+        let (wanted, cancelled) = (snapshot::Wanted { parts: true, have, receipts: HashMap::new(), room, answers }, &cancelled);
+        scope.spawn(move || state.mirror(send, cancelled, wanted));
+        during();
+        let mut got = Vec::new();
+        while let Ok(copy) = receive.recv_timeout(Duration::from_millis(3_500)) {
+            let bytes = match copy {
+                snapshot::Copy::Part(bytes) => bytes,
+                snapshot::Copy::Whole(message) => {
+                    let head: serde_json::Value = serde_json::from_str(message.to_text().expect("text")).expect("json");
+                    if let Some(settlement) = head["settlement"].as_u64() {
+                        let _ = answer.send(snapshot::Stored { settlement, assets: stored.clone(), room });
+                        room = rooms.next().unwrap_or(room);
+                    }
+                    continue;
+                }
+            };
+            let end = bytes.iter().position(|b| *b == b'\n').expect("head");
+            let head: serde_json::Value = serde_json::from_slice(&bytes[4..end]).expect("json");
+            let size = head["size"].as_u64().expect("size") as usize;
+            if head["at"].as_u64().expect("at") as usize + bytes.len() - end - 1 < size { continue; }
+            let name = head["copy"].as_str().map_or_else(|| format!("asset:{}", head["asset"].as_str().expect("asset")), str::to_owned);
+            if name.starts_with("asset:") { stored.insert(name.clone(), head["tag"].as_str().expect("version").to_owned()); }
+            got.push((name, head["tag"].as_str().unwrap_or_default().to_owned(), size));
+        }
+        cancelled.store(true, Ordering::Release);
+        drop(receive);
+        got
+    })
+}
+
+#[test]
+fn matching_copies_confirm_replay_without_sending_the_bytes_again() {
+    let rig = Rig::new();
+    rig.web.new_code_with_sync(true).expect("sync code");
+    assert_eq!(redeem(&rig.web, &rig.web.code().expect("shown").0, "Tablet").0, 200);
+    let have: HashMap<_, _> = mirrored(&rig, HashMap::new(), &[1024], || {})
+        .into_iter().map(|(path, tag, _)| (path, tag)).collect();
+    let receipts = HashMap::from([("/library".to_owned(), 5), (rig.at("live"), 3)]);
+    let (send, receive) = std::sync::mpsc::sync_channel(4);
+    let (_answer, answers) = std::sync::mpsc::channel();
+    let wanted = snapshot::Wanted { parts: true, have: have.clone(), receipts: receipts.clone(), room: 1024, answers };
+    let cancelled = &AtomicBool::new(false);
+    let state = &rig.web.state;
+    std::thread::scope(|scope| {
+        scope.spawn(move || state.mirror(send, cancelled, wanted));
+        let mut got = HashMap::new();
+        while let Ok(snapshot::Copy::Whole(message)) = receive.recv_timeout(Duration::from_secs(3)) {
+            let head: serde_json::Value = serde_json::from_str(message.to_text().expect("text")).expect("json");
+            let Some(copy) = head["copy"].as_str() else { break };
+            assert_eq!(head["tag"], have[copy]);
+            assert!(head.get("data").is_none());
+            got.insert(copy.to_owned(), head["through"].as_i64().expect("receipt"));
+        }
+        cancelled.store(true, Ordering::Release);
+        drop(receive);
+        assert_eq!(got, receipts);
+    });
+}
+
+#[test]
+fn full_copies_carry_the_replay_sequences_known_before_the_read() {
+    let rig = Rig::new();
+    rig.web.new_code_with_sync(true).expect("sync code");
+    assert_eq!(redeem(&rig.web, &rig.web.code().expect("shown").0, "Tablet").0, 200);
+    let receipts = HashMap::from([("/library".to_owned(), 5), (rig.at("live"), 3)]);
+    let (send, receive) = std::sync::mpsc::sync_channel(4);
+    let (_answer, answers) = std::sync::mpsc::channel();
+    let wanted = snapshot::Wanted { parts: true, receipts: receipts.clone(), answers, ..whole() };
+    let cancelled = &AtomicBool::new(false);
+    let state = &rig.web.state;
+    std::thread::scope(|scope| {
+        scope.spawn(move || state.mirror(send, cancelled, wanted));
+        let mut got = HashMap::new();
+        while let Ok(snapshot::Copy::Part(frame)) = receive.recv_timeout(Duration::from_secs(3)) {
+            let end = frame.iter().position(|b| *b == b'\n').expect("header");
+            let head: serde_json::Value = serde_json::from_slice(&frame[4..end]).expect("json");
+            let copy = head["copy"].as_str().expect("copy");
+            got.insert(copy.to_owned(), head["through"].as_i64().expect("receipt"));
+        }
+        cancelled.store(true, Ordering::Release);
+        drop(receive);
+        assert_eq!(got, receipts);
+    });
+}
+
+#[test]
+fn an_incomplete_pass_withholds_picture_references_until_the_design_can_be_read() {
+    let rig = Rig::new();
+    let hero = rig.db.create_asset(Some(&rig.id), "hero.png", "image/png", b"picture").expect("asset");
+    rig.web.new_code_with_sync(true).expect("sync code");
+    assert_eq!(redeem(&rig.web, &rig.web.code().expect("shown").0, "Tablet").0, 200);
+    let state = &rig.web.state;
+    // Simulate a design disappearing between the library listing and its refresh.
+    lock(&state.designs).insert(rig.id.clone(), Arc::new(Design::new("gone")));
+    let (send, receive) = std::sync::mpsc::sync_channel(4);
+    let (answer, answers) = std::sync::mpsc::channel();
+    let wanted = snapshot::Wanted { parts: true, answers, ..whole() };
+    let cancelled = &AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(move || state.mirror(send, cancelled, wanted));
+        let mut inventories = Vec::new();
+        while let Ok(copy) = receive.recv_timeout(Duration::from_secs(5)) {
+            let snapshot::Copy::Whole(message) = copy else { continue };
+            let head: serde_json::Value = serde_json::from_str(message.to_text().expect("text")).expect("json");
+            let Some(settlement) = head["settlement"].as_u64() else { continue };
+            inventories.push(head);
+            if inventories.len() == 2 { break; }
+            lock(&state.designs).remove(&rig.id);
+            let _ = answer.send(snapshot::Stored { settlement, assets: HashMap::new(), room: 1024 });
+        }
+        cancelled.store(true, Ordering::Release);
+        drop(receive);
+        assert_eq!(inventories.len(), 2);
+        assert_eq!(inventories[0]["complete"], false);
+        assert!(inventories[0].get("shown").is_none());
+        assert_eq!(inventories[1]["complete"], true);
+        assert_eq!(inventories[1]["shown"], serde_json::json!([hero]));
+    });
+}
+
+#[test]
+fn a_late_reply_cannot_settle_the_next_list_of_pictures() {
+    let rig = Rig::new();
+    let hero = rig.db.create_asset(Some(&rig.id), "hero.png", "image/png", b"picture").expect("asset");
+    rig.web.new_code_with_sync(true).expect("sync code");
+    assert_eq!(redeem(&rig.web, &rig.web.code().expect("shown").0, "Tablet").0, 200);
+    let (send, receive) = std::sync::mpsc::sync_channel(4);
+    let (answer, answers) = std::sync::mpsc::channel();
+    let cancelled = &AtomicBool::new(false);
+    let state = &rig.web.state;
+    std::thread::scope(|scope| {
+        let wanted = snapshot::Wanted { parts: true, have: HashMap::new(), receipts: HashMap::new(), room: 0, answers };
+        scope.spawn(move || state.mirror(send, cancelled, wanted));
+        let mut requests = Vec::new();
+        let asset = loop {
+            let Ok(copy) = receive.recv_timeout(Duration::from_secs(16)) else { break None };
+            match copy {
+                snapshot::Copy::Whole(message) => {
+                    let head: serde_json::Value = serde_json::from_str(message.to_text().expect("text")).expect("json");
+                    let settlement = head["settlement"].as_u64().expect("settlement");
+                    requests.push(settlement);
+                    if requests.len() == 1 { continue; }
+                    if requests.len() > 2 { break None; }
+                    for (settlement, room) in [(requests[0], 0), (settlement, 1024)] {
+                        assert!(answer.send(snapshot::Stored { settlement, assets: HashMap::new(), room }).is_ok());
+                    }
+                }
+                snapshot::Copy::Part(bytes) => {
+                    let end = bytes.iter().position(|b| *b == b'\n').expect("header");
+                    let head: serde_json::Value = serde_json::from_slice(&bytes[4..end]).expect("json");
+                    if let Some(id) = head["asset"].as_str() { break Some(id.to_owned()); }
+                }
+            }
+        };
+        cancelled.store(true, Ordering::Release);
+        drop(receive);
+        assert_eq!(requests.len(), 2, "retry without another edit");
+        assert_ne!(requests[0], requests[1]);
+        assert_eq!(asset, Some(hero));
+    });
+}
+
+#[test]
+fn the_cloud_is_sent_only_what_it_lacks() {
+    let rig = Rig::new();
+    let png = |shade: u8| {
+        let mut bytes = Cursor::new(Vec::new());
+        ::image::RgbImage::from_pixel(8, 8, ::image::Rgb([shade, 0, 0])).write_to(&mut bytes, ::image::ImageFormat::Png).expect("png");
+        bytes.into_inner()
+    };
+    let hero = rig.db.create_asset(None, "hero.png", "image/png", &png(1)).expect("asset");
+    rig.insert(&format!("<img src='/api/asset/{hero}' style='width:100px;height:100px'>"));
+    let other = rig.db.create("Other").expect("second").id;
+    rig.web.new_code_with_sync(true).expect("sync code");
+    assert_eq!(redeem(&rig.web, &rig.web.code().expect("shown").0, "Tablet").0, 200);
+
+    let first = mirrored(&rig, HashMap::new(), &[1 << 20], || {});
+    let mut names: Vec<_> = first.iter().map(|(name, ..)| name.clone()).collect();
+    names.sort();
+    let (thumb, live) = (rig.at("thumbnail"), rig.at("live"));
+    let mut expected = vec![format!("/design/{other}/live"), format!("/design/{other}/thumbnail"), live, thumb.clone(), "/library".into(), format!("asset:{hero}")];
+    expected.sort();
+    assert_eq!(names, expected);
+    assert!(first.iter().any(|(name, tag, size)| *name == thumb && tag.starts_with("1.") && *size > 0));
+
+    // The relay keeps them, so the next connection sends only the design that got a picture, and that picture.
+    let mut have: HashMap<_, _> = first.into_iter().map(|(name, tag, _)| (name, tag)).collect();
+    let mut added = String::new();
+    let again = mirrored(&rig, have.clone(), &[1 << 20], || {
+        std::thread::sleep(Duration::from_millis(300));
+        added = rig.db.create_asset(Some(&other), "added.png", "image/png", &png(2)).expect("added");
+    });
+    let mut names: Vec<_> = again.iter().map(|(name, ..)| name.clone()).collect();
+    have.extend(again.into_iter().map(|(name, tag, _)| (name, tag)));
+    names.sort();
+    assert_eq!(names, [format!("/design/{other}/live"), format!("asset:{added}")]);
+
+    // One changed design is all that goes.
+    let changed = mirrored(&rig, have, &[1 << 20], || rig.insert("<div style='width:50px;height:50px;background:red'></div>"));
+    assert!(changed.iter().all(|(name, ..)| name == "/library" || name.starts_with(&format!("/design/{}/", rig.id))), "{changed:?}");
+    assert!(changed.iter().any(|(name, tag, _)| *name == thumb && tag.starts_with("2.")));
+}
+
+#[test]
+fn a_replaced_picture_is_sent_again_and_one_without_room_waits_for_it() {
+    let rig = Rig::new();
+    let png = |shade: u8, size| {
+        let mut bytes = Cursor::new(Vec::new());
+        ::image::RgbImage::from_pixel(size, size, ::image::Rgb([shade, 0, 0])).write_to(&mut bytes, ::image::ImageFormat::Png).expect("png");
+        bytes.into_inner()
+    };
+    let hero = rig.db.create_asset(None, "hero.png", "image/png", &png(1, 8)).expect("asset");
+    rig.insert(&format!("<img src='/api/asset/{hero}' style='width:100px;height:100px'>"));
+    rig.web.new_code_with_sync(true).expect("sync code");
+    assert_eq!(redeem(&rig.web, &rig.web.code().expect("shown").0, "Tablet").0, 200);
+    let (picture, thumb) = (format!("asset:{hero}"), rig.at("thumbnail"));
+    let folder = tempfile::tempdir().expect("folder");
+    rig.db.open_project(folder.path()).expect("project");
+    rig.db.add_to_project(&rig.id, folder.path()).expect("move");
+    rig.db.sync_projects(sheet_db::repository::projects::Scope::Everything).expect("write");
+
+    // It doesn't fit at first. The next word on the room comes with the next change.
+    let first = mirrored(&rig, HashMap::new(), &[0, 1 << 20], || {
+        std::thread::sleep(Duration::from_millis(300));
+        rig.db.rename(&rig.id, "Renamed").expect("rename");
+    });
+    let sent = |copies: &[(String, String, usize)], name: &str| copies.iter().filter(|(n, ..)| n == name).count();
+    assert_eq!(sent(&first, &picture), 1, "{first:?}");
+    let have: HashMap<_, _> = first.into_iter().map(|(name, tag, _)| (name, tag)).collect();
+
+    // Loading a project's files puts other bytes under the same ID, and leaves the design's revision as it was.
+    rig.db.sync_projects(sheet_db::repository::projects::Scope::Everything).expect("write the name");
+    let version = rig.db.asset_version(&hero).expect("read").expect("stored");
+    let revision = rig.db.live_design_revision(&rig.id).expect("read");
+    let link = rig.db.design_files(&rig.id).expect("read").expect("linked");
+    let assets = link.root.join("designs").join(link.folder.expect("folder")).join("assets");
+    let file = std::fs::read_dir(&assets).expect("assets").next().expect("one").expect("file").path();
+    std::fs::write(file, png(200, 9)).expect("replace");
+    rig.db.sync_projects(sheet_db::repository::projects::Scope::Everything).expect("load");
+    assert_eq!(rig.db.live_design_revision(&rig.id).expect("read"), revision);
+    let replaced = rig.db.asset_version(&hero).expect("read").expect("stored");
+    assert_ne!(replaced, version);
+    let old_thumb = have[&thumb].clone();
+    let extra = rig.db.create_asset(Some(&rig.id), "extra.png", "image/png", b"more").expect("additional picture");
+    // Four bytes remain after the replacement. They fit the new picture exactly.
+    let again = mirrored(&rig, have, &[4, 4], || {});
+    assert_eq!(sent(&again, &format!("asset:{extra}")), 1);
+    let mut names: Vec<_> = again.iter().map(|(name, ..)| name.as_str()).filter(|name| **name == picture || **name == thumb).collect();
+    names.sort_unstable();
+    assert_eq!(names, [thumb.as_str(), picture.as_str()]);
+
+    // The relay hears whether its copy still holds without being sent it.
+    let ask = |have: &str| {
+        let src = format!("asset%3A{hero}");
+        ureq::get(&format!("http://{}/image", rig.web.server.server_addr())).set("Host", HOST).set("Authorization", &format!("Bearer {}", rig.token))
+            .set("X-Sheet-Image", &src).set("X-Sheet-Have", have).call().expect("answer")
+    };
+    assert_eq!(ask(&replaced).status(), 304);
+    let fresh = ask(&version);
+    assert_eq!((fresh.status(), fresh.header("X-Sheet-Version")), (200, Some(replaced.as_str())));
+
+    let thumbnail = |have: &str| ureq::get(&format!("http://{}{thumb}", rig.web.server.server_addr()))
+        .set("Host", HOST).set("Authorization", &format!("Bearer {}", rig.token)).set("X-Sheet-Have", have).call().expect("answer");
+    let fresh = thumbnail(&old_thumb);
+    assert_eq!(fresh.status(), 200);
+    let version = fresh.header("X-Sheet-Version").expect("thumbnail tag");
+    assert_ne!(version, old_thumb);
+    assert_eq!(thumbnail(version).status(), 304);
+}
+
+#[test]
+fn brotli_is_sent_only_to_browsers_that_take_it() {
+    for (accepts, takes) in [("gzip, br", true), ("br;q=0.5", true), ("BR", true), ("", false), ("gzip", false), ("br;q=0, identity;q=1", false), ("br; q=0.0", false)] {
+        assert_eq!(takes_brotli(accepts), takes, "{accepts}");
+    }
+}
+
+#[test]
+fn a_browser_can_log_itself_out() {
+    let rig = Rig::new();
+    let other = pair(&rig.web, "Phone");
+    let mut open = rig.join(1);
+    event(&mut open).expect("open");
+    assert_eq!(rig.post("/logout", b"").0, 200);
+    while event(&mut open).is_some() {}
+    assert_eq!(rig.get("/library", ""), 403);
+    assert_eq!(rig.post("/logout", b"").0, 403);
+    assert_eq!(rig.web.browsers().iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Phone"]);
+    // The relay names one that logged out while this computer was off.
+    let hash = rig.browser().hex();
+    rig.web.state.end(&["0".repeat(64), hash]).expect("end");
+    assert!(rig.web.browsers().is_empty() && rig.db.paired_browsers().expect("saved").is_empty());
+    assert_eq!(request(&rig.web, "GET", &rig.at("thumbnail"), &other, 0, "", b"").0, 403);
 }
 
 #[test]
@@ -528,9 +868,9 @@ fn a_thumbnail_is_drawn_once_for_each_revision() {
     reader.read_to_end(&mut png).expect("png");
     assert_eq!(status, 200);
     assert!(png.starts_with(b"\x89PNG"));
-    let kept = lock(&rig.web.state.thumbnails)[&rig.id].png();
+    let kept = lock(&rig.web.state.thumbnails)[&rig.id].png.clone();
     assert_eq!(rig.get(&rig.at("thumbnail"), ""), 200);
-    assert!(Arc::ptr_eq(&kept, &lock(&rig.web.state.thumbnails)[&rig.id].png()));
+    assert!(Arc::ptr_eq(&kept, &lock(&rig.web.state.thumbnails)[&rig.id].png));
 }
 
 #[test]
@@ -657,7 +997,7 @@ fn cache_keys_match_the_published_files() {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     hash.update(include_bytes!("../../web/app.js.gz").as_slice());
-    hash.update(include_bytes!("../../web/app.wasm.gz").as_slice());
+    hash.update(include_bytes!("../../web/app.wasm.br").as_slice());
     let digest = format!("{:x}", hash.finalize());
     let html = include_str!("../../web/index.html");
     for path in ["/app.js", "/app.wasm"] {
@@ -683,13 +1023,18 @@ fn only_the_owners_address_and_the_apps_own_files_are_served() {
         assert_eq!(status, 200);
         assert!(html.contains("/app.wasm?v=") && !html.contains("Poster"));
     }
-    for (path, magic) in [("/app.wasm", b"\0asm".as_slice()), ("/app.js", &[])] {
-        let (status, file) = request(&rig.web, "GET", path, "", 0, "", b"");
-        assert_eq!(status, 200);
-        let mut bytes = Vec::new();
-        flate2::read::GzDecoder::new(file).read_to_end(&mut bytes).expect("valid gzip");
-        assert!(!bytes.is_empty() && bytes.starts_with(magic));
-    }
+    let (status, script) = request(&rig.web, "GET", "/app.js", "", 0, "", b"");
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(script).read_to_end(&mut bytes).expect("valid gzip");
+    assert!(status == 200 && !bytes.is_empty());
+    // This browser doesn't say it reads Brotli, so it gets the program as it is.
+    let (status, mut program) = request(&rig.web, "GET", "/app.wasm", "", 0, "", b"");
+    let mut bytes = Vec::new();
+    program.read_to_end(&mut bytes).expect("program");
+    assert!(status == 200 && bytes.starts_with(b"\0asm"));
+    assert!(include_str!("../../web/index.html").contains(&format!("data-size=\"{}\"", bytes.len())));
+    for name in sheet_icons::FILES { assert_eq!(rig.get(&format!("/icons/{name}"), ""), 200, "{name}"); }
+    assert_eq!(rig.get("/icons/other.json.z", ""), 404);
     for route in ["/mcp", "/api/asset/1", "/api/handoff/foo", "/session", "/pair", &rig.at("edit"), &rig.at("mcp")] {
         assert_eq!(rig.get(route, ""), 404, "{route}");
     }

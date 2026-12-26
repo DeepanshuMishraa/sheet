@@ -87,8 +87,11 @@ source element, while the changes they make in Play are temporary.
   A nested control plays in its own frame. There is no fallback to another
   screen when the selection cannot play. Try pointer input, Tab traversal,
   focus, disabled states, timed actions, back navigation, and scroll triggers.
-  Check the supplied frame size and relevant preview sizes (Phone 402 × 874,
-  Tablet 820 × 1180, Desktop 1440 × 900).
+  Check the supplied frame size and relevant preview sizes. Phone uses the
+  selected preset’s proportions at the frame width and scrolls vertically.
+  Check that the first controls clear the status bar and the last action is
+  reachable. For a phone-sized frame without a preset, Play uses iPhone
+  proportions. Tablet is 820 × 1180 and Desktop is 1440 × 900.
   Press Escape to return to the editing camera and selection.
 - In Play, open **Browser previews** for **Open in browser** or
   **Compare**. Compare puts a native capture next to the browser rendering.

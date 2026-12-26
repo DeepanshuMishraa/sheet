@@ -4,13 +4,17 @@ use std::{collections::BTreeMap, sync::LazyLock};
 
 use crate::{Document, ElementNode, NAME_ATTRIBUTE, Namespace, Node, NodeId, PAGE_ATTRIBUTE};
 
+mod phone;
+pub use phone::status;
+
 /// Persisted editor presentation metadata. Markup exports omit this attribute.
 pub const DEVICE_ATTRIBUTE: &str = "data-sheet-device";
+pub const PIXEL_11: FramePreset = p("Google Pixel 11", 412.0, 924.0);
 pub const IPHONE_18_PRO: FramePreset = p("iPhone 18 Pro", 402.0, 874.0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceKind {
-    Island, Notch, HomeButton, Duo, DuoOpen, Pixel, PixelFold,
+    Island(u16), Notch, HomeButton, Duo, DuoOpen, Pixel, PixelFold,
     IPad, IPadMini, PixelTablet, Surface,
     MacBookAir, MacBookPro, IMac, StudioDisplay, Monitor,
     Watch, Ultra,
@@ -77,9 +81,9 @@ pub struct FramePreset {
 }
 
 impl FramePreset {
-    /// Preserve the existing default for clients that don't use the picker.
+    /// Agent-created phone screens always include the device and its editable bar.
     pub fn device(self) -> Option<DeviceFrame> {
-        if self == IPHONE_18_PRO { self.mockup() } else { None }
+        self.mockup().filter(|d| d.is_phone())
     }
 
     /// Only actual device presets have hardware. Never infer it from dimensions
@@ -87,20 +91,20 @@ impl FramePreset {
     pub fn mockup(self) -> Option<DeviceFrame> {
         use DeviceKind::*;
         let (id, kind, corner_radius, outset, safe_top, safe_bottom) = match self.name {
-            "iPhone 18 Pro" => ("iphone-18-pro", Island, 62., 21., 62., 34.),
-            "iPhone 18 Pro Max" => ("iphone-18-pro-max", Island, 62., 21., 62., 34.),
+            "iPhone 18 Pro" => ("iphone-18-pro", Island(94), 62., 21., 62., 34.),
+            "iPhone 18 Pro Max" => ("iphone-18-pro-max", Island(94), 62., 21., 62., 34.),
             "iPhone Duo" => ("iphone-duo", Duo, 63., 20., 70., 34.),
             "iPhone Duo unfolded" => ("iphone-duo-unfolded", DuoOpen, 63., 21., 70., 21.),
-            "iPhone 17" => ("iphone-17", Island, 62., 21., 62., 34.),
-            "iPhone Air" => ("iphone-air", Island, 62., 20., 62., 34.),
-            "iPhone 16" => ("iphone-16", Island, 55., 24., 59., 34.),
-            "iPhone 16 Plus" => ("iphone-16-plus", Island, 55., 24., 59., 34.),
+            "iPhone 17" => ("iphone-17", Island(125), 62., 21., 62., 34.),
+            "iPhone Air" => ("iphone-air", Island(125), 62., 20., 62., 34.),
+            "iPhone 16" => ("iphone-16", Island(125), 55., 24., 59., 34.),
+            "iPhone 16 Plus" => ("iphone-16-plus", Island(125), 55., 24., 59., 34.),
             "iPhone 16e" => ("iphone-16e", Notch, 47., 26., 47., 34.),
             "iPhone 13 mini" => ("iphone-13-mini", Notch, 44., 25., 50., 34.),
             "iPhone SE" => ("iphone-se", HomeButton, 0., 22., 20., 0.),
-            "Google Pixel 11" => ("pixel-11", Pixel, 51., 23., 48., 24.),
-            "Google Pixel 11 Pro" => ("pixel-11-pro", Pixel, 54., 21., 48., 24.),
-            "Google Pixel 11 Pro XL" => ("pixel-11-pro-xl", Pixel, 54., 21., 48., 24.),
+            "Google Pixel 11" => ("pixel-11", Pixel, 51., 23., 60., 24.),
+            "Google Pixel 11 Pro" => ("pixel-11-pro", Pixel, 54., 21., 60., 24.),
+            "Google Pixel 11 Pro XL" => ("pixel-11-pro-xl", Pixel, 54., 21., 60., 24.),
             "Google Pixel 11 Pro Fold" => ("pixel-11-pro-fold", PixelFold, 50., 29., 48., 24.),
             "iPad mini 8.3″" => ("ipad-mini", IPadMini, 22., 51., 24., 20.),
             "iPad Air 11″" => ("ipad-air-11", IPad, 19., 50., 24., 20.),
@@ -143,7 +147,7 @@ pub const FRAME_PRESET_GROUPS: &[FramePresetGroup] = &[
         IPHONE_18_PRO, p("iPhone 18 Pro Max", 440.0, 956.0), p("iPhone Duo", 466.0, 678.0),
         p("iPhone Duo unfolded", 890.0, 626.0), p("iPhone 17", 402.0, 874.0), p("iPhone Air", 420.0, 912.0),
         p("iPhone 16", 393.0, 852.0), p("iPhone 16 Plus", 430.0, 932.0), p("iPhone 16e", 390.0, 844.0),
-        p("iPhone 13 mini", 375.0, 812.0), p("iPhone SE", 375.0, 667.0), p("Google Pixel 11", 412.0, 924.0),
+        p("iPhone 13 mini", 375.0, 812.0), p("iPhone SE", 375.0, 667.0), PIXEL_11,
         p("Google Pixel 11 Pro", 410.0, 914.0), p("Google Pixel 11 Pro XL", 448.0, 997.0), p("Google Pixel 11 Pro Fold", 791.0, 820.0),
     ] },
     FramePresetGroup { id: "tablet", label: "Tablet", presets: &[
@@ -180,6 +184,11 @@ pub const FIRST_FRAME_ORIGIN: (f64, f64) = (80.0, 80.0);
 
 pub fn find_preset(name: &str) -> Option<FramePreset> {
     let wanted = name.trim().to_lowercase();
+    match wanted.as_str() {
+        "android" | "pixel" => return Some(PIXEL_11),
+        "ios" | "iphone" => return Some(IPHONE_18_PRO),
+        _ => {}
+    }
     FRAME_PRESET_GROUPS.iter().flat_map(|g| g.presets.iter()).find(|p| p.name.to_lowercase() == wanted).copied()
 }
 

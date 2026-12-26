@@ -690,6 +690,88 @@ fn play_uses_rendered_behavior_not_layer_names_size_or_source_language() {
 }
 
 #[test]
+fn phone_play_matches_browser_dimensions_for_fractional_and_oversized_frames() {
+    use sheet_model::frames::IPHONE_18_PRO;
+    use sheet_model::interactions::PreviewDevice;
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| {
+        ed.add_preset_frame(db, IPHONE_18_PRO, true);
+        let id = ed.selected.clone().expect("phone");
+        for width in ["393.5px", "2400px"] {
+            ed.set_style(db, "width", Some(width.into()));
+            let browser = PreviewDevice::Phone.viewport(ed.doc.element(&id));
+            ed.start_prototype(id.clone(), 0.);
+            let [_, _, w, h] = ed.displayed_rect(&id).expect("playing frame");
+            assert_eq!((w, h), browser, "{width}");
+            ed.stop_prototype();
+            assert_eq!(ed.doc.element(&id).unwrap().styles["width"], width);
+        }
+    });
+}
+
+#[test]
+fn phone_inspector_edits_are_undoable_and_play_keeps_pixel_dimensions() {
+    use sheet_model::frames::{PIXEL_11, status};
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| ed.add_preset_frame(db, PIXEL_11, true));
+    let mut rt = rune::Runtime::new(app, crate::view, (1280., 960.), rune::Env::default());
+    rt.frame(0.);
+    rt.settle_all();
+    let id = rt.state.editor().expect("editor").selected.clone().unwrap();
+    assert!(rt.find("selection/status-bar").is_some());
+    rt.click("status/tone/light");
+    rt.frame(0.016);
+    rt.click("status/wifi");
+    rt.frame(0.032);
+    rt.update(|app, _| app.with_editor(|ed, db| {
+        let attr = |ed: &crate::editor::Editor, key: &str| ed.doc.element(&id).unwrap().attributes.get(key).cloned();
+        assert_eq!(attr(ed, status::TONE).as_deref(), Some("light"));
+        assert_eq!(attr(ed, status::WIFI).as_deref(), Some("off"));
+        let revision = ed.revision();
+        for (key, value) in [(status::TIME, "30:01"), (status::TIME, "12:04"), (status::BATTERY, "68%")] {
+            ed.quick.iter_mut().find(|f| f.name == key).unwrap().edit = rune::TextEdit::new(value);
+            ed.commit_quick(db, key);
+        }
+        assert_eq!(ed.revision(), revision + 2);
+        assert_eq!(attr(ed, status::TIME).as_deref(), Some("12:04"));
+        assert_eq!(attr(ed, status::BATTERY).as_deref(), Some("68"));
+        ed.undo(db);
+        assert_eq!(attr(ed, status::BATTERY), None);
+        ed.redo(db);
+        assert_eq!(attr(ed, status::BATTERY).as_deref(), Some("68"));
+        ed.start_prototype(id.clone(), 0.);
+        let [_, _, w, h] = ed.displayed_rect(&id).unwrap();
+        assert_eq!((w, h), (412., 924.));
+        ed.stop_prototype();
+        ed.add_frame(db, 800., 600., "Regular");
+        assert_ne!(ed.selected.as_deref(), Some(id.as_str()));
+    }));
+    rt.frame(0.048);
+    rt.settle_all();
+    assert!(rt.find("selection/status-bar").is_none());
+}
+
+#[test]
+fn phone_status_controls_leave_the_pixel_tablet_safe_area_alone() {
+    use sheet_model::frames::status;
+    let mut rt = frame_picker_runtime((1280., 960.));
+    rt.update(|app, _| app.with_editor(|ed, db| {
+        let tablet = sheet_model::frames::find_preset("Google Pixel Tablet").expect("tablet");
+        ed.add_preset_frame(db, tablet, true);
+        let before = ed.revision();
+        ed.edit_status_bar(db, status::TIME, "12:04");
+        assert_eq!(ed.revision(), before);
+    }));
+    rt.frame(0.064);
+    rt.settle_all();
+    assert!(rt.find("device-safe-area-info").is_some());
+    assert!(rt.find("selection/status-bar").is_none());
+    assert!(rt.find("device-status-bar").is_none());
+}
+
+#[test]
 fn play_combined_states_require_reachable_hover_press_and_focus() {
     for (selector, attrs, keyboard, playable) in [
         (":hover:active", "", false, true),

@@ -2165,12 +2165,12 @@ impl Paint<'_> {
 
     /// The whole page as one element of the page's laid-out size.
     pub fn world(&self, background: Option<Color>, live: &dyn Fn(&str) -> Option<El>) -> El {
-        self.world_in(background, live, None, &mut DisplayLists::default())
+        self.world_in(background, live, None, &mut DisplayLists::default(), &|_, _, _, content| content)
     }
 
     /// An export sees the same paint order, including any overlapping frames.
     /// Skip only clipped roots which cannot contribute to the crop.
-    pub(crate) fn world_in(&self, background: Option<Color>, live: &dyn Fn(&str) -> Option<El>, bounds: Option<[f32; 4]>, lists: &mut DisplayLists) -> El {
+    pub(crate) fn world_in(&self, background: Option<Color>, live: &dyn Fn(&str) -> Option<El>, bounds: Option<[f32; 4]>, lists: &mut DisplayLists, wrap: &impl Fn(&str, [f32; 4], bool, El) -> El) -> El {
         let Some(root) = self.layout.boxes.first() else { return el() };
         let mut world = el().size(self.layout.size.0, self.layout.size.1);
         if let Some(bg) = background {
@@ -2180,7 +2180,7 @@ impl Paint<'_> {
             if bounds.is_some_and(|area| self.clipped_outside(c, area)) {
                 continue;
             }
-            if let Some(child) = lists.paint(self, c, [0.0, 0.0], live, &|_, _, _, content| content) {
+            if let Some(child) = lists.paint(self, c, [0.0, 0.0], live, wrap) {
                 world = world.child(child);
             }
         }

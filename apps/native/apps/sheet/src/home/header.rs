@@ -61,6 +61,10 @@ pub(super) fn options(t: &Theme, h: &Home) -> El {
     let (by_name, list) = (h.by_name, h.list_view);
     icon_button(t, "home/options", "more", tr!("Sort and layout")).on_press(move |s: &mut App| {
         let menu = Menu::new("home/options", |s, id, tx| {
+            #[cfg(target_arch = "wasm32")]
+            if id == "recover" { return crate::web::recover(s, None); }
+            #[cfg(target_arch = "wasm32")]
+            if id == "log-out" { return crate::web::ask_log_out(s); }
             s.with_home(|h, _| {
                 match id {
                     "recent" | "name" => h.by_name = id == "name",
@@ -76,6 +80,14 @@ pub(super) fn options(t: &Theme, h: &Home) -> El {
             .separator()
             .item(Item::new("grid", tr!("Grid")).checked(!list))
             .item(Item::new("list", tr!("List")).checked(list));
+        #[cfg(target_arch = "wasm32")]
+        let menu = {
+            let mut menu = menu.separator();
+            if s.page.as_ref().is_some_and(crate::web::Page::hosted) {
+                menu = menu.item(Item::new("recover", tr!("Recover edits")));
+            }
+            menu.item(Item::new("log-out", tr!("Log out…")).icon(&crate::icons::solid::LINK))
+        };
         s.open_menu(menu);
     })
 }

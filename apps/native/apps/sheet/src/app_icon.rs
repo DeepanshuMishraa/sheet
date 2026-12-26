@@ -41,6 +41,11 @@ impl AppIcon {
         Self::ALL.into_iter().find(|icon| icon.id() == id)
     }
 
+    /// A page has the browser's icon and never shows these.
+    #[cfg(target_arch = "wasm32")]
+    fn png(self) -> &'static [u8] { &[] }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn png(self) -> &'static [u8] {
         match self {
             Self::PitCrew => include_bytes!("../icons/alternates/pit-crew.png"),
