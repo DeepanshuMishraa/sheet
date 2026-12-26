@@ -1,0 +1,103 @@
+name: CI
+
+# Checks that the browser editor compiles and that the workspace passes its tests. Runs on main
+# also save the Cargo caches that pull requests restore; GitHub hides one pull request's cache
+# from the next. The cache keys differ from the release ones, which hold other builds.
+
+on:
+  pull_request:
+    paths:
+      - "apps/native/**"
+      - "!apps/native/**/*.md"
+      - "apps/web/**"
+      - ".github/actions/setup-native/**"
+      - ".github/workflows/ci.yml"
+  push:
+    branches: [main]
+    paths:
+      - "apps/native/**"
+      - "!apps/native/**/*.md"
+      - "apps/web/**"
+      - ".github/actions/setup-native/**"
+      - ".github/workflows/ci.yml"
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # A cancelled run saves no cache, so runs on main always finish.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  web:
+    name: Web editor and relay
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      # The other relay tests need `wrangler dev`; see docs/development.md.
+      - name: Check the relay
+        working-directory: apps/web
+        run: |
+          node --check worker.mjs
+          node --check sync.mjs
+          bun test --test-name-pattern '^store: ' sync.test.mjs
+
+      - uses: ./.github/actions/setup-native
+        with:
+          target: wasm32-unknown-unknown
+          cache-key: native-ci-wasm-v1
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Check the web editor
+        run: apps/native/scripts/build-web.sh --check
+
+  native:
+    name: Test · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    # Without a cache macOS needs about half an hour, and a run that times out saves none.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-native
+        with:
+          cache-key: native-ci-v1
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
+
+      # The runner has no GPU. Without this software one, captures fall back to a painter that
+      # leaves out blends and skews, and the tests that compare pixels fail.
+      - name: Install a software GPU
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y -qq --no-install-recommends mesa-vulkan-drivers
+
+      - name: Test
+        working-directory: apps/native
+        run: |
+          skip=()
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            # The limits were set on hardware GPUs. Ubuntu 22.04's software one (Mesa 23.2)
+            # smooths these edges differently, the same way every time. macOS compares them.
+            for name in borders::double_round inline::a_group \
+              letters::in_a_box letters::right_to_left letters::some_filled_in_two_places; do
+              skip+=(--skip "pixels::$name")
+            done
+          fi
+          cargo test --locked --workspace -- --test-threads=4 --exact "${skip[@]}"
