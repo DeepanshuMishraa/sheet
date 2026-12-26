@@ -162,11 +162,11 @@ struct Writer<'a> {
     /// The element with each id, and whether the fill and stroke around it follow the text color.
     named: HashMap<&'a str, (usize, [bool; 2])>,
     /// The copy of an element that a `<use>` with this line draws, if it needs one.
-    copies: HashMap<(usize, Line<'a>, [u32; 4]), Option<String>>,
+    copies: HashMap<(usize, Line<'a>, [u32; 4], [u32; 2]), Option<String>>,
     /// The first number that no copy has been named after.
     next_copy: usize,
     /// The copies that aren't written yet. A copy may use another, however many times over.
-    queue: Vec<(usize, Line<'a>, [bool; 2], [f32; 6], String)>,
+    queue: Vec<(usize, Line<'a>, [bool; 2], [f32; 6], [f32; 2], String)>,
 }
 
 /// Whether element `i` sets the paint `name`, and if so whether to the text color.
@@ -250,7 +250,7 @@ impl<'a> Writer<'a> {
     /// to each element that uses it.
     fn copied(&mut self, node: &Styled, line: Line<'a>, to_box: [f32; 6]) -> Option<String> {
         let (i, current) = self.target(node)?;
-        let key = (i, line, [to_box[0], to_box[1], to_box[2], to_box[3]].map(f32::to_bits));
+        let key = (i, line, [to_box[0], to_box[1], to_box[2], to_box[3]].map(f32::to_bits), self.view.map(f32::to_bits));
         if let Some(copy) = self.copies.get(&key) {
             return copy.clone();
         }
@@ -263,7 +263,7 @@ impl<'a> Writer<'a> {
         });
         self.copies.insert(key, copy.clone());
         if let Some(id) = &copy {
-            self.queue.push((i, line, current, to_box, id.clone()));
+            self.queue.push((i, line, current, to_box, self.view, id.clone()));
         }
         copy
     }
@@ -457,8 +457,11 @@ impl<'a> Writer<'a> {
         }
         if root && !self.queue.is_empty() {
             out.push_str("<defs>");
-            while let Some((i, line, current, copy_box, id)) = self.queue.pop() && out.len() < MOST_BYTES {
+            while let Some((i, line, current, copy_box, copy_view, id)) = self.queue.pop() && out.len() < MOST_BYTES {
+                let saved = self.view;
+                self.view = copy_view;
                 self.write(i, Role::Copy(Some(&id)), line, current, copy_box, out);
+                self.view = saved;
             }
             out.push_str("</defs>");
         }

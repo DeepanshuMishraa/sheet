@@ -1421,6 +1421,11 @@ fn svg_picture_dashes_resolve_percent_offset_and_non_scaling_budget() {
     let tiny = crate::paint::path_length("M0 0Q0 1e-8 1e-8 1e-8");
     let expected = 1.6232e-8f32;
     assert!((tiny - expected).abs() / expected < 0.01, "tiny curve length {tiny:e} should be near {expected:e}");
+
+    // Small closed cubic loop whose endpoints coincide must still measure its loop length (~0.01836), not 0.
+    let closed_loop = crate::paint::path_length("M0 0C0 .01 .01 .01 0 0");
+    let expected_loop = 0.01835552f32;
+    assert!((closed_loop - expected_loop).abs() / expected_loop < 0.01, "closed cubic loop length {closed_loop} should be near {expected_loop}");
 }
 
 #[test]

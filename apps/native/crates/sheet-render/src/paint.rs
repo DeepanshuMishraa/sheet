@@ -1059,11 +1059,132 @@ pub(crate) fn declared_length(node: &Styled) -> Option<f32> {
     node.attributes.get("pathLength").and_then(|v| v.trim().parse().ok()).filter(|v: &f32| v.is_finite() && *v >= 0.0)
 }
 
+/// Bounding box of an SVG path's unflattened vertices, control points, and arc radii.
+fn svg_path_bounds(d: &str) -> Option<[f32; 4]> {
+    let bytes = d.as_bytes();
+    let mut i = 0;
+    let skip_ws = |i: &mut usize| {
+        while *i < bytes.len() && (bytes[*i].is_ascii_whitespace() || bytes[*i] == b',') {
+            *i += 1;
+        }
+    };
+    let read_flag = |i: &mut usize| -> Option<u8> {
+        skip_ws(i);
+        if *i < bytes.len() && matches!(bytes[*i], b'0' | b'1') {
+            let v = bytes[*i] - b'0';
+            *i += 1;
+            Some(v)
+        } else {
+            None
+        }
+    };
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let mut cover = |x: f32, y: f32| {
+        if x.is_finite() && y.is_finite() {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    };
+    let (mut cx, mut cy, mut sx0, mut sy0) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut prev_q, mut prev_c) = (None::<(f32, f32)>, None::<(f32, f32)>);
+    let mut cmd = b'\0';
+    loop {
+        skip_ws(&mut i);
+        if i >= bytes.len() { break; }
+        if bytes[i].is_ascii_alphabetic() {
+            cmd = bytes[i];
+            i += 1;
+        } else if cmd == b'\0' {
+            break;
+        }
+        match cmd {
+            b'Z' | b'z' => { cx = sx0; cy = sy0; prev_q = None; prev_c = None; cmd = b'\0'; }
+            b'M' | b'm' => {
+                let (Some(x), Some(y)) = (svg_number(d, &mut i), svg_number(d, &mut i)) else { break };
+                let (nx, ny) = if cmd == b'm' { (cx + x, cy + y) } else { (x, y) };
+                cover(nx, ny);
+                cx = nx; cy = ny; sx0 = nx; sy0 = ny; prev_q = None; prev_c = None;
+                cmd = if cmd == b'm' { b'l' } else { b'L' };
+            }
+            b'L' | b'l' => {
+                let (Some(x), Some(y)) = (svg_number(d, &mut i), svg_number(d, &mut i)) else { break };
+                let (nx, ny) = if cmd == b'l' { (cx + x, cy + y) } else { (x, y) };
+                cover(nx, ny);
+                cx = nx; cy = ny; prev_q = None; prev_c = None;
+            }
+            b'H' | b'h' => {
+                let Some(x) = svg_number(d, &mut i) else { break };
+                cx = if cmd == b'h' { cx + x } else { x };
+                cover(cx, cy);
+                prev_q = None; prev_c = None;
+            }
+            b'V' | b'v' => {
+                let Some(y) = svg_number(d, &mut i) else { break };
+                cy = if cmd == b'v' { cy + y } else { y };
+                cover(cx, cy);
+                prev_q = None; prev_c = None;
+            }
+            b'C' | b'c' => {
+                let (Some(x1), Some(y1), Some(x2), Some(y2), Some(x), Some(y)) = (
+                    svg_number(d, &mut i), svg_number(d, &mut i), svg_number(d, &mut i),
+                    svg_number(d, &mut i), svg_number(d, &mut i), svg_number(d, &mut i),
+                ) else { break };
+                let (ax1, ay1, ax2, ay2, ax, ay) = if cmd == b'c' {
+                    (cx + x1, cy + y1, cx + x2, cy + y2, cx + x, cy + y)
+                } else { (x1, y1, x2, y2, x, y) };
+                cover(ax1, ay1); cover(ax2, ay2); cover(ax, ay);
+                cx = ax; cy = ay; prev_c = Some((ax2, ay2)); prev_q = None;
+            }
+            b'S' | b's' => {
+                let (Some(x2), Some(y2), Some(x), Some(y)) = (
+                    svg_number(d, &mut i), svg_number(d, &mut i), svg_number(d, &mut i), svg_number(d, &mut i),
+                ) else { break };
+                let (rx, ry) = prev_c.map_or((cx, cy), |(px, py)| (2.0 * cx - px, 2.0 * cy - py));
+                let (ax2, ay2, ax, ay) = if cmd == b's' { (cx + x2, cy + y2, cx + x, cy + y) } else { (x2, y2, x, y) };
+                cover(rx, ry); cover(ax2, ay2); cover(ax, ay);
+                cx = ax; cy = ay; prev_c = Some((ax2, ay2)); prev_q = None;
+            }
+            b'Q' | b'q' => {
+                let (Some(x1), Some(y1), Some(x), Some(y)) = (
+                    svg_number(d, &mut i), svg_number(d, &mut i), svg_number(d, &mut i), svg_number(d, &mut i),
+                ) else { break };
+                let (ax1, ay1, ax, ay) = if cmd == b'q' { (cx + x1, cy + y1, cx + x, cy + y) } else { (x1, y1, x, y) };
+                cover(ax1, ay1); cover(ax, ay);
+                cx = ax; cy = ay; prev_q = Some((ax1, ay1)); prev_c = None;
+            }
+            b'T' | b't' => {
+                let (Some(x), Some(y)) = (svg_number(d, &mut i), svg_number(d, &mut i)) else { break };
+                let (rx, ry) = prev_q.map_or((cx, cy), |(px, py)| (2.0 * cx - px, 2.0 * cy - py));
+                let (ax, ay) = if cmd == b't' { (cx + x, cy + y) } else { (x, y) };
+                cover(rx, ry); cover(ax, ay);
+                cx = ax; cy = ay; prev_q = Some((rx, ry)); prev_c = None;
+            }
+            b'A' | b'a' => {
+                let (Some(rx), Some(ry), Some(_), Some(_), Some(_), Some(x), Some(y)) = (
+                    svg_number(d, &mut i), svg_number(d, &mut i), svg_number(d, &mut i),
+                    read_flag(&mut i), read_flag(&mut i), svg_number(d, &mut i), svg_number(d, &mut i),
+                ) else { break };
+                let (ax, ay) = if cmd == b'a' { (cx + x, cy + y) } else { (x, y) };
+                let r = rx.abs().max(ry.abs());
+                if r > 0.0 && (ax != cx || ay != cy) {
+                    cover(cx - r, cy - r); cover(cx + r, cy + r);
+                }
+                cover(ax, ay);
+                cx = ax; cy = ay; prev_q = None; prev_c = None;
+            }
+            _ => break,
+        }
+    }
+    min_x.is_finite().then_some([min_x, min_y, max_x - min_x, max_y - min_y])
+}
+
 /// How long path data is, in its own units.
 pub(crate) fn path_length(d: &str) -> f32 {
     // Curves are cut into lines that are right to a part of a unit, so this measures the path when it is
     // thousands of units large.
-    let Some([bx, by, w, h]) = Path::from_svg(d).bounds() else { return 0.0 };
+    let Some([bx, by, w, h]) = svg_path_bounds(d) else { return 0.0 };
     let size = w.max(h);
     if size <= 0.0 || !size.is_finite() {
         return 0.0;
