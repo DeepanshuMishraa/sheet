@@ -199,8 +199,14 @@ impl Editor {
 
     pub(super) fn screen_device(&self, id: &str) -> Option<Device> {
         let [_, _, w, h] = self.layout.boxes[*self.layout.by_node.get(id)?].rect;
-        if self.doc.nodes.get(id).and_then(sheet_model::frames::DeviceFrame::of).is_some() {
-            return Some(Device::Phone);
+        if let Some(device) = self.doc.nodes.get(id).and_then(sheet_model::frames::DeviceFrame::of) {
+            use sheet_model::frames::DeviceKind::*;
+            return match device.kind {
+                IPad | IPadMini | PixelTablet | Surface => Some(Device::Tablet),
+                MacBookAir | MacBookPro | IMac | StudioDisplay | Monitor => Some(Device::Desktop),
+                Watch | Ultra => None,
+                _ => Some(Device::Phone),
+            };
         }
         Device::of(w, h)
     }

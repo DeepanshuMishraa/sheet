@@ -808,17 +808,19 @@ impl Editor {
         if vw <= 0.0 || vh <= 0.0 {
             return;
         }
-        // Clear of the top bar (Exit and the device switcher) and, for a phone, of its bezel.
+        // Fit the whole casing, including asymmetric laptop bases and monitor stands.
         let (top, bottom, side) = (68.0, 28.0, 32.0);
-        let bezel = if let Some(device) = self.doc.nodes.get(&play.current).and_then(DeviceFrame::of) {
-            (device.outset * device.scale(w.into(), h.into())) as f32
+        let rect = [x, y, w, h];
+        let [x, y, w, h] = if let Some(device) = self.doc.nodes.get(&play.current).and_then(DeviceFrame::of) {
+            device.bounds(rect)
         } else if play.phone_viewport(self).is_some() {
-            0.06 * w
+            let pad = 0.06 * w;
+            [x - pad, y - pad, w + 2. * pad, h + 2. * pad]
         } else {
-            0.0
+            rect
         };
         let (aw, ah) = (vw - side * 2.0, vh - top - bottom);
-        let zoom = ((aw / (w + bezel * 2.0).max(1.0)).min(ah / (h + bezel * 2.0).max(1.0))).clamp(crate::editor::MIN_ZOOM, 1.0);
+        let zoom = ((aw / w.max(1.0)).min(ah / h.max(1.0))).clamp(crate::editor::MIN_ZOOM, 1.0);
         if let Some(play) = &mut self.prototype {
             play.camera = None;
         }

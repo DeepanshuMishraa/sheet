@@ -225,7 +225,7 @@ impl Editor {
         let mut areas = Vec::new();
         match &intent.target {
             Target::Frame(frame) => {
-                if let Ok((x, y)) = frame.position(&self.doc, &self.page, &self.layout) {
+                if let Ok((x, y)) = frame.position(&self.doc, &self.page, &self.styled, &self.layout) {
                     areas.push(Area::Layer([x as f32, y as f32, frame.width as f32, frame.height as f32]));
                 }
             }

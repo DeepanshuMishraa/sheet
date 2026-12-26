@@ -76,7 +76,7 @@ impl PreviewDevice {
                 .unwrap_or(fallback)
         };
         if self == Self::Phone {
-            if let Some(phone) = element.and_then(|e| crate::frames::DeviceFrame::from_attributes(&e.attributes)) {
+            if let Some(phone) = element.and_then(|e| crate::frames::DeviceFrame::phone_from_attributes(&e.attributes)) {
                 return phone.preset.screen_size(length("width", phone.preset.width as f32));
             }
             let width = length("width", 0.);

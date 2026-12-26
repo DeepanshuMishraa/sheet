@@ -892,12 +892,17 @@ fn selection(t: &Theme, ed: &Editor, id: String, keys: &crate::shortcuts::Bindin
     if let Some(actions) = crate::editor_view::navigation::restricted(t, ed, &id) { return body.child(actions.key("selection/restricted")); }
     if let Some(device) = ed.doc.nodes.get(&id).and_then(sheet_model::frames::DeviceFrame::of)
         && let Some(frame) = ed.doc.element(&id)
+        && (device.safe_top > 0. || device.safe_bottom > 0.)
         && let Some(i) = ed.layout.by_node.get(&id)
     {
         let [_, _, w, h] = ed.layout.boxes[*i].rect;
         let scale = device.scale(w.into(), h.into());
         let safe_area = tr!("Safe area · {{0}}px top, {{1}}px bottom", format_args!("{:.0}", f64::from(device.safe_top) * scale), format_args!("{:.0}", f64::from(device.safe_bottom) * scale));
-        body = body.child(status_bar(t, ed, device.status_bar(&frame.attributes), safe_area));
+        body = body.child(if device.is_phone() {
+            status_bar(t, ed, device.status_bar(&frame.attributes), safe_area)
+        } else {
+            label(safe_area, ty::XS, t.muted_fg).key("device-safe-area-info").px(12.0).pt(8.0)
+        });
     }
     if let Some(c) = component(t, ed, &id) {
         body = body.child(c.key("selection/component"));

@@ -29,7 +29,7 @@ fn device_json(device: DeviceFrame, scale: f64) -> Value {
 /// Optional overrides travel on the same node.insert as the frame. Later edits can
 /// patch individual attributes without replacing any content.
 fn configure_bar(node: &mut Node, options: &Value) -> Result<(), ToolError> {
-    let (Some(_), Node::Element(frame)) = (DeviceFrame::of(node), node) else {
+    let (Some(_), Node::Element(frame)) = (DeviceFrame::of(node).filter(|d| d.is_phone()), node) else {
         return Err(ToolError("Choose a phone preset to set `statusBar`. Nothing was inserted.".into()));
     };
     let options = options.as_object().ok_or("Pass statusBar as an object with time, battery, signal, wifi or tone.")?;
@@ -1110,6 +1110,11 @@ impl Call<'_> {
                     left,
                     top,
                 }, device);
+                // Preserve createFrame's existing responsive phone container.
+                // A visual device choice in the editor should never add CSS.
+                if device.is_some() && let Node::Element(frame) = &mut node {
+                    frame.styles.insert("container-type".into(), "inline-size".into());
+                }
                 if let Some(options) = args.get("statusBar") {
                     configure_bar(&mut node, options)?;
                 }
@@ -1359,7 +1364,8 @@ impl Call<'_> {
 fn frame_placement(args: &Value, preset: Option<sheet_model::frames::FramePreset>) -> FramePlacement {
     let width = args["width"].as_f64().or(preset.map(|p| p.width)).unwrap_or(NEW_FRAME_SIZE.0);
     let height = args["height"].as_f64().or(preset.map(|p| p.height)).unwrap_or(NEW_FRAME_SIZE.1);
-    let outset = preset.and_then(|p| p.device()).map_or(0., |d| d.outset * d.scale(width, height).max(0.));
+    // The home-button phone has more casing above and below than at the sides.
+    let outset = preset.and_then(|p| p.device()).map_or(0., |d| d.outsets(width, height).into_iter().fold(0., f64::max));
     FramePlacement { left: args["left"].as_f64(), top: args["top"].as_f64(), width, height, outset }
 }
 

@@ -14,6 +14,12 @@ static SHARE: Icon = Icon::svg("sheet/share", r#"<svg viewBox="0 0 24 24" fill="
 static GRID: Icon = Icon::svg("sheet/grid", r#"<svg viewBox="0 0 16 16" fill="currentColor"><rect x="1" y="1" width="6" height="6" rx="1.5"/><rect x="9" y="1" width="6" height="6" rx="1.5"/><rect x="1" y="9" width="6" height="6" rx="1.5"/><rect x="9" y="9" width="6" height="6" rx="1.5"/></svg>"#);
 static LIST: Icon = Icon::svg("sheet/list", r#"<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2 3h1m4 0h7M2 8h1m4 0h7M2 13h1m4 0h7"/></svg>"#);
 
+// An upright grid with round terminals and a softly squared opening. Draw at
+// toolbar size so the two-point rails land on whole pixels.
+pub static FRAME_TOOL: Icon = Icon::svg("sheet/frame-tool", r#"<svg viewBox="0 0 18 18" fill="currentColor">
+    <path fill-rule="evenodd" d="M5 2a1 1 0 0 1 2 0v2.25Q7 5 7.75 5h2.5Q11 5 11 4.25V2a1 1 0 0 1 2 0v2.25Q13 5 13.75 5H16a1 1 0 0 1 0 2h-2.25Q13 7 13 7.75v2.5Q13 11 13.75 11H16a1 1 0 0 1 0 2h-2.25Q13 13 13 13.75V16a1 1 0 0 1-2 0v-2.25Q11 13 10.25 13h-2.5Q7 13 7 13.75V16a1 1 0 0 1-2 0v-2.25Q5 13 4.25 13H2a1 1 0 0 1 0-2h2.25Q5 11 5 10.25v-2.5Q5 7 4.25 7H2a1 1 0 0 1 0-2h2.25Q5 5 5 4.25ZM8 7Q7 7 7 8v2q0 1 1 1h2q1 0 1-1V8q0-1-1-1Z"/>
+</svg>"#);
+
 /// A white keyline keeps the pointer distinct over artwork in the same accent.
 pub fn cursor_mark(size: f32, color: Color) -> El {
     static POINTER: Icon = Icon::svg("sheet-pointer", include_str!("onboarding/cursor.svg"));
@@ -46,6 +52,7 @@ macro_rules! solid_icons {
         pub fn icon(name: &'static str, size: f32, ink: Color) -> El {
             let glyph = match name {
                 "share" => &SHARE,
+                "frame-tool" | "hash" => &FRAME_TOOL,
                 "grid" => &GRID,
                 "list" => &LIST,
                 $($name $(| $alias)* => &solid::$id,)*
@@ -104,7 +111,6 @@ solid_icons! {
     GRID_3X3 => "grid-3x3",
     GROUP => "group",
     HAND => "hand",
-    HASH => "hash",
     HIGHLIGHTER => "highlighter",
     HISTORY => "history",
     HOUSE => "house" | "home",

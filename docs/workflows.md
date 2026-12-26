@@ -22,7 +22,8 @@ This guide covers the design, prototyping, import, collaboration, and export wor
 Every layer in Sheet is a real web element styled with authored CSS — there is no opaque "code node" escape hatch.
 
 - **Tools:** Select (**V**), Hand (**H**), Frame (**F**), Rectangle (**R**), Pen (**P**), Text (**T**), and Comment (**C**).
-- **Frames:** Choose device presets from `Phone`, `Tablet`, `Desktop`, `Presentation`, `Smartwatch`, `Paper`, and `Social media`, or draw free-positioned frames. Wrap and clip existing layers with **Object → Frame Selection**.
+- To add a **frame**, click the [grid beside Rectangle](./images/frame-menu.png) or press `F` for common sizes. Choose [View more](./images/frame-picker.png) to browse all seven categories or search by name or size (`1920 × 1080`). Click a preset or use the arrow keys and Enter. Sheet selects the new frame on the current page and brings it into view. To wrap and clip existing layers, use **Object → Frame Selection**.
+- Turn on **Show device frames** in either picker to see your work inside a [phone](./images/frame-duo.png), [tablet](./images/frame-tablet.png), [watch](./images/frame-watch.png), [laptop](./images/frame-macbook.png) or [monitor](./images/frame-imac.png). Sheet remembers the switch for future inserts. Existing frames stay as they are. Slides, paper, social media, Full HD and Wireframe always stay plain. The hardware sits outside the layer tree and the exported artwork keeps its screen dimensions.
 - **Selection and manipulation:** Click drills one level deeper into nested layers; `Shift`-click adds or removes sibling layers; `⌘` + right-click opens the layer picker under the pointer. Resize from any of the four corners (hold `Shift` to lock aspect ratio), adjust padding and gap directly with on-canvas handles, and drag inspector field labels to scrub numeric values.
 - **Smart guides:** While you move a free-positioned layer, its edges and centre snap to its sibling layers and parent; while you resize one, the edges you drag snap to the edges and centres of those layers. Pink guides show what caught. To move or resize freely, start dragging and then hold `⌘` (`Ctrl` on Windows and Linux). Holding `Shift` on a resize corner keeps the aspect ratio and does not snap.
 - **Layers tree:** Drag to reorder or nest layers (cycle-safe), fold/unfold subtrees (folded state persists), group/ungroup, and restack.
@@ -31,7 +32,7 @@ Every layer in Sheet is a real web element styled with authored CSS — there is
 
 ### Phone mockups
 
-Choose an iPhone or Google Pixel preset. Select its frame and open **Design → Status bar** to edit the time, battery level, signal strength, Wi-Fi and icon colour. **Auto** uses the background under the clock and indicators. For photos, choose **Light** or **Dark**.
+Agents get a mockup and an editable status bar automatically when they create an iPhone or Google Pixel preset. For manual inserts, turn on **Show device frames** in the frame picker. Select the phone frame and open **Design → Status bar** to edit the time, battery level, signal strength, Wi-Fi and icon colour. **Auto** uses the background under the clock and indicators. For photos, choose **Light** or **Dark**.
 
 Let the background reach the screen edges and keep controls inside the dashed safe area. The mockup stays out of artwork exports. See [both devices](./images/phone-mockups.png), the [Pixel controls on a light ticket](./images/phone-status-bar.png) and the [iPhone controls on a dark running dashboard](./images/phone-dark-status.png).
 

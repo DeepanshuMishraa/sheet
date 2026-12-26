@@ -1,16 +1,135 @@
 //! Frames and pages as the editor and the agent tools both make them.
 
+use std::{collections::BTreeMap, sync::LazyLock};
 
 use crate::{Document, ElementNode, NAME_ATTRIBUTE, Namespace, Node, NodeId, PAGE_ATTRIBUTE};
 
 mod phone;
-pub use phone::{DEVICE_ATTRIBUTE, DeviceFrame, Hardware, IPHONE_18_PRO, PIXEL_11, status};
+pub use phone::status;
+
+/// Persisted editor presentation metadata. Markup exports omit this attribute.
+pub const DEVICE_ATTRIBUTE: &str = "data-sheet-device";
+pub const PIXEL_11: FramePreset = p("Google Pixel 11", 412.0, 924.0);
+pub const IPHONE_18_PRO: FramePreset = p("iPhone 18 Pro", 402.0, 874.0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceKind {
+    Island(u16), Notch, HomeButton, Duo, DuoOpen, Pixel, PixelFold,
+    IPad, IPadMini, PixelTablet, Surface,
+    MacBookAir, MacBookPro, IMac, StudioDisplay, Monitor,
+    Watch, Ultra,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeviceFrame {
+    pub id: &'static str,
+    pub kind: DeviceKind,
+    pub preset: FramePreset,
+    pub corner_radius: f32,
+    /// Horizontal space outside the logical screen, including hardware buttons.
+    pub outset: f64,
+    pub safe_top: f32,
+    pub safe_bottom: f32,
+}
+
+impl DeviceFrame {
+    pub fn by_id(id: &str) -> Option<Self> {
+        static DEVICES: LazyLock<BTreeMap<&str, DeviceFrame>> = LazyLock::new(|| {
+            FRAME_PRESET_GROUPS.iter().flat_map(|g| g.presets)
+                .filter_map(|p| p.mockup()).map(|device| (device.id, device)).collect()
+        });
+        DEVICES.get(id).copied()
+    }
+
+    pub fn of(node: &Node) -> Option<Self> {
+        node.as_element()?.attributes.get(DEVICE_ATTRIBUTE).and_then(|id| Self::by_id(id))
+    }
+
+    pub fn scale(self, width: f64, height: f64) -> f64 {
+        (width / self.preset.width).min(height / self.preset.height)
+    }
+
+    /// Left/right, top and bottom padding. The chin, stand or strap can
+    /// extend well past the screen without changing its authored dimensions.
+    pub fn outsets(self, width: f64, height: f64) -> [f64; 3] {
+        use DeviceKind::*;
+        let (top, bottom) = match self.kind {
+            HomeButton => (82., 82.),
+            Watch | Ultra => (92., 92.),
+            MacBookAir => (26., 84.),
+            MacBookPro => (27., 130.),
+            IMac => (60., 674.),
+            StudioDisplay => (60., 560.),
+            Monitor => (26., 260.),
+            _ => (self.outset, self.outset),
+        };
+        let scale = self.scale(width, height).max(0.);
+        [self.outset * scale, top * scale, bottom * scale]
+    }
+
+    pub fn bounds(self, [x, y, w, h]: [f32; 4]) -> [f32; 4] {
+        let [side, top, bottom] = self.outsets(w.into(), h.into()).map(|v| v as f32);
+        [x - side, y - top, w + 2. * side, h + top + bottom]
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FramePreset {
     pub name: &'static str,
     pub width: f64,
     pub height: f64,
+}
+
+impl FramePreset {
+    /// Agent-created phone screens always include the device and its editable bar.
+    pub fn device(self) -> Option<DeviceFrame> {
+        self.mockup().filter(|d| d.is_phone())
+    }
+
+    /// Only actual device presets have hardware. Never infer it from dimensions
+    /// (a slide, social post and a display can have the same size).
+    pub fn mockup(self) -> Option<DeviceFrame> {
+        use DeviceKind::*;
+        let (id, kind, corner_radius, outset, safe_top, safe_bottom) = match self.name {
+            "iPhone 18 Pro" => ("iphone-18-pro", Island(94), 62., 21., 62., 34.),
+            "iPhone 18 Pro Max" => ("iphone-18-pro-max", Island(94), 62., 21., 62., 34.),
+            "iPhone Duo" => ("iphone-duo", Duo, 63., 20., 70., 34.),
+            "iPhone Duo unfolded" => ("iphone-duo-unfolded", DuoOpen, 63., 21., 70., 21.),
+            "iPhone 17" => ("iphone-17", Island(125), 62., 21., 62., 34.),
+            "iPhone Air" => ("iphone-air", Island(125), 62., 20., 62., 34.),
+            "iPhone 16" => ("iphone-16", Island(125), 55., 24., 59., 34.),
+            "iPhone 16 Plus" => ("iphone-16-plus", Island(125), 55., 24., 59., 34.),
+            "iPhone 16e" => ("iphone-16e", Notch, 47., 26., 47., 34.),
+            "iPhone 13 mini" => ("iphone-13-mini", Notch, 44., 25., 50., 34.),
+            "iPhone SE" => ("iphone-se", HomeButton, 0., 22., 20., 0.),
+            "Google Pixel 11" => ("pixel-11", Pixel, 51., 23., 60., 24.),
+            "Google Pixel 11 Pro" => ("pixel-11-pro", Pixel, 54., 21., 60., 24.),
+            "Google Pixel 11 Pro XL" => ("pixel-11-pro-xl", Pixel, 54., 21., 60., 24.),
+            "Google Pixel 11 Pro Fold" => ("pixel-11-pro-fold", PixelFold, 50., 29., 48., 24.),
+            "iPad mini 8.3″" => ("ipad-mini", IPadMini, 22., 51., 24., 20.),
+            "iPad Air 11″" => ("ipad-air-11", IPad, 19., 50., 24., 20.),
+            "iPad Air 13″" => ("ipad-air-13", IPad, 20., 46., 24., 20.),
+            "iPad Pro 11″" => ("ipad-pro-11", IPad, 21., 42., 24., 20.),
+            "iPad Pro 13″" => ("ipad-pro-13", IPad, 22., 47., 24., 20.),
+            "Google Pixel Tablet" => ("pixel-tablet", PixelTablet, 20., 57., 24., 24.),
+            "Surface Pro 11" => ("surface-pro-11", Surface, 16., 45., 0., 0.),
+            "Desktop" => ("desktop-monitor", Monitor, 0., 26., 0., 0.),
+            "MacBook Air" => ("macbook-air", MacBookAir, 16., 138., 32., 0.),
+            "MacBook Pro 14″" => ("macbook-pro-14", MacBookPro, 18., 168., 32., 0.),
+            "MacBook Pro 16″" => ("macbook-pro-16", MacBookPro, 18., 180., 37., 0.),
+            "iMac 24″" => ("imac-24", IMac, 0., 60., 0., 0.),
+            "Studio Display 27″" => ("studio-display-27", StudioDisplay, 0., 60., 0., 0.),
+            "Apple Watch Ultra 3" => ("watch-ultra-3", Ultra, 55., 49., 0., 0.),
+            "Apple Watch 46mm" => ("watch-46", Watch, 56., 37., 0., 0.),
+            "Apple Watch 45mm" => ("watch-45", Watch, 53., 38., 0., 0.),
+            "Apple Watch 44mm" => ("watch-44", Watch, 45., 41., 0., 0.),
+            "Apple Watch 42mm" => ("watch-42", Watch, 50., 36., 0., 0.),
+            "Apple Watch 41mm" => ("watch-41", Watch, 47., 37., 0., 0.),
+            "Apple Watch 40mm" => ("watch-40", Watch, 41., 40., 0., 0.),
+            _ => return None,
+        };
+        Some(DeviceFrame { id, kind, preset: self, corner_radius, outset, safe_top, safe_bottom })
+    }
 }
 
 pub struct FramePresetGroup {
@@ -24,7 +143,13 @@ const fn p(name: &'static str, width: f64, height: f64) -> FramePreset {
 }
 
 pub const FRAME_PRESET_GROUPS: &[FramePresetGroup] = &[
-    FramePresetGroup { id: "phone", label: "Phone", presets: &phone::PRESETS },
+    FramePresetGroup { id: "phone", label: "Phone", presets: &[
+        IPHONE_18_PRO, p("iPhone 18 Pro Max", 440.0, 956.0), p("iPhone Duo", 466.0, 678.0),
+        p("iPhone Duo unfolded", 890.0, 626.0), p("iPhone 17", 402.0, 874.0), p("iPhone Air", 420.0, 912.0),
+        p("iPhone 16", 393.0, 852.0), p("iPhone 16 Plus", 430.0, 932.0), p("iPhone 16e", 390.0, 844.0),
+        p("iPhone 13 mini", 375.0, 812.0), p("iPhone SE", 375.0, 667.0), PIXEL_11,
+        p("Google Pixel 11 Pro", 410.0, 914.0), p("Google Pixel 11 Pro XL", 448.0, 997.0), p("Google Pixel 11 Pro Fold", 791.0, 820.0),
+    ] },
     FramePresetGroup { id: "tablet", label: "Tablet", presets: &[
         p("iPad mini 8.3″", 744.0, 1133.0), p("iPad Air 11″", 820.0, 1180.0), p("iPad Air 13″", 1024.0, 1366.0),
         p("iPad Pro 11″", 834.0, 1210.0), p("iPad Pro 13″", 1032.0, 1376.0), p("Google Pixel Tablet", 1280.0, 800.0),
@@ -107,9 +232,9 @@ impl Document {
             let device = DeviceFrame::of(child);
             let width = px("width").or(device.map(|d| d.preset.width)).unwrap_or(0.0);
             let height = px("height").or(device.map(|d| d.preset.height)).unwrap_or(0.0);
-            let outset = device.map_or(0.0, |d| d.outset * d.scale(width, height).max(0.0));
+            let [outset, _, lower] = device.map_or([0.; 3], |d| d.outsets(width, height));
             right = right.max(px("left").unwrap_or(0.0) + width + outset);
-            bottom = bottom.max(px("top").unwrap_or(0.0) + height + outset);
+            bottom = bottom.max(px("top").unwrap_or(0.0) + height + lower);
         }
         let gap = |edge: f64, free: f64| if edge > 0.0 && free >= edge + FRAME_GAP { edge + FRAME_GAP } else { edge };
         let x = left.unwrap_or_else(|| gap(right, w - width));
@@ -188,7 +313,6 @@ pub fn frame_node_with_device(spec: FrameSpec<'_>, device: Option<DeviceFrame>) 
     }
     if let Some(device) = device {
         attributes.insert(DEVICE_ATTRIBUTE.into(), device.id.to_owned());
-        styles.insert("container-type".into(), "inline-size".into());
     }
     Node::Element(ElementNode { id: crate::new_id("element"), parent_id: spec.parent, order: spec.order, namespace: Namespace::Html, tag: "div".into(), attributes, styles })
 }

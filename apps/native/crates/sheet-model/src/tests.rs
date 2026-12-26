@@ -3125,7 +3125,7 @@ fn phone_status_is_shared_only_while_the_layer_has_a_known_device() {
     let id = node.id().to_owned();
     let mut doc = Document::empty("d", "Mobile", 0.).apply(&Transaction::new("Insert", vec![Operation::NodeInsert { node }])).unwrap().document;
     let mut guest = doc.for_guests();
-    for (device, time) in [(None, "5:01"), (Some("unknown"), "5:02"), (Some("pixel-11"), "5:03"), (Some("pixel-11"), "99:99"), (Some("iphone-18-pro"), "5:04"), (None, "5:05")] {
+    for (device, time) in [(None, "5:01"), (Some("unknown"), "5:02"), (Some("pixel-tablet"), "5:06"), (Some("pixel-11"), "5:03"), (Some("pixel-11"), "99:99"), (Some("iphone-18-pro"), "5:04"), (None, "5:05")] {
         let attributes = [(DEVICE_ATTRIBUTE.into(), device.map(str::to_owned)), (status::TIME.into(), Some(time.into()))].into();
         let patch = NodePatch::Element { tag: None, attributes, styles: Default::default() };
         doc = doc.apply(&Transaction::new("Edit", vec![Operation::NodePatch { id: id.clone(), patch }])).unwrap().document;
@@ -3195,4 +3195,36 @@ fn phone_presets_have_stable_hardware_and_editable_chrome_only_on_the_frame() {
         }
         assert_eq!(saved.apply(&edited.inverse).unwrap().document, doc);
     }
+}
+
+#[test]
+fn frame_picker_device_ids_round_trip_and_leave_exported_markup_clean() {
+    use crate::frames::{DEVICE_ATTRIBUTE, DeviceFrame, FrameSpec, FRAME_PRESET_GROUPS, frame_node_with_device};
+    let mut ids = std::collections::HashSet::new();
+    for group in FRAME_PRESET_GROUPS {
+        for &preset in group.presets {
+            let hardware = match group.id {
+                "phone" | "tablet" | "smartwatch" => true,
+                "desktop" => !matches!(preset.name, "Full HD" | "Wireframe"),
+                _ => false,
+            };
+            assert_eq!(preset.mockup().is_some(), hardware, "{}", preset.name);
+            let Some(device) = preset.mockup() else { continue };
+            assert!(ids.insert(device.id));
+            assert_eq!(DeviceFrame::by_id(device.id), Some(device));
+            let (width, height) = (preset.width, preset.height);
+            let node = frame_node_with_device(FrameSpec {
+                parent: None, order: 1., name: preset.name, left: 80., top: 80., width, height,
+            }, Some(device));
+            let id = node.id().to_owned();
+            let tx = Transaction::new("Insert", vec![Operation::NodeInsert { node }]);
+            let doc = Document::empty("d", "Devices", 0.).apply(&tx).expect("insert").document;
+            assert_eq!(DeviceFrame::of(&doc.nodes[&id]), Some(device));
+            assert!(!doc.to_html().contains(DEVICE_ATTRIBUTE));
+            assert!(!doc.element(&id).expect("frame").styles.contains_key("container-type"));
+            assert!(!doc.to_html().contains("container-type"));
+            assert_eq!(device.outsets(width / 2., height / 2.), device.outsets(width, height).map(|p| p / 2.));
+        }
+    }
+    assert!(DeviceFrame::by_id("unknown").is_none());
 }

@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
-#[cfg(not(target_arch = "wasm32"))]
 use sheet_css::StyledTree;
 #[cfg(not(target_arch = "wasm32"))]
 use sheet_db::Db;
@@ -35,15 +34,23 @@ fn measure_page(db: &Db, doc: &Arc<Document>, page: &PageId) -> (StyledTree, Lay
 // overflow and transforms, but not the loose shadow bounds used for culling.
 type Bounds = [f64; 4];
 
-fn bounds(doc: &Document, layout: &Layout, id: &str) -> Option<Bounds> {
+fn bounds(doc: &Document, styled: &StyledTree, layout: &Layout, id: &str) -> Option<Bounds> {
     let layer = &layout.boxes[*layout.by_node.get(id)?];
     let [x, y, right, bottom] = layer.hit_bounds.map(f64::from);
-    let pad = DeviceFrame::of(doc.nodes.get(id)?).map_or(0., |d| {
-        d.outset * d.scale(layer.rect[2].into(), layer.rect[3].into())
-    });
     // Give an empty shell an anchor before a later write supplies its content.
     // The minimum is for collision checks only. Its CSS size stays automatic.
-    Some([x - pad, y - pad, right.max(x + 1.) + pad, bottom.max(y + 1.) + pad])
+    let hit = [x, y, right.max(x + 1.), bottom.max(y + 1.)];
+    let Some(device) = DeviceFrame::of(doc.nodes.get(id)?) else { return Some(hit) };
+    let style = &styled.nodes[layer.styled].style;
+    if style.transforms().is_empty() {
+        let [pad, upper, lower] = device.outsets(layer.rect[2].into(), layer.rect[3].into());
+        return Some([x - pad, y - upper, hit[2] + pad, hit[3] + lower]);
+    }
+    // hit_bounds is already transformed. Project the case about the screen's
+    // transform origin, then include any visible overflow outside the case.
+    let case = device.bounds(layer.rect);
+    let [l, t, w, h] = sheet_render::paint::BoxTransform::new(layer.rect, style).bounds(case).map(f64::from);
+    Some([x.min(l), y.min(t), hit[2].max(l + w), hit[3].max(t + h)])
 }
 
 struct Space {
@@ -59,10 +66,10 @@ impl Space {
         Ok(Self { limit, origin: None, occupied: Vec::new() })
     }
 
-    fn measure(&mut self, doc: &Document, page: &PageId, layout: &Layout) {
+    fn measure(&mut self, doc: &Document, page: &PageId, styled: &StyledTree, layout: &Layout) {
         let index = doc.index();
         let ids = page.as_deref().map_or(doc.roots.as_slice(), |id| index.children(id));
-        self.occupied.extend(ids.iter().filter(|id| !doc.is_page_node(id)).filter_map(|id| bounds(doc, layout, id)));
+        self.occupied.extend(ids.iter().filter(|id| !doc.is_page_node(id)).filter_map(|id| bounds(doc, styled, layout, id)));
         self.origin = self.occupied.first().map(|r| (r[0], r[1]));
         self.occupied.sort_by(|a, b| a[0].total_cmp(&b[0]));
     }
@@ -138,9 +145,9 @@ impl Space {
 
 impl FramePlacement {
     /// Also used by the editor to preview the agent's pending insertion.
-    pub fn position(self, doc: &Document, page: &PageId, layout: &Layout) -> Result<(f64, f64), String> {
+    pub fn position(self, doc: &Document, page: &PageId, styled: &StyledTree, layout: &Layout) -> Result<(f64, f64), String> {
         let mut space = Space::new(doc, page)?;
-        space.measure(doc, page, layout);
+        space.measure(doc, page, styled, layout);
         space.place(self)
     }
 
@@ -149,8 +156,8 @@ impl FramePlacement {
         if (self.left.is_some() && self.top.is_some()) || doc.nodes.is_empty() {
             return Space::new(doc, page)?.place(self);
         }
-        let (_, layout) = measure_page(db, doc, page);
-        self.position(doc, page, &layout)
+        let (styled, layout) = measure_page(db, doc, page);
+        self.position(doc, page, &styled, &layout)
     }
 }
 
@@ -163,13 +170,13 @@ pub(crate) fn copy_position(db: &Db, doc: &Arc<Document>, node: &Node) -> Result
     }
     let page = node.parent_id().map(str::to_owned);
     let (styled, layout) = measure_page(db, doc, &page);
-    let Some([x, y, r, b]) = bounds(doc, &layout, node.id()) else { return Ok(None) };
+    let Some([x, y, r, b]) = bounds(doc, &styled, &layout, node.id()) else { return Ok(None) };
     let style = &styled.nodes[layout.boxes[layout.by_node[node.id()]].styled].style;
     if !sheet_render::anchored_root(style) {
         return Ok(None);
     }
     let frame = FramePlacement { left: None, top: None, width: r - x, height: b - y, outset: 0. };
-    let (left, top) = frame.position(doc, &page, &layout)?;
+    let (left, top) = frame.position(doc, &page, &styled, &layout)?;
     let (dx, dy) = (left - x, top - y);
     let (w, h) = layout.page_size;
     let inset = &style.inset;
@@ -204,10 +211,10 @@ pub(crate) fn place_import(db: &Db, doc: &Document, page: &PageId, tx: &mut Tran
     let after = Arc::new(doc.apply(tx)?.document);
     let (styled, layout) = measure_page(db, &after, page);
     let mut space = Space::new(&after, page)?;
-    space.measure(doc, page, &layout);
+    space.measure(doc, page, &styled, &layout);
     let mut frames = Vec::new();
     for id in roots {
-        let Some(rect @ [x, y, r, b]) = bounds(&after, &layout, id) else { continue };
+        let Some(rect @ [x, y, r, b]) = bounds(&after, &styled, &layout, id) else { continue };
         let layer = &layout.boxes[layout.by_node[id]];
         let style = &styled.nodes[layer.styled].style;
         if !matches!(style.position, sheet_css::style::Position::Absolute | sheet_css::style::Position::Fixed)
