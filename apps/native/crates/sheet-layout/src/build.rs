@@ -71,6 +71,8 @@ pub struct LaidBox {
     pub padding: [f32; 4],
     /// The margins, in the same order. What an `auto` one came to is included.
     pub margin: [f32; 4],
+    /// The resolved `[column_gap, row_gap]` used by layout against this container's definite inner size.
+    pub gap: [f32; 2],
     /// Dimensions inside the resolved padding, borders, and scrollbars.
     pub content_size: (f32, f32),
     pub children: Vec<usize>,
@@ -820,12 +822,13 @@ fn collect(
     // Borders are drawn at the width they are authored with, and so is the padding inside them.
     let exact = tree.unrounded(id);
     let [padding, margin] = [exact.padding, exact.margin].map(|sides| [sides.top, sides.right, sides.bottom, sides.left]);
+    let gap = tree.gap(id);
     let ex = exact_origin.0 + exact.location.x + dx;
     let ey = exact_origin.1 + exact.location.y + dy;
     let unrounded = [ex, ey, exact.size.width, exact.size.height];
     let rect = [x, y, l.size.width, l.size.height];
     let own = [x, y, x + l.size.width.max(0.0), y + l.size.height.max(0.0)];
-    boxes.push(LaidBox { unrounded, padding, margin, content_size, styled: m.styled, anonymous: m.anonymous, unclipped_svg: false, content: m.content, rect, hit_bounds: own, paint_bounds: own, children: Vec::new() });
+    boxes.push(LaidBox { unrounded, padding, margin, gap, content_size, styled: m.styled, anonymous: m.anonymous, unclipped_svg: false, content: m.content, rect, hit_bounds: own, paint_bounds: own, children: Vec::new() });
     let kids = tree.children(id);
     let mut child_indices = Vec::with_capacity(kids.len());
     for &k in kids {

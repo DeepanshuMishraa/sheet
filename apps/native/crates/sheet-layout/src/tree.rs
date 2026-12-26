@@ -8,8 +8,8 @@ use taffy::prelude::*;
 use taffy::style::BoxSizing;
 use taffy::{
     BlockContext, Cache, CacheTree, CompactLength, DetailedGridInfo, DetailedLayoutInfo, Layout, LayoutBlockContainer, LayoutContainingBlock,
-    LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree, RequestedAxis, ResolveOrZero, RoundTree, RunMode,
-    TraversePartialTree, TraverseTree,
+    LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree, MaybeResolve, RequestedAxis, ResolveOrZero, RoundTree,
+    RunMode, TraversePartialTree, TraverseTree,
 };
 
 /// The lengths Taffy's styles name by handle, because only the box they resolve against orders
@@ -114,6 +114,8 @@ struct Node<C> {
     sized: bool,
     /// The width inside this flex box, where the pass under way knows it.
     inner_width: Option<f32>,
+    /// The resolved `[column_gap, row_gap]` used by layout against this box's definite inner size.
+    gap: [f32; 2],
     children: Vec<NodeId>,
     context: Option<C>,
     cache: Cache,
@@ -150,6 +152,7 @@ impl<C> Tree<C> {
             placed: true,
             sized: true,
             inner_width: None,
+            gap: [0.0; 2],
             style,
             children,
             context,
@@ -211,6 +214,10 @@ impl<C> Tree<C> {
 
     pub fn unrounded(&self, id: NodeId) -> &Layout {
         &self.nodes[usize::from(id)].unrounded
+    }
+
+    pub fn gap(&self, id: NodeId) -> [f32; 2] {
+        self.nodes[usize::from(id)].gap
     }
 
     /// Lays out `root` in `space`.
@@ -287,11 +294,49 @@ impl<C> Pass<'_, C> {
             node.placed = inputs.parent_size.width.is_some();
             node.sized = inputs.known_dimensions.width.is_some();
             let style = pass.node(id).own_style();
-            let inner_width = inputs.known_dimensions.width.filter(|_| style.display == Display::Flex).map(|width| {
-                let points = |handle, basis| pass.resolve_calc_value(handle, basis);
-                let [padding, border] = [style.padding, style.border].map(|sides| sides.resolve_or_zero(inputs.parent_size.width, points).horizontal_axis_sum());
-                (width - padding - border).max(0.0)
-            });
+            let points = |handle, basis| pass.resolve_calc_value(handle, basis);
+            let padding = style.padding.resolve_or_zero(inputs.parent_size.width, points);
+            let border = style.border.resolve_or_zero(inputs.parent_size.width, points);
+            let inset = Size { width: padding.horizontal_axis_sum() + border.horizontal_axis_sum(), height: padding.vertical_axis_sum() + border.vertical_axis_sum() };
+            let inner_width = inputs.known_dimensions.width.filter(|_| style.display == Display::Flex).map(|width| (width - inset.width).max(0.0));
+            // For flex containers, Taffy resolves cross-axis percentage gaps once against the
+            // container's definite inner cross size (or 0 when auto), whereas flex main-axis and
+            // grid gaps resolve against the container's final content box.
+            let flex_cross_basis = if inputs.run_mode == RunMode::PerformLayout && style.display == Display::Flex {
+                let adjust = if style.box_sizing == BoxSizing::ContentBox { inset } else { Size::ZERO };
+                let apply_ratio = |size: Size<Option<f32>>| match style.aspect_ratio {
+                    Some(r) => match (size.width, size.height) {
+                        (Some(w), None) => Size { width: Some(w), height: Some(w / r) },
+                        (None, Some(h)) => Size { width: Some(h * r), height: Some(h) },
+                        _ => size,
+                    },
+                    None => size,
+                };
+                let add = |s: Size<Option<f32>>| Size { width: s.width.map(|v| v + adjust.width), height: s.height.map(|v| v + adjust.height) };
+                let min_s = add(apply_ratio(style.min_size.maybe_resolve(inputs.parent_size, points)));
+                let max_s = add(apply_ratio(style.max_size.maybe_resolve(inputs.parent_size, points)));
+                let own = if inputs.sizing_mode == taffy::SizingMode::InherentSize {
+                    let s = add(apply_ratio(style.size.maybe_resolve(inputs.parent_size, points)));
+                    Size {
+                        width: s.width.map(|v| max_s.width.map_or(v, |m| v.min(m))).map(|v| min_s.width.map_or(v, |m| v.max(m))),
+                        height: s.height.map(|v| max_s.height.map_or(v, |m| v.min(m))).map(|v| min_s.height.map_or(v, |m| v.max(m))),
+                    }
+                } else {
+                    Size::NONE
+                };
+                let pinned = |min: Option<f32>, max: Option<f32>| match (min, max) { (Some(a), Some(b)) if b <= a => Some(a), _ => None };
+                let row = matches!(style.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
+                let cross = if row {
+                    inputs.known_dimensions.height.or(pinned(min_s.height, max_s.height).or(own.height).map(|v| v.max(inset.height)))
+                        .map_or(0.0, |h| h - inset.height)
+                } else {
+                    inputs.known_dimensions.width.or(pinned(min_s.width, max_s.width).or(own.width).map(|v| v.max(inset.width)))
+                        .map_or(0.0, |w| w - inset.width)
+                };
+                Some((row, cross))
+            } else {
+                None
+            };
             let node = pass.node_mut(id);
             node.inner_width = inner_width;
             let mut output = match (node.style.display, node.children.is_empty()) {
@@ -309,6 +354,28 @@ impl<C> Pass<'_, C> {
             // Only a full pass places the absolute boxes this one contains. A measuring pass
             // would leave positions behind that a cached full pass never corrects.
             if inputs.run_mode == RunMode::PerformLayout {
+                let final_w = (output.size.width - inset.width).max(0.0);
+                let final_h = (output.size.height - inset.height).max(0.0);
+                let gap = {
+                    let style = pass.node(id).own_style();
+                    let points = |handle, basis| pass.resolve_calc_value(handle, basis);
+                    match (style.display, flex_cross_basis) {
+                        (Display::Flex, Some((true, cross_h))) => [
+                            style.gap.width.resolve_or_zero(Some(final_w), points).max(0.0),
+                            style.gap.height.resolve_or_zero(Some(cross_h), points).max(0.0),
+                        ],
+                        (Display::Flex, Some((false, cross_w))) => [
+                            style.gap.width.resolve_or_zero(Some(cross_w), points).max(0.0),
+                            style.gap.height.resolve_or_zero(Some(final_h), points).max(0.0),
+                        ],
+                        (Display::Grid, _) => [
+                            style.gap.width.resolve_or_zero(Some(final_w), points).max(0.0),
+                            style.gap.height.resolve_or_zero(Some(final_h), points).max(0.0),
+                        ],
+                        _ => [0.0, 0.0],
+                    }
+                };
+                pass.node_mut(id).gap = gap;
                 taffy::compute_oof_layout(pass, id, &mut output);
             }
             output

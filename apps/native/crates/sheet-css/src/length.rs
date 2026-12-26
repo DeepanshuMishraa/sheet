@@ -70,7 +70,7 @@ pub enum Math {
     Min(Vec<Math>),
     /// The largest of these.
     Max(Vec<Math>),
-    Sum(Box<[Math; 2]>),
+    Sum(Vec<Math>),
     Scale(Box<Math>, f32),
 }
 
@@ -90,7 +90,7 @@ impl Math {
             Math::Linear { px, pct } => px + pct / 100.0 * reference,
             Math::Min(list) => each(list, f32::min),
             Math::Max(list) => each(list, f32::max),
-            Math::Sum(pair) => pair[0].resolve(reference) + pair[1].resolve(reference),
+            Math::Sum(list) => list.iter().map(|m| m.resolve(reference)).sum(),
             Math::Scale(math, by) => math.resolve(reference) * by,
         }
     }
@@ -119,13 +119,26 @@ impl Math {
     fn plus(self, other: Math) -> Math {
         match (self, other) {
             (Math::Linear { px, pct }, Math::Linear { px: p, pct: q }) => Math::Linear { px: px + p, pct: pct + q },
-            (a, b) => Math::Sum(Box::new([a, b])),
+            (Math::Sum(mut a), Math::Sum(b)) => {
+                a.extend(b);
+                Math::Sum(a)
+            }
+            (Math::Sum(mut a), b) => {
+                a.push(b);
+                Math::Sum(a)
+            }
+            (a, Math::Sum(mut b)) => {
+                b.insert(0, a);
+                Math::Sum(b)
+            }
+            (a, b) => Math::Sum(vec![a, b]),
         }
     }
 
     fn times(self, by: f32) -> Math {
         match self {
             Math::Linear { px, pct } => Math::Linear { px: px * by, pct: pct * by },
+            Math::Scale(math, prev) => Math::Scale(math, prev * by),
             math => Math::Scale(Box::new(math), by),
         }
     }
@@ -164,7 +177,14 @@ impl fmt::Display for Math {
             Math::Linear { px, pct } => write!(f, "({px}px + {pct}%)"),
             Math::Min(list) => call(f, "min", list),
             Math::Max(list) => call(f, "max", list),
-            Math::Sum(pair) => write!(f, "({} + {})", pair[0], pair[1]),
+            Math::Sum(list) => {
+                f.write_str("(")?;
+                for (i, math) in list.iter().enumerate() {
+                    if i > 0 { f.write_str(" + ")?; }
+                    write!(f, "{math}")?;
+                }
+                f.write_str(")")
+            }
             Math::Scale(math, by) => write!(f, "({math} * {by})"),
         }
     }
@@ -319,9 +339,13 @@ fn math(name: &str, s: &str, u: &Units) -> Option<Length> {
         }
         out
     }
+    const MAX_MATH_DEPTH: usize = 32;
     /// `min()`, `max()` or `clamp()` of sums, which are all lengths or all numbers.
-    fn compare(name: &str, body: &str, u: &Units) -> Option<V> {
-        let args: Vec<V> = crate::tokens::split_top(body, ',').into_iter().map(|arg| expr(&tokens(arg), u)).collect::<Option<_>>()?;
+    fn compare(name: &str, body: &str, u: &Units, depth: usize) -> Option<V> {
+        if depth >= MAX_MATH_DEPTH {
+            return None;
+        }
+        let args: Vec<V> = crate::tokens::split_top(body, ',').into_iter().map(|arg| expr(&tokens(arg), u, depth + 1)).collect::<Option<_>>()?;
         let numbers = matches!(args.first()?, V::Num(_));
         let args: Vec<Math> = args.into_iter().map(|arg| (matches!(arg, V::Num(_)) == numbers).then(|| arg.length())).collect::<Option<_>>()?;
         let math = match name {
@@ -337,15 +361,18 @@ fn math(name: &str, s: &str, u: &Units) -> Option<Length> {
             math => V::Len(math),
         })
     }
-    fn atom(t: &str, u: &Units) -> Option<V> {
+    fn atom(t: &str, u: &Units, depth: usize) -> Option<V> {
+        if depth >= MAX_MATH_DEPTH {
+            return None;
+        }
         let t = t.trim();
         if let Some(inner) = t.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
-            return expr(&tokens(inner), u);
+            return expr(&tokens(inner), u, depth + 1);
         }
         if let Some((name, body)) = crate::tokens::function(t) {
             return match name.as_str() {
-                "calc" | "-webkit-calc" | "var" => expr(&tokens(body), u),
-                "min" | "max" | "clamp" => compare(&name, body, u),
+                "calc" | "-webkit-calc" | "var" => expr(&tokens(body), u, depth + 1),
+                "min" | "max" | "clamp" => compare(&name, body, u, depth + 1),
                 _ => None,
             };
         }
@@ -354,16 +381,19 @@ fn math(name: &str, s: &str, u: &Units) -> Option<Length> {
         }
         Math::from(parse_length(t, u)?).map(V::Len)
     }
-    fn expr(toks: &[String], u: &Units) -> Option<V> {
+    fn expr(toks: &[String], u: &Units, depth: usize) -> Option<V> {
+        if depth >= MAX_MATH_DEPTH {
+            return None;
+        }
         // Sum of products.
         let mut total: Option<V> = None;
         let mut sign = 1.0;
         let mut i = 0;
         while i < toks.len() {
-            let mut term = atom(&toks[i], u)?;
+            let mut term = atom(&toks[i], u, depth)?;
             i += 1;
             while i + 1 < toks.len() && (toks[i] == "*" || toks[i] == "/") {
-                let rhs = atom(&toks[i + 1], u)?;
+                let rhs = atom(&toks[i + 1], u, depth)?;
                 term = match (toks[i].as_str(), term, rhs) {
                     ("*", V::Len(math), V::Num(by)) | ("*", V::Num(by), V::Len(math)) => V::Len(math.times(by)),
                     ("*", V::Num(a), V::Num(b)) => V::Num(a * b),
@@ -377,7 +407,8 @@ fn math(name: &str, s: &str, u: &Units) -> Option<Length> {
             total = Some(match (total, signed) {
                 (None, v) => v,
                 (Some(V::Num(a)), V::Num(b)) => V::Num(a + b),
-                (Some(a), b) => V::Len(a.length().plus(b.length())),
+                (Some(V::Len(a)), V::Len(b)) => V::Len(a.plus(b)),
+                _ => return None,
             });
             if i < toks.len() {
                 sign = match toks[i].as_str() {
@@ -386,11 +417,14 @@ fn math(name: &str, s: &str, u: &Units) -> Option<Length> {
                     _ => return None,
                 };
                 i += 1;
+                if i == toks.len() {
+                    return None;
+                }
             }
         }
         total
     }
-    match atom(s, u)? {
+    match atom(s, u, 0)? {
         V::Num(_) if !name.ends_with("calc") => None,
         value => Some(value.length().into()),
     }

@@ -50,17 +50,9 @@ pub struct Values {
     reverse: bool,
 }
 
-/// The points the gap between columns, or else between rows, comes to in `b`. A percentage is of
-/// the room its content had before the edges of the box were put on whole points.
-fn used_gap(b: &LaidBox, s: &ComputedStyle, columns: bool) -> f32 {
-    let [_, _, w, h] = b.unrounded;
-    let [top, right, bottom, left] = b.padding;
-    let border = &s.border;
-    let (gap, room) = match columns {
-        true => (&s.column_gap, w - left - right - border.left.used_width() - border.right.used_width()),
-        false => (&s.row_gap, h - top - bottom - border.top.used_width() - border.bottom.used_width()),
-    };
-    gap.resolve(room.max(0.0)).unwrap_or(0.0).max(0.0)
+/// The points the gap between columns, or else between rows, came to in `b` during layout.
+fn used_gap(b: &LaidBox, columns: bool) -> f32 {
+    b.gap[usize::from(!columns)]
 }
 
 fn overlaps([x, y, w, h]: [f32; 4], [a, b, c, d]: [f32; 4]) -> bool {
@@ -79,10 +71,9 @@ impl Editor {
         if let Some(side) = PADS.iter().position(|&key| name == key) {
             return Some(self.spacing_values()?.pads[side]);
         }
-        let s = self.target_style()?;
         let frame = &self.layout.boxes[*self.layout.by_node.get(self.selected.as_ref()?)?];
         match name {
-            "row-gap" | "column-gap" => Some(used_gap(frame, s, name == "column-gap")),
+            "row-gap" | "column-gap" => Some(used_gap(frame, name == "column-gap")),
             _ => None,
         }
     }
@@ -100,7 +91,7 @@ impl Editor {
         let row = matches!(s.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
         Some(Values {
             pads: b.padding,
-            gap: used_gap(b, s, row),
+            gap: used_gap(b, row),
             property: self.main_gap(),
             reverse: matches!(s.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse),
         })

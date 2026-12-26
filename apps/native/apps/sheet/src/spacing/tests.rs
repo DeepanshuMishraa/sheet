@@ -233,6 +233,38 @@ fn padding_handles_follow_the_grid_track_around_the_frame() {
 }
 
 #[test]
+fn auto_height_flex_row_gap_uses_layout_zero_basis_not_final_height() {
+    // Wrapping flex row with auto height and row-gap:calc(10px + 5%): cross-axis gap resolves
+    // against 0 (10px), not the final 50px height (12.5px).
+    let mut app = scene("<div style='width:200px;height:200px'><div style='display:flex;flex-wrap:wrap;width:100px;row-gap:calc(10px + 5%)'><div style='width:80px;height:20px'></div><div style='width:80px;height:20px'></div></div></div>");
+    app.with_editor(|ed, _| {
+        let child = ed.index.children(ed.selected.as_deref().expect("parent"))[0].clone();
+        ed.select(Some(child.clone()));
+        let box_i = ed.layout.by_node[&child];
+        let kids = &ed.layout.boxes[box_i].children;
+        let actual_gap = ed.layout.boxes[kids[1]].unrounded[1] - (ed.layout.boxes[kids[0]].unrounded[1] + ed.layout.boxes[kids[0]].unrounded[3]);
+        assert!((actual_gap - 10.0).abs() < 0.01, "actual laid-out row gap = {actual_gap}");
+        assert_eq!(ed.spacing_scrub_start("row-gap"), Some(10.0));
+    });
+
+    // Auto-height flex column with row-gap:calc(10px + 5%): main-axis gap re-resolves against
+    // the determined 50px inner height (12.5px), so both scrub start and gap handle report 12.5px.
+    let mut app = scene("<div style='width:200px;height:200px'><div style='display:flex;flex-direction:column;width:100px;row-gap:calc(10px + 5%)'><div style='width:80px;height:20px'></div><div style='width:80px;height:20px'></div></div></div>");
+    app.with_editor(|ed, _| {
+        let child = ed.index.children(ed.selected.as_deref().expect("parent"))[0].clone();
+        ed.select(Some(child.clone()));
+        let box_i = ed.layout.by_node[&child];
+        let kids = &ed.layout.boxes[box_i].children;
+        let actual_gap = ed.layout.boxes[kids[1]].unrounded[1] - (ed.layout.boxes[kids[0]].unrounded[1] + ed.layout.boxes[kids[0]].unrounded[3]);
+        assert!((actual_gap - 12.5).abs() < 0.01, "actual laid-out column main gap = {actual_gap}");
+        let gaps: Vec<_> = handles(ed).into_iter().filter(|h| h.kind == Spacing::Gap).collect();
+        assert_eq!(gaps.len(), 1, "auto-height column gap handle must be shown: {gaps:?}");
+        assert!((gaps[0].value - 12.5).abs() < 0.01, "{gaps:?}");
+        assert_eq!(ed.spacing_scrub_start("row-gap"), Some(12.5));
+    });
+}
+
+#[test]
 fn distributed_gaps_have_previewable_conversion_not_a_fixed_handle() {
     let mut app = scene("<div style='display:flex;justify-content:space-between;align-items:center;width:576px;height:144px;gap:8px 18px'><div style='width:298px;height:96px'></div><div style='width:144px;height:144px'></div></div>");
     app.with_editor(|ed, db| {

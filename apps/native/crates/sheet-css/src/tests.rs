@@ -1592,3 +1592,32 @@ fn a_tile_is_as_big_as_its_element_and_window_say() {
     }
     assert!(["cover", "auto 20px", "min(30px, 50% - 60px) 1em, contain", "calc(-1px)"].iter().all(|good| crate::cascade::supports_declaration("background-size", good)));
 }
+
+#[test]
+fn malformed_and_overly_nested_math_expressions_are_rejected() {
+    for bad in [
+        "min(10px +)",
+        "max(10px -)",
+        "clamp(1px, 2px +, 3px)",
+        "calc(10px +)",
+        "min(10px + 2)",
+        "max(2 + 10px)",
+        "calc(10px + 2)",
+        "clamp(1px, 10px + 2, 20px)",
+    ] {
+        assert!(!crate::cascade::supports_declaration("border-top-left-radius", bad), "{bad} must be rejected");
+        let s = style_over("border-top-left-radius:50px", &format!("border-top-left-radius:{bad}"));
+        assert_eq!(s.radius[0][0].fixed(), Some(50.0), "{bad} must not overwrite earlier radius");
+    }
+    // Complete sums and numeric-only comparisons used as factors stay valid.
+    assert!(crate::cascade::supports_declaration("border-top-left-radius", "min(10px + 2px, 20px)"));
+    assert!(crate::cascade::supports_declaration("width", "calc(10px * min(1 + 2, 4))"));
+    // Deeply nested expressions past MAX_MATH_DEPTH are rejected without overflowing the stack.
+    let deep = format!("{}10px{}", "calc(".repeat(40), ")".repeat(40));
+    assert!(!crate::cascade::supports_declaration("width", &deep));
+    // Wide sums and chained scales stay flat instead of building a deep AST.
+    let wide = format!("calc({})", vec!["min(1px, 1%)"; 500].join(" + "));
+    assert_eq!(style_of(&format!("<div style='width:{wide}'></div>")).width.resolve(200.0), Some(500.0));
+    let scaled = format!("calc(min(1px, 1%){})", " * 1".repeat(500));
+    assert_eq!(style_of(&format!("<div style='width:{scaled}'></div>")).width.resolve(200.0), Some(1.0));
+}
