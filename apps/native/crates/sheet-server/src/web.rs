@@ -293,10 +293,21 @@ fn error(status: u16) -> Reply {
     reply(status, "text/plain", "Unavailable".as_bytes())
 }
 
-/// A file `scripts/build-web.sh` compressed.
-fn packed(mime: &'static str, data: Arc<[u8]>) -> Reply {
+/// Whether an `Accept-Encoding` names Brotli, and not only to refuse it with `q=0`.
+fn takes_brotli(accepts: &str) -> bool {
+    accepts.split(',').any(|coding| {
+        let mut parts = coding.split(';').map(str::trim);
+        parts.next().is_some_and(|name| name.eq_ignore_ascii_case("br"))
+            && parts.find_map(|p| p.strip_prefix("q=").or_else(|| p.strip_prefix("Q="))).is_none_or(|q| q.trim().parse::<f32>().is_ok_and(|q| q > 0.))
+    })
+}
+
+static WASM_BR: &[u8] = include_bytes!("../web/app.wasm.br");
+
+/// A file `scripts/build-web.sh` compressed with `coding`.
+fn packed(mime: &'static str, coding: &str, data: Arc<[u8]>) -> Reply {
     let mut file = reply_kept(200, mime, KEPT, data);
-    if let Some(h) = crate::header("Content-Encoding", "gzip") { file.add_header(h); }
+    if let Some(h) = crate::header("Content-Encoding", coding) { file.add_header(h); }
     file
 }
 
@@ -327,17 +338,18 @@ impl State {
         let url = req.url().to_owned();
         let design = url.strip_prefix("/design/").and_then(|p| p.split_once('/')).filter(|(id, _)| valid_id(id));
         let kit = url.strip_prefix("/kit/").map(|p| p.split_once('/').unwrap_or((p, ""))).filter(|(id, _)| valid_id(id));
-        let api = design.is_some() || kit.is_some() || matches!(url.as_str(), "/library" | "/designs" | "/image" | "/pair" | "/kits");
+        let api = design.is_some() || kit.is_some() || matches!(url.as_str(), "/library" | "/designs" | "/image" | "/pair" | "/kits" | "/logout");
         let reply = if !get && !post {
             error(404)
         } else if get && let Some((id, action)) = url.strip_prefix("/public/").and_then(|p| p.split_once('/')).filter(|(id, _)| valid_id(id)) {
             return self.public(db, req, id, action, downloads);
         } else if !api {
-            if get { self.handle(&url) } else { error(404) }
+            if get { self.handle(&url, header(&req, "Accept-Encoding").unwrap_or_default()) } else { error(404) }
         } else if post && url == "/pair" {
             return self.pair(req);
         } else if let Some(browser) = self.authorized(&req) {
             match (post, design, url.as_str()) {
+                (true, None, "/logout") => return self.log_out(&browser, req),
                 (true, None, "/kits") => return self.add_kit(browser, req),
                 (false, None, "/kits") => return self.kit_directory(req),
                 (true, None, _) if let Some((id, "delete")) = kit => return self.remove_kit(browser, id, req),
@@ -368,21 +380,34 @@ impl State {
         }
     }
 
-    fn handle(&self, url: &str) -> Reply {
+    fn handle(&self, url: &str, accepts: &str) -> Reply {
         static JS: OnceLock<Arc<[u8]>> = OnceLock::new();
         static WASM: OnceLock<Arc<[u8]>> = OnceLock::new();
         let path = url.split_once('?').map_or(url, |(path, _)| path);
         match path {
-            "/app.js" => return packed("text/javascript", JS.get_or_init(|| include_bytes!("../web/app.js.gz").as_slice().into()).clone()),
-            "/app.wasm" => return packed("application/wasm", WASM.get_or_init(|| include_bytes!("../web/app.wasm.gz").as_slice().into()).clone()),
+            "/app.js" => return packed("text/javascript", "gzip", JS.get_or_init(|| include_bytes!("../web/app.js.gz").as_slice().into()).clone()),
+            // Some browsers take Brotli only over https, and this may be plain http to the same computer.
+            "/app.wasm" if takes_brotli(accepts) => {
+                return packed("application/wasm", "br", WASM.get_or_init(|| WASM_BR.into()).clone());
+            }
+            "/app.wasm" => {
+                let mut program = Vec::new();
+                return match std::io::Read::read_to_end(&mut brotli_decompressor::Decompressor::new(WASM_BR, 65536), &mut program) {
+                    Ok(_) => reply_kept(200, "application/wasm", KEPT, program),
+                    Err(_) => error(500),
+                };
+            }
             "/.well-known/sheet-viewer" => return reply(200, "text/plain", self.probe.as_bytes()),
             _ => {}
         }
         if path == "/font/allo-interface.ttf" {
-            return packed("font/ttf", include_bytes!("../web/allo-interface.ttf.gz").as_slice().into());
+            return packed("font/ttf", "gzip", include_bytes!("../web/allo-interface.ttf.gz").as_slice().into());
         }
         if let Some(face) = path.strip_prefix("/font/") {
             return sheet_render::fonts::file(face).map_or_else(|| error(404), |data| reply_kept(200, "font/ttf", KEPT, data));
+        }
+        if let Some(name) = path.strip_prefix("/icons/") {
+            return sheet_icons::file(name).map_or_else(|| error(404), |data| reply_kept(200, "application/octet-stream", KEPT, data));
         }
         if let Some(name) = path.strip_prefix("/shader/") {
             let source = sheet_shaders::get(name).ok_or(404).and_then(|s| sheet_shaders::element::wgsl(s).map_err(|_| 503));

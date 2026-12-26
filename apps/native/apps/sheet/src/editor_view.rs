@@ -1230,10 +1230,16 @@ fn icons(t: &Theme, ed: &Editor) -> El {
     let query = &ed.icon_query.text;
     let ink = t.ink;
     let hover = t.hover;
-    let grid = memo("icon-grid", (query, library, variant, t.dark, crate::i18n::current()), || {
+    let failed = sheet_icons::failed(library, variant);
+    let top = if failed {
+        top.child(label(tr!("Couldn’t load icons. Try again"), ty::SM, ink).wrap().key("icons/retry")
+            .role("button").focusable(true).on_press(|_: &mut App| sheet_icons::retry()))
+    } else { top };
+    let grid = memo("icon-grid", (query, library, variant, t.dark, crate::i18n::current(), sheet_icons::loading(), sheet_icons::arrived(), failed), || {
         let found = std::rc::Rc::new(sheet_icons::search_variant(query, library, variant, usize::MAX));
         if found.is_empty() {
-            return label(tr!("No icons match."), ty::SM, ink.alpha(0.5)).px(12.0);
+            if failed && !sheet_icons::loading() { return el(); }
+            return label(if sheet_icons::loading() { tr!("Loading icons…") } else { tr!("No icons match.") }, ty::SM, ink.alpha(0.5)).px(12.0);
         }
         let keys = found.clone();
         col().w_full().gap(2.0).px(8.0).pb(12.0)
@@ -1249,7 +1255,7 @@ fn icons(t: &Theme, ed: &Editor) -> El {
                         .on_press(move |s: &mut App| s.with_editor(|e, db| e.insert_icon(db, lib, &name)))
                 },
             )
-            .virtual_rows_version((query, library, variant))
+            .virtual_rows_version((query, library, variant, sheet_icons::arrived()))
     });
     let scroll_key = format!("icons/{}/{query}", library.map_or("all", |l| l.id()));
     col().key("icons-panel")

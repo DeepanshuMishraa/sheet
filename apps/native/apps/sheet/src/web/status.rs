@@ -2,7 +2,7 @@
 
 use rune::{El, LoopSpec, col, el, row};
 
-use super::Page;
+use super::{Leaving, Page};
 use crate::{App, Screen};
 use crate::editor::Editor;
 use crate::home::Preview;
@@ -28,7 +28,7 @@ pub fn button(t: &Theme, s: &App, ed: &Editor) -> El {
         let id = ed.design.id.clone();
         return ghost(t, "remote/recover", tr!("Recover edits"))
             .help(tr!("Your computer couldn’t apply some cloud edits. Click to download them as JSON."))
-            .on_press(move |s: &mut App| super::recover(s, &id));
+            .on_press(move |s: &mut App| super::recover(s, Some(&id)));
     }
     let mut others: Vec<_> = remote.guests.iter().filter(|g| g.name != remote.you).map(|g| g.name.as_str()).collect();
     others.sort_unstable();
@@ -54,6 +54,25 @@ pub fn connection(t: &Theme, s: &App) -> Option<El> {
     if page.line != Line::Reconnecting { return None; }
     let help = if page.unsaved() > 0 { AWAY } else { "Sheet on your computer isn’t answering. Check that it is open; this page reconnects by itself." };
     Some(pill(t, t.destructive, tr!("Offline"), help.into()))
+}
+
+/// Asks before the browser is logged out.
+pub fn log_out(t: &Theme, page: &Page) -> Option<El> {
+    let leaving = page.leaving.filter(|_| !page.removed)?;
+    let (going, failed) = (leaving == Leaving::Going, leaving == Leaving::Failed);
+    let stay = |s: &mut App| if let Some(page) = &mut s.page && page.leaving != Some(Leaving::Going) { page.leaving = None; };
+    let unsaved = page.unsaved() > 0;
+    let card = col().w(360.).padding(20.).gap(14.).key("remote/log-out/dialog").role("dialog").label(tr!("Log out of this browser?"))
+        .modal(true, stay)
+        .child(label(tr!("Log out of this browser?"), ty::TITLE, t.ink).role("heading"))
+        .child(label(tr!("Its copies of your designs are removed. Your designs stay on your computer. You need a new code to pair again."), ty::SM, t.muted_fg).wrap().w_full())
+        .children(unsaved.then(|| label(tr!("Some edits haven’t been saved yet and will be lost."), ty::SM, t.destructive).wrap().w_full()))
+        .children(failed.then(|| label(tr!("Couldn’t end the pairing. If you log out only here, it stays valid until it expires or you remove this browser in Pair on your computer."), ty::SM, t.destructive).wrap().w_full().role("alert")))
+        .child(row().w_full().gap(8.).pt(4.).opacity(if going { 0.5 } else { 1. }).child(el().grow(1.))
+            .child(ghost(t, "remote/log-out/cancel", tr!("Cancel")).h(32.).px(14.).on_press(stay))
+            .children(failed.then(|| ghost(t, "remote/log-out/here", tr!("Log out only here")).h(32.).px(14.).on_press(|s: &mut App| super::log_out(s, true))))
+            .child(primary(t, "remote/log-out/ok", if failed { tr!("Try again") } else { tr!("Log out") }).h(32.).px(14.).on_press(|s: &mut App| super::log_out(s, false))));
+    Some(crate::widgets::modal(t, "remote/log-out", card, stay))
 }
 
 /// Covers the app until it has something to show, and once this browser may not go on.

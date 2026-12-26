@@ -46,6 +46,8 @@ impl Browser {
 
     pub(super) fn ended(&self) -> bool { self.removed.load(Ordering::Acquire) || sheet_db::now_ms() >= self.expires_at() }
 
+    pub(super) fn hex(&self) -> String { self.hash.iter().map(|byte| format!("{byte:02x}")).collect() }
+
     /// Permission to save, for as long as the guard is held.
     pub(super) fn allowed(&self) -> Option<MutexGuard<'_, ()>> {
         self.allowed_at(None)
@@ -104,21 +106,37 @@ impl Web {
     }
 
     /// Ends everything the browser `id` has open. It needs a new code to come back.
-    pub fn remove(&self, id: &str) -> Result<(), String> {
-        let db = Db::open_worker(&self.state.path).map_err(|e| e.to_string())?;
+    pub fn remove(&self, id: &str) -> Result<(), String> { self.state.remove(id) }
+}
+
+impl State {
+    fn remove(&self, id: &str) -> Result<(), String> {
+        let db = Db::open_worker(&self.path).map_err(|e| e.to_string())?;
         db.unpair_browser(id).map_err(|e| e.to_string())?;
-        let mut browsers = lock(&self.state.browsers);
+        let mut browsers = lock(&self.browsers);
         for browser in browsers.extract_if(.., |b| b.id == id) {
             browser.removed.store(true, Ordering::Release);
             drop(lock(&browser.saving));
         }
         drop(browsers);
-        self.state.touch_all();
+        self.touch_all();
         Ok(())
     }
-}
 
-impl State {
+    /// The browser itself logs out.
+    pub(super) fn log_out(&self, browser: &Browser, req: Request) {
+        let _ = req.respond(match self.remove(&browser.id) {
+            Ok(()) => reply(200, "application/json", b"{}".as_slice()),
+            Err(why) => refused(503, &why),
+        });
+    }
+
+    /// Browsers that logged out at the relay, named by their tokens' hashes.
+    pub(super) fn end(&self, hashes: &[String]) -> Result<(), String> {
+        let ended: Vec<_> = lock(&self.browsers).iter().filter(|b| hashes.contains(&b.hex())).map(|b| b.id.clone()).collect();
+        ended.iter().try_for_each(|id| self.remove(id))
+    }
+
     pub(super) fn authorized(&self, req: &Request) -> Option<Arc<Browser>> {
         let hash = hash(header(req, "Authorization")?.strip_prefix("Bearer ")?);
         lock(&self.browsers).iter().find(|b| b.hash == hash && !b.ended()).cloned()
