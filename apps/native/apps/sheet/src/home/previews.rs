@@ -202,9 +202,10 @@ impl Home {
         self.loader.batch = None;
         // Keep the first row ready for a quick return to Home. The other
         // previews can be decoded from disk without holding up the editor.
+        // A page has no disk to read before its next frame, so it keeps a screenful.
         let keep: Vec<_> = self
             .preview_designs()
-            .take(4)
+            .take(if crate::LINKED { 24 } else { 4 })
             .map(|d| d.id.clone())
             .collect();
         self.previews

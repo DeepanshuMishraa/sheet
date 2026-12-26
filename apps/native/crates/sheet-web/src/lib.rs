@@ -125,6 +125,13 @@ fn early(url: &str) -> Option<(Promise, AbortController)> {
     Some((part("response")?.dyn_into().ok()?, part("stop")?.dyn_into().ok()?))
 }
 
+/// Ends this browser's pairing and goes back to the code screen. False when nothing could confirm
+/// that it ended, which leaves all as it was unless `only_here` gives up on that.
+pub async fn log_out(only_here: bool) -> bool {
+    let Some(Ok(done)) = page("logOut", &only_here.into()).map(|p| p.dyn_into::<Promise>()) else { return false };
+    JsFuture::from(done).await.is_ok_and(|done| done.is_truthy())
+}
+
 /// Drops all that was kept and keeps nothing more, once this browser may not go on.
 pub fn end_keeping() { page("end", &JsValue::UNDEFINED); }
 
@@ -276,10 +283,49 @@ async fn stream<T: DeserializeOwned>(headers: &[(&str, &str)], url: &str, mut sh
     trouble
 }
 
+/// How long an answer may take, with all of its bytes.
+const GET_MS: i32 = 90_000;
+/// A thumbnail is small, and others wait for its place.
+const THUMBNAIL_MS: i32 = 20_000;
+
 /// What the desktop answers to `url`, for the comment picture `name` when there is one.
 pub async fn get(access: &Access, url: &str, name: Option<&str>) -> Result<(u16, Vec<u8>), JsValue> {
-    let response = fetch(url, &[("Authorization", bearer(access).as_str()), ("X-Sheet-Image", name.unwrap_or_default())], None).await?;
-    Ok((response.status(), bytes(&response).await?))
+    let stop = AbortController::new()?;
+    within(GET_MS, async {
+        let response = fetch(url, &[("Authorization", bearer(access).as_str()), ("X-Sheet-Image", name.unwrap_or_default())], Some(&stop.signal())).await?;
+        Ok((response.status(), bytes(&response).await?))
+    }, &stop).await
+}
+
+/// The thumbnail of a design, and the revision it shows when that is known. The cloud checks
+/// its copy with an available desktop because the pictures may have changed since `revision`.
+pub async fn thumbnail(access: &Access, design: &str, revision: i64) -> Result<(u16, Option<i64>, Vec<u8>), JsValue> {
+    let url = format!("/design/{design}/thumbnail");
+    // Reuse the startup grid's validation, including one still in flight at handover.
+    let (asked, stop) = match early(&format!("{url}?revision={revision}")) {
+        Some((response, stop)) => (Some(response), stop),
+        None => (None, AbortController::new()?),
+    };
+    within(THUMBNAIL_MS, async {
+        let headers = [("Authorization", bearer(access)), ("X-Sheet-Revision", revision.to_string())];
+        let headers = headers.each_ref().map(|(name, value)| (*name, value.as_str()));
+        let response = match asked {
+            Some(response) => JsFuture::from(response).await?.dyn_into()?,
+            None => fetch(&url, &headers, Some(&stop.signal())).await?,
+        };
+        let shows = response.headers().get("X-Sheet-Revision")?.and_then(|r| r.parse().ok());
+        Ok((response.status(), shows, bytes(&response).await?))
+    }, &stop).await
+}
+
+/// One of the app's own files, which never changes within a version.
+pub async fn file(path: &str) -> Result<Vec<u8>, JsValue> {
+    let stop = AbortController::new()?;
+    within(GET_MS, async {
+        let response = fetch(&format!("{path}?v={}", env!("CARGO_PKG_VERSION")), &[], Some(&stop.signal())).await?;
+        if !response.ok() { return Err(JsValue::NULL); }
+        bytes(&response).await
+    }, &stop).await
 }
 
 pub async fn shader(name: &str) -> Result<String, JsValue> {
@@ -293,7 +339,7 @@ pub async fn shader(name: &str) -> Result<String, JsValue> {
 
 /// Fetches and decodes a picture. The browser's own decoders do the work, on an image and a
 /// canvas that are never part of the page.
-/// One stored in the library never changes, so it is kept under `asset`.
+/// The browser keeps a local copy of library pictures under `asset`.
 pub async fn picture(access: &Access, src: &str, asset: Option<&str>) -> Result<Option<(Pixels, (f32, f32))>, JsValue> {
     load_picture("/image", src, Some(access), asset).await
 }
@@ -370,7 +416,29 @@ pub async fn copy_svg(svg: &str) -> Result<(), JsValue> {
 /// Hands a file to the browser's downloads.
 pub fn download(name: &str, bytes: &[u8]) -> Result<(), JsValue> {
     let blob = web_sys::Blob::new_with_u8_array_sequence(&js_sys::Array::of1(&Uint8Array::from(bytes)))?;
-    let url = web_sys::Url::create_object_url_with_blob(&blob)?;
+    download_blob(name, &blob)
+}
+
+/// Time out only when a recovery download stops making progress. Keep each Uint8Array
+/// in the browser so attachments never pass through WebAssembly memory.
+pub async fn download_from(access: &Access, url: &str, name: &str) -> Result<u16, JsValue> {
+    let stop = AbortController::new()?;
+    let response = within(GET_MS, fetch(url, &[("Authorization", &bearer(access))], Some(&stop.signal())), &stop).await?;
+    if response.status() != 200 { return Ok(response.status()); }
+    let reader: web_sys::ReadableStreamDefaultReader = response.body().ok_or(JsValue::NULL)?.get_reader().unchecked_into();
+    let parts = js_sys::Array::new();
+    loop {
+        let next = within(GET_MS, JsFuture::from(reader.read()), &stop).await?;
+        if js_sys::Reflect::get(&next, &"done".into())?.is_truthy() { break; }
+        parts.push(&js_sys::Reflect::get(&next, &"value".into())?);
+    }
+    let blob = web_sys::Blob::new_with_u8_array_sequence(&parts)?;
+    download_blob(name, &blob)?;
+    Ok(200)
+}
+
+fn download_blob(name: &str, blob: &web_sys::Blob) -> Result<(), JsValue> {
+    let url = web_sys::Url::create_object_url_with_blob(blob)?;
     let link: web_sys::HtmlAnchorElement = window().document().ok_or(JsValue::NULL)?.create_element("a")?.dyn_into()?;
     link.set_href(&url);
     link.set_download(name);

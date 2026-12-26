@@ -9,6 +9,7 @@ use rune::{Align, Color, Cursor, El, Side, TextStyle, Tx, col, el, row, text_inp
 use rune_kit_core::syntax::{Syntax, SyntaxTheme};
 use rune_kit_core::{CodeEditor, ColorPicker, Hsv, Kit};
 use sheet_model::Node;
+use sheet_model::frames::status;
 use sheet_render::SvgPaintKind;
 
 use crate::widgets::Felt;
@@ -42,6 +43,9 @@ enum Prefix {
 /// What a screen reader says for a quick field: the inspector's words, not the CSS property.
 fn quick_label(name: &str) -> String {
     match name {
+        status::TIME => tr!("Time"),
+        status::BATTERY => tr!("Battery %"),
+        status::SIGNAL => tr!("Signal (0–4)"),
         "left" => "X position",
         "top" => "Y position",
         "width" => tr!("Width"),
@@ -116,7 +120,7 @@ fn quick(t: &Theme, ed: &Editor, name: &'static str, prefix: Prefix, hint: &str)
         well = well.help(value.to_owned());
     }
     well = well.child(el().grow(1.0).min_w(0.0).child(input));
-    if name != "gap" && ed.bindable(name) {
+    if name != "gap" && !status::attribute(name) && ed.bindable(name) {
         let anchor = format!("bind/{name}");
         let bound = ed.inspection.sources.get(name).is_some_and(|s| !s.variables.is_empty()) || ed.style(name).is_some_and(|s| s.contains("var("));
         let help = tr!("Bind {{0}} to a variable", quick_label(name));
@@ -830,6 +834,29 @@ pub(crate) fn svg_icons(t: &Theme, ed: &Editor) -> El {
     c.child(grid)
 }
 
+fn status_bar(t: &Theme, ed: &Editor, bar: status::Bar<'_>, safe_area: String) -> El {
+    let wifi = bar.wifi;
+    let wifi_label = if wifi { tr!("Wi-Fi on") } else { tr!("Wi-Fi off") };
+    let toggle = row().key("status/wifi").h(24.).px(8.).radius(6.).items_center()
+        .fill(t.field).hover(t.hover).felt().focusable(true).label(wifi_label)
+        .child(label(wifi_label, ty::SM, if wifi { t.ink } else { t.muted_fg }))
+        .on_press(move |s: &mut App| s.with_editor(|e, db| e.edit_status_bar(db, status::WIFI, if wifi { "off" } else { "on" })));
+    let fields = [status::TIME, status::BATTERY, status::SIGNAL].map(|key| {
+        col().w(0.).grow(1.).min_w(0.).gap(4.)
+            .child(label(quick_label(key), ty::XS, t.muted_fg).truncate())
+            .child(quick(t, ed, key, Prefix::None, ""))
+    });
+    let options = [("auto", tr!("Auto")), ("light", tr!("Light")), ("dark", tr!("Dark"))]
+        .into_iter().map(|(id, name)| Seg { id: id.into(), label: name.into(), icon: None, help: None }).collect();
+    let tone = crate::widgets::segmented_commit(t, "status/tone", options, bar.tone,
+        |s, tone, _| s.with_editor(|e, db| e.edit_status_bar(db, status::TONE, tone)));
+    let body = col().w_full().gap(8.)
+        .child(tone.label(tr!("Status bar icon colour")))
+        .child(row().w_full().gap(6.).children(fields))
+        .child(label(safe_area, ty::XS, t.muted_fg).key("device-safe-area-info"));
+    section(t, tr!("Status bar"), true, Some(toggle), Some(body)).key("selection/status-bar")
+}
+
 fn selection(t: &Theme, ed: &Editor, id: String, keys: &crate::shortcuts::Bindings) -> El {
     let Some(target) = ed.style_target() else { return col().w_full() };
     let text = ed.is_text();
@@ -854,15 +881,18 @@ fn selection(t: &Theme, ed: &Editor, id: String, keys: &crate::shortcuts::Bindin
     ));
     if let Some(actions) = crate::editor_view::navigation::restricted(t, ed, &id) { return body.child(actions.key("selection/restricted")); }
     if let Some(device) = ed.doc.nodes.get(&id).and_then(sheet_model::frames::DeviceFrame::of)
+        && let Some(frame) = ed.doc.element(&id)
         && (device.safe_top > 0. || device.safe_bottom > 0.)
         && let Some(i) = ed.layout.by_node.get(&id)
     {
         let [_, _, w, h] = ed.layout.boxes[*i].rect;
         let scale = device.scale(w.into(), h.into());
-        body = body.child(label(
-            tr!("Safe area · {{0}}px top, {{1}}px bottom", format_args!("{:.0}", f64::from(device.safe_top) * scale), format_args!("{:.0}", f64::from(device.safe_bottom) * scale)),
-            ty::XS, t.muted_fg,
-        ).key("device-safe-area-info").px(12.0).pt(8.0));
+        let safe_area = tr!("Safe area · {{0}}px top, {{1}}px bottom", format_args!("{:.0}", f64::from(device.safe_top) * scale), format_args!("{:.0}", f64::from(device.safe_bottom) * scale));
+        body = body.child(if device.is_phone() {
+            status_bar(t, ed, device.status_bar(&frame.attributes), safe_area)
+        } else {
+            label(safe_area, ty::XS, t.muted_fg).key("device-safe-area-info").px(12.0).pt(8.0)
+        });
     }
     if let Some(c) = component(t, ed, &id) {
         body = body.child(c.key("selection/component"));

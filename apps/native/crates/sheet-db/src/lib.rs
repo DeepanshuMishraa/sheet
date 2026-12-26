@@ -313,6 +313,19 @@ INSERT OR IGNORE INTO asset_clock (id, stamp) VALUES (1, 0);
 CREATE TRIGGER IF NOT EXISTS asset_added AFTER INSERT ON asset BEGIN UPDATE asset_clock SET stamp = stamp + 1; END;
 CREATE TRIGGER IF NOT EXISTS asset_changed AFTER UPDATE ON asset BEGIN UPDATE asset_clock SET stamp = stamp + 1; END;
 CREATE TRIGGER IF NOT EXISTS asset_removed AFTER DELETE ON asset BEGIN UPDATE asset_clock SET stamp = stamp + 1; END;
+-- A project's files can replace an asset under the same id, size, timestamp and rowid.
+-- Leave existing rows alone until their first change. Never reuse a generation after deletion.
+CREATE TABLE IF NOT EXISTS asset_version (
+    generation INTEGER PRIMARY KEY AUTOINCREMENT,
+    asset_id TEXT NOT NULL UNIQUE REFERENCES asset(id) ON UPDATE CASCADE ON DELETE CASCADE
+);
+CREATE TRIGGER IF NOT EXISTS version_new_asset AFTER INSERT ON asset BEGIN
+    INSERT INTO asset_version (asset_id) VALUES (NEW.id);
+END;
+CREATE TRIGGER IF NOT EXISTS version_changed_asset AFTER UPDATE OF data, storage_key, media_type, size ON asset BEGIN
+    DELETE FROM asset_version WHERE asset_id = NEW.id;
+    INSERT INTO asset_version (asset_id) VALUES (NEW.id);
+END;
 CREATE INDEX IF NOT EXISTS `asset_stamp_idx` ON `asset` (`user_id`,`created_at`,`size`);
 CREATE TABLE IF NOT EXISTS `user_preferences` (`user_id` text PRIMARY KEY NOT NULL, `shortcuts` text NOT NULL, `updated_at` integer NOT NULL, FOREIGN KEY (`user_id`) REFERENCES `user`(`id`) ON UPDATE no action ON DELETE cascade);
 CREATE TABLE IF NOT EXISTS `design_comment` (`id` text NOT NULL, `design_id` text NOT NULL, `user_id` text NOT NULL, `node_id` text NOT NULL, `node_label` text NOT NULL, `body` text NOT NULL, `author` text DEFAULT 'user' NOT NULL, `resolved_at` integer, `created_at` integer NOT NULL, `updated_at` integer NOT NULL, PRIMARY KEY(`id`, `user_id`), FOREIGN KEY (`design_id`,`user_id`) REFERENCES `design`(`id`,`user_id`) ON UPDATE no action ON DELETE cascade);
@@ -1343,6 +1356,14 @@ impl Db {
         Db { conn, asset_dir: Some(path.with_file_name("assets")), shared: Arc::default(), focus_stamp: Default::default(), outbox: Default::default() }.asset_bytes(id)
     }
 
+    /// Names the bytes stored under an asset's ID, which loading a project's files can replace.
+    pub fn asset_version(&self, id: &str) -> Result<Option<String>, DbError> {
+        self.conn.prepare_cached("SELECT coalesce('v' || generation, created_at || '-' || size || '-' || asset.rowid)
+            FROM asset LEFT JOIN asset_version ON asset_id = asset.id WHERE asset.id = ?1 AND user_id = ?2")
+            .and_then(|mut find| find.query_row(params![id, LOCAL_USER], |r| r.get(0)).optional())
+            .map_err(sql("read an asset's version"))
+    }
+
     /// Opens the asset as a stream. Sidecar assets can go directly to an HTTP response.
     pub fn asset_reader(&self, id: &str) -> Result<Option<(String, usize, Box<dyn std::io::Read + Send>)>, DbError> {
         let row = self.conn.query_row(
@@ -1391,6 +1412,27 @@ mod tests {
             assert_eq!(dev, root.join("sheet-dev/sheet.db"));
         }
         assert_ne!(release.with_file_name("assets"), dev.with_file_name("assets"));
+    }
+
+    #[test]
+    fn asset_versions_survive_reopening_and_distinguish_reused_rows() {
+        let dir = tempfile::tempdir().expect("folder");
+        let path = dir.path().join("sheet.db");
+        let db = Db::open(&path).expect("db");
+        let insert = |data: &str| db.conn.execute(
+            "INSERT INTO asset (id,user_id,name,media_type,size,data,created_at) VALUES ('a',?1,'a','image/png',3,?2,123)",
+            params![LOCAL_USER, data],
+        ).expect("insert");
+        let version = || db.asset_version("a").expect("version").expect("stored");
+        insert("YWJj");
+        let first = version();
+        db.conn.execute("DELETE FROM asset WHERE id = 'a'", []).expect("delete");
+        insert("ZGVm");
+        let second = version();
+        assert_ne!(first, second);
+        assert_eq!(Db::open(&path).expect("reopen").asset_version("a").expect("version"), Some(second.clone()));
+        db.conn.execute("UPDATE asset SET data = 'Z2hp' WHERE id = 'a'", []).expect("replace");
+        assert_ne!(version(), second);
     }
 
     #[test]

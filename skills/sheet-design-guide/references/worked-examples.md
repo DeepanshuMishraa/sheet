@@ -164,7 +164,9 @@ live feed. Start with a **new** `createDesign` → `D`:
 ```
 
 `writeHtml` with `designId: D`, `parentId: F`. Reserve the inset **inside**
-the colored header and below the final control. `getTreeSummary` will give
+the colored header and below the final control. The built-in status bar
+uses light icons over this dark header. Check them in the preview.
+`getTreeSummary` will give
 the nested list's ID `L`; `rootIds[0]` is the main element, not the list.
 
 ```html

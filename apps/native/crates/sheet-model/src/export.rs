@@ -158,7 +158,7 @@ impl Document {
                 if !html.tailwind && !html.play_ids {
                     for (k, v) in &e.attributes {
                         let k = k.as_str();
-                        if k == interactions::ID_ATTRIBUTE || k == crate::frames::DEVICE_ATTRIBUTE || k == crate::export_presets::ATTRIBUTE {
+                        if k == interactions::ID_ATTRIBUTE || k == crate::frames::DEVICE_ATTRIBUTE || crate::frames::status::attribute(k) || k == crate::export_presets::ATTRIBUTE {
                             continue;
                         }
                         out.push(' ');
@@ -183,7 +183,7 @@ impl Document {
                         }
                     }
                     for (k, v) in &attributes {
-                        if k == crate::frames::DEVICE_ATTRIBUTE || k == crate::export_presets::ATTRIBUTE {
+                        if k == crate::frames::DEVICE_ATTRIBUTE || crate::frames::status::attribute(k) || k == crate::export_presets::ATTRIBUTE {
                             continue;
                         }
                         out.push(' ');

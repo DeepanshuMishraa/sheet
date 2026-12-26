@@ -84,7 +84,7 @@ fn frame_pipeline() {
         let (styled, layout, mut lists) = lay_out_recorded(&doc, &None, images);
         let prepared = start.elapsed().as_micros();
         let paint = Paint { doc: &doc, styled: &styled, layout: &layout, media: &NoMedia, images, scale: 2., skip: None };
-        let view = paint.world_in(None, &|_| None, None, &mut lists);
+        let view = paint.world_in(None, &|_| None, None, &mut lists, &|_, _, _, e| e);
         std::hint::black_box(&view);
         let elapsed = start.elapsed().as_micros();
         assert_eq!(paint.roots().len(), 48);
@@ -3550,4 +3550,72 @@ fn elliptical_radii_apply_to_inline_backgrounds_and_svg_export() {
     let parts = crate::text_host::box_fragments(run, size);
     assert!(!parts.is_empty(), "vertical inline fragment");
     assert!(parts.iter().all(|part| part.corners == [[40.0, 10.0]; 4]), "expected physical [40, 10] radii: {:?}", parts.iter().map(|p| p.corners).collect::<Vec<_>>());
+}
+
+#[test]
+fn phone_previews_include_contrasting_status_icons_without_changing_artwork() {
+    use sheet_model::frames::{IPHONE_18_PRO, PIXEL_11};
+
+    for (preset, header, cy, light_clock, light_icons) in [
+        (IPHONE_18_PRO, "background:#fff", 29, false, false),
+        (PIXEL_11, "background:linear-gradient(#111,#222)", 32, true, true),
+        (PIXEL_11, "display:inline-block;width:100%;background:#000", 32, true, true),
+        (PIXEL_11, "background:#000;background-image:linear-gradient(white,white);background-size:100% 1px;background-repeat:no-repeat", 32, true, true),
+        (IPHONE_18_PRO, "background:#000;background-image:linear-gradient(white,white);background-size:50% 10px;background-position:right top;background-repeat:repeat-y", 29, true, false),
+    ] {
+        let content = format!("<div style='height:100px;{header}'></div>");
+        check_phone_header(preset, &content, cy, light_clock, light_icons);
+    }
+}
+
+#[test]
+fn phone_contrast_includes_unclipped_descendants_with_parent_opacity() {
+    for (style, light) in [("overflow:visible", true), ("overflow:hidden", false), ("overflow:visible;opacity:0.1", false)] {
+        let content = format!("<div style='height:120px'></div><div style='position:relative;height:100px;{style}'>
+            <div style='position:absolute;top:-120px;width:100%;height:100px;background:black'></div></div>");
+        check_phone_header(sheet_model::frames::PIXEL_11, &content, 32, light, light);
+    }
+}
+
+#[test]
+fn phone_contrast_uses_the_blended_background() {
+    for (images, mode, light) in [
+        ("radial-gradient(white,white)", "multiply", true),
+        ("radial-gradient(white,white)", "normal", false),
+        ("linear-gradient(white,white),linear-gradient(black,black)", "multiply,screen", true),
+    ] {
+        let content = format!("<div style='height:100px;background:#000;background-image:{images};background-blend-mode:{mode}'></div>");
+        check_phone_header(sheet_model::frames::IPHONE_18_PRO, &content, 29, light, light);
+    }
+}
+
+fn check_phone_header(preset: sheet_model::frames::FramePreset, header: &str, cy: u32, light_clock: bool, light_icons: bool) {
+    use sheet_model::frames::{FrameSpec, frame_node_with_device};
+    use sheet_model::{Operation, Transaction, html::Target};
+    use crate::capture::{PreviewOptions, preview};
+
+    let frame = frame_node_with_device(FrameSpec {
+        name: "Screen", parent: None, order: 1., width: preset.width, height: preset.height, left: 80., top: 80.,
+    }, preset.device());
+    let id = frame.id().to_owned();
+    let doc = Document::empty("d", "Mobile", 0.).apply(&Transaction::new("Insert", vec![Operation::NodeInsert { node: frame }])).unwrap().document;
+    let html = format!("<main style='height:100%'>{header}</main>");
+    let plan = doc.import_html(&html, Target::Append { parent: Some(&id) }).unwrap();
+    let doc = Arc::new(doc.apply(&Transaction::new("Content", plan.operations)).unwrap().document);
+    let opts = CaptureOptions { root: Some(&id), width: 1440., pixel_ratio: 1., format: ImageFormat::Png, images: no_images() };
+    let request = PreviewOptions::new(1., None, None).unwrap().with_devices();
+    let shown = match preview(doc.clone(), &opts, request) {
+        Err(CaptureError::Gpu(_)) if std::env::var_os("RUNE_ALLOW_NO_GPU").is_some() => return,
+        result => decode(&result.expect("phone preview").image),
+    };
+    let clean = decode(&capture(doc, &opts).expect("artwork export"));
+    assert_eq!(shown.dimensions(), (preset.width as u32, preset.height as u32));
+    assert_eq!(shown.dimensions(), clean.dimensions());
+    let battery = shown.width() - 47;
+    assert_eq!(clean.get_pixel(battery, cy)[0] > 180, !light_icons, "background: {header}");
+    assert_eq!(shown.get_pixel(battery, cy)[0] > 180, light_icons, "icons: {header}");
+    assert_eq!(clean.get_pixel(55, cy)[0] > 180, !light_clock, "clock background: {header}");
+    assert!((20..100).any(|x| (cy-8..cy+8).any(|y| (shown.get_pixel(x, y)[0] > 180) == light_clock)), "clock: {header}");
+    assert!(shown.get_pixel(shown.width() / 2, cy)[0] < 30, "camera");
+    assert_eq!(shown.rows().nth(70).unwrap().collect::<Vec<_>>(), clean.rows().nth(70).unwrap().collect::<Vec<_>>());
 }
