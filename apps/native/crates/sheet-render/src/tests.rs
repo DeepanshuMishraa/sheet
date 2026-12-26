@@ -871,8 +871,8 @@ fn svg_strokes_dash_from_attributes_css_and_ancestors() {
     }
 }
 
-/// Dash values that depend on the parent, the path's `pathLength` or an uneven transform. Every
-/// row is 100 wide with 10 on, 10 off, or shifted to start in the gap.
+/// Dash values that depend on the parent, the shape's `pathLength` or an uneven transform, as paths and as
+/// a picture. Every row is 100 wide with 10 on, 10 off, or shifted to start in the gap.
 #[test]
 fn svg_dashes_resolve_keywords_path_length_and_uneven_transforms() {
     let rows = [
@@ -892,29 +892,71 @@ fn svg_dashes_resolve_keywords_path_length_and_uneven_transforms() {
         ("<path d='M0 5H25' transform='scale(4 1)' stroke-dasharray='2.5'/>", true, false),
         ("<path d='M0 5H25' transform='scale(4 1)' stroke-dasharray='2.5' stroke-dashoffset='-2.5'/>", false, true),
         ("<path d='M0 5H25' transform='scale(4 1)' pathLength='10' stroke-dasharray='1'/>", true, false),
+        // A line that stays as wide has dashes that do too, but the length of its shape is still its own.
+        ("<path d='M0 5H25' transform='scale(4 1)' pathLength='10' stroke-dasharray='4' vector-effect='non-scaling-stroke'/>", true, false),
+        ("<g stroke-dasharray='1' stroke-dashoffset='1'><path d='M0 5H100' pathLength='10'/></g>", false, true),
+        ("<path d='M0 5H100' pathLength='1e9' stroke-dasharray='1'/>", true, true),
+        ("<line y1='5' x2='100' y2='5' pathLength='10' stroke-dasharray='1'/>", true, false),
+        ("<polyline points='0 5 60 5 100 5' pathLength='10' stroke-dasharray='1'/>", true, false),
+        ("<polygon points='0 5 100 5 100 905 0 905' pathLength='200' stroke-dasharray='1'/>", true, false),
+        ("<rect y='5' width='100' height='500' pathLength='120' stroke-dasharray='1' stroke-dashoffset='-1'/>", false, true),
         ("<path d='M5 0V-25' transform='matrix(0 1 -4 0 0 0)' stroke-dasharray='2.5'/>", true, false),
         ("<path d='M0 5H25' transform='scale(4 1)' stroke-dasharray='1e-9'/>", true, true),
         // The dash over the start of the closed line carries on from its last edge.
         ("<path d='M0 5H25V500H0Z' transform='scale(4 1)' stroke-dasharray='2.5'/>", true, false),
     ];
     let body: String = rows.iter().enumerate().map(|(i, (row, ..))| format!("<g transform='translate(0 {})'>{row}</g>", i * 10)).collect();
-    let height = rows.len() * 10;
-    let html = format!("<div style='position:absolute;left:0;top:0;width:100px;height:{height}px;background:#fff'>\
-        <svg viewBox='0 0 100 {height}' width='100' height='{height}' fill='none' stroke='#000' stroke-width='4' stroke-dasharray='10' style='display:block'>{body}</svg></div>");
-    let doc = Document::empty("dash", "Dash", 0.);
-    let import = doc.import_html(&html, sheet_model::html::Target::Append { parent: None }).expect("markup");
-    let doc = doc.apply(&sheet_model::Transaction::new("Dash", import.operations)).expect("insert").document;
-    let Some(shot) = capture_or_skip(doc, &opts(None, 1.0)) else { return };
-    let image = decode(&shot);
-    let inked = |x: u32, y: u32| near(image.get_pixel(x, y), [0, 0, 0]);
-    for (i, (row, dash, gap)) in rows.iter().enumerate() {
-        let y = i as u32 * 10 + 5;
-        for x in [25, 45, 65] {
-            assert_eq!(inked(x, y), *dash, "{row} at {x}");
-        }
-        for x in [35, 55, 75] {
-            assert_eq!(inked(x, y), *gap, "{row} at {x}");
-        }
+    let height = rows.len() as u32 * 10;
+    for (aspect, paths) in [("", true), ("preserveAspectRatio='xMinYMin slice'", false)] {
+        let view = format!("viewBox='0 0 100 {height}' {aspect} fill='none' stroke='#000' stroke-width='4' stroke-dasharray='10'");
+        let Some(image) = svg_pixels([100, height], &view, &body, paths) else { return };
+        let inked = |x: u32, y: u32| near(image.get_pixel(x, y), [0, 0, 0]);
+        let wrong: Vec<String> = rows.iter().enumerate().flat_map(|(i, (row, dash, gap))| {
+            [(25, dash), (45, dash), (65, dash), (35, gap), (55, gap), (75, gap)].into_iter()
+                .filter(move |(x, want)| inked(*x, i as u32 * 10 + 5) != **want).map(move |(x, _)| format!("{row} at {x}, as paths: {paths}"))
+        }).collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+}
+
+/// What only a picture draws has its dashes measured by `pathLength` as well.
+#[test]
+fn svg_pictures_measure_dashes_by_path_length() {
+    // A view that goes past its box: 200 pixels of a line that says it is 10 long, of which 100 show.
+    let slice = "viewBox='0 0 100 50' preserveAspectRatio='xMinYMin slice'";
+    for (body, shift) in [
+        ("<path d='M0 25H100' stroke='#00f' stroke-width='4' pathLength='10' stroke-dasharray='1'/>", 0.0),
+        ("<path d='M0 25H100' stroke='#00f' stroke-width='4' pathLength='10' stroke-dasharray='1' stroke-dashoffset='1'/>", 20.0),
+        ("<path d='M0 25H100' stroke='#00f' stroke-width='4' pathLength='10' style='stroke-dasharray:1;stroke-dashoffset:-.5'/>", -10.0),
+        ("<line y1='50%' x2='100%' y2='50%' stroke='#00f' stroke-width='4' pathLength='10' stroke-dasharray='1'/>", 0.0),
+        // A shape measures the dashes of each element that uses it.
+        ("<defs><path id='line' d='M0 25H100' pathLength='10'/></defs><use href='#line' stroke='#00f' stroke-width='4' stroke-dasharray='1'/>", 0.0),
+        ("<defs><g id='line' stroke-dasharray='9'><path d='M0 25H100' pathLength='10' stroke-dasharray='inherit'/></g></defs><use href='#line' stroke='#00f' stroke-width='4' stroke-dasharray='1'/>", f32::NAN),
+    ] {
+        let Some(page) = svg_pixels([100, 100], slice, body, false) else { return };
+        assert_inked(&page, BLUE, body, |x, y| {
+            // The one that is 9 long goes on for 180 pixels.
+            let gap = if shift.is_nan() { 10.0 } else { 10.0 - ((x + shift).rem_euclid(40.0) - 10.0).abs() };
+            ((y - 50.0).abs() - 4.0).max(-gap)
+        });
+    }
+    // Eight parts of a ring from the right on, in the direction of a clock, with any paint, place and clip.
+    let ring = "fill='none' stroke-width='10' pathLength='8' stroke-dasharray='1'";
+    for (view, body) in [
+        ("viewBox='-50 -50 100 100'", format!("<circle r='40' stroke='#00f' {ring}/>")),
+        ("viewBox='0 0 100 100'", format!("<linearGradient id='flat' gradientUnits='userSpaceOnUse' x2='100'><stop stop-color='#00f'/></linearGradient><ellipse cx='50' cy='50' rx='40' ry='40' stroke='url(#flat)' {ring}/>")),
+        ("viewBox='0 0 1 1'", format!("<clipPath id='all'><rect width='1' height='1'/></clipPath><g clip-path='url(#all)'><circle cx='.5' cy='.5' r='.4' stroke='#00f' {}/></g>", ring.replace("'10'", "'.1'"))),
+        ("viewBox='0 0 100 100'", format!("<mask id='all'><circle cx='50' cy='50' r='40' stroke='#fff' {ring}/></mask><rect width='100' height='100' fill='#00f' mask='url(#all)'/>")),
+    ] {
+        let Some(page) = svg_pixels([100, 100], view, &body, false) else { return };
+        assert_inked(&page, BLUE, &body, |x, y| {
+            let (x, y) = (x - 50.0, y - 50.0);
+            let r = x.hypot(y);
+            let turn = y.atan2(x).to_degrees().rem_euclid(90.0);
+            // How far around the ring the closest end of a dash is.
+            let end = (22.5 - (turn - 22.5).abs()).max(-(90.0 - turn)).to_radians() * r;
+            ((r - 40.0).abs() - 5.0).max(-end)
+        });
     }
 }
 
@@ -1153,6 +1195,25 @@ fn svg_lines_scale_with_their_view_and_transforms() {
     }
 }
 
+/// A line may be wider than Rune outlines one, in the units it is outlined in.
+#[test]
+fn svg_lines_are_drawn_however_wide_they_are() {
+    let stretched = "viewBox='0 0 1 200' preserveAspectRatio='none'";
+    for (size, view, body, [left, top, right, bottom]) in [
+        // 4,800 units to one of the line, which is 16 wide.
+        ([1200, 200], stretched, "<path d='M0 100H1' stroke='#00f' stroke-width='16'/>", [0.0, 92.0, 1200.0, 108.0]),
+        ([1200, 200], stretched, "<path d='M0 100H1' stroke='#00f' stroke-width='16' stroke-dasharray='.5'/>", [0.0, 92.0, 600.0, 108.0]),
+        ([1200, 200], stretched, "<path d='M.5 0V200' stroke='#00f' stroke-width='.5'/>", [300.0, 0.0, 900.0, 200.0]),
+        ([1200, 200], stretched, "<path d='M.5 0V200' stroke='#00f' stroke-width='1e-9'/>", [600.0, 0.0, 600.0, 200.0]),
+        // As wide in every direction, with its middle far to the left and a corner or a way back there.
+        ([100, 100], "", "<path d='M-34950 0V100h-1' fill='none' stroke='#00f' stroke-width='70000'/>", [0.0, 0.0, 50.0, 100.0]),
+        ([100, 100], "", "<path d='M-34950 0V100z' fill='none' stroke='#00f' stroke-width='70000'/>", [0.0, 0.0, 50.0, 100.0]),
+    ] {
+        let Some(page) = svg_pixels(size, view, body, true) else { return };
+        assert_inked(&page, BLUE, body, |x, y| (left - x).max(x - right).max(top - y).max(y - bottom));
+    }
+}
+
 /// Through any transform the line of a circle is what lies between two circles, seen through that
 /// transform, in one even layer.
 #[test]
@@ -1176,19 +1237,23 @@ fn svg_lines_keep_their_outline_through_skews() {
 
 #[test]
 fn svg_lines_join_as_they_say() {
-    let corner = |around: &str, own: &str| {
-        svg_pixels([100, 100], "viewBox='0 0 10 10'", &format!("<g {around}><path d='M2 9V2H9' fill='none' stroke='#00f' stroke-width='2' {own}/></g>"), true)
-    };
+    let css = "<style>.cut{stroke-miterlimit:1}.sharp{stroke-miterlimit:var(--limit,2)}</style>";
     // The tip of the corner, and halfway from there to where a cut goes.
     for (around, own, tip, half) in [
         ("", "", true, true), ("", "stroke-linejoin='round'", false, true), ("", "stroke-linejoin='bevel'", false, false), ("stroke-linejoin='round'", "", false, true),
         ("style='stroke-linejoin:bevel'", "", false, false), ("stroke-linejoin='bevel'", "stroke-linejoin='miter'", true, true), ("stroke-linejoin='bevel'", "stroke-linejoin='inherit'", false, false),
         ("stroke-linejoin='bevel'", "stroke-linecap='round'", false, false), ("stroke-miterlimit='1'", "", false, false), ("stroke-miterlimit='1'", "stroke-miterlimit='2'", true, true),
+        ("style='stroke-miterlimit:1'", "", false, false), ("", "style='stroke-miterlimit:1'", false, false), ("class='cut'", "", false, false), ("", "class='cut'", false, false),
+        ("class='cut'", "class='sharp'", true, true), ("", "stroke-miterlimit='2' class='cut'", false, false), ("class='cut'", "style='stroke-miterlimit:initial'", true, true),
+        ("class='cut'", "style='stroke-miterlimit:inherit'", false, false),
     ] {
-        let Some(page) = corner(around, own) else { return };
-        let case = format!("{around} {own}");
-        let ink = |drawn: bool| if drawn { BLUE } else { WHITE };
-        assert_pixels(&page, &[(11, 11, ink(tip), &case), (14, 14, ink(half), &case), (17, 17, BLUE, &case), (31, 31, WHITE, &case)]);
+        for (view, paths) in [("viewBox='0 0 10 10'", true), ("viewBox='0 0 10 10' preserveAspectRatio='xMidYMid slice'", false)] {
+            let body = format!("{css}<g {around}><path d='M2 9V2H9' fill='none' stroke='#00f' stroke-width='2' {own}/></g>");
+            let Some(page) = svg_pixels([100, 100], view, &body, paths) else { return };
+            let case = format!("{around} {own}, as paths: {paths}");
+            let ink = |drawn: bool| if drawn { BLUE } else { WHITE };
+            assert_pixels(&page, &[(11, 11, ink(tip), &case), (14, 14, ink(half), &case), (17, 17, BLUE, &case), (31, 31, WHITE, &case)]);
+        }
     }
     // Through a scale of its own a corner is joined as it is before that.
     for (join, tip) in [("miter", BLUE), ("bevel", WHITE)] {

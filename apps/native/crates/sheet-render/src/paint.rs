@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use rune::shape::{DEFAULT_MITER_LIMIT, MAX_STROKE_SPAN, Subpath, expand_stroke};
+use rune::shape::{DEFAULT_MITER_LIMIT, MAX_STROKE_SPAN, MAX_STROKE_WIDTH, Subpath, expand_stroke};
 use rune::{Color, El, LineCap, LineJoin, Path, Shadow, Shape, StrokeStyle, el, rich};
 use sheet_css::cascade::{Styled, StyledTree};
 use sheet_css::color::{ColorValue, parse_color};
@@ -1033,6 +1033,14 @@ fn inherit_join(own: Option<&str>, parent: LineJoin) -> LineJoin {
     }
 }
 
+/// The `stroke-miterlimit` an element draws with. What isn't one takes the parent's.
+fn inherit_miter_limit(own: Option<&str>, parent: f32) -> f32 {
+    match own {
+        Some(v) if v.eq_ignore_ascii_case("initial") => DEFAULT_MITER_LIMIT,
+        own => own.and_then(|v| v.parse().ok()).filter(|v: &f32| v.is_finite() && *v >= 1.0).unwrap_or(parent),
+    }
+}
+
 /// Path data cut into lines. A closed one that comes back to where it started, but for rounding or
 /// for less than `near`, ends before that: the edge left over has no direction to join in.
 fn flattened(d: &str, near: f32) -> Path {
@@ -1044,6 +1052,29 @@ fn flattened(d: &str, near: f32) -> Path {
         }
     }
     path
+}
+
+/// The length an author gave a shape with `pathLength`.
+pub(crate) fn declared_length(node: &Styled) -> Option<f32> {
+    node.attributes.get("pathLength").and_then(|v| v.trim().parse().ok()).filter(|v: &f32| v.is_finite() && *v >= 0.0)
+}
+
+/// How long path data is, in its own units.
+pub(crate) fn path_length(d: &str) -> f32 {
+    // Curves are cut into lines that are right to a part of a unit, so this measures the path when it is
+    // thousands of units large.
+    let size = Path::from_svg(d).bounds().map_or(0.0, |[_, _, w, h]| w.max(h));
+    let large = (4096.0 / size).min(1e6);
+    Path::from_svg(&transform_svg_path(d, [large, 0.0, 0.0, large, 0.0, 0.0])).length() / large
+}
+
+/// How long a unit of the dashes of a shape is, which is path data `d`. With a `pathLength` they are
+/// measured against that. As in browsers no transform changes this, even for a line that stays as wide.
+pub(crate) fn dash_unit(node: &Styled, d: &str) -> f32 {
+    declared_length(node).map_or(1.0, |declared| {
+        let length = path_length(d);
+        if length > 0.0 { length / declared } else { 0.0 }
+    })
 }
 
 /// How much finer than the drawing curves are cut into lines, so that they stay smooth when zoomed in.
@@ -1090,34 +1121,36 @@ fn runs(line: &Subpath, width: f32, style: &StrokeStyle, opaque: bool) -> Vec<(V
 /// the shape's own units to those points.
 ///
 /// The pen is round in the shape's own units, or in points for a line that stays as wide. Its width
-/// and dashes are measured in the same, the dashes in `pathLength` units if there are any.
+/// and dashes are measured in the same.
 fn stroke_svg_path(shape: Shape, path: &SvgPath, line: &Path, to_box: [f32; 6], fine: f32, ink: Color) -> Shape {
     let finer = [fine, 0.0, 0.0, fine, 0.0, 0.0];
     let (to_pen, pen) = if path.steady { (to_box, finer) } else { (IDENTITY_MATRIX, mat_mul(finer, to_box)) };
-    // How long a unit of the dashes is on a line that has `scale` units to one of the pen.
-    let unit = |line: &Path, scale: f32| path.path_length.map_or(scale, |declared| line.length() / declared);
-    let style = |unit: f32| {
+    // For a line that has `scale` units to one of the pen.
+    let style = |scale: f32| {
+        let unit = path.dash_unit * scale;
         let dashes: Vec<f32> = path.dashes.map(svg_dashes).unwrap_or_default().into_iter().map(|v| v * unit).collect();
         StrokeStyle::new().with_cap(if path.round { LineCap::Round } else { LineCap::Butt }).with_join(path.join)
             .with_miter_limit(path.miter_limit).with_dash_array(dashes).with_dash_offset(path.dash_offset * unit)
     };
     let [u, v, _] = ellipse_through(pen, 1.0, 1.0, 0.0);
     let (long, short) = (u.max(v), u.min(v));
-    // Rune leaves out a line with corners or dashes that has more pixels than this.
-    let straight = path.dashes.is_none() && line.subpaths.iter().all(|line| line.points.len() < 3);
-    let fits = straight || line.bounds().is_none_or(|[_, _, w, h]| w.max(h) / fine * MOST_PIXELS <= MAX_STROKE_SPAN);
+    // Rune leaves out a line with corners or dashes that is longer or wider than this in pixels.
+    let straight = path.dashes.is_none() && line.subpaths.iter().all(|line| line.points.len() < 3 && !line.closed);
+    let pixels = |length: f32| length / fine * MOST_PIXELS;
+    let fits = straight || pixels(path.width * long) <= MAX_STROKE_WIDTH && line.bounds().is_none_or(|[_, _, w, h]| pixels(w.max(h)) <= MAX_STROKE_SPAN);
     if fits && long - short <= long * 1e-3 {
-        let (width, style) = (path.width * long / fine, style(unit(line, long) / fine));
+        let (width, style) = (path.width * long / fine, style(long / fine));
         return line.subpaths.iter().flat_map(|line| runs(line, width * fine, &style, ink.a >= 1.0))
             .fold(shape, |shape, (points, closed, style)| shape.stroke_styled(points, closed, width, style, ink));
     }
     // Rune's own pen is round on the screen. So this outlines the line where the pen is round, `k` units
-    // to one of the pen, and takes the outline from there. A line much longer than it is drawn gets less.
+    // to one of the pen, and takes the outline from there. A line much longer or wider than it is drawn
+    // gets less, since Rune outlines none past its limits.
     let Some([_, _, w, h]) = Path::from_svg(&transform_svg_path(&path.data, to_pen)).bounds() else { return shape };
-    let k = long.min(MAX_STROKE_SPAN / 2.0 / w.max(h));
+    let k = long.min(MAX_STROKE_SPAN / 2.0 / w.max(h)).min(MAX_STROKE_WIDTH / 2.0 / path.width);
     let line = flattened(&transform_svg_path(&path.data, mat_mul([k, 0.0, 0.0, k, 0.0, 0.0], to_pen)), 0.0);
     let Some([x, y, ..]) = line.bounds() else { return shape };
-    let style = style(unit(&line, k));
+    let style = style(k);
     let [a, b, c, d, left, top] = mat_mul(pen, [1.0 / k, 0.0, 0.0, 1.0 / k, x / k, y / k]);
     line.subpaths.iter().flat_map(|line| runs(line, path.width * k, &style, ink.a >= 1.0)).fold(shape, |shape, (mut points, closed, style)| {
         for p in &mut points {
@@ -1167,6 +1200,53 @@ pub fn shape_d<'v>(tag: &str, a: &dyn Fn(&str) -> Option<&'v String>) -> Option<
     }
 }
 
+/// An SVG basic shape as path data, resolving percentage geometry against `view` per SVG 1.1 §7.10.
+pub(crate) fn shape_d_in(tag: &str, view: [f32; 2], attrs: &sheet_model::Props) -> Option<String> {
+    let val = |name: &str, basis: f32| -> Option<f32> {
+        let raw = attrs.get(name)?.trim();
+        if let Some(pct) = raw.strip_suffix('%') {
+            pct.trim().parse::<f32>().ok().filter(|v| v.is_finite()).map(|p| p * basis / 100.0)
+        } else {
+            svg_length(raw)
+        }
+    };
+    let len = |name: &str, basis: f32| val(name, basis).unwrap_or(0.0);
+    match tag {
+        "rect" => {
+            let (x, y, w, h) = (len("x", view[0]), len("y", view[1]), len("width", view[0]), len("height", view[1]));
+            if w <= 0.0 || h <= 0.0 {
+                return None;
+            }
+            let (rx, ry) = match (val("rx", view[0]), val("ry", view[1])) {
+                (Some(rx), Some(ry)) => (rx, ry),
+                (Some(r), None) | (None, Some(r)) => (r, r),
+                (None, None) => (0.0, 0.0),
+            };
+            let (rx, ry) = (rx.max(0.0).min(w / 2.0), ry.max(0.0).min(h / 2.0));
+            if rx > 0.0 && ry > 0.0 {
+                Some(format!(
+                    "M{} {}h{}a{rx} {ry} 0 0 1 {rx} {ry}v{}a{rx} {ry} 0 0 1 -{rx} {ry}h-{}a{rx} {ry} 0 0 1 -{rx} -{ry}v-{}a{rx} {ry} 0 0 1 {rx} -{ry}z",
+                    x + rx, y, w - 2.0 * rx, h - 2.0 * ry, w - 2.0 * rx, h - 2.0 * ry
+                ))
+            } else {
+                Some(format!("M{x} {y}h{w}v{h}h-{w}z"))
+            }
+        }
+        "circle" => {
+            let (cx, cy) = (len("cx", view[0]), len("cy", view[1]));
+            let r = len("r", view[0].hypot(view[1]) / std::f32::consts::SQRT_2);
+            (r > 0.0).then(|| format!("M{} {cy}a{r} {r} 0 1 0 {} 0a{r} {r} 0 1 0 -{} 0z", cx - r, 2.0 * r, 2.0 * r))
+        }
+        "ellipse" => {
+            let (cx, cy) = (len("cx", view[0]), len("cy", view[1]));
+            let (rx, ry) = (len("rx", view[0]), len("ry", view[1]));
+            (rx > 0.0 && ry > 0.0).then(|| format!("M{} {cy}a{rx} {ry} 0 1 0 {} 0a{rx} {ry} 0 1 0 -{} 0z", cx - rx, 2.0 * rx, 2.0 * rx))
+        }
+        "line" => Some(format!("M{} {}L{} {}", len("x1", view[0]), len("y1", view[1]), len("x2", view[0]), len("y2", view[1]))),
+        _ => shape_d(tag, &|name| attrs.get(name)),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SvgPaintKind {
     Fill,
@@ -1199,8 +1279,8 @@ pub(crate) struct SvgPath<'a> {
     miter_limit: f32,
     dashes: Option<&'a str>,
     dash_offset: f32,
-    /// The length its author gave it, which dashes are measured against.
-    path_length: Option<f32>,
+    /// How long a unit of the dashes is.
+    dash_unit: f32,
     /// The transforms of the shape and of what is around it in the SVG.
     pub matrix: [f32; 6],
     opacity: f32,
@@ -1241,18 +1321,18 @@ pub(crate) fn svg_paths<'a>(styled: &'a StyledTree, root: usize, visit: &mut imp
             opacity: if root { 1.0 } else { inh.opacity * node.style.opacity },
             round: a("stroke-linecap").map(|c| c == "round").unwrap_or(inh.round),
             join: inherit_join(svg_own(node, "stroke-linejoin"), inh.join),
-            miter_limit: svg_own(node, "stroke-miterlimit").and_then(svg_length).filter(|v| *v >= 1.0).unwrap_or(inh.miter_limit),
+            miter_limit: inherit_miter_limit(svg_own(node, "stroke-miterlimit"), inh.miter_limit),
             matrix,
             dashes: inherit_dashes(a("stroke-dasharray"), inh.dashes),
             dash_offset: inherit_dash_offset(a("stroke-dashoffset"), inh.dash_offset),
         };
         if node.style.visible && let Some(data) = shape_d(tag, &a) {
             let can_fill = tag != "line";
+            let dash_unit = if here.dashes.is_some() { dash_unit(node, &data) } else { 1.0 };
             visit(SvgPath {
                 id, data, width: here.width, opacity: here.opacity,
                 steady: picture::is_steady(node), round: here.round, join: here.join, miter_limit: here.miter_limit,
-                dashes: here.dashes, dash_offset: here.dash_offset,
-                path_length: a("pathLength").and_then(|v| v.trim().parse().ok()).filter(|v: &f32| v.is_finite() && *v >= 0.0),
+                dashes: here.dashes, dash_offset: here.dash_offset, dash_unit,
                 matrix: here.matrix,
                 fill: here.fill.rgba(node.style.color).filter(|_| can_fill),
                 stroke: here.stroke.rgba(node.style.color),

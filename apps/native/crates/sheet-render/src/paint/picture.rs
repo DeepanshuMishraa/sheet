@@ -14,6 +14,8 @@ const SIDE: f32 = 2_048.0;
 const SHARPNESS: f32 = 4.0;
 /// Rune draws no larger file than this.
 const MOST_BYTES: usize = 32 << 20;
+/// A line with more dashes than this is drawn solid. Rune leaves out one with more than 65,536.
+const MOST_DASHES: f32 = 60_000.0;
 
 /// What says how a line is drawn, each part of which is inherited.
 const LINE: [&str; 3] = ["stroke-width", "stroke-dasharray", "stroke-dashoffset"];
@@ -62,7 +64,7 @@ fn raster(doc: &Document, styled: &StyledTree, b: &LaidBox, side: f32, whole: im
     let [_, _, w, h] = b.rect;
     let side = side as u32;
     let mut writer = Writer {
-        doc, styled, sharp: side as f32 / w.max(h).max(f32::MIN_POSITIVE), fonts: Vec::new(),
+        doc, styled, view: svg_view(&styled.nodes[b.styled].attributes, w, h).0, sharp: side as f32 / w.max(h).max(f32::MIN_POSITIVE), fonts: Vec::new(),
         named: HashMap::new(), copies: HashMap::new(), next_copy: 0, queue: Vec::new(),
     };
     writer.name(b.styled, [false; 2]);
@@ -151,6 +153,8 @@ enum Role<'s> {
 struct Writer<'a> {
     doc: &'a Document,
     styled: &'a StyledTree,
+    /// The size of the view of the SVG.
+    view: [f32; 2],
     /// How many pixels a point has.
     sharp: f32,
     fonts: Vec<Vec<u8>>,
@@ -214,7 +218,7 @@ impl<'a> Writer<'a> {
     /// whatever it draws.
     fn measures(&self, i: usize) -> bool {
         let node = &self.styled.nodes[i];
-        node.tag() == Some("use") || is_steady(node) || node.children.iter().any(|&child| self.measures(child))
+        node.tag() == Some("use") || is_steady(node) || declared_length(node).is_some() || node.children.iter().any(|&child| self.measures(child))
     }
 
     /// What a `<use>` points at, and whether the fill and stroke around that follow the text color.
@@ -241,7 +245,8 @@ impl<'a> Writer<'a> {
     }
 
     /// The id of what a `<use>` with this line draws, where that isn't what it points at. A steady
-    /// line is written in pixels, so a shape can't leave it to each element that uses it.
+    /// line is written in pixels, and dashes by the length of their shape, so a shape can't leave them
+    /// to each element that uses it.
     fn copied(&mut self, node: &Styled, line: Line<'a>) -> Option<String> {
         let (i, current) = self.target(node)?;
         if let Some(copy) = self.copies.get(&(i, line)) {
@@ -259,6 +264,30 @@ impl<'a> Writer<'a> {
             self.queue.push((i, line, current, id.clone()));
         }
         copy
+    }
+
+    /// What the line of an element is written with where Rune would measure it otherwise. It takes one that
+    /// stays as wide in pixels of the picture, and knows nothing of `pathLength`.
+    fn measured(&self, node: &Styled, [width, dashes, offset]: Line) -> Vec<(&'static str, String)> {
+        let steady = is_steady(node);
+        let sharp = if steady { self.sharp } else { 1.0 };
+        let width = width.map_or(Some(1.0), svg_length).filter(|_| steady);
+        let mut out: Vec<_> = width.map(|width| ("stroke-width", (width * sharp).to_string())).into_iter().collect();
+        let dashes = dashes.map(svg_dashes).unwrap_or_default();
+        if dashes.is_empty() {
+            return out;
+        }
+        let shape = node.tag().and_then(|tag| shape_d_in(tag, self.view, &node.attributes));
+        let (length, unit) = shape.map_or((0.0, 1.0), |d| (path_length(&d), dash_unit(node, &d)));
+        let period = dashes.iter().sum::<f32>() * unit;
+        if !period.is_finite() || period <= 0.0 || length / period * dashes.len() as f32 / 2.0 > MOST_DASHES {
+            out.push(("stroke-dasharray", "none".to_owned()));
+        } else if steady || unit != 1.0 {
+            let offset = offset.and_then(svg_length).unwrap_or(0.0);
+            out.push(("stroke-dasharray", dashes.iter().map(|v| (v * unit * sharp).to_string()).collect::<Vec<_>>().join(" ")));
+            out.push(("stroke-dashoffset", (offset * unit * sharp).to_string()));
+        }
+        out
     }
 
     /// Writes element `i` and what is in it. `line` is what it inherits, and `current` says whether
@@ -301,8 +330,8 @@ impl<'a> Writer<'a> {
             out.push('"');
         };
         let text = matches!(node.tag(), Some("text" | "tspan"));
-        // Rune measures such a line in the pixels of the picture.
-        let steady = if is_steady(node) { steady_line(line, self.sharp) } else { Vec::new() };
+        let measured = self.measured(node, line);
+        let written = |name: &str| measured.iter().any(|(own, _)| *own == name);
         for (name, value) in &node.attributes {
             let name = name.as_str();
             let sized = root && matches!(name, "width" | "height" | "xmlns" | "opacity" | "x" | "y");
@@ -311,8 +340,12 @@ impl<'a> Writer<'a> {
             // The box is masked by what CSS says, which goes over the attribute.
             let masked = root && name == "mask" && !mask_layers(s).is_empty();
             let rounded = round.is_some() && matches!(name, "cx" | "cy" | "r" | "rx" | "ry" | "d");
+            // Dashes that are written anew are in units of the shape.
+            let scaled = name == "pathLength" && written("stroke-dasharray");
+            // To leave an attribute out is what `unset` means, which Rune doesn't know.
+            let unset = sheet_model::variables::SVG_PAINT_ATTRIBUTES.contains(&name) && value.trim().eq_ignore_ascii_case("unset");
             // An event handler or a style could only be ignored, or repeat what is resolved here.
-            if sized || typed || renamed || masked || rounded || steady.iter().any(|(own, _)| *own == name) || matches!(name, "style" | "class" | "visibility") || inherits[0] && name == "fill" || inherits[1] && name == "stroke" || name.starts_with("on") || name.starts_with("data-") {
+            if unset || sized || typed || renamed || masked || rounded || scaled || written(name) || matches!(name, "style" | "class" | "visibility") || inherits[0] && name == "fill" || inherits[1] && name == "stroke" || name.starts_with("on") || name.starts_with("data-") {
                 continue;
             }
             if value.trim().eq_ignore_ascii_case("currentcolor") {
@@ -326,7 +359,7 @@ impl<'a> Writer<'a> {
                 set(name, &hex(s.color));
             }
         }
-        for (name, value) in &steady {
+        for (name, value) in &measured {
             set(name, value);
         }
         if let Some(d) = &round {
@@ -382,19 +415,6 @@ impl<'a> Writer<'a> {
         }
         let _ = write!(out, "</{tag}>");
     }
-}
-
-/// The width and dashes that a line is drawn with, `sharp` times as large.
-fn steady_line([width, dashes, offset]: Line, sharp: f32) -> Vec<(&'static str, String)> {
-    let width = width.map_or(Some(1.0), svg_length);
-    let dashes = dashes.map(svg_dashes).unwrap_or_default();
-    let offset = offset.and_then(svg_length).unwrap_or(0.0);
-    let mut out: Vec<_> = width.map(|width| ("stroke-width", (width * sharp).to_string())).into_iter().collect();
-    if !dashes.is_empty() {
-        out.push(("stroke-dasharray", dashes.iter().map(|v| (v * sharp).to_string()).collect::<Vec<_>>().join(" ")));
-        out.push(("stroke-dashoffset", (offset * sharp).to_string()));
-    }
-    out
 }
 
 fn hex(c: sheet_css::Rgba) -> String {

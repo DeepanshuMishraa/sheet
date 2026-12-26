@@ -267,6 +267,9 @@ fn a_selection_holds_lines_that_stay_as_wide() {
         ("viewBox='0 0 100 100' width='100' height='100'", "<path d='M30 10L0 50L30 90' fill='none' stroke='red' stroke-width='20' stroke-linejoin='bevel' stroke-linecap='square' stroke-dasharray='49 60'/>".into(), [13.4, 4.0, 0.0, 0.0]),
         ("viewBox='0 0 100 100' width='100' height='100'", "<path d='M30 10L0 50L30 90' fill='none' stroke='red' stroke-width='20' stroke-linejoin='bevel' stroke-linecap='round' stroke-dasharray='49% 60%'/>".into(), [9.4, 0.0, 0.0, 0.0]),
         ("viewBox='0 0 100 100' width='100' height='100'", "<path d='M30 10L0 50L30 90' fill='none' stroke='red' stroke-width='20' stroke-linejoin='bevel' stroke-linecap='square' stroke-dasharray='49% 60%'/>".into(), [13.4, 4.0, 0.0, 0.0]),
+        // Dashes in units of `pathLength` leave the corner out, also of a line that stays as wide.
+        ("viewBox='0 0 100 100' width='100' height='100'", "<path d='M30 10L0 50L30 90' fill='none' stroke='red' stroke-width='8' pathLength='10' stroke-dasharray='4 2'/>".into(), [0.0; 4]),
+        ("viewBox='0 0 100 100' width='100' height='100'", format!("<path d='M30 10L0 50L30 90' fill='none' stroke='red' stroke-width='8' pathLength='10' stroke-dasharray='4 2' {STEADY}/>"), [0.0; 4]),
         // A width that is a share of the view, measured along its diagonal, whoever says so.
         ("viewBox='0 0 100 100' width='100' height='100'", "<path d='M0 0H100' stroke='red' stroke-width='20%'/>".into(), [0.0, 10.0, 0.0, 0.0]),
         ("viewBox='0 0 20 140' width='20' height='140'", "<path d='M0 0H20' stroke='red' stroke-width='10%'/>".into(), [0.0, 5.0, 0.0, 0.0]),

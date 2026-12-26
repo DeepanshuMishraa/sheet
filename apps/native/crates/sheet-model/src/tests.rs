@@ -1567,7 +1567,7 @@ mod variables {
             id: "path".into(), parent_id: Some("icon".into()), order: 1., namespace: Namespace::Svg, tag: "path".into(),
             attributes: Default::default(), styles: Default::default(),
         };
-        let painted = ["fill", "stroke", "stroke-linejoin", "vector-effect", "stop-color", "stop-opacity"];
+        let painted = ["fill", "stroke", "stroke-linejoin", "stroke-miterlimit", "vector-effect", "stop-color", "stop-opacity"];
         let labels = ["aria-label", "data-name", "title", "href"];
         for key in painted.into_iter().chain(labels) {
             path.attributes.insert(key.into(), "var(--ink)".into());

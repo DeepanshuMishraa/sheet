@@ -62,6 +62,7 @@ pub const SVG_PAINT_ATTRIBUTES: &[&str] = &[
     "stroke-width",
     "stroke-linecap",
     "stroke-linejoin",
+    "stroke-miterlimit",
     "stroke-dasharray",
     "stroke-dashoffset",
     "vector-effect",
