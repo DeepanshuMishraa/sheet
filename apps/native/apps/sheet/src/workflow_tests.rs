@@ -2357,6 +2357,39 @@ fn frame_picker_filters_dimensions_in_order_and_inserts_from_the_keyboard() {
 }
 
 #[test]
+fn frame_picker_enter_requires_a_highlight_and_tracks_row_focus() {
+    use rune::{Key, KeyEvent};
+    let mut rt = frame_picker_runtime((960., 620.));
+    let press = |rt: &mut rune::Runtime<App>, key| {
+        rt.key(KeyEvent { key, mods: Default::default() });
+        rt.frame(0.016);
+    };
+    rt.click("tool/frame");
+    rt.click("menu/item/7/more");
+    rt.settle_all();
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.editor().expect("editor").doc.nodes.is_empty());
+    assert!(rt.find("frames/dialog").is_some());
+
+    rt.focus_by_role("option", "iPhone 18 Pro, 402 × 874");
+    rt.frame(0.016);
+    for (key, name) in [(Key::Down, "iPhone 18 Pro Max"), (Key::End, "YouTube thumbnail")] {
+        press(&mut rt, key);
+        rt.settle_all();
+        let rows = rt.elements();
+        let active: Vec<_> = rows.iter().filter(|e| e.role == "option" && e.item_selected).collect();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].key.as_deref(), Some(format!("frames/preset/{name}").as_str()));
+        assert!(active[0].focused);
+        let [_, y, _, h] = rows.iter().find(|e| e.key.as_deref() == Some("frames/list")).expect("results").rect;
+        assert!(active[0].rect[1] >= y && active[0].rect[1] + active[0].rect[3] <= y + h + 1.);
+    }
+    press(&mut rt, Key::Enter);
+    let ed = rt.state.editor().expect("editor");
+    assert_eq!(ed.doc.layer_name(ed.selected.as_ref().expect("inserted frame")), "YouTube thumbnail");
+}
+
+#[test]
 fn frame_picker_browses_categories_and_dismisses_without_changing_the_canvas() {
     use rune::{Key, KeyEvent};
     let mut rt = frame_picker_runtime((960., 620.));
@@ -2451,6 +2484,55 @@ fn frame_picker_fits_the_monitor_stand_and_leaves_room_for_the_laptop_base() {
 }
 
 #[test]
+fn frame_picker_rotates_the_stand_before_fitting_and_placing_a_neighbor() {
+    use sheet_model::frames::{FRAME_GAP, find_preset};
+    let mut rt = frame_picker_runtime((1100., 740.));
+    rt.state.with_editor(|ed, db| {
+        let monitor = find_preset("iMac 24″").expect("monitor");
+        ed.add_preset_frame(db, monitor, true);
+        let [left, top, width, height] = ed.displayed_rect(ed.selected.as_ref().expect("display")).expect("screen");
+        ed.set_style(db, "transform", Some("rotate(-90deg)".into()));
+        // The stand now extends to the right, but the pivot is the screen center.
+        let [side, upper, lower] = monitor.mockup().expect("stand").outsets(width.into(), height.into()).map(|v| v as f32);
+        let x = left + (width - height) / 2. - upper;
+        let y = top + (height - width) / 2. - side;
+        let w = height + upper + lower;
+        ed.viewport = [0., 0., 540., 900.];
+        let ([pan, _], zoom) = ed.fit_camera().expect("fit display");
+        assert!((pan + (x + w / 2.) * zoom - 270.).abs() < 0.1);
+        ed.add_preset_frame(db, monitor, true);
+        let [left, top, ..] = ed.displayed_rect(ed.selected.as_ref().expect("neighbor")).expect("screen");
+        assert!((left - side - x - w - FRAME_GAP as f32).abs() < 0.1 && (top - upper - y).abs() < 0.1);
+    });
+}
+
+#[test]
+fn frame_picker_preflights_the_last_node_before_saving_a_pen_path() {
+    use sheet_model::{ApplyError, MAX_NODES, Node, TextNode};
+    let mut rt = frame_picker_runtime((960., 620.));
+    rt.state.with_editor(|ed, db| {
+        // A path has two nodes (svg and path). Leave room for only those two.
+        let doc = std::sync::Arc::make_mut(&mut ed.doc);
+        for i in 0..MAX_NODES - 2 {
+            let id = format!("text-{i}");
+            doc.roots.push(id.clone());
+            doc.nodes.insert(id.clone(), Node::Text(TextNode { id, parent_id: None, order: i as f64, text: String::new() }));
+        }
+        ed.set_tool(db, Tool::Pen);
+        ed.pen_press(db, [10., 20.], 2.);
+        ed.pen_press(db, [100., 90.], 2.);
+        let draft = ed.pen.clone();
+        let before = ed.revision();
+        ed.add_preset_frame(db, sheet_model::frames::IPHONE_18_PRO, true);
+        assert_eq!(ed.status, Some(ApplyError::TooManyNodes.to_string()));
+        assert_eq!(ed.revision(), before);
+        assert_eq!(ed.doc.nodes.len(), MAX_NODES - 2);
+        assert_eq!(ed.tool, Tool::Pen);
+        assert_eq!(ed.pen, draft);
+    });
+}
+
+#[test]
 fn frame_picker_checks_the_pending_stroke_and_case_before_finishing_pen() {
     use sheet_model::{Operation, Transaction, frames::{PageSpec, page_node, IPHONE_18_PRO}};
     let mut rt = frame_picker_runtime((1100., 740.));
@@ -2469,6 +2551,15 @@ fn frame_picker_checks_the_pending_stroke_and_case_before_finishing_pen() {
         assert_eq!(ed.pen, points);
         assert_eq!(ed.tool, Tool::Pen);
         assert!(ed.status.is_some());
+        ed.set_page(None);
+        assert!(ed.pen.is_empty());
+        ed.add_preset_frame(db, IPHONE_18_PRO, true);
+        assert_eq!(ed.revision(), before + 1, "only the frame belongs on this page");
+        assert!(!ed.doc.nodes.values().any(|n| n.as_element().is_some_and(|e| e.tag == "path")));
+        ed.set_page(ed.doc.pages()[1].id.clone());
+        assert_eq!(ed.pen, points);
+        assert_eq!(ed.tool, Tool::Pen);
+        let before = ed.revision();
         let watch = sheet_model::frames::find_preset("Apple Watch 40mm").expect("watch");
         ed.add_preset_frame(db, watch, true);
         assert_eq!(ed.revision(), before + 2);
@@ -2481,6 +2572,45 @@ fn frame_picker_checks_the_pending_stroke_and_case_before_finishing_pen() {
         ed.undo(db);
         assert!(!ed.doc.nodes.contains_key(&id));
         assert!(ed.doc.nodes.values().any(|n| n.as_element().is_some_and(|e| e.tag == "path")));
+    });
+}
+
+#[test]
+fn frame_picker_leaves_text_in_progress_when_the_preset_wont_fit() {
+    use sheet_model::{Operation, Transaction, frames::{PageSpec, page_node, IPHONE_18_PRO}};
+    let mut rt = frame_picker_runtime((960., 620.));
+    rt.state.with_editor(|ed, db| {
+        let page = page_node(PageSpec { name: "Small", order: 1., width: 300., height: 300., background: None, open: false });
+        let id = page.id().to_owned();
+        ed.transact(db, Transaction::new("Page", vec![Operation::NodeInsert { node: page }]));
+        ed.set_page(Some(id));
+        assert!(ed.add_text(db, [10., 10.]));
+        ed.canvas_text.as_mut().expect("draft").edit = rune::TextEdit::new("Still editing");
+        let before = ed.revision();
+        ed.add_preset_frame(db, IPHONE_18_PRO, false);
+        assert_eq!(ed.revision(), before);
+        assert_eq!(ed.canvas_text.as_ref().expect("unsaved").edit.text, "Still editing");
+    });
+}
+
+#[test]
+fn frame_picker_keeps_only_the_promoted_pages_pen_draft() {
+    let mut rt = frame_picker_runtime((960., 620.));
+    rt.state.with_editor(|ed, db| {
+        ed.set_tool(db, Tool::Pen);
+        ed.pen_press(db, [10., 10.], 2.);
+        ed.pen_press(db, [80., 80.], 2.);
+        ed.add_page(db);
+        ed.pen_press(db, [100., 100.], 2.);
+        ed.pen_press(db, [120., 140.], 2.);
+        let promoted = ed.pen.clone();
+        ed.set_page(None);
+        assert_ne!(ed.pen, promoted);
+        ed.delete_page(db, &None);
+        assert_eq!(ed.pen, promoted);
+        ed.add_preset_frame(db, sheet_model::frames::IPHONE_18_PRO, true);
+        assert!(ed.pen.is_empty());
+        assert_eq!(ed.doc.visible_roots(&None).len(), 2);
     });
 }
 

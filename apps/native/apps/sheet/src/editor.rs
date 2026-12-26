@@ -31,6 +31,7 @@ use sheet_layout::Layout;
 use sheet_model::ops::NodePatch;
 use sheet_model::clipboard::{Layers, layer_style_operation};
 use sheet_model::export_presets::{self, ExportPreset, PresetFormat};
+use sheet_model::frames::{DeviceFrame, FramePreset};
 use sheet_model::{ApplyError, Document, Node, NodeId, Operation, PageId, Transaction};
 
 use sheet_render::lay_out;
@@ -355,6 +356,8 @@ pub struct Editor {
     /// would add next.
     pub pen: Vec<crate::props::PenPoint>,
     pub pen_hover: Option<[f32; 2]>,
+    /// Page coordinates are only meaningful on the page where the path began.
+    parked_pens: HashMap<PageId, Vec<crate::props::PenPoint>>,
     /// Whether the layers panel and the inspector are open. The inspector opens with a
     /// selection and closes without one; its button opens or closes it by hand.
     pub left_open: bool,
@@ -877,6 +880,7 @@ impl Editor {
             status_seen: None,
             pen: Vec::new(),
             pen_hover: None,
+            parked_pens: HashMap::new(),
             left_open: !cfg!(target_os = "macos"),
             right_open: true,
             page_inspector: false,
@@ -1842,11 +1846,22 @@ impl Editor {
         if self.page != page {
             self.comment_ui.clear_draft();
             self.comment_draft = TextEdit::new("");
+            if !self.pen.is_empty() {
+                self.parked_pens.insert(self.page.clone(), std::mem::take(&mut self.pen));
+            }
+            self.restore_pen(&page);
         }
         self.page = page;
         self.selected = None;
         self.sync_stage_fields();
         self.fitted = false;
+    }
+
+    fn restore_pen(&mut self, page: &PageId) {
+        self.pen_hover = None;
+        if matches!(self.gesture, Gesture::Pen) { self.gesture = Gesture::Idle; }
+        self.pen = self.parked_pens.remove(page).unwrap_or_default();
+        if !self.pen.is_empty() { self.tool = Tool::Pen; }
     }
 
     /// Subdivide at powers of two so dots stay on the page grid at every zoom.
@@ -4636,9 +4651,19 @@ impl Editor {
             return;
         };
         let current = self.page.clone();
+        let promoted = if page.is_none() { self.doc.pages().into_iter().nth(1) } else { None };
         let tx = Transaction::new("Delete page", ops);
         let Some(inverse) = self.commit(db, &tx) else { return };
         self.record_undo(inverse);
+        self.parked_pens.remove(page);
+        // Deleting Page 1 reuses its implicit id for the next page.
+        if let Some(promoted) = promoted {
+            if self.page.is_none() {
+                self.restore_pen(&promoted.id);
+            } else if let Some(points) = self.parked_pens.remove(&promoted.id) {
+                self.parked_pens.insert(None, points);
+            }
+        }
         if self.page_edit.as_ref().is_some_and(|(editing, _)| editing == page) {
             self.page_edit = None;
         }
@@ -4697,47 +4722,54 @@ impl Editor {
         }
     }
 
-    pub fn add_preset_frame(&mut self, db: &Db, preset: sheet_model::frames::FramePreset, devices: bool) {
-        self.commit_canvas_text(db);
-        if self.canvas_text.is_some() { return; }
+    pub fn add_preset_frame(&mut self, db: &Db, preset: FramePreset, devices: bool) {
         let device = if devices { preset.mockup() } else { None };
-        let [side, top, bottom] = device.map_or([0.; 3], |d| d.outsets(preset.width, preset.height));
-        let (w, h) = (preset.width + 2. * side, preset.height + top + bottom);
-
-        // A pending path can occupy the last free spot on a bounded page. Try
-        // its exact geometry on a temporary document before leaving the Pen.
-        if let Some(page) = self.page.as_deref().filter(|_| self.doc.is_bounded_page(&self.page)) {
-            let preview = if self.tool == Tool::Pen && self.pen.len() >= 2 {
-                let (_, tx) = self.pen_transaction(false);
-                match self.doc.apply(&tx) {
-                    Ok(applied) => Some(applied.document),
-                    Err(e) => { self.status = Some(e.to_string()); return; }
-                }
-            } else { None };
-            let doc = preview.as_ref().unwrap_or(&self.doc);
-            if let Err(message) = doc.bounded_frame_spot(page, w, h, None, None) {
+        if self.canvas_text.is_some() || !self.pen.is_empty() {
+            if let Err(message) = self.check_preset(preset, device) {
                 self.status = Some(message);
                 return;
             }
+            self.commit_canvas_text(db);
+            if self.canvas_text.is_some() { return; }
+            self.finish_pen(db, false);
+            if !self.pen.is_empty() { return; }
         }
-        self.set_tool(db, Tool::Select);
-        if self.tool != Tool::Select { return; }
         if let Some(id) = self.insert_frame(db, preset.width, preset.height, preset.name, device) {
+            self.tool = Tool::Select;
             self.select_media(id);
         }
     }
 
-    fn insert_frame(&mut self, db: &Db, width: f64, height: f64, name: &str, device: Option<sheet_model::frames::DeviceFrame>) -> Option<NodeId> {
+    /// Validate both inserts before finishing a draft. The path can consume
+    /// the last slot on a page or the last two nodes even on an open canvas.
+    /// Real saves stay separate so Undo removes just the frame.
+    fn check_preset(&self, preset: FramePreset, device: Option<DeviceFrame>) -> Result<(), String> {
+        let preview = if self.pen.len() >= 2 {
+            let (_, path) = self.pen_transaction(false);
+            self.doc.apply(&path).map_err(|e| e.to_string())?.document
+        } else {
+            (*self.doc).clone()
+        };
+        let (_, frame) = self.frame_transaction(&preview, preset.width, preset.height, preset.name, device)?;
+        preview.apply_owned(&frame).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    fn insert_frame(&mut self, db: &Db, width: f64, height: f64, name: &str, device: Option<DeviceFrame>) -> Option<NodeId> {
+        // Recompute the position from the live layout after a successful draft save.
+        let (id, tx) = match self.frame_transaction(&self.doc, width, height, name, device) {
+            Ok(frame) => frame,
+            Err(message) => { self.status = Some(message); return None; }
+        };
+        self.transact(db, tx);
+        self.doc.nodes.contains_key(&id).then_some(id)
+    }
+
+    fn frame_transaction(&self, doc: &Document, width: f64, height: f64, name: &str, device: Option<DeviceFrame>) -> Result<(NodeId, Transaction), String> {
         use sheet_model::frames::{FrameSpec, frame_node_with_device};
         let [side, upper, lower] = device.map_or([0.; 3], |d| d.outsets(width, height));
-        let (left, top) = if let Some(page) = self.page.as_deref().filter(|_| self.doc.is_bounded_page(&self.page)) {
-            match self.doc.bounded_frame_spot(page, width + 2. * side, height + upper + lower, None, None) {
-                Ok((x, y)) => (x + side, y + upper),
-                Err(message) => {
-                    self.status = Some(message);
-                    return None;
-                }
-            }
+        let (left, top) = if let Some(page) = self.page.as_deref().filter(|_| doc.is_bounded_page(&self.page)) {
+            let (x, y) = doc.bounded_frame_spot(page, width + 2. * side, height + upper + lower, None, None)?;
+            (x + side, y + upper)
         } else {
             let gap = if device.is_some() { sheet_model::frames::FRAME_GAP } else { 80. };
             match self.page_artwork() {
@@ -4745,11 +4777,10 @@ impl Editor {
                 None => sheet_model::frames::FIRST_FRAME_ORIGIN,
             }
         };
-        let spec = FrameSpec { parent: self.page.clone(), order: self.doc.next_order(self.page.as_deref()), name, width, height, left, top };
+        let spec = FrameSpec { parent: self.page.clone(), order: doc.next_order(self.page.as_deref()), name, width, height, left, top };
         let node = frame_node_with_device(spec, device);
         let id = node.id().to_owned();
-        self.transact(db, Transaction::new("Add frame", vec![Operation::NodeInsert { node }]));
-        self.doc.nodes.contains_key(&id).then_some(id)
+        Ok((id, Transaction::new("Add frame", vec![Operation::NodeInsert { node }])))
     }
 
     /// Where a layer drawn at page point `p` goes: the topmost free-positioned frame on the

@@ -18,6 +18,12 @@ impl Editor {
                 bounds = union(bounds, self.media_bounds(child));
             }
         }
+        self.transformed_bounds(index, bounds)
+    }
+
+    fn transformed_bounds(&self, index: usize, bounds: [f32; 4]) -> [f32; 4] {
+        let b = &self.layout.boxes[index];
+        let style = &self.styled.nodes[b.styled].style;
         if b.anonymous || style.transforms().is_empty() {
             bounds
         } else {
@@ -37,7 +43,8 @@ impl Editor {
             let rect = self.layout.boxes[i].rect;
             if rect[2] <= 0. || rect[3] <= 0. { return None; }
             let device = self.layer_device(i);
-            Some((device.map_or(rect, |d| d.bounds(rect)), device.is_some()))
+            let bounds = device.map_or(rect, |d| d.bounds(rect));
+            Some((self.transformed_bounds(i, bounds), device.is_some()))
         }).reduce(|(a, first), (b, second)| (union(a, b), first || second))
     }
 

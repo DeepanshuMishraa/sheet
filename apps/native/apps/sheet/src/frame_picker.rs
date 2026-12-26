@@ -116,7 +116,7 @@ fn input_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let n = hits.len();
     if n == 0 { return true; }
     if ev.key == Key::Enter {
-        if let Some(&(_, preset)) = hits.get(p.at.unwrap_or(0)) {
+        if let Some(&(_, preset)) = p.at.and_then(|i| hits.get(i)) {
             insert(s, preset);
         }
     } else {
@@ -203,12 +203,22 @@ fn preset_row(t: &Theme, preset: FramePreset, n: usize, active: bool, narrow: bo
         None => swatch,
     };
     let button = row().key(hit_key(preset)).role("option").label(format!("{name}, {size}")).a11y_selected(active)
-        .focusable(true).felt().w_full().h(if narrow { 46. } else { 34. }).px(12.).gap(10.).items_center().radius(8.).continuous_corners()
+        .focusable(true).focus_selected(active).felt().w_full().h(if narrow { 46. } else { 34. }).px(12.).gap(10.).items_center().radius(8.).continuous_corners()
         .fill(if active { t.ink.alpha(if t.dark { 0.09 } else { 0.055 }) } else { Color::TRANSPARENT })
         .press(t.ink.alpha(0.14))
+        // This also covers tabbing into the group, before the first arrow key.
+        .on_focus_change(move |s: &mut App, focused, tx: &mut Tx| {
+            if focused && let Some(p) = s.editor_mut().and_then(|ed| ed.frame_picker.as_mut()) {
+                p.at = Some(n);
+                tx.scroll_into_view_in(LIST, hit_key(preset));
+            }
+        })
         .on_pointer_move_local(move |s: &mut App, _: rune::PointerEvent, tx: &mut Tx| {
             if let Some(p) = s.editor_mut().and_then(|ed| ed.frame_picker.as_mut()) && p.at != Some(n) {
                 p.at = Some(n);
+                if tx.focused().is_some_and(|key| key.starts_with("frames/preset/")) {
+                    tx.focus(SEARCH, false);
+                }
             } else {
                 tx.live_only();
             }

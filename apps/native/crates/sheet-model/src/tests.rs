@@ -3141,6 +3141,8 @@ fn frame_picker_device_ids_round_trip_and_leave_exported_markup_clean() {
             let doc = Document::empty("d", "Devices", 0.).apply(&tx).expect("insert").document;
             assert_eq!(DeviceFrame::of(&doc.nodes[&id]), Some(device));
             assert!(!doc.to_html().contains(DEVICE_ATTRIBUTE));
+            assert!(!doc.element(&id).expect("frame").styles.contains_key("container-type"));
+            assert!(!doc.to_html().contains("container-type"));
             assert_eq!(device.outsets(width / 2., height / 2.), device.outsets(width, height).map(|p| p / 2.));
         }
     }

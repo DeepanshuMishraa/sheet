@@ -304,7 +304,6 @@ pub fn frame_node_with_device(spec: FrameSpec<'_>, device: Option<DeviceFrame>) 
     }
     if let Some(device) = device {
         attributes.insert(DEVICE_ATTRIBUTE.into(), device.id.to_owned());
-        styles.insert("container-type".into(), "inline-size".into());
     }
     Node::Element(ElementNode { id: crate::new_id("element"), parent_id: spec.parent, order: spec.order, namespace: Namespace::Html, tag: "div".into(), attributes, styles })
 }
