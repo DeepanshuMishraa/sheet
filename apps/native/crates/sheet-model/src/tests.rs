@@ -3304,6 +3304,27 @@ mod merges {
     }
 
     /// Sets the text of layer `id` in the instance that binds it.
+    /// `doc` with the ids that Sheet gave until copies were named after their template layers, which
+    /// designs from then still have: ones that say nothing, for the copies of what was `added` to a
+    /// template in the instances that `was` had, and for every record of a nested instance.
+    fn named_by_chance(was: &Document, doc: &Document, added: &[&str]) -> Document {
+        let (mut doc, mut layers) = (doc.clone(), std::collections::HashMap::new());
+        let index = doc.index();
+        for inst in doc.instances.values().filter(|inst| was.instances.contains_key(&inst.id)) {
+            for (live, _) in inst.bindings.iter().filter(|(live, of)| **live != inst.root_id && added.contains(&of.as_str())) {
+                let name = crate::new_id("element");
+                for id in std::iter::once(live.clone()).chain(doc.descendants(&index, live)) {
+                    if let Some(rest) = id.strip_prefix(live.as_str()).filter(|rest| rest.is_empty() || rest.starts_with('-')) {
+                        layers.insert(id.clone(), format!("{name}{rest}"));
+                    }
+                }
+            }
+        }
+        let records = doc.instances.keys().filter(|id| id.ends_with("-instance")).map(|id| (id.clone(), crate::new_id("instance"))).collect();
+        doc.rename_layers(&layers, &records);
+        doc
+    }
+
     fn says(doc: &Document, id: &str, text: &str) -> Document {
         let inst = doc.instances.values().find(|inst| inst.bindings.contains_key(id)).expect("a copy").id.clone();
         edit(doc, vec![Operation::InstanceSetOverride { instance_id: inst, id: id.into(), value: crate::Override::Text { text: text.into() } }])
@@ -3321,14 +3342,18 @@ mod merges {
         let base = board_with_panels();
         let edited = says(&base, "one-text", "Mine");
         let again = edit(&edit(&base, vec![delete("a")]), vec![insert(layer("a", Some("t"), 1.0)), insert(words("text", "a", 1.0)), retext("text")]);
-        let two = again.bound_clone("two-use", "a").expect("copy");
-        assert!(!base.nodes.contains_key(&two), "its copies have other ids");
-        let hide = Action::SetAttribute { target: two.clone(), name: "hidden".into(), value: None };
-        let again = edit(&again, vec![
-            Operation::LayerSetState { id: two.clone(), state: crate::LayerState { locked: false, hidden: true } },
-            Operation::InteractionAdd { id: "card".into(), interaction: Interaction { id: "hide".into(), trigger: Trigger::Click, action: hide } },
-        ]);
-        for (main, branch) in [(&edited, &again), (&again, &edited)] {
+        let hidden = |again: &Document| {
+            let two = again.bound_clone("two-use", "a").expect("copy");
+            let hide = Action::SetAttribute { target: two.clone(), name: "hidden".into(), value: None };
+            edit(again, vec![
+                Operation::LayerSetState { id: two, state: crate::LayerState { locked: false, hidden: true } },
+                Operation::InteractionAdd { id: "card".into(), interaction: Interaction { id: "hide".into(), trigger: Trigger::Click, action: hide } },
+            ])
+        };
+        let older = named_by_chance(&base, &again, &["a", "text"]);
+        assert!(!base.nodes.contains_key(&older.bound_clone("two-use", "a").expect("copy")), "its copies have other ids");
+        let [again, older] = [&again, &older].map(hidden);
+        for (main, branch) in [(&edited, &again), (&again, &edited), (&edited, &older), (&older, &edited)] {
             let (merged, _) = both_ways(&base, main, branch);
             let doc = &merged.document;
             assert!(merged.conflicts.is_empty(), "{:?}", merged.unresolved);
@@ -3350,10 +3375,10 @@ mod merges {
             id: Some("again".into()), root_id: Some("badge".into()), component_id: "q".into(), parent_id: Some("b".into()),
             order: 3.0, props: Default::default(), slots: Default::default(),
         }]);
-        let theirs = again.bound_clone("two-use", "badge").expect("copy");
-        assert_ne!(theirs, two);
-        let again = says(&again, &format!("{theirs}-word"), "Theirs");
-        for (main, branch) in [(&edited, &again), (&again, &edited)] {
+        let older = named_by_chance(&base, &again, &["badge"]);
+        assert_ne!(older.bound_clone("two-use", "badge").expect("copy"), two);
+        let [again, older] = [&again, &older].map(|again| says(again, &format!("{}-word", again.bound_clone("two-use", "badge").expect("copy")), "Theirs"));
+        for (main, branch) in [(&edited, &again), (&again, &edited), (&edited, &older), (&older, &edited)] {
             let (merged, _) = both_ways(&base, main, branch);
             let doc = &merged.document;
             assert!(merged.conflicts.is_empty(), "{:?}", merged.unresolved);
@@ -3872,14 +3897,20 @@ mod merges {
         let (one, nested) = badge_in_one(&base);
         let mine = says(&base, &format!("{one}-word"), "Mine");
         let marked = swap(&base, "badge", "r");
-        let mark = marked.instance_rooted_at(&marked.bound_clone("one-use", "badge").expect("copy")).expect("nested instance").clone();
-        let theirs = says(&marked, &format!("{}-sign", mark.root_id), "Theirs");
-        for (main, branch, side) in [(&mine, &theirs, Side::Main), (&theirs, &mine, Side::Branch)] {
+        let edited = |marked: &Document| {
+            let mark = marked.instance_rooted_at(&marked.bound_clone("one-use", "badge").expect("copy")).expect("nested instance");
+            (says(marked, &format!("{}-sign", mark.root_id), "Theirs"), mark.id.clone())
+        };
+        let (theirs, mark) = edited(&marked);
+        assert_eq!(mark, nested, "it is named after its place, as the one that was there");
+        let (older, chance) = edited(&named_by_chance(&base, &marked, &["badge"]));
+        let mark = format!("{nested}-2");
+        for (main, branch, side, mark) in [(&mine, &theirs, Side::Main, &mark), (&theirs, &mine, Side::Branch, &mark), (&mine, &older, Side::Main, &chance), (&older, &mine, Side::Branch, &chance)] {
             let review = every_mix(&base, main, branch, |merged, picks| {
                 let doc = &merged.document;
                 assert_instances_mirror(doc);
                 assert_eq!(doc.node_html("home").contains("Mine"), picks[&format!("instance:{nested}:$")] == side, "{picks:?} {}", doc.node_html("home"));
-                assert_eq!(doc.node_html("home").contains("Theirs"), picks[&format!("instance:{}:$", mark.id)] != side, "{picks:?} {}", doc.node_html("home"));
+                assert_eq!(doc.node_html("home").contains("Theirs"), picks[&format!("instance:{mark}:$")] != side, "{picks:?} {}", doc.node_html("home"));
                 assert!(doc.nodes.values().filter(|node| node.parent_id() == Some("one-b")).count() <= 2, "the note and one badge: {}", doc.node_html("one"));
                 // The one that no pick keeps leaves nothing behind.
                 assert!(picks.values().any(|pick| *pick != side) || !doc.node_html("home").contains("sign"), "{picks:?} {}", doc.node_html("home"));
@@ -4675,25 +4706,32 @@ mod merges {
     /// in them, every mix of picks leaves each instance an exact copy of its template.
     #[test]
     fn no_mix_of_component_edits_and_picks_breaks_an_instance() {
-        mix_component_edits(0x9E37_79B9_7F4A_7C15, 600, "");
+        for older in [false, true] {
+            mix_component_edits(0x9E37_79B9_7F4A_7C15, 600, "", older);
+        }
     }
 
     /// And the same while Main links layers and instances to components, some of them ones the
     /// branch has never seen.
     #[test]
     fn no_link_on_main_breaks_a_mix_of_component_edits_and_picks() {
-        mix_component_edits(0x9E37_79B9_7F4A_7C15, 400, "m");
+        for older in [false, true] {
+            mix_component_edits(0x9E37_79B9_7F4A_7C15, 400, "m", older);
+        }
     }
 
     /// In a Git merge either side can, and both at once: the same layers to the same component or to
     /// another one.
     #[test]
     fn no_links_on_both_sides_break_a_mix_of_component_edits_and_picks() {
-        mix_component_edits(0x9E37_79B9_7F4A_7C15, 400, "mn");
+        for older in [false, true] {
+            mix_component_edits(0x9E37_79B9_7F4A_7C15, 400, "mn", older);
+        }
     }
 
-    /// `linkers` has the prefix of each side that links: Main's is `m`, the branch's `n`.
-    fn mix_component_edits(seed: u64, cases: usize, linkers: &str) {
+    /// `linkers` has the prefix of each side that links: Main's is `m`, the branch's `n`. The design is
+    /// an `older` one if its copies have ids that say nothing (see `named_by_chance`).
+    fn mix_component_edits(seed: u64, cases: usize, linkers: &str, older: bool) {
         let links = !linkers.is_empty();
         seed_ids(seed);
         let component = |id: &str, name: &str, root: &str| Component { id: id.into(), name: name.into(), template_root_ids: vec![root.into()], stylesheet_id: None, description: None, props: Vec::new(), program: None };
@@ -4705,6 +4743,7 @@ mod merges {
                 order: 3.0, props: Default::default(), slots: Default::default(),
             },
         ]);
+        let base = if older { named_by_chance(&board_with_panels(), &base, &["badge"]) } else { base };
         let badge = |id: &str| {
             let [root, word, dot] = ["t", "word", "dot"].map(|part| format!("{id}-{part}"));
             vec![
@@ -4761,7 +4800,7 @@ mod merges {
             state ^= state << 17;
             (state % n as u64) as usize
         };
-        let (mut checked, mut conflicted, mut linked, mut mixes, mut unsound) = (0, 0, 0, 0, 0);
+        let (mut checked, mut conflicted, mut linked, mut mixes, mut unsound, mut reused) = (0, 0, 0, 0, 0, 0);
         for case in 0..cases {
             // Half of the cases start from a shape a plain mix is rarely in: an override in a new
             // instance of a panel the other side deletes a part of, a new slot on each side, or a
@@ -4879,8 +4918,17 @@ mod merges {
                             .map(|i| Operation::InstanceDelete { id: i.id.clone() }).chain([Operation::ComponentDelete { id: component.into() }]).collect(),
                     };
                     // What the engine refuses is no edit; what it leaves broken on its own is not the merge's.
-                    if let Ok(next) = doc.apply(&Transaction::new("Edit", ops)) {
+                    let edits_made = Transaction::new("Edit", ops);
+                    if let Ok(next) = doc.apply(&edits_made) {
                         let mut next = next.document;
+                        if older {
+                            let added: Vec<&str> = edits_made.operations.iter().filter_map(|op| match op {
+                                Operation::NodeInsert { node } => Some(node.id()),
+                                Operation::InstanceCreate { root_id, .. } => root_id.as_deref(),
+                                _ => None,
+                            }).collect();
+                            next = named_by_chance(&doc, &next, &added);
+                        }
                         for inst in next.instances.values_mut() { inst.overrides.retain(|live, _| inst.bindings.contains_key(live)); }
                         if works(&next) {
                             doc = next;
@@ -4890,10 +4938,21 @@ mod merges {
                 }
                 doc
             };
-            let (main, branch) = (side("m", main_first), side("n", branch_first));
+            let sides = [side("m", main_first), side("n", branch_first)];
+            // What a side put in the place of something else has copies with the ids of the ones that were
+            // there. The checks below know a layer by its id, so they need those to have names of their own.
+            let ([main, branch], ids) = merge::name_replaced_apart(&base, &sides[0], &sides[1]);
+            let (main, branch) = (main.into_owned(), branch.into_owned());
+            assert!(!older || ids.0.is_empty() && ids.1.is_empty(), "case {case}: {ids:?}");
+            reused += usize::from(sides != [main.clone(), branch.clone()]);
             checked += 1;
             let review = every_mix(&base, &main, &branch, |merged, picks| {
                 let doc = &merged.document;
+                // The sides as they are merge to the same, and with the ids that the picked side has.
+                let as_it_is = merge(&base, &sides[0], &sides[1], picks).expect("merges with the ids as they are");
+                let mut named_back = doc.clone();
+                merge::name_replaced_back(&mut named_back, &ids);
+                assert!(as_it_is.document == named_back && as_it_is.conflicts == merged.conflicts && as_it_is.unresolved.is_empty(), "case {case}, picks {picks:?}");
                 let listed = || merged.conflicts.iter().map(|c| c.id.as_str()).collect::<Vec<_>>();
                 let context = || format!("case {case}, picks {picks:?} of {:?}\nmain {}\nbranch {}\nmerged {}", listed(), main.to_json(), branch.to_json(), doc.to_json());
                 assert_sound(doc);
@@ -5130,6 +5189,7 @@ mod merges {
             conflicted += usize::from(!review.conflicts.is_empty());
         }
         assert!(conflicted > checked / 5, "the cases reach the conflicts they are for: {conflicted} of {checked}");
+        assert!(older || reused > checked / 10, "some of the sides reuse the ids of what they replaced: {reused} of {checked}");
         assert!(!links || linked > checked / 2 && nested > checked / 5, "the cases have links, and some in a component: {linked} and {nested} of {checked}");
         assert!(unsound <= if links { mixes / 20 } else { 0 }, "nearly all of the mixes are checked: {unsound} were not, next to {mixes}");
     }

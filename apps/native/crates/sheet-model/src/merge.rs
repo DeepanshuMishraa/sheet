@@ -292,7 +292,7 @@ fn holds(nodes: &Entries, id: &str) -> bool {
 }
 
 /// New names by old ones, for the layers and for the instance records of a document.
-type Names = (HashMap<String, String>, HashMap<String, String>);
+pub(crate) type Names = (HashMap<String, String>, HashMap<String, String>);
 
 /// The base and the branch, with every copy under the name it has on Main, and what was renamed for
 /// that, in order.
@@ -513,6 +513,101 @@ fn link_alike<'a>(base: &mut Cow<'a, Document>, main: &mut Cow<'a, Document>, br
         }
     }
     Ok(settled)
+}
+
+/// Main and the branch, with names of their own for the copies that took the place of others, and the
+/// ids that those have by these names.
+///
+/// A copy is named after its instance and its template layer, and a nested instance after its root. So
+/// what a side put in the place of a template layer has copies with the ids of the ones that were
+/// there, and compared by id those would be the same layers and instances with something set on them.
+/// Text and an element are not, nor are instances of two components: the engine links none that is in a
+/// template or in another instance to a second one (see `relinked`). Plain layers there it does link, and
+/// what each side linked them to is for `settle_links`.
+pub(crate) fn name_replaced_apart<'a>(base: &Document, main: &'a Document, branch: &'a Document) -> ([Cow<'a, Document>; 2], Names) {
+    let docs = [base, main, branch];
+    let rooted = docs.map(|doc| doc.instances.values().map(|inst| (inst.root_id.as_str(), inst)).collect::<HashMap<_, _>>());
+    let (mut names, mut ids) = (<[Names; 2]>::default(), Names::default());
+    for id in main.instances.keys().chain(branch.instances.keys()).collect::<BTreeSet<_>>() {
+        let records = docs.map(|doc| doc.instances.get(id));
+        let within = |at: usize, root: &str| docs[at].template_owner(root).is_some()
+            || docs[at].instances.values().any(|outer| outer.root_id != root && outer.bindings.contains_key(root));
+        let [on_main, on_branch] = names_apart(
+            |was, is| records[was].zip(records[is]).is_some_and(|(a, b)| {
+                a.root_id == b.root_id && a.component_id != b.component_id && within(was, &a.root_id) && within(is, &b.root_id)
+            }),
+            || {
+                let name = crate::components::free(id.clone(), |id| ids.1.contains_key(id) || docs.iter().any(|doc| doc.instances.contains_key(id)));
+                ids.1.insert(name.clone(), id.clone());
+                name
+            },
+        );
+        for (names, name) in names.iter_mut().zip([on_main, on_branch]) {
+            names.1.extend(name.map(|name| (id.clone(), name)));
+        }
+        // Each side can put a new instance under the same id, and then it is one, with the same copies.
+        if records[0].is_none() {
+            continue;
+        }
+        let copy = |at: usize, live: &str| records[at].filter(|inst| inst.root_id != live && inst.bindings.contains_key(live)).and_then(|_| docs[at].nodes.get(live));
+        for live in records[1..].iter().flatten().flat_map(|inst| inst.bindings.keys()).collect::<BTreeSet<_>>() {
+            // As in `links_since`, by the instance that the template has there or by the layers in this one.
+            let linked = |at: usize, inst: &Instance| at != 0 && (inst.bindings.keys().any(|part| part != live && base.nodes.contains_key(part))
+                || records[at].and_then(|outer| rooted[at].get(outer.bindings.get(live)?.as_str())).is_some_and(|model| model.populated));
+            // The code of a component refers to the layers in its template by name.
+            let coded = |at: usize| docs[at].template_owner(live).is_some_and(|owner| docs[at].components[&owner].program.is_some());
+            let [on_main, on_branch] = names_apart(
+                |was, is| copy(was, live).zip(copy(is, live)).is_some_and(|(a, b)| {
+                    let remade = rooted[was].get(live.as_str()).zip(rooted[is].get(live.as_str()))
+                        .is_some_and(|(a, b)| a.component_id != b.component_id && !(linked(was, a) && linked(is, b)));
+                    (std::mem::discriminant(a) != std::mem::discriminant(b) || remade) && !coded(was) && !coded(is)
+                }),
+                || {
+                    let name = crate::components::free(live.clone(), |id| ids.0.contains_key(id) || docs.iter().any(|doc| doc.nodes.contains_key(id)));
+                    ids.0.insert(name.clone(), live.clone());
+                    name
+                },
+            );
+            for (names, name) in names.iter_mut().zip([on_main, on_branch]) {
+                names.0.extend(name.map(|name| (live.clone(), name)));
+            }
+        }
+    }
+    let mut named = [main, branch].map(Cow::Borrowed);
+    for (doc, names) in named.iter_mut().zip(&names) {
+        rename(doc, names);
+    }
+    (named, ids)
+}
+
+/// Gives what `name_replaced_apart` named the id that its side has it under, unless something else
+/// has that: what it took the place of, or what the other side put there.
+pub(crate) fn name_replaced_back(document: &mut Document, (layers, records): &Names) {
+    let back = |names: &HashMap<String, String>, there: &dyn Fn(&str) -> bool| {
+        let (mut back, mut taken) = (HashMap::new(), HashSet::new());
+        for (name, id) in names.iter().collect::<BTreeMap<_, _>>() {
+            if there(name) && !there(id) && taken.insert(id) {
+                back.insert(name.clone(), id.clone());
+            }
+        }
+        back
+    };
+    let names = (back(layers, &|id| document.nodes.contains_key(id)), back(records, &|id| document.instances.contains_key(id)));
+    if !names.0.is_empty() || !names.1.is_empty() {
+        document.rename_layers(&names.0, &names.1);
+    }
+}
+
+/// The names for what Main and the branch have under one id, by whether it `replaced` what another
+/// version has under that: the base is 0, Main 1 and the branch 2. The first of them to have it keeps
+/// the id, and what both sides put there is one thing.
+fn names_apart(replaced: impl Fn(usize, usize) -> bool, mut name: impl FnMut() -> String) -> [Option<String>; 2] {
+    let on_main = replaced(0, 1).then(&mut name);
+    let on_branch = match replaced(0, 2) {
+        true => on_main.clone().filter(|_| !replaced(1, 2)).or_else(|| Some(name())),
+        false => (on_main.is_none() && replaced(1, 2)).then(name),
+    };
+    [on_main, on_branch]
 }
 
 /// The new names `name_copies_alike` gives, for the base and for the branch.
@@ -1635,6 +1730,8 @@ pub fn merge(base: &Document, main: &Document, branch: &Document, resolutions: &
 /// there were any.
 fn merge_linked(base: &Document, main: &Document, branch: &Document, resolutions: &BTreeMap<String, Side>, pick: impl Fn(&str) -> Side) -> Result<(Merged, bool), ParseError> {
     let mut cx = Ctx { conflicts: Vec::new(), unresolved: Vec::new(), resolutions };
+    let ([main, branch], replaced) = name_replaced_apart(base, main, branch);
+    let (main, branch) = (&*main, &*branch);
     let versions = name_copies_alike(base, main, branch).0;
     let [mut was, on_main, mut on_branch] = [&versions[0], main, &versions[1]].map(Cow::Borrowed);
     let [mut base, mut main, mut branch] = [was.clone(), on_main.clone(), on_branch.clone()];
@@ -1761,6 +1858,7 @@ fn merge_linked(base: &Document, main: &Document, branch: &Document, resolutions
         document.rerender_instance(&id, &mut changed).map_err(ParseError::Component)?;
     }
     reconcile_scoped_rules(&mut document, &was, [&on_main, &on_branch], &cx.conflicts);
+    name_replaced_back(&mut document, &replaced);
     document.sync_orders();
     let summary = summary(&was, &document);
     Ok((Merged { document, conflicts: cx.conflicts, unresolved: cx.unresolved, summary }, links.hinged))

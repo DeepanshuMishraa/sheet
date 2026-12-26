@@ -1218,7 +1218,7 @@ fn record_id(doc: &Document, root: &str) -> String {
 }
 
 /// `id`, or the first of `id-2`, `id-3`, … that isn't taken.
-fn free(id: String, taken: impl Fn(&str) -> bool) -> String {
+pub(crate) fn free(id: String, taken: impl Fn(&str) -> bool) -> String {
     if !taken(&id) { return id; }
     let mut n = 2;
     loop {
