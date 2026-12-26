@@ -37,6 +37,7 @@ mod repository;
 mod editor_view;
 mod frame_cache;
 mod frame_grids;
+mod frame_picker;
 mod home;
 mod icons;
 mod kits;
@@ -753,9 +754,14 @@ impl App {
         self.with_editor(|e, db| match d.phase {
             rune::Phase::Down => e.begin_resize(handle),
             rune::Phase::Move => {
-                if !e.preview_resize([d.dx / e.zoom, d.dy / e.zoom], shift) {
+                let zoom = e.zoom;
+                let free = tx.mods().cmd || tx.mods().ctrl;
+                let guided = e.snap_guides_showing();
+                let changed = e.preview_resize_with([d.dx / zoom, d.dy / zoom], shift, free);
+                let guided = guided || e.snap_guides_showing();
+                if !changed && !guided {
                     tx.live_only();
-                } else if !e.rulers && let Some(token) = e.resize_region.mount_token() {
+                } else if !e.rulers && !guided && let Some(token) = e.resize_region.mount_token() {
                     tx.retained_only(token);
                 }
             }
@@ -1081,7 +1087,7 @@ fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if s.palette.is_some() || s.menu.is_some() || s.paint_picker.is_some() || s.new_branch.is_some() || s.kits.adding.showing() || s.figma_import.link_dialog.is_some() || s.figma_import.review.as_ref().is_some_and(relink::Dialog::visible)
-        || s.editor().is_some_and(|e| e.property_editor.is_some() || e.layout_preview.is_some() || e.reset_preview.is_some() || e.svg_draft.is_some())
+        || s.editor().is_some_and(|e| e.property_editor.is_some() || e.layout_preview.is_some() || e.reset_preview.is_some() || e.svg_draft.is_some() || e.frame_picker.is_some())
     {
         return false;
     }
@@ -1090,7 +1096,7 @@ fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn on_modifiers(s: &mut App, mods: rune::Mods, _: &mut Tx) {
     s.zoom_alt = mods.alt;
-    s.with_editor(|e, _| e.free_move(mods.cmd || mods.ctrl));
+    s.with_editor(|e, _| e.drag_modifiers(mods));
 }
 
 fn with_window_input(app: rune::App<App>) -> rune::App<App> {
@@ -1142,7 +1148,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(&s.screen, Screen::Home(h) if h.confirm_delete.is_some()) {
         return false;
     }
-    if s.editor().is_some_and(|e| e.visual_review.is_some() || e.comment_picture_open()) {
+    if s.editor().is_some_and(|e| e.visual_review.is_some() || e.comment_picture_open() || e.frame_picker.is_some()) {
         return false;
     }
     if s.new_branch.is_some() || s.kits.adding.showing() || s.figma_import.link_dialog.is_some() || s.figma_import.review.as_ref().is_some_and(relink::Dialog::visible) {

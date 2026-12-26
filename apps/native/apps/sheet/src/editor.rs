@@ -31,6 +31,7 @@ use sheet_layout::Layout;
 use sheet_model::ops::NodePatch;
 use sheet_model::clipboard::{Layers, layer_style_operation};
 use sheet_model::export_presets::{self, ExportPreset, PresetFormat};
+use sheet_model::frames::{DeviceFrame, FramePreset};
 use sheet_model::{ApplyError, Document, Node, NodeId, Operation, PageId, Transaction};
 
 use sheet_render::lay_out;
@@ -60,8 +61,10 @@ pub enum Gesture {
     /// Resizing from a handle. `handle` is -1, 0 or 1 per axis (left/none/right, top/none/bottom);
     /// `start` is the box in page points at the press, `origin` its authored left/top when it
     /// is free-positioned, `base` the document the preview is drawn from, and `content_box`
-    /// whether its width and height exclude padding and borders at the press.
-    Resizing { id: NodeId, handle: [i8; 2], start: [f32; 4], origin: Option<(f32, f32)>, content_box: bool, base: Arc<Document>, styles: BTreeMap<String, Option<String>> },
+    /// whether its width and height exclude padding and borders at the press. `snap` holds the
+    /// sibling guides the dragged edges can catch. `last` is the raw pointer delta for modifier
+    /// changes, absent until the first drag move.
+    Resizing { id: NodeId, handle: [i8; 2], start: [f32; 4], origin: Option<(f32, f32)>, content_box: bool, base: Arc<Document>, styles: BTreeMap<String, Option<String>>, snap: crate::snapping::Snapping, last: Option<[f32; 2]> },
     /// Drawing a rectangle from `start` to `now`, both in page points.
     Drawing { start: [f32; 2], now: [f32; 2] },
     /// Hold-Z marquee: pointer preview only. `start`/`now` are page points; release zooms to fit
@@ -334,6 +337,7 @@ pub struct Editor {
     icons_used: std::cell::RefCell<Option<(u64, Rc<Vec<UsedIcon>>)>>,
     /// The "Create icon from SVG" dialog, while open.
     pub svg_draft: Option<SvgDraft>,
+    pub frame_picker: Option<crate::frame_picker::Picker>,
     /// A component being renamed in the Components panel: its id and the field.
     pub component_edit: Option<(String, TextEdit)>,
     /// A prop value or a new variant being typed in the instance inspector.
@@ -355,6 +359,8 @@ pub struct Editor {
     /// would add next.
     pub pen: Vec<crate::props::PenPoint>,
     pub pen_hover: Option<[f32; 2]>,
+    /// Page coordinates are only meaningful on the page where the path began.
+    parked_pens: HashMap<PageId, Vec<crate::props::PenPoint>>,
     /// Whether the layers panel and the inspector are open. The inspector opens with a
     /// selection and closes without one; its button opens or closes it by hand.
     pub left_open: bool,
@@ -865,6 +871,7 @@ impl Editor {
             mode_edit: None,
             icons_used: std::cell::RefCell::new(None),
             svg_draft: None,
+            frame_picker: None,
             component_edit: None,
             prop_edit: None,
             reset_preview: None,
@@ -878,6 +885,7 @@ impl Editor {
             status_seen: None,
             pen: Vec::new(),
             pen_hover: None,
+            parked_pens: HashMap::new(),
             left_open: !cfg!(target_os = "macos"),
             right_open: true,
             page_inspector: false,
@@ -1869,11 +1877,22 @@ impl Editor {
         if self.page != page {
             self.comment_ui.clear_draft();
             self.comment_draft = TextEdit::new("");
+            if !self.pen.is_empty() {
+                self.parked_pens.insert(self.page.clone(), std::mem::take(&mut self.pen));
+            }
+            self.restore_pen(&page);
         }
         self.page = page;
         self.selected = None;
         self.sync_stage_fields();
         self.fitted = false;
+    }
+
+    fn restore_pen(&mut self, page: &PageId) {
+        self.pen_hover = None;
+        if matches!(self.gesture, Gesture::Pen) { self.gesture = Gesture::Idle; }
+        self.pen = self.parked_pens.remove(page).unwrap_or_default();
+        if !self.pen.is_empty() { self.tool = Tool::Pen; }
     }
 
     /// Subdivide at powers of two so dots stay on the page grid at every zoom.
@@ -1981,14 +2000,13 @@ impl Editor {
         if vw <= 0.0 || vh <= 0.0 {
             return None;
         }
-        let open_page_content = self.page.as_ref()
-            .filter(|_| !self.doc.is_bounded_page(&self.page))
-            .and_then(|page| self.layout.by_node.get(page).copied())
-            .and_then(|root| sheet_render::paint::content_bounds_in(&self.layout, root));
-        let bounds = open_page_content.or_else(|| sheet_render::content_bounds(&self.layout))
-            .unwrap_or([0.0, 0.0, self.layout.size.0, self.layout.size.1]);
-        let margin = 64.0;
-        let zoom = ((vw - margin * 2.0) / bounds[2].max(1.0)).min((vh - margin * 2.0) / bounds[3].max(1.0)).clamp(MIN_ZOOM, 1.0);
+        let open_page_content = if self.doc.is_bounded_page(&self.page) { None } else { self.page_artwork() };
+        let (bounds, has_device) = open_page_content.unwrap_or_else(|| {
+            let rect = sheet_render::content_bounds(&self.layout).unwrap_or([0.0, 0.0, self.layout.size.0, self.layout.size.1]);
+            (rect, false)
+        });
+        let vertical = if has_device { 84. } else { 64. };
+        let zoom = ((vw - 128.) / bounds[2].max(1.0)).min((vh - vertical * 2.) / bounds[3].max(1.0)).clamp(MIN_ZOOM, 1.0);
         let pan = [(vw - bounds[2] * zoom) / 2.0 - bounds[0] * zoom, (vh - bounds[3] * zoom) / 2.0 - bounds[1] * zoom];
         Some((pan, zoom))
     }
@@ -3749,13 +3767,17 @@ impl Editor {
         let start = self.layout.boxes[i].rect;
         let origin = self.movable(&id);
         let content_box = self.styled.by_id.get(&id).is_some_and(|&s| !self.styled.nodes[s].style.box_sizing_border);
+        let snap = if origin.is_some() { self.resize_snapping(&id, start) } else { crate::snapping::Snapping::default() };
         self.agent_motion.clear();
         self.live_base = self.open_page_resize_base(&id);
         if let Some((styled, layout)) = &self.live_base {
             self.styled = styled.clone();
             self.layout = layout.clone();
         }
-        self.gesture = Gesture::Resizing { id, handle, start, origin, content_box, base: self.doc.clone(), styles: BTreeMap::new() };
+        self.gesture = Gesture::Resizing {
+            id, handle, start, origin, content_box, base: self.doc.clone(),
+            styles: BTreeMap::new(), snap, last: None,
+        };
     }
 
     fn open_page_resize_base(&self, id: &str) -> Option<(Arc<StyledTree>, Arc<Layout>)> {
@@ -3796,7 +3818,33 @@ impl Editor {
 
     /// Redraws the resized box from the press-time document, without saving.
     pub fn preview_resize(&mut self, delta: [f32; 2], keep_ratio: bool) -> bool {
-        let Gesture::Resizing { id, handle, start, origin, content_box, base, styles } = &mut self.gesture else { return false };
+        self.preview_resize_with(delta, keep_ratio, false)
+    }
+
+    /// `free` holds Cmd or Ctrl, which lets the edge go of guides. A corner with Shift keeps the
+    /// aspect ratio and does not snap, because a snap on one axis would have to bend the ratio on
+    /// the other; side handles are unaffected by Shift and keep snapping.
+    pub fn preview_resize_with(&mut self, delta: [f32; 2], keep_ratio: bool, free: bool) -> bool {
+        let reach = crate::snapping::REACH / self.zoom;
+        let Gesture::Resizing { handle, origin, snap, last, .. } = &mut self.gesture else { return false };
+        *last = Some(delta);
+        let ratio_locked = keep_ratio && handle[0] != 0 && handle[1] != 0;
+        let (delta, lines) = if origin.is_some() && !free && !ratio_locked {
+            snap.apply_resize(*handle, delta, reach)
+        } else {
+            (delta, [None; 2])
+        };
+        let changed = self.preview_resize_styles(delta, keep_ratio);
+        // Even when the styles didn't change, a modifier can release or restore a guide.
+        let Gesture::Resizing { id, handle, snap, .. } = &mut self.gesture else { return changed };
+        let before = snap.guides.clone();
+        let rect = self.layout.by_node.get(id).map(|&i| self.layout.boxes[i].rect);
+        snap.guide_resize(*handle, lines, rect, reach);
+        changed || snap.guides != before
+    }
+
+    fn preview_resize_styles(&mut self, delta: [f32; 2], keep_ratio: bool) -> bool {
+        let Gesture::Resizing { id, handle, start, origin, content_box, base, styles, .. } = &mut self.gesture else { return false };
         let mut next = resize_styles(*handle, *start, *origin, delta, keep_ratio);
         // The handles drag the border box; a content-box size would jump by the padding.
         if *content_box && !next.is_empty() {
@@ -4635,9 +4683,19 @@ impl Editor {
             return;
         };
         let current = self.page.clone();
+        let promoted = if page.is_none() { self.doc.pages().into_iter().nth(1) } else { None };
         let tx = Transaction::new("Delete page", ops);
         let Some(inverse) = self.commit(db, &tx) else { return };
         self.record_undo(inverse);
+        self.parked_pens.remove(page);
+        // Deleting Page 1 reuses its implicit id for the next page.
+        if let Some(promoted) = promoted {
+            if self.page.is_none() {
+                self.restore_pen(&promoted.id);
+            } else if let Some(points) = self.parked_pens.remove(&promoted.id) {
+                self.parked_pens.insert(None, points);
+            }
+        }
         if self.page_edit.as_ref().is_some_and(|(editing, _)| editing == page) {
             self.page_edit = None;
         }
@@ -4691,35 +4749,70 @@ impl Editor {
 
     /// Adds a frame from the frame tool, beside what is on the page.
     pub fn add_frame(&mut self, db: &Db, w: f32, h: f32, name: &str) {
-        self.add_frame_with_device(db, w.into(), h.into(), name, None);
+        if let Some(id) = self.insert_frame(db, w.into(), h.into(), name, None) {
+            self.select(Some(id));
+        }
     }
 
-    pub fn add_preset_frame(&mut self, db: &Db, preset: sheet_model::frames::FramePreset) {
-        self.add_frame_with_device(db, preset.width, preset.height, preset.name, preset.device());
-    }
-
-    fn add_frame_with_device(&mut self, db: &Db, width: f64, height: f64, name: &str, device: Option<sheet_model::frames::DeviceFrame>) {
-        use sheet_model::frames::{FrameSpec, frame_node_with_device};
-        let (left, top) = if let Some(page) = self.page.as_deref().filter(|_| self.doc.is_bounded_page(&self.page)) {
-            match self.doc.bounded_frame_spot(page, width, height, None, None) {
-                Ok(at) => at,
-                Err(message) => {
-                    self.status = Some(message);
-                    return;
-                }
+    pub fn add_preset_frame(&mut self, db: &Db, preset: FramePreset, devices: bool) {
+        let device = if devices { preset.mockup() } else { None };
+        if self.canvas_text.is_some() || !self.pen.is_empty() {
+            if let Err(message) = self.check_preset(preset, device) {
+                self.status = Some(message);
+                return;
             }
+            self.commit_canvas_text(db);
+            if self.canvas_text.is_some() { return; }
+            self.finish_pen(db, false);
+            if !self.pen.is_empty() { return; }
+        }
+        if let Some(id) = self.insert_frame(db, preset.width, preset.height, preset.name, device) {
+            self.tool = Tool::Select;
+            self.select_media(id);
+        }
+    }
+
+    /// Validate both inserts before finishing a draft. The path can consume
+    /// the last slot on a page or the last two nodes even on an open canvas.
+    /// Real saves stay separate so Undo removes just the frame.
+    fn check_preset(&self, preset: FramePreset, device: Option<DeviceFrame>) -> Result<(), String> {
+        let preview = if self.pen.len() >= 2 {
+            let (_, path) = self.pen_transaction(false);
+            self.doc.apply(&path).map_err(|e| e.to_string())?.document
         } else {
-            match (device, sheet_render::content_bounds(&self.layout)) {
-                (Some(d), _) => self.doc.free_frame_spot_with_outset(self.page.as_deref(), d.outset),
-                (_, Some(b)) => ((b[0] + b[2] + 80.0).into(), b[1].into()),
-                (_, None) => (80.0, 80.0),
+            (*self.doc).clone()
+        };
+        let (_, frame) = self.frame_transaction(&preview, preset.width, preset.height, preset.name, device)?;
+        preview.apply_owned(&frame).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    fn insert_frame(&mut self, db: &Db, width: f64, height: f64, name: &str, device: Option<DeviceFrame>) -> Option<NodeId> {
+        // Recompute the position from the live layout after a successful draft save.
+        let (id, tx) = match self.frame_transaction(&self.doc, width, height, name, device) {
+            Ok(frame) => frame,
+            Err(message) => { self.status = Some(message); return None; }
+        };
+        self.transact(db, tx);
+        self.doc.nodes.contains_key(&id).then_some(id)
+    }
+
+    fn frame_transaction(&self, doc: &Document, width: f64, height: f64, name: &str, device: Option<DeviceFrame>) -> Result<(NodeId, Transaction), String> {
+        use sheet_model::frames::{FrameSpec, frame_node_with_device};
+        let [side, upper, lower] = device.map_or([0.; 3], |d| d.outsets(width, height));
+        let (left, top) = if let Some(page) = self.page.as_deref().filter(|_| doc.is_bounded_page(&self.page)) {
+            let (x, y) = doc.bounded_frame_spot(page, width + 2. * side, height + upper + lower, None, None)?;
+            (x + side, y + upper)
+        } else {
+            let gap = if device.is_some() { sheet_model::frames::FRAME_GAP } else { 80. };
+            match self.page_artwork() {
+                Some(([x, y, w, _], _)) => (f64::from(x + w) + gap + side, f64::from(y) + upper),
+                None => sheet_model::frames::FIRST_FRAME_ORIGIN,
             }
         };
-        let spec = FrameSpec { parent: self.page.clone(), order: self.doc.next_order(self.page.as_deref()), name, width, height, left, top };
+        let spec = FrameSpec { parent: self.page.clone(), order: doc.next_order(self.page.as_deref()), name, width, height, left, top };
         let node = frame_node_with_device(spec, device);
         let id = node.id().to_owned();
-        self.transact(db, Transaction::new("Add frame", vec![Operation::NodeInsert { node }]));
-        self.select(Some(id));
+        Ok((id, Transaction::new("Add frame", vec![Operation::NodeInsert { node }])))
     }
 
     /// Where a layer drawn at page point `p` goes: the topmost free-positioned frame on the
@@ -4753,6 +4846,18 @@ impl Editor {
     /// Inserts `d` free-positioned under whatever frame holds its top-left corner, selects it
     /// and returns its id.
     fn insert_drawn(&mut self, db: &Db, d: Drawn<'_>) -> Option<NodeId> {
+        let (id, tx) = self.drawn_transaction(d);
+        self.save_drawing(db, id, tx)
+    }
+
+    fn save_drawing(&mut self, db: &Db, id: NodeId, tx: Transaction) -> Option<NodeId> {
+        self.transact(db, tx);
+        if !self.doc.nodes.contains_key(&id) { return None; }
+        self.select(Some(id.clone()));
+        Some(id)
+    }
+
+    fn drawn_transaction(&self, d: Drawn<'_>) -> (NodeId, Transaction) {
         let Drawn { rect, size, name, namespace, tag, extra, attributes, children, label } = d;
         let (parent, origin) = self.draw_parent([rect[0], rect[1]]);
         let id = sheet_model::new_id("element");
@@ -4783,13 +4888,7 @@ impl Editor {
             }
             Operation::NodeInsert { node: c }
         }));
-        let before = self.doc.nodes.len();
-        self.transact(db, Transaction::new(label, ops));
-        if self.doc.nodes.len() == before {
-            return None;
-        }
-        self.select(Some(id.clone()));
-        Some(id)
+        (id, Transaction::new(label, ops))
     }
 
     /// The rectangle tool: a grey box over `rect` in page points; a click (a box under 2
@@ -4871,16 +4970,21 @@ impl Editor {
     /// Turns the pen path into an SVG layer (a stroke, filled when `closed`), or drops it when
     /// it has fewer than two points. The tool stays on the pen for the next path.
     pub fn finish_pen(&mut self, db: &Db, closed: bool) {
-        let points = std::mem::take(&mut self.pen);
-        self.pen_hover = None;
-        if points.len() < 2 {
-            return;
+        if self.pen.len() >= 2 {
+            let (id, tx) = self.pen_transaction(closed);
+            if self.save_drawing(db, id, tx).is_none() { return; }
         }
+        self.pen.clear();
+        self.pen_hover = None;
+    }
+
+    fn pen_transaction(&self, closed: bool) -> (NodeId, Transaction) {
+        let points = &self.pen;
         // The stroke is centred on the path: room for half of it on every side.
         const STROKE: f32 = 2.0;
-        let [x, y, w, h] = crate::props::pen_bounds(&points);
+        let [x, y, w, h] = crate::props::pen_bounds(points);
         let (x, y, w, h) = (x - STROKE, y - STROKE, w + 2.0 * STROKE, h + 2.0 * STROKE);
-        let d = crate::props::pen_d(&points, [x, y], closed);
+        let d = crate::props::pen_d(points, [x, y], closed);
         let attributes = BTreeMap::from([("viewBox".into(), format!("0 0 {} {}", w.round(), h.round())), ("fill".into(), "none".to_owned())]);
         let path = Node::Element(sheet_model::ElementNode {
             id: sheet_model::new_id("element"),
@@ -4906,7 +5010,7 @@ impl Editor {
             children: vec![path],
             ..Drawn::html([x, y, w, h], if closed { "Shape" } else { "Path" }, &extra, "Draw path")
         };
-        self.insert_drawn(db, drawn);
+        self.drawn_transaction(drawn)
     }
 
     /// The inspector target's box and its parent's, when it is free-positioned inside a parent
@@ -4933,6 +5037,7 @@ impl Editor {
     pub fn set_tool(&mut self, db: &Db, tool: Tool) {
         if self.tool == Tool::Pen && tool != Tool::Pen {
             self.finish_pen(db, false);
+            if !self.pen.is_empty() { return; }
         }
         self.tool = tool;
     }

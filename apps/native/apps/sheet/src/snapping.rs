@@ -1,9 +1,10 @@
 //! Smart guides: while a free-positioned layer moves, its edges and centre catch on those of
-//! its siblings and its parent, and a guide line shows what it caught on.
+//! its siblings and its parent; while it resizes, the dragged edges catch on their edges and
+//! centres. A guide line shows what it caught on.
 
 use sheet_model::Node;
 
-use crate::editor::{Editor, Gesture};
+use crate::editor::{Editor, Gesture, MIN_SIZE};
 
 /// How close, in screen points, an edge has to come to catch. Dividing by the zoom keeps the
 /// pull the same under the pointer: fine detail zoomed in, whole frames zoomed out.
@@ -60,8 +61,78 @@ impl Snapping {
         out
     }
 
+    /// The adjusted resize delta and the target line each dragged edge caught, if any.
+    pub fn apply_resize(&self, handle: [i8; 2], delta: [f32; 2], reach: f32) -> ([f32; 2], [Option<f32>; 2]) {
+        let start = self.rect;
+        // One screen point, in page points: the most a guide may miss by without showing it.
+        let slack = (reach / REACH).min(OFF);
+        let mut out = delta;
+        let mut caught = [None; 2];
+        for axis in [0, 1] {
+            let h = handle[axis];
+            if h == 0 { continue; }
+            let at_rest = if h > 0 { start[axis] + start[2 + axis] } else { start[axis] };
+            let moving = at_rest + delta[axis];
+            let mut best: Option<(f32, f32)> = None;
+            for &target in &self.targets {
+                for line in lines(target, axis) {
+                    let to_line = line - moving;
+                    if to_line.abs() > reach { continue; }
+                    let candidate = line - at_rest;
+                    let size = (start[2 + axis] + f32::from(h) * candidate).max(MIN_SIZE).round();
+                    let final_edge = if h > 0 { start[axis] + size } else { start[axis] + start[2 + axis] - size };
+                    if (final_edge - line).abs() > slack { continue; }
+                    if best.is_none_or(|(distance, _)| to_line.abs() < distance) {
+                        best = Some((to_line.abs(), line));
+                    }
+                }
+            }
+            if let Some((_, line)) = best {
+                out[axis] = line - at_rest;
+                caught[axis] = Some(line);
+            }
+        }
+        (out, caught)
+    }
+
+    /// CSS can constrain either dimension. Check the dragged edges and span the guides
+    /// using the actual border box from the live layout.
+    pub fn guide_resize(&mut self, handle: [i8; 2], caught: [Option<f32>; 2], rect: Option<Rect>, reach: f32) {
+        self.guides.clear();
+        let Some(rect) = rect else { return };
+        let slack = (reach / REACH).min(OFF);
+        for axis in [0, 1] {
+            let Some(line) = caught[axis] else { continue };
+            let edge = if handle[axis] > 0 { rect[axis] + rect[2 + axis] } else { rect[axis] };
+            if (edge - line).abs() <= slack {
+                resize_guides(rect, &self.targets, axis, edge, slack, &mut self.guides);
+            }
+        }
+    }
+
     pub fn release(&mut self) {
         self.guides.clear();
+    }
+}
+
+/// One guide for each target line the dragged edge of `rect` now shares, joining their boxes.
+fn resize_guides(rect: Rect, targets: &[Rect], axis: usize, at: f32, slack: f32, out: &mut Vec<Guide>) {
+    let cross = 1 - axis;
+    let first = out.len();
+    for &target in targets {
+        for line in lines(target, axis) {
+            if (line - at).abs() > slack {
+                continue;
+            }
+            let (from, to) = (
+                rect[cross].min(target[cross]),
+                (rect[cross] + rect[cross + 2]).max(target[cross] + target[cross + 2]),
+            );
+            match out[first..].iter_mut().find(|g| (g.at - line).abs() <= 0.01) {
+                Some(guide) => (guide.from, guide.to) = (guide.from.min(from), guide.to.max(to)),
+                None => out.push(Guide { vertical: axis == 0, at: line, from, to }),
+            }
+        }
     }
 }
 
@@ -132,12 +203,30 @@ impl Editor {
         guided
     }
 
-    /// ⌘ or Ctrl went down or came up while the pointer was still.
-    pub fn free_move(&mut self, free: bool) {
-        if let Gesture::Moving { snap, .. } = &self.gesture {
-            let travel = snap.travel;
-            self.steer_move(travel, free);
+    /// Reapply the modifiers at the last pointer move, if the drag is underway.
+    pub fn drag_modifiers(&mut self, mods: rune::Mods) {
+        let free = mods.cmd || mods.ctrl;
+        match &self.gesture {
+            Gesture::Moving { snap, .. } => { self.steer_move(snap.travel, free); }
+            Gesture::Resizing { last: Some(delta), .. } => { self.preview_resize_with(*delta, mods.shift, free); }
+            _ => {}
         }
+    }
+
+    /// Whether the active move or resize is showing snapping guides.
+    pub fn snap_guides_showing(&self) -> bool {
+        match &self.gesture {
+            Gesture::Moving { snap, .. } | Gesture::Resizing { snap, .. } => !snap.guides.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// What resizing `id`, whose box at the press is `rect`, can catch on: its siblings and,
+    /// inside a frame, the frame itself.
+    pub fn resize_snapping(&self, id: &str, rect: Rect) -> Snapping {
+        let mut snap = self.snapping(&[id]);
+        snap.rect = rect;
+        snap
     }
 
     /// What moving sibling layers `ids` by their shared bounds can catch on: their parent box and

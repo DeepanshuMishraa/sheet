@@ -109,9 +109,11 @@ impl Device {
     }
 }
 
-/// The screen height a phone mockup gives a frame `width` wide, at the iPhone's aspect.
-fn phone_height(width: f32) -> f32 {
-    let phone = sheet_model::frames::IPHONE_18_PRO;
+/// A named device keeps its own aspect ratio in Play. For unframed,
+/// scrolling phone layouts use the default phone's viewport as before.
+fn phone_height(doc: &Document, id: &str, width: f32) -> f32 {
+    let phone = doc.nodes.get(id).and_then(sheet_model::frames::DeviceFrame::of)
+        .map_or(sheet_model::frames::IPHONE_18_PRO, |d| d.preset);
     (width as f64 * phone.height / phone.width).round() as f32
 }
 
@@ -245,7 +247,7 @@ impl Prototype {
             && let Some(device) = sheet_model::frames::IPHONE_18_PRO.device()
             && let Some(Node::Element(root)) = live.nodes.get_mut(&self.current)
         {
-            let height = phone_height(width);
+            let height = phone_height(&ed.doc, &self.current, width);
             root.attributes
                 .entry(sheet_model::frames::DEVICE_ATTRIBUTE.into())
                 .or_insert_with(|| device.id.into());
@@ -313,7 +315,7 @@ impl Prototype {
 
     fn viewport(&self, ed: &Editor) -> (f32, f32) {
         if let Some(width) = self.phone_width(ed) {
-            return (width, phone_height(width));
+            return (width, phone_height(&ed.doc, &self.current, width));
         }
         (|| {
             let layout = &ed.layout;
@@ -823,17 +825,19 @@ impl Editor {
         if vw <= 0.0 || vh <= 0.0 {
             return;
         }
-        // Clear of the top bar (Exit and the device switcher) and, for a phone, of its bezel.
+        // Fit the whole casing, including asymmetric laptop bases and monitor stands.
         let (top, bottom, side) = (68.0, 28.0, 32.0);
-        let bezel = if self.doc.nodes.get(&play.current).and_then(sheet_model::frames::DeviceFrame::of).is_some()
-            || play.phone_width(self).is_some()
-        {
-            0.06 * w
+        let rect = [x, y, w, h];
+        let [x, y, w, h] = if let Some(device) = self.doc.nodes.get(&play.current).and_then(sheet_model::frames::DeviceFrame::of) {
+            device.bounds(rect)
+        } else if play.phone_width(self).is_some() {
+            let pad = 0.06 * w;
+            [x - pad, y - pad, w + 2. * pad, h + 2. * pad]
         } else {
-            0.0
+            rect
         };
         let (aw, ah) = (vw - side * 2.0, vh - top - bottom);
-        let zoom = ((aw / (w + bezel * 2.0).max(1.0)).min(ah / (h + bezel * 2.0).max(1.0))).clamp(crate::editor::MIN_ZOOM, 1.0);
+        let zoom = ((aw / w.max(1.0)).min(ah / h.max(1.0))).clamp(crate::editor::MIN_ZOOM, 1.0);
         if let Some(play) = &mut self.prototype {
             play.camera = None;
         }

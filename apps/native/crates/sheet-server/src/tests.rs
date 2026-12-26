@@ -1624,6 +1624,30 @@ fn handoff_http_serves_only_assets_referenced_by_its_design() {
 }
 
 #[test]
+fn frame_picker_server_placement_uses_the_rotated_monitor_stand() {
+    use sheet_model::frames::{FRAME_GAP, FrameSpec, find_preset, frame_node_with_device};
+    use sheet_model::{Document, Node, Operation, Transaction};
+    let monitor = find_preset("iMac 24″").expect("monitor");
+    let device = monitor.mockup().expect("hardware");
+    let mut node = frame_node_with_device(FrameSpec {
+        parent: None, order: 1., name: monitor.name, width: monitor.width, height: monitor.height, left: 100., top: 100.,
+    }, Some(device));
+    let Node::Element(frame) = &mut node else { panic!("frame element") };
+    frame.styles.insert("transform-origin".into(), "0 0".into());
+    frame.styles.insert("transform".into(), "rotate(-90deg)".into());
+    let doc = Document::empty("d", "Display", 0.)
+        .apply(&Transaction::new("Monitor", vec![Operation::NodeInsert { node }])).expect("insert").document;
+    let (styled, layout) = sheet_render::lay_out(&doc, &None, &Default::default());
+    let next = crate::presence::FramePlacement { width: 200., height: 100., left: None, top: Some(0.), outset: 0. };
+    let (x, _) = next.position(&doc, &None, &styled, &layout).expect("horizontal slot");
+    let [side, _, lower] = device.outsets(monitor.width, monitor.height);
+    assert!((x - (100. + monitor.height + lower + FRAME_GAP)).abs() < 0.01);
+    let below = crate::presence::FramePlacement { left: Some(100.), top: None, ..next };
+    let (_, y) = below.position(&doc, &None, &styled, &layout).expect("vertical slot");
+    assert!((y - (100. + side + FRAME_GAP)).abs() < 0.01);
+}
+
+#[test]
 fn web_exports_keep_the_selected_page_and_embed_assets_across_formats() {
     let dir = tempfile::tempdir().expect("data dir");
     let path = dir.path().join("sheet.db");
@@ -1653,6 +1677,10 @@ fn web_exports_keep_the_selected_page_and_embed_assets_across_formats() {
     let open = tool("createPage", json!({"designId": design,"open":true}));
     assert_eq!(open["bounded"], false);
     tool("createFrame", json!({"designId": design, "pageId":open["pageId"], "preset":"Desktop"}));
+    let phone = tool("createFrame", json!({"designId": design, "pageId":open["pageId"], "preset":"iPhone 18 Pro"}));
+    let doc = db.get(design).expect("read").document;
+    let phone = doc.element(phone["frameId"].as_str().expect("phone id")).expect("phone");
+    assert_eq!(phone.styles["container-type"], "inline-size");
     tool("renameDesign", json!({"designId":design, "name":"Offprint"}));
     let page_one = tool("exportDesign", json!({"designId": design,"format":"html"}));
     let text = page_one["data"].as_str().expect("HTML");
@@ -1851,8 +1879,8 @@ fn presence_spans_the_call_and_points_at_the_selection_and_page() {
     let doc = db.get(&design).expect("empty").document;
     let (frame, result) = pair("createFrame", json!({"designId":design,"width":440,"height":300}), Phase::Complete);
     let Target::Frame(placement) = frame.expect("frame target").target else { panic!("frame") };
-    let (_, layout) = sheet_render::lay_out(&doc, &None, &Default::default());
-    let (x, y) = placement.position(&doc, &None, &layout).expect("slot");
+    let (styled, layout) = sheet_render::lay_out(&doc, &None, &Default::default());
+    let (x, y) = placement.position(&doc, &None, &styled, &layout).expect("slot");
     let id = result["frameId"].as_str().expect("frame ID").to_owned();
     let layer = db.get(&design).expect("updated").document;
     let style = &layer.element(&id).expect("frame").styles;

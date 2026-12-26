@@ -3858,6 +3858,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sheet-penpot"
+version = "1.0.6"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sheet-model",
+ "zip",
+]
+
+[[package]]
 name = "sheet-render"
 version = "1.0.6"
 dependencies = [

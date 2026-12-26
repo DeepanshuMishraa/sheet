@@ -4,22 +4,26 @@ use sheet_model::frames::{DeviceFrame, FRAME_GAP};
 use sheet_render::paint::BoxTransform;
 
 impl Editor {
+    fn layer_device(&self, index: usize) -> Option<DeviceFrame> {
+        let id = self.styled.nodes[self.layout.boxes[index].styled].node_id()?;
+        self.doc.nodes.get(id).and_then(DeviceFrame::of)
+    }
+
     fn media_bounds(&self, index: usize) -> [f32; 4] {
         let b = &self.layout.boxes[index];
-        let node = &self.styled.nodes[b.styled];
-        let style = &node.style;
-        let [x, y, w, h] = b.rect;
-        let outset = node
-            .node_id()
-            .and_then(|id| self.doc.nodes.get(id))
-            .and_then(DeviceFrame::of)
-            .map_or(0., |d| (d.outset * d.scale(w.into(), h.into())) as f32);
-        let mut bounds = [x - outset, y - outset, w + 2. * outset, h + 2. * outset];
+        let style = &self.styled.nodes[b.styled].style;
+        let mut bounds = self.layer_device(index).map_or(b.rect, |d| d.bounds(b.rect));
         if style.overflow_x == Overflow::Visible && style.overflow_y == Overflow::Visible {
             for &child in &b.children {
                 bounds = union(bounds, self.media_bounds(child));
             }
         }
+        self.transformed_bounds(index, bounds)
+    }
+
+    fn transformed_bounds(&self, index: usize, bounds: [f32; 4]) -> [f32; 4] {
+        let b = &self.layout.boxes[index];
+        let style = &self.styled.nodes[b.styled].style;
         if b.anonymous || style.transforms().is_empty() {
             bounds
         } else {
@@ -29,6 +33,19 @@ impl Editor {
 
     pub(super) fn media_rect(&self, id: &str) -> Option<[f32; 4]> {
         self.layout.by_node.get(id).map(|&i| self.media_bounds(i))
+    }
+
+    /// Like content_bounds_in, fit just the page's immediate children. Include
+    /// their hardware and flag it so the toolbar can clear the bottom edge.
+    pub(super) fn page_artwork(&self) -> Option<([f32; 4], bool)> {
+        let index = self.page.as_ref().and_then(|id| self.layout.by_node.get(id)).copied().unwrap_or(0);
+        self.layout.boxes.get(index)?.children.iter().filter_map(|&i| {
+            let rect = self.layout.boxes[i].rect;
+            if rect[2] <= 0. || rect[3] <= 0. { return None; }
+            let device = self.layer_device(i);
+            let bounds = device.map_or(rect, |d| d.bounds(rect));
+            Some((self.transformed_bounds(i, bounds), device.is_some()))
+        }).reduce(|(a, first), (b, second)| (union(a, b), first || second))
     }
 
     pub(crate) fn media_spot(&self, width: f64, height: f64) -> Result<(PageId, f64, f64), String> {
