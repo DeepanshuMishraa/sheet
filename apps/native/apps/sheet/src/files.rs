@@ -2,10 +2,10 @@
 //! browser has uploads and downloads, whose contents arrive later.
 
 use rune::{El, FileDialogError, FileDialogOptions, FileHandle, Tx};
+use sheet_server::export::Rendered;
 
 use crate::App;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::editor::Request;
+use crate::export::Notes;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod place {
@@ -39,9 +39,13 @@ mod place {
         });
     }
 
-    pub fn save(_: &mut App, tx: &mut Tx, name: String, bytes: Vec<u8>, _: &'static str) {
+    pub fn save(s: &mut App, tx: &mut Tx, name: String, bytes: Vec<u8>, notes: Notes) {
+        let Some(design) = s.editor().map(|ed| ed.design.id.clone()) else { return };
         let options = FileDialogOptions { title: tr!("Export").into(), file_name: Some(name), ..Default::default() };
-        tx.save_file(options, move |s: &mut App, result, _| {
+        s.save_dialog_open = true;
+        tx.save_file(options, move |s: &mut App, result, tx| {
+            s.save_dialog_open = false;
+            tx.wake_after(std::time::Duration::ZERO);
             let message = match result {
                 Ok(Some(path)) => Some(match std::fs::write(&path, &bytes) {
                     Ok(()) => notice!("Exported {{0}}.", path.file_name().unwrap_or(path.as_os_str()).to_string_lossy()),
@@ -50,16 +54,21 @@ mod place {
                 Ok(None) => None,
                 Err(err) => Some(notice!("The save dialog could not open ({{0}}).", err)),
             };
-            if let Some(e) = s.editor_mut() {
-                e.set_notice(message);
+            if let Some(e) = s.editor_by_id_mut(&design) && let Some(message) = message {
+                e.export_notice(Some(message), notes);
             }
         });
     }
 
-    pub fn save_all(_: &mut App, tx: &mut Tx, made: Made) {
+    pub fn save_all(s: &mut App, tx: &mut Tx, made: Made) {
+        let Some(design) = s.editor().map(|ed| ed.design.id.clone()) else { return };
+        let notes = made.notes;
         let files = made.files;
         let options = FileDialogOptions { title: tr!("Export layer to folder").into(), ..Default::default() };
-        tx.open_folder(options, move |s: &mut App, result, _| {
+        s.save_dialog_open = true;
+        tx.open_folder(options, move |s: &mut App, result, tx| {
+            s.save_dialog_open = false;
+            tx.wake_after(std::time::Duration::ZERO);
             let message = match result {
                 Ok(Some(dir)) => {
                     let failed: Vec<String> = files.iter()
@@ -68,14 +77,14 @@ mod place {
                     Some(if failed.is_empty() {
                         notice!("Exported {{0}} to {{1}}.", files.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "), dir.display())
                     } else {
-                        notice!("Could not write {{0}} in {{1}}. Check the folder is writable; other files were saved.", failed.join(", "), dir.display())
+                        notice!("Could not write {{0}} in {{1}}. Check the folder is writable.", failed.join(", "), dir.display())
                     })
                 }
                 Ok(None) => None,
                 Err(err) => Some(notice!("The folder dialog could not open ({{0}}). Nothing was exported.", err)),
             };
-            if let Some(e) = s.editor_mut() {
-                e.set_notice(message);
+            if let Some(e) = s.editor_by_id_mut(&design) && let Some(message) = message {
+                e.export_notice(Some(message), notes);
             }
         });
     }
@@ -93,12 +102,6 @@ mod place {
             let _ = std::fs::remove_file(temporary);
         }
         result
-    }
-
-    pub fn export(s: &mut App, tx: &mut Tx, files: Vec<(String, Request)>, then: impl FnOnce(&mut App, Exported, &mut Tx) + Send + 'static) {
-        let (Some(ed), Ok(db)) = (s.editor(), &s.db) else { return };
-        let made = ed.export(db, files).map(|files| Made { files, images_missing: false });
-        then(s, made, tx);
     }
 }
 
@@ -163,43 +166,52 @@ mod place {
         });
     }
 
-    pub fn save(s: &mut App, _: &mut Tx, name: String, bytes: Vec<u8>, note: &'static str) {
-        download(s, vec![(name, bytes)], note);
+    pub fn save(s: &mut App, _: &mut Tx, name: String, bytes: Vec<u8>, notes: Notes) {
+        if let Some(ed) = s.editor_mut() { download(ed, vec![(name, bytes)], notes); }
     }
 
     pub fn save_all(s: &mut App, _: &mut Tx, made: Made) {
-        let note = made.note();
-        download(s, made.files, note);
+        if let Some(ed) = s.editor_mut() { download(ed, made.files, made.notes); }
     }
 
-    fn download(s: &mut App, files: Vec<(String, Vec<u8>)>, note: &str) {
+    pub fn download(ed: &mut crate::editor::Editor, files: Vec<(String, Vec<u8>)>, notes: Notes) {
         let failed = files.iter().filter(|(name, bytes)| sheet_web::download(name, bytes).is_err()).count();
         let names = files.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
-        s.show_error(if failed == 0 { format!("Downloaded {names}.{note}") } else { format!("The browser stopped the download of {names}. Allow downloads for this page and try again.") });
+        let message = if failed == 0 { notice!("Downloaded {{0}}.", names) } else {
+            notice!("The browser stopped the download of {{0}}. Allow downloads for this page and try again.", names)
+        };
+        ed.export_notice(Some(message), notes);
     }
-
-    pub use crate::web::export;
 }
 
 use place::on_drop;
-pub use place::{export, pick, pick_into, save, save_all};
+#[cfg(target_arch = "wasm32")]
+pub use place::download;
+pub use place::{pick, pick_into, save, save_all};
 
 /// The chosen files, `None` when the person changed their mind.
 pub type Picked = Result<Option<Vec<FileHandle>>, FileDialogError>;
-/// What an export made, or why it could not.
-pub type Exported = Result<Made, String>;
 
-/// Each file's name and contents.
+/// Files and warnings from a single export, including all of a layer's presets.
+#[derive(Default)]
 pub struct Made {
     pub files: Vec<(String, Vec<u8>)>,
-    /// A picture the files show could not be loaded.
-    pub images_missing: bool,
+    pub notes: Notes,
 }
 
 impl Made {
-    /// What to add once the files are saved.
-    pub fn note(&self) -> &'static str {
-        if self.images_missing { " Some pictures could not be loaded, so they are missing from it." } else { "" }
+    pub fn push(&mut self, name: String, file: Rendered) {
+        let bytes = match file {
+            Rendered::Bytes(bytes) => bytes,
+            Rendered::Svg(file) => {
+                self.notes.svg = true;
+                self.notes.lines.extend(file.notes);
+                self.notes.lines.sort();
+                self.notes.lines.dedup();
+                file.svg.into_bytes()
+            }
+        };
+        self.files.push((name, bytes));
     }
 }
 

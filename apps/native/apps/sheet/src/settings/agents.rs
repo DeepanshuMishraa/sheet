@@ -175,7 +175,9 @@ pub(super) fn starter(t: &Theme, ed: &Editor) -> El {
         .disabled(frame.is_none()).on_press(move |s: &mut App, tx: &mut Tx| {
             let Some(ed) = s.editor() else { return };
             let Some(id) = board(ed).filter(|current| Some(current) == frame.as_ref()) else { return };
-            tx.copy_then(starter_task(ed, &id), |s: &mut App, result, _| {
+            let task = starter_task(ed, &id);
+            s.cancel_pending_copy();
+            tx.copy_then(task, |s: &mut App, result, _| {
                 if let Some(settings) = s.settings.as_mut().filter(|s| s.section == Section::Agents) {
                     settings.skill_changes.clear();
                     settings.messages = vec![match result {

@@ -72,27 +72,70 @@ pub struct Request {
     pub scale: f32,
     #[serde(default)]
     pub embed_fonts: bool,
+    /// Present for editors that understand SVG selection, outlines and render notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub svg: Option<SvgSettings>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SvgSettings {
+    pub additional_roots: Vec<String>,
+    pub outline_text: bool,
+}
+
+/// A browser needs the notes from the desktop's draw, not from a second local draw.
+#[derive(Serialize, Deserialize)]
+pub struct SvgFile {
+    pub svg: String,
+    pub notes: Vec<String>,
+}
+
+pub enum Rendered {
+    Bytes(Vec<u8>),
+    Svg(SvgFile),
 }
 
 impl Request {
-    pub fn run(&self, db: &Db, doc: &Arc<Document>, images: &Images) -> Result<Vec<u8>, String> {
-        let root = self.root.as_deref();
-        let capture = |format| CaptureOptions { root, width: WIDTH, pixel_ratio: self.scale, format, images };
-        let drawn = |format| sheet_render::capture(doc.clone(), &capture(format)).map(|c| c.bytes).map_err(|e| e.to_string());
-        match self.format {
-            Format::Png => drawn(ImageFormat::Png),
-            Format::Jpg => drawn(ImageFormat::Jpeg),
-            Format::Webp => drawn(ImageFormat::Webp),
-            Format::Svg => sheet_render::vector::svg(doc.clone(), &capture(ImageFormat::Png)).map(|v| v.svg.into_bytes()).map_err(|e| e.to_string()),
-            Format::Pdf => sheet_render::vector::pdf(doc.clone(), &capture(ImageFormat::Jpeg)).map_err(|e| e.to_string()),
+    pub fn run(&self, db: &Db, doc: &Arc<Document>, images: &Images) -> Result<Rendered, String> {
+        let bytes = match self.format {
             Format::Html | Format::EffectUi => {
                 let html = self.format == Format::Html;
                 let target = if html { web_export::Target::Html } else { web_export::Target::EffectUi };
                 let options = web_export::Options { embed_fonts: html && self.embed_fonts, full_css: false };
                 let cache = cfg!(target_arch = "wasm32").then_some(images);
-                web_export::export_with_images(db, doc, root, sheet_model::code::Styling::Inline, target, options, cache).map(|e| e.code.into_bytes())
+                web_export::export_with_images(db, doc, self.root.as_deref(), sheet_model::code::Styling::Inline, target, options, cache)?.code.into_bytes()
             }
-            Format::Json => serde_json::to_vec_pretty(&**doc).map_err(|e| e.to_string()),
-        }
+            Format::Json => serde_json::to_vec_pretty(&**doc).map_err(|e| e.to_string())?,
+            _ => return self.image(doc, images),
+        };
+        Ok(Rendered::Bytes(bytes))
+    }
+
+    /// Image requests can run on a worker without taking the editor's database along.
+    pub fn image(&self, doc: &Arc<Document>, images: &Images) -> Result<Rendered, String> {
+        let root = self.root.as_deref();
+        let format = match self.format {
+            Format::Png | Format::Svg => ImageFormat::Png,
+            Format::Jpg | Format::Pdf => ImageFormat::Jpeg,
+            Format::Webp => ImageFormat::Webp,
+            Format::Html | Format::EffectUi | Format::Json => return Err("Choose an image format.".into()),
+        };
+        let capture = CaptureOptions { root, width: WIDTH, pixel_ratio: self.scale, format, images };
+        let bytes = match self.format {
+            Format::Svg => {
+                let roots: Vec<_> = root.into_iter().chain(self.svg.iter().flat_map(|s| s.additional_roots.iter().map(String::as_str))).collect();
+                let options = sheet_render::vector::SvgOptions {
+                    roots: &roots,
+                    include_stage_background: self.svg.is_none() || root.is_none_or(|id| doc.is_page_node(id)),
+                    outline_text: self.svg.as_ref().is_some_and(|s| s.outline_text),
+                };
+                let out = sheet_render::vector::svg_with(doc.clone(), &capture, &options).map_err(|e| e.to_string())?;
+                return Ok(Rendered::Svg(SvgFile { svg: out.svg, notes: out.notes }));
+            }
+            Format::Pdf => sheet_render::vector::pdf(doc.clone(), &capture),
+            _ => sheet_render::capture(doc.clone(), &capture).map(|c| c.bytes),
+        };
+        bytes.map(Rendered::Bytes).map_err(|e| e.to_string())
     }
 }

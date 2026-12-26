@@ -748,7 +748,7 @@ fn component_menu(id: &str, at: crate::menu::Anchor) -> Menu {
             let Some(e) = s.editor_mut() else { return };
             match e.doc.component_jsx(&id, sheet_model::code::Lang::Tsx) {
                 Ok(code) => {
-                    tx.copy_rich(rune::ClipboardContent::new(code));
+                    e.copy_now(tx, rune::ClipboardContent::new(code));
                     e.status = Some("Copied the component definition as TSX.".into());
                 }
                 Err(reason) => e.status = Some(reason),
@@ -758,7 +758,7 @@ fn component_menu(id: &str, at: crate::menu::Anchor) -> Menu {
             let Some(e) = s.editor_mut() else { return };
             match e.doc.component_effect_ui(&id) {
                 Ok(code) => {
-                    tx.copy_rich(rune::ClipboardContent::new(code));
+                    e.copy_now(tx, rune::ClipboardContent::new(code));
                     e.status = Some("Copied the component definition as Effect UI.".into());
                 }
                 Err(reason) => e.status = Some(reason),
@@ -768,7 +768,7 @@ fn component_menu(id: &str, at: crate::menu::Anchor) -> Menu {
             let Some(e) = s.editor_mut() else { return };
             match e.component_code(&id) {
                 Some(html) => {
-                    tx.copy_rich(rune::ClipboardContent::new(html));
+                    e.copy_now(tx, rune::ClipboardContent::new(html));
                     e.status = Some("Copied the component's HTML.".into());
                 }
                 None => e.status = Some("This component has no template to copy.".into()),
@@ -1002,6 +1002,7 @@ fn layer_menu(ed: &Editor, keys: &Bindings, at: rune::PointerPress) -> Menu {
     let item = |cmd: Command, title: &str| Item::new(cmd.id(), title).keys(keys, cmd);
     Menu::new(at, |s: &mut App, id, tx| s.layer_action(id, tx))
         .item(item(Command::Copy, tr!("Copy")).icon(&solid::COPY).enabled(any))
+        .item(item(Command::CopySvg, tr!("Copy as SVG")).icon(&solid::CODE_XML))
         .item(item(Command::Paste, tr!("Paste")).icon(&solid::PASTE))
         .item(item(Command::PasteLocal, tr!("Paste HTML with local CSS")).icon(&solid::CODE_XML))
         .item(item(Command::Duplicate, tr!("Duplicate")).icon(&solid::COPY_PLUS).enabled(movable))
@@ -2279,10 +2280,17 @@ fn canvas(t: &Theme, ed: &Editor, scale: f32, zoom_held: bool, zoom_out: bool, r
                 s.open_layer_picker(p);
                 return;
             }
-            if let Some(ed) = s.editor_mut() {
-                let hit = ed.hit(ed.to_page([p.x - ed.viewport[0], p.y - ed.viewport[1]])).map(|h| ed.pick(&h));
-                if hit.is_some() {
-                    ed.select(hit);
+            if let Some(ed) = s.editor_mut()
+                && let Some(raw) = ed.hit(ed.to_page([p.x - ed.viewport[0], p.y - ed.viewport[1]]))
+            {
+                let in_multi = !ed.additional_selection.is_empty()
+                    && std::iter::successors(Some(raw.as_str()), |id| ed.doc.nodes.get(*id).and_then(|n| n.parent_id()))
+                        .any(|id| ed.is_selected(id));
+                if !in_multi {
+                    let hit = ed.pick(&raw);
+                    if !ed.is_selected(&hit) {
+                        ed.select(Some(hit));
+                    }
                 }
             }
             s.open_layer_menu(p);

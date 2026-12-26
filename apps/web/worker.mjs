@@ -592,6 +592,7 @@ export class Relay extends DurableObject {
     headers.set('Content-Type', mime)
     if (msg.missing) headers.set('X-Sheet-Images', 'missing')
     if (msg.stale) headers.set('X-Sheet-Stale', '1')
+    if (msg.svg) headers.set('X-Sheet-Svg', '1')
     const revision = Number.isSafeInteger(msg.revision) ? String(msg.revision) : null
     if (revision) headers.set('X-Sheet-Revision', revision)
     const version = typeof msg.version === 'string' && msg.version.length <= 100 ? msg.version : null

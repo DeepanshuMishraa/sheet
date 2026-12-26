@@ -883,16 +883,23 @@ pub fn intrinsic_size(bytes: &[u8]) -> Result<(f32, f32), ImageError> {
     }
 }
 
+/// Rune's SVG decoder has its own font set. Give both imported artwork and
+/// export previews the fonts Sheet resolves for the text in the file.
+pub fn svg_pixels(bytes: &[u8], side: u32) -> Result<Pixels, ImageError> {
+    let fonts = crate::fonts::for_svg(&String::from_utf8_lossy(bytes));
+    let options = fonts.into_iter().fold(rune::SvgRasterOptions::new(side), rune::SvgRasterOptions::font_bytes);
+    let (w, h, rgba) = rune::svg_rgba_with_options(bytes, &options)?;
+    Ok(Pixels::from_rgba(w, h, rgba))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 /// Draws an SVG picture with its own size. Its shapes stay sharp when zoomed in, up to four
 /// times that size, without holding a full-size bitmap for a small drawing.
 fn drawn_svg(bytes: &[u8], side: u32) -> Result<(Pixels, (f32, f32)), ImageError> {
-    let fonts = crate::fonts::for_svg(&String::from_utf8_lossy(bytes));
-    let draw = |side| rune::svg_rgba_with_options(bytes, &fonts.iter().cloned().fold(rune::SvgRasterOptions::new(side), rune::SvgRasterOptions::font_bytes));
     // One px is enough to read the size, before anything larger is drawn.
     let (w, h) = intrinsic_size(bytes)?;
-    let (pw, ph, rgba) = draw(((w.max(h) * 4.0).ceil() as u32).clamp(512, 2048).min(side))?;
-    Ok((Pixels::from_rgba(pw, ph, rgba), (w, h)))
+    let pixels = svg_pixels(bytes, ((w.max(h) * 4.0).ceil() as u32).clamp(512, 2048).min(side))?;
+    Ok((pixels, (w, h)))
 }
 
 #[cfg(not(target_arch = "wasm32"))]

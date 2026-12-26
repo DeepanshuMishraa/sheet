@@ -145,7 +145,6 @@ pub(crate) fn face(text: &str, s: &sheet_css::ComputedStyle) -> Option<(String, 
 
 /// The fonts an SVG file's text may be drawn with. The first also stands in for the families
 /// Sheet doesn't have.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn for_svg(svg: &str) -> Vec<Vec<u8>> {
     const MOST: usize = 32;
     const MOST_BYTES: usize = 48 << 20;

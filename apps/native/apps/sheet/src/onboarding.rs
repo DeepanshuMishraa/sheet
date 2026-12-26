@@ -511,6 +511,7 @@ fn agents(s: &App, o: &Onboarding, t: &Theme, compact: bool) -> El {
                 .child(label(endpoint.clone(), ty::MONO_SM, t.muted_fg))
                 .child(icon("copy", 13., t.muted_fg))
                 .on_press(move |s: &mut App, tx: &mut Tx| {
+                    s.cancel_pending_copy();
                     tx.copy_rich(rune::ClipboardContent::new(endpoint.clone()));
                     if let Some(o) = &mut s.onboarding {
                         o.message = Some("MCP address copied.".into());

@@ -36,7 +36,12 @@ impl Rig {
     pub fn get(&self, route: &str, image: &str) -> u16 { request(&self.web, "GET", route, &self.token, 0, image, b"").0 }
 
     pub fn post(&self, route: &str, body: &[u8]) -> (u16, String) {
-        admitted(|| request(&self.web, "POST", route, &self.token, 7, "", body))
+        let (status, _, text) = self.post_headers(route, body);
+        (status, text)
+    }
+
+    pub fn post_headers(&self, route: &str, body: &[u8]) -> (u16, String, String) {
+        admitted_headers(|| request_headers(&self.web, HOST, "POST", route, &self.token, 7, "", body))
     }
 
     pub fn join(&self, guest: usize) -> BufReader<TcpStream> { join(&self.web, &self.token, &self.id, guest) }
@@ -85,6 +90,17 @@ fn admitted(send: impl Fn() -> (u16, BufReader<TcpStream>)) -> (u16, String) {
     panic!("the desktop stayed busy");
 }
 
+fn admitted_headers(send: impl Fn() -> (u16, String, BufReader<TcpStream>)) -> (u16, String, String) {
+    for _ in 0..200 {
+        let (status, headers, mut reader) = send();
+        let mut text = String::new();
+        reader.read_to_string(&mut text).expect("text");
+        if status != 503 { return (status, headers, text); }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("the desktop stayed busy");
+}
+
 fn redeem(web: &Web, code: &str, name: &str) -> (u16, String) {
     let body = serde_json::json!({ "code": code, "name": name }).to_string();
     admitted(|| request(web, "POST", "/pair", "", 0, "", body.as_bytes()))
@@ -103,6 +119,12 @@ fn request(web: &Web, method: &str, route: &str, token: &str, guest: usize, imag
 
 #[allow(clippy::too_many_arguments)]
 fn request_to(web: &Web, host: &str, method: &str, route: &str, token: &str, guest: usize, image: &str, body: &[u8]) -> (u16, BufReader<TcpStream>) {
+    let (status, _, reader) = request_headers(web, host, method, route, token, guest, image, body);
+    (status, reader)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request_headers(web: &Web, host: &str, method: &str, route: &str, token: &str, guest: usize, image: &str, body: &[u8]) -> (u16, String, BufReader<TcpStream>) {
     let addr = web.server.server_addr().to_ip().expect("loopback");
     assert!(addr.ip().is_loopback());
     let mut stream = TcpStream::connect(addr).expect("connect");
@@ -115,7 +137,7 @@ fn request_to(web: &Web, host: &str, method: &str, route: &str, token: &str, gue
         assert!(reader.read_line(&mut headers).expect("header") > 0);
     }
     if route.starts_with("/design/") { assert!(headers.contains("no-store")); }
-    (headers.split_whitespace().nth(1).expect("status").parse().expect("number"), reader)
+    (headers.split_whitespace().nth(1).expect("status").parse().expect("number"), headers, reader)
 }
 
 fn join(web: &Web, token: &str, design: &str, guest: usize) -> BufReader<TcpStream> {
@@ -1155,4 +1177,41 @@ fn history_follows_git_without_a_design_save() {
     assert!(!serde_json::to_string(&git_state).expect("json").contains("example.test"));
     git(&["switch", "-qc", "studio/review"]);
     until(&mut stream, |u| u.git.as_ref().is_some_and(|g| g.branch.as_deref() == Some("studio/review")));
+}
+
+#[test]
+fn svg_exports_return_the_selected_art_and_its_notes_without_changing_legacy_downloads() {
+    let rig = Rig::new();
+    rig.insert("<div style='position:absolute;left:10px;top:10px;width:80px;height:40px;background:red;backdrop-filter:blur(4px)'>Hi</div>\
+                <div style='position:absolute;left:110px;top:10px;width:20px;height:40px;background:blue'></div>\
+                <div style='position:absolute;left:210px;top:10px;width:20px;height:40px;background:green'></div>");
+    let (_, doc) = rig.db.live_document(&rig.id).expect("document");
+    let mut request = serde_json::json!({"format":"svg", "scale":2, "root":doc.roots[0]});
+    let export = |request: &serde_json::Value| {
+        let (status, body) = rig.post(&rig.at("export"), request.to_string().as_bytes());
+        assert_eq!(status, 200, "{body}");
+        body
+    };
+    let legacy = export(&request);
+    assert!(legacy.contains("<svg") && legacy.contains("<text"), "{legacy}");
+    request["svg"] = serde_json::json!({"additionalRoots":[doc.roots[1]], "outlineText":true});
+    let file: serde_json::Value = serde_json::from_str(&export(&request)).expect("SVG and notes");
+    let svg = file["svg"].as_str().expect("markup");
+    assert!(svg.contains("viewBox=\"0 0 120 40\"") && !svg.contains("<text") && svg.contains("<path"), "{svg}");
+    assert!(file["notes"].as_array().expect("notes").iter().any(|note| note.as_str().is_some_and(|s| s.contains("Backdrop blur"))));
+    request["root"] = serde_json::Value::Null;
+    assert_eq!(rig.post(&rig.at("export"), request.to_string().as_bytes()).0, 400);
+    request["root"] = serde_json::json!(doc.roots[0]);
+    request["format"] = serde_json::json!("png");
+    assert_eq!(rig.post(&rig.at("export"), request.to_string().as_bytes()).0, 400);
+
+    // SVG 409 refusals include X-Sheet-Svg only when SVG options were requested.
+    let tagged_body = serde_json::json!({"format":"svg", "scale":1, "root":"no_such_node", "svg":{"additionalRoots":[],"outlineText":false}}).to_string();
+    let (status, headers, _) = rig.post_headers(&rig.at("export"), tagged_body.as_bytes());
+    assert_eq!(status, 409, "{headers}");
+    assert!(headers.to_ascii_lowercase().contains("x-sheet-svg: 1"), "{headers}");
+    let legacy_body = serde_json::json!({"format":"svg", "scale":1, "root":"no_such_node"}).to_string();
+    let (status, headers, _) = rig.post_headers(&rig.at("export"), legacy_body.as_bytes());
+    assert_eq!(status, 409, "{headers}");
+    assert!(!headers.to_ascii_lowercase().contains("x-sheet-svg:"), "{headers}");
 }

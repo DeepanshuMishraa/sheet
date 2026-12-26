@@ -15,12 +15,13 @@ use sheet_db::remote::{Library, Outgoing};
 use sheet_db::repository::history::{Changes, Commit, History};
 use sheet_model::Document;
 use sheet_model::guest::{Git, Update};
+use sheet_server::export::Rendered;
 use sheet_web::{Access, Trouble, access, decode, get, keep, listen, pause, picture, post, shader, window};
 use wasm_bindgen::{JsCast, JsValue, prelude::Closure};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::editor::{Editor, Request};
-use crate::files::{Exported, Made};
+use crate::files::Made;
 use crate::home::Preview;
 use crate::remote::{Answer, Kept, Line, Remote};
 use crate::{App, Screen, Startup};
@@ -996,7 +997,7 @@ async fn drawn(handle: &Handle, access: &Access, design: &str, files: &[(String,
     if !saved(handle, design).await { return Ok(None); }
     let lost = || "Sheet on your computer stopped answering. Try again".to_owned();
     let url = format!("/design/{design}/export");
-    let mut made = Made { files: Vec::with_capacity(files.len()), images_missing: false };
+    let mut made = Made::default();
     for (name, file) in files {
         let body = serde_json::to_vec(file).map_err(|e| e.to_string())?;
         let mut tries = 0;
@@ -1009,10 +1010,21 @@ async fn drawn(handle: &Handle, access: &Access, design: &str, files: &[(String,
         };
         match response.status() {
             200 => {
-                made.images_missing |= response.headers().has("X-Sheet-Images").unwrap_or(false);
-                made.files.push((name.clone(), bytes));
+                let rendered = if file.svg.is_some() {
+                    // A desktop predating SVG options sends only the old single-root file.
+                    // Draw locally rather than saving a different selection or losing notes.
+                    if bytes.starts_with(b"<") { return Ok(None); }
+                    Rendered::Svg(serde_json::from_slice(&bytes).map_err(|e| e.to_string())?)
+                } else {
+                    Rendered::Bytes(bytes)
+                };
+                made.notes.images_missing |= response.headers().has("X-Sheet-Images").unwrap_or(false);
+                made.push(name.clone(), rendered);
             }
-            409 => return Err(String::from_utf8_lossy(&bytes).trim_end_matches('.').to_owned()),
+            // A desktop predating SVG options ignores additional_roots and can refuse a valid multi-selection.
+            409 if file.svg.is_some() && !response.headers().has("X-Sheet-Svg").unwrap_or(false) => return Ok(None),
+            409 => return Err(String::from_utf8_lossy(&bytes).into_owned()),
+            413 if file.svg.is_some() => return Ok(None),
             502..=504 => return Ok(None),
             _ => return Err(lost()),
         }
@@ -1021,24 +1033,26 @@ async fn drawn(handle: &Handle, access: &Access, design: &str, files: &[(String,
 }
 
 /// Prefer the desktop GPU when it has this version, otherwise draw the browser's copy locally.
-pub fn export(s: &mut App, _: &mut Tx, files: Vec<(String, Request)>, then: impl FnOnce(&mut App, Exported, &mut Tx) + Send + 'static) {
+pub fn export(s: &App, files: Vec<(String, Request)>, then: impl FnOnce(Result<Made, String>) + Send + 'static) {
     let (Some(page), Some(ed)) = (&s.page, s.editor()) else { return };
     let (design, doc, images) = (ed.design.id.clone(), ed.doc.clone(), ed.images.clone());
     let (handle, access) = (page.handle.clone(), page.access.clone());
-    s.show_error("Exporting…".into());
     spawn_local(async move {
         let result = drawn(&handle, &access, &design, &files).await;
-        handle.change(move |s, tx| {
+        handle.change(move |s, _| {
             let made = result.and_then(|made| {
                 if let Some(made) = made { return Ok(made); }
                 let db = s.db.as_ref().map_err(|e| e.to_string())?;
-                let ((files, pending), missing) = sheet_render::Images::failing(|| sheet_render::Images::awaiting(|| {
-                    files.into_iter().map(|(name, file)| file.run(db, &doc, &images).map(|bytes| (name, bytes))).collect::<Result<Vec<_>, _>>()
+                let mut made = Made::default();
+                let ((result, pending), missing) = sheet_render::Images::failing(|| sheet_render::Images::awaiting(|| {
+                    files.into_iter().try_for_each(|(name, file)| file.run(db, &doc, &images).map(|file| made.push(name, file)))
                 }));
-                Ok(Made { files: files?, images_missing: pending || missing })
+                result?;
+                made.notes.images_pending = pending;
+                made.notes.images_missing = missing;
+                Ok(made)
             });
-            if let Some(ed) = s.editor_mut() { ed.status = None; }
-            then(s, made, tx);
+            then(made);
         });
     });
 }

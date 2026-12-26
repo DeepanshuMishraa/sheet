@@ -317,6 +317,9 @@ impl Writer<'_> {
     pub(super) fn img(&mut self, src: &str, s: &ComputedStyle, rect: [f32; 4], padding: [f32; 4], radii: &Radii) -> Vec<Element> {
         let frame = area_box(BoxArea::Content, rect, s, padding);
         if frame[2] <= 0.0 || frame[3] <= 0.0 {
+            if matches!(s.width, sheet_css::Length::Auto) || matches!(s.height, sheet_css::Length::Auto) {
+                let _ = self.images.get(src);
+            }
             return Vec::new();
         }
         let inner = inner_radii(*radii, content_insets(s, padding));

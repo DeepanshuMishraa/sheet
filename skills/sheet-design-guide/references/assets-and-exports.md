@@ -89,8 +89,20 @@ what you actually tested. Exports are one-way, not a synchronized editing path.
 Use the Design inspector's **Export** section for per-layer presets. Add one
 or more 1×, 2×, or 3× outputs in PNG, JPG, SVG, or PDF. The filename uses the
 layer name and preset suffix. Keep names distinct and suffixes free of path
-characters. The image in the Export tab is a **Canvas preview**. Inspect the
-actual SVG, PDF, or browser output for format-specific differences.
+characters.
+
+In the editor, right-click **Copy as SVG** to copy selected layers together
+at their combined bounds without the stage. With no layers selected,
+right-click blank canvas (or use a custom shortcut) to copy the page with its
+stage. **Export → SVG** saves, copies or previews the area chosen in the panel. **Outline text** converts text to paths where possible
+for SVG files, presets and copies in this tab. Leave it off for editable text.
+These controls do not change MCP requests.
+
+Check **Last SVG export** and the status message for what was flattened or
+omitted in that render. Smooth conic gradients become images. Shaders need
+a desktop GPU for a still frame and are omitted on browser local fallback.
+Backdrop blur is omitted. **SVG preview** renders the generated SVG. Other
+image formats use **Canvas preview**. Inspect the delivered file too.
 
 Phone screenshots from `getWebScreenshot` and `writeHtml` previews show the
 status bar and camera inside the screen so you can check spacing and contrast.

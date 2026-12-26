@@ -71,7 +71,8 @@ pub fn show(app: &mut App, path: PathBuf) {
 }
 
 #[cfg(target_os = "macos")]
-pub fn copy_path(tx: &mut Tx, path: &std::path::Path) {
+pub fn copy_path(app: &mut App, tx: &mut Tx, path: &std::path::Path) {
+    app.cancel_pending_copy();
     tx.copy_then(path.display().to_string(), |app: &mut App, result, _| {
         app.show_error(if result.is_ok() { "Copied folder path." } else { "Could not copy the folder path. Check clipboard access." }.into());
     });
