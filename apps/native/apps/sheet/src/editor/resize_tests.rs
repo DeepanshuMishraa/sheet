@@ -120,3 +120,72 @@ fn an_open_page_previews_only_the_resized_frame_and_preserves_the_saved_layout()
         assert_eq!(selected(ed), original);
     });
 }
+
+#[test]
+fn resize_edges_snap_to_a_sibling_and_can_be_let_go() {
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| {
+        ed.add_rect(db, [60., 40., 100., 80.]);
+        ed.add_rect(db, [300., 260., 120., 60.]);
+        let original = selected(ed);
+        ed.begin_resize([-1, 0]);
+        // Raw left is 164, four points from the first rectangle's right edge at 160.
+        assert!(ed.preview_resize([-136., 0.], false));
+        assert_eq!(selected(ed), [160., 260., 260., 60.]);
+        assert!(ed.snap_guides_showing());
+        let guides = match &ed.gesture {
+            Gesture::Resizing { snap, .. } => snap.guides.clone(),
+            _ => panic!("resizing"),
+        };
+        assert_eq!(guides, [crate::snapping::Guide { vertical: true, at: 160., from: 40., to: 320. }]);
+        // Cmd/Ctrl lets the edge go without another pointer move.
+        assert!(ed.preview_resize_with([-136., 0.], false, true));
+        assert_eq!(selected(ed), [164., 260., 256., 60.]);
+        assert!(!ed.snap_guides_showing());
+        // Shift changes nothing on a side handle, so the edge catches again.
+        ed.preview_resize([-136., 0.], false);
+        ed.preview_resize([-136., 0.], true);
+        assert_eq!(selected(ed), [160., 260., 260., 60.]);
+        assert!(ed.snap_guides_showing());
+        ed.end_resize(db, true);
+        assert_eq!(selected(ed), original);
+
+        // Shift on a corner keeps the aspect ratio and does not snap either axis.
+        ed.begin_resize([-1, -1]);
+        assert!(ed.preview_resize([-136., -216.], true));
+        assert!(!ed.snap_guides_showing());
+        ed.end_resize(db, true);
+        assert_eq!(selected(ed), original);
+
+        // Releasing while snapped saves the caught box.
+        ed.begin_resize([-1, 0]);
+        assert!(ed.preview_resize([-136., 0.], false));
+        ed.end_resize(db, false);
+        assert_eq!(selected(ed), [160., 260., 260., 60.]);
+    });
+}
+
+#[test]
+fn a_child_resize_snaps_to_its_parent_frame_edge() {
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| {
+        ed.add_frame(db, 300., 200., "Board");
+        let frame = ed.selected.clone().expect("frame");
+        let [fx, fy, ..] = selected(ed);
+        ed.add_rect(db, [fx + 40., fy + 40., 100., 80.]);
+        let child = ed.selected.clone().expect("child");
+        assert_eq!(ed.doc.nodes.get(&child).and_then(sheet_model::Node::parent_id), Some(frame.as_str()));
+        ed.begin_resize([1, 0]);
+        // Raw right edge is 4 points short of the frame's right edge.
+        assert!(ed.preview_resize([156., 0.], false));
+        assert_eq!(selected(ed), [fx + 40., fy + 40., 260., 80.]);
+        let guides = match &ed.gesture {
+            Gesture::Resizing { snap, .. } => snap.guides.clone(),
+            _ => panic!("resizing"),
+        };
+        assert_eq!(guides, [crate::snapping::Guide { vertical: true, at: fx + 300., from: fy, to: fy + 200. }]);
+        ed.end_resize(db, true);
+    });
+}

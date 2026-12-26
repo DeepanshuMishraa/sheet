@@ -1720,10 +1720,14 @@ fn overlay(t: &Theme, ed: &Editor, scale: f32) -> El {
                 .child(label(name.clone(), ty::SM, Color::WHITE).truncate().max_w(180.0)));
         }
     }
-    // What a dragged layer has caught on.
-    if let Gesture::Moving { snap, .. } = &ed.gesture {
+    // What a dragged layer or a resized edge has caught on.
+    let snapped = match &ed.gesture {
+        Gesture::Moving { snap, .. } | Gesture::Resizing { snap, .. } => Some(&snap.guides),
+        _ => None,
+    };
+    if let Some(guides) = snapped {
         let z = ed.zoom;
-        for (i, guide) in snap.guides.iter().enumerate() {
+        for (i, guide) in guides.iter().enumerate() {
             let (at, from, length) = (guide.at * z, guide.from * z, ((guide.to - guide.from) * z).max(1.0));
             let line = el().key(format!("snap-guide/{i}")).fill(Color::srgb(0xff3b7f));
             layer = layer.child(if guide.vertical {

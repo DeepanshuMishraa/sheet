@@ -56,3 +56,52 @@ fn zoomed_in_a_centre_that_cannot_be_drawn_is_not_claimed() {
     assert_eq!(snap.apply([99.8, 0.], reach), [100., 0.]);
     assert_eq!(snap.guides.len(), 1);
 }
+
+#[test]
+fn a_dragged_edge_snaps_to_a_target_edge_and_draws_one_guide() {
+    let mut snap = snapping([0., 0., 50., 50.], &[[100., 0., 60., 60.]]);
+    assert_eq!(snap.apply_resize([1, 0], [44., 0.], 6.), [50., 0.]);
+    assert_eq!(snap.guides, [Guide { vertical: true, at: 100., from: 0., to: 60. }]);
+}
+
+#[test]
+fn a_left_edge_snaps_to_a_right_edge_and_a_centre_line_catches_an_edge() {
+    let mut snap = snapping([200., 0., 50., 50.], &[[100., 0., 40., 40.]]);
+    assert_eq!(snap.apply_resize([-1, 0], [-57., 0.], 6.), [-60., 0.]);
+    assert_eq!(snap.guides, [Guide { vertical: true, at: 140., from: 0., to: 50. }]);
+
+    let mut snap = snapping([0., 0., 50., 20.], &[[110., 100., 100., 100.]]);
+    assert_eq!(snap.apply_resize([1, 0], [106., 0.], 6.), [110., 0.]);
+    assert_eq!(snap.guides, [Guide { vertical: true, at: 160., from: 0., to: 200. }]);
+}
+
+#[test]
+fn a_corner_snaps_both_edges_and_catches_on_both_axes() {
+    let mut snap = snapping([0., 0., 50., 50.], &[[100., 120., 60., 60.]]);
+    assert_eq!(snap.apply_resize([1, 1], [48., 68.], 6.), [50., 70.]);
+    assert_eq!(snap.guides, [
+        Guide { vertical: true, at: 100., from: 0., to: 180. },
+        Guide { vertical: false, at: 120., from: 0., to: 160. },
+    ]);
+}
+
+#[test]
+fn a_snap_that_would_shrink_below_minimum_size_or_miss_the_line_is_ignored() {
+    // Catching the target's right edge at 10 from a box starting at x=20 would need width -5.
+    let mut snap = snapping([20., 0., 5., 5.], &[[0., 0., 10., 10.]]);
+    assert_eq!(snap.apply_resize([1, 0], [-13., 0.], 6.), [-13., 0.]);
+    assert!(snap.guides.is_empty());
+
+    let mut snap = snapping([0., 0., 50., 50.], &[[100., 0., 60., 60.]]);
+    assert_eq!(snap.apply_resize([1, 0], [30., 0.], 6.), [30., 0.]);
+    assert!(snap.guides.is_empty());
+}
+
+#[test]
+fn zoomed_in_a_centre_that_cannot_be_drawn_does_not_catch_a_resize() {
+    let reach = super::REACH / 16.;
+    let mut snap = snapping([0., 0., 50., 20.], &[[100., 100., 101., 100.]]);
+    // The target centre is x=150.5; rounding the width can only land on 150 or 151.
+    assert_eq!(snap.apply_resize([1, 0], [100.6, 0.], reach), [100.6, 0.]);
+    assert!(snap.guides.is_empty());
+}
