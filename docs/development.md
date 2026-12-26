@@ -50,7 +50,9 @@ The MCP operation [`insertThree`](mcp-and-agents.md#build-a-threejs-scene) uses 
 
 If overlapping geometry exhausts the raster budget, the renderer retries the whole scene at a lower resolution. The still cache looks up the requested size and counts the pixels actually retained toward its 4 megapixel limit. The layer dimensions and exported TypeScript stay unchanged.
 
-A capture checks the crop, transforms, filters and ancestor clips before requesting a Three.js still. Each frame admits up to 16 visible layers and 8 million pixels of stills, including cache hits. Each request must fit before rendering. If the renderer reduces a still, the remaining pixels are available to later layers. Omitted layers appear in `skippedImages` with reason `three-capture-budget`.
+A capture checks the crop, transforms, filters and ancestor clips before requesting a Three.js still. A frame, including a multi-page atlas, admits up to 16 distinct visible layers and 8 million pixels of stills. Layers with identical scene data count separately. When blending repaints a layer, it reuses that layer's first result. Each new request must fit before rendering. If the renderer reduces a still, later layers can use the remaining pixels.
+
+Plain raster captures and page atlases set `approximate` when they omit a scene. MCP screenshots and image exports report budget omissions in `skippedImages` with reason `three-capture-budget`. A malformed scene from an older document gets `invalid-three-scene`. New inserts and attribute patches validate scene data before committing.
 
 From `apps/native`, run `cargo test -p sheet-render --lib three_frame_cost -- --ignored --nocapture` for the CPU rendering time of a lit 21,120-triangle knot at 1035 × 816. This excludes compositing, presentation and input latency.
 

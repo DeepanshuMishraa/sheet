@@ -3764,22 +3764,29 @@ fn three_hidden_layers_do_not_warm_the_still_cache() {
     }
 }
 
+/// Simulate a saved document from before scene validation on writes.
+fn legacy_three_doc(html: &str) -> (Arc<Document>, String) {
+    let doc = Document::empty("invalid", "Scene capture", 0.);
+    let html = html.replace(sheet_model::three::ATTRIBUTE, "data-legacy-three");
+    let plan = doc.import_html(&html, sheet_model::html::Target::Append { parent: None }).expect("markup");
+    let doc = doc.apply(&sheet_model::Transaction::new("Insert", plan.operations)).expect("insert").document;
+    let saved = doc.to_json().replace("data-legacy-three", sheet_model::three::ATTRIBUTE);
+    (Arc::new(Document::parse(&saved).expect("legacy document")), plan.roots[0].clone())
+}
+
 #[test]
 fn three_capture_reports_only_rejected_layers_visible_in_the_current_crop() {
     use crate::capture::{PreviewOptions, SkippedImage, preview};
-    let doc = Document::empty("invalid", "Scene capture", 0.);
     let html = r#"<section style="position:relative;width:160px;height:80px;overflow:hidden">
         <div data-sheet-three="{}" style="position:absolute;left:-80px;top:0;width:60px;height:60px;transform:translateX(180px)"></div>
         <div style="width:60px;height:60px;overflow:hidden;position:relative">
             <div data-sheet-three="{}" style="position:absolute;left:100px;top:0;width:60px;height:60px"></div>
         </div>
     </section>"#;
-    let plan = doc.import_html(html, sheet_model::html::Target::Append { parent: None }).expect("markup");
-    let doc = Arc::new(doc.apply(&sheet_model::Transaction::new("Insert", plan.operations)).expect("insert").document);
-    let root = &plan.roots[0];
-    let id = doc.index().children(root)[0].clone();
+    let (doc, root) = legacy_three_doc(html);
+    let id = doc.index().children(&root)[0].clone();
     let images = Images::default();
-    let opts = CaptureOptions { root: Some(root), width: 320., pixel_ratio: 1., format: ImageFormat::Png, images: &images };
+    let opts = CaptureOptions { root: Some(&root), width: 320., pixel_ratio: 1., format: ImageFormat::Png, images: &images };
     let crop = |left| {
         let request = PreviewOptions::new(1., None, Some([left, 0., 80., 80.])).expect("options");
         Images::failing(|| preview(doc.clone(), &opts, request).expect("capture").skipped_images)
@@ -3803,14 +3810,12 @@ fn three_capture_counts_filtered_pixels_and_preserves_a_gap_before_the_shadow() 
         ("none", "blur(5px)", 70., true),
         ("none", "blur(5px)", 45., false),
     ] {
-        let doc = Document::empty("invalid", "Scene capture", 0.);
         let html = format!(r#"<section style="position:relative;width:160px;height:80px;filter:{parent}">
             <div data-sheet-three="invalid" style="position:absolute;left:100px;top:10px;width:20px;height:20px;filter:{own}"></div>
         </section>"#);
-        let plan = doc.import_html(&html, sheet_model::html::Target::Append { parent: None }).expect("markup");
-        let doc = Arc::new(doc.apply(&sheet_model::Transaction::new("Insert", plan.operations)).expect("insert").document);
+        let (doc, root) = legacy_three_doc(&html);
         let images = Images::default();
-        let opts = CaptureOptions { root: Some(&plan.roots[0]), width: 320., pixel_ratio: 1., format: ImageFormat::Png, images: &images };
+        let opts = CaptureOptions { root: Some(&root), width: 320., pixel_ratio: 1., format: ImageFormat::Png, images: &images };
         let request = PreviewOptions::new(1., None, Some([left, 0., 20., 80.])).expect("options");
         let shot = preview(doc, &opts, request).expect("capture");
         assert_eq!(shot.skipped_images.len(), usize::from(expected), "{own} / {parent} at {left}");
@@ -3819,18 +3824,49 @@ fn three_capture_counts_filtered_pixels_and_preserves_a_gap_before_the_shadow() 
 }
 
 #[test]
+fn three_capture_blending_repaints_siblings_without_charging_their_layers_again() {
+    let scene = include_str!("../../sheet-model/tests/fixtures/three.json");
+    let layer = format!("<div data-sheet-three='{scene}' style='position:absolute;left:0;top:0;width:24px;height:24px'></div>");
+    let html = format!("<section style='position:relative;width:80px;height:60px'>{}
+        <div style='position:absolute;left:0;top:0;width:24px;height:24px'>
+            <div style='width:24px;height:24px;background:red;mix-blend-mode:multiply'></div>
+        </div>{layer}</section>", layer.repeat(8));
+    let doc = Document::empty("blend", "Blending", 0.);
+    let plan = doc.import_html(&html, sheet_model::html::Target::Append { parent: None }).expect("markup");
+    let doc = Arc::new(doc.apply(&sheet_model::Transaction::new("Insert", plan.operations)).expect("insert").document);
+    let images = Images::default();
+    let opts = CaptureOptions { root: Some(&plan.roots[0]), width: 320., pixel_ratio: 1., format: ImageFormat::Png, images: &images };
+    let shot = capture::preview(doc, &opts, capture::PreviewOptions::for_export()).expect("blend");
+    assert!(shot.skipped_images.is_empty(), "{:?}", shot.skipped_images);
+}
+
+#[test]
+fn three_plain_capture_marks_omitted_layers_without_a_gpu_warning() {
+    let (doc, root) = legacy_three_doc("<div data-sheet-three='invalid' style='width:24px;height:24px'></div>");
+    let images = Images::default();
+    let opts = CaptureOptions { root: Some(&root), width: 320., pixel_ratio: 1., format: ImageFormat::Png, images: &images };
+    let shot = capture::capture(doc, &opts).expect("plain capture");
+    assert!(shot.approximate);
+    assert!(!shot.gpu_limited);
+}
+
+#[test]
 fn three_capture_budgets_still_pixels_even_on_cache_hits() {
     use crate::three::{CAPTURE_LIMIT, StillBudget};
     let data = include_str!("../../sheet-model/tests/fixtures/three.json");
     let images = Images::default();
     let budget = StillBudget::default();
-    for _ in 0..5 {
-        let frame = budget.get(&images, data, [1600, 1000]).expect("fits");
+    for id in ["a", "b", "c", "d", "e"] {
+        let frame = budget.get(&images, id, data, [1600, 1000]).expect("fits");
         assert_eq!(frame.size(), (1600, 1000));
+        assert_eq!(budget.get(&images, id, data, [1600, 1000]).expect("repaint").signature(), frame.signature());
     }
-    assert_eq!(budget.get(&images, "invalid", [1, 1]).err(), Some(CAPTURE_LIMIT), "before parsing");
-    assert_eq!(budget.get(&images, data, [1600, 1000]).err(), Some(CAPTURE_LIMIT));
-    assert!(StillBudget::default().get(&images, data, [1600, 1000]).is_ok());
+    assert_eq!(budget.get(&images, "f", "invalid", [1, 1]).err(), Some(CAPTURE_LIMIT), "before parsing");
+    assert_eq!(budget.get(&images, "g", data, [1600, 1000]).err(), Some(CAPTURE_LIMIT));
+    let first = budget.get(&images, "a", data, [1600, 1000]).expect("original");
+    images.three.get().expect("cache").clear();
+    assert_eq!(budget.get(&images, "a", data, [1600, 1000]).expect("after eviction").signature(), first.signature());
+    assert!(StillBudget::default().get(&images, "g", data, [1600, 1000]).is_ok());
 }
 
 #[test]
@@ -3877,8 +3913,8 @@ fn three_overdraw_retries_before_caching_or_presenting_nearer_geometry() {
     }
     assert_eq!(first.signature(), large().signature(), "reuse reduced still at its requested size");
     let budget = StillBudget::default();
-    for _ in 0..6 {
-        let frame = budget.get(&images, &data, [1600, 1000]).expect("reduced frames share the capture");
+    for id in ["a", "b", "c", "d", "e", "f"] {
+        let frame = budget.get(&images, id, &data, [1600, 1000]).expect("reduced frames share the capture");
         assert_eq!(frame.signature(), first.signature());
     }
 

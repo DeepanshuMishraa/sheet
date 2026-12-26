@@ -3256,6 +3256,46 @@ fn three_export_is_scoped_and_only_emits_validated_constructors() {
 }
 
 #[test]
+fn three_transactions_validate_insert_and_patch_and_allow_removal() {
+    let doc = sample();
+    let insert = |value: &str| {
+        let mut node = layer_element("new", "div");
+        if let Node::Element(e) = &mut node {
+            e.attributes.insert(three::ATTRIBUTE.into(), value.to_owned());
+        }
+        Operation::NodeInsert { node }
+    };
+    let patch = |value: Option<&str>| Operation::NodePatch {
+        id: "a".into(),
+        patch: NodePatch::Element {
+            tag: None, styles: Default::default(),
+            attributes: [(three::ATTRIBUTE.into(), value.map(str::to_owned))].into(),
+        },
+    };
+    let data = include_str!("../tests/fixtures/three.json");
+    for bad in [r#"{"PRIVATE":true}"#.to_owned(), data.replace("\"near\":0.1", "\"near\":0")] {
+        for op in [insert(&bad), patch(Some(&bad))] {
+            let err = doc.apply(&Transaction::new("Bad scene", vec![op])).expect_err("invalid scene");
+            let message = err.to_string();
+            assert!(message.contains(three::ATTRIBUTE) && !message.contains("PRIVATE"), "{message}");
+        }
+    }
+    let applied = doc.apply(&Transaction::new("Scenes", vec![insert(data), patch(Some(data))])).expect("valid scenes");
+    assert_eq!(applied.document.apply(&applied.inverse).expect("undo").document, doc);
+    let mut legacy = doc.clone();
+    if let Some(Node::Element(e)) = legacy.nodes.get_mut("a") {
+        e.attributes.insert(three::ATTRIBUTE.into(), "broken".into());
+    }
+    for replacement in [None, Some(data)] {
+        let cleaned = legacy.apply(&Transaction::new("Repair", vec![patch(replacement)])).expect("repair invalid data");
+        assert_eq!(cleaned.document.element("a").expect("node").attributes.get(three::ATTRIBUTE).map(String::as_str), replacement);
+        let undo = cleaned.document.apply(&cleaned.inverse).expect("undo legacy repair");
+        assert_eq!(undo.document, legacy);
+        assert_eq!(undo.document.apply(&undo.inverse).expect("redo repair").document, cleaned.document);
+    }
+}
+
+#[test]
 fn three_checks_external_scene_data_before_allocating_geometry_or_exporting() {
     let data = include_str!("../tests/fixtures/three.json");
     for invalid in [

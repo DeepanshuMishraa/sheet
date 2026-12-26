@@ -80,8 +80,17 @@ pub struct Captured {
     pub width: u32,
     pub height: u32,
     pub format: ImageFormat,
-    /// Something in the design is missing or simplified because no usable GPU drew it.
+    /// The renderer simplified an effect or omitted a generated layer.
     pub approximate: bool,
+    /// Only this subset of approximations warrants a GPU warning.
+    pub gpu_limited: bool,
+}
+
+impl Captured {
+    fn painted(bytes: Vec<u8>, width: u32, height: u32, format: ImageFormat, gpu_limited: bool, painted: &crate::images::Painted) -> Self {
+        let approximate = gpu_limited || !painted.rejected_layers.is_empty();
+        Self { bytes, width, height, format, approximate, gpu_limited }
+    }
 }
 
 #[derive(Debug)]
@@ -344,7 +353,7 @@ impl Media for CaptureMedia<'_> {
             let b = &scene.layout.boxes[slot];
             if !scene.shows_layer(b.styled, b.rect, |_| true) { return Ok(None); }
         }
-        self.budget.get(images, data, size).map(Some)
+        self.budget.get(images, node, data, size).map(Some)
     }
 }
 
@@ -593,7 +602,7 @@ pub fn capture_surface(doc: &Document, id: &str, viewport: (f32, f32), images: &
     retain_gpu(&device);
     let (width, height) = pixels.size();
     let format = ImageFormat::Png;
-    encode(&pixels.rgba(), width, height, format).map(|bytes| Captured { bytes, width, height, format, approximate: false })
+    encode(&pixels.rgba(), width, height, format).map(|bytes| Captured { bytes, width, height, format, approximate: false, gpu_limited: false })
 }
 
 /// Capture an explicit page crop with optional review markup.
@@ -668,14 +677,11 @@ pub(crate) fn draw_with<T>(gpu: Result<Arc<Gpu>, CaptureError>, mut scene: Scene
         let slot = painted.sources.entry(src).or_insert(reason);
         if reason.is_some() { *slot = reason; }
     }
-    if !painted.rejected_layers.is_empty() {
-        crate::Images::note_observations((false, true, false));
-    }
     let Drawn { mut rgba, approximate, .. } = drawn?;
-    let approximate = approximate || shader_missing;
+    let gpu_limited = approximate || shader_missing;
     if transparent && !opaque_bg { straight_alpha(&mut rgba); }
     let evidence = inspect(&rt.state, &painted);
-    encode(&rgba, pw, ph, format).map(|bytes| (Captured { bytes, width: pw, height: ph, format, approximate }, evidence))
+    encode(&rgba, pw, ph, format).map(|bytes| (Captured::painted(bytes, pw, ph, format, gpu_limited, &painted), evidence))
 }
 
 /// The frame's pixels in straight RGBA, painted by Rune's software painter the way a window

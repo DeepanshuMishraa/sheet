@@ -4,8 +4,8 @@
 mod raster;
 mod shape;
 
-use std::cell::Cell;
-use std::collections::VecDeque;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3, vec3};
@@ -231,20 +231,28 @@ pub(crate) const CAPTURE_LIMIT: &str = "three-capture-budget";
 /// before parsing or allocating, with the same limits on warm and cold draws.
 #[derive(Default)]
 pub(crate) struct StillBudget {
-    layers: Cell<u32>,
+    layers: RefCell<HashMap<String, Result<Pixels, &'static str>>>,
     pixels: Cell<u32>,
 }
 
 impl StillBudget {
-    pub fn get(&self, images: &crate::Images, data: &str, size: [u32; 2]) -> Result<Pixels, &'static str> {
-        if self.layers.get() >= 16 || self.pixels.get() + size[0] * size[1] > 8_000_000 {
+    pub fn get(&self, images: &crate::Images, id: &str, data: &str, size: [u32; 2]) -> Result<Pixels, &'static str> {
+        // A blend can repaint earlier siblings. Reuse their exact frames even
+        // after LRU eviction and remember failed parses of legacy layers too.
+        let mut layers = self.layers.borrow_mut();
+        if let Some(frame) = layers.get(id) {
+            return frame.clone();
+        }
+        if layers.len() >= 16 || self.pixels.get() + size[0] * size[1] > 8_000_000 {
             return Err(CAPTURE_LIMIT);
         }
-        self.layers.set(self.layers.get() + 1);
-        let frame = images.three.get_or_init(Default::default).get(data, size)?;
-        let (w, h) = frame.size();
-        self.pixels.set(self.pixels.get() + w * h);
-        Ok(frame)
+        let frame = images.three.get_or_init(Default::default).get(data, size);
+        if let Ok(pixels) = &frame {
+            let (w, h) = pixels.size();
+            self.pixels.set(self.pixels.get() + w * h);
+        }
+        layers.insert(id.to_owned(), frame.clone());
+        frame
     }
 }
 

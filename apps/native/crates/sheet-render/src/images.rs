@@ -419,11 +419,12 @@ impl Images {
 
     /// Runs `f` and returns what each image it asked for drew as, fixed when it was asked for.
     /// A load that finishes later does not change what this frame recorded.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn painted<R>(f: impl FnOnce() -> R) -> (R, Painted) {
         let before = PAINTED.replace(Some(Painted::default()));
         let out = f();
-        (out, PAINTED.replace(before).unwrap_or_default())
+        let painted = PAINTED.replace(before).unwrap_or_default();
+        if !painted.rejected_layers.is_empty() { FAILED.set(true); }
+        (out, painted)
     }
 
     pub(crate) fn rejected_layer(id: &str, reason: &'static str) {

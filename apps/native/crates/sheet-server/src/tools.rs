@@ -1331,7 +1331,7 @@ impl Call<'_> {
         }
         if tx.operations.iter().any(|op| matches!(op,
             Operation::InstanceRestore { .. } | Operation::InstanceRelink { .. } | Operation::InstanceBindLayers { .. } | Operation::ComponentSetProgram { .. } | Operation::InstanceSetSource { .. }
-            | Operation::SubtreeInsert { .. } | Operation::SubtreeRestore { .. }
+            | Operation::SubtreeInsert { .. } | Operation::SubtreeRestore { .. } | Operation::NodeRestoreThree { .. }
             | Operation::ComponentDefine { component: sheet_model::Component { program: Some(_), .. }, .. }
         )) {
             return Err(ToolError("Use importComponent or linkComponentUsage to set source links. Restore records are reserved for undo.".into()));

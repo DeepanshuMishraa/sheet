@@ -388,15 +388,14 @@ impl Writer<'_> {
         if let Some(own) = node.node_id().filter(|_| node.attributes.contains_key(sheet_shaders::NAME_ATTRIBUTE)) {
             content.extend(self.still(own, rect, &radii));
         } else if let Some(data) = node.attributes.get(sheet_model::three::ATTRIBUTE)
+            && let Some(own) = node.node_id()
             && scene.shows_layer(b.styled, b.rect, |slot| !self.holds.contains(&slot))
         {
             let size = crate::three::still_size(rect[2], rect[3], self.ratio);
-            match self.three.get(self.images, data, size) {
+            match self.three.get(self.images, own, data, size) {
                 Ok(frame) => content.extend(self.still_pixels(frame, rect, &radii)),
                 Err(reason) => {
-                    if let Some(id) = node.node_id() {
-                        self.skipped.push(SkippedImage { node_id: id.to_owned(), reason });
-                    }
+                    self.skipped.push(SkippedImage { node_id: own.to_owned(), reason });
                     if reason == crate::three::CAPTURE_LIMIT {
                         self.note("Some Three.js layers exceeded the capture budget. Export fewer layers at a time.");
                     } else {
@@ -534,7 +533,7 @@ mod pdf_tests {
         let format = ImageFormat::Jpeg;
         let pixels = vec![255; (width * height * 4) as usize];
         let bytes = encode(&pixels, width, height, format).unwrap();
-        crate::Captured { bytes, width, height, format, approximate: false }
+        crate::Captured { bytes, width, height, format, approximate: false, gpu_limited: false }
     }
 
     #[test]

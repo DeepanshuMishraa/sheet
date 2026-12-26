@@ -200,7 +200,7 @@ fn skipped_images(images: &[sheet_render::capture::SkippedImage]) -> Value {
 fn add_diagnostics(metadata: &mut Value, shot: &Preview) {
     metadata["complete"] = json!(shot.skipped_images.is_empty() && !shot.image.approximate);
     metadata["skippedImages"] = skipped_images(&shot.skipped_images);
-    if shot.image.approximate {
+    if shot.image.gpu_limited {
         metadata["limitation"] = json!("Drawn without a usable GPU, so blur, rotation, skew or shaders may be missing from this image. The design is intact; don't edit it to fix them.");
     }
 }

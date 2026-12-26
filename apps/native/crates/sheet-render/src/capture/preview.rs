@@ -126,10 +126,11 @@ fn page_atlas_with(gpu: Option<Arc<rune::render::Gpu>>, doc: Arc<Document>, page
     }
     let mut rt = rune::Runtime::new(cells, atlas_view, (width as f32, height as f32), rune::Env::new(false, 1.));
     rt.set_transparent(true);
-    let super::Drawn { mut rgba, approximate, .. } = super::draw_pixels(gpu.as_ref(), width, height, &mut rt, true)?;
+    let (drawn, painted) = crate::Images::painted(|| super::draw_pixels(gpu.as_ref(), width, height, &mut rt, true));
+    let super::Drawn { mut rgba, approximate, .. } = drawn?;
     super::straight_alpha(&mut rgba);
     let bytes = super::webp_bytes(&rgba, width, height, 72., 2)?;
-    Ok((Captured { bytes, width, height, format: ImageFormat::Webp, approximate: approximate || shaders_missing }, metadata))
+    Ok((Captured::painted(bytes, width, height, ImageFormat::Webp, approximate || shaders_missing, &painted), metadata))
 }
 
 impl PagePreview {
@@ -326,6 +327,23 @@ mod tests {
         ] {
             let (atlas, _) = page_atlas_with(None, Arc::new(sample), &[None], &crate::Images::default()).expect(name);
             assert_eq!(atlas.approximate, approximate, "{name}");
+        }
+    }
+
+    #[test]
+    fn three_atlas_shares_the_layer_limit_and_reports_omissions_across_pages() {
+        let scene = include_str!("../../../sheet-model/tests/fixtures/three.json");
+        let layer = format!("<div data-sheet-three='{scene}' style='position:absolute;left:0;top:0;width:16px;height:16px'></div>");
+        let mut sample = doc();
+        let pages = [None, Some("p".into())];
+        for (parent, count) in [("f", 8), ("p", 8), ("p", 1)] {
+            let plan = sample.import_html(&layer.repeat(count), sheet_model::html::Target::Append { parent: Some(parent) }).expect("layers");
+            sample = sample.apply(&sheet_model::Transaction::new("Insert", plan.operations)).expect("insert").document;
+            if parent == "f" { continue; }
+            let (atlas, cells) = page_atlas_with(None, Arc::new(sample.clone()), &pages, &crate::Images::default()).expect("atlas");
+            assert_eq!(cells.len(), 2);
+            assert_eq!(atlas.approximate, count == 1, "only the seventeenth layer is omitted");
+            assert!(!atlas.gpu_limited);
         }
     }
 

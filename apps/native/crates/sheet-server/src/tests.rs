@@ -593,6 +593,34 @@ fn concurrent_retries_return_one_set_of_roots() {
 }
 
 #[test]
+fn three_transactions_refuse_bad_scene_writes_and_undo_records_atomically() {
+    let db = sheet_db::Db::in_memory().expect("db");
+    let agent = crate::Agent { session: "test".into(), kind: crate::AgentKind::Other, name: "Test".into() };
+    let ctx = crate::tools::Ctx { db: &db, addr: None, agent: &agent, presence: &Default::default(), screenshots: &Default::default(), pages: &Default::default() };
+    let design = db.create("Three.js").expect("design").id;
+    let frame = ctx.call("createFrame", &json!({"designId":design})).unwrap_or_else(|e| panic!("{}", e.0))["frameId"].clone();
+    let before = db.get(&design).expect("frame");
+    let bad = r#"{"PRIVATE":true}"#;
+    for (op, reason) in [
+        (json!({"type":"node.patch","id":frame,"patch":{"kind":"element","attributes":{"data-sheet-three":bad}}}), "data-sheet-three"),
+        (json!({"type":"node.insert","node":{"kind":"element","id":"new","parentId":frame,"order":1,"namespace":"html","tag":"div",
+            "attributes":{"data-sheet-three":bad},"styles":{}}}), "data-sheet-three"),
+        (json!({"type":"node.restoreThree","id":frame,"previous":bad}), "reserved for undo"),
+    ] {
+        let error = ctx.call("applyWebTransaction", &json!({
+            "designId":design, "expectedRevision":before.summary.revision,
+            "transaction":{"id":"invalid","label":"Invalid scene","operations":[
+                {"type":"node.patch","id":frame,"patch":{"kind":"element","styles":{"color":"red"}}}, op
+            ]}
+        })).expect_err("reject transaction");
+        assert!(error.0.contains(reason) && !error.0.contains("PRIVATE"), "{}", error.0);
+        let after = db.get(&design).expect("unchanged design");
+        assert_eq!(after.summary.revision, before.summary.revision);
+        assert_eq!(after.document, before.document);
+    }
+}
+
+#[test]
 fn dry_runs_check_freshness_without_claiming_ids_and_retries_compare_typed_bodies() {
     let dir = tempfile::tempdir().expect("directory");
     let addr = crate::spawn("127.0.0.1:0", dir.path().join("keys.db"), Default::default()).expect("server");
