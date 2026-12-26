@@ -33,8 +33,6 @@ pub(crate) const WORKER: &str = "--code-worker";
 /// How long a script may compute, not counting the time its calls take.
 const TIME: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(20);
-/// Checking worker RSS spawns `ps` on macOS, so run it less often than the timeout poll.
-const MEMORY_POLL: Duration = Duration::from_millis(200);
 const MEMORY_KB: u64 = 512 * 1024;
 const LOOPS: u64 = 1_000_000;
 const RECURSION: usize = 256;
@@ -286,7 +284,7 @@ fn run_script(prelude: String, body: String, logs: &mut String, mut call: impl F
         let mut stopped = None;
         if start.elapsed().saturating_sub(serving) > TIME {
             stopped = Some("the script ran too long");
-        } else if checked.elapsed() >= MEMORY_POLL {
+        } else if checked.elapsed() >= POLL {
             if memory_kb(pid).is_some_and(|kb| kb > MEMORY_KB) {
                 stopped = Some("the script used too much memory");
             }
