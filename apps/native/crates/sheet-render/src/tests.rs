@@ -1437,6 +1437,12 @@ fn svg_path_length_handles_tiny_curves_and_degenerate_segments() {
     // Zero-radius arc represents a straight line and must not inflate bounds by the unused radius.
     let zero_arc = crate::paint::path_length("M0 0A0 1e10 0 0 1 100 0");
     assert!((zero_arc - 100.0).abs() < 0.01, "zero-radius arc length {zero_arc} should be 100");
+
+    // Closing an empty subpath must preserve the starting point for subsequent commands.
+    let closed_empty = crate::paint::path_length("M0 0ZH100");
+    assert!((closed_empty - 100.0).abs() < 0.01, "M0 0ZH100 length {closed_empty} should be 100");
+    let superseded_closed = crate::paint::path_length("M-1e10 -1e10ZM0 0H100");
+    assert!((superseded_closed - 100.0).abs() < 0.01, "superseded closed moveto length {superseded_closed} should be 100");
 }
 
 #[test]

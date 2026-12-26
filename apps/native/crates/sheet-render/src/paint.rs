@@ -1101,13 +1101,7 @@ fn svg_path_bounds(d: &str) -> Option<[f32; 4]> {
             break;
         }
         match cmd {
-            b'Z' | b'z' => {
-                if let Some((px, py)) = pending.take() && (sx0 != px || sy0 != py) {
-                    cover(px, py);
-                    cover(sx0, sy0);
-                }
-                cx = sx0; cy = sy0; prev_q = None; prev_c = None; cmd = b'\0';
-            }
+            b'Z' | b'z' => { cx = sx0; cy = sy0; prev_q = None; prev_c = None; cmd = b'\0'; }
             b'M' | b'm' => {
                 let (Some(x), Some(y)) = (svg_number(d, &mut i), svg_number(d, &mut i)) else { break };
                 let (nx, ny) = if cmd == b'm' { (cx + x, cy + y) } else { (x, y) };
