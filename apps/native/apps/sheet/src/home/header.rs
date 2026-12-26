@@ -24,7 +24,7 @@ pub(super) fn new_design(t: &Theme, s: &App, compact: bool) -> El {
 }
 
 pub(super) fn import(t: &Theme, s: &App, narrow: bool) -> El {
-    let open = s.menu.as_ref().is_some_and(|m| matches!(&m.anchor, Anchor::Key(key) if key == "home/import"));
+    let open = s.menu.as_ref().is_some_and(|m| matches!(&m.anchor, Anchor::BelowEnd(key) if key == "home/import"));
     let button = row().key("home/import").h(30.).px(if narrow { 8. } else { 11. }).gap(6.)
         .radius(10.).continuous_corners().items_center();
     let button = chip_shell(t, button, 10.).label(tr!("Import"))
@@ -36,14 +36,14 @@ pub(super) fn import(t: &Theme, s: &App, narrow: bool) -> El {
             .child(icon("chevron-down", 11., if open { t.ink } else { t.muted_fg }))
     };
     button.on_press(|s: &mut App, tx: &mut Tx| {
-        let menu = Menu::new("home/import", |s, id, tx| match id {
+        let menu = Menu::new(Anchor::BelowEnd("home/import".into()), |s, id, tx| match id {
             "figma" if crate::LINKED => s.choose_figma_files(tx),
             "figma" => s.show_figma_link_dialog(tx),
             "paper" => s.show_paper_link_dialog(tx),
             "sketch" => s.choose_sketch_files(tx),
             "penpot" => s.choose_penpot_files(tx),
             _ => {}
-        }).dropdown();
+        });
         let menu = if crate::LINKED {
             menu.item(Item::new("figma", "Figma").logo(&imports::FIGMA).detail(".fig"))
         } else {

@@ -894,30 +894,7 @@ pub(crate) fn open_right(s: &mut App, tab: RightTab) {
 // ---------------------------------------------------------------------------------------------
 // The canvas card: toolbar, zoom, notices
 
-/// The frame sizes the `#` tool offers, grouped under captions in one scrolling list. Item
-/// ids are unique (rows are keyed by them), so the two shortcuts at the top get their own
-/// prefix.
-fn frame_menu() -> Menu {
-    let phone = sheet_model::frames::IPHONE_18_PRO;
-    let mut m = Menu::new("tool/frame", |s: &mut App, picked, _| {
-        let Some(name) = picked.strip_prefix("frame:").or_else(|| picked.strip_prefix("quick:")) else { return };
-        if let Some(preset) = sheet_model::frames::find_preset(name) {
-            s.with_editor(|e, db| e.add_preset_frame(db, preset));
-        }
-    })
-    .heading(tr!("Free frame · add Auto layout for flow"))
-    .item(Item::new("quick:Desktop", tr!("Desktop")).detail("1440 × 900"))
-    .item(Item::new(format!("quick:{}", phone.name), phone.name).detail(format!("{} × {}", phone.width, phone.height)));
-    for g in sheet_model::frames::FRAME_PRESET_GROUPS {
-        m = m.separator().heading(crate::i18n::text(g.label));
-        for p in g.presets {
-            m = m.item(Item::new(format!("frame:{}", p.name), crate::i18n::text(p.name)).detail(format!("{} × {}", p.width, p.height)));
-        }
-    }
-    m
-}
-
-fn toolbar(t: &Theme, ed: &Editor, keys: &Bindings) -> El {
+fn toolbar(t: &Theme, ed: &Editor, keys: &Bindings, frames_open: bool) -> El {
     let active = ed.tool;
     let accent_key = (
         t.accent_fill.r.to_bits(),
@@ -929,7 +906,7 @@ fn toolbar(t: &Theme, ed: &Editor, keys: &Bindings) -> El {
         t.accent_fg.b.to_bits(),
         t.accent_fg.a.to_bits(),
     );
-    memo("toolbar", (active, t.dark, t.vibrant_window(), accent_key, keys, crate::i18n::current()), || {
+    memo("toolbar", (active, frames_open, t.dark, t.vibrant_window(), accent_key, keys, crate::i18n::current()), || {
         let pick = |kind: Tool| {
             move |s: &mut App, _tx: &mut Tx| {
                 s.with_editor(|e, db| e.set_tool(db, kind));
@@ -946,7 +923,11 @@ fn toolbar(t: &Theme, ed: &Editor, keys: &Bindings) -> El {
             .child(el().w(4.0))
             .child(vdivider(t))
             .child(el().w(4.0))
-            .child(tool(t, "tool/frame", "hash", false).help(keys.hint(Command::Frame, tr!("Frame"))).on_press(|s: &mut App| s.open_frame_menu()))
+            .child(tool(t, "tool/frame", "frame-tool", false)
+                .label(tr!("Frame")).help(keys.hint(Command::Frame, tr!("Frame")))
+                .has_popup(rune::HasPopup::Menu).expanded(frames_open)
+                .fill(if frames_open { t.field } else { Color::TRANSPARENT })
+                .on_press(|s: &mut App| s.open_frame_menu()))
             .child(tool(t, "tool/rect", "square", active == Tool::Rect).help(keys.hint(Command::Rectangle, tr!("Rectangle"))).on_press(pick(Tool::Rect)))
             .child(tool(t, "tool/pen", "pen-tool", active == Tool::Pen).help(keys.hint(Command::Pen, tr!("Pen"))).on_press(pick(Tool::Pen)))
             .child(tool(t, "tool/text", "type", active == Tool::Text).help(keys.hint(Command::Text, tr!("Text"))).on_press(pick(Tool::Text)))
@@ -1072,10 +1053,6 @@ impl App {
         self.open_menu(m);
     }
 
-    pub fn open_frame_menu(&mut self) {
-        self.open_menu(frame_menu());
-    }
-
     pub fn layer_action(&mut self, id: &str, tx: &mut Tx) {
         if let Some(cmd) = Command::ALL.iter().find(|cmd| cmd.id() == id) {
             cmd.run(self, tx);
@@ -1131,7 +1108,7 @@ pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
                 None => el(),
             })
             .children(stack_zoom.then(|| row().w_full().pr(8.0).justify_end().child(zoom_controls())))
-            .child(toolbar(t, ed, &s.prefs.shortcuts)));
+            .child(toolbar(t, ed, &s.prefs.shortcuts, crate::frame_picker::menu_open(s))));
         #[cfg(target_os = "macos")]
         { center = macos::canvas_controls(t, s, ed, &layout, center); }
         #[cfg(not(target_os = "macos"))]
@@ -1148,6 +1125,9 @@ pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
     #[cfg(not(target_os = "macos"))]
     let mut root = workspace(t, s, ed, cx.chrome_insets(), &layout, center);
     if cx.is_reduced_motion() { root = root.instant_entrances(); }
+    if let Some(picker) = &ed.frame_picker {
+        root = root.child(crate::frame_picker::dialog(t, picker, s.prefs.device_frames, cx.window_size()));
+    }
     if let Some(preview) = &ed.layout_preview {
         root = root.child(crate::editor::preview_dialog(t, preview));
     }
@@ -1445,9 +1425,9 @@ fn overlay(t: &Theme, ed: &Editor, scale: f32) -> El {
         let [x, y, w, h] = ed.displayed_rect(id)?;
         Some([x * ed.zoom, y * ed.zoom, w * ed.zoom, h * ed.zoom])
     };
-    let device_outset = |id: &str, w, h| {
+    let device_outsets = |id: &str, w, h| {
         ed.doc.nodes.get(id).and_then(sheet_model::frames::DeviceFrame::of)
-            .map_or(0.0, |d| (d.outset * d.scale(w, h)) as f32)
+            .map_or([0.; 3], |d| d.outsets(w, h).map(|v| v as f32))
     };
     let resizing = matches!(ed.gesture, Gesture::Resizing { .. });
     // Each top-level frame's name above it, as the editor labels frames.
@@ -1494,7 +1474,7 @@ fn overlay(t: &Theme, ed: &Editor, scale: f32) -> El {
             if w < 44.0 || h < 20.0 {
                 return None;
             }
-            let outset = device_outset(&id, w.into(), h.into());
+            let [_, outset, _] = device_outsets(&id, w.into(), h.into());
             if let Some([vl, vt, vr, vb]) = view {
                 let title_top = raw[1] - (20.0 + outset) / zoom;
                 let title_bottom = raw[1] + 4.0 / zoom;
@@ -1527,10 +1507,10 @@ fn overlay(t: &Theme, ed: &Editor, scale: f32) -> El {
         if let Some(sel) = &ed.selected
             && let Some([x, y, w, h]) = rect_of(sel)
         {
-            let outset = device_outset(sel, w.into(), h.into());
+            let [_, outset, lower] = device_outsets(sel, w.into(), h.into());
             titles.push([x, y - 17.0 - outset, w.max(80.0)]);
             if !(outset > 0.0 && w >= 150.0) {
-                titles.push([x + w / 2.0 - 40.0, y + h + 6.0 + outset, 80.0]);
+                titles.push([x + w / 2.0 - 40.0, y + h + 6.0 + lower, 80.0]);
             }
         }
         for (idx, (id, x, y, w)) in candidates.iter().enumerate() {
@@ -1795,13 +1775,13 @@ fn overlay(t: &Theme, ed: &Editor, scale: f32) -> El {
                 );
             }
         }
-        let outset = device_outset(sel, w.into(), h.into());
+        let [_, outset, lower] = device_outsets(sel, w.into(), h.into());
         let title_y = y - 17.0 - outset;
         let size_above = outset > 0.0 && w >= 150.0;
         let (size_x, size_y, title_w) = if size_above {
             (x + w - 80.0, title_y, w - 80.0)
         } else {
-            (x + w / 2.0 - 40.0, y + h + 6.0 + outset, w.max(80.0))
+            (x + w / 2.0 - 40.0, y + h + 6.0 + lower, w.max(80.0))
         };
         layer = layer
             // Above the box, as frame titles sit: these are page coordinates before the pan, so

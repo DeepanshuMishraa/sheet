@@ -18,6 +18,10 @@ use crate::widgets::{Felt, label};
 pub enum Anchor {
     /// Below the element with this key (a button, a chip).
     Key(String),
+    /// A dropdown aligned to the trailing edge of a toolbar button.
+    BelowEnd(String),
+    /// Centred above a button in the floating toolbar.
+    Above(String),
     /// At a point in window points (a right-click).
     Point([f32; 2]),
 }
@@ -334,17 +338,13 @@ pub struct Menu {
     pub entries: Vec<Entry>,
     pub pick: Pick,
     pub expanded: Option<String>,
-    dropdown: bool,
+    /// A preference the user can change without closing the menu.
+    pub footer: Option<fn(&Theme, &App) -> El>,
 }
 
 impl Menu {
     pub fn new(anchor: impl Into<Anchor>, pick: impl Fn(&mut App, &str, &mut Tx) + 'static) -> Menu {
-        Menu { anchor: anchor.into(), entries: Vec::new(), pick: Rc::new(pick), expanded: None, dropdown: false }
-    }
-    /// A trailing toolbar button opens a keyboard-navigable list below its right edge.
-    pub fn dropdown(mut self) -> Menu {
-        self.dropdown = true;
-        self
+        Menu { anchor: anchor.into(), entries: Vec::new(), pick: Rc::new(pick), expanded: None, footer: None }
     }
     pub fn item(mut self, item: Item) -> Menu {
         self.entries.push(Entry::Item(item));
@@ -404,7 +404,7 @@ pub fn view(t: &Theme, menu: &Menu, app: &App, window: f32) -> El {
     // Near the bottom a right-click menu moves up instead of shrinking to a scroll.
     let lowest = (window - height.min(MAX_HEIGHT) - GAP - 14.0).max(0.0);
     let (anchor_key, point) = match &menu.anchor {
-        Anchor::Key(k) => (k.clone(), None),
+        Anchor::Key(k) | Anchor::Above(k) | Anchor::BelowEnd(k) => (k.clone(), None),
         Anchor::Point([x, y]) => (POINT_KEY.to_owned(), Some(el().key(POINT_KEY).absolute(*x, y.min(lowest)).size(1.0, 1.0))),
     };
     let branches = menu.entries.iter().any(|e| matches!(e, Entry::Item(i) if !i.children.is_empty()));
@@ -446,18 +446,31 @@ pub fn view(t: &Theme, menu: &Menu, app: &App, window: f32) -> El {
             }
         });
     }
+    if let Some(footer) = menu.footer {
+        list = list.child(footer(t, app));
+    }
     let mut panel = col().key("menu/panel").role("menu").min_w(min_width).max_w(MAX_WIDTH);
-    if !menu.dropdown { panel = panel.clip_rounded(RADIUS); }
-    if branches || menu.dropdown {
+    let dropdown = matches!(menu.anchor, Anchor::BelowEnd(_));
+    if !dropdown { panel = panel.clip_rounded(RADIUS); }
+    if branches || dropdown {
         panel = panel.focus_group().on_focus_group_move(|s: &mut App, _, _| {
             if let Some(m) = &mut s.menu { m.expanded = None; }
         }).on_escape(|s: &mut App, tx| {
-            if let Some(Menu { anchor: Anchor::Key(key), .. }) = s.menu.take() { tx.focus(key, true); }
+            if let Some(Menu { anchor: Anchor::Key(key) | Anchor::BelowEnd(key), .. }) = s.menu.take() { tx.focus(key, true); }
         });
     }
+    let (side, align, gap) = if matches!(menu.anchor, Anchor::Above(_)) {
+        panel = panel.focus_group().focus_return(anchor_key.clone()).modal(true, |s: &mut App| s.menu = None);
+        // The toolbar extends six points beyond its buttons.
+        (Side::Top, Align::Center, 6.0 + 8.0)
+    } else if dropdown {
+        (Side::Bottom, Align::End, GAP)
+    } else {
+        (Side::Bottom, Align::Start, GAP)
+    };
     let panel = surface(t, panel)
         .child(col().key("menu/scroll").w_full().shrink().min_h(0.0).max_h(MAX_HEIGHT).scroll(rune::ScrollSpec::default()).child(list))
-        .anchored_fit(anchor_key, Side::Bottom, if menu.dropdown { Align::End } else { Align::Start }, GAP)
+        .anchored_fit(anchor_key, side, align, gap)
         .animated_changes()
         .transition(Transition::scale(0.98).combined(Transition::opacity()))
         .transition_motion(mo::MENU_IN, mo::MENU_OUT)
