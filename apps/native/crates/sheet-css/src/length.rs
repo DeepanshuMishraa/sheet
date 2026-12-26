@@ -71,7 +71,7 @@ pub enum Math {
     /// The largest of these.
     Max(Vec<Math>),
     Sum(Vec<Math>),
-    Scale(Box<Math>, f32),
+    Scale(Box<Math>, Vec<f32>),
 }
 
 impl Math {
@@ -91,7 +91,7 @@ impl Math {
             Math::Min(list) => each(list, f32::min),
             Math::Max(list) => each(list, f32::max),
             Math::Sum(list) => list.iter().map(|m| m.resolve(reference)).sum(),
-            Math::Scale(math, by) => math.resolve(reference) * by,
+            Math::Scale(math, factors) => factors.iter().fold(math.resolve(reference), |value, &by| value * by),
         }
     }
 
@@ -138,8 +138,18 @@ impl Math {
     fn times(self, by: f32) -> Math {
         match self {
             Math::Linear { px, pct } => Math::Linear { px: px * by, pct: pct * by },
-            Math::Scale(math, prev) => Math::Scale(math, prev * by),
-            math => Math::Scale(Box::new(math), by),
+            Math::Scale(math, mut factors) => {
+                if let Some(prev) = factors.last_mut() {
+                    let combined = *prev * by;
+                    if combined.is_finite() && (combined != 0.0 || *prev == 0.0 || by == 0.0) {
+                        *prev = combined;
+                        return Math::Scale(math, factors);
+                    }
+                }
+                factors.push(by);
+                Math::Scale(math, factors)
+            }
+            math => Math::Scale(Box::new(math), vec![by]),
         }
     }
 
@@ -185,7 +195,13 @@ impl fmt::Display for Math {
                 }
                 f.write_str(")")
             }
-            Math::Scale(math, by) => write!(f, "({math} * {by})"),
+            Math::Scale(math, factors) => {
+                write!(f, "({math}")?;
+                for by in factors {
+                    write!(f, " * {by}")?;
+                }
+                f.write_str(")")
+            }
         }
     }
 }
@@ -342,10 +358,10 @@ fn math(name: &str, s: &str, u: &Units) -> Option<Length> {
     const MAX_MATH_DEPTH: usize = 32;
     /// `min()`, `max()` or `clamp()` of sums, which are all lengths or all numbers.
     fn compare(name: &str, body: &str, u: &Units, depth: usize) -> Option<V> {
-        if depth >= MAX_MATH_DEPTH {
+        if depth > MAX_MATH_DEPTH {
             return None;
         }
-        let args: Vec<V> = crate::tokens::split_top(body, ',').into_iter().map(|arg| expr(&tokens(arg), u, depth + 1)).collect::<Option<_>>()?;
+        let args: Vec<V> = crate::tokens::split_top(body, ',').into_iter().map(|arg| expr(&tokens(arg), u, depth)).collect::<Option<_>>()?;
         let numbers = matches!(args.first()?, V::Num(_));
         let args: Vec<Math> = args.into_iter().map(|arg| (matches!(arg, V::Num(_)) == numbers).then(|| arg.length())).collect::<Option<_>>()?;
         let math = match name {
@@ -362,7 +378,7 @@ fn math(name: &str, s: &str, u: &Units) -> Option<Length> {
         })
     }
     fn atom(t: &str, u: &Units, depth: usize) -> Option<V> {
-        if depth >= MAX_MATH_DEPTH {
+        if depth > MAX_MATH_DEPTH {
             return None;
         }
         let t = t.trim();
@@ -382,7 +398,7 @@ fn math(name: &str, s: &str, u: &Units) -> Option<Length> {
         Math::from(parse_length(t, u)?).map(V::Len)
     }
     fn expr(toks: &[String], u: &Units, depth: usize) -> Option<V> {
-        if depth >= MAX_MATH_DEPTH {
+        if depth > MAX_MATH_DEPTH {
             return None;
         }
         // Sum of products.

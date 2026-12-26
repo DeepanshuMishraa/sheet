@@ -1612,12 +1612,19 @@ fn malformed_and_overly_nested_math_expressions_are_rejected() {
     // Complete sums and numeric-only comparisons used as factors stay valid.
     assert!(crate::cascade::supports_declaration("border-top-left-radius", "min(10px + 2px, 20px)"));
     assert!(crate::cascade::supports_declaration("width", "calc(10px * min(1 + 2, 4))"));
-    // Deeply nested expressions past MAX_MATH_DEPTH are rejected without overflowing the stack.
-    let deep = format!("{}10px{}", "calc(".repeat(40), ")".repeat(40));
+    // Nesting depth counts each syntactic function once up to MAX_MATH_DEPTH (32) and rejects beyond.
+    let nested_ok = format!("{}10px{}", "min(".repeat(32), ")".repeat(32));
+    assert_eq!(style_of(&format!("<div style='width:{nested_ok}'></div>")).width.fixed(), Some(10.0));
+    let nested_too_deep = format!("{}10px{}", "min(".repeat(33), ")".repeat(33));
+    assert!(!crate::cascade::supports_declaration("width", &nested_too_deep));
+    let deep = format!("{}10px{}", "calc(".repeat(33), ")".repeat(33));
     assert!(!crate::cascade::supports_declaration("width", &deep));
-    // Wide sums and chained scales stay flat instead of building a deep AST.
+    // Wide sums and chained scales stay flat without overflowing intermediate scale products.
     let wide = format!("calc({})", vec!["min(1px, 1%)"; 500].join(" + "));
     assert_eq!(style_of(&format!("<div style='width:{wide}'></div>")).width.resolve(200.0), Some(500.0));
     let scaled = format!("calc(min(1px, 1%){})", " * 1".repeat(500));
     assert_eq!(style_of(&format!("<div style='width:{scaled}'></div>")).width.resolve(200.0), Some(1.0));
+    let extreme = style_of("<div style='width:calc(min(0.00000000000000000001px, 1%) * 1e20 * 1e20 / 1e20)'></div>");
+    let resolved = extreme.width.resolve(100.0).expect("finite resolved length");
+    assert!((resolved - 1.0).abs() < 1e-5, "expected ~1px, got {resolved}");
 }
