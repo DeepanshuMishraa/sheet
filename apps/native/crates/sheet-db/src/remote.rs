@@ -219,10 +219,14 @@ fn merge_legacy_grids(previous: &[Grid], grids: &[GridEdit]) -> Result<Vec<Grid>
         }
         return Ok(rows);
     }
-    if previous.iter().all(|g| g.kind == GridKind::Grid) {
-        return Ok(rows);
-    }
-    let reject = || DbError::Invalid("Update the paired browser before editing frames with column or row grids.".into());
+    let all_squares = previous.iter().all(|g| g.kind == GridKind::Grid);
+    let fallback = |rows| {
+        if all_squares {
+            Ok(rows)
+        } else {
+            Err(DbError::Invalid("Update the paired browser before editing frames with column or row grids.".into()))
+        }
+    };
     let same = |row: &Grid, old: &Grid, with_visible: bool| {
         (old.spacing, old.rgb, old.opacity) == (row.spacing, row.rgb, row.opacity)
             && (!with_visible || old.visible == row.visible)
@@ -264,11 +268,11 @@ fn merge_legacy_grids(previous: &[Grid], grids: &[GridEdit]) -> Result<Vec<Grid>
         (best, ambiguous)
     };
     let (four, four_amb) = align(true);
-    if four_amb { return Err(reject()); }
+    if four_amb { return fallback(rows); }
     if let Some(matched) = four { return Ok(matched); }
     let (three, three_amb) = align(false);
-    if three_amb { return Err(reject()); }
-    three.ok_or_else(reject)
+    if three_amb { return fallback(rows); }
+    three.map_or_else(|| fallback(rows), Ok)
 }
 
 fn images(pictures: &[Picture], files: &[Vec<u8>]) -> Result<(Vec<NewImage>, Vec<String>), DbError> {
@@ -752,13 +756,30 @@ mod tests {
         // A combined deletion and spacing change with tracks cannot be disambiguated and is rejected.
         assert!(try_edit(r#"[{"spacing":24,"rgb":0,"opacity":10,"visible":true}]"#).is_err());
         assert_eq!(db.frame_grids(&id).expect("still unchanged")["f"], [cols, visible_rows]);
-        // A legacy visibility toggle on a square grid preserves remembered non-default track settings.
+        // A legacy visibility toggle or deletion on a square grid preserves remembered non-default track settings.
         let remembered = Grid { kind: GridKind::Grid, count: 8, gutter: 14, margin: 6, align: GridAlign::Center,
             spacing: 12, rgb: 0x4d6bfa, opacity: 15, visible: true };
         db.set_frame_grids(&id, "f", &[remembered]).expect("save remembered");
         assert_eq!(
             edit(r#"[{"spacing":12,"rgb":5073914,"opacity":15,"visible":false}]"#),
             [Grid { visible: false, ..remembered }]
+        );
+        db.set_frame_grids(&id, "f", &[Grid::default(), remembered]).expect("save two squares");
+        assert_eq!(
+            edit(r#"[{"spacing":12,"rgb":5073914,"opacity":15,"visible":true}]"#),
+            [remembered]
+        );
+        // Unmatchable or ambiguous edits on square-only frames still succeed instead of rejecting.
+        db.set_frame_grids(&id, "f", &[Grid::default(), remembered]).expect("save two squares again");
+        assert_eq!(
+            edit(r#"[{"spacing":24,"rgb":5073914,"opacity":15,"visible":true}]"#),
+            [Grid { spacing: 24, rgb: 0x4d6bfa, opacity: 15, visible: true, ..Grid::default() }]
+        );
+        let other_remembered = Grid { gutter: 28, ..remembered };
+        db.set_frame_grids(&id, "f", &[remembered, other_remembered]).expect("save ambiguous squares");
+        assert_eq!(
+            edit(r#"[{"spacing":12,"rgb":5073914,"opacity":15,"visible":true}]"#),
+            [Grid { spacing: 12, rgb: 0x4d6bfa, opacity: 15, visible: true, ..Grid::default() }]
         );
     }
 
