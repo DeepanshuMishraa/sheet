@@ -1388,6 +1388,39 @@ fn svg_picture_dashes_resolve_percent_offset_and_non_scaling_budget() {
         (10, 50, BLUE, "second 5px dash"),
         (14, 50, WHITE, "second 3px gap must not turn solid"),
     ]);
+
+    // Nested <svg> viewBox must also feed into non-scaling-stroke dash budgets.
+    let Some(nested) = svg_pixels(
+        [100, 100],
+        "viewBox='0 0 100 100'",
+        "<svg width='100' height='100' viewBox='0 0 1000000 1000000'><rect width='1000000' height='1000000' fill='#fff'/><path d='M0 500000H1000000' fill='none' fill-rule='evenodd' stroke='#00f' stroke-width='10' vector-effect='non-scaling-stroke' stroke-dasharray='5 3'/></svg>",
+        false,
+    ) else { return };
+    assert_pixels(&nested, &[
+        (2, 50, BLUE, "nested svg first dash"),
+        (6, 50, WHITE, "nested svg gap must not turn solid"),
+        (10, 50, BLUE, "nested svg second dash"),
+        (14, 50, WHITE, "nested svg second gap must not turn solid"),
+    ]);
+
+    // Distant-origin small closed square under nonuniform transform must keep all four corners.
+    let Some(distant) = svg_pixels(
+        [40, 40],
+        "viewBox='0 0 40 40'",
+        "<path d='M0 38H4' stroke='#f00' stroke-width='1' stroke-dasharray='2'/><path d='M1000010 1000010h4v4h-4z' transform='matrix(2 0 0 1 -2000000 -1000000)' fill='none' stroke='#00f' stroke-width='2'/>",
+        true,
+    ) else { return };
+    assert_pixels(&distant, &[
+        (24, 10, BLUE, "top edge of 20..28 x 10..14 square"),
+        (24, 14, BLUE, "bottom edge of 20..28 x 10..14 square"),
+        (20, 12, BLUE, "left edge"),
+        (28, 12, BLUE, "right edge"),
+    ]);
+
+    // Tiny quadratic curve length must preserve relative accuracy (exact arc length of M0 0Q0 1e-8 1e-8 1e-8 is ~1.623e-8, not chord 1.414e-8).
+    let tiny = crate::paint::path_length("M0 0Q0 1e-8 1e-8 1e-8");
+    let expected = 1.6232e-8f32;
+    assert!((tiny - expected).abs() / expected < 0.01, "tiny curve length {tiny:e} should be near {expected:e}");
 }
 
 #[test]

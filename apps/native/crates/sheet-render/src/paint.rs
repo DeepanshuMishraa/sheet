@@ -1063,9 +1063,17 @@ pub(crate) fn declared_length(node: &Styled) -> Option<f32> {
 pub(crate) fn path_length(d: &str) -> f32 {
     // Curves are cut into lines that are right to a part of a unit, so this measures the path when it is
     // thousands of units large.
-    let size = Path::from_svg(d).bounds().map_or(0.0, |[_, _, w, h]| w.max(h));
-    let large = (4096.0 / size).min(1e6);
-    Path::from_svg(&transform_svg_path(d, [large, 0.0, 0.0, large, 0.0, 0.0])).length() / large
+    let Some([bx, by, w, h]) = Path::from_svg(d).bounds() else { return 0.0 };
+    let size = w.max(h);
+    if size <= 0.0 || !size.is_finite() {
+        return 0.0;
+    }
+    let large = 4096.0 / size;
+    let [tx, ty] = [-bx * large, -by * large];
+    if !large.is_finite() || !tx.is_finite() || !ty.is_finite() {
+        return Path::from_svg(d).length();
+    }
+    Path::from_svg(&transform_svg_path(d, [large, 0.0, 0.0, large, tx, ty])).length() / large
 }
 
 /// How long a unit of the dashes of a shape is, which is path data `d`. With a `pathLength` they are
@@ -1146,12 +1154,12 @@ fn stroke_svg_path(shape: Shape, path: &SvgPath, line: &Path, to_box: [f32; 6], 
     // Rune's own pen is round on the screen. So this outlines the line where the pen is round, `k` units
     // to one of the pen, and takes the outline from there. A line much longer or wider than it is drawn
     // gets less, since Rune outlines none past its limits.
-    let Some([_, _, w, h]) = Path::from_svg(&transform_svg_path(&path.data, to_pen)).bounds() else { return shape };
+    let Some([bx, by, w, h]) = Path::from_svg(&transform_svg_path(&path.data, to_pen)).bounds() else { return shape };
     let k = long.min(MAX_STROKE_SPAN / 2.0 / w.max(h)).min(MAX_STROKE_WIDTH / 2.0 / path.width);
-    let line = flattened(&transform_svg_path(&path.data, mat_mul([k, 0.0, 0.0, k, 0.0, 0.0], to_pen)), 0.0);
+    let line = flattened(&transform_svg_path(&path.data, mat_mul([k, 0.0, 0.0, k, -bx * k, -by * k], to_pen)), 0.0);
     let Some([x, y, ..]) = line.bounds() else { return shape };
     let style = style(k);
-    let [a, b, c, d, left, top] = mat_mul(pen, [1.0 / k, 0.0, 0.0, 1.0 / k, x / k, y / k]);
+    let [a, b, c, d, left, top] = mat_mul(pen, [1.0 / k, 0.0, 0.0, 1.0 / k, bx + x / k, by + y / k]);
     line.subpaths.iter().flat_map(|line| runs(line, path.width * k, &style, ink.a >= 1.0)).fold(shape, |shape, (mut points, closed, style)| {
         for p in &mut points {
             *p = [p[0] - x, p[1] - y];

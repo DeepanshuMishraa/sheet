@@ -278,6 +278,15 @@ impl<'a> Writer<'a> {
         }
     }
 
+    fn axis_length(&self, value: &str, axis: usize) -> Option<f32> {
+        let raw = value.trim();
+        if let Some(pct) = raw.strip_suffix('%') {
+            pct.trim().parse::<f32>().ok().filter(|v| v.is_finite()).map(|p| p * self.view[axis] / 100.0)
+        } else {
+            svg_length(raw)
+        }
+    }
+
     fn view_dashes(&self, value: &str) -> Vec<f32> {
         if value.split(',').any(|part| part.trim().is_empty()) {
             return Vec::new();
@@ -347,8 +356,18 @@ impl<'a> Writer<'a> {
         for (own, name) in line.iter_mut().zip(LINE) {
             *own = svg_own(node, name).or(*own);
         }
+        let prev_view = self.view;
         if !root {
             to_box = mat_mul(to_box, parse_svg_transform(node.attributes.get("transform")));
+            if node.tag() == Some("svg") {
+                let x = node.attributes.get("x").and_then(|v| self.axis_length(v, 0)).unwrap_or(0.0);
+                let y = node.attributes.get("y").and_then(|v| self.axis_length(v, 1)).unwrap_or(0.0);
+                let nested_w = node.attributes.get("width").and_then(|v| self.axis_length(v, 0)).unwrap_or(self.view[0]);
+                let nested_h = node.attributes.get("height").and_then(|v| self.axis_length(v, 1)).unwrap_or(self.view[1]);
+                let (nested_view, fit) = svg_view(&node.attributes, nested_w, nested_h);
+                self.view = nested_view;
+                to_box = mat_mul(to_box, mat_mul([1.0, 0.0, 0.0, 1.0, x, y], fit));
+            }
         }
         let copy = self.copied(node, line, to_box);
         let round = round_d(node);
@@ -444,6 +463,7 @@ impl<'a> Writer<'a> {
             out.push_str("</defs>");
         }
         let _ = write!(out, "</{tag}>");
+        self.view = prev_view;
     }
 }
 
