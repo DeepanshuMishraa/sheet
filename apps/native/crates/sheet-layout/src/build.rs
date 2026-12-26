@@ -705,8 +705,8 @@ fn box_bounds(
             .get(sheet_model::frames::DEVICE_ATTRIBUTE)
             .and_then(|id| sheet_model::frames::DeviceFrame::by_id(id))
     {
-        let pad = (device.outset * device.scale(w.into(), h.into())) as f32 + 64.0;
-        paint = union_aabb(paint, [own[0] - pad, own[1] - pad, own[2] + pad, own[3] + pad]);
+        let [side, top, bottom] = device.outsets(w.into(), h.into()).map(|v| v as f32 + 64.);
+        paint = union_aabb(paint, [own[0] - side, own[1] - top, own[2] + side, own[3] + bottom]);
     }
     if let Some(fx) = s.effects.as_deref() {
         if !b.anonymous {

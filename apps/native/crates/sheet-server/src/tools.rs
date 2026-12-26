@@ -1076,7 +1076,7 @@ impl Call<'_> {
                 }
                 let (left, top) = placement.resolve(db, &doc, &page)?;
                 let name = opt_str(args, "name").map(str::to_owned).or(preset.map(|p| p.name.to_owned())).unwrap_or_else(|| "Frame".into());
-                let node = frame_node_with_device(FrameSpec {
+                let mut node = frame_node_with_device(FrameSpec {
                     parent: page.clone(),
                     order: doc.next_order(page.as_deref()),
                     name: &name,
@@ -1085,6 +1085,11 @@ impl Call<'_> {
                     left,
                     top,
                 }, device);
+                // Preserve createFrame's existing responsive phone container.
+                // A visual device choice in the editor should never add CSS.
+                if device.is_some() && let Node::Element(frame) = &mut node {
+                    frame.styles.insert("container-type".into(), "inline-size".into());
+                }
                 let id = node.id().to_owned();
                 let (revision, changed) = self.apply_ops(design, read_at, "Create frame", vec![Operation::NodeInsert { node }])?;
                 let mut result = json!({ "frameId": id, "name": name, "left": left, "top": top, "width": width, "height": height, "revision": revision, "changedNodeIds": changed });
