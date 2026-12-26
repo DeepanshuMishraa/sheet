@@ -2285,3 +2285,110 @@ fn export_starts_with_the_selected_layer_and_its_name() {
         assert_eq!(ed.export_file(db).expect("no selection").1, "untitled.html");
     });
 }
+
+fn frame_picker_runtime(size: (f32, f32)) -> rune::Runtime<App> {
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    let mut rt = rune::Runtime::new(app, crate::view, size, rune::Env::default());
+    rt.on_key = Some(crate::on_key);
+    rt.hooks.on_key_capture = Some(crate::on_key_capture);
+    rt.frame(0.);
+    rt.settle_all();
+    rt
+}
+
+#[test]
+fn frame_picker_quick_menu_sits_above_the_tool_and_inserts_one_undoable_device() {
+    use sheet_model::frames::{DeviceFrame, IPHONE_18_PRO};
+    let mut rt = frame_picker_runtime((640., 413.));
+    rt.click("tool/rect");
+    rt.click("tool/frame");
+    rt.settle_all();
+    rt.frame(0.2);
+    let ([x, y, w, h], _) = rt.presented("menu/panel").expect("menu");
+    let (tool, _) = rt.find("tool/frame").expect("frame tool");
+    let ([_, top, ..], _) = rt.presented("toolbar").expect("toolbar");
+    assert!((x + w / 2. - tool).abs() <= 1. && y >= 0. && y + h < top);
+    let revision = rt.state.editor().expect("editor").revision();
+    rt.click("menu/item/1/iPhone 18 Pro");
+    let ed = rt.state.editor().expect("editor");
+    assert!(rt.state.menu.is_none() && ed.frame_picker.is_none());
+    assert_eq!(ed.tool, Tool::Select);
+    let id = ed.selected.as_ref().expect("selected frame");
+    assert_eq!(ed.revision(), revision + 1);
+    assert_eq!(ed.doc.layer_name(id), IPHONE_18_PRO.name);
+    assert_eq!(DeviceFrame::of(&ed.doc.nodes[id]), IPHONE_18_PRO.device());
+    rt.state.with_editor(|ed, db| ed.undo(db));
+    assert!(rt.state.editor().expect("editor").doc.nodes.is_empty());
+}
+
+#[test]
+fn frame_picker_filters_dimensions_in_order_and_inserts_from_the_keyboard() {
+    use rune::{Key, KeyEvent};
+    let mut rt = frame_picker_runtime((960., 620.));
+    let press = |rt: &mut rune::Runtime<App>, key| {
+        rt.key(KeyEvent { key, mods: Default::default() });
+        rt.frame(0.016);
+    };
+    press(&mut rt, Key::Text("f".into()));
+    rt.click("menu/item/7/more");
+    rt.settle_all();
+    rt.frame(0.2);
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("frames/search") && e.focused));
+    press(&mut rt, Key::Text("pRo 11\"".into()));
+    assert!(rt.find("frames/preset/iPad Pro 11″").is_some());
+    assert!(rt.find("frames/preset/iPad Pro 13″").is_none());
+    rt.click("frames/clear");
+    press(&mut rt, Key::Text("1920 × 1080".into()));
+    assert!(rt.find("frames/preset/Full HD").is_some());
+    assert!(rt.find("frames/preset/Slide 16:9").is_some());
+    assert!(rt.find("frames/preset/Instagram story").is_none());
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Enter);
+    let ed = rt.state.editor().expect("editor");
+    assert!(ed.frame_picker.is_none());
+    let id = ed.selected.as_ref().expect("selected slide");
+    assert_eq!(ed.doc.layer_name(id), "Slide 16:9");
+    let e = ed.doc.element(id).expect("frame");
+    assert_eq!(e.styles["width"], "1920px");
+    assert_eq!(e.styles["height"], "1080px");
+}
+
+#[test]
+fn frame_picker_browses_categories_and_dismisses_without_changing_the_canvas() {
+    use rune::{Key, KeyEvent};
+    let mut rt = frame_picker_runtime((960., 620.));
+    let revision = rt.state.editor().expect("editor").revision();
+    let open = |rt: &mut rune::Runtime<App>| {
+        rt.click("tool/frame");
+        rt.click("menu/item/7/more");
+        rt.settle_all();
+        rt.frame(0.2);
+    };
+    open(&mut rt);
+    for group in sheet_model::frames::FRAME_PRESET_GROUPS {
+        rt.click(&format!("frames/group/{}", group.id));
+        rt.frame(0.016);
+        let first = group.presets[0];
+        assert!(rt.find(&format!("frames/preset/{}", first.name)).is_some());
+    }
+    rt.key(KeyEvent { key: Key::Text("xyz".into()), mods: Default::default() });
+    rt.frame(0.016);
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("No matching frames")));
+    rt.key(KeyEvent { key: Key::Enter, mods: Default::default() });
+    rt.click("frames/clear");
+    rt.key(KeyEvent { key: Key::Escape, mods: Default::default() });
+    rt.frame(0.4);
+    let ed = rt.state.editor().expect("editor");
+    assert!(ed.frame_picker.is_none());
+    assert_eq!(ed.revision(), revision);
+
+    open(&mut rt);
+    rt.click("frames/group/paper");
+    rt.frame(0.5);
+    assert!(rt.find("frames/preset/iPhone 18 Pro").is_none());
+    rt.click("frames/preset/A4");
+    let ed = rt.state.editor().expect("editor");
+    assert!(ed.frame_picker.is_none());
+    assert_eq!(ed.doc.layer_name(ed.selected.as_ref().expect("paper")), "A4");
+}

@@ -895,30 +895,7 @@ pub(crate) fn open_right(s: &mut App, tab: RightTab) {
 // ---------------------------------------------------------------------------------------------
 // The canvas card: toolbar, zoom, notices
 
-/// The frame sizes the `#` tool offers, grouped under captions in one scrolling list. Item
-/// ids are unique (rows are keyed by them), so the two shortcuts at the top get their own
-/// prefix.
-fn frame_menu() -> Menu {
-    let phone = sheet_model::frames::IPHONE_18_PRO;
-    let mut m = Menu::new("tool/frame", |s: &mut App, picked, _| {
-        let Some(name) = picked.strip_prefix("frame:").or_else(|| picked.strip_prefix("quick:")) else { return };
-        if let Some(preset) = sheet_model::frames::find_preset(name) {
-            s.with_editor(|e, db| e.add_preset_frame(db, preset));
-        }
-    })
-    .heading(tr!("Free frame · add Auto layout for flow"))
-    .item(Item::new("quick:Desktop", tr!("Desktop")).detail("1440 × 900"))
-    .item(Item::new(format!("quick:{}", phone.name), phone.name).detail(format!("{} × {}", phone.width, phone.height)));
-    for g in sheet_model::frames::FRAME_PRESET_GROUPS {
-        m = m.separator().heading(crate::i18n::text(g.label));
-        for p in g.presets {
-            m = m.item(Item::new(format!("frame:{}", p.name), crate::i18n::text(p.name)).detail(format!("{} × {}", p.width, p.height)));
-        }
-    }
-    m
-}
-
-fn toolbar(t: &Theme, ed: &Editor, keys: &Bindings) -> El {
+fn toolbar(t: &Theme, ed: &Editor, keys: &Bindings, frames_open: bool) -> El {
     let active = ed.tool;
     let accent_key = (
         t.accent_fill.r.to_bits(),
@@ -930,7 +907,7 @@ fn toolbar(t: &Theme, ed: &Editor, keys: &Bindings) -> El {
         t.accent_fg.b.to_bits(),
         t.accent_fg.a.to_bits(),
     );
-    memo("toolbar", (active, t.dark, t.vibrant_window(), accent_key, keys, crate::i18n::current()), || {
+    memo("toolbar", (active, frames_open, t.dark, t.vibrant_window(), accent_key, keys, crate::i18n::current()), || {
         let pick = |kind: Tool| {
             move |s: &mut App, _tx: &mut Tx| {
                 s.with_editor(|e, db| e.set_tool(db, kind));
@@ -947,7 +924,11 @@ fn toolbar(t: &Theme, ed: &Editor, keys: &Bindings) -> El {
             .child(el().w(4.0))
             .child(vdivider(t))
             .child(el().w(4.0))
-            .child(tool(t, "tool/frame", "hash", false).help(keys.hint(Command::Frame, tr!("Frame"))).on_press(|s: &mut App| s.open_frame_menu()))
+            .child(tool(t, "tool/frame", "frame-tool", false)
+                .label(tr!("Frame")).help(keys.hint(Command::Frame, tr!("Frame")))
+                .has_popup(rune::HasPopup::Menu).expanded(frames_open)
+                .fill(if frames_open { t.field } else { Color::TRANSPARENT })
+                .on_press(|s: &mut App| s.open_frame_menu()))
             .child(tool(t, "tool/rect", "square", active == Tool::Rect).help(keys.hint(Command::Rectangle, tr!("Rectangle"))).on_press(pick(Tool::Rect)))
             .child(tool(t, "tool/pen", "pen-tool", active == Tool::Pen).help(keys.hint(Command::Pen, tr!("Pen"))).on_press(pick(Tool::Pen)))
             .child(tool(t, "tool/text", "type", active == Tool::Text).help(keys.hint(Command::Text, tr!("Text"))).on_press(pick(Tool::Text)))
@@ -1073,10 +1054,6 @@ impl App {
         self.open_menu(m);
     }
 
-    pub fn open_frame_menu(&mut self) {
-        self.open_menu(frame_menu());
-    }
-
     pub fn layer_action(&mut self, id: &str, tx: &mut Tx) {
         if let Some(cmd) = Command::ALL.iter().find(|cmd| cmd.id() == id) {
             cmd.run(self, tx);
@@ -1132,7 +1109,7 @@ pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
                 None => el(),
             })
             .children(stack_zoom.then(|| row().w_full().pr(8.0).justify_end().child(zoom_controls())))
-            .child(toolbar(t, ed, &s.prefs.shortcuts)));
+            .child(toolbar(t, ed, &s.prefs.shortcuts, crate::frame_picker::menu_open(s))));
         #[cfg(target_os = "macos")]
         { center = macos::canvas_controls(t, s, ed, &layout, center); }
         #[cfg(not(target_os = "macos"))]
@@ -1149,6 +1126,9 @@ pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
     #[cfg(not(target_os = "macos"))]
     let mut root = workspace(t, s, ed, cx.chrome_insets(), &layout, center);
     if cx.is_reduced_motion() { root = root.instant_entrances(); }
+    if let Some(picker) = &ed.frame_picker {
+        root = root.child(crate::frame_picker::dialog(t, picker, cx.window_size()));
+    }
     if let Some(preview) = &ed.layout_preview {
         root = root.child(crate::editor::preview_dialog(t, preview));
     }

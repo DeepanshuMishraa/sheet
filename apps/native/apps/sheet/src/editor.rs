@@ -333,6 +333,7 @@ pub struct Editor {
     icons_used: std::cell::RefCell<Option<(u64, Rc<Vec<UsedIcon>>)>>,
     /// The "Create icon from SVG" dialog, while open.
     pub svg_draft: Option<SvgDraft>,
+    pub frame_picker: Option<crate::frame_picker::Picker>,
     /// A component being renamed in the Components panel: its id and the field.
     pub component_edit: Option<(String, TextEdit)>,
     /// A prop value or a new variant being typed in the instance inspector.
@@ -862,6 +863,7 @@ impl Editor {
             mode_edit: None,
             icons_used: std::cell::RefCell::new(None),
             svg_draft: None,
+            frame_picker: None,
             component_edit: None,
             prop_edit: None,
             reset_preview: None,
@@ -4691,21 +4693,26 @@ impl Editor {
 
     /// Adds a frame from the frame tool, beside what is on the page.
     pub fn add_frame(&mut self, db: &Db, w: f32, h: f32, name: &str) {
-        self.add_frame_with_device(db, w.into(), h.into(), name, None);
+        if let Some(id) = self.insert_frame(db, w.into(), h.into(), name, None) {
+            self.select(Some(id));
+        }
     }
 
     pub fn add_preset_frame(&mut self, db: &Db, preset: sheet_model::frames::FramePreset) {
-        self.add_frame_with_device(db, preset.width, preset.height, preset.name, preset.device());
+        self.set_tool(db, Tool::Select);
+        if let Some(id) = self.insert_frame(db, preset.width, preset.height, preset.name, preset.device()) {
+            self.select_media(id);
+        }
     }
 
-    fn add_frame_with_device(&mut self, db: &Db, width: f64, height: f64, name: &str, device: Option<sheet_model::frames::DeviceFrame>) {
+    fn insert_frame(&mut self, db: &Db, width: f64, height: f64, name: &str, device: Option<sheet_model::frames::DeviceFrame>) -> Option<NodeId> {
         use sheet_model::frames::{FrameSpec, frame_node_with_device};
         let (left, top) = if let Some(page) = self.page.as_deref().filter(|_| self.doc.is_bounded_page(&self.page)) {
             match self.doc.bounded_frame_spot(page, width, height, None, None) {
                 Ok(at) => at,
                 Err(message) => {
                     self.status = Some(message);
-                    return;
+                    return None;
                 }
             }
         } else {
@@ -4719,7 +4726,7 @@ impl Editor {
         let node = frame_node_with_device(spec, device);
         let id = node.id().to_owned();
         self.transact(db, Transaction::new("Add frame", vec![Operation::NodeInsert { node }]));
-        self.select(Some(id));
+        self.doc.nodes.contains_key(&id).then_some(id)
     }
 
     /// Where a layer drawn at page point `p` goes: the topmost free-positioned frame on the

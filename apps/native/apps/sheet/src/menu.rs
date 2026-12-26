@@ -18,6 +18,8 @@ use crate::widgets::{Felt, label};
 pub enum Anchor {
     /// Below the element with this key (a button, a chip).
     Key(String),
+    /// Centred above a button in the floating toolbar.
+    Above(String),
     /// At a point in window points (a right-click).
     Point([f32; 2]),
 }
@@ -386,7 +388,7 @@ pub fn view(t: &Theme, menu: &Menu, app: &App, window: f32) -> El {
     // Near the bottom a right-click menu moves up instead of shrinking to a scroll.
     let lowest = (window - height.min(MAX_HEIGHT) - GAP - 14.0).max(0.0);
     let (anchor_key, point) = match &menu.anchor {
-        Anchor::Key(k) => (k.clone(), None),
+        Anchor::Key(k) | Anchor::Above(k) => (k.clone(), None),
         Anchor::Point([x, y]) => (POINT_KEY.to_owned(), Some(el().key(POINT_KEY).absolute(*x, y.min(lowest)).size(1.0, 1.0))),
     };
     let branches = menu.entries.iter().any(|e| matches!(e, Entry::Item(i) if !i.children.is_empty()));
@@ -436,9 +438,16 @@ pub fn view(t: &Theme, menu: &Menu, app: &App, window: f32) -> El {
             if let Some(Menu { anchor: Anchor::Key(key), .. }) = s.menu.take() { tx.focus(key, true); }
         });
     }
+    let (side, align, gap) = if matches!(menu.anchor, Anchor::Above(_)) {
+        panel = panel.focus_group().focus_return(anchor_key.clone()).modal(true, |s: &mut App| s.menu = None);
+        // The toolbar extends six points beyond its buttons.
+        (Side::Top, Align::Center, 6.0 + 8.0)
+    } else {
+        (Side::Bottom, Align::Start, GAP)
+    };
     let panel = surface(t, panel)
         .child(col().key("menu/scroll").w_full().shrink().min_h(0.0).max_h(MAX_HEIGHT).scroll(rune::ScrollSpec::default()).child(list))
-        .anchored_fit(anchor_key, Side::Bottom, Align::Start, GAP)
+        .anchored_fit(anchor_key, side, align, gap)
         .animated_changes()
         .transition(Transition::scale(0.98).combined(Transition::opacity()))
         .transition_motion(mo::MENU_IN, mo::MENU_OUT)
