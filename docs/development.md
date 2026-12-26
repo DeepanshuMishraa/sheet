@@ -18,6 +18,8 @@ Keep workspace crates acyclic (`sheet-model` imports no database, rendering, or 
 | `apps/native/crates/sheet-server` | Loopback Streamable HTTP (port 4101 in dev, 4100 in release) and `--stdio` MCP server (`sheet-mcp`), 66 tools (`tools.json`), agent sessions & presence, `/ready`, `/api/asset/:id`, `/api/handoff/:token`, `/api/play/:token`, `/api/capture` |
 | `apps/native/crates/sheet-paper` | Paper clipboard conversion and desktop public file import. The importer reads the first guest snapshot from `sync.paper.design` and converts the file’s layer relationships to the clipboard format. |
 | `apps/native/crates/sheet-figma` | Figma clipboard, `.fig` file, and REST API import into editable layers, components, and variable modes |
+| `apps/native/crates/sheet-sketch` | Sketch archives to editable pages, with warnings for unsupported effects |
+| `apps/native/crates/sheet-penpot` | Penpot verbose archives (manifest version 1) to editable pages |
 | `apps/native/crates/sheet-icons` | Compressed Hugeicons (6,990), Lucide (2,100) and Phosphor (1,512 in six weights) data: search, editable `svg` node generation, restyling |
 | `apps/native/crates/sheet-kits` | UI kits from shadcn registries: the built-in shadcn/ui, reading and drawing other kits in a separate process, placing components as operations |
 | `apps/native/crates/sheet-shaders` | 30 Paper shaders: parameter registry, GLSL-to-WGSL translation via `naga`, GPU renderer, live player thread |
