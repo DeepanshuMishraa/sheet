@@ -503,8 +503,12 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
         .child(header::options(t, home));
     #[cfg(target_arch = "wasm32")]
     let tools = row().gap(8.0).items_center().children(crate::web::connection(t, s)).child(tools);
+    let actions = row().items_center().gap(8.).child(tools)
+        .child(el().w(1.).h(16.).fill(t.edge));
     #[cfg(not(target_arch = "wasm32"))]
-    let tools = row().gap(8.0).items_center().child(crate::pairing::button(t, s, compact)).child(tools);
+    let actions = actions.child(crate::pairing::button(t, s, compact));
+    let actions = actions.child(header::import(t, s, window_w < 600.))
+        .child(header::new_design(t, s, compact));
     let bar = row().w_full().h(HEADER).items_center().gap(10.0).window_drag();
     #[cfg(not(target_os = "macos"))]
     let bar = bar.pl(leading + 12.).pr(cx.chrome_insets().trailing + 12.);
@@ -518,7 +522,7 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
     let open_tabs = Some(crate::tabs::strip(t, s, None, cx.is_reduced_motion()));
     let bar = bar
         .child(row().grow(1.0).min_w(0.0).gap(10.0).items_center().child(place).children(open_tabs))
-        .child(row().gap(8.0).items_center().child(tools).child(header::new_design(t, s, compact)));
+        .child(actions);
 
     let pad = if compact { 16.0 } else { 24.0 };
     let width = (window_w - 2.0 * (GUTTER + pad)).min(MAX_W);
@@ -759,6 +763,92 @@ mod tests {
         assert_eq!(visible(&home), ["Design 20", "Design 21", "Design 22"]);
         home.list_view = true;
         assert!(visible(&home).is_empty());
+    }
+
+    #[test]
+    fn import_sits_below_its_button_and_leaves_sort_and_layout_in_more() {
+        for width in [1100., 800., 640., 540.] {
+            let app = App::init_at(":memory:".into(), true);
+            let mut rt = rune::Runtime::new(app, crate::view, (width, 620.), rune::Env::default());
+            rt.on_key = Some(crate::on_key);
+            rt.frame(0.);
+            let mut right = 0.;
+            for key in ["home/options", "home/pair", "home/import", "home/new"] {
+                let ([x, _, w, _], _) = rt.presented(key).expect(key);
+                assert!(x >= right && x + w <= width, "{width}: {key} at {x} + {w}");
+                right = x + w;
+            }
+            rt.click("home/options");
+            rt.frame(0.016);
+            assert_eq!(rt.state.menu.as_ref().unwrap().ids().collect::<Vec<_>>(), ["recent", "name", "grid", "list"]);
+            rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: Default::default() });
+            rt.frame(0.032);
+            rt.click("home/import");
+            rt.frame(0.048);
+            rt.settle_all();
+            rt.frame(0.3);
+            assert_eq!(rt.state.menu.as_ref().unwrap().ids().collect::<Vec<_>>(), ["figma", "paper", "sketch", "penpot"]);
+            let ([x, y, w, h], _) = rt.presented("home/import").unwrap();
+            let ([mx, my, mw, _], _) = rt.presented("menu/panel").unwrap();
+            assert!(my >= y + h && mx >= 0. && (mx + mw - x - w).abs() < 2., "menu below the trigger at {width}");
+        }
+    }
+
+    #[test]
+    fn import_from_the_keyboard_opens_paper_and_escape_cancels() {
+        use rune::Key;
+        let app = App::init_at(":memory:".into(), true);
+        let mut rt = rune::Runtime::new(app, crate::view, (960., 620.), rune::Env::default());
+        rt.on_key = Some(crate::on_key);
+        rt.frame(0.);
+        rt.update(|_, tx| tx.focus("home/import", true));
+        rt.frame(0.016);
+        for (key, expected) in [
+            (Key::Enter, "menu/item/0/figma"),
+            (Key::Escape, "home/import"),
+            (Key::Enter, "menu/item/0/figma"),
+            (Key::Down, "menu/item/1/paper"),
+            (Key::Enter, "paper/url"),
+        ] {
+            rt.key(rune::KeyEvent { key, mods: Default::default() });
+            rt.frame(0.016);
+            let focused = rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
+            assert_eq!(focused.as_deref(), Some(expected));
+        }
+        assert!(rt.state.menu.is_none() && rt.find("figma/choose-file").is_none());
+        rt.key(rune::KeyEvent { key: Key::Escape, mods: Default::default() });
+        rt.frame(0.032);
+        assert!(rt.state.figma_import.link_dialog.is_none());
+    }
+
+    #[test]
+    fn import_dialog_settles_and_respects_reduced_motion() {
+        for reduced in [false, true] {
+            let app = App::init_at(":memory:".into(), true);
+            let mut rt = rune::Runtime::new(app, crate::view, (960., 620.), rune::Env::default());
+            rt.set_system_reduced_motion(reduced);
+            rt.frame(0.);
+            rt.click("home/import");
+            rt.frame(0.016);
+            rt.settle_all();
+            rt.frame(0.016);
+            rt.click("menu/item/1/paper");
+            rt.frame(0.016);
+            let start = rt.presented("figma/link-dialog").unwrap();
+            rt.frame(0.05);
+            let during = rt.presented("figma/link-dialog").unwrap();
+            rt.settle_all();
+            rt.frame(0.016);
+            let end = rt.presented("figma/link-dialog").unwrap();
+            if reduced {
+                assert_eq!(start.0, end.0, "no movement with reduced motion");
+            } else {
+                assert!(start.0[1] > during.0[1] && during.0[1] > end.0[1], "{start:?} {during:?} {end:?}");
+            }
+            rt.click("figma/cancel");
+            rt.frame(0.016);
+            assert!(rt.state.figma_import.link_dialog.is_none());
+        }
     }
 
     #[test]

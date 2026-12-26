@@ -235,3 +235,17 @@ pub fn agent_logo_color(agent: sheet_setup::Agent, size: f32, ink: Color) -> El 
     let size = if agent == Agent::Codex { size * 1.3 } else { size };
     rune::icon(logo, size)
 }
+
+/// Publisher marks used next to the import source. Sketch and Penpot ship black
+/// and white versions of the same symbol, so they follow the theme's ink.
+pub mod imports {
+    use rune::Icon;
+
+    pub static FIGMA: Icon = Icon::svg("import/figma", include_str!("../icons/figma.svg"));
+    // https://paper.design/ (symbol from the header wordmark)
+    pub static PAPER: Icon = Icon::svg("import/paper", include_str!("../icons/paper.svg"));
+    // https://www.sketch.com/about-us/ (Sketch Media Kit, transparent symbol)
+    pub static SKETCH: Icon = Icon::svg("import/sketch", include_str!("../icons/sketch.svg"));
+    // https://design.penpot.app/images/favicon.svg
+    pub static PENPOT: Icon = Icon::svg("import/penpot", include_str!("../icons/penpot.svg"));
+}

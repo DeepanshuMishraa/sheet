@@ -15,15 +15,15 @@ fn code(app: &App) -> Option<String> {
 }
 
 #[test]
-fn pair_sits_beside_search_and_its_code_ends_with_the_panel() {
+fn pair_sits_beside_import_and_its_code_ends_with_the_panel() {
     let dir = tempfile::tempdir().expect("data");
     let (mut app, path) = app(&dir);
     app.pairing.phase = live(&path);
     let mut rt = rune::Runtime::new(app, crate::view, (1100., 760.), rune::Env::default());
     rt.on_key = Some(crate::on_key);
     rt.frame(0.);
-    let (pair, search) = (rt.find("home/pair").expect("pair"), rt.find("search").expect("search"));
-    assert!(pair.0 < search.0 && search.0 - pair.0 < 100. && (pair.1 - search.1).abs() < 4.);
+    let (pair, import) = (rt.find("home/pair").expect("pair"), rt.find("home/import").expect("import"));
+    assert!(pair.0 < import.0 && import.0 - pair.0 < 100. && (pair.1 - import.1).abs() < 4.);
     assert!(code(&rt.state).is_none());
     rt.click("home/pair");
     rt.settle_all();

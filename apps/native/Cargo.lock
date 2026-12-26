@@ -3717,6 +3717,7 @@ dependencies = [
  "sheet-layout",
  "sheet-model",
  "sheet-paper",
+ "sheet-penpot",
  "sheet-render",
  "sheet-server",
  "sheet-setup",

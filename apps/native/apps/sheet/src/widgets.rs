@@ -463,6 +463,17 @@ pub fn modal(t: &Theme, key: &str, panel: El, dismiss: impl Fn(&mut App) + 'stat
     dimmed(t, key, sheet.child(panel), dismiss)
 }
 
+/// Import comes from a compact menu. Settle the panel gently into place
+/// while the full-window scrim fades independently.
+pub fn import_modal(t: &Theme, key: &str, panel: El, dismiss: impl Fn(&mut App) + 'static) -> El {
+    let sheet = solid_sheet(t, col().key(key.to_owned()), 16.)
+        .animated_changes()
+        .transition(Transition::offset(0., 6.).combined(Transition::scale(0.985)))
+        .transition_motion(mo::ENTER, mo::EXIT)
+        .enter_in_instant();
+    dimmed(t, key, sheet.child(panel.clip_rounded(16.)), dismiss)
+}
+
 /// Settings keeps the window material behind its tab bar and inset reading pane.
 pub fn settings_modal(t: &Theme, panel: El) -> El {
     let dismiss = |s: &mut App| s.settings = None;

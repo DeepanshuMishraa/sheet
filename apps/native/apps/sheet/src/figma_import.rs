@@ -1,6 +1,9 @@
-//! Figma and Paper imports decode, plan, apply and prepare the page on workers. The editor
+//! Design imports decode, plan, apply and prepare the page on workers. The editor
 //! only installs the completed revision; progress never exposes a partial import.
 
+mod files;
+
+use files::FileKind;
 use std::collections::BTreeMap;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use std::path::PathBuf;
@@ -13,8 +16,8 @@ use sheet_figma::{FigmaImport, FileLink, Placement};
 use sheet_model::{Document, NodeId, Transaction};
 
 use crate::editor::Editor;
-use crate::theme::{Theme, ty};
-use crate::widgets::{field_input, label, modal, primary, secondary};
+use crate::theme::{Theme, mo, ty};
+use crate::widgets::{Felt, field_input, ghost, import_modal, label, primary, secondary};
 use crate::{App, Screen};
 
 #[derive(Clone)]
@@ -28,17 +31,49 @@ enum Destination {
 
 enum Source {
     Clipboard(String),
-    Files(Vec<FileHandle>),
+    Files(FileKind, Vec<FileHandle>),
     Link(FileLink, String),
     #[cfg(not(target_arch = "wasm32"))]
     Paper(sheet_paper::file::FileLink),
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Format { Figma, Paper }
+enum Format { Figma, Paper, Sketch, Penpot }
+
+impl Format {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Figma => "Figma",
+            Self::Paper => "Paper",
+            Self::Sketch => "Sketch",
+            Self::Penpot => "Penpot",
+        }
+    }
+
+    fn logo(self) -> &'static rune::Icon {
+        use crate::icons::imports;
+        match self {
+            Self::Figma => &imports::FIGMA,
+            Self::Paper => &imports::PAPER,
+            Self::Sketch => &imports::SKETCH,
+            Self::Penpot => &imports::PENPOT,
+        }
+    }
+
+    fn reading(self) -> &'static str {
+        match self {
+            Self::Figma => "Reading Figma data…",
+            Self::Paper => "Reading Paper data…",
+            Self::Sketch => "Reading Sketch data…",
+            Self::Penpot => "Reading Penpot data…",
+        }
+    }
+}
 
 enum Decoded {
     Figma(Box<FigmaImport>),
+    Sketch(sheet_sketch::SketchImport),
+    Penpot(sheet_penpot::PenpotImport),
     #[cfg(not(target_arch = "wasm32"))]
     Paper(sheet_paper::file::PaperFile),
 }
@@ -49,6 +84,8 @@ impl Decoded {
     fn name(&self) -> Option<&str> {
         match self {
             Self::Figma(file) => file.name(),
+            Self::Sketch(file) => file.name(),
+            Self::Penpot(file) => file.file_name(),
             #[cfg(not(target_arch = "wasm32"))]
             Self::Paper(file) => Some(&file.name),
         }
@@ -57,6 +94,12 @@ impl Decoded {
     fn apply(&self, db: &Db, target: &Target, into: &Destination, images: &sheet_render::Images, progress: &SharedProgress) -> Result<Completed, String> {
         match self {
             Self::Figma(file) => apply_figma(db, target, file, into, images, progress),
+            Self::Sketch(file) => save_import(db, target, images, progress, Format::Sketch, |doc| {
+                file.plan(doc, sheet_sketch::Placement::Pages).map(Prepared::from)
+            }),
+            Self::Penpot(file) => save_import(db, target, images, progress, Format::Penpot, |doc| {
+                file.plan(doc, sheet_penpot::Placement::Pages).map(Prepared::from)
+            }),
             #[cfg(not(target_arch = "wasm32"))]
             Self::Paper(file) => {
                 let pictures = std::cell::OnceCell::new();
@@ -79,6 +122,7 @@ pub struct Report {
     pub details: Vec<String>,
     pub advisories: Vec<String>,
     pub file_names: Vec<String>,
+    pub component_links: bool,
 }
 
 impl Report {
@@ -218,38 +262,7 @@ fn own_thread(work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
 #[cfg(target_arch = "wasm32")]
 use sheet_render::workers::spawn_background as own_thread;
 
-fn read(file: &FileHandle) -> Result<FigmaImport, String> {
-    match file.path() {
-        Some(path) => sheet_figma::from_path(path),
-        None => sheet_figma::from_named(file.name(), &file.read_bytes().map_err(|err| format!("Couldn't open {} ({err}).", file.name()))?),
-    }
-}
-
 impl App {
-    pub fn choose_figma_files(&mut self, tx: &mut Tx) {
-        if self.import_blocked() { return; }
-        let options = rune::FileDialogOptions {
-            title: tr!("Import Figma Design files").into(),
-            ..Default::default()
-        }
-        .filter("Figma Design", &["fig"]);
-        let target = self.editor().map(Target::of);
-        crate::files::pick(tx, options, move |s: &mut App, result, _| match result {
-            Ok(Some(files)) if !files.is_empty() => {
-                s.start_import_at(Source::Files(files), Destination::Pages, target)
-            }
-            Ok(Some(_)) => {}
-            Ok(None) => {}
-            Err(err) => s.import_error(format!("Couldn't open the file dialog ({err}).")),
-        });
-    }
-
-    pub fn open_figma_files(&mut self, files: Vec<FileHandle>) {
-        if !files.is_empty() {
-            self.start_import(Source::Files(files), Destination::Pages);
-        }
-    }
-
     pub fn paste_figma(&mut self, html: String) {
         let Some(editor) = self.editor() else { return };
         let origin = editor.to_page([editor.viewport[2] * 0.35, editor.viewport[3] * 0.35]);
@@ -339,12 +352,13 @@ impl App {
         let format = match &source {
             #[cfg(not(target_arch = "wasm32"))]
             Source::Paper(_) => Format::Paper,
-            _ => Format::Figma,
+            Source::Files(kind, _) => kind.format(),
+            Source::Link(..) | Source::Clipboard(_) => Format::Figma,
         };
         let names = match &source {
             #[cfg(not(target_arch = "wasm32"))]
             Source::Paper(_) => vec![tr!("Paper link").into()],
-            Source::Files(files) => files.iter().map(|file| file.name().to_owned()).collect(),
+            Source::Files(_, files) => files.iter().map(|file| file.name().to_owned()).collect(),
             Source::Clipboard(_) => vec!["Figma clipboard".into()],
             Source::Link(..) => vec!["Figma link".into()],
         };
@@ -358,10 +372,10 @@ impl App {
             Source::Clipboard(html) => sheet_render::workers::spawn_background(move || {
                 let _ = sender.send((None, sheet_figma::from_clipboard(&html).map(Decoded::figma)));
             }),
-            Source::Files(files) => own_thread(move || {
+            Source::Files(kind, files) => own_thread(move || {
                 for file in files {
-                    let imported = sheet_render::workers::background(|| read(&file));
-                    if sender.send((Some(file.name().to_owned()), imported.map(Decoded::figma))).is_err() {
+                    let imported = sheet_render::workers::background(|| kind.read(&file));
+                    if sender.send((Some(file.name().to_owned()), imported)).is_err() {
                         break;
                     }
                 }
@@ -390,7 +404,7 @@ impl App {
                     advisories: Vec::new(),
                 });
                 if let Some(editor) = self.editor_mut() {
-                    editor.status = Some(if format == Format::Paper { "Reading Paper data…" } else { "Reading Figma layers…" }.into());
+                    editor.status = Some(format.reading().into());
                     editor.figma_report = None;
                 } else if let Screen::Home(home) = &mut self.screen {
                     home.error = None;
@@ -469,13 +483,13 @@ impl App {
                         crate::relink::discover(self, job.revisions.clone(), tx);
                     }
                     if !job.received {
-                        self.import_error(if job.format == Format::Paper {
-                            tr!("The Paper import stopped. Try importing the link again.")
-                        } else {
-                            "The Figma import stopped before it could read any layers. Try importing a saved .fig file."
+                        self.import_error(match job.format {
+                            Format::Paper => tr!("The Paper import stopped. Try importing the link again."),
+                            Format::Figma => tr!("The Figma import stopped before it could read any layers. Try importing a saved .fig file."),
+                            Format::Sketch | Format::Penpot => tr!("The import stopped. Choose the file again."),
                         }.into());
                     } else if job.imported + job.failures > 1 {
-                        self.finish_figma_batch(job);
+                        self.finish_import_batch(job);
                     }
                 }
                 return true;
@@ -501,7 +515,7 @@ impl App {
         if new_design {
             if let Err(error) = &result {
                 job.failures += 1;
-                job.reports.extend([name.unwrap_or("Figma").to_owned(), error.clone()]);
+                job.reports.extend([name.unwrap_or(job.format.name()).to_owned(), error.clone()]);
                 self.import_error(error.clone());
                 return;
             }
@@ -514,7 +528,7 @@ impl App {
                 .filter(|editor| Some(&editor.design.id) != previous.as_ref())
             else {
                 job.failures += 1;
-                job.reports.extend([name.unwrap_or("Figma").to_owned(), "Couldn't create a design for the import.".into()]);
+                job.reports.extend([name.unwrap_or(job.format.name()).to_owned(), "Couldn't create a design for the import.".into()]);
                 self.import_error("Couldn't create a design for the import.".into());
                 return;
             };
@@ -588,7 +602,7 @@ impl App {
     }
 
     fn finish_import_apply(&mut self, job: &mut Job, result: Result<Completed, String>) {
-        let name = job.names.get(job.imported + job.failures).map(String::as_str).unwrap_or("Figma");
+        let name = job.names.get(job.imported + job.failures).map(String::as_str).unwrap_or(job.format.name());
         job.reports.push(name.to_owned());
         let editor = job.target.as_ref().and_then(|target| {
             let editor = match &mut self.screen {
@@ -610,7 +624,7 @@ impl App {
                         editor.pages_expanded = editor.doc.pages().len() > 1;
                         editor.fit();
                     } else {
-                        editor.reveal_figma_root(&done.root, &job.into);
+                        editor.reveal_import_root(&done.root, &job.into);
                     }
                     if done.assets { editor.refresh_assets(db); }
                     editor.status = Some(format!("{} See the import report in Export.", done.report.summary));
@@ -637,8 +651,8 @@ impl App {
         }
     }
 
-    fn finish_figma_batch(&mut self, job: Job) {
-        let summary = format!("Imported {} Figma files. {} failed.", job.imported, job.failures);
+    fn finish_import_batch(&mut self, job: Job) {
+        let summary = tr!("Imported {{0}} {{1}} files. {{2}} failed.", job.imported, job.format.name(), job.failures);
         let editor = job.target.as_ref().and_then(|target| {
             match &mut self.screen {
                 Screen::Editor(ed) if ed.design.id == target.design => Some(ed.as_mut()),
@@ -646,12 +660,15 @@ impl App {
             }
         });
         if let Some(ed) = editor {
-            ed.status = Some(if job.imported > 1 {
+            ed.status = Some(if job.format == Format::Figma && job.imported > 1 {
                 format!("{summary} Use File → Review Component Links to connect libraries.")
             } else {
                 format!("{summary} See the import report in Export.")
             });
-            ed.figma_report = Some(Report { summary, details: job.reports, advisories: job.advisories, file_names: job.names });
+            ed.figma_report = Some(Report {
+                summary, details: job.reports, advisories: job.advisories, file_names: job.names,
+                component_links: job.format == Format::Figma,
+            });
         } else {
             self.import_error(format!("{summary} {}", job.reports.join(" ")));
         }
@@ -685,7 +702,7 @@ fn apply_figma(db: &Db, target: &Target, import: &FigmaImport, into: &Destinatio
         tx.figma = Some(Box::new(plan.sources));
         details.extend(plan.warnings);
         let summary = format!("Imported {} Figma layers. {} use auto layout.", plan.layer_count, plan.flex_count);
-        let report = Report { summary, details, advisories: plan.advisories, ..Default::default() };
+        let report = Report { summary, details, advisories: plan.advisories, component_links: true, ..Default::default() };
         Ok(Prepared { tx, roots: plan.roots, report, assets })
     })
 }
@@ -711,7 +728,7 @@ fn save_import<'a>(
             else { set_progress(progress, "Applying layers and components…", completed, total); }
         };
         let result = match format {
-            Format::Figma => db.apply_import_with_progress(&target.design, base.0, &tx, &assets, &mut notify),
+            Format::Figma | Format::Sketch | Format::Penpot => db.apply_import_with_progress(&target.design, base.0, &tx, &assets, &mut notify),
             Format::Paper => db.apply_public_import(&target.design, (base.0, &base.1), &tx, &assets, &mut notify),
         };
         match result.map_err(|err| err.to_string())? {
@@ -743,12 +760,12 @@ impl Editor {
         let done = apply_figma(db, &Target::of(self), import, into, &self.images, &Default::default())?;
         self.accept_import(db, (done.base.0, &*done.base.1), done.revision, done.document, done.display);
         self.record_undo(done.inverse);
-        self.reveal_figma_root(&done.root, into);
+        self.reveal_import_root(&done.root, into);
         if done.assets { self.refresh_assets(db); }
         Ok(done.report)
     }
 
-    fn reveal_figma_root(&mut self, root: &str, into: &Destination) {
+    fn reveal_import_root(&mut self, root: &str, into: &Destination) {
         let inspector_was_open = self.right_open;
         self.reveal(root);
         if matches!(into, Destination::Pages) {
@@ -781,13 +798,13 @@ fn configured_token() -> Option<String> {
 pub fn progress_dialog(t: &Theme, state: &ImportState) -> Option<El> {
     let job = state.job.as_ref()?;
     let index = job.imported + job.failures;
-    let name = job.names.get(index).or_else(|| job.names.last()).map(String::as_str).unwrap_or("Figma");
+    let name = job.names.get(index).or_else(|| job.names.last()).map(String::as_str).unwrap_or(job.format.name());
     let progress = if index >= job.names.len() {
         Progress { stage: "Finishing import…", ..Default::default() }
     } else if job.applying.is_some() {
         job.progress.lock().unwrap_or_else(|error| error.into_inner()).clone()
     } else {
-        Progress { stage: if job.format == Format::Paper { "Reading Paper data…" } else { "Reading Figma data…" }, ..Default::default() }
+        Progress { stage: job.format.reading(), ..Default::default() }
     };
     let fraction = (progress.total > 0).then(|| progress.completed.min(progress.total) as f64 / progress.total as f64);
     let stage = crate::i18n::text(progress.stage);
@@ -806,22 +823,29 @@ pub fn progress_dialog(t: &Theme, state: &ImportState) -> Option<El> {
             stage.to_owned()
         }
     };
-    let heading = if job.format == Format::Paper { tr!("Importing from Paper") } else { tr!("Importing from Figma") };
+    let heading = tr!("Importing from {{0}}", job.format.name());
     let panel = col().w(400.).padding(20.).gap(12.)
-        .child(label(heading, ty::HEADING, t.ink))
+        .child(import_heading(t, job.format, &heading))
         .child(label(tr!("File {{0}} of {{1}} · {{2}}", (index + 1).min(job.names.len()), job.names.len(), name), ty::SM, t.muted_fg).wrap().w_full())
         .child(label(stage, ty::SM, t.ink).key("figma/progress/stage").wrap().w_full())
         .child(track)
         .child(label(tr!("{{0}}:{{1}} elapsed · Editing resumes when the import finishes.", elapsed / 60, format_args!("{:02}", elapsed % 60)), ty::XS, t.muted_fg).wrap().w_full());
-    Some(modal(t, "figma/import-progress", panel, |_| {}).role("dialog").label(if job.format == Format::Paper { heading } else { tr!("Figma import progress") }))
+    Some(import_modal(t, "figma/import-progress", panel, |_| {}).role("dialog").label(heading))
+}
+
+fn import_heading(t: &Theme, format: Format, title: &str) -> El {
+    row().w_full().items_center().gap(9.)
+        .child(rune::icon(format.logo(), 20.).color(t.ink).a11y_hidden())
+        .child(label(title.to_owned(), ty::TITLE, t.ink).role("heading"))
 }
 
 pub fn link_dialog(t: &Theme, dialog: &LinkDialog) -> El {
     let paper = dialog.format == Format::Paper;
-    let (title, field, key, placeholder) = if paper {
-        (tr!("Import Paper Link"), tr!("Public Paper URL"), "paper/url", "https://app.paper.design/file/…")
+    let title = tr!("Import from {{0}}", dialog.format.name());
+    let (field, key, placeholder) = if paper {
+        (tr!("Public Paper URL"), "paper/url", "https://app.paper.design/file/…")
     } else {
-        (tr!("Import Figma Link"), tr!("Figma Design URL"), "figma/url", "https://www.figma.com/design/…")
+        (tr!("Figma Design URL"), "figma/url", "https://www.figma.com/design/…")
     };
     let url = text_input(&dialog.url, ty::SM)
         .key(key).w_full().color(t.ink).label(field).placeholder(placeholder, t.muted_fg)
@@ -830,13 +854,13 @@ pub fn link_dialog(t: &Theme, dialog: &LinkDialog) -> El {
             None => &mut s.scratch,
         })
         .on_submit(App::submit_link);
-    let mut content = col().w(460.).padding(20.).gap(14.)
-        .child(label(title, ty::HEADING, t.ink))
+    let mut content = col().w(440.).padding(22.).gap(16.)
+        .child(import_heading(t, dialog.format, &title))
         .child(col().w_full().gap(5.)
-            .child(label(field, ty::SM, t.ink))
+            .child(label(field, ty::MEDIUM, t.ink))
             .child(field_input(t, url, key).h(34.)));
     if paper {
-        content = content.child(label(tr!("Imports all pages as editable layers. The file must be public."), ty::XS, t.muted_fg).wrap().w_full());
+        content = content.child(label(tr!("All pages will be imported as editable layers."), ty::SM, t.muted_fg).mt(-8.).wrap().w_full());
     } else {
         let hint = if configured_token().is_some() {
             tr!("Leave blank to use FIGMA_TOKEN.")
@@ -851,7 +875,7 @@ pub fn link_dialog(t: &Theme, dialog: &LinkDialog) -> El {
             })
             .on_submit(App::submit_link);
         content = content.child(col().w_full().gap(5.)
-            .child(label(tr!("Personal access token"), ty::SM, t.ink))
+            .child(label(tr!("Personal access token"), ty::MEDIUM, t.ink))
             .child(field_input(t, token, "figma/token").h(34.))
             .child(label(hint, ty::XS, t.muted_fg).wrap().w_full()));
     }
@@ -863,28 +887,31 @@ pub fn link_dialog(t: &Theme, dialog: &LinkDialog) -> El {
                 .w_full(),
         );
     }
-    content = content.child(
-        row()
-            .w_full()
-            .justify_end()
-            .gap(8.0)
-            .child(
-                secondary(t, "figma/cancel", tr!("Cancel")).on_press(|s: &mut App| {
+    let cancel = |s: &mut App| s.figma_import.link_dialog = None;
+    let actions = row().w_full().pt(4.).gap(8.).items_center()
+        .children((!paper).then(|| {
+            row().key("figma/choose-file").h(30.).px(8.).ml(-8.).gap(6.).items_center().radius(8.)
+                .hover(t.hover).focusable(true).felt().press_scale(mo::PRESS).motion(mo::HOVER)
+                .child(crate::icons::icon("file-import", 15., t.muted_fg))
+                .child(label(tr!("Choose .fig file…"), ty::MEDIUM, t.ink))
+                .on_press(|s: &mut App, tx: &mut Tx| {
                     s.figma_import.link_dialog = None;
-                }),
-            )
-            .child(primary(t, "figma/submit", tr!("Import")).on_press(App::submit_link)),
-    );
-    modal(t, "figma/link-dialog", content, |_| {})
-        .role("dialog")
-        .label(title)
-        .modal(false, |s: &mut App| s.figma_import.link_dialog = None)
+                    s.choose_figma_files(tx);
+                })
+        }))
+        .child(rune::el().grow(1.))
+        .child(ghost(t, "figma/cancel", tr!("Cancel")).h(30.).on_press(cancel))
+        .child(primary(t, "figma/submit", tr!("Import")).on_press(App::submit_link));
+    import_modal(t, "figma/link-dialog", content.child(actions), cancel)
+        .role("dialog").label(title).modal(false, cancel)
 }
 
 pub fn controls(t: &Theme, report: Option<&Report>) -> El {
     let mut body = col().w_full().gap(6.0);
     if let Some(report) = report {
-        body = body.child(secondary(t, "figma/review", tr!("Review component links…")).on_press(crate::relink::open));
+        if report.component_links {
+            body = body.child(secondary(t, "figma/review", tr!("Review component links…")).on_press(crate::relink::open));
+        }
         body = body.child(label(tr!("Import"), ty::LABEL, t.muted_fg)).child(label(crate::i18n::message(&report.summary), ty::SM, t.ink).wrap().w_full());
         // Advisories survive image notes and earlier files in a batch. Keep the
         // structured priority instead of inferring severity from warning text.
@@ -985,7 +1012,7 @@ mod tests {
         reports.push(early.clone());
         reports.extend((0..101).map(|index| format!("First file note {index}")));
         reports.push(late.clone());
-        app.finish_figma_batch(Job {
+        app.finish_import_batch(Job {
             format: Format::Figma,
             target: Some(target), into: Destination::Pages, receiver, applying: None,
             received: true, imported: 2, revisions: vec![], failures: 0, reports,
@@ -1074,7 +1101,7 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn finish_paper_import(rt: &mut Runtime<App>, timeout: u64) -> f64 {
+    pub(super) fn finish_design_import(rt: &mut Runtime<App>, timeout: u64) -> f64 {
         let deadline = Instant::now() + std::time::Duration::from_secs(timeout);
         let mut time = 0.;
         while rt.state.figma_import.is_importing() && Instant::now() < deadline {
@@ -1097,13 +1124,17 @@ mod tests {
         let path = directory.path().join("sheet.db");
         let app = App::init_at(path.clone(), true);
         let mut rt = Runtime::new(app, crate::view, (1200., 800.), rune::Env::default());
+        rt.frame(0.);
+        rt.click("home/import");
+        rt.frame(0.016);
+        rt.click("menu/item/1/paper");
+        rt.frame(0.032);
         rt.update(|app, tx| {
-            app.show_paper_link_dialog(tx);
             app.figma_import.link_dialog.as_mut().unwrap().url = TextEdit::new(url);
             app.submit_link(tx);
             assert!(app.figma_import.is_importing());
         });
-        finish_paper_import(&mut rt, 120);
+        finish_design_import(&mut rt, 120);
         let ed = match &rt.state.screen {
             Screen::Home(home) => panic!("Paper import failed: {:?}", home.error),
             Screen::Editor(ed) => ed,
@@ -1151,7 +1182,7 @@ mod tests {
         });
         sender.send((None, Ok(Decoded::Paper(file)))).unwrap();
         drop(sender);
-        let time = finish_paper_import(&mut rt, 10);
+        let time = finish_design_import(&mut rt, 10);
         assert!(rt.state.editor().is_some());
         rt.state.with_editor(|ed, db| {
             assert_eq!(ed.design.name, "Two posters");

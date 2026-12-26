@@ -4,11 +4,11 @@ use rune::{El, Tx, col, row};
 
 use super::Home;
 use crate::App;
-use crate::icons::{icon, solid};
-use crate::menu::{FIGMA_FILE, FIGMA_LINK, PAPER_LINK, Item, Menu};
+use crate::icons::{icon, imports};
+use crate::menu::{Anchor, Item, Menu};
 use crate::shortcuts::Command;
 use crate::theme::{Theme, ty};
-use crate::widgets::{accent_shell, icon_button, label};
+use crate::widgets::{accent_shell, chip_shell, icon_button, label};
 
 /// `compact` leaves only the plus.
 pub(super) fn new_design(t: &Theme, s: &App, compact: bool) -> El {
@@ -23,14 +23,44 @@ pub(super) fn new_design(t: &Theme, s: &App, compact: bool) -> El {
         })
 }
 
+pub(super) fn import(t: &Theme, s: &App, narrow: bool) -> El {
+    let open = s.menu.as_ref().is_some_and(|m| matches!(&m.anchor, Anchor::Key(key) if key == "home/import"));
+    let button = row().key("home/import").h(30.).px(if narrow { 8. } else { 11. }).gap(6.)
+        .radius(10.).continuous_corners().items_center();
+    let button = chip_shell(t, button, 10.).label(tr!("Import"))
+        .has_popup(rune::HasPopup::Menu).expanded(open).press_on_return();
+    let button = if narrow {
+        button.help(tr!("Import")).child(icon("file-import", 14., t.ink))
+    } else {
+        button.child(label(tr!("Import"), ty::MEDIUM, t.ink))
+            .child(icon("chevron-down", 11., if open { t.ink } else { t.muted_fg }))
+    };
+    button.on_press(|s: &mut App, tx: &mut Tx| {
+        let menu = Menu::new("home/import", |s, id, tx| match id {
+            "figma" if crate::LINKED => s.choose_figma_files(tx),
+            "figma" => s.show_figma_link_dialog(tx),
+            "paper" => s.show_paper_link_dialog(tx),
+            "sketch" => s.choose_sketch_files(tx),
+            "penpot" => s.choose_penpot_files(tx),
+            _ => {}
+        }).dropdown();
+        let menu = if crate::LINKED {
+            menu.item(Item::new("figma", "Figma").logo(&imports::FIGMA).detail(".fig"))
+        } else {
+            menu.item(Item::new("figma", "Figma").logo(&imports::FIGMA).detail(tr!("Link or .fig")))
+                .item(Item::new("paper", "Paper").logo(&imports::PAPER).detail(tr!("Link")))
+        };
+        s.open_menu(menu
+            .item(Item::new("sketch", "Sketch").logo(&imports::SKETCH).detail(".sketch"))
+            .item(Item::new("penpot", "Penpot").logo(&imports::PENPOT).detail(".penpot")));
+        tx.focus("menu/item/0/figma", tx.by_keys());
+    })
+}
+
 pub(super) fn options(t: &Theme, h: &Home) -> El {
     let (by_name, list) = (h.by_name, h.list_view);
-    icon_button(t, "home/options", "more", tr!("Sort, layout and import")).on_press(move |s: &mut App| {
-        let keys = &s.prefs.shortcuts;
+    icon_button(t, "home/options", "more", tr!("Sort and layout")).on_press(move |s: &mut App| {
         let menu = Menu::new("home/options", |s, id, tx| {
-            if let Some((_, _, import)) = [FIGMA_LINK, FIGMA_FILE, PAPER_LINK].into_iter().find(|(key, _, _)| *key == id) {
-                return import(s, tx);
-            }
             s.with_home(|h, _| {
                 match id {
                     "recent" | "name" => h.by_name = id == "name",
@@ -45,11 +75,7 @@ pub(super) fn options(t: &Theme, h: &Home) -> El {
             .item(Item::new("name", tr!("Name")).checked(by_name))
             .separator()
             .item(Item::new("grid", tr!("Grid")).checked(!list))
-            .item(Item::new("list", tr!("List")).checked(list))
-            .separator();
-        let menu = if crate::LINKED { menu } else { menu.item(Item::new(FIGMA_LINK.0, crate::i18n::text(FIGMA_LINK.1)).icon(&solid::LINK).keys(keys, Command::FigmaLink)) };
-        let menu = menu.item(Item::new(FIGMA_FILE.0, crate::i18n::text(FIGMA_FILE.1)).icon(&solid::FILE_IMPORT).keys(keys, Command::FigmaFile));
-        let menu = if crate::LINKED { menu } else { menu.item(Item::new(PAPER_LINK.0, crate::i18n::text(PAPER_LINK.1)).icon(&solid::LINK).keys(keys, Command::PaperLink)) };
+            .item(Item::new("list", tr!("List")).checked(list));
         s.open_menu(menu);
     })
 }

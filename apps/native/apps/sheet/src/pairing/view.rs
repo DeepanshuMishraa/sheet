@@ -4,10 +4,9 @@ use sheet_server::web::Browser;
 use super::{HOST, Pairing, Phase, Web};
 use crate::App;
 use crate::icons::icon;
-use crate::theme::{Theme, ty};
-use crate::widgets::{accent_shell, ghost, icon_button, label, modal, primary, primary_icon, switch};
+use crate::theme::{Theme, mo, ty};
+use crate::widgets::{Felt, ghost, icon_button, label, modal, primary, primary_icon, switch};
 
-/// Beside search, in the accent colour.
 pub fn button(t: &Theme, s: &App, compact: bool) -> El {
     let open = s.pairing.browsers().iter().filter(|b| b.connected()).count();
     let help = match open {
@@ -15,10 +14,11 @@ pub fn button(t: &Theme, s: &App, compact: bool) -> El {
         1 => tr!("Open in 1 browser now").to_owned(),
         n => tr!("Open in {{0}} browsers now", n),
     };
-    accent_shell(t, row().key("home/pair").h(30.).px(if compact { 8. } else { 12. }).gap(6.).radius(10.).continuous_corners().items_center())
+    row().key("home/pair").h(30.).px(8.).gap(6.).radius(10.).continuous_corners().items_center()
+        .focusable(true).felt().hover(t.hover).press_scale(mo::PRESS).motion(mo::HOVER)
         .label(tr!("Pair a browser")).help(help)
-        .child(icon("globe", 14., t.accent_fg))
-        .children((!compact).then(|| label(tr!("Pair"), ty::MEDIUM, t.accent_fg)))
+        .child(icon("globe", 14., t.muted_fg))
+        .children((!compact).then(|| label(tr!("Pair"), ty::MEDIUM, t.ink)))
         .on_press(|s: &mut App| Pairing::open(s))
 }
 
