@@ -439,14 +439,14 @@ fn direction_dir_and_flow_relative_properties_resolve_as_a_browser_does() {
 
     // The later declaration wins between a physical and a flow-relative longhand.
     let later = style(&kids[0]);
-    assert_eq!((later.margin.right, later.margin.left), (Length::px(9.0), Length::ZERO));
+    assert_eq!((later.margin.right.clone(), later.margin.left.clone()), (Length::px(9.0), Length::ZERO));
     let earlier = style(&kids[1]);
-    assert_eq!((earlier.margin.right, earlier.margin.left), (Length::px(3.0), Length::ZERO));
+    assert_eq!((earlier.margin.right.clone(), earlier.margin.left.clone()), (Length::px(3.0), Length::ZERO));
     let both = style(&kids[2]);
-    assert_eq!((both.padding.right, both.padding.left), (Length::px(1.0), Length::px(2.0)));
+    assert_eq!((both.padding.right.clone(), both.padding.left.clone()), (Length::px(1.0), Length::px(2.0)));
     assert_eq!(both.border.right.width, 4.0);
     assert_eq!(both.inset.left, Length::px(5.0));
-    assert_eq!(both.radius[0], [Length::px(6.0); 2]);
+    assert_eq!(both.radius[0], [Length::px(6.0), Length::px(6.0)]);
 
     // `text-align: right` stays physical; `direction` inherits.
     let p = style(&kids[3]);
@@ -455,7 +455,7 @@ fn direction_dir_and_flow_relative_properties_resolve_as_a_browser_does() {
     assert_eq!(TextAlign::Right.logical(Direction::Ltr), TextAlign::End);
     // A list's indent is `padding-inline-start`.
     let ul = style(&kids[4]);
-    assert_eq!((ul.padding.right, ul.padding.left), (Length::px(40.0), Length::ZERO));
+    assert_eq!((ul.padding.right.clone(), ul.padding.left.clone()), (Length::px(40.0), Length::ZERO));
 
     // `dir` sits under author rules; `dir="auto"` and `<bdi>` read the first strong character.
     assert_eq!(style(&kids[5]).direction, Direction::Ltr);
@@ -503,7 +503,7 @@ fn flow_relative_resets_inheritance_and_auto_direction_follow_the_resolved_side(
     assert_eq!(style(&d.roots[0]).margin.left, Length::ZERO);
     let child = d.index().children(&d.roots[1])[0].clone();
     let child = style(&child);
-    assert_eq!((child.padding.right, child.border.right.width), (Length::px(12.0), 3.0));
+    assert_eq!((child.padding.right.clone(), child.border.right.width), (Length::px(12.0), 3.0));
     // An Arabic-Indic digit has no strong direction; the letter after it decides.
     assert_eq!(style(&d.roots[2]).direction, Direction::Ltr);
     assert_eq!(style(&d.roots[3]).direction, Direction::Rtl);
@@ -685,11 +685,11 @@ fn attribute_bucketing_and_precomputed_sibling_positions_match_semantics() {
     let mixed_els: Vec<_> = d.index().children(&plan.roots[3]).iter().filter(|id| d.element(id).is_some()).cloned().collect();
     assert_eq!(mixed_els.len(), 5);
     // p1: first-of-type only; s1: first-of-type only; p2: neither; s2: last-of-type only; p3: last-of-type only
-    assert_eq!((style(&mixed_els[0]).padding.left, style(&mixed_els[0]).padding.right), (Length::px(9.0), Length::px(0.0)));
-    assert_eq!((style(&mixed_els[1]).padding.left, style(&mixed_els[1]).padding.right), (Length::px(9.0), Length::px(0.0)));
-    assert_eq!((style(&mixed_els[2]).padding.left, style(&mixed_els[2]).padding.right), (Length::px(0.0), Length::px(0.0)));
-    assert_eq!((style(&mixed_els[3]).padding.left, style(&mixed_els[3]).padding.right), (Length::px(0.0), Length::px(11.0)));
-    assert_eq!((style(&mixed_els[4]).padding.left, style(&mixed_els[4]).padding.right), (Length::px(0.0), Length::px(11.0)));
+    assert_eq!((style(&mixed_els[0]).padding.left.clone(), style(&mixed_els[0]).padding.right.clone()), (Length::px(9.0), Length::px(0.0)));
+    assert_eq!((style(&mixed_els[1]).padding.left.clone(), style(&mixed_els[1]).padding.right.clone()), (Length::px(9.0), Length::px(0.0)));
+    assert_eq!((style(&mixed_els[2]).padding.left.clone(), style(&mixed_els[2]).padding.right.clone()), (Length::px(0.0), Length::px(0.0)));
+    assert_eq!((style(&mixed_els[3]).padding.left.clone(), style(&mixed_els[3]).padding.right.clone()), (Length::px(0.0), Length::px(11.0)));
+    assert_eq!((style(&mixed_els[4]).padding.left.clone(), style(&mixed_els[4]).padding.right.clone()), (Length::px(0.0), Length::px(11.0)));
 }
 
 /// Selectors 4 §6.3: the `i` flag makes an attribute value comparison ASCII case-insensitive;
@@ -820,7 +820,7 @@ fn text_details_inherit_and_plain_text_carries_none() {
     let child = d.index().children(&d.roots[0])[0].clone();
     let child = style(&child);
     let text = child.text.as_deref().expect("details");
-    assert_eq!((text.indent, text.word_spacing, text.stroke_width), (32.0, 3.0, 2.0));
+    assert_eq!((text.indent.fixed(), text.word_spacing, text.stroke_width), (Some(32.0), 3.0, 2.0));
     assert_eq!((text.breaks, text.writing, text.balance), (WordBreak::Anywhere, Writing::VerticalRl, true));
     assert_eq!((text.line.style, text.line.thickness, text.line.offset), (LineStyle::Wavy, Some(3.0), Some(4.0)));
     assert!(style(&d.roots[1]).text.is_none() && style(&d.roots[1]).underline);
@@ -1029,7 +1029,7 @@ fn corners_keep_both_radii_through_shorthands_and_longhands() {
         r#"<div style="border-radius:9px;border-top-left-radius:50% 25%;border-top-right-radius:4px;border-bottom-right-radius:-3px;border-bottom-left-radius:1px 2px 3px"></div>"#,
     )
     .radius;
-    assert_eq!(mixed, [[Length::pct(50.0), Length::pct(25.0)], [px(4.0); 2], [px(9.0); 2], [px(9.0); 2]]);
+    assert_eq!(mixed, [[Length::pct(50.0), Length::pct(25.0)], [px(4.0), px(4.0)], [px(9.0), px(9.0)], [px(9.0), px(9.0)]]);
 
     for (value, longhands) in [
         ("6px 12px", ["6px", "12px", "6px", "12px"]),
@@ -1043,13 +1043,13 @@ fn corners_keep_both_radii_through_shorthands_and_longhands() {
         assert_eq!(into.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(), longhands, "{value}");
     }
     for bad in ["1px 2px 3px 4px 5px", "1px / 2px / 3px", "4px /", "/ 4px"] {
-        assert_eq!(style_of(&format!(r#"<div style="border-radius:{bad}"></div>"#)).radius, [[Length::ZERO; 2]; 4], "{bad}");
+        assert_eq!(style_of(&format!(r#"<div style="border-radius:{bad}"></div>"#)).radius, [const { [Length::ZERO; 2] }; 4], "{bad}");
     }
 
     let clip = style_of(r#"<div style="clip-path:inset(1px 2px round 20px / 10px)"></div>"#);
     let clip = clip.effects.as_deref().and_then(|fx| fx.clip.clone());
     let Some(crate::paint::ClipShape::Inset(sides, radii)) = clip else { panic!("{clip:?}") };
-    assert_eq!((sides, radii), ([px(1.0), px(2.0), px(1.0), px(2.0)], [[px(20.0), px(10.0)]; 4]));
+    assert_eq!((sides, radii), ([px(1.0), px(2.0), px(1.0), px(2.0)], [(); 4].map(|_| [px(20.0), px(10.0)])));
 }
 
 /// Every name of a corner's radius, with the corner it is in text that runs to the right.
@@ -1069,7 +1069,7 @@ fn a_longhand_counts_over_the_shorthand_beside_it_whatever_their_names() {
         }
     }
     for style in both("gap:1px;column-gap:2px;border:5px solid red;border-width:6px;border-bottom-width:7px;border-color:red;border-bottom-color:#00f") {
-        assert_eq!((style.row_gap, style.column_gap), (px(1.0), px(2.0)));
+        assert_eq!((style.row_gap.clone(), style.column_gap.clone()), (px(1.0), px(2.0)));
         assert_eq!([style.border.top.width, style.border.bottom.width], [6.0, 7.0]);
         assert_eq!([style.border.top.color.to_hex(), style.border.bottom.color.to_hex()], ["#ff0000", "#0000ff"]);
     }
@@ -1083,13 +1083,13 @@ fn a_radius_css_cannot_read_leaves_the_one_before_it() {
         for bad in ["invalid", "-3px", "1px 2px 3px", "auto"] {
             let css = format!("border-radius:20px / 8px;{longhand}:{bad}");
             for style in [style_over(&css, ""), style_over("", &css), style_over("border-radius:20px / 8px", &format!("{longhand}:{bad}"))] {
-                assert_eq!(style.radius, [ellipse; 4], "{longhand}: {bad}");
+                assert_eq!(style.radius, [(); 4].map(|_| ellipse.clone()), "{longhand}: {bad}");
             }
-            assert_eq!(style_over(&format!("{longhand}:5px"), &format!("{longhand}:{bad}")).radius[corner], [px(5.0); 2], "{longhand}: {bad}");
+            assert_eq!(style_over(&format!("{longhand}:5px"), &format!("{longhand}:{bad}")).radius[corner], [px(5.0), px(5.0)], "{longhand}: {bad}");
         }
     }
     for bad in ["invalid", "9px invalid", "9px / -1px", "1px 2px 3px 4px 5px"] {
-        assert_eq!(style_over("border-radius:20px / 8px", &format!("border-radius:{bad}")).radius, [ellipse; 4], "no corner of {bad} counts");
+        assert_eq!(style_over("border-radius:20px / 8px", &format!("border-radius:{bad}")).radius, [(); 4].map(|_| ellipse.clone()), "no corner of {bad} counts");
     }
     // One that only its variable makes invalid is `unset`, and words every property takes are valid.
     for value in ["var(--r)", "initial", "UNSET"] {
@@ -1210,9 +1210,9 @@ fn pictures_and_backgrounds_know_the_box_they_are_placed_in() {
     let position = |css: &str| style_of(&format!(r#"<div style="{css}"></div>"#)).object_position;
     let (px, pct) = (Length::px, Length::pct);
     for (css, want) in [
-        ("", [pct(50.0); 2]), ("object-position:left", [pct(0.0), pct(50.0)]), ("object-position:bottom", [pct(50.0), pct(100.0)]),
+        ("", [pct(50.0), pct(50.0)]), ("object-position:left", [pct(0.0), pct(50.0)]), ("object-position:bottom", [pct(50.0), pct(100.0)]),
         ("object-position:25% 10px", [pct(25.0), px(10.0)]), ("object-position:top right", [pct(100.0), pct(0.0)]),
-        ("object-position:right 4px bottom 25%", [Length::Calc { px: -4.0, pct: 100.0 }, pct(75.0)]), ("object-position:10px sideways", [pct(50.0); 2]),
+        ("object-position:right 4px bottom 25%", [Length::Calc { px: -4.0, pct: 100.0 }, pct(75.0)]), ("object-position:10px sideways", [pct(50.0), pct(50.0)]),
     ] {
         assert_eq!(position(css), want, "{css}");
     }
@@ -1241,9 +1241,9 @@ fn pictures_and_backgrounds_know_the_box_they_are_placed_in() {
     let tree = StyledTree::build(&d, &d.roots, Env { viewport: (800.0, 600.0) });
     let kids = d.index().children(&d.roots[0]).to_vec();
     let [told, plain] = [0, 1].map(|i| tree.nodes[tree.by_id[&kids[i]]].style.clone());
-    assert_eq!((told.object_fit, told.object_position, told.filter_blur()), (crate::style::ObjectFit::Cover, [px(1.0), px(2.0)], 3.0));
+    assert_eq!((told.object_fit, told.object_position.clone(), told.filter_blur()), (crate::style::ObjectFit::Cover, [px(1.0), px(2.0)], 3.0));
     assert_eq!(told.effects.as_deref().map(|fx| fx.background_origin_for(0)), Some(Content));
-    assert_eq!((plain.object_position, plain.effects.is_none()), ([pct(50.0); 2], true));
+    assert_eq!((plain.object_position.clone(), plain.effects.is_none()), ([pct(50.0), pct(50.0)], true));
 }
 
 /// The style of an element with a class whose rule sets `rule`, and `inline` over it.
@@ -1332,7 +1332,7 @@ fn a_background_told_to_inherit_takes_its_boxes_too() {
     assert_eq!((fx.background_origin_for(0), ends_at(fx.background_clip_for(0))), (Border, Padding));
     // The color ends at the lowest layer's box, though that layer has no picture.
     assert_eq!((fx.background_images.len(), fx.background_layer_count, ends_at(fx.color_clip())), (1, 2, Content));
-    assert_eq!((fx.background_size[0].as_str(), fx.background_position[0]), ("3px 4px", [Length::px(1.0), Length::px(2.0)]));
+    assert_eq!((fx.background_size[0].as_str(), fx.background_position[0].clone()), ("3px 4px", [Length::px(1.0), Length::px(2.0)]));
     assert!(child(layers, "").background_images().is_empty());
 
     // `text` is a box of the shorthand like any other, and the next shorthand takes it back.
@@ -1356,9 +1356,9 @@ fn signed_zero_radii_override_earlier_corners_while_negative_radii_do_not() {
     assert!(supports_declaration("border-top-width", "-0px"));
     assert!(!supports_declaration("border-top-width", "-1px"));
 
-    assert_eq!(style_over("border-top-left-radius:20px", "border-top-left-radius:-0px").radius[0], [Length::px(0.0); 2]);
-    assert_eq!(style_over("border-top-left-radius:20px", "border-top-left-radius:-0%").radius[0], [Length::pct(0.0); 2]);
-    assert_eq!(style_over("border-top-left-radius:20px", "border-top-left-radius:-3px").radius[0], [Length::px(20.0); 2]);
+    assert_eq!(style_over("border-top-left-radius:20px", "border-top-left-radius:-0px").radius[0], [Length::px(0.0), Length::px(0.0)]);
+    assert_eq!(style_over("border-top-left-radius:20px", "border-top-left-radius:-0%").radius[0], [Length::pct(0.0), Length::pct(0.0)]);
+    assert_eq!(style_over("border-top-left-radius:20px", "border-top-left-radius:-3px").radius[0], [Length::px(20.0), Length::px(20.0)]);
 }
 
 #[test]
@@ -1376,10 +1376,173 @@ fn position_grammar_rejects_same_axis_and_misordered_keywords() {
         assert!(!supports_declaration("object-position", bad), "should reject {bad}");
     }
     // Invalid `object-position` leaves both initial and earlier valid declarations intact.
-    assert_eq!(style_of(r#"<img style="object-position:left right">"#).object_position, [Length::pct(50.0); 2]);
+    assert_eq!(style_of(r#"<img style="object-position:left right">"#).object_position, [Length::pct(50.0), Length::pct(50.0)]);
     assert_eq!(style_over("object-position:right", "object-position:left right").object_position, [Length::pct(100.0), Length::pct(50.0)]);
     assert_eq!(style_of(r#"<img style="object-position:right 4px bottom 25%">"#).object_position, [
         Length::Calc { px: -4.0, pct: 100.0 },
         Length::Calc { px: 0.0, pct: 75.0 },
     ]);
+}
+
+#[test]
+fn math_functions_fold_fixed_lengths_and_keep_percentages_for_layout() {
+    let width = |value: &str| style_of(&format!(r#"<div style="width:{value};font-size:20px"></div>"#)).width;
+    for (value, px) in [
+        ("clamp(100px, 50px, 200px)", 100.0),
+        ("clamp(100px, 300px, 200px)", 200.0),
+        ("clamp(100px, 150px, 200px)", 150.0),
+        // The lower bound wins over a smaller upper one.
+        ("clamp(300px, 50px, 200px)", 300.0),
+        // The 800px viewport makes 2vw 16px.
+        ("clamp(1em, 2vw + 1em, 30px)", 30.0),
+        ("clamp(1em, 2vw + 1em, 3em)", 36.0),
+        ("min(300px, 10em, 40vw)", 200.0),
+        ("max(10px, 1em)", 20.0),
+        ("calc(min(80px, 100px) / 2 + 5px)", 45.0),
+        ("max(min(10px, 20px), 15px)", 15.0),
+        ("max(-10px, -4px)", -4.0),
+    ] {
+        assert_eq!(width(value).fixed(), Some(px), "{value}");
+    }
+    for (value, basis, px) in [
+        ("clamp(120px, 10%, 300px)", 400.0, 120.0),
+        ("clamp(120px, 50%, 300px)", 400.0, 200.0),
+        ("clamp(120px, 50%, 300px)", 800.0, 300.0),
+        ("min(100% - 32px, 1200px)", 390.0, 358.0),
+        ("min(100% - 32px, 1200px)", 1600.0, 1200.0),
+        ("max(50%, 300px)", 400.0, 300.0),
+        ("max(50%, 300px)", 800.0, 400.0),
+        ("min(100% - 40px, 60%, 500px)", 80.0, 40.0),
+        ("min(100% - 40px, 60%, 500px)", 200.0, 120.0),
+        ("min(100% - 40px, 60%, 500px)", 1000.0, 500.0),
+        ("calc(100% - min(25%, 60px) * 2)", 100.0, 50.0),
+        ("calc(100% - min(25%, 60px) * 2)", 1000.0, 880.0),
+        ("calc(max(10%, 30px) / 2)", 1000.0, 50.0),
+    ] {
+        let length = width(value);
+        assert_eq!(length.fixed(), None, "{value} depends on its reference box");
+        let got = length.resolve(basis).expect(value);
+        assert!((got - px).abs() < 0.001, "{value} of {basis}: {got}, not {px}");
+        // What the inspector shows is CSS for the same length.
+        let shown = width(&length.to_string()).resolve(basis);
+        assert!(shown.is_some_and(|shown| (shown - px).abs() < 0.001), "{value} shows as {length}, which is {shown:?} of {basis}");
+    }
+    // One invalid argument makes the declaration invalid, as in a browser.
+    for value in ["min(50%, auto)", "min()", "min(10px,)", "clamp(1px, 2px)", "max(10px, 3furlong)"] {
+        assert!(width(value).is_auto(), "{value}");
+        assert!(!crate::cascade::supports_declaration("width", value), "{value}");
+    }
+    assert!(crate::cascade::supports_declaration("width", "min(50%, 300px)"));
+}
+
+#[test]
+fn math_functions_compare_numbers_as_numbers() {
+    let width = |value: &str| style_of(&format!(r#"<div style="width:{value}"></div>"#)).width;
+    for (value, basis, px) in [
+        ("calc(100% / max(2, 3))", 600.0, 200.0),
+        ("calc(min(2, 3) * 10px)", 0.0, 20.0),
+        ("calc(10px * clamp(1, 5, 3))", 0.0, 30.0),
+        ("calc(100% / (min(1, 2) + max(1, 1.5) * 2))", 400.0, 100.0),
+        ("max(10px * min(4, 5), 5%)", 400.0, 40.0),
+    ] {
+        let got = width(value).resolve(basis);
+        assert!(got.is_some_and(|got| (got - px).abs() < 0.01), "{value} of {basis}: {got:?}");
+    }
+    // Numbers and lengths don't compare, a length can't divide, and a number is not a width.
+    for value in ["max(2, 10px)", "clamp(1px, 2, 3px)", "min(2, 3)", "calc(10px / max(1px, 2px))", "calc(10px / min(0, 1))"] {
+        assert!(width(value).is_auto(), "{value}");
+    }
+}
+
+#[test]
+fn a_fluid_font_size_scales_with_the_viewport_between_its_bounds() {
+    let base = Document::empty("d", "D", 0.0);
+    let html = r#"<h1 style="font-size:clamp(2rem, 1rem + 3vw, 4rem);line-height:max(1em, 40px)">Title</h1>"#;
+    let plan = base.import_html(html, sheet_model::html::Target::Append { parent: None }).expect("import");
+    let d = base.apply(&sheet_model::Transaction::new("T", plan.operations)).expect("apply").document;
+    for (viewport, size, line) in [(1000.0, 46.0, 46.0), (400.0, 32.0, 40.0), (3000.0, 64.0, 64.0)] {
+        let tree = StyledTree::build(&d, &d.roots, Env { viewport: (viewport, 600.0) });
+        let style = &tree.nodes[tree.by_id[&d.roots[0]]].style;
+        assert_eq!((style.font_size, style.line_height), (size, crate::style::LineHeight::Px(line)), "{viewport}");
+    }
+}
+
+#[test]
+fn only_a_negative_literal_is_an_invalid_radius_and_math_below_zero_is_not() {
+    use crate::length::negative_literal;
+    for negative in ["-3px", " -0.5%", "-1e2px", "-2"] {
+        assert!(negative_literal(negative), "{negative}");
+    }
+    for other in ["3px", "-0px", "-0%", "calc(-3px)", "min(-3px, 50%)", "-moz-calc(1px)", "auto", ""] {
+        assert!(!negative_literal(other), "{other}");
+    }
+    let radius = |value: &str| style_over("border-top-left-radius:20px", &format!("border-top-left-radius:{value}")).radius[0][0].clone();
+    assert_eq!(radius("-3px"), Length::px(20.0), "keeps the one before it");
+    assert_eq!(radius("calc(-3px)"), Length::px(-3.0), "counts, and is drawn as 0");
+    assert_eq!(radius("min(50%, 8px)").resolve(10.0), Some(5.0));
+}
+
+#[test]
+fn gradient_stops_and_halfway_points_take_math() {
+    use crate::paint::{Image, parse_image};
+    let image = "linear-gradient(90deg, red min(20%, 30px), max(30%, 50px), blue clamp(60px, 80%, 500px), lime calc(100% - 10px))";
+    let Some(Image::Linear { stops, .. }) = parse_image(image) else { panic!("linear") };
+    assert_eq!(stops.list.len(), 3, "the lone length is a halfway point");
+    let at = |line: f32| {
+        let [a, b, c] = &stops.list[..] else { panic!("three stops") };
+        [&a.at, &a.hint, &b.at, &c.at].map(|at| at.as_ref().expect("a position").resolve(line))
+    };
+    let near = |got: [f32; 4], want: [f32; 4]| assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-5), "{got:?}, not {want:?}");
+    near(at(100.0), [0.2, 0.5, 0.8, 0.9]);
+    near(at(1000.0), [0.03, 0.3, 0.5, 0.99]);
+    assert!(at(0.0).iter().all(|at| at.is_finite()), "a box with no room still has a gradient");
+
+    let Some(Image::Radial { stops, .. }) = parse_image("radial-gradient(red, blue min(50%, 40px))") else { panic!("radial") };
+    assert_eq!(stops.list[1].at.as_ref().map(|at| at.resolve(200.0)), Some(0.2));
+    let Some(Image::Conic { stops, .. }) = parse_image("conic-gradient(red 25%, blue 180deg)") else { panic!("conic") };
+    assert_eq!(stops.list.iter().map(|s| s.at.as_ref().map(|at| at.resolve(0.0))).collect::<Vec<_>>(), [Some(0.25), Some(0.5)]);
+}
+
+#[test]
+fn text_indent_takes_math_and_inherits_it() {
+    let base = Document::empty("d", "D", 0.0);
+    let html = r#"<div style="text-indent:min(10%, 30px)"><p>a</p><p style="text-indent:initial">b</p><p style="text-indent:auto">c</p></div>"#;
+    let plan = base.import_html(html, sheet_model::html::Target::Append { parent: None }).expect("import");
+    let d = base.apply(&sheet_model::Transaction::new("T", plan.operations)).expect("apply").document;
+    let tree = StyledTree::build(&d, &d.roots, Env { viewport: (800.0, 600.0) });
+    let kids = d.index().children(&d.roots[0]).to_vec();
+    let text = |id: &str| tree.nodes[tree.by_id[id]].style.text.clone();
+    for id in [&d.roots[0], &kids[0], &kids[2]] {
+        let text = text(id).expect("details");
+        assert!(text.shapes(), "the shaper hears of it");
+        assert_eq!([200.0, 1000.0].map(|width| text.indent_in(width)), [20.0, 30.0]);
+    }
+    assert_eq!(text(&kids[1]), None);
+}
+
+#[test]
+fn shorthands_and_positions_take_math_like_their_longhands() {
+    let fx = |css: &str| style_of(&format!(r#"<div style="{css}"></div>"#));
+    let border = fx("font-size:20px;border:max(1px, 0.2em) solid #000").border.top;
+    assert_eq!(border.used_width(), 4.0);
+    for (font, size, line) in [
+        ("italic 700 clamp(10px, 2vw, 30px)/1.5 Inter", 16.0, crate::style::LineHeight::Factor(1.5)),
+        ("400 calc(20px / 2 + 8px)/max(10px, 24px) Inter", 18.0, crate::style::LineHeight::Px(24.0)),
+        ("max(12px, 1vw) / 2 Inter", 12.0, crate::style::LineHeight::Factor(2.0)),
+        ("12px Inter", 12.0, crate::style::LineHeight::Normal),
+    ] {
+        let s = fx(&format!("font:{font}"));
+        assert_eq!((s.font_size, s.line_height), (size, line), "{font}");
+        assert!(s.font_family.contains("Inter"), "{font}");
+    }
+    let line = fx("text-decoration:underline max(2px, 0.05em) red").text.as_deref().map(|t| t.line.thickness);
+    assert_eq!(line, Some(Some(2.0)));
+
+    let layered = fx("background:linear-gradient(red, blue) right min(10%, 20px) top 0 / min(100%, 40px) 20px no-repeat");
+    let effects = layered.effects.as_deref().expect("effects");
+    assert_eq!(effects.background_size, ["min(100%, 40px) 20px"]);
+    let object = fx("object-position:right min(10%, 20px) bottom max(10%, 20px)").object_position;
+    // Of the room left over: as far from the far edge as it says.
+    assert_eq!(object.each_ref().map(|at| at.resolve(100.0)), [Some(90.0), Some(80.0)]);
+    assert_eq!(object.each_ref().map(|at| at.resolve(1000.0)), [Some(980.0), Some(900.0)]);
 }

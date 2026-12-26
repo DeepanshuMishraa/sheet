@@ -21,9 +21,9 @@ pub fn is_field(name: &str) -> bool {
     PADS.contains(&name) || matches!(name, "row-gap" | "column-gap")
 }
 
-fn padding(style: &ComputedStyle) -> [Length; 4] {
-    let p = style.padding;
-    [p.top, p.right, p.bottom, p.left]
+fn padding(style: &ComputedStyle) -> [&Length; 4] {
+    let p = &style.padding;
+    [&p.top, &p.right, &p.bottom, &p.left]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +41,7 @@ pub struct Handle {
     pub value: f32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Values {
     pads: [f32; 4],
     gap: f32,
@@ -49,11 +49,9 @@ pub struct Values {
     reverse: bool,
 }
 
-fn used(length: Length, reference: f32) -> f32 {
-    match length {
-        Length::Calc { px, .. } if px != 0.0 => px,
-        _ => length.resolve(reference).unwrap_or(0.0),
-    }.max(0.0)
+/// The points a gap comes to in a content box `reference` points across.
+fn used(length: &Length, reference: f32) -> f32 {
+    length.resolve(reference).unwrap_or(0.0).max(0.0)
 }
 
 fn overlaps([x, y, w, h]: [f32; 4], [a, b, c, d]: [f32; 4]) -> bool {
@@ -75,15 +73,15 @@ impl Editor {
         let s = self.target_style()?;
         let frame = &self.layout.boxes[*self.layout.by_node.get(self.selected.as_ref()?)?];
         match name {
-            "row-gap" => Some(used(s.row_gap, frame.content_size.1)),
-            "column-gap" => Some(used(s.column_gap, frame.content_size.0)),
+            "row-gap" => Some(used(&s.row_gap, frame.content_size.1)),
+            "column-gap" => Some(used(&s.column_gap, frame.content_size.0)),
             _ => None,
         }
     }
 
     fn spacing_values(&self) -> Option<Values> {
         let id = self.selected.as_deref()?;
-        let element = self.doc.element(id)?;
+        self.doc.element(id)?;
         let s = self.target_style()?;
         if !(s.display.is_flex() || s.display.is_grid()) || !self.can_move(id) || self.in_instance.contains(id)
             || !s.transforms().is_empty() || !s.visible || !self.additional_selection.is_empty()
@@ -91,18 +89,10 @@ impl Editor {
             return None;
         }
         let b = &self.layout.boxes[*self.layout.by_node.get(id)?];
-        let parent = element.parent_id.as_ref().and_then(|p| self.layout.by_node.get(p)).copied().unwrap_or(0);
-        let parent = &self.layout.boxes[parent];
-        let reference = if matches!(s.position, Position::Absolute | Position::Fixed) {
-            let border = self.styled.nodes[parent.styled].style.border;
-            parent.rect[2] - border.left.used_width() - border.right.used_width()
-        } else {
-            parent.content_size.0
-        };
         let row = matches!(s.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
         Some(Values {
-            pads: padding(s).map(|length| used(length, reference)),
-            gap: if row { used(s.column_gap, b.content_size.0) } else { used(s.row_gap, b.content_size.1) },
+            pads: b.padding,
+            gap: if row { used(&s.column_gap, b.content_size.0) } else { used(&s.row_gap, b.content_size.1) },
             property: self.main_gap(),
             reverse: matches!(s.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse),
         })

@@ -161,6 +161,37 @@ fn scrubbing_relative_spacing_starts_at_used_pixels_and_can_return_to_its_source
 }
 
 #[test]
+fn math_spacing_shows_the_room_layout_gave_it() {
+    let mut app = scene("<div style='width:400px;height:300px'><div style='display:flex;box-sizing:border-box;width:300px;height:200px;padding:calc(10px + 5%) max(4px, 2%) min(1%, 90px);column-gap:min(50%, 24px);row-gap:calc(10% + 2px)'><div style='width:20px'></div><div style='width:20px'></div></div></div>");
+    app.with_editor(|ed, db| {
+        let child = ed.index.children(ed.selected.as_deref().expect("parent"))[0].clone();
+        ed.select(Some(child));
+        let shown = ed.spacing_values().expect("flex");
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        // Padding is of the 400px around the box, the gap of the room inside it.
+        assert!(shown.pads.iter().zip([30., 8., 4., 8.]).all(|(&a, b)| near(a, b)) && shown.gap == 24., "{shown:?}");
+        assert!(ed.spacing_scrub_start("row-gap").is_some_and(|gap| near(gap, 18.6)));
+        // A drag goes on from there.
+        ed.begin_scrub("padding-top");
+        ed.scrub_to(9.0);
+        assert_eq!(ed.style("padding-top").map(|v| sheet_css::cascade::split_important(v).0), Some("39px".into()));
+        ed.end_scrub(db, true);
+    });
+}
+
+#[test]
+fn padding_handles_follow_the_grid_track_around_the_frame() {
+    let mut app = scene("<div style='display:grid;grid-template-columns:200px 200px;column-gap:20px;width:420px;height:100px'><div data-name='Cell' style='display:flex;padding-left:max(4px, 10%);padding-top:10%'></div></div>");
+    app.with_editor(|ed, _| {
+        let cell = ed.doc.nodes.keys().find(|id| ed.doc.layer_name(id) == "Cell").cloned().expect("cell");
+        ed.select(Some(cell));
+        // 10% of the 200px track, not of the 420px grid.
+        assert_eq!(ed.spacing_values().expect("flex").pads, [20., 0., 0., 20.]);
+        assert_eq!(ed.spacing_scrub_start("padding-left"), Some(20.));
+    });
+}
+
+#[test]
 fn distributed_gaps_have_previewable_conversion_not_a_fixed_handle() {
     let mut app = scene("<div style='display:flex;justify-content:space-between;align-items:center;width:576px;height:144px;gap:8px 18px'><div style='width:298px;height:96px'></div><div style='width:144px;height:144px'></div></div>");
     app.with_editor(|ed, db| {

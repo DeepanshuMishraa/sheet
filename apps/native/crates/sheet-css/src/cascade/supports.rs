@@ -1,4 +1,4 @@
-use crate::{Length, color::parse_color, length::{Units, parse_length}, paint, selector::{Pseudo, Selector}, style, tokens};
+use crate::{color::parse_color, length::{Units, parse_length}, paint, selector::{Pseudo, Selector}, style, tokens};
 
 pub fn supports_matches(query: &str) -> bool {
     fn condition(s: &str, depth: u8) -> Option<bool> {
@@ -72,7 +72,7 @@ pub fn supports_declaration(property: &str, value: &str) -> bool {
     if name.starts_with("--") { return name.len() > 2 && !name.contains(char::is_whitespace); }
     let units = Units { em: 16., rem: 16., vw: 1280., vh: 720. };
     let numeric = |s: &str| s.parse::<f32>().ok().filter(|n| n.is_finite());
-    let size = |s: &str| matches!(parse_length(s, &units), Some(Length::Calc { px, pct }) if px.is_finite() && pct.is_finite());
+    let size = |s: &str| parse_length(s, &units).and_then(|l| l.resolve(100.)).is_some_and(f32::is_finite);
     let wide = matches!(v, "initial" | "inherit" | "unset" | "revert")
         || v.contains("var(") && v.match_indices("var(").all(|(at, _)| {
             v[at + 4..].trim_start().starts_with("--") && !v[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_')

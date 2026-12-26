@@ -58,7 +58,7 @@ impl BoxTransform {
         let resolved = [origin[0].resolve(w).unwrap_or(w * 0.5), origin[1].resolve(h).unwrap_or(h * 0.5)];
         let matrix = transforms.iter().fold(Self::IDENTITY, |m, transform| {
             let next = match *transform {
-                Transform::Translate(tx, ty) => [1.0, 0.0, 0.0, 1.0, tx.resolve(w).unwrap_or(0.0), ty.resolve(h).unwrap_or(0.0)],
+                Transform::Translate(ref tx, ref ty) => [1.0, 0.0, 0.0, 1.0, tx.resolve(w).unwrap_or(0.0), ty.resolve(h).unwrap_or(0.0)],
                 Transform::Scale(sx, sy) => [sx, 0.0, 0.0, sy, 0.0, 0.0],
                 Transform::Rotate(r) => {
                     let (sin, cos) = r.sin_cos();
@@ -226,11 +226,11 @@ pub(crate) fn tile_size(size: &str, w: f32, h: f32, natural: Option<(f32, f32)>)
         let px = parse_length(v, &Units { em: 16.0, rem: 16.0, vw: 0.0, vh: 0.0 })?.resolve(full)?;
         (px.is_finite() && px >= 0.0).then_some(Some(px))
     };
-    let mut parts = size.split_whitespace();
-    let (x, y) = (parts.next()?, parts.next().unwrap_or("auto"));
-    if parts.next().is_some() {
-        return None;
-    }
+    let (x, y) = match sheet_css::tokens::split_ws(size)[..] {
+        [x] => (x, "auto"),
+        [x, y] => (x, y),
+        _ => return None,
+    };
     let ratio = natural.filter(|(nw, nh)| *nw > 0.0 && *nh > 0.0).map(|(nw, nh)| nw / nh);
     match (side(x, w)?, side(y, h)?) {
         (Some(tw), Some(th)) => Some((tw, th)),
@@ -1826,7 +1826,7 @@ impl Paint<'_> {
         let frame = el().absolute(x, y).size(cw, ch);
         let frame = match self.images.get(src) {
             Some((px, natural)) => {
-                let [x, y, dw, dh] = object_fit_rect(s.object_fit, s.object_position, natural, cw, ch);
+                let [x, y, dw, dh] = object_fit_rect(s.object_fit, &s.object_position, natural, cw, ch);
                 frame.child(el().absolute(x, y).size(dw, dh).pixels(&px))
             }
             // Loading, or broken: a quiet box the image's size, as a browser leaves.

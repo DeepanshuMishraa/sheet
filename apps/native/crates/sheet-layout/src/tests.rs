@@ -265,3 +265,189 @@ fn a_box_keeps_the_padding_its_percentages_resolve_to() {
     assert_eq!((padding("plain"), padding("pic")), ([0.0; 4], [0.0, 50.0, 0.0, 50.0]));
     assert_eq!(padding("out"), [2.0; 4]);
 }
+
+/// Lays out `html` on an empty 1000×800 page; ids are the `id` attributes.
+fn lay_html(html: &str) -> (Document, Layout) {
+    let base = Document::empty("d", "D", 0.0);
+    let plan = base.import_html(html, sheet_model::html::Target::Append { parent: None }).expect("import");
+    let doc = base.apply(&sheet_model::Transaction::new("Import", plan.operations)).expect("apply").document;
+    let st = StyledTree::build(&doc, &doc.ordered_roots(), Env { viewport: (1000.0, 800.0) });
+    let l = layout(&st, (1000.0, 800.0), &mut Fixed);
+    (doc, l)
+}
+
+fn named((doc, l): &(Document, Layout), name: &str) -> [f32; 4] {
+    let id = doc.nodes.keys().find(|id| doc.element(id).is_some_and(|e| e.attributes.get("id").is_some_and(|v| v == name)));
+    rect(l, id.unwrap_or_else(|| panic!("#{name}")))
+}
+
+#[test]
+fn math_functions_resolve_against_the_containing_block() {
+    for (container, value, want) in [
+        (400, "clamp(120px, 10%, 300px)", 120.0),
+        (400, "clamp(120px, 50%, 300px)", 200.0),
+        (800, "clamp(120px, 50%, 300px)", 300.0),
+        (390, "min(100% - 32px, 1200px)", 358.0),
+        (400, "max(50%, 300px)", 300.0),
+        (400, "min(100% - 40px, 60%, 500px)", 240.0),
+        (400, "calc(100% - 50px)", 350.0),
+        // Below zero is zero.
+        (400, "calc(50% - 300px)", 0.0),
+        (400, "min(10%, 100% - 500px)", 0.0),
+    ] {
+        let page = lay_html(&format!(
+            r#"<div style="width:{container}px;height:{container}px"><div id="size" style="width:{value};height:{value}"></div>
+            <div id="max" style="max-width:{value};height:1px"></div><div id="min" style="width:0;min-width:{value};height:1px"></div>
+            <div style="display:flex"><div id="basis" style="flex:0 0 {value};height:1px"></div></div></div>"#
+        ));
+        let [_, _, w, h] = named(&page, "size");
+        assert_eq!((w, h), (want, want), "{value} in a {container}px box");
+        for limit in ["max", "min", "basis"] {
+            assert_eq!(named(&page, limit)[2], want, "{limit}: {value} in a {container}px box");
+        }
+    }
+}
+
+#[test]
+fn percentages_in_math_are_of_the_box_css_says() {
+    // Padding is of the container's width on every side.
+    let padded = lay_html(r#"<div style="width:400px;height:100px"><div id="box" style="padding:min(10%, 24px) 0 0 calc(10px + 5%)"><div id="in" style="height:10px"></div></div></div>"#);
+    let ([x, y, ..], inside) = (named(&padded, "box"), named(&padded, "in"));
+    assert_eq!([inside[0] - x, inside[1] - y, inside[2]], [30.0, 24.0, 370.0]);
+
+    // An absolute box's percentages are of the padding box around it, padding included.
+    for sizing in ["border-box", "content-box"] {
+        let width = if sizing == "border-box" { 400 } else { 320 };
+        let pinned = lay_html(&format!(
+            r#"<div id="outer" style="position:relative;width:{width}px;height:200px;padding:40px;box-sizing:{sizing}">
+            <div id="pin" style="position:absolute;left:calc(50% - 20px);top:min(50%, 300px);width:clamp(20px, 50%, 300px);height:10px"></div>
+            <div id="end" style="position:absolute;right:max(10%, 4px);bottom:calc(10px - 5%);width:10px;height:10px"></div></div>"#
+        ));
+        let [x, y, w, h] = named(&pinned, "outer");
+        assert_eq!(w, 400.0);
+        assert_eq!(named(&pinned, "pin"), [x + 180.0, y + h / 2.0, 200.0, 10.0], "{sizing}");
+        let [ex, ey, ..] = named(&pinned, "end");
+        assert_eq!([x + w - ex - 10.0, y + h - ey - 10.0], [40.0, 10.0 - h * 0.05], "{sizing}");
+    }
+
+    // A grid item's are of its cell, not of the whole grid.
+    let grid = lay_html(
+        r#"<div style="display:grid;grid-template-columns:200px 200px;width:420px;gap:20px">
+        <div id="cell" style="width:min(100%, 320px);height:10px"></div><div id="calc" style="width:calc(100% - 50px);height:10px"></div></div>"#,
+    );
+    assert_eq!((named(&grid, "cell")[2], named(&grid, "calc")[2]), (200.0, 150.0));
+
+    // Margins, gaps and tracks take the same math, and only margins go below zero.
+    let spaced = lay_html(
+        r#"<div id="outer" style="width:400px"><div id="margin" style="margin-left:clamp(10px, 5%, 100px);height:10px"></div>
+        <div id="out" style="margin-left:calc(5% - 50px);height:10px"></div>
+        <div style="display:flex;column-gap:min(10%, 100px)"><div style="width:50px;height:10px"></div><div id="gap" style="width:50px;height:10px"></div></div>
+        <div style="display:flex;column-gap:calc(5% - 50px)"><div style="width:50px;height:10px"></div><div id="shut" style="width:50px;height:10px"></div></div>
+        <div style="display:grid;grid-template-columns:min(25%, 300px) minmax(clamp(10px, 50%, 120px), 1fr)"><div style="height:10px"></div><div id="track" style="height:10px"></div></div></div>"#,
+    );
+    let x = named(&spaced, "outer")[0];
+    assert_eq!(["margin", "out", "gap", "shut"].map(|name| named(&spaced, name)[0] - x), [20.0, -30.0, 90.0, 50.0]);
+    let track = named(&spaced, "track");
+    assert_eq!((track[0] - x, track[2]), (100.0, 300.0));
+
+    // A relative offset moves the box without moving its siblings.
+    let shifted = lay_html(
+        r#"<div id="outer" style="width:400px;height:100px"><div id="rel" style="position:relative;left:min(10%, 60px);top:max(10%, 4px);height:10px"></div>
+        <div id="back" style="position:relative;right:calc(5% + 1px);top:3.5px;height:10px"></div><div id="next" style="height:10px"></div></div>"#,
+    );
+    let [x, y, ..] = named(&shifted, "outer");
+    assert_eq!(named(&shifted, "rel")[..2], [x + 40.0, y + 10.0]);
+    assert_eq!(named(&shifted, "back")[..2], [x - 21.0, y + 13.5]);
+    assert_eq!(named(&shifted, "next")[..2], [x, y + 20.0]);
+}
+
+#[test]
+fn columns_that_repeat_to_fit_take_a_math_minimum() {
+    let columns = |width: u32| {
+        let page = lay_html(&format!(
+            r#"<div style="display:grid;width:{width}px;grid-template-columns:repeat(auto-fit, minmax(min(100%, 200px), 1fr))">
+            <div id="a" style="height:10px"></div><div id="b" style="height:10px"></div></div>"#
+        ));
+        (named(&page, "a")[2], named(&page, "a")[1] == named(&page, "b")[1])
+    };
+    assert_eq!(columns(500), (250.0, true));
+    assert_eq!(columns(300), (300.0, false));
+    // Narrower than a column: the column gives in, where a plain 200px would stick out.
+    assert_eq!(columns(150), (150.0, false));
+}
+
+/// CSS counts the percentages of padding and `min-width` as 0 while it works out a width they
+/// are of. The points beside them still count.
+#[test]
+fn a_box_that_hugs_its_content_makes_room_for_the_points_in_math() {
+    for parent in ["display:flex", "display:flex;flex-direction:column", "display:block", "display:grid"] {
+        let hug = |child: &str| named(&lay_html(&format!(
+            r#"<div id="hug" style="position:absolute;{parent}"><div style="height:10px;{child}"><div style="width:300px"></div></div></div>"#
+        )), "hug")[2];
+        for (math, points, want) in [
+            ("padding:0 calc(20px + 5%)", "padding:0 20px", 340.0),
+            ("padding:0 max(12px, 5%)", "padding:0 12px", 324.0),
+            ("min-width:calc(380px + 10%)", "min-width:380px", 380.0),
+            ("width:100px;box-sizing:border-box;padding:0 calc(20px + 5%)", "width:100px;box-sizing:border-box;padding:0 20px", 100.0),
+            // The points add to a content box's own width.
+            ("width:100px;padding:0 calc(20px + 5%)", "width:100px;padding:0 20px", 140.0),
+            ("max-width:100px;padding:0 calc(20px + 5%)", "max-width:100px;padding:0 20px", 140.0),
+            ("min-width:400px;padding:0 calc(20px + 5%)", "min-width:400px;padding:0 20px", 440.0),
+        ] {
+            assert_eq!((hug(math), hug(points)), (want, want), "{parent}: {math}");
+        }
+    }
+    // A column that fits its content does the same in a grid whose own width is known.
+    let grid = lay_html(
+        r#"<div id="grid" style="display:grid;width:400px;grid-template-columns:auto 1fr"><div id="item" style="width:100px;height:10px;padding:0 calc(20px + 5%)"></div><div id="next"></div></div>"#,
+    );
+    assert_eq!(named(&grid, "next")[0] - named(&grid, "grid")[0], 140.0);
+    assert_eq!(named(&grid, "item")[2], 154.0, "5% is of the 140px column");
+    // Once the width is known, the percentages are of it.
+    let page = lay_html(r#"<div id="hug" style="position:absolute"><div style="width:200px;height:10px"></div><div id="in" style="height:10px;padding-left:calc(20px + 5%)"></div></div>"#);
+    let inside = &page.1.boxes[page.1.by_node[page.0.nodes.keys().find(|id| page.0.element(id).is_some_and(|e| e.attributes.get("id").is_some_and(|v| v == "in"))).expect("in")]];
+    assert_eq!((named(&page, "hug")[2], inside.padding[3]), (200.0, 30.0));
+}
+
+/// Lines past a limit are dropped after a first layout. The second must come out as if they had
+/// never been there, whatever boxes are around them.
+#[test]
+fn lines_past_a_limit_leave_no_size_behind_in_the_boxes_around_them() {
+    let wraps = [
+        "", "margin:10px 0", "margin:-3px 0 7px", "display:flex", "display:flex;flex-direction:column", "display:grid", "overflow:hidden",
+        "padding:calc(1px + 1%) 0", "min-height:min(5%, 4px)", "width:fit-content", "position:relative", "position:absolute",
+    ];
+    let (split, dot) = (r#"<div style="height:0"></div>"#, r#"<span style="display:inline-block;width:120px;height:14px"></span>"#);
+    for (limit, all, kept) in [
+        // The first text takes the only line, so the rest go.
+        (1, format!("one{split}two{split}three"), format!("one{split}{split}")),
+        // The second text wraps, and only one of its lines is left to it.
+        (2, format!("one{split}{long}", long = "word ".repeat(12)), format!("one{split}two")),
+        // A row that takes the only line, so what is below it goes.
+        (1, format!("{dot}{split}two"), format!("{dot}{split}")),
+        // A row that wraps onto a second line, which goes.
+        (1, format!("{dot}{dot}{dot}"), dot.to_owned()),
+    ] {
+        for (outer, inner) in wraps.iter().flat_map(|outer| wraps.map(|inner| (outer, inner))) {
+            let page = |limit: &str, content: &str| {
+                let page = lay_html(&format!(
+                    r#"<div id="page" style="position:absolute;width:200px"><div id="outer" style="{outer}"><div id="inner" style="{inner}">
+                    <div id="limited" style="{limit};flex:none;width:200px;font-size:10px;line-height:20px">{content}</div></div></div><div id="below" style="height:5px"></div></div>"#
+                ));
+                ["page", "outer", "inner", "limited", "below"].map(|name| named(&page, name))
+            };
+            assert_eq!(page(&format!("line-clamp:{limit}"), &all), page("", &kept), "{all} in {inner:?} in {outer:?}");
+        }
+    }
+}
+
+#[test]
+fn percentages_on_a_page_its_content_grew_are_of_the_grown_page() {
+    let page = lay_html(
+        r#"<div style="position:static;height:3000px"></div><div id="pin" style="position:absolute;left:min(50%, 90px);top:calc(50% + 10px);width:clamp(40px, 25%, 200px);height:10%"></div>
+        <div id="end" style="position:absolute;left:0;bottom:max(1%, 5px);width:10px;height:10px"></div>"#,
+    );
+    assert_eq!(page.1.size, (1000.0, 3000.0));
+    assert_eq!(named(&page, "pin"), [90.0, 1510.0, 200.0, 300.0]);
+    assert_eq!(named(&page, "end")[1], 3000.0 - 30.0 - 10.0);
+}

@@ -80,10 +80,11 @@ impl InlineBox {
     /// The box an inline element's style draws, or `None` when it draws none (no padding, border,
     /// rounded background or background image), so plain `<b>` and `<em>` stay plain spans.
     pub fn from_style(s: &ComputedStyle) -> Option<InlineBox> {
-        let px = |l: &sheet_css::Length| l.fixed().unwrap_or(0.0).max(0.0);
+        // Its width is that of its text, so percentages have nothing to be of and count for nothing.
+        let px = |l: &sheet_css::Length| l.resolve(0.0).unwrap_or(0.0).max(0.0);
         let (pad_left, pad_right) = (px(&s.padding.left), px(&s.padding.right));
         let border = (s.border.left.width > 0.0 && s.border.left.style != sheet_css::style::BorderStyle::None && s.border.left.color.is_visible()).then_some((s.border.left.color, s.border.left.width));
-        let radius = s.radius.map(|[x, y]| [px(&x), px(&y)]);
+        let radius = s.radius.each_ref().map(|[x, y]| [px(x), px(y)]);
         let background = s.box_color();
         let rounded = background.is_some() && radius.iter().any(|&[x, y]| x > 0.0 && y > 0.0);
         let pictured = s.effects.as_deref().is_some_and(EffectsStyle::has_box_image);

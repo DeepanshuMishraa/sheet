@@ -111,9 +111,8 @@ impl<'a> Placement<'a> {
             (Some(size), natural) => tile_size(size, w, h, natural).unwrap_or(natural.unwrap_or((w, h))),
             (None, natural) => natural.unwrap_or((w, h)),
         };
-        let [x, y] = at(self.position, k).copied().unwrap_or([Length::ZERO; 2]);
-        let place = |l: Length, room: f32| l.resolve(room).unwrap_or(0.0);
-        Tiles { rect: [ox + place(x, w - tw), oy + place(y, h - th), tw, th], repeat: at(self.repeat, k).copied().unwrap_or_default() }
+        let place = |axis: usize, room: f32| at(self.position, k).and_then(|p| p[axis].resolve(room)).unwrap_or(0.0);
+        Tiles { rect: [ox + place(0, w - tw), oy + place(1, h - th), tw, th], repeat: at(self.repeat, k).copied().unwrap_or_default() }
     }
 }
 
@@ -833,21 +832,21 @@ fn recolor(e: El, s: &ComputedStyle, fx: &EffectsStyle, colors: &[ColorFilter], 
 
 /// The path data of a clip shape in a `w`×`h` box.
 pub(crate) fn clip_path(shape: &ClipShape, w: f32, h: f32) -> (String, bool) {
-    let point = |[x, y]: [Length; 2]| [x.resolve(w).unwrap_or(0.0), y.resolve(h).unwrap_or(0.0)];
+    let point = |[x, y]: &[Length; 2]| [x.resolve(w).unwrap_or(0.0), y.resolve(h).unwrap_or(0.0)];
     match shape {
         ClipShape::Inset([t, r, b, l], radii) => {
             let (top, bottom) = (t.resolve(h).unwrap_or(0.0), b.resolve(h).unwrap_or(0.0));
             let (left, right) = (l.resolve(w).unwrap_or(0.0), r.resolve(w).unwrap_or(0.0));
             let (iw, ih) = ((w - left - right).max(0.0), (h - top - bottom).max(0.0));
             // Their percentages are of the whole box, and they shrink to fit the shape.
-            let radii = radii.map(|[x, y]| [x.resolve(w), y.resolve(h)].map(|r| Length::px(r.unwrap_or(0.0))));
+            let radii = radii.each_ref().map(|[x, y]| [x.resolve(w), y.resolve(h)].map(|r| Length::px(r.unwrap_or(0.0))));
             (rounded_rect_path([left, top, iw, ih], resolve_radii(&radii, iw, ih)), false)
         }
         ClipShape::Ellipse { circle, radii, center } => {
-            let [cx, cy] = point(*center);
+            let [cx, cy] = point(center);
             let near = [cx.abs().min((w - cx).abs()), cy.abs().min((h - cy).abs())];
             let far = [cx.abs().max((w - cx).abs()), cy.abs().max((h - cy).abs())];
-            let radius = |axis: usize| match radii[axis] {
+            let radius = |axis: usize| match &radii[axis] {
                 ClipRadius::ClosestSide if *circle => near[0].min(near[1]),
                 ClipRadius::ClosestSide => near[axis],
                 ClipRadius::FarthestSide if *circle => far[0].max(far[1]),
@@ -860,7 +859,7 @@ pub(crate) fn clip_path(shape: &ClipShape, w: f32, h: f32) -> (String, bool) {
         ClipShape::Polygon { points, even_odd } => {
             let mut d = String::new();
             for (i, p) in points.iter().enumerate() {
-                let [x, y] = point(*p);
+                let [x, y] = point(p);
                 d.push_str(&format!("{}{x} {y}", if i == 0 { "M" } else { "L" }));
             }
             d.push('Z');

@@ -233,11 +233,10 @@ const SHAPER_DEFAULT_FEATURES: [&str; 16] = [
 ];
 
 /// Text properties few designs set, inherited together and shared until one changes.
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TextDetail {
-    pub indent: f32,
-    /// The part of `text-indent` in percent of the width the text wraps in.
-    pub indent_percent: f32,
+    /// `text-indent`; percentages are of the width the text wraps in.
+    pub indent: Length,
     pub word_spacing: f32,
     /// `-webkit-text-stroke`: its width, and its color unless that is the text's own.
     pub stroke_width: f32,
@@ -254,6 +253,23 @@ pub struct TextDetail {
     pub line: DecorationLine,
 }
 
+impl Default for TextDetail {
+    fn default() -> Self {
+        Self {
+            indent: Length::ZERO,
+            word_spacing: 0.0,
+            stroke_width: 0.0,
+            stroke_color: None,
+            stroke_under: false,
+            balance: false,
+            breaks: WordBreak::default(),
+            break_words: false,
+            writing: Writing::default(),
+            line: DecorationLine::default(),
+        }
+    }
+}
+
 impl TextDetail {
     pub fn is_vertical(&self) -> bool {
         self.writing != Writing::Horizontal
@@ -266,12 +282,12 @@ impl TextDetail {
 
     /// The indent of the first line of text that wraps at `width`.
     pub fn indent_in(&self, width: f32) -> f32 {
-        self.indent + self.indent_percent / 100.0 * width
+        self.indent.resolve(width).unwrap_or(0.0)
     }
 
     /// Whether the shaper must know about any of this to measure the text.
     pub fn shapes(&self) -> bool {
-        self.indent != 0.0 || self.indent_percent != 0.0 || self.word_spacing != 0.0
+        self.indent != Length::ZERO || self.word_spacing != 0.0
     }
 }
 
@@ -600,7 +616,7 @@ impl Default for EffectsStyle {
             shadows: Vec::new(),
             text_shadows: Vec::new(),
             transforms: Vec::new(),
-            transform_origin: [Length::pct(50.0); 2],
+            transform_origin: [Length::pct(50.0), Length::pct(50.0)],
             backdrop_blur: 0.0,
         }
     }
@@ -783,7 +799,7 @@ impl ComputedStyle {
             margin: Edges { top: Length::ZERO, right: Length::ZERO, bottom: Length::ZERO, left: Length::ZERO },
             padding: Edges { top: Length::ZERO, right: Length::ZERO, bottom: Length::ZERO, left: Length::ZERO },
             border: Edges::default(),
-            radius: [[Length::ZERO; 2]; 4],
+            radius: [const { [Length::ZERO, Length::ZERO] }; 4],
             box_sizing_border: false,
             flex_direction: FlexDirection::Row,
             flex_wrap: Wrap::NoWrap,
@@ -809,7 +825,7 @@ impl ComputedStyle {
             background_color: Rgba::TRANSPARENT,
             effects: None,
             object_fit: ObjectFit::Fill,
-            object_position: [Length::pct(50.0); 2],
+            object_position: [Length::pct(50.0), Length::pct(50.0)],
             color: Rgba::BLACK,
             font_size: 16.0,
             font_weight: 400.0,
@@ -849,7 +865,7 @@ impl ComputedStyle {
 
     #[inline]
     pub fn transform_origin(&self) -> [Length; 2] {
-        self.effects.as_deref().map_or([Length::pct(50.0); 2], |e| e.transform_origin)
+        self.effects.as_deref().map_or([Length::pct(50.0), Length::pct(50.0)], |e| e.transform_origin.clone())
     }
 
     #[inline]
@@ -1307,10 +1323,10 @@ pub(crate) fn compute_slice(declared: &[(String, String)], parent: &ComputedStyl
                     "border-bottom-right-radius" => 2,
                     _ => 3,
                 };
-                let radii = split_ws(v).into_iter().map(|w| len(w).filter(|l| matches!(l, Length::Calc { .. }) && !crate::length::negative_literal(w))).collect::<Option<Vec<_>>>();
+                let radii = split_ws(v).into_iter().map(|w| len(w).filter(|l| l.is_size() && !crate::length::negative_literal(w))).collect::<Option<Vec<_>>>();
                 match radii.as_deref() {
-                    Some(&[r]) => s.radius[i] = [r; 2],
-                    Some(&[x, y]) => s.radius[i] = [x, y],
+                    Some([r]) => s.radius[i] = [r.clone(), r.clone()],
+                    Some([x, y]) => s.radius[i] = [x.clone(), y.clone()],
                     _ => {}
                 }
             }
@@ -1506,7 +1522,7 @@ pub(crate) fn compute_slice(declared: &[(String, String)], parent: &ComputedStyl
                     [x, y, z] if len(z).is_some_and(|z| z.fixed().is_some()) => parse_position(&format!("{x} {y}"), &u),
                     _ => continue,
                 };
-                if o != [Length::pct(50.0); 2] || s.effects.is_some() {
+                if o != [Length::pct(50.0), Length::pct(50.0)] || s.effects.is_some() {
                     s.effects_mut().transform_origin = o;
                 }
             }
@@ -1540,13 +1556,8 @@ pub(crate) fn compute_slice(declared: &[(String, String)], parent: &ComputedStyl
                     LineHeight::Normal
                 } else if let Ok(f) = v.parse::<f32>() {
                     LineHeight::Factor(f)
-                } else if let Some(l) = len(v) {
-                    match l {
-                        Length::Calc { px, pct } => LineHeight::Px(px + pct / 100.0 * s.font_size),
-                        _ => s.line_height,
-                    }
                 } else {
-                    s.line_height
+                    len(v).and_then(|l| l.resolve(s.font_size)).map_or(s.line_height, LineHeight::Px)
                 }
             }
             "letter-spacing" => {
@@ -1578,8 +1589,8 @@ pub(crate) fn compute_slice(declared: &[(String, String)], parent: &ComputedStyl
                 }
             }
             "text-indent" => {
-                if let Some(Length::Calc { px, pct }) = len(v) {
-                    s.set_text(|t| (t.indent, t.indent_percent) = (px, pct));
+                if let Some(to) = len(v).filter(Length::is_size) {
+                    s.set_text(|t| t.indent = to);
                 }
             }
             "word-spacing" => { let to = px(v); s.set_text(|t| t.word_spacing = to) }
@@ -1703,7 +1714,7 @@ fn apply_inherit(s: &mut ComputedStyle, p: &ComputedStyle, name: &str) {
     match name {
         "background-color" => s.background_color = p.background_color,
         "object-fit" => s.object_fit = p.object_fit,
-        "object-position" => s.object_position = p.object_position,
+        "object-position" => s.object_position.clone_from(&p.object_position),
         "background-repeat" => {
             let repeats = p.effects.as_deref().map(|e| e.background_repeat.clone()).unwrap_or_default();
             if !repeats.is_empty() || s.effects.is_some() {
@@ -1756,7 +1767,7 @@ fn apply_inherit(s: &mut ComputedStyle, p: &ComputedStyle, name: &str) {
 /// Copies one text property from `from`, or sets its initial value.
 fn copy_text_property(s: &mut ComputedStyle, from: Option<&TextDetail>, name: &str) {
     let copy: fn(&mut TextDetail, &TextDetail) = match name {
-        "text-indent" => |t, f| (t.indent, t.indent_percent) = (f.indent, f.indent_percent),
+        "text-indent" => |t, f| t.indent.clone_from(&f.indent),
         "word-spacing" => |t, f| t.word_spacing = f.word_spacing,
         "-webkit-text-stroke-width" => |t, f| t.stroke_width = f.stroke_width,
         "-webkit-text-stroke-color" => |t, f| t.stroke_color = f.stroke_color,
@@ -1777,27 +1788,27 @@ fn copy_text_property(s: &mut ComputedStyle, from: Option<&TextDetail>, name: &s
 
 /// Copies one sized or sided property (the ones flow-relative names resolve to) from `from`.
 fn copy_box_property(s: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
-    fn side<T: Copy>(e: &mut Edges<T>, f: &Edges<T>, side: &str) {
+    fn side<T: Clone>(e: &mut Edges<T>, f: &Edges<T>, side: &str) {
         match side {
-            "top" => e.top = f.top,
-            "right" => e.right = f.right,
-            "bottom" => e.bottom = f.bottom,
-            "left" => e.left = f.left,
+            "top" => e.top = f.top.clone(),
+            "right" => e.right = f.right.clone(),
+            "bottom" => e.bottom = f.bottom.clone(),
+            "left" => e.left = f.left.clone(),
             _ => {}
         }
     }
     match name {
-        "width" => s.width = from.width,
-        "height" => s.height = from.height,
-        "min-width" => s.min_width = from.min_width,
-        "min-height" => s.min_height = from.min_height,
-        "max-width" => s.max_width = from.max_width,
-        "max-height" => s.max_height = from.max_height,
+        "width" => s.width = from.width.clone(),
+        "height" => s.height = from.height.clone(),
+        "min-width" => s.min_width = from.min_width.clone(),
+        "min-height" => s.min_height = from.min_height.clone(),
+        "max-width" => s.max_width = from.max_width.clone(),
+        "max-height" => s.max_height = from.max_height.clone(),
         "top" | "right" | "bottom" | "left" => side(&mut s.inset, &from.inset, name),
-        "border-top-left-radius" => s.radius[0] = from.radius[0],
-        "border-top-right-radius" => s.radius[1] = from.radius[1],
-        "border-bottom-right-radius" => s.radius[2] = from.radius[2],
-        "border-bottom-left-radius" => s.radius[3] = from.radius[3],
+        "border-top-left-radius" => s.radius[0] = from.radius[0].clone(),
+        "border-top-right-radius" => s.radius[1] = from.radius[1].clone(),
+        "border-bottom-right-radius" => s.radius[2] = from.radius[2].clone(),
+        "border-bottom-left-radius" => s.radius[3] = from.radius[3].clone(),
         n => {
             if let Some(rest) = n.strip_prefix("margin-") {
                 side(&mut s.margin, &from.margin, rest);

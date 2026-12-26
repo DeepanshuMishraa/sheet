@@ -2854,7 +2854,8 @@ impl Editor {
         // A layer pinned right, bottom, centre or by scale has no px offset to read; take it
         // from where it is laid out in its frame.
         let laid = || {
-            let frame = self.containing_box(id)?;
+            // A frame on the page is placed from the page's own corner.
+            let frame = self.containing_box(id).unwrap_or_default();
             let r = self.layout.boxes[*self.layout.by_node.get(id)?].rect;
             Some(((r[0] - frame[0]).round(), (r[1] - frame[1]).round()))
         };
@@ -4207,7 +4208,7 @@ impl Editor {
             "height" => r(h),
             "border-width" => r(self.styled.nodes[self.layout.boxes[i].styled].style.border.top.used_width()),
             "border-radius" => {
-                let [rx, ry] = self.styled.nodes[self.layout.boxes[i].styled].style.radius[0];
+                let [rx, ry] = &self.styled.nodes[self.layout.boxes[i].styled].style.radius[0];
                 r(rx.resolve(w).unwrap_or(0.0).min(ry.resolve(h).unwrap_or(0.0)))
             }
             _ => return None,
@@ -5288,6 +5289,21 @@ mod tests {
         assert_eq!(style(&ed, "b", "left"), Some(fmt_px((b[0] + 30.0 - f[0]).round())));
         assert_eq!(style(&ed, "b", "top"), Some(fmt_px((b[1] + 40.0 - f[1]).round())));
         assert!(ed.movable("b").is_some(), "now it drags freely");
+    }
+
+    /// A frame on the page has no layer around it, so its place is read from the page.
+    #[test]
+    fn a_frame_placed_by_percentages_or_math_drags_from_where_it_is() {
+        let (db, mut ed) = editor();
+        ed.add_frame(&db, 200.0, 120.0, "Card");
+        let id = ed.selected.clone().expect("frame");
+        for (left, top) in [("min(10%, 90px)", "max(5%, 30px)"), ("10%", "calc(5% + 12px)"), ("40px", "30px")] {
+            ed.set_style(&db, "left", Some(left.into()));
+            ed.set_style(&db, "top", Some(top.into()));
+            let [x, y, ..] = ed.layout.boxes[ed.layout.by_node[&id]].rect;
+            assert!(x > 0.0 && y > 0.0, "{left} {top}: {x},{y}");
+            assert_eq!(ed.movable(&id), Some((x.round(), y.round())), "{left} {top}");
+        }
     }
 
     #[test]

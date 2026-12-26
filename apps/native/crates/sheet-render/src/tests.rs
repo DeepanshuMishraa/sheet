@@ -165,7 +165,7 @@ fn recorded_paint_follows_descendant_changes_with_unchanged_synthetic_roots() {
     let node = Arc::make_mut(&mut styled.nodes[styled.by_id["b"]]);
     let style = Arc::make_mut(&mut node.style);
     style.background_color = sheet_css::Rgba::rgb8(0, 255, 0);
-    style.radius = [[sheet_css::length::Length::px(12.); 2]; 4];
+    style.radius = [(); 4].map(|_| [(); 2].map(|_| sheet_css::length::Length::px(12.)));
     let green = draw(&styled, &layout, before_style);
     assert_ne!(original.0, green.0);
     assert_eq!(green.1, 12.);
@@ -1351,6 +1351,7 @@ fn background_size_resolves_percentages_and_auto_for_a_tile() {
     assert_eq!(gradient("background-size:50% 100%;background-repeat:no-repeat"), vec![[0.0, 0.0, 100.0, 120.0]]);
     assert_eq!(gradient("background-size:100% 1px;background-repeat:no-repeat"), vec![[0.0, 0.0, 200.0, 1.0]], "a hairline is one tile, not the whole box");
     assert_eq!(gradient("background-size:40px;background-repeat:no-repeat"), vec![[0.0, 0.0, 40.0, 120.0]], "a gradient's auto side is the box's");
+    assert_eq!(gradient("background-size:min(100%, 40px) calc(50% - 10px);background-repeat:no-repeat"), vec![[0.0, 0.0, 40.0, 50.0]]);
 
     let mut png = std::io::Cursor::new(Vec::new());
     let pixels = image::RgbaImage::from_raw(100, 20, [255, 0, 0, 255].repeat(2_000)).expect("pixels");
@@ -2230,6 +2231,8 @@ fn text_spacing_indents_and_balance_count_what_css_counts() {
     // `text-indent: 50%` leaves half of the first line.
     assert_eq!(fit("width:200px", "one two three four").1, 20.0);
     assert_eq!(fit("width:200px;text-indent:50%", "one two three four").1, 40.0);
+    assert_eq!(fit("width:200px;text-indent:min(50%, 500px)", "one two three four").1, 40.0);
+    assert_eq!(fit("width:200px;text-indent:min(50%, 1px)", "one two three four").1, 20.0);
     // A limit doesn't make balanced lines shorter.
     let heading = "a heading that wraps onto three lines when it is this narrow";
     let free = fit("width:200px;text-wrap:balance", heading).2;
@@ -2688,6 +2691,10 @@ fn corners_shrink_together_and_follow_borders_and_shadows() {
     assert_eq!(area_box(sheet_css::paint::BoxArea::Content, [0., 0., 100., 50.], &s, [3., 40., 3., 40.]), [46., 5., 12., 40.]);
     assert_eq!(area_insets(sheet_css::paint::BoxArea::Padding, &s, [3.; 4]), [2., 2., 2., 6.]);
     assert_eq!(fixed_padding(&s), [3., 0., 3., 0.]);
+    // The points beside a percentage count, as they do in the room the line keeps for them.
+    let inline = background_style("padding:0 calc(4px + 10%) 0 max(6px, 10%)");
+    assert_eq!(fixed_padding(&inline), [0., 4., 0., 6.]);
+    assert_eq!(sheet_layout::text::InlineBox::from_style(&inline).map(|b| [b.pad_right, b.pad_left]), Some([4., 6.]));
     assert_eq!(rounded_rect_path([1., 2., 10., 20.], [[0.; 2]; 4]), "M1 2h10v20h-10Z");
     assert_eq!(rounded_rect_path([0., 0., 10., 20.], [[2., 3.], [0.; 2], [0.; 2], [0.; 2]]), "M2 0H10A0 0 0 0 1 10 0V20A0 0 0 0 1 10 20H0A0 0 0 0 1 0 20V3A2 3 0 0 1 2 0Z");
 }
@@ -2696,8 +2703,8 @@ fn corners_shrink_together_and_follow_borders_and_shadows() {
 fn pictures_fit_and_shadows_blur_as_css_says() {
     use crate::css_geom::*;
     use sheet_css::style::ObjectFit as Fit;
-    let middle = [sheet_css::Length::pct(50.); 2];
-    let corner = [sheet_css::Length::px(3.), sheet_css::Length::pct(100.)];
+    let middle = &[sheet_css::Length::pct(50.), sheet_css::Length::pct(50.)];
+    let corner = &[sheet_css::Length::px(3.), sheet_css::Length::pct(100.)];
     for (fit, natural, pos, want) in [
         (Fit::Fill, (10., 10.), middle, [0., 0., 100., 40.]), (Fit::Contain, (20., 20.), middle, [30., 0., 40., 40.]), (Fit::Cover, (20., 20.), middle, [0., -30., 100., 100.]),
         (Fit::None, (20., 20.), middle, [40., 10., 20., 20.]), (Fit::ScaleDown, (20., 20.), middle, [40., 10., 20., 20.]), (Fit::ScaleDown, (80., 80.), middle, [30., 0., 40., 40.]),
@@ -3938,4 +3945,40 @@ fn three_wireframes_clip_long_edges_before_sampling() {
     for (y, row) in frame.rgba().chunks_exact(4000).enumerate() {
         assert!(row.chunks_exact(4).any(|pixel| pixel[3] == 255), "gap at row {y}");
     }
+}
+
+/// Percentages of the page are of the page as it is laid out, grown to its content, whether the
+/// whole page is laid out or one frame of it.
+#[test]
+fn relaying_out_one_frame_places_it_in_the_page_its_siblings_grew() {
+    for (vertical, top, height) in [
+        ("top:50%;height:10%", 1500., 300.),
+        ("top:calc(50% + 10px);height:calc(10% - 5px)", 1510., 295.),
+        ("top:max(50%, 40px);height:min(10%, 900px)", 1500., 300.),
+        ("bottom:min(1%, 90px);height:20px", 2950., 20.),
+        ("top:0;min-height:calc(1% + 1px)", 0., 31.),
+    ] {
+        let base = Document::empty("d", "D", 0.0);
+        let html = format!(r#"<div style="position:static;height:3000px"></div><div data-name="Frame" style="position:absolute;left:min(50%, 90px);width:clamp(40px, 25%, 200px);{vertical}"></div>"#);
+        let plan = base.import_html(&html, sheet_model::html::Target::Append { parent: None }).expect("markup");
+        let doc = base.apply(&sheet_model::Transaction::new("Fixture", plan.operations)).expect("insert").document;
+        let frame = doc.roots.iter().find(|id| doc.layer_name(id) == "Frame").expect("frame");
+        let rect = |l: &sheet_layout::Layout| l.boxes[l.by_node[frame]].rect;
+        let (styled, layout) = lay_out(&doc, &None, no_images());
+        assert_eq!(layout.size.1, 3000., "the page grew");
+        assert_eq!(rect(&layout), [90., top, 200., height], "{vertical}");
+        let (_, alone) = relayout_root(&doc, &None, no_images(), &styled, &layout, frame).expect("an anchored frame lays out alone");
+        assert_eq!(rect(&alone), rect(&layout), "{vertical}");
+    }
+}
+
+#[test]
+fn a_gradient_with_math_stops_paints_them_where_they_resolve() {
+    let Some(sheet_css::paint::Image::Linear { stops, .. }) = sheet_css::paint::parse_image("linear-gradient(90deg, #f00 min(50%, 20px), #00f max(50%, 20px))") else { panic!("linear") };
+    let ends = |line: f32| {
+        let ramp = crate::css_geom::gradient_stops_exact(&stops, sheet_css::Rgba::BLACK, line, false, None);
+        [ramp.first(), ramp.last()].map(|stop| stop.expect("a stop").0)
+    };
+    assert_eq!(ends(100.), [0.2, 0.5]);
+    assert_eq!(ends(25.), [0.5, 0.8]);
 }
