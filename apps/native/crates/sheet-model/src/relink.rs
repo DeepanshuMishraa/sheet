@@ -760,17 +760,30 @@ impl Document {
             true => !bindings.contains_key(live) && own.overrides.get(live).is_some_and(|look| was.overrides.get(live) != Some(look)),
             false => bindings.contains_key(live) && self.nodes.get(live).is_some_and(|node| base.nodes.get(live) != Some(node)),
         };
-        let mut kept: Vec<Node> = Vec::new();
+        let mut kept: Vec<(NodeId, Node)> = Vec::new();
+        let mut renamed: HashMap<NodeId, NodeId> = HashMap::new();
         for top in self.descendants(&index, &own.root_id).into_iter().filter(|live| lost(live)) {
             let layers = std::iter::once(top.clone()).chain(self.descendants(&index, &top));
             for node in layers.filter(|live| self.is_bound(live) || bindings.contains_key(live)).filter_map(|live| self.nodes.get(&live)) {
-                let mut node = node.clone();
-                let frame = node.parent_id().map(|at| if node.id() == top { at.to_owned() } else { format!("{at}-{id}") });
-                node.set_place(frame, node.order());
-                node.set_id(format!("{}-{id}", node.id()));
-                if !kept.iter().any(|other| other.id() == node.id()) {
-                    kept.push(node);
+                let old = node.id().to_owned();
+                let new = format!("{old}-{id}");
+                if renamed.insert(old.clone(), new).is_none() {
+                    kept.push((old, node.clone()));
                 }
+            }
+        }
+        let kept: Vec<Node> = kept.into_iter().map(|(old, mut node)| {
+            let frame = node.parent_id().map(|at| renamed.get(at).cloned().unwrap_or_else(|| at.to_owned()));
+            node.set_place(frame, node.order());
+            node.set_id(renamed[&old].clone());
+            if let Node::Element(element) = &mut node {
+                crate::interactions::remap_element(element, |target| renamed.get(target).cloned());
+            }
+            node
+        }).collect();
+        for (old, new) in &renamed {
+            if let Some(state) = self.metadata.layer_states.get(old).copied() {
+                self.metadata.layer_states.insert(new.clone(), state);
             }
         }
         let layers: HashSet<NodeId> = own.bindings.keys().chain(bindings.keys()).chain(&gone).cloned().collect();

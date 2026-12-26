@@ -5927,6 +5927,107 @@ mod merges {
             }
         }
     }
+
+    #[test]
+    fn merge_rejects_depth_exceeded_after_template_reconciliation() {
+        let mut ops = Vec::new();
+        for depth in 0..126 {
+            let parent = (depth > 0).then(|| format!("f{}", depth - 1));
+            ops.push(insert(layer(&format!("f{depth}"), parent.as_deref(), 1.0)));
+        }
+        ops.push(Operation::ComponentDefine {
+            component: Component {
+                id: "c".into(),
+                name: "Card".into(),
+                template_root_ids: vec!["c-t".into()],
+                stylesheet_id: None,
+                description: None,
+                props: Vec::new(),
+                program: None,
+            },
+            template: vec![
+                layer("c-t", None, 1.0),
+                layer("c-a", Some("c-t"), 1.0),
+                layer("c-b", Some("c-t"), 2.0),
+            ],
+            stylesheet: None,
+        });
+        ops.push(Operation::InstanceCreate {
+            id: Some("inst".into()),
+            root_id: Some("i-root".into()),
+            component_id: "c".into(),
+            parent_id: None,
+            order: 2.0,
+            props: Default::default(),
+            slots: Default::default(),
+        });
+        let base = edit(&Document::empty("d", "Doc", 0.0), ops);
+        let main = edit(&base, vec![to("i-root", Some("f125"))]);
+        let branch = edit(&base, vec![to("c-b", Some("c-a"))]);
+        assert!(base.validate_tree().is_ok());
+        assert!(main.validate_tree().is_ok());
+        assert!(branch.validate_tree().is_ok());
+        for (left, right) in [(&main, &branch), (&branch, &main)] {
+            let err = merge(&base, left, right, &Default::default()).expect_err("depth 129 must fail validation");
+            assert!(matches!(err, crate::ParseError::TooDeep), "unexpected error: {err:?}");
+        }
+    }
+
+    #[test]
+    fn retained_relink_layer_remaps_interactions_and_preserves_layer_state() {
+        let base = edit(&board_with_a_lone_badge(), vec![insert(layer("q-e", Some("q-d"), 1.0)), insert(layer("q2-e", Some("q2-d"), 1.0))]);
+        let part = everywhere(&base, "q-d").pop().expect("q-d copy");
+        let child = everywhere(&base, "q-e").pop().expect("q-e copy");
+        let linked = relink(&base, "q2");
+        let raw = serde_json::to_string(&vec![
+            crate::interactions::Interaction {
+                id: "self".into(),
+                trigger: crate::interactions::Trigger::Click,
+                action: crate::interactions::Action::ToggleClass { target: part.clone(), class: "open".into() },
+            },
+            crate::interactions::Interaction {
+                id: "child".into(),
+                trigger: crate::interactions::Trigger::Click,
+                action: crate::interactions::Action::ToggleClass { target: child.clone(), class: "active".into() },
+            },
+            crate::interactions::Interaction {
+                id: "ext".into(),
+                trigger: crate::interactions::Trigger::Click,
+                action: crate::interactions::Action::Navigate { frame: "home".into(), transition: Default::default() },
+            },
+        ]).expect("encode interactions");
+        let edited = edit(&base, vec![
+            delete("q2-d"),
+            Operation::InstanceSetOverride {
+                instance_id: "lone".into(),
+                id: part.clone(),
+                value: Override::Attributes {
+                    attributes: [(crate::interactions::ATTRIBUTE.to_owned(), Some(raw))].into(),
+                    properties: Default::default(),
+                },
+            },
+            Operation::LayerSetState { id: part.clone(), state: crate::LayerState { hidden: true, locked: false } },
+            Operation::LayerSetState { id: child.clone(), state: crate::LayerState { hidden: false, locked: true } },
+        ]);
+        let retained = format!("{part}-lone");
+        let retained_child = format!("{child}-lone");
+        for (main, branch) in [(&linked, &edited), (&edited, &linked)] {
+            let review = every_mix(&base, main, branch, |merged, _| {
+                let doc = &merged.document;
+                assert_instances_mirror(doc);
+                assert!(doc.validate_tree().is_ok());
+                assert!(!doc.is_bound(&retained) && doc.nodes.contains_key(&retained));
+                assert_eq!(parent(doc, &retained_child).as_deref(), Some(retained.as_str()));
+                let targets: Vec<String> = doc.interactions(&retained).into_iter().filter_map(|mut item| item.action.target_mut().cloned()).collect();
+                assert_eq!(targets, vec![retained.clone(), retained_child.clone(), "home".to_owned()]);
+                assert!(doc.layer_state(&retained).hidden, "retained hidden layer must stay hidden");
+                assert!(doc.layer_state(&retained_child).locked, "retained locked descendant must stay locked");
+                assert!(!doc.metadata.layer_states.contains_key(&part));
+                assert!(!doc.metadata.layer_states.contains_key(&child));
+            });
+            assert!(review.conflicts.is_empty(), "{:?}", review.conflicts);
+        }
+    }
 }
 
 #[test]

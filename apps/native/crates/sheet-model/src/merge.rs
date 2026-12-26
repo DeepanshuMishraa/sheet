@@ -1860,6 +1860,7 @@ fn merge_linked(base: &Document, main: &Document, branch: &Document, resolutions
     reconcile_scoped_rules(&mut document, &was, [&on_main, &on_branch], &cx.conflicts);
     name_replaced_back(&mut document, &replaced);
     document.sync_orders();
+    document.validate_tree()?;
     let summary = summary(&was, &document);
     Ok((Merged { document, conflicts: cx.conflicts, unresolved: cx.unresolved, summary }, links.hinged))
 }
