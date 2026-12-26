@@ -3764,8 +3764,8 @@ impl Editor {
         let [x, y] = self.spans(id)?;
         let mut styles = BTreeMap::new();
         styles.insert("position".into(), Some("absolute".to_owned()));
-        styles.insert("left".into(), Some(fmt_px((x.at + moved[0]).round())));
-        styles.insert("top".into(), Some(fmt_px((y.at + moved[1]).round())));
+        styles.insert("left".into(), Some(fmt_px(x.at + moved[0].round())));
+        styles.insert("top".into(), Some(fmt_px(y.at + moved[1].round())));
         Some(styles)
     }
 
@@ -5397,6 +5397,25 @@ mod tests {
         assert_eq!(ed.layout.boxes[ed.layout.by_node[&kid]].rect[0], 40.0);
         ed.commit_free_drop(&db, &kid, [30.0, 0.0]);
         assert_eq!(ed.layout.boxes[ed.layout.by_node[&kid]].rect[0], 70.0);
+
+        // S4c: End-pinned fractional inset + fractional margin (244px frame, 51px child,
+        // right:min(10%,30px);margin-left:min(10%,30px)). One-point nudge must land at 170, not 169.
+        let (db, mut ed) = editor();
+        assert!(ed.paste_html(&db, "<main style='position:absolute;left:0;top:0;width:244px;height:200px'><div style='position:absolute;right:min(10%,30px);top:0;width:51px;height:40px;margin-left:min(10%,30px)'></div></main>"));
+        let kid = ed.index.children(ed.selected.as_deref().expect("frame"))[0].clone();
+        ed.select(Some(kid.clone()));
+        assert_eq!(ed.layout.boxes[ed.layout.by_node[&kid]].rect[0], 169.0);
+        ed.nudge(&db, 1.0, 0.0);
+        assert_eq!(ed.layout.boxes[ed.layout.by_node[&kid]].rect[0], 170.0);
+
+        // S4d: Centered flex child with fractional margin-left:min(10%,30px) in 244px frame
+        // (108.7 -> 109). Alt-dragging 30px must land at 139, not 138.
+        let (db, mut ed) = editor();
+        assert!(ed.paste_html(&db, "<main style='position:absolute;left:0;top:0;display:flex;justify-content:center;width:244px;height:200px'><div style='width:51px;height:40px;margin-left:min(10%,30px)'></div></main>"));
+        let kid = ed.index.children(ed.selected.as_deref().expect("frame"))[0].clone();
+        assert_eq!(ed.layout.boxes[ed.layout.by_node[&kid]].rect[0], 109.0);
+        ed.commit_free_drop(&db, &kid, [30.0, 0.0]);
+        assert_eq!(ed.layout.boxes[ed.layout.by_node[&kid]].rect[0], 139.0);
     }
 
     #[test]

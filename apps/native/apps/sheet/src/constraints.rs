@@ -110,12 +110,6 @@ pub struct Span {
     pub frame: f32,
 }
 
-impl Span {
-    fn round(self) -> Span {
-        Span { at: self.at.round(), size: self.size.round(), ..self }
-    }
-}
-
 /// The styles that pin a layer on `axis` so it sits exactly where `span` has it.
 pub fn place(axis: Axis, pin: Pin, Span { at, size, margins, frame }: Span) -> BTreeMap<String, Option<String>> {
     let (start, end, size_key) = axis.keys();
@@ -199,12 +193,11 @@ impl Editor {
         let Some(id) = self.selected.clone() else { return };
         let (Some(_), Some([x, y])) = (self.frame_of(&id), self.spans(&id)) else { return };
         let span = if axis == Axis::X { x } else { y };
-        self.patch_styles(db, &id, place(axis, pin, span.round()), "Constraint");
+        self.patch_styles(db, &id, place(axis, pin, span), "Constraint");
     }
 
     /// The styles that keep free-positioned layer `id` pinned as it is, `by` page points from
-    /// where it is laid out, for the axes not pinned to the start. Unlike [`Self::keep_constraints`]
-    /// nothing is rounded, so layers moved together keep their distances.
+    /// where it is laid out, for the axes not pinned to the start.
     pub fn shift_constraints(&self, id: &str, by: [f32; 2], styles: &mut BTreeMap<String, Option<String>>) {
         let (Some(e), Some(_), Some([x, y])) = (self.doc.element(id), self.frame_of(id), self.spans(id)) else { return };
         for (axis, span, by) in [(Axis::X, x, by[0]), (Axis::Y, y, by[1])] {
@@ -238,7 +231,7 @@ impl Editor {
         for (axis, span) in moved {
             let pin = read(&e.styles, axis);
             if pin != Pin::Start {
-                styles.extend(place(axis, pin, span.round()));
+                styles.extend(place(axis, pin, span));
             }
         }
     }
