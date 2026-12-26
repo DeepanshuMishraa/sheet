@@ -63,7 +63,7 @@ Connecting the MCP server and installing the design skill are separate steps. Cl
 
 If any managed guide file was modified locally, Sheet shows the changed paths and backs them up outside skill discovery before updating.
 
-## MCP tool catalog (19 tools, 66 operations)
+## MCP tool catalog (19 tools, 67 operations)
 
 - **Grouped:** `context`, `inspect`, `catalog`, `review`, `design`, `edit`, `insert`, `comment`, `sync`. Set `op` to the original operation name and pass its fields alongside `op`, never in `args`. For example, call `inspect` with `{"op":"getTreeSummary","designId":"…"}`.
 - **Standalone:** `getWebScreenshot`, `exportCode`, `writeHtml`, `setText`, `deleteDesign`, `resetInstance`, `exportDesign`, `stopSharing`, `replaceIcon`, `uploadAsset`. Pass the original fields without `op`.
@@ -80,6 +80,7 @@ The live `tools/list` exposes all 19 callable tools. For each group it lists the
 | **Pages, frames & editing** | `listPages`, `createPage`, `listFramePresets`, `createFrame`, `writeHtml`, `editLayer`, `setText`, `styleTextRange`, `applyWebTransaction`, `captureWebsite` |
 | **Variables & prototypes** | `listVariables`, `setVariables`, `setInteractions`, `getPlayState` |
 | **Components & code sync** | `listComponents`, `getComponent`, `importComponent`, `linkComponentUsage`, `previewComponentSync`, `confirmComponentSync`, `resetInstance` |
+| **[Three.js](#build-a-threejs-scene)** | `insertThree`, `exportCode` and `exportDesign` with `format: "three"` |
 | **UI kits** | `listUiKits`, `addUiKit`, `insertUiKit` |
 | **Icons, shaders & assets** | `listIconLibraries`, `searchIcons`, `previewIcons`, `insertIcon`, `insertSvg`, `styleIcon`, `replaceIcon`, `listShaders`, `insertShader`, `styleShader`, `listAssets`, `uploadAsset` |
 | **Comments & multi-agent** | `listComments`, `waitForComments`, `getCommentContext`, `createComment`, `replyToComment`, `editCommentMessage`, `reactToComment`, `claimComment`, `resolveComment`, `listAgents`, `finishWork` |
@@ -117,6 +118,27 @@ shadcn/ui is built in. Call `catalog` with `op:"listUiKits"` to list the kits in
 - With `component` it places one component, optionally with `props` or a named `example`.
 - Everything arrives as ordinary layers. Simple pieces such as Button and Badge are linked components, so later variant changes are prop changes on the instance. Colours are the kit's variables (`--primary`, `--border`), with dark values under `[data-theme="dark"]`.
 - Call `insert` with `op:"addUiKit"` to add a kit from shadcn's directory or a registry URL. It takes a few seconds, depending on the connection, and changes the person's library, so call it only when asked. `notDrawable` lists components that need a browser or data the kit has no example of.
+
+### Build a Three.js scene
+
+Call `insert` with `op: "insertThree"`, `designId` and a `code` string containing a synchronous TypeScript function body. The builder receives `THREE`, an empty `scene` and a 45° perspective `camera` at (0, 0, 5). It may also return `{ scene, camera }`. For example, this body makes a rotating knot with a transparent background.
+
+```ts
+const radius: number = 1
+const knot = new THREE.Mesh(
+  new THREE.TorusKnotGeometry(radius, 0.3, 160, 24),
+  new THREE.MeshStandardMaterial({ color: 0x4263ee, roughness: 0.35 })
+)
+knot.userData.spin = [0.1, 0.55, 0]
+const key = new THREE.DirectionalLight(0xfff4dd, 3.5)
+key.position.set(-3, 5, 4)
+scene.add(knot, key, new THREE.AmbientLight(0xffffff, 1))
+```
+
+- Place the layer with `parentId` or `pageId`, optional `left` and `top`, and `width` and `height` in pixels (default 640 × 480). Use the returned `nodeId` as `replaceId` to update the scene in place. Pass `expectedRevision` to detect competing edits and reuse an `idempotencyKey` only for an identical retry.
+- Build groups and meshes from Box, Plane, Sphere, Cylinder, Cone, Torus, TorusKnot, Icosahedron, Octahedron or Tetrahedron geometry. Transform the objects. Use opaque Basic, Normal or Standard mesh materials, optional wireframe or double-sided faces, a solid or transparent scene background and ambient, directional or point lights directly on the scene. Set `userData.spin` on any group or mesh in radians per second about its local X, Y and Z axes.
+- The builder runs once with a 64 KiB source limit, 96 MiB interpreter limit and two-second execution limit. It supports up to 256 groups and meshes, eight lights and 65,536 triangles. Imports, DOM APIs, network access, custom buffers, shaders, textures and animation callbacks are outside this subset. Sheet stores the resulting scene data. Keep the original builder separately if you need its loops or helper functions.
+- Check the still with `getWebScreenshot`. In [Play](workflows.md#threejs-scenes), drag to orbit and scroll to zoom. For a standalone module, use `exportCode` or `exportDesign` with `format: "three"` and the layer’s `rootId` or a frame containing one scene.
 
 ### Upload an image
 

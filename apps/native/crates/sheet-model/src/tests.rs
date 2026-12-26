@@ -3228,3 +3228,44 @@ fn frame_picker_device_ids_round_trip_and_leave_exported_markup_clean() {
     }
     assert!(DeviceFrame::by_id("unknown").is_none());
 }
+
+#[test]
+fn three_export_is_scoped_and_only_emits_validated_constructors() {
+    let mut doc = sample();
+    let data = include_str!("../tests/fixtures/three.json");
+    let add = |id: &str| Operation::NodePatch {
+        id: id.into(),
+        patch: NodePatch::Element { tag: None, styles: Default::default(),
+            attributes: [(three::ATTRIBUTE.into(),Some(data.into()))].into() },
+    };
+    assert!(doc.to_three(None).is_err());
+    let applied = doc.apply(&Transaction::new("Insert",vec![add("b")])).expect("insert");
+    doc = applied.document;
+    let code = doc.to_three(Some("a")).expect("frame");
+    assert!(code.contains("new THREE.BoxGeometry(2, 1.5, 0.5, 1, 1, 1)"));
+    assert!(code.contains("new THREE.WebGLRenderer") && code.contains("renderer.dispose()"));
+    assert_eq!(doc.to_three(None), Ok(code.clone()));
+    assert_eq!(doc.for_guests().to_three(Some("b")), Ok(code.clone()));
+    assert!(doc.apply(&applied.inverse).expect("undo").document.to_three(None).is_err());
+    let both = doc.apply(&Transaction::new("Second",vec![add("a")])).expect("second").document;
+    assert!(both.to_three(None).is_err());
+    assert_eq!(both.to_three(Some("b")),Ok(code));
+    doc.metadata.layer_states.insert("a".into(), LayerState { hidden:true,locked:false });
+    assert!(doc.to_three(Some("b")).is_err());
+    assert!(doc.to_three(None).is_err());
+}
+
+#[test]
+fn three_checks_external_scene_data_before_allocating_geometry_or_exporting() {
+    let data = include_str!("../tests/fixtures/three.json");
+    for invalid in [
+        data.replace("BoxGeometry","BoxGeometry(); alert(1)"),
+        data.replace("0.5,1,1,1", "0.5,65535,65535,65535"),
+        data.replace("\"near\":0.1", "\"near\":0"),
+        data.replace("\"objects\":[", "\"code\":\"private\",\"objects\":["),
+        data.replace("\"mesh\":", "\"parent\":0,\"mesh\":"),
+        data.replace("\"spin\":[0", "\"spin\":[1e90"),
+    ] {
+        assert!(three::Scene::parse(&invalid).is_err(), "{invalid}");
+    }
+}

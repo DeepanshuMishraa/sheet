@@ -2038,7 +2038,7 @@ fn canvas(t: &Theme, ed: &Editor, scale: f32, zoom_held: bool, zoom_out: bool, r
     let edited = if ed.prototype.is_some() || ed.motion_frame.is_some() { Vec::new() } else { edited_text(ed) };
     let edited_root = ed.canvas_text.as_ref().filter(|_| !edited.is_empty()).and_then(|ct| ed.top_root(&layout, &ct.owner));
     let skip = lifted.map(Skip::Layer).or((!edited.is_empty()).then_some(Skip::Text(&edited)));
-    let paint = Paint { layout: &layout, styled: &styled, doc: &doc, media: &ed.shader_frames, images: &ed.images, skip, scale };
+    let paint = Paint { layout: &layout, styled: &styled, doc: &doc, media: ed, images: &ed.images, skip, scale };
     let dragged_roots: Vec<NodeId> = dragged.iter().filter_map(|id| ed.top_root(&layout, id)).collect();
     let lifted_root = lifted.and_then(|id| ed.top_root(&layout, id));
     let playing = ed.prototype.as_ref().map(|play| ed.top_root(&layout, &play.current));

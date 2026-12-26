@@ -1128,7 +1128,13 @@ fn with_window_input(app: rune::App<App>) -> rune::App<App> {
             false
         })
         .on_modifiers(on_modifiers)
-        .on_visibility(|s, visible, _| s.player.set_live_visibility(visible))
+        .on_visibility(|s, visible, tx| {
+            s.player.set_live_visibility(visible);
+            if let Some(play) = s.editor_mut().and_then(|e| e.prototype.as_mut()) {
+                play.scenes.hidden = !visible;
+                if visible && play.scenes.any() { tx.wake_after(std::time::Duration::ZERO); }
+            }
+        })
         .on_focus(|s, focused, _| {
             s.player.refresh_visibility();
             if let Some(updates) = &mut s.updates {

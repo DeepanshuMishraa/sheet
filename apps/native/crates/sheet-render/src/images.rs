@@ -187,6 +187,7 @@ type Untrusted = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Images {
+    pub(crate) three: Arc<OnceLock<crate::three::Stills>>,
     slots: Arc<Mutex<Slots>>,
     sync_done: Arc<Condvar>,
     wake: Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>,
@@ -216,7 +217,7 @@ impl Default for Images {
 impl Images {
     /// `background`: load remote images on a thread instead of inline.
     pub fn new(assets: AssetSource, background: bool) -> Images {
-        Images { slots: Arc::default(), sync_done: Arc::default(), wake: Arc::default(), assets, generation: Arc::default(), epoch: Arc::default(), background, decode_side: MAX_SIDE, sources: Sources::All, remote_via: None, ask: None, download: None, untrusted: None }
+        Images { three: Arc::default(), slots: Arc::default(), sync_done: Arc::default(), wake: Arc::default(), assets, generation: Arc::default(), epoch: Arc::default(), background, decode_side: MAX_SIDE, sources: Sources::All, remote_via: None, ask: None, download: None, untrusted: None }
     }
 
     /// A store that decodes nothing itself: `ask` is told each source once, and the owner
@@ -284,6 +285,7 @@ impl Images {
     /// the session. Loads still in flight are kept. A dropped image decodes again if it is
     /// asked for later.
     pub fn sweep<R>(&self, f: impl FnOnce() -> R) -> R {
+        if let Some(cache) = self.three.get() { cache.clear(); }
         let epoch = self.epoch.fetch_add(1, Ordering::Relaxed) + 1;
         let out = f();
         if let Ok(mut slots) = self.slots.lock() {

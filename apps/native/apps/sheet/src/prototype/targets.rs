@@ -107,7 +107,8 @@ impl Editor {
         }
         scope.extend(path.iter().map(String::as_str).filter(|id| self.layout.by_node.contains_key(*id)));
         if scope.iter().any(|&id| self.doc.element(id).is_some_and(|e| {
-            (text_field(e) && !e.attributes.contains_key("readonly") && focusable(&self.doc, id)) || toggle(e) || link(e).is_some() || sheet_model::controls::is_control(e)
+            e.attributes.get(sheet_model::three::ATTRIBUTE).is_some_and(|s| sheet_model::three::Scene::parse(s).is_ok())
+                || (text_field(e) && !e.attributes.contains_key("readonly") && focusable(&self.doc, id)) || toggle(e) || link(e).is_some() || sheet_model::controls::is_control(e)
                 || !self.doc.interactions(id).is_empty()
         })) {
             return true;

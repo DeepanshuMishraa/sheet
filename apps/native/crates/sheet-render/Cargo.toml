@@ -5,6 +5,7 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+glam = { version = "0.34", default-features = false, features = ["std"] }
 sheet-model = { workspace = true }
 sheet-css = { workspace = true }
 sheet-layout = { workspace = true }

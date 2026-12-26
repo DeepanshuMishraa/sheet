@@ -180,7 +180,8 @@ fn main() {
     if std::env::args().any(|a| a == engine::WORKER) {
         std::process::exit(engine::worker());
     }
-    let checks: [(&str, fn()); 9] = [
+    let checks: [(&str, fn()); 10] = [
+        ("three_scene", three_scene),
         ("an_older_drawing_is_drawn_again", an_older_drawing_is_drawn_again),
         ("what_a_control_opens_is_kept", what_a_control_opens_is_kept),
         ("motion_comes_along", motion_comes_along),
@@ -195,4 +196,26 @@ fn main() {
         check();
         println!("test {name} ... ok");
     }
+}
+
+fn three_scene() {
+    let source = r#"
+        if (typeof fetch !== 'undefined' || typeof process !== 'undefined') throw Error("host");
+        const group = new THREE.Group();
+        for (let i: number = 0; i < 3; i++) {
+            const mesh = new THREE.Mesh(new THREE.SphereGeometry(), new THREE.MeshNormalMaterial());
+            mesh.position.x = i;
+            group.add(mesh);
+        }
+        scene.add(group);
+    "#;
+    let data = engine::three(source, 1.).expect("builder");
+    let scene: Value = serde_json::from_str(&data).expect("scene");
+    assert_eq!(scene["objects"][3]["position"][0], 2);
+    assert_eq!(scene["objects"][3]["parent"], 0);
+    assert!(!data.contains("typeof"));
+    assert!(engine::three("fetch('no')", 1.).is_err());
+    assert!(engine::three("return { update() {} }", 1.).expect_err("no callbacks").contains("spin"));
+    assert!(engine::three(&" ".repeat(65537), 1.).is_err());
+    assert!(engine::three("while(true){}", 1.).is_err());
 }

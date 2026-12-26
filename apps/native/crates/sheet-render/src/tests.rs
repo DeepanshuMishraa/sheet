@@ -3619,3 +3619,100 @@ fn check_phone_header(preset: sheet_model::frames::FramePreset, header: &str, cy
     assert!(shown.get_pixel(shown.width() / 2, cy)[0] < 30, "camera");
     assert_eq!(shown.rows().nth(70).unwrap().collect::<Vec<_>>(), clean.rows().nth(70).unwrap().collect::<Vec<_>>());
 }
+
+#[test]
+fn three_stills_are_cached_and_play_uses_depth_orbit_and_zoom() {
+    use sheet_model::three::Scene;
+    use crate::three::{Renderer, Stills, View};
+    let data = include_str!("../../sheet-model/tests/fixtures/three.json");
+    let cache = Stills::default();
+    let still = || cache.get(data,128.,128.,1.).expect("still");
+    let first = still();
+    assert_eq!(first.signature(),still().signature());
+    let mut scene = Scene::parse(data).expect("box");
+    let mut behind = Scene::parse(data).expect("box").objects.remove(0);
+    behind.mesh.as_mut().expect("mesh").color = 255;
+    behind.position[2] = -1.;
+    scene.objects.push(behind);
+    let mut renderer = Renderer::new(scene);
+    let frame = renderer.render([128,128],View::default());
+    let center = (64*128+64)*4;
+    assert_eq!(&frame[center..center+4], &[255,102,0,255]);
+    assert_eq!(frame[3], 0);
+    assert_eq!(frame,first.rgba());
+    let turn = renderer.render([128,128],View { yaw: 1., ..Default::default() });
+    assert_ne!(frame,turn);
+    let close = renderer.render([128,128],View { zoom: 2., ..Default::default() });
+    let count = |rgba: &[u8]| rgba.chunks_exact(4).filter(|p| p[3]>0).count();
+    assert!(count(&close)>count(&frame)*3);
+    assert_eq!(frame,renderer.render([128,128],View::default()));
+
+    // Keep alternating between views so stale spans show up in either buffer.
+    let live = rune::Pixels::new();
+    for _ in 0..3 {
+        renderer.present([128,128], View { zoom: 2., ..Default::default() }, &live);
+        assert_eq!(live.rgba(), close);
+        renderer.present([128,128], View::default(), &live);
+        assert_eq!(live.rgba(), frame);
+    }
+    assert_eq!(first.rgba(), frame);
+}
+
+#[test]
+fn three_geometry_is_visible_and_can_cross_the_camera_plane() {
+    use sheet_model::three::{Geometry::*,Scene};
+    use crate::three::{Renderer, View};
+    let tau = std::f32::consts::TAU;
+    for shape in [
+        PlaneGeometry(1.,1.,1,1),SphereGeometry(1.,16,12,0.,tau,0.,tau/2.),
+        CylinderGeometry(0.,1.,2.,12,1,false,0.,tau),CylinderGeometry(1.,1.,2.,12,1,false,0.,tau),
+        TorusGeometry(1.,0.4,8,32,tau),TorusKnotGeometry(1.,0.35,64,8,2,3),
+        OctahedronGeometry(1.,1),IcosahedronGeometry(1.,0),TetrahedronGeometry(1.,0),
+    ] {
+        let mut scene = Scene::parse(include_str!("../../sheet-model/tests/fixtures/three.json")).expect("scene");
+        scene.objects[0].mesh.as_mut().expect("mesh").geometry = shape;
+        scene.objects[0].spin = [0.2,0.7,0.];
+        let mut renderer = Renderer::new(scene);
+        let frame = renderer.render([100,100],View::default());
+        assert!(frame.chunks_exact(4).filter(|p| p[3]>0).count()>200);
+        assert_ne!(frame, renderer.render([100,100],View { seconds: 1., ..Default::default() }));
+    }
+    let mut scene = Scene::parse(include_str!("../../sheet-model/tests/fixtures/three.json")).expect("scene");
+    scene.camera.position[2] = 0.3;
+    let mut renderer = Renderer::new(scene);
+    let _ = renderer.render([128,64],View { yaw:1., ..Default::default() });
+}
+
+#[test]
+#[ignore = "CPU renderer timing, run with --ignored --nocapture"]
+fn three_frame_cost() {
+    use sheet_model::three::{Geometry, Material, Scene, Light, LightKind};
+    use crate::three::{Renderer, View};
+    let mut scene = Scene::parse(include_str!("../../sheet-model/tests/fixtures/three.json")).expect("scene");
+    let mesh = scene.objects[0].mesh.as_mut().expect("mesh");
+    mesh.geometry = Geometry::TorusKnotGeometry(1.,0.32,220,48,2,3);
+    mesh.material = Material::MeshStandardMaterial;
+    mesh.roughness = 0.4;
+    for position in [[3.,5.,4.],[-4.,1.,3.],[1.,2.,-3.]] {
+        scene.lights.push(Light { kind:LightKind::DirectionalLight, position, color:0xffffff,
+            intensity:2.,distance:0.,decay:2. });
+    }
+    let mut renderer = Renderer::new(scene);
+    let mut times = Vec::new();
+    let live = rune::Pixels::new();
+    for i in 0..250 {
+        let start = std::time::Instant::now();
+        renderer.present([1035,816],View { yaw: i as f32 * 0.023, ..Default::default() }, &live);
+        if i>=10 { times.push(start.elapsed()); }
+    }
+    times.sort();
+    eprintln!("21,120 triangles, 1035 × 816, 240 frames: median {:?}, p95 {:?}",times[120],times[228]);
+}
+
+#[test]
+fn three_svg_export_embeds_the_rendered_layer() {
+    let data = include_str!("../../sheet-model/tests/fixtures/three.json");
+    let svg = svg_of(&format!("<div data-sheet-three='{data}' style='width:120px;height:90px'></div>"));
+    assert!(svg.contains("data:image/png;base64,"));
+    assert!(!svg.contains("BoxGeometry"));
+}

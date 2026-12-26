@@ -386,6 +386,10 @@ impl Writer<'_> {
         let mut content = Vec::new();
         if let Some(own) = node.node_id().filter(|_| node.attributes.contains_key(sheet_shaders::NAME_ATTRIBUTE)) {
             content.extend(self.still(own, rect, &radii));
+        } else if let Some(data) = node.attributes.get(sheet_model::three::ATTRIBUTE)
+            && let Some(frame) = self.images.three.get_or_init(Default::default).get(data, rect[2], rect[3], self.ratio)
+        {
+            content.extend(self.still_pixels(frame, rect, &radii));
         }
         match &b.content {
             Content::Svg => content.extend(self.svg(i, rect)),

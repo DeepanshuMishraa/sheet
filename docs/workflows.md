@@ -47,6 +47,14 @@ Let the background reach the screen edges and keep controls inside the dashed sa
 - **Assets:** Drag and drop images onto the canvas or manage uploads in the **Assets** tab. Agents can add a still PNG, JPEG or WebP with `uploadAsset` and place the returned URL separately. Enable **Shared assets** in **Settings → General** to show uploads from every design in the Assets tab without changing design ownership. Agents can retry a lost upload response by repeating the original `idempotencyKey`, design, name and image bytes.
 - **Artwork placement:** Newly inserted icons, SVGs, and assets without an explicit target land clear of existing designs and the camera follows to reveal them; intentional canvas drops and explicit slot or paste targets are respected.
 
+## Three.js scenes
+
+Ask a connected agent to [build a scene](mcp-and-agents.md#build-a-threejs-scene). Resize and arrange the resulting layer like an image. Select the layer or its frame and press **Play**. Drag across the scene to orbit the camera and scroll over it to zoom. Leaving Play restores the authored view. Automatic rotation respects reduced motion.
+
+In **Export → Code → Three.js**, choose one scene or a frame containing one. Save the `.ts` file, install `three` and its TypeScript declarations in your project, and give your canvas a CSS width and height. With a file named `scene.ts`, use `import mount from './scene'` and call `const dispose = mount(canvas)`. Call `dispose()` on unmount. If your app owns the render loop, import `createScene(aspect)` and call its returned `update(elapsedSeconds)` before rendering.
+
+The canvas and image exports use a fast vertex-lit preview. The module uses the Three.js WebGL renderer, so lighting and specular highlights can differ.
+
 ## UI kits
 
 The **UI kits** tab in the left panel holds component libraries. [shadcn/ui](https://ui.shadcn.com) is there from the start.
@@ -184,6 +192,7 @@ Image and PDF exports use the artwork’s bounds on open pages. A bounded page k
 | **SVG** | Export panel, layer presets, right-click **Copy as SVG**, or `exportDesign` with `svg` | SVG 1.1 keeps supported shapes, gradients, shadows, blurs, icons and text editable. Smooth conic gradients and blended backgrounds become images. Shaders become still images on a desktop with a usable GPU. Without one, or when the browser renders locally, shaders are omitted. Backdrop blur is omitted and some apps ignore blend modes. Use PNG, JPG or WebP when those effects must stay visible. |
 | **PDF** | Export panel, layer presets or `exportDesign` with `pdf` for one page | One flattened raster per page at the selected scale. For a [PDF deck over MCP](./mcp-and-agents.md#export-svg-or-pdf), use `format: "pdf-deck"` with ordered `rootIds` and a `.pdf` filename. |
 | **HTML** | Export panel, right-click → **Copy as HTML**, or MCP (`exportDesign`) | Embeds local images. **Embed licensed fonts** packages supported Inter, IBM Plex Mono and Space Mono faces with notices. Agents can ask for Tailwind classes, whose browser script needs network access. |
+| **Three.js (.ts)** | Export panel or MCP (`format: "three"`) | One scene with orbit, zoom, optional spin and cleanup. PNG, JPG, WebP, SVG and PDF capture the authored still. |
 | **React (TSX / JSX)** | MCP (`exportCode`, `exportDesign`) | CSS or Tailwind styling; keeps component props; embeds local images. |
 | **JSON** | Export panel or MCP (`exportDesign`) | Exports the entire document (all pages); local assets stay references. |
 

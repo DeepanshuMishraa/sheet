@@ -13,12 +13,13 @@ Sheet itself is open source under the [MIT License](../LICENSE). Bundled third-p
 | **Prime Agent icon** | Prime Intellect's [website logo](https://www.primeintellect.ai/backgrounds/refactor/logo.svg) — see [icons/agents/README.md](../apps/native/apps/sheet/icons/agents/README.md) | Prime Intellect's trademark; used to identify the agent |
 | **VS Code icon** | [Devicon v2.17.0](https://github.com/devicons/devicon) — see [icons/agents/README.md](../apps/native/apps/sheet/icons/agents/README.md) | [LICENSE-Devicon](../apps/native/apps/sheet/icons/agents/LICENSE-Devicon) |
 
-## UI kits
+## UI kits and Three.js
 
 | Asset | Location | License |
 | --- | --- | --- |
 | **shadcn/ui** components, and the packages in the kit runtime (Tailwind CSS, Sucrase, clsx, tailwind-merge, tailwind-variants, class-variance-authority) | `apps/native/crates/sheet-kits/` | [License texts](../apps/native/crates/sheet-kits/LICENSE-bundled.txt) |
-| **QuickJS** ([quickjs-ng](https://github.com/quickjs-ng/quickjs)), which runs kits | Built in through the `rquickjs` crate | MIT |
+| **Three.js** r180 | `apps/native/crates/sheet-kits/src/three.js` | [MIT](../apps/native/crates/sheet-kits/LICENSE-bundled.txt) |
+| **QuickJS** ([quickjs-ng](https://github.com/quickjs-ng/quickjs)), which runs kits and scene builders | Built in through the `rquickjs` crate | MIT |
 
 ## Shaders and fonts
 

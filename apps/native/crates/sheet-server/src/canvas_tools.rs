@@ -503,6 +503,8 @@ impl Ctx<'_> {
         let raw_format = opt_str(args, "format").unwrap_or("react");
         let raw_lang = opt_str(args, "language");
         let (styling, target) = match (raw_format, raw_lang) {
+            ("three", None | Some("tsx")) => (Styling::Inline, crate::web_export::Target::Three),
+            ("three", _) => return Err("Omit language for a Three.js TypeScript module.".into()),
             ("effect-ui", None | Some("effect-ui" | "tsx")) => (Styling::Inline, crate::web_export::Target::EffectUi),
             ("effect-ui", Some(other)) => {
                 return Err(ToolError(format!(
@@ -522,14 +524,14 @@ impl Ctx<'_> {
             }
             (other, _) => {
                 return Err(ToolError(format!(
-                    "`format` must be react, tailwind or effect-ui, not \"{other}\". Nothing was exported."
+                    "`format` must be react, tailwind, effect-ui or three, not \"{other}\". Nothing was exported."
                 )));
             }
         };
         let root = opt_str(args, "rootId");
         let mut result = json!({ "revision": revision });
         let target_path = opt_str(args, "path").map(crate::tools::export_path).transpose()?;
-        let format_tag = if matches!(target, crate::web_export::Target::EffectUi) { "effect-ui" } else { "jsx" };
+        let format_tag = match target { crate::web_export::Target::EffectUi => "effect-ui", crate::web_export::Target::Three => "three", _ => "jsx" };
         let options = crate::web_export::Options::from_args(args, format_tag).map_err(ToolError)?;
         let export = crate::web_export::export(self.db, &doc, root, styling, target, options).map_err(ToolError)?;
         export.annotate(&mut result);

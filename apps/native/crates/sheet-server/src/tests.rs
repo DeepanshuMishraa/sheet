@@ -1594,8 +1594,9 @@ fn mcp_catalog_is_flat_compact_and_covers_each_operation() {
     assert_eq!(tools.as_array().expect("tools").len(), 19);
     assert_eq!(expected_tools().count(), 19);
     let bytes = serde_json::to_vec(tools).expect("serialize tools").len();
-    // Scale the original 19,500-byte budget for 56 operations to 66 operations.
-    const BUDGET: usize = (19_500_usize * 66).div_ceil(56);
+    // Scale the original 19,500-byte budget for 56 operations.
+    const OPERATIONS: usize = 67;
+    const BUDGET: usize = (19_500_usize * OPERATIONS).div_ceil(56);
     assert!(bytes <= BUDGET, "compact tools/list catalog is {bytes} bytes, budget is {BUDGET}");
 
     let fields = |csv: &'static str| csv.split(',').map(str::trim).filter(|s| !s.is_empty()).collect::<BTreeSet<_>>();
@@ -1650,7 +1651,7 @@ fn mcp_catalog_is_flat_compact_and_covers_each_operation() {
         }
         assert_eq!(props.keys().map(String::as_str).collect::<BTreeSet<_>>(), keys, "{name}");
     }
-    assert_eq!(seen.len(), 66);
+    assert_eq!(seen.len(), OPERATIONS);
     let props = |name| &listed_tool(name)["inputSchema"]["properties"];
     assert_eq!(props("edit")["color"]["type"], "string");
     assert!(props("edit")["color"].get("pattern").is_none(), "icon colors are not limited to text-range colors");
@@ -1684,9 +1685,9 @@ fn mcp_catalog_is_flat_compact_and_covers_each_operation() {
         "readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false
     }));
     assert_eq!(props("catalog")["format"]["enum"], json!(["tsx","effect-ui"]));
-    assert_eq!(props("exportCode")["format"]["enum"], json!(["react","tailwind","effect-ui"]));
+    assert_eq!(props("exportCode")["format"]["enum"], json!(["react","tailwind","effect-ui","three"]));
     assert_eq!(props("exportCode")["language"]["enum"], json!(["tsx","jsx","effect-ui"]));
-    assert_eq!(props("exportDesign")["format"]["enum"], json!(["html","tsx","jsx","effect-ui","png","jpg","webp","svg","pdf","pdf-deck","json"]));
+    assert_eq!(props("exportDesign")["format"]["enum"], json!(["html","tsx","jsx","effect-ui","three","png","jpg","webp","svg","pdf","pdf-deck","json"]));
     let roots = &props("exportDesign")["rootIds"];
     assert_eq!((roots["minItems"].as_u64(), roots["maxItems"].as_u64()), (Some(1), Some(32)));
     assert_eq!(roots["items"]["anyOf"], json!([{"type":"string","minLength":1},{"type":"null"}]));

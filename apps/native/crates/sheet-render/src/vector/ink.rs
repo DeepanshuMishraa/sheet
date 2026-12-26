@@ -380,7 +380,7 @@ impl<'a> Ink<'a> {
         if let Some(fx) = fx.filter(|fx| fx.outline.used_width() > 0.0 && fx.outline.color.is_visible()) {
             all = union(all, Bounds::of(inset(b.rect, [-(fx.outline.width + fx.outline_offset); 4]), m));
         }
-        let shader = node.attributes.contains_key(sheet_shaders::NAME_ATTRIBUTE);
+        let media = node.attributes.contains_key(sheet_shaders::NAME_ATTRIBUTE) || node.attributes.contains_key(sheet_model::three::ATTRIBUTE);
         let own = match &b.content {
             Content::Svg => union(Bounds::of(b.rect, m), self.shapes(b, m)),
             Content::Image { src } => {
@@ -392,7 +392,7 @@ impl<'a> Ink<'a> {
             Content::Field(run) => Placed::of(run, &self.scene.styled, field(run, s, b.rect, b.padding), self.ratio).and_then(|placed| placed.ink(m)),
             Content::Box | Content::Text(_) => None,
         };
-        let content = union(union(own, children()), Bounds::of(b.rect, m).filter(|_| shader));
+        let content = union(union(own, children()), Bounds::of(b.rect, m).filter(|_| media));
         let content = if clips(s) { content.and_then(|content| content.within(Bounds::of(padding_box(b.rect, s), m)?)) } else { content };
         union(all, content)
     }

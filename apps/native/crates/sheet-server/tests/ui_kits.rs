@@ -1,12 +1,11 @@
-//! UI kits end to end: the server binary, which starts its own kit reader.
+//! End to end with the actual server binary and its isolated reader processes.
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 
-#[test]
-fn an_agent_lists_a_kit_and_places_its_jsx() {
+fn with_server(test: impl FnOnce(&mut dyn FnMut(&str, Value) -> Result<Value, String>)) {
     let dir = tempfile::tempdir().expect("directory");
     let mut server = Command::new(env!("CARGO_BIN_EXE_sheet-mcp"))
         .arg("--stdio")
@@ -38,6 +37,15 @@ fn an_agent_lists_a_kit_and_places_its_jsx() {
             }
         };
 
+        test(&mut call);
+    }
+    drop(input);
+    assert!(server.wait().expect("server exit").success());
+}
+
+#[test]
+fn an_agent_lists_a_kit_and_places_its_jsx() {
+    with_server(|call| {
         let kit = call("catalog", json!({"op":"listUiKits","kit":"shadcn","component":"button"})).expect("button catalog");
         let variants = &kit["props"]["variant"]["options"];
         assert!(variants.as_array().is_some_and(|v| v.contains(&json!("outline"))));
@@ -71,7 +79,60 @@ fn an_agent_lists_a_kit_and_places_its_jsx() {
             assert!(refusal.contains(hint), "{refusal} should say {hint}");
         }
         call("catalog", json!({"op":"listComponents","designId":design})).expect("list components");
-    }
-    drop(input);
-    assert!(server.wait().expect("server exit").success());
+    });
+}
+
+#[test]
+fn three_scene_is_one_replayable_edit_and_exports_from_its_parent() {
+    with_server(|call| {
+        let design = call("design", json!({"op":"createDesign","name":"Orbit"})).expect("design");
+        let id = &design["id"];
+        let frame = call("writeHtml", json!({"designId":id, "html":"<section></section>"})).expect("frame");
+        let parent = &frame["rootIds"][0];
+        let code = "const size: number = 2; scene.add(new THREE.Mesh(new THREE.BoxGeometry(size), new THREE.MeshNormalMaterial()));";
+        let insert = json!({"op":"insertThree","designId":id,"parentId":parent,"code":code,
+            "width":360,"height":200,"expectedRevision":1,"idempotencyKey":"box"});
+        let first = call("insert", insert.clone()).expect("scene");
+        assert_eq!(first["revision"], 2);
+        assert!(first["nodeId"].is_string());
+        assert_eq!(first["nodeId"], call("insert", insert).expect("retry")["nodeId"]);
+        let export = json!({"designId":id,"rootId":parent,"format":"three"});
+        let file = call("exportCode", export.clone()).expect("code");
+        let module = file["code"].as_str().expect("TypeScript");
+        assert!(module.contains("new THREE.BoxGeometry(2,") && !module.contains("const size:"));
+        assert_eq!(call("exportDesign", export.clone()).expect("file")["data"], module);
+        let mut replace = json!({"op":"insertThree","designId":id,"replaceId":first["nodeId"],"expectedRevision":2,
+            "code":"scene.add(new THREE.Group());"});
+        let err = call("insert", replace.clone()).expect_err("no mesh");
+        assert!(err.contains("mesh"), "{err}");
+        replace["code"] = json!(code.replace("BoxGeometry", "SphereGeometry"));
+        let next = call("insert", replace.clone()).expect("update in place");
+        assert_eq!(next["revision"], 3);
+        assert_eq!(next["nodeId"], first["nodeId"]);
+        replace["code"] = json!(code);
+        let stale = call("insert", replace).expect("revision check");
+        assert_eq!(stale, json!({"applied":false,"reason":"stale","revision":3}));
+        let out = call("exportCode", export).expect("updated scene");
+        assert!(out["code"].as_str().is_some_and(|s| s.contains("new THREE.SphereGeometry(2,")));
+    });
+}
+
+#[test]
+fn three_native_reader_and_export_agree_on_primitive_constructors() {
+    with_server(|call| {
+        let design = call("design", json!({"op":"createDesign","name":"Primitives"})).expect("design");
+        let code = r#"
+            for (const shape of ['Box','Plane','Sphere','Cylinder','Cone','Torus','TorusKnot','Icosahedron','Octahedron','Tetrahedron']) {
+                scene.add(new THREE.Mesh(new THREE[shape + 'Geometry'](), new THREE.MeshNormalMaterial()));
+            }
+        "#;
+        let result = call("insert", json!({"op":"insertThree","designId":design["id"],"code":code})).expect("primitives");
+        assert_eq!(result["objects"], 10);
+        let file = call("exportDesign", json!({"designId":design["id"],"format":"three"})).expect("export");
+        assert!(file["filename"].as_str().is_some_and(|s| s.ends_with(".ts")));
+        let ts = file["data"].as_str().expect("module");
+        assert_eq!(ts.matches("new THREE.Mesh(").count(), 10);
+        assert!(ts.contains("new THREE.CylinderGeometry(0, 1, 1, 32, 1, false,"), "cone");
+        assert!(ts.contains("new THREE.IcosahedronGeometry(1, 0)"));
+    });
 }
