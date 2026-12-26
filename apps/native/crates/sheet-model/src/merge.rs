@@ -1715,7 +1715,7 @@ pub fn merge(base: &Document, main: &Document, branch: &Document, resolutions: &
         // list has the choices of both, so that it does not depend on that pick.
         merged.conflicts.clear();
         for side in [Side::Main, Side::Branch] {
-            for conflict in merge_linked(base, main, branch, resolutions, |_| side)?.0.conflicts {
+            for conflict in merge_conflicts(base, main, branch, resolutions, |_| side)? {
                 if merged.conflicts.iter().all(|other| other.id != conflict.id) {
                     merged.conflicts.push(conflict);
                 }
@@ -1726,16 +1726,74 @@ pub fn merge(base: &Document, main: &Document, branch: &Document, resolutions: &
     Ok(merged)
 }
 
+struct MergePass<'a> {
+    doc_value: Value,
+    conflicts: Vec<Conflict>,
+    unresolved: Vec<String>,
+    base: &'a Document,
+    main: &'a Document,
+    branch: &'a Document,
+    was: &'a Document,
+    on_main: &'a Document,
+    on_branch: &'a Document,
+    copies: Copies,
+    as_they_were: BTreeSet<String>,
+    links: Links,
+    replaced: Names,
+}
+
+impl MergePass<'_> {
+    fn finish(self) -> Result<(Merged, bool), ParseError> {
+        let mut document: Document = serde_json::from_value(self.doc_value).map_err(ParseError::Json)?;
+        document.sync_orders();
+        document.validate_tree()?;
+        let follow = |document: &mut Document| document.follow_templates([self.base, self.main, self.branch], &self.copies.slotted, &self.as_they_were).map_err(ParseError::Component);
+        follow(&mut document)?;
+        if !self.links.picked.is_empty() {
+            let on = |side: &Side| if *side == Side::Main { self.on_main } else { self.on_branch };
+            for (link, side) in &self.links.picked {
+                document.link_again(link, on(side), self.was);
+            }
+            for (link, side) in &self.links.lost {
+                document.drop_link(link, on(side), self.was).map_err(ParseError::Component)?;
+            }
+            follow(&mut document)?;
+        }
+        document.sync_orders();
+        document.metadata.layer_states.retain(|id, _| document.nodes.contains_key(id));
+        let mut changed = HashSet::new();
+        let roots: Vec<_> = document.instances.values().filter(|i| document.enclosing_instance(i).is_none()).map(|i| i.id.clone()).collect();
+        for id in roots {
+            document.rerender_instance(&id, &mut changed).map_err(ParseError::Component)?;
+        }
+        reconcile_scoped_rules(&mut document, self.was, [self.on_main, self.on_branch], &self.conflicts);
+        name_replaced_back(&mut document, &self.replaced);
+        document.sync_orders();
+        document.validate_tree()?;
+        let summary = summary(self.was, &document);
+        Ok((Merged { document, conflicts: self.conflicts, unresolved: self.unresolved, summary }, self.links.hinged))
+    }
+}
+
 /// `merge`, where `pick` has the choices that say which component a linked instance is of, and whether
 /// there were any.
 fn merge_linked(base: &Document, main: &Document, branch: &Document, resolutions: &BTreeMap<String, Side>, pick: impl Fn(&str) -> Side) -> Result<(Merged, bool), ParseError> {
+    merge_pass(base, main, branch, resolutions, pick, |pass| pass.finish())
+}
+
+/// Collect conflicts for a hypothetical link pick without assembling or validating its document.
+fn merge_conflicts(base: &Document, main: &Document, branch: &Document, resolutions: &BTreeMap<String, Side>, pick: impl Fn(&str) -> Side) -> Result<Vec<Conflict>, ParseError> {
+    merge_pass(base, main, branch, resolutions, pick, |pass| Ok(pass.conflicts))
+}
+
+fn merge_pass<T>(base: &Document, main: &Document, branch: &Document, resolutions: &BTreeMap<String, Side>, pick: impl Fn(&str) -> Side, finish: impl FnOnce(MergePass<'_>) -> Result<T, ParseError>) -> Result<T, ParseError> {
     let mut cx = Ctx { conflicts: Vec::new(), unresolved: Vec::new(), resolutions };
     let ([main, branch], replaced) = name_replaced_apart(base, main, branch);
     let (main, branch) = (&*main, &*branch);
     let versions = name_copies_alike(base, main, branch).0;
     let [mut was, on_main, mut on_branch] = [&versions[0], main, &versions[1]].map(Cow::Borrowed);
     let [mut base, mut main, mut branch] = [was.clone(), on_main.clone(), on_branch.clone()];
-    let links = link_alike(&mut base, &mut main, &mut branch, pick, &mut cx).map_err(ParseError::Component)?;
+    let mut links = link_alike(&mut base, &mut main, &mut branch, pick, &mut cx).map_err(ParseError::Component)?;
     // What instances copy can be another component's now, and those copies have to find their names.
     let (versions, names) = name_copies_alike(&base, &main, &branch);
     for [in_base, in_branch] in &names {
@@ -1751,7 +1809,7 @@ fn merge_linked(base: &Document, main: &Document, branch: &Document, resolutions
     copies.set_aside([&mut b, &mut l, &mut r]);
     let [mut nodes, mut sheets, mut components, mut instances] =
         ["nodes", "stylesheets", "components", "instances"].map(|key| Collection::new(key, &b, &l, &r));
-    components.disputed.extend(links.disputed);
+    components.disputed.extend(std::mem::take(&mut links.disputed));
     let contested = contested_places(&nodes, &copies);
     let kept = settle_instances(&mut instances, &mut components, &nodes, &contested, &copies, &mut cx);
     let words = words_over_frames(&nodes, &copies);
@@ -1835,34 +1893,21 @@ fn merge_linked(base: &Document, main: &Document, branch: &Document, resolutions
     doc_value["stylesheets"] = Value::Object(sheets.merged);
     doc_value["components"] = Value::Object(components.merged);
     doc_value["instances"] = Value::Object(instances.merged);
-    let mut document: Document = serde_json::from_value(doc_value).map_err(ParseError::Json)?;
-    document.sync_orders();
-    document.validate_tree()?;
-    let follow = |document: &mut Document| document.follow_templates([base, main, branch], &copies.slotted, &as_they_were).map_err(ParseError::Component);
-    follow(&mut document)?;
-    if !links.picked.is_empty() {
-        let on = |side: &Side| if *side == Side::Main { &on_main } else { &on_branch };
-        for (link, side) in &links.picked {
-            document.link_again(link, on(side), &was);
-        }
-        for (link, side) in &links.lost {
-            document.drop_link(link, on(side), &was).map_err(ParseError::Component)?;
-        }
-        follow(&mut document)?;
-    }
-    document.sync_orders();
-    document.metadata.layer_states.retain(|id, _| document.nodes.contains_key(id));
-    let mut changed = HashSet::new();
-    let roots: Vec<_> = document.instances.values().filter(|i| document.enclosing_instance(i).is_none()).map(|i| i.id.clone()).collect();
-    for id in roots {
-        document.rerender_instance(&id, &mut changed).map_err(ParseError::Component)?;
-    }
-    reconcile_scoped_rules(&mut document, &was, [&on_main, &on_branch], &cx.conflicts);
-    name_replaced_back(&mut document, &replaced);
-    document.sync_orders();
-    document.validate_tree()?;
-    let summary = summary(&was, &document);
-    Ok((Merged { document, conflicts: cx.conflicts, unresolved: cx.unresolved, summary }, links.hinged))
+    finish(MergePass {
+        doc_value,
+        conflicts: cx.conflicts,
+        unresolved: cx.unresolved,
+        base,
+        main,
+        branch,
+        was: &was,
+        on_main: &on_main,
+        on_branch: &on_branch,
+        copies,
+        as_they_were,
+        links,
+        replaced,
+    })
 }
 
 #[cfg(test)]

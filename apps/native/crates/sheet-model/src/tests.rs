@@ -5974,6 +5974,66 @@ mod merges {
     }
 
     #[test]
+    fn hypothetical_depth_overflow_does_not_reject_valid_selected_merge() {
+        let mut ops = Vec::new();
+        for depth in 0..126 {
+            let parent = (depth > 0).then(|| format!("f{}", depth - 1));
+            ops.push(insert(layer(&format!("f{depth}"), parent.as_deref(), 1.0)));
+        }
+        for cid in ["c1", "c2", "c3"] {
+            ops.push(Operation::ComponentDefine {
+                component: Component {
+                    id: cid.into(),
+                    name: "Card".into(),
+                    template_root_ids: vec![format!("{cid}-t")],
+                    stylesheet_id: None,
+                    description: None,
+                    props: Vec::new(),
+                    program: None,
+                },
+                template: vec![
+                    layer(&format!("{cid}-t"), None, 1.0),
+                    layer(&format!("{cid}-a"), Some(&format!("{cid}-t")), 1.0),
+                    layer(&format!("{cid}-b"), Some(&format!("{cid}-t")), 2.0),
+                ],
+                stylesheet: None,
+            });
+        }
+        ops.push(Operation::InstanceCreate {
+            id: Some("inst".into()),
+            root_id: Some("i-root".into()),
+            component_id: "c1".into(),
+            parent_id: None,
+            order: 2.0,
+            props: Default::default(),
+            slots: Default::default(),
+        });
+        let base = edit(&Document::empty("d", "Doc", 0.0), ops);
+        let main = edit(&base, vec![
+            to("i-root", Some("f125")),
+            base.plan_relink("inst", &["c2".into()]).expect("relink c2"),
+        ]);
+        let branch = edit(&base, vec![
+            base.plan_relink("inst", &["c3".into()]).expect("relink c3"),
+            to("c3-b", Some("c3-a")),
+        ]);
+        assert!(base.validate_tree().is_ok());
+        assert!(main.validate_tree().is_ok());
+        assert!(branch.validate_tree().is_ok());
+
+        let merged = merge(&base, &main, &branch, &Default::default())
+            .expect("valid default Main pick (depth 128) must succeed");
+        assert!(merged.document.validate_tree().is_ok());
+        assert_eq!(merged.document.instances["inst"].component_id, "c2");
+        assert!(merged.conflicts.iter().any(|c| c.id == "instance:inst:componentId"));
+
+        let picks = BTreeMap::from([("instance:inst:componentId".to_owned(), Side::Branch)]);
+        let err = merge(&base, &main, &branch, &picks)
+            .expect_err("explicit Branch pick (depth 129) must still fail validation");
+        assert!(matches!(err, crate::ParseError::TooDeep), "unexpected error: {err:?}");
+    }
+
+    #[test]
     fn retained_relink_layer_remaps_interactions_and_preserves_layer_state() {
         let base = edit(&board_with_a_lone_badge(), vec![insert(layer("q-e", Some("q-d"), 1.0)), insert(layer("q2-e", Some("q2-d"), 1.0))]);
         let part = everywhere(&base, "q-d").pop().expect("q-d copy");
