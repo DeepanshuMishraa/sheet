@@ -106,7 +106,7 @@ fn export(doc: Arc<Document>, opts: &CaptureOptions<'_>, svg_opts: &SvgOptions<'
     let mut writer = Writer {
         scene, images: opts.images, origin: [exact(x), exact(y)], ratio, outline_text: svg_opts.outline_text, allow,
         declared: &selection.declared, picked: selection.boxes.iter().copied().collect(), holds: HashSet::new(),
-        ids: Ids::default(), defs: Vec::new(), made: HashMap::new(), notes: Vec::new(), inlined: 0, own_masks: HashMap::new(),
+        ids: Ids::default(), defs: Vec::new(), made: HashMap::new(), notes: Vec::new(), skipped: Vec::new(), inlined: 0, own_masks: HashMap::new(),
     };
     for id in &selection.hidden {
         writer.note(&format!("\"{}\" shows nothing and was left out.", scene.doc.layer_name(id)));
@@ -137,11 +137,10 @@ fn export(doc: Arc<Document>, opts: &CaptureOptions<'_>, svg_opts: &SvgOptions<'
     }
     let mut notes = writer.notes;
     notes.sort();
-    let skipped = if allow.is_some() {
-        crate::capture::export_image_issues(&scene.styled, &scene.layout, opts.images, opts.root)
-    } else {
-        Vec::new()
-    };
+    let mut skipped = writer.skipped;
+    if allow.is_some() {
+        skipped.extend(crate::capture::export_image_issues(&scene.styled, &scene.layout, opts.images, opts.root));
+    }
     Ok((VectorExport { svg: XmlWriter::document(&root), width: w, height: h, notes }, skipped))
 }
 
@@ -251,6 +250,7 @@ struct Writer<'a> {
     /// The id of each definition, by what it holds, so that equal ones are there once.
     made: HashMap<String, String>,
     notes: Vec<String>,
+    skipped: Vec<SkippedImage>,
     /// How many inline SVGs went out.
     inlined: usize,
     /// What each `<mask>` in an inline SVG that masks its own box is drawn as, by that box and the
@@ -386,10 +386,16 @@ impl Writer<'_> {
         let mut content = Vec::new();
         if let Some(own) = node.node_id().filter(|_| node.attributes.contains_key(sheet_shaders::NAME_ATTRIBUTE)) {
             content.extend(self.still(own, rect, &radii));
-        } else if let Some(data) = node.attributes.get(sheet_model::three::ATTRIBUTE)
-            && let Some(frame) = self.images.three.get_or_init(Default::default).get(data, rect[2], rect[3], self.ratio)
-        {
-            content.extend(self.still_pixels(frame, rect, &radii));
+        } else if let Some(data) = node.attributes.get(sheet_model::three::ATTRIBUTE) {
+            match self.images.three.get_or_init(Default::default).get(data, rect[2], rect[3], self.ratio) {
+                Ok(frame) => content.extend(self.still_pixels(frame, rect, &radii)),
+                Err(reason) => {
+                    if let Some(id) = node.node_id() {
+                        self.skipped.push(SkippedImage { node_id: id.to_owned(), reason });
+                    }
+                    self.note("A Three.js scene could not be rendered and was left out.");
+                }
+            }
         }
         match &b.content {
             Content::Svg => content.extend(self.svg(i, rect)),

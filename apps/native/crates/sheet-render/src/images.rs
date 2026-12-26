@@ -134,8 +134,13 @@ thread_local! {
     static PAINTED: std::cell::RefCell<Option<Painted>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The sources one frame asked for, with the reason each omitted one drew a placeholder.
-pub(crate) type Painted = HashMap<String, Option<&'static str>>;
+/// Generated layers have no image URL. Keep their IDs separate from the
+/// arbitrary image sources in the same frame.
+#[derive(Default)]
+pub(crate) struct Painted {
+    pub sources: HashMap<String, Option<&'static str>>,
+    pub rejected_layers: std::collections::BTreeMap<String, &'static str>,
+}
 
 /// Numbers each background load, so one that finishes after its slot was forgotten (or
 /// loaded again) is dropped instead of bringing back what was there.
@@ -416,9 +421,21 @@ impl Images {
     /// A load that finishes later does not change what this frame recorded.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn painted<R>(f: impl FnOnce() -> R) -> (R, Painted) {
-        let before = PAINTED.replace(Some(Painted::new()));
+        let before = PAINTED.replace(Some(Painted::default()));
         let out = f();
         (out, PAINTED.replace(before).unwrap_or_default())
+    }
+
+    pub(crate) fn rejected_layer(id: &str, reason: &'static str) {
+        PAINTED.with_borrow_mut(|painted| {
+            if let Some(painted) = painted {
+                // A capture may paint a whole subtree for a small crop. Wait
+                // until it checks which failures intersect its region.
+                painted.rejected_layers.insert(id.to_owned(), reason);
+            } else {
+                FAILED.set(true);
+            }
+        });
     }
 
     /// The image `src` names and its natural size in px, starting a load when it is new.
@@ -462,7 +479,7 @@ impl Images {
             let reason = out.is_none().then(|| self.skipped_at(src, side).unwrap_or("pending"));
             PAINTED.with_borrow_mut(|painted| {
                 if let Some(painted) = painted {
-                    let slot = painted.entry(src.to_owned()).or_insert(reason);
+                    let slot = painted.sources.entry(src.to_owned()).or_insert(reason);
                     if reason.is_some() { *slot = reason; }
                 }
             });

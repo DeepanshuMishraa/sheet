@@ -291,7 +291,7 @@ fn intersection([x, y, w, h]: [f32; 4], [l, t, a, b]: [f32; 4]) -> Option<[f32; 
     (width > 0. && height > 0.).then_some([left, top, width, height])
 }
 
-fn in_frame(scene: &Scene, styled: usize, mut rect: [f32; 4]) -> bool {
+pub(super) fn in_frame(scene: &Scene, styled: usize, mut rect: [f32; 4]) -> bool {
     let screen = scene.screen.map(|i| scene.layout.boxes[i].styled);
     for i in std::iter::successors(Some(styled), |&i| scene.styled.nodes[i].parent) {
         let node = &scene.styled.nodes[i];
@@ -323,11 +323,13 @@ pub(super) fn shader_missing(scene: &Scene) -> bool {
 }
 
 fn skipped_images(scene: &Scene, painted: &crate::images::Painted, check_nested_svg: bool) -> Vec<SkippedImage> {
-    let reason = |src: &str| match painted.get(src.trim()) {
+    let reason = |src: &str| match painted.sources.get(src.trim()) {
         Some(reason) => *reason,
         None => scene.images.skipped(src),
     };
-    image_issues(&scene.styled, &scene.layout, check_nested_svg.then_some(scene.doc.as_ref()), reason, |id, rect| in_frame(scene, id, rect))
+    let mut skipped = image_issues(&scene.styled, &scene.layout, check_nested_svg.then_some(scene.doc.as_ref()), reason, |id, rect| in_frame(scene, id, rect));
+    skipped.extend(painted.rejected_layers.iter().map(|(id, &reason)| SkippedImage { node_id: id.clone(), reason }));
+    skipped
 }
 
 #[cfg(test)]
@@ -427,9 +429,9 @@ mod tests {
         }
         assert!(!drawn);
         assert_ne!(images.skipped("asset:late"), Some("pending"));
-        assert_eq!(painted.get("asset:late"), Some(&Some("pending")));
+        assert_eq!(painted.sources.get("asset:late"), Some(&Some("pending")));
         let (_, empty) = crate::Images::painted(|| ());
-        assert!(empty.is_empty());
+        assert!(empty.sources.is_empty());
     }
 }
 

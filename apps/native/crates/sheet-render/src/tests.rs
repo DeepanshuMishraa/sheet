@@ -2416,7 +2416,7 @@ fn a_frame_records_the_pictures_its_shaders_sampled() {
     frame.attributes.insert(sheet_shaders::NAME_ATTRIBUTE.into(), "water".into());
     frame.attributes.insert(sheet_shaders::PARAMS_ATTRIBUTE.into(), r#"{"image":"asset:missing"}"#.into());
     let page = capture::scene(Arc::new(sample), &opts(None, 1.0), true).expect("scene");
-    let (_, reason) = capture::draw_with(Ok(gpu), page, 1.0, ImageFormat::Png, false, |_, painted| painted.get("asset:missing").copied())
+    let (_, reason) = capture::draw_with(Ok(gpu), page, 1.0, ImageFormat::Png, false, |_, painted| painted.sources.get("asset:missing").copied())
         .expect("a frame");
     assert!(matches!(reason, Some(Some(_))), "{reason:?}");
 }
@@ -3761,6 +3761,32 @@ fn three_hidden_layers_do_not_warm_the_still_cache() {
         let paint = Paint { doc: &doc, styled: &styled, layout: &layout, media: &NoMedia, images: &images, scale: 1., skip: None };
         assert!(paint.boxed(paint.roots()[0], [0., 0.], &|_| None).is_none());
         assert!(images.three.get().is_none(), "{rule}");
+    }
+}
+
+#[test]
+fn three_capture_reports_only_rejected_layers_visible_in_the_current_crop() {
+    use crate::capture::{PreviewOptions, SkippedImage, preview};
+    let doc = Document::empty("invalid", "Scene capture", 0.);
+    let html = r#"<section style="position:relative;width:160px;height:80px;overflow:hidden">
+        <div data-sheet-three="{}" style="position:absolute;left:-80px;top:0;width:60px;height:60px;transform:translateX(180px)"></div>
+        <div style="width:60px;height:60px;overflow:hidden;position:relative">
+            <div data-sheet-three="{}" style="position:absolute;left:100px;top:0;width:60px;height:60px"></div>
+        </div>
+    </section>"#;
+    let plan = doc.import_html(html, sheet_model::html::Target::Append { parent: None }).expect("markup");
+    let doc = Arc::new(doc.apply(&sheet_model::Transaction::new("Insert", plan.operations)).expect("insert").document);
+    let root = &plan.roots[0];
+    let id = doc.index().children(root)[0].clone();
+    let images = Images::default();
+    let opts = CaptureOptions { root: Some(root), width: 320., pixel_ratio: 1., format: ImageFormat::Png, images: &images };
+    let crop = |left| {
+        let request = PreviewOptions::new(1., None, Some([left, 0., 80., 80.])).expect("options");
+        Images::failing(|| preview(doc.clone(), &opts, request).expect("capture").skipped_images)
+    };
+    for _ in 0..2 {
+        assert_eq!(crop(80.), (vec![SkippedImage { node_id: id.clone(), reason: "invalid-three-scene" }], true));
+        assert_eq!(crop(0.), (vec![], false), "no failure carried to a different region");
     }
 }
 

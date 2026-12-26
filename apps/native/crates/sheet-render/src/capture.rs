@@ -640,9 +640,18 @@ pub(crate) fn draw_with<T>(gpu: Result<Arc<Gpu>, CaptureError>, mut scene: Scene
     let _large = (pw * ph > 12_000_000).then(|| LARGE.lock().unwrap_or_else(|e| e.into_inner()));
     let opaque_bg = rt.state.background.a >= 1.0;
     let (drawn, mut painted) = crate::Images::painted(|| draw_pixels(adapter.as_ref(), pw, ph, &mut rt, transparent));
-    for (src, reason) in sampled {
-        let slot = painted.entry(src).or_insert(reason);
+    for (src, reason) in sampled.sources {
+        let slot = painted.sources.entry(src).or_insert(reason);
         if reason.is_some() { *slot = reason; }
+    }
+    painted.rejected_layers.retain(|id, _| {
+        rt.state.layout.by_node.get(id).is_some_and(|&i| {
+            let b = &rt.state.layout.boxes[i];
+            preview::in_frame(&rt.state, b.styled, b.rect)
+        })
+    });
+    if !painted.rejected_layers.is_empty() {
+        crate::Images::note_observations((false, true, false));
     }
     let Drawn { mut rgba, approximate, .. } = drawn?;
     let approximate = approximate || shader_missing;

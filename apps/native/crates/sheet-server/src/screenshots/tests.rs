@@ -173,6 +173,53 @@ fn screenshot_reports_visible_nodes_not_image_sources_and_a_repair_clears_the_wa
 }
 
 #[test]
+fn three_invalid_scene_is_reported_until_repaired_without_exposing_its_contents() {
+    let db = Db::in_memory().expect("db");
+    let design = db.create("Three.js").expect("design").id;
+    let agent = crate::Agent { session: "test".into(), kind: crate::AgentKind::Other, name: "Test".into() };
+    let ctx = crate::tools::Ctx { db: &db, addr: None, screenshots: &Default::default(), pages: &Default::default(), agent: &agent, presence: &Default::default() };
+    let call = |name, mut args: Value| {
+        args["designId"] = json!(design);
+        ctx.call(name, &args).unwrap_or_else(|e| panic!("{name}: {}", e.0))
+    };
+    let html = r#"<section style="position:relative;width:180px;height:80px">
+        <div data-name="Broken" data-sheet-three='{"PRIVATE":true}' style="position:absolute;left:100px;top:10px;width:60px;height:60px"></div>
+        <div data-sheet-three="hidden" style="opacity:0;width:10px;height:10px"></div>
+    </section>"#;
+    let written = call("writeHtml", json!({"html":html,"preview":"final"}));
+    let root = &written["rootIds"][0];
+    let broken = &written["namedIds"]["Broken"];
+    let rejected = |meta: &Value| {
+        assert_eq!(meta["complete"], false);
+        assert_eq!(meta["skippedImages"], json!([{"nodeId":broken, "reason":"invalid-three-scene"}]));
+        assert!(!meta.to_string().contains("PRIVATE"));
+        assert!(meta.get("limitation").is_none(), "scene validation is independent of GPU support");
+    };
+    rejected(&written["preview"]);
+    assert_ne!(written["finished"], true);
+    let screenshot = |mut args: Value| {
+        args["rootId"] = root.clone();
+        let response = call("getWebScreenshot", args);
+        serde_json::from_str::<Value>(response[CONTENT_KEY][1]["text"].as_str().expect("metadata")).expect("JSON")
+    };
+    rejected(&screenshot(json!({})));
+    let crop = screenshot(json!({"region":{"x":0,"y":0,"width":80,"height":80}}));
+    assert_eq!(crop["complete"], true);
+    assert_eq!(crop["skippedImages"], json!([]));
+    let dir = tempfile::tempdir().expect("exports");
+    for format in ["png", "jpg", "webp", "pdf", "svg"] {
+        let path = dir.path().join(format!("frame.{format}"));
+        rejected(&call("exportDesign", json!({"rootId":root,"format":format,"path":path})));
+    }
+    let scene = include_str!("../../../sheet-model/tests/fixtures/three.json");
+    let fixed = format!("<div data-sheet-three='{scene}' style='width:60px;height:60px'></div>");
+    call("writeHtml", json!({"replaceId":broken,"html":fixed}));
+    let after = screenshot(json!({}));
+    assert_eq!(after["complete"], true);
+    assert_eq!(after["skippedImages"], json!([]));
+}
+
+#[test]
 fn web_images_still_render_and_http_failures_do_not_expose_the_request() {
     use image::ImageEncoder;
     use tiny_http::{Response, Server};

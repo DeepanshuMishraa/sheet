@@ -232,20 +232,21 @@ impl Stills {
         }
     }
 
-    pub fn get(&self, data: &str, w: f32, h: f32, scale: f32) -> Option<Pixels> {
+    /// Return a source-free reason. Validation errors can quote private scene data.
+    pub fn get(&self, data: &str, w: f32, h: f32, scale: f32) -> Result<Pixels, &'static str> {
         let size = resolution(w, h, scale, 1_600_000.);
         {
-            let mut cache = self.0.lock().ok()?;
+            let mut cache = self.0.lock().map_err(|_| "unavailable")?;
             if let Some(i) = cache.iter().position(|(s, d, _)| *d == size && s == data) {
-                let entry = cache.remove(i)?;
+                let entry = cache.remove(i).ok_or("unavailable")?;
                 let pixels = entry.2.clone();
                 cache.push_front(entry);
-                return Some(pixels);
+                return Ok(pixels);
             }
         }
-        let mut renderer = Renderer::new(Scene::parse(data).ok()?);
+        let mut renderer = Renderer::new(Scene::parse(data).map_err(|_| "invalid-three-scene")?);
         let pixels = renderer.render(size, View::default());
-        let mut cache = self.0.lock().ok()?;
+        let mut cache = self.0.lock().map_err(|_| "unavailable")?;
         cache.push_front((data.to_owned(), size, pixels.clone()));
         let mut total = 0;
         cache.truncate(16);
@@ -253,6 +254,6 @@ impl Stills {
             total += w * h;
             total <= 4_000_000
         });
-        Some(pixels)
+        Ok(pixels)
     }
 }

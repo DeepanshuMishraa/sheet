@@ -1778,7 +1778,14 @@ impl Paint<'_> {
         self.media.frame(id).or_else(|| {
             let data = node.attributes.get(sheet_model::three::ATTRIBUTE)?;
             // Supersample silhouettes on a 1x display. The still cache caps large layers.
-            self.images.three.get_or_init(Default::default).get(data, w, h, self.scale.max(2.)).map(MediaFrame::Pixels)
+            let stills = self.images.three.get_or_init(Default::default);
+            match stills.get(data, w, h, self.scale.max(2.)) {
+                Ok(frame) => Some(MediaFrame::Pixels(frame)),
+                Err(reason) => {
+                    crate::Images::rejected_layer(id, reason);
+                    None
+                }
+            }
         })
     }
 
