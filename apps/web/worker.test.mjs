@@ -55,6 +55,12 @@ test('two desktops, same design id: scoped bearer and isolated public routes', a
     const library = await fetch(`${origin}/library`, { headers })
     expect((await library.json()).device).toBe(second.device)
     expect(second.calls[1].auth).toBe(`Bearer ${second.token}`)
+    const live = `${origin}/design/design_test/live`
+    for (const stream of ['once', 'f'.repeat(32), 'invalid']) {
+      const result = await fetch(live, { headers: { ...headers, 'X-Sheet-Stream': stream } })
+      expect(result.status).toBe(200)
+      expect(second.calls.at(-1).stream).toBe(stream === 'invalid' ? '' : stream)
+    }
     const link = `${origin}/public/${first.device}/design_test`
     const guest = await fetch(`${link}/live`, { headers })
     expect((await guest.json()).device).toBe(first.device)

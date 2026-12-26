@@ -1,7 +1,7 @@
 use rune::{El, ScrollSpec, TextStyle, Tx, col, el, row};
 use sheet_server::web::Browser;
 
-use super::{HOST, Pairing, Phase, Web};
+use super::{CodeStatus, HOST, Pairing, Phase, Web};
 use crate::App;
 use crate::icons::icon;
 use crate::theme::{Theme, mo, ty};
@@ -45,17 +45,14 @@ fn code_button(t: &Theme, code: Option<String>, copied: bool) -> El {
     let Some(code) = code else { return tile };
     tile.focusable(true).role("button").label(tr!("Pairing code {{0}}", code))
         .help(if copied { tr!("Copied") } else { tr!("Copy pairing code") })
-        .hover(t.selection.alpha(if t.dark { 0.24 } else { 0.14 })).press_scale(0.98)
+        .hover(t.selection.alpha(if t.dark { 0.24 } else { 0.14 })).press_brightness(0.94)
         .child(icon(if copied { "check" } else { "copy" }, 17., if copied { t.success } else { t.muted_fg })
+            .key(if copied { "pair/copied" } else { "pair/copy-icon" })
+            .animated_changes().transition(rune::Transition::opacity()).transition_motion(mo::FADE_IN, mo::FADE_OUT).enter_in_instant()
             .pin(None, Some(20.5), Some(16.), None).inert())
         .on_press(move |s: &mut App, tx: &mut Tx| {
-            let Phase::Live(web) = &s.pairing.phase else { return };
-            let Some((active, left)) = web.ready_code() else { return };
-            if active != code { return; }
             s.cancel_pending_copy();
-            s.pairing.copied = None;
-            s.pairing.code_copy = Some(tx.copy_secret(active, left));
-            tx.wake_after(std::time::Duration::from_millis(50));
+            s.pairing.copy_code(&code, tx);
         })
 }
 
@@ -66,17 +63,18 @@ fn live(t: &Theme, pairing: &Pairing, web: &Web) -> El {
             .child(label(HOST.to_owned(), ty::MEDIUM, t.ink).truncate().help_when_truncated(HOST).grow(1.).min_w(0.)))
         .child(primary_icon(t, "pair/copy", if copied { "check" } else { "copy" }, if copied { tr!("Copied") } else { tr!("Copy") }).on_press(copy));
     let (code, left) = web.ready_code().unzip();
+    let copied = code.is_some() && pairing.copied_until.is_some();
     let left = match left.map(|left| left.as_secs().div_ceil(60)) {
+        Some(_) if copied => tr!("Copied").into(),
         Some(1) => tr!("Works once, for 1 more minute").into(),
         Some(n) => tr!("Works once, for {{0}} more minutes", n),
-        None if web.online() => tr!("Getting a new code…").into(),
-        None => tr!("Connecting… Check your internet connection.").into(),
+        None if pairing.code_status == CodeStatus::CheckConnection => tr!("Connecting… Check your internet connection.").into(),
+        None => tr!("Getting a new code…").into(),
     };
-    let status = pairing.code_copy.as_ref().map(rune::SecretCopy::state);
     let code = col().w_full().gap(6.)
-        .child(code_button(t, code, matches!(status, Some(rune::SecretState::Holding))))
-        .children(matches!(status, Some(rune::SecretState::Failed(_))).then(|| label(tr!("Couldn’t copy the code. Type it in the browser instead."), ty::SM, t.destructive).wrap().w_full()))
-        .child(row().w_full().items_center().justify_between().child(label(left, ty::SM, t.muted_fg))
+        .child(code_button(t, code, copied))
+        .children(matches!(pairing.copy_state, rune::SecretState::Failed(_)).then(|| label(tr!("Couldn’t copy the code. Type it in the browser instead."), ty::SM, t.destructive).wrap().w_full()))
+        .child(row().w_full().gap(6.).items_center().child(label(left, ty::SM, if copied { t.success } else { t.muted_fg }).role("status").grow(1.).min_w(0.).wrap())
             .child(ghost(t, "pair/new-code", tr!("New code")).on_press(|s: &mut App| s.pairing.renew())));
     let sync = tr!("Cloud sync for this code");
     let mut panel = col().key("pair/live").w_full().gap(16.)
@@ -86,8 +84,10 @@ fn live(t: &Theme, pairing: &Pairing, web: &Web) -> El {
         .child(col().w_full().gap(5.)
             .child(row().w_full().items_center().gap(8.)
                 .child(label(sync, ty::MEDIUM, t.ink).grow(1.).min_w(0.).wrap())
-                .child(switch(t, "pair/sync", sync, web.code_sync(), |s, on, _| s.pairing.issue(on))))
-            .child(label(tr!("Cloudflare stores your library and keeps pending edits for up to 30 days so you can work with Sheet closed. Changing this replaces the code."), ty::SM, t.muted_fg).wrap().w_full()))
+                .child(switch(t, "pair/sync", sync, web.code_sync(), |s, on, _| {
+                    if let Phase::Live(web) = &s.pairing.phase { web.set_code_sync(on); }
+                })))
+            .child(label(tr!("Cloudflare stores your library and keeps pending edits for up to 30 days so you can work with Sheet closed."), ty::SM, t.muted_fg).wrap().w_full()))
         .child(el().w_full().h(1.).fill(t.line));
     let browsers = web.browsers();
     if browsers.is_empty() {

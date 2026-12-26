@@ -4,7 +4,7 @@ mod view;
 mod tests;
 
 pub use view::{button, view};
-use sheet_server::web::{Browser, HOST, Web, device_id};
+use sheet_server::web::{Browser, CODE_TTL, HOST, Web, device_id};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,6 +39,14 @@ enum Phase {
     Failed(String),
 }
 
+#[derive(Default, PartialEq)]
+enum CodeStatus {
+    #[default]
+    Waiting,
+    CheckConnection,
+    Ready(u64),
+}
+
 #[derive(Default)]
 pub struct Pairing {
     phase: Phase,
@@ -47,10 +55,12 @@ pub struct Pairing {
     /// When the address was copied, or that it couldn't be.
     copied: Option<Result<f64, ()>>,
     code_copy: Option<rune::SecretCopy>,
+    copy_state: rune::SecretState,
+    copied_until: Option<f64>,
     problem: Option<String>,
     /// The browsers and whether each is open, as last drawn.
     seen: Vec<(String, bool)>,
-    checked: f64,
+    code_status: CodeStatus,
     retry_at: Option<f64>,
 }
 
@@ -89,15 +99,44 @@ impl Pairing {
 
     fn clear_code_copy(&mut self) {
         if let Some(copy) = self.code_copy.take() { copy.clear_now(); }
+        self.copy_state = rune::SecretState::Pending;
+        self.copied_until = None;
     }
 
     fn renew(&mut self) {
-        self.issue(false);
+        self.clear_code_copy();
+        self.code_status = CodeStatus::Waiting;
+        if let Phase::Live(web) = &self.phase { self.problem = web.new_code().err(); }
     }
 
-    fn issue(&mut self, sync: bool) {
-        self.clear_code_copy();
-        if let Phase::Live(web) = &self.phase { self.problem = web.new_code_with_sync(sync).err(); }
+    fn copy_code(&mut self, code: &str, tx: &mut rune::Tx) {
+        let Phase::Live(web) = &self.phase else { return };
+        let Some((active, left)) = web.ready_code() else { return };
+        if active != code { return; }
+        self.copied = None;
+        self.copied_until = None;
+        self.copy_state = rune::SecretState::Pending;
+        self.code_copy = Some(tx.copy_secret(active, left));
+        tx.wake_after(Duration::ZERO);
+    }
+
+    fn poll_copy(&mut self, clock: f64, tx: &mut rune::Tx) -> bool {
+        let Some(copy) = &self.code_copy else { return false };
+        let state = copy.state();
+        let changed = self.copy_state != state;
+        if changed {
+            self.copied_until = (state == rune::SecretState::Holding).then_some(clock + 1.5);
+            self.copy_state = state;
+        }
+        if self.copy_state == rune::SecretState::Pending { tx.wake_after(Duration::from_millis(16)); }
+        if let Some(until) = self.copied_until {
+            if clock >= until {
+                self.copied_until = None;
+                return true;
+            }
+            tx.wake_at(until);
+        }
+        changed
     }
 
     fn remove(&mut self, id: &str) {
@@ -113,10 +152,11 @@ impl Pairing {
         app.pairing.phase = Phase::Preparing(run(move || Web::hosted(&path)));
     }
 
-    fn advance(&mut self, clock: f64, prefs: &crate::settings::Prefs) -> Result<bool, String> {
+    fn advance(&mut self, prefs: &crate::settings::Prefs, wake: Option<&Arc<dyn Fn() + Send + Sync>>) -> Result<bool, String> {
         match &mut self.phase {
             Phase::Preparing(job) => {
                 let Some(web) = result(job)? else { return Ok(false) };
+                if let Some(wake) = wake { web.on_pairing_change(wake.clone()); }
                 web.set_appearance(prefs.accent.id(), prefs.language.id());
                 self.phase = Phase::Live(web);
                 if self.shown { self.renew(); }
@@ -124,14 +164,21 @@ impl Pairing {
             Phase::Live(web) => {
                 web.set_appearance(prefs.accent.id(), prefs.language.id());
                 let mut changed = false;
-                if clock - self.checked >= 1. {
-                    self.checked = clock;
-                    // The minutes left on the code move too.
-                    changed = self.shown;
-                }
-                if self.shown && self.problem.is_none() && web.code().is_none() {
-                    self.renew();
-                    return Ok(true);
+                if self.shown {
+                    let status = if let Some((_, left)) = web.ready_code() {
+                        CodeStatus::Ready(left.as_secs().div_ceil(60))
+                    } else {
+                        match web.code() {
+                            None if self.problem.is_none() => {
+                                self.renew();
+                                return Ok(true);
+                            }
+                            Some((_, left)) if !web.online() && CODE_TTL.saturating_sub(left) >= Duration::from_secs(3) => CodeStatus::CheckConnection,
+                            _ => CodeStatus::Waiting,
+                        }
+                    };
+                    changed = self.code_status != status;
+                    self.code_status = status;
                 }
                 let seen: Vec<_> = web.browsers().iter().map(|b| (b.id.clone(), b.connected())).collect();
                 changed |= seen != self.seen;
@@ -156,10 +203,13 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut rune::Tx) -> bool {
         tx.wake_after(if animate { Duration::ZERO } else { Duration::from_millis(100) });
         pairing.angle = if animate { (tx.clock() % 0.85 / 0.85) as f32 * std::f32::consts::TAU } else { 0. };
     }
-    match pairing.advance(clock, &app.prefs) {
+    let code_copy_changed = pairing.poll_copy(clock, tx);
+    match pairing.advance(&app.prefs, app.save_wake.as_ref()) {
         Ok(changed) => {
-            if matches!(pairing.phase, Phase::Live(_)) { tx.wake_after(Duration::from_millis(if pairing.shown { 500 } else { 2_000 })); }
-            changed || animate || copied
+            if matches!(pairing.phase, Phase::Live(_)) {
+                tx.wake_after(Duration::from_millis(if pairing.shown { 500 } else { 2_000 }));
+            }
+            changed || animate || copied || code_copy_changed
         }
         Err(message) => {
             pairing.phase = Phase::Failed(message);

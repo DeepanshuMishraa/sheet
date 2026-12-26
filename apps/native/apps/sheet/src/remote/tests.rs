@@ -270,12 +270,33 @@ fn a_resent_grid_edit_the_owner_has_since_changed_shows_theirs() {
 }
 
 #[test]
+fn losing_a_stream_pauses_edits_until_a_complete_update_arrives() {
+    let mut owner = Owner::new();
+    let (db, mut remote) = page(&mut owner);
+    assert!(remote.line.lost());
+    assert_eq!(remote.line, Line::Reconnecting);
+    commit(&db, &owner.design, &page_name("Pending"));
+    assert!(remote.next(&db).is_none());
+    assert!(remote.line.lost());
+    assert_eq!(remote.line, Line::Offline);
+    assert!(!remote.line.lost());
+    remote.receive(&db, Vec::new()).expect("partial");
+    assert!(remote.next(&db).is_none());
+    owner.sent = None;
+    remote.receive(&db, owner.state()).expect("reconnected");
+    assert_eq!(remote.line, Line::Live);
+    assert!(remote.next(&db).is_some());
+}
+
+#[test]
 fn a_design_made_on_the_page_keeps_edits_from_before_the_owner_had_it() {
     let doc = Document::empty("design_page", "Untitled", 1.);
     let mut db = Db::in_memory().expect("copy");
     db.record_edits();
     db.seed(&doc.id, &doc).expect("seed");
     let mut remote = Remote::made(doc);
+    assert!(remote.line.lost());
+    assert_eq!(remote.line, Line::Offline);
     commit(&db, "design_page", &page_name("Early"));
     assert!(remote.next(&db).is_none(), "nothing is sent before the owner has the design");
     let mut owner = Owner::new();

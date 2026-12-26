@@ -42,11 +42,14 @@ fn pair_sits_beside_import_and_its_code_ends_with_the_panel() {
 }
 
 #[test]
-fn cloud_sync_applies_only_to_the_replacement_code() {
+fn cloud_sync_changes_the_current_code_in_place_even_after_copying() {
     let dir = tempfile::tempdir().expect("data");
     let (mut app, path) = app(&dir);
     app.pairing.phase = live(&path);
+    let board = rune::clipboard::memory();
     let mut rt = rune::Runtime::new(app, crate::view, (1100., 760.), rune::Env::default());
+    rt.use_clipboard(&board);
+    rt.poll = Some(poll);
     rt.frame(0.);
     rt.click("home/pair");
     rt.settle_all();
@@ -54,12 +57,23 @@ fn cloud_sync_applies_only_to_the_replacement_code() {
     let sync = |s: &App| matches!(&s.pairing.phase, Phase::Live(web) if web.code_sync());
     let first = code(&rt.state).expect("code");
     assert!(!sync(&rt.state));
-    rt.click("pair/sync");
-    rt.frame(0.2);
-    assert!(sync(&rt.state));
-    assert_ne!(first, code(&rt.state).expect("replacement"));
+    rt.click("pair/code");
+    rt.frame(0.016);
+    assert!(rt.find("pair/copied").is_some());
+    for enabled in [true, false, true] {
+        rt.click("pair/sync");
+        rt.frame(0.1);
+        assert_eq!(sync(&rt.state), enabled);
+        assert_eq!(code(&rt.state).as_ref(), Some(&first));
+        assert!(board.text().as_deref() == Some(&first));
+    }
+    rt.frame(1.6);
+    assert!(rt.state.pairing.copied_until.is_none());
+    assert!(board.text().as_deref() == Some(&first));
     rt.click("pair/new-code");
+    assert_ne!(first, code(&rt.state).expect("replacement"));
     assert!(!sync(&rt.state));
+    assert!(board.text().is_none());
 }
 
 #[test]

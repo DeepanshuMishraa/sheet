@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sheet_model::{Document, Transaction, assets};
 
 use crate::comments::{Anchor, Markup, NewComment, NewImage};
-use crate::frame_grids::Grid;
+use crate::frame_grids::{Grid, GridKind};
 use crate::{Applied, AssetScope, Db, DbError, DesignHead, ImportAsset, LOCAL_USER, sql};
 
 /// How often an edit is tried on a design that others keep changing.
@@ -201,6 +201,76 @@ fn missing() -> DbError {
     DbError::Invalid("This edit came without its files. Try it again.".into())
 }
 
+fn merge_legacy_grids(previous: &[Grid], grids: &[GridEdit]) -> Result<Vec<Grid>, DbError> {
+    let mut rows: Vec<_> = grids.iter().map(|g| g.grid).collect();
+    if !grids.iter().any(|g| g.legacy) {
+        return Ok(rows);
+    }
+    let apply = |row: Grid, old: Grid, legacy: bool| {
+        if legacy {
+            Grid { spacing: row.spacing, rgb: row.rgb, opacity: row.opacity, visible: row.visible, ..old }
+        } else {
+            row
+        }
+    };
+    if rows.len() >= previous.len() {
+        for (i, row) in rows.iter_mut().enumerate().take(previous.len()) {
+            *row = apply(*row, previous[i], grids[i].legacy);
+        }
+        return Ok(rows);
+    }
+    if previous.iter().all(|g| g.kind == GridKind::Grid) {
+        return Ok(rows);
+    }
+    let reject = || DbError::Invalid("Update the paired browser before editing frames with column or row grids.".into());
+    let same = |row: &Grid, old: &Grid, with_visible: bool| {
+        (old.spacing, old.rgb, old.opacity) == (row.spacing, row.rgb, row.opacity)
+            && (!with_visible || old.visible == row.visible)
+    };
+    let align = |with_visible: bool| {
+        #[allow(clippy::too_many_arguments)]
+        fn walk(
+            prev: &[Grid], grids: &[GridEdit], pi: usize, ri: usize,
+            with_visible: bool,
+            same: &impl Fn(&Grid, &Grid, bool) -> bool,
+            apply: &impl Fn(Grid, Grid, bool) -> Grid,
+            cur: &mut Vec<Grid>,
+            best: &mut Option<Vec<Grid>>,
+            ambiguous: &mut bool,
+        ) {
+            if *ambiguous { return; }
+            if ri == grids.len() {
+                match best {
+                    None => *best = Some(cur.clone()),
+                    Some(found) if found != cur => *ambiguous = true,
+                    Some(_) => {}
+                }
+                return;
+            }
+            let remaining = grids.len() - ri;
+            for j in pi..=prev.len() - remaining {
+                if same(&grids[ri].grid, &prev[j], with_visible) {
+                    cur.push(apply(grids[ri].grid, prev[j], grids[ri].legacy));
+                    walk(prev, grids, j + 1, ri + 1, with_visible, same, apply, cur, best, ambiguous);
+                    cur.pop();
+                    if *ambiguous { return; }
+                }
+            }
+        }
+        let mut best = None;
+        let mut ambiguous = false;
+        let mut cur = Vec::with_capacity(grids.len());
+        walk(previous, grids, 0, 0, with_visible, &same, &apply, &mut cur, &mut best, &mut ambiguous);
+        (best, ambiguous)
+    };
+    let (four, four_amb) = align(true);
+    if four_amb { return Err(reject()); }
+    if let Some(matched) = four { return Ok(matched); }
+    let (three, three_amb) = align(false);
+    if three_amb { return Err(reject()); }
+    three.ok_or_else(reject)
+}
+
 fn images(pictures: &[Picture], files: &[Vec<u8>]) -> Result<(Vec<NewImage>, Vec<String>), DbError> {
     if files.len() != pictures.len() * 2 { return Err(missing()); }
     Ok(pictures.iter().zip(files.chunks_exact(2)).map(|(p, pair)| (NewImage {
@@ -367,29 +437,12 @@ impl Db {
             }
             Edit::Grids { frame, grids } => {
                 none()?;
-                let mut rows: Vec<_> = grids.iter().map(|g| g.grid).collect();
-                if grids.iter().any(|g| g.legacy)
-                    && let Some(previous) = self.frame_grids(design)?.get(frame)
-                {
-                    // Legacy clients can edit the four square fields or remove a row.
-                    // Keep the remaining rows in order, accounting for removals.
-                    let mut old = previous.as_slice();
-                    let len = rows.len();
-                    for (i, row) in rows.iter_mut().enumerate() {
-                        if old.is_empty() { break; }
-                        let skip = old.len().saturating_sub(len - i);
-                        let offset = old[..=skip].iter().position(|g| {
-                            (g.spacing, g.rgb, g.opacity, g.visible) == (row.spacing, row.rgb, row.opacity, row.visible)
-                        }).or_else(|| old[..=skip].iter().position(|g| {
-                            (g.spacing, g.rgb, g.opacity) == (row.spacing, row.rgb, row.opacity)
-                        })).unwrap_or(0);
-                        if grids[i].legacy {
-                            *row = Grid { spacing: row.spacing, rgb: row.rgb, opacity: row.opacity,
-                                visible: row.visible, ..old[offset] };
-                        }
-                        old = &old[offset + 1..];
-                    }
-                }
+                let rows = if grids.iter().any(|g| g.legacy) {
+                    let previous = self.frame_grids(design)?.remove(frame).unwrap_or_default();
+                    merge_legacy_grids(&previous, grids)?
+                } else {
+                    grids.iter().map(|g| g.grid).collect()
+                };
                 self.set_frame_grids(design, frame, &rows)
             }
             Edit::Comment { id, message, anchor, label, body, markup, pictures, assign } => {
@@ -680,6 +733,33 @@ mod tests {
         let hidden_rows = Grid { kind: GridKind::Rows, count: 6, visible: false, ..cols };
         db.set_frame_grids(&id, "f", &[cols, hidden_rows]).expect("save two");
         assert_eq!(edit(r#"[{"spacing":8,"rgb":0,"opacity":10,"visible":false}]"#), [hidden_rows]);
+        // A stale legacy browser deleting a third row preserves both A and B in sequence instead of skipping A.
+        let square = Grid { spacing: 16, rgb: 0x4d6bfa, opacity: 10, visible: true, ..Grid::default() };
+        db.set_frame_grids(&id, "f", &[cols, hidden_rows, square]).expect("save three");
+        assert_eq!(
+            edit(r#"[{"spacing":8,"rgb":0,"opacity":10,"visible":false},{"spacing":8,"rgb":0,"opacity":10,"visible":false}]"#),
+            [Grid { visible: false, ..cols }, hidden_rows]
+        );
+        // Deleting one of two rows with identical legacy fields but different tracks is rejected instead of guessing.
+        let visible_rows = Grid { visible: true, ..hidden_rows };
+        db.set_frame_grids(&id, "f", &[cols, visible_rows]).expect("save ambiguous");
+        let try_edit = |rows: &str| {
+            let edit: Edit = serde_json::from_str(&format!(r#"{{"kind":"grids","frame":"f","grids":{rows}}}"#)).expect("edit");
+            db.apply_edit(&id, &edit, &[], "browser")
+        };
+        assert!(try_edit(r#"[{"spacing":8,"rgb":0,"opacity":10,"visible":true}]"#).is_err());
+        assert_eq!(db.frame_grids(&id).expect("unchanged")["f"], [cols, visible_rows]);
+        // A combined deletion and spacing change with tracks cannot be disambiguated and is rejected.
+        assert!(try_edit(r#"[{"spacing":24,"rgb":0,"opacity":10,"visible":true}]"#).is_err());
+        assert_eq!(db.frame_grids(&id).expect("still unchanged")["f"], [cols, visible_rows]);
+        // A legacy visibility toggle on a square grid preserves remembered non-default track settings.
+        let remembered = Grid { kind: GridKind::Grid, count: 8, gutter: 14, margin: 6, align: GridAlign::Center,
+            spacing: 12, rgb: 0x4d6bfa, opacity: 15, visible: true };
+        db.set_frame_grids(&id, "f", &[remembered]).expect("save remembered");
+        assert_eq!(
+            edit(r#"[{"spacing":12,"rgb":5073914,"opacity":15,"visible":false}]"#),
+            [Grid { visible: false, ..remembered }]
+        );
     }
 
     #[test]

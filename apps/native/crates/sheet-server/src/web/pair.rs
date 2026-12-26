@@ -13,10 +13,34 @@ static PAIRING: AtomicUsize = AtomicUsize::new(0);
 const LETTERS: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 pub(super) struct Code {
-    pub(super) text: String,
+    text: String,
+    digest: String,
+    sent: Option<Instant>,
+    registered: bool,
     made: Instant,
     wrong: u8,
     sync: bool,
+}
+
+impl Code {
+    fn shown(&self) -> Option<(String, Duration)> {
+        let left = CODE_TTL.checked_sub(self.made.elapsed()).filter(|left| !left.is_zero())?;
+        Some((format!("{}-{}", &self.text[..4], &self.text[4..]), left))
+    }
+
+    /// Retry a lost acknowledgement with the same code. The relay limits registrations.
+    pub(super) fn registration(&mut self) -> Option<String> {
+        if self.registered || self.made.elapsed() >= CODE_TTL || self.sent.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
+            return None;
+        }
+        self.sent = Some(Instant::now());
+        Some(self.digest.clone())
+    }
+
+    pub(super) fn disconnected(&mut self) {
+        self.registered = false;
+        self.sent = None;
+    }
 }
 
 /// A browser that may open and change this library.
@@ -82,20 +106,37 @@ impl Web {
 
     pub fn code_sync(&self) -> bool { lock(&self.state.code).as_ref().is_some_and(|c| c.sync) }
 
+    /// Wake the desktop when the relay answers or a browser uses the code.
+    pub fn on_pairing_change(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.state.pairing_wake.set(wake);
+    }
+
+    /// Redemption reads this under the same lock. Changing the choice must not extend
+    /// the lifetime, reset the guess count, or affect a browser that already paired.
+    pub fn set_code_sync(&self, sync: bool) {
+        if let Some(code) = lock(&self.state.code).as_mut() { code.sync = sync; }
+    }
+
     pub fn new_code_with_sync(&self, sync: bool) -> Result<(), String> {
         let mut bytes = [0; 8];
         getrandom::getrandom(&mut bytes).map_err(|_| "This computer gave no random numbers. Restart Sheet and try again.")?;
-        let text = bytes.iter().map(|b| char::from(LETTERS[usize::from(b % 32)])).collect();
-        *lock(&self.state.code) = Some(Code { text, made: Instant::now(), wrong: 0, sync });
+        let text: String = bytes.iter().map(|b| char::from(LETTERS[usize::from(b % 32)])).collect();
+        let digest = relay::digest(&text);
+        *lock(&self.state.code) = Some(Code {
+            text, digest, made: Instant::now(), wrong: 0, sync, sent: None, registered: self.host() != HOST,
+        });
+        self.state.code_changed.notify_one();
         Ok(())
     }
 
     /// The code that works now, as "ABCD-EFGH", and how long it still does.
     pub fn code(&self) -> Option<(String, Duration)> {
-        let code = lock(&self.state.code);
-        let code = code.as_ref()?;
-        let left = CODE_TTL.checked_sub(code.made.elapsed()).filter(|left| !left.is_zero())?;
-        Some((format!("{}-{}", &code.text[..4], &code.text[4..]), left))
+        lock(&self.state.code).as_ref()?.shown()
+    }
+
+    /// Only show and copy a hosted code once the relay can route it.
+    pub fn ready_code(&self) -> Option<(String, Duration)> {
+        lock(&self.state.code).as_ref().filter(|c| c.registered)?.shown()
     }
 
     pub fn end_code(&self) { *lock(&self.state.code) = None; }
@@ -137,6 +178,21 @@ impl State {
         ended.iter().try_for_each(|id| self.remove(id))
     }
 
+    pub(super) fn wake_pairing(&self) {
+        if let Some(wake) = self.pairing_wake.get() { wake(); }
+    }
+
+    /// Replies to earlier registrations can arrive after a renewal.
+    pub(super) fn registration_result(&self, digest: &str, registered: bool) {
+        let mut current = lock(&self.code);
+        if let Some(code) = current.as_mut().filter(|c| c.digest == digest) {
+            if registered { code.registered = true; }
+            else if !code.registered { *current = None; }
+            drop(current);
+            self.wake_pairing();
+        }
+    }
+
     pub(super) fn authorized(&self, req: &Request) -> Option<Arc<Browser>> {
         let hash = hash(header(req, "Authorization")?.strip_prefix("Bearer ")?);
         lock(&self.browsers).iter().find(|b| b.hash == hash && !b.ended()).cloned()
@@ -154,6 +210,7 @@ impl State {
             let browser = Arc::new(Browser::from(paired));
             let credentials = serde_json::json!({ "token": token, "expiresAt": browser.expires_at(), "browserId": browser.id, "sync": sync });
             lock(&state.browsers).insert(0, browser);
+            state.wake_pairing();
             Ok(reply(200, "application/json", credentials.to_string().into_bytes()))
         });
     }

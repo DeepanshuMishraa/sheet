@@ -140,6 +140,8 @@ export default {
       /^\/(logout|designs|kits|kit\/[\w-]{1,80}\/delete|design\/[\w-]{1,80}\/(edit|export|delete|visibility))$/
     if (!allowed.test(path) && !(get && recoveryPath.test(path))) return reply(404)
     if (Number(request.headers.get('Content-Length')) > maxUpload) return reply(413)
+    const stream = request.headers.get('X-Sheet-Stream')
+    if (path.endsWith('/live') && /^(?:once|[a-f0-9]{32})$/.test(stream)) headers.set('X-Sheet-Stream', stream)
     headers.set('Authorization', `Bearer ${owner[2]}`)
     if (request.headers.get('X-Sheet-Sync') === '1') headers.set('X-Sheet-Sync', '1')
     return room(env, owner[1]).fetch(url.origin + path, { method: request.method, headers, body: request.body })
@@ -163,8 +165,7 @@ export class Relay extends DurableObject {
     const current = await this.lookup()
     if (current && current !== device) return false
     const expires = Date.now() + 600000
-    await this.ctx.storage.put('pair', { device, expires })
-    await this.ctx.storage.setAlarm(expires)
+    await Promise.all([this.ctx.storage.put('pair', { device, expires }), this.ctx.storage.setAlarm(expires)])
     return true
   }
 
@@ -233,7 +234,7 @@ export class Relay extends DurableObject {
       if (!session) return reply(503)
       if (path === '/library' || path.endsWith('/live')) {
         if (design && this.sync.deleted(design)) return reply(410)
-        return this.watch(path, hash, request.signal)
+        return this.watch(path, hash, request)
       }
       if (request.method === 'POST') {
         const limit = path.endsWith('/edit') ? maxSnapshot : 1024
@@ -286,7 +287,7 @@ export class Relay extends DurableObject {
         if (revision && entry.have?.split('.')[0] !== revision) entry.have = null
         if (entry.have) setTimeout(() => { if (this.pending.get(id) === entry && !entry.stream) this.stop(id) }, patience)
       }
-      if (session && (path === '/library' || path.endsWith('/live'))) setTimeout(() => this.standIn(id, path, hash, request.signal), patience)
+      if (session && (path === '/library' || path.endsWith('/live'))) setTimeout(() => this.standIn(id, path, hash, request), patience)
       request.signal.addEventListener('abort', () => this.stop(id), { once: true })
       this.upload(socket, id, path, request).catch(() => this.stop(id))
     })
@@ -305,10 +306,10 @@ export class Relay extends DurableObject {
   }
 
   /** Shows the cloud copy to a page the desktop has not answered, until it does. */
-  standIn(id, path, hash, signal) {
+  standIn(id, path, hash, request) {
     const entry = this.pending.get(id)
     if (!entry || entry.stream || entry.late || !this.sync?.session(hash) || !this.sync.state(path)) return
-    const copy = this.watch(path, hash, signal, entry)
+    const copy = this.watch(path, hash, request, entry)
     if (!copy.ok) return
     entry.late = true
     entry.resolve(copy)
@@ -342,10 +343,13 @@ export class Relay extends DurableObject {
     return this.next
   }
 
-  watch(path, hash, signal, entry) {
+  watch(path, hash, request, entry) {
     const data = this.sync.event(path)
     if (!data) return reply(503)
+    const headers = { ...privateHeaders, 'Content-Type': 'text/event-stream', 'X-Sheet-Sync': 'cloud' }
+    if (request.headers.get('X-Sheet-Stream') === 'once') return new Response(data, { headers })
     if (this.viewers.size >= 64) return reply(429)
+    const signal = request.signal
     const viewer = { path, hash }
     const end = () => {
       if (!this.viewers.delete(viewer)) return
@@ -368,7 +372,7 @@ export class Relay extends DurableObject {
       },
       cancel: end,
     })
-    return new Response(stream, { headers: { ...privateHeaders, 'Content-Type': 'text/event-stream', 'X-Sheet-Sync': 'cloud' } })
+    return new Response(stream, { headers })
   }
 
   refresh(path) {
@@ -442,7 +446,7 @@ export class Relay extends DurableObject {
 
   async upload(socket, id, path, request) {
     const read = name => request.headers.get(name) || ''
-    socket.send(JSON.stringify({ id, path, method: request.method, auth: read('Authorization'), guest: read('X-Sheet-Guest'), image: read('X-Sheet-Image'), have: this.pending.get(id)?.have || '', gzip: path === '/library' || path.endsWith('/live') }))
+    socket.send(JSON.stringify({ id, path, method: request.method, auth: read('Authorization'), guest: read('X-Sheet-Guest'), stream: read('X-Sheet-Stream'), image: read('X-Sheet-Image'), have: this.pending.get(id)?.have || '', gzip: path === '/library' || path.endsWith('/live') }))
     let size = 0
     if (request.body) {
       for await (const chunk of request.body) {
@@ -552,7 +556,7 @@ export class Relay extends DurableObject {
       if (recent.length >= 20) return socket.close(1008, 'Too many codes')
       socket.serializeAttachment({ ...attachment, codes: [...recent, Date.now()] })
       const ok = await room(this.env, `code:${msg.register}`).register(device)
-      socket.send(JSON.stringify(ok ? { registered: msg.register } : { conflict: true }))
+      socket.send(JSON.stringify(ok ? { registered: msg.register } : { conflict: true, register: msg.register }))
       return
     }
     const entry = this.pending.get(msg.id)

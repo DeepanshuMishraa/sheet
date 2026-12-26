@@ -539,7 +539,11 @@ pub fn view(s: &App, home: &Home, cx: &mut Cx<App>) -> El {
             .child(label(crate::i18n::message(err), ty::SM, ink).wrap().grow(1.0).min_w(0.0)));
     }
     main = main.child(if empty {
-        header::empty(t, home, compact)
+        #[cfg(target_arch = "wasm32")]
+        let unavailable = crate::web::unavailable(t, s);
+        #[cfg(not(target_arch = "wasm32"))]
+        let unavailable = None;
+        unavailable.unwrap_or_else(|| header::empty(t, home, compact))
     } else {
         library(t, s, home, width)
     });

@@ -330,14 +330,46 @@ fn public_images_need_a_current_visible_reference_and_design_ownership() {
 fn open_streams_keep_their_slot_until_the_writer_leaves() {
     let mut room = Room::default();
     let now = Instant::now();
-    let first = room.join("guest", "Chrome", now).expect("join");
+    let streams: Vec<_> = (0..MAX_STREAMS).map(|_| Arc::new(Subscription::default())).collect();
+    let first = room.join("guest", "Chrome", now, &streams[0]).expect("join");
     let later = now + GUEST_TTL * 2;
     assert!(room.active(later).is_empty());
-    for _ in 1..MAX_STREAMS { assert_eq!(room.join("guest", "Chrome", later), Some(first.clone())); }
+    for stream in &streams[1..] { assert_eq!(room.join("guest", "Chrome", later, stream), Some(first.clone())); }
     assert_eq!(room.active(later), [first]);
-    assert!(room.join("guest", "Chrome", later).is_none());
-    for _ in 0..MAX_STREAMS { room.leave("guest"); }
+    assert!(room.join("guest", "Chrome", later, &Arc::default()).is_none());
+    for stream in streams { room.leave("guest", &stream); }
     assert!(room.active(later).is_empty());
+}
+
+#[test]
+fn a_reconnecting_tab_replaces_only_its_own_stream_even_at_capacity() {
+    let rig = Rig::new();
+    let state = &rig.web.state;
+    let design = state.design(&rig.db, &rig.id).expect("design");
+    let admit = |tab: usize| state.admit(design.clone(), rig.browser(), "guest", &format!("{tab:032x}"));
+    let mut tabs: Vec<_> = (0..MAX_STREAMS).map(|id| admit(id).expect("open")).collect();
+    assert_eq!(admit(MAX_STREAMS).err(), Some(429));
+    for _ in 0..MAX_STREAMS * 2 {
+        let next = admit(0).expect("reconnect");
+        tabs[0] = next;
+        assert_eq!(admit(MAX_STREAMS).err(), Some(429), "a late close can't remove the replacement");
+    }
+    tabs.pop();
+    assert!(admit(MAX_STREAMS).is_ok());
+}
+
+#[test]
+fn fetching_a_design_ahead_ends_after_the_first_event() {
+    let rig = Rig::new();
+    let addr = rig.web.server.server_addr().to_ip().expect("loopback");
+    let agent = ureq::AgentBuilder::new().try_proxy_from_env(false).timeout_read(Duration::from_secs(2)).build();
+    let response = agent.get(&format!("http://{addr}{}", rig.at("live")))
+        .set("Host", HOST).set("Authorization", &format!("Bearer {}", rig.token))
+        .set("X-Sheet-Guest", &"1".repeat(32)).set("X-Sheet-Stream", "once")
+        .set("Accept-Encoding", "identity").call().expect("preview");
+    let body = response.into_string().expect("stream ends before the next heartbeat");
+    assert!(body.starts_with("data: ") && body.contains("\"document\""));
+    assert_eq!(body.matches("\n\n").count(), 1);
 }
 
 #[test]
@@ -411,19 +443,57 @@ fn a_code_pairs_one_browser_once_and_nothing_opens_without_it() {
 }
 
 #[test]
+fn the_relay_can_only_confirm_the_current_pairing_code() {
+    let dir = tempfile::tempdir().expect("data");
+    let path = dir.path().join("sheet.db");
+    let _db = Db::open(&path).expect("db");
+    let web = Web::start(&path, relay::HOST.into(), 0).expect("host");
+    let (wake, updates) = std::sync::mpsc::channel();
+    web.on_pairing_change(Arc::new(move || wake.send(()).expect("listener")));
+    let pending = || lock(&web.state.code).as_mut().and_then(pair::Code::registration);
+    web.new_code().expect("first");
+    let old = pending().expect("register");
+    assert!(pending().is_none(), "don't repeat a pending request immediately");
+    web.new_code().expect("second");
+    let code = web.code().expect("issued").0;
+    let current = pending().expect("register replacement");
+    web.state.registration_result(&old, true);
+    web.state.registration_result(&old, false);
+    assert!(web.ready_code().is_none());
+    assert!(updates.try_recv().is_err());
+    web.set_code_sync(true);
+    web.state.registration_result(&current, true);
+    updates.try_recv().expect("redraw on confirmation");
+    web.state.registration_result(&old, true);
+    assert_eq!(web.ready_code().expect("confirmed").0, code);
+    assert!(web.code_sync() && pending().is_none());
+    lock(&web.state.code).as_mut().expect("code").disconnected();
+    assert!(web.ready_code().is_none());
+    assert_eq!(pending(), Some(current.clone()));
+    web.state.registration_result(&current, true);
+    assert_eq!(web.ready_code().expect("reconfirmed").0, code);
+    web.end_code();
+    web.state.registration_result(&current, true);
+    assert!(web.ready_code().is_none());
+}
+
+#[test]
 fn only_the_desktop_can_opt_a_seven_day_session_into_sync() {
     let rig = Rig::new();
     rig.web.new_code().expect("default code");
     let code = rig.web.code().expect("shown").0;
     let body = serde_json::json!({"code": code, "name": "Phone", "sync": true}).to_string();
-    let (status, reader) = request(&rig.web, "POST", "/pair", "", 0, "", body.as_bytes());
+    let (status, text) = admitted(|| request(&rig.web, "POST", "/pair", "", 0, "", body.as_bytes()));
     assert_eq!(status, 200);
-    let credentials: serde_json::Value = serde_json::from_reader(reader).expect("credentials");
+    let credentials: serde_json::Value = serde_json::from_str(&text).expect("credentials");
     assert_eq!(credentials["sync"], false);
     assert!(!rig.browser().sync);
 
-    rig.web.new_code_with_sync(true).expect("sync code");
-    let (status, json) = redeem(&rig.web, &rig.web.code().expect("shown").0, "Laptop");
+    rig.web.new_code().expect("code");
+    let (code, left) = rig.web.ready_code().expect("shown");
+    rig.web.set_code_sync(true);
+    assert!(rig.web.ready_code().is_some_and(|(active, remaining)| active == code && remaining <= left));
+    let (status, json) = redeem(&rig.web, &code, "Laptop");
     assert_eq!(status, 200);
     let credentials: serde_json::Value = serde_json::from_str(&json).expect("credentials");
     let saved = rig.db.paired_browsers().expect("saved").remove(0);
@@ -431,7 +501,10 @@ fn only_the_desktop_can_opt_a_seven_day_session_into_sync() {
     assert_eq!(credentials["sync"], true);
     assert_eq!(credentials["browserId"], saved.id);
     assert_eq!(credentials["expiresAt"], saved.created_at + 7 * 86_400_000);
+    rig.web.set_code_sync(true);
     assert!(!rig.web.code_sync());
+    assert!(rig.web.ready_code().is_none());
+    assert_eq!(redeem(&rig.web, &code, "Again").0, 403);
 }
 
 #[test]
@@ -902,7 +975,7 @@ fn streams_are_limited_and_released_on_drop() {
     let state = &rig.web.state;
     let design = |id: &str| state.design(&rig.db, id).expect("design");
     let ids = [rig.id.clone(), rig.db.create("B").expect("b").id, rig.db.create("C").expect("c").id, rig.db.create("D").expect("d").id];
-    let admit = |n: usize, key: usize| state.admit(design(&ids[n]), rig.browser(), &format!("{key:032x}"));
+    let admit = |n: usize, key: usize| state.admit(design(&ids[n]), rig.browser(), &format!("{key:032x}"), "");
     let mut streams: Vec<_> = (0..DESIGN_STREAMS).map(|i| admit(0, i).ok().expect("first")).collect();
     assert_eq!(admit(0, 100).err(), Some(429));
     assert_eq!(request(&rig.web, "GET", &rig.at("live"), &rig.token, 101, "", b"").0, 429);

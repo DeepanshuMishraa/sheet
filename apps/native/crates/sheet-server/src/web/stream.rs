@@ -52,11 +52,13 @@ pub(super) struct DesignStream {
     open: Open,
     design: Arc<Design>,
     key: String,
+    subscription: Arc<Subscription>,
+    once: bool,
 }
 
 impl Drop for DesignStream {
     fn drop(&mut self) {
-        lock(&self.design.room).leave(&self.key);
+        lock(&self.design.room).leave(&self.key, &self.subscription);
         self.design.touch();
     }
 }
@@ -112,14 +114,17 @@ impl State {
         let key = header(req, "X-Sheet-Guest").filter(|k| valid_guest(k)).ok_or(400u16)?;
         let design = self.design(db, id)?;
         design.refresh(db)?;
-        self.admit(design, browser, key).map(Stream::Design)
+        let stream = header(req, "X-Sheet-Stream").unwrap_or_default();
+        self.admit(design, browser, key, stream).map(Stream::Design)
     }
 
-    pub(super) fn admit(self: &Arc<Self>, design: Arc<Design>, browser: Arc<Browser>, key: &str) -> Result<DesignStream, u16> {
+    pub(super) fn admit(self: &Arc<Self>, design: Arc<Design>, browser: Arc<Browser>, key: &str, stream: &str) -> Result<DesignStream, u16> {
+        let tab = valid_guest(stream).then(|| format!("{}/{}", browser.id, stream));
+        let subscription = Arc::new(Subscription { tab, ..Subscription::default() });
         let open = Open::new(self, browser)?;
-        lock(&design.room).join(key, &open.browser.name, Instant::now()).ok_or(429u16)?;
+        lock(&design.room).join(key, &open.browser.name, Instant::now(), &subscription).ok_or(429u16)?;
         design.touch();
-        Ok(DesignStream { open, design, key: key.to_owned() })
+        Ok(DesignStream { open, design, key: key.to_owned(), subscription, once: stream == "once" })
     }
 }
 
@@ -184,14 +189,16 @@ impl LibraryStream {
 }
 
 impl DesignStream {
+    fn over(&self) -> bool { self.open.over() || self.subscription.replaced.load(Ordering::Acquire) }
+
     fn send(&self, out: &mut impl Write) -> std::io::Result<()> {
         let mut sent = Sent::default();
         let mut turn = 0;
         loop {
-            let (scene, _) = self.design.changed.wait_timeout_while(lock(&self.design.scene), self.open.wait(), |s| s.turn == turn && !self.open.over())
+            let (scene, _) = self.design.changed.wait_timeout_while(lock(&self.design.scene), self.open.wait(), |s| s.turn == turn && !self.over())
                 .unwrap_or_else(|e| e.into_inner());
             turn = scene.turn;
-            let Some((_, document)) = scene.saved.clone().filter(|_| !self.open.over()) else { return Ok(()) };
+            let Some((_, document)) = scene.saved.clone().filter(|_| !self.over()) else { return Ok(()) };
             let (git, beside, assets) = (scene.git.clone(), scene.beside.clone(), scene.assets);
             drop(scene);
             let name = &self.open.browser.name;
@@ -226,9 +233,11 @@ impl DesignStream {
                     text.push_str(&change);
                     text.push('}');
                 }
-                if self.open.over() { return Ok(()); }
+                if self.over() { return Ok(()); }
                 event(out, Some(&text))?;
             }
+            // Home only needs the initial document. Free the slot without waiting for a heartbeat.
+            if self.once { return Ok(()); }
             sent = Sent { document: Some(document), assets, git, guests, turn, beside };
         }
     }
