@@ -110,10 +110,9 @@ impl Device {
     }
 }
 
-/// Preserve the chosen hardware's aspect, even for an extended scrolling design.
 fn phone_height(doc: &Document, frame: &str, width: f32) -> f32 {
     let phone = doc.nodes.get(frame).and_then(DeviceFrame::of).map_or(IPHONE_18_PRO, |d| d.preset);
-    (width as f64 * phone.height / phone.width).round() as f32
+    phone.screen_height(width)
 }
 
 pub(crate) fn frame_for(doc: &Document, id: &str) -> Option<NodeId> {
@@ -1441,10 +1440,7 @@ impl App {
                 BrowserPlay::Html => "",
                 BrowserPlay::Compare => "/compare",
             });
-            // The browser's generic Phone size would replace a Pixel's viewport with an iPhone's.
-            if ed.doc.nodes.get(frame).and_then(DeviceFrame::of).is_none()
-                && let Some(device) = ed.screen_device(frame)
-            {
+            if let Some(device) = ed.screen_device(frame) {
                 url.push_str("?device=");
                 url.push_str(device.key());
             }

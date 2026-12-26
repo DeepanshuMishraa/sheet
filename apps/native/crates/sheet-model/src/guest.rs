@@ -120,7 +120,9 @@ fn draws(e: &ElementNode, key: &str, value: &str) -> bool {
         "id" | "class" | "width" | "height" | "colspan" | "rowspan" | "dir" | "lang" | "type" | "checked" | "disabled"
         | "data-name" | "data-sheet-page" | "data-sheet-device" | "data-theme" | "data-tailwind"
         | "data-shader" | "data-shader-params" => true,
-        _ if crate::frames::status::attribute(key) => crate::frames::status::valid(key, value),
+        _ if crate::frames::status::attribute(key) => {
+            crate::frames::DeviceFrame::from_attributes(&e.attributes).is_some() && crate::frames::status::valid(key, value)
+        }
         _ if key.starts_with("data-scope_") => true,
         _ => e.namespace == Namespace::Svg && !key.starts_with("data-") && !key.starts_with("aria-")
             && !key.to_ascii_lowercase().starts_with("on") && !matches!(key, "title" | "alt" | "style"),

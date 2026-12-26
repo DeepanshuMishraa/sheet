@@ -3935,9 +3935,28 @@ impl Editor {
             self.sync_fields();
             return;
         }
-        let attributes = BTreeMap::from([(key.to_owned(), Some(value.to_owned()))]);
-        let patch = NodePatch::Element { tag: None, attributes, styles: BTreeMap::new() };
-        self.transact(db, Transaction::new("Edit status bar", vec![Operation::NodePatch { id, patch }]));
+        let mut ops = Vec::new();
+        if let Some(instance) = bound_instance(&self.doc, &id) {
+            use sheet_model::Override;
+            let instance_id = instance.id.clone();
+            let (mut attributes, properties) = match instance.overrides.get(&id) {
+                Some(Override::Attributes { attributes, properties }) => (attributes.clone(), properties.clone()),
+                Some(Override::CustomProperties { properties }) => {
+                    // The first attribute edit changes the override kind. Keep placement and styles.
+                    ops.push(Operation::InstanceClearOverride { instance_id: instance_id.clone(), id: id.clone() });
+                    (BTreeMap::new(), properties.clone())
+                }
+                Some(Override::Text { .. }) => return,
+                None => (BTreeMap::new(), BTreeMap::new()),
+            };
+            attributes.insert(key.to_owned(), Some(value.to_owned()));
+            ops.push(Operation::InstanceSetOverride { instance_id, id, value: Override::Attributes { attributes, properties } });
+        } else {
+            let attributes = BTreeMap::from([(key.to_owned(), Some(value.to_owned()))]);
+            let patch = NodePatch::Element { tag: None, attributes, styles: BTreeMap::new() };
+            ops.push(Operation::NodePatch { id, patch });
+        }
+        self.transact(db, Transaction::new("Edit status bar", ops));
     }
 
     /// A structured inspector field: a bare number for a length gets `px`; empty removes it.
@@ -5676,6 +5695,35 @@ mod tests {
         ed.submit_property(&db);
         assert!(ed.property_editor.is_none());
         assert_eq!(ed.revision(), revision + 2);
+    }
+
+    #[test]
+    fn phone_instance_status_edits_keep_placement_and_undo_in_one_step() {
+        use sheet_model::frames::{PIXEL_11, status};
+        let (db, mut ed) = editor();
+        ed.add_preset_frame(&db, PIXEL_11);
+        ed.define_component(&db);
+        let id = ed.selected.clone().expect("instance");
+        ed.set_style(&db, "opacity", Some("0.8".into()));
+        let before = ed.doc.element(&id).expect("phone").clone();
+        let instance = ed.selected_instance().expect("bound phone").0.clone();
+        assert!(matches!(instance.overrides[&id], sheet_model::Override::CustomProperties { .. }));
+        let rev = ed.revision();
+        ed.edit_status_bar(&db, status::TIME, "12:04");
+        assert_eq!(ed.revision(), rev + 1);
+        assert_eq!(ed.doc.element(&id).unwrap().attributes[status::TIME], "12:04");
+        ed.undo(&db);
+        assert_eq!(ed.doc.instances[&instance.id], instance);
+        assert_eq!(ed.doc.element(&id), Some(&before));
+        ed.redo(&db);
+        for (key, value) in [(status::WIFI, "off"), (status::BATTERY, "23"), (status::TONE, "dark"), (status::SIGNAL, "2")] {
+            ed.edit_status_bar(&db, key, value);
+        }
+        let phone = ed.doc.element(&id).unwrap();
+        assert_eq!(phone.styles, before.styles);
+        assert_eq!(PIXEL_11.device().unwrap().status_bar(&phone.attributes),
+            status::Bar { time: "12:04", battery: 23, signal: 2, wifi: false, tone: "dark" });
+        assert!(!ed.doc.element(&instance.bindings[&id]).unwrap().attributes.contains_key(status::TIME));
     }
 
     #[test]

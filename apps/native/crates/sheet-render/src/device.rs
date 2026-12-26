@@ -1,10 +1,9 @@
 //! Native mockups. The frame's CSS, layout, hit testing and exported artwork stay unchanged.
 
 use rune::{Color, El, Icon, TextStyle, el, icon, text};
-use sheet_css::paint::Image;
-use sheet_model::frames::{DEVICE_ATTRIBUTE, DeviceFrame, Hardware, status::Bar};
+use sheet_model::frames::{DeviceFrame, Hardware, status::Bar};
 
-use crate::{Paint, color, css_geom, paint};
+use crate::{Paint, color, paint};
 
 fn ink(hex: &str) -> Color {
     rune::color::hex(hex).unwrap_or(Color::BLACK)
@@ -25,7 +24,7 @@ impl Paint<'_> {
 
     fn device_overlay(&self, id: &str, [_, _, w, h]: [f32; 4]) -> Option<(DeviceFrame, El)> {
         let node = self.doc.element(id)?;
-        let device = DeviceFrame::by_id(node.attributes.get(DEVICE_ATTRIBUTE)?)?;
+        let device = DeviceFrame::from_attributes(&node.attributes)?;
         let k = device.scale(w.into(), h.into()) as f32;
         if k <= 0. { return None; }
         let bar = device.status_bar(&node.attributes);
@@ -72,29 +71,25 @@ impl Paint<'_> {
     // For photographic backgrounds the inspector also offers explicit light and dark ink.
     fn backdrop(&self, i: usize, x: f32, y: f32, mut bg: Color) -> Color {
         let b = &self.layout.boxes[i];
+        let children = |mut bg| {
+            for &c in paint::in_paint_order(self.layout, self.styled, &b.children).iter() {
+                bg = self.backdrop(c, x, y, bg);
+            }
+            bg
+        };
+        // Anonymous inline rows borrow the parent's style. Only their children paint here.
+        if b.anonymous { return children(bg); }
         let [left, top, w, h] = b.rect;
         let s = &self.styled.nodes[b.styled].style;
-        if b.anonymous || !s.visible || s.opacity <= 0. || x < left || x >= left + w || y < top || y >= top + h {
+        if !s.visible || s.opacity <= 0. || x < left || x >= left + w || y < top || y >= top + h {
             return bg;
         }
         let under = bg;
         if let Some(fill) = s.box_color() {
             bg = bg.mix(color(fill), fill.a);
         }
-        for image in s.background_images().iter().rev() {
-            if let Image::Linear { direction, stops, .. } = image {
-                let (dx, dy, line) = css_geom::linear_gradient_line(*direction, w, h);
-                let t = 0.5 + ((x - left - w * 0.5) * dx + (y - top - h * 0.5) * dy) / line;
-                let ramp = paint::gradient_stops(stops, s.color, line);
-                if let Some(&(_, fill)) = css_geom::cut_stops(&ramp, t, t).first() {
-                    bg = bg.mix(color(fill), fill.a);
-                }
-            }
-        }
-        for &c in paint::in_paint_order(self.layout, self.styled, &b.children).iter() {
-            bg = self.backdrop(c, x, y, bg);
-        }
-        under.mix(bg, s.opacity)
+        bg = paint::effect::gradients_at(s, b, (x - left, y - top), bg);
+        under.mix(children(bg), s.opacity)
     }
 }
 

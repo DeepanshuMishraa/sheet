@@ -153,6 +153,12 @@ Use strings, or `null` to reset an override.
 {"type":"node.patch","id":"F","patch":{"kind":"element","attributes":{"data-sheet-status-tone":"light"}}}
 ```
 
+For a frame bound to a component, use `instance.setOverride` with an
+`attributes` override on the live node. Keep existing attributes and
+properties, including placement. If the current override is
+`custom-properties`, clear it with `instance.clearOverride` first in the
+same transaction and carry its properties into the new override.
+
 ## Set up the system first
 
 `listVariables` returns `variables` and `modes`. Reuse them first. To extend

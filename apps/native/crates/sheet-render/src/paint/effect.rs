@@ -118,6 +118,17 @@ impl<'a> Placement<'a> {
 }
 
 impl Tiles {
+    /// Map a point in the box to the tile that covers it, if any.
+    fn local(&self, (x, y): (f32, f32)) -> Option<(f32, f32)> {
+        let [tx, ty, tw, th] = self.rect;
+        if tw <= 0. || th <= 0. { return None; }
+        let (across, down) = self.repeat.tiles();
+        let (mut x, mut y) = (x - tx, y - ty);
+        if across { x = x.rem_euclid(tw) }
+        if down { y = y.rem_euclid(th) }
+        (x >= 0. && y >= 0. && x <= tw && y <= th).then_some((x, y))
+    }
+
     /// The corners of every tile that shows in a `w`×`h` box.
     pub fn corners(&self, w: f32, h: f32) -> Vec<[f32; 2]> {
         let [columns, rows] = self.grid(w, h);
@@ -1149,6 +1160,26 @@ fn coverage(([left, top, w, h], radii): &Clip, (x, y): (f32, f32), [sx, sy]: [f3
     inside
 }
 
+/// Sample the box's gradients without decoding images or rasterizing the entire background.
+pub(crate) fn gradients_at(s: &ComputedStyle, b: &LaidBox, point: (f32, f32), mut bg: Color) -> Color {
+    let Some(fx) = s.effects.as_deref() else { return bg };
+    let [_, _, w, h] = b.rect;
+    let placement = Placement::background(s, fx, b.padding);
+    for (k, image, _) in box_images(fx).rev() {
+        if matches!(image, Image::Url(_)) { continue; }
+        let Some(clip) = placement.clip(k, Part::Box, w, h) else { continue };
+        let tiles = placement.tiles(k, w, h, None);
+        let Some((x, y)) = tiles.local(point) else { continue };
+        let [_, _, tw, th] = tiles.rect;
+        let [r, g, b, a] = sampler(image, None, s, tw, th, Some(MAX_STOPS))(x, y);
+        if a > 0. {
+            let fill = color(sheet_css::Rgba { r: r / a, g: g / a, b: b / a, a });
+            bg = bg.mix(fill, a * coverage(&clip, point, [1., 1.]));
+        }
+    }
+    bg
+}
+
 /// The layers of `part` painted over each other and over the color below them, the first on top,
 /// as premultiplied pixels.
 #[allow(clippy::too_many_arguments)]
@@ -1167,8 +1198,7 @@ fn compose(layers: &[Image], placement: &Placement, blends: &[Blend], part: Part
             Some(Picture { natural: None, .. }) => Tiles { rect: [0.0, 0.0, w, h], repeat: BackgroundRepeat::NoRepeat },
             _ => placement.tiles(k, w, h, picture.and_then(|picture| picture.natural)),
         };
-        let [tx, ty, tw, th] = tiles.rect;
-        let (across, down) = tiles.repeat.tiles();
+        let [_, _, tw, th] = tiles.rect;
         if tw <= 0.0 || th <= 0.0 {
             continue;
         }
@@ -1180,10 +1210,7 @@ fn compose(layers: &[Image], placement: &Placement, blends: &[Blend], part: Part
             if covered <= 0.0 {
                 continue;
             }
-            let (mut x, mut y) = (at.0 - tx, at.1 - ty);
-            if across { x = x.rem_euclid(tw) }
-            if down { y = y.rem_euclid(th) }
-            if x >= 0.0 && y >= 0.0 && x <= tw && y <= th {
+            if let Some((x, y)) = tiles.local(at) {
                 *out = blend_over(blend, *out, sample(x, y).map(|v| v * covered));
             }
         }

@@ -257,18 +257,7 @@ fn html(request: Request, body: String, policy: &str) {
 }
 
 fn viewport(doc: &Document, root: &str, device: PreviewDevice) -> (f32, f32) {
-    if let Some(size) = device.size() {
-        return size;
-    }
-    let length = |name, fallback| {
-        doc.element(root)
-            .and_then(|element| element.styles.get(name))
-            .and_then(|value| value.split("!important").next()?.trim().strip_suffix("px"))
-            .and_then(|value| value.parse::<f32>().ok())
-            .filter(|value| value.is_finite() && *value >= 1.0)
-            .map_or(fallback, |value| value.min(4096.0).round())
-    };
-    (length("width", 1440.0), length("height", 900.0))
+    device.viewport(doc.element(root))
 }
 
 fn query<'a>(url: &'a str, key: &str) -> Option<&'a str> {
@@ -624,6 +613,28 @@ pub(super) fn serve(request: Request, db: &Db, db_path: &Path, bound: SocketAddr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_play_preserves_the_preset_aspect_for_scrolling_frames() {
+        use sheet_model::frames::{FrameSpec, IPHONE_18_PRO, PIXEL_11, frame_node_with_device};
+        use sheet_model::{Operation, Transaction};
+        for (preset, width, height) in [(IPHONE_18_PRO, 402., 874.), (PIXEL_11, 412., 924.), (PIXEL_11, 206., 462.)] {
+            let frame = frame_node_with_device(FrameSpec {
+                name: "Scroll", parent: None, order: 1., width, height: 1600., left: 0., top: 0.,
+            }, preset.device());
+            let id = frame.id().to_owned();
+            let doc = Document::empty("d", "Mobile", 0.).apply(&Transaction::new("Insert", vec![Operation::NodeInsert { node: frame }])).unwrap().document;
+            let mut scoped = scope(&doc, &doc.index(), &id, "/api/asset/").expect("preview");
+            assert_eq!(viewport(&scoped, &id, PreviewDevice::Frame), (width as f32, 1600.));
+            assert_eq!(viewport(&scoped, &id, PreviewDevice::Phone), (width as f32, height));
+            configure_frames(&mut scoped, PreviewDevice::Phone, "/still/");
+            let screen = scoped.element(&id).unwrap();
+            assert_eq!(screen.attributes[SIZE_ATTR], format!("{width},{height}"));
+            assert_eq!(screen.styles["height"], format!("{height}px !important"));
+            assert_eq!(screen.styles["overflow-y"], "scroll !important");
+            assert_eq!(viewport(&scoped, &id, PreviewDevice::Phone), (width as f32, height));
+        }
+    }
 
     #[test]
     fn preview_asset_references_follow_reachable_frame_selectors() {

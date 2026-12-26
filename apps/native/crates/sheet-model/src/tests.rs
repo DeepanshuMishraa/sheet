@@ -3118,6 +3118,29 @@ fn moni73_removing_a_refused_attribute_is_allowed_and_deleting_legacy_content_un
 }
 
 #[test]
+fn phone_status_is_shared_only_while_the_layer_has_a_known_device() {
+    use crate::frames::{DEVICE_ATTRIBUTE, FrameSpec, frame_node, status};
+    use crate::guest::Change;
+    let node = frame_node(FrameSpec { name: "Card", parent: None, order: 1., width: 402., height: 874., left: 0., top: 0. });
+    let id = node.id().to_owned();
+    let mut doc = Document::empty("d", "Mobile", 0.).apply(&Transaction::new("Insert", vec![Operation::NodeInsert { node }])).unwrap().document;
+    let mut guest = doc.for_guests();
+    for (device, time) in [(None, "5:01"), (Some("unknown"), "5:02"), (Some("pixel-11"), "5:03"), (Some("pixel-11"), "99:99"), (Some("iphone-18-pro"), "5:04"), (None, "5:05")] {
+        let attributes = [(DEVICE_ATTRIBUTE.into(), device.map(str::to_owned)), (status::TIME.into(), Some(time.into()))].into();
+        let patch = NodePatch::Element { tag: None, attributes, styles: Default::default() };
+        doc = doc.apply(&Transaction::new("Edit", vec![Operation::NodePatch { id: id.clone(), patch }])).unwrap().document;
+        let next = doc.for_guests();
+        let public = matches!(time, "5:03" | "5:04");
+        assert_eq!(next.element(&id).unwrap().attributes.contains_key(status::TIME), public);
+        if let Some(delta) = Change::between(&guest, &next) {
+            assert_eq!(serde_json::to_string(&delta).unwrap().contains(time), public);
+            delta.apply(&mut guest);
+        }
+        assert_eq!(guest, next);
+    }
+}
+
+#[test]
 fn phone_presets_have_stable_hardware_and_editable_chrome_only_on_the_frame() {
     use crate::frames::{DeviceFrame, FRAME_PRESET_GROUPS, FrameSpec, IPHONE_18_PRO, PIXEL_11, frame_node_with_device, status};
     for group in FRAME_PRESET_GROUPS {

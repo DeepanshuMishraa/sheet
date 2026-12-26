@@ -57,6 +57,7 @@ impl Candidate {
         let (_, scale) = PreviewOptions::new(1., Some(900_000), None)?.fit(w, h, 2.)?;
         let mut scene = self.view.crop(self.region)?;
         scene.screen = Some(self.index);
+        scene.preview_devices = true;
         let (capture, ()) = draw_observed(scene, scale, ImageFormat::Png, true, |_, _| ())?;
         *budget = budget
             .checked_sub(capture.bytes.len())
@@ -158,6 +159,25 @@ mod tests {
         let result = compare(left, &images, right, &images).expect("comparison");
         assert!(result.incomplete);
         assert!(images.is_empty());
+    }
+
+    #[test]
+    fn phone_status_changes_alone_appear_in_comparisons() {
+        use sheet_model::frames::{PIXEL_11, frame_node_with_device, status};
+        use sheet_model::ops::NodePatch;
+        let frame = frame_node_with_device(FrameSpec {
+            name: "Phone", parent: None, order: 1., width: 412., height: 924., left: 80., top: 80.,
+        }, PIXEL_11.device());
+        let id = frame.id().to_owned();
+        let doc = Document::empty("d", "Mobile", 0.).apply(&Transaction::new("Insert", vec![Operation::NodeInsert { node: frame }])).unwrap().document;
+        let attributes = [(status::BATTERY.into(), Some("15".into()))].into();
+        let patch = NodePatch::Element { tag: None, attributes, styles: Default::default() };
+        let next = doc.apply(&Transaction::new("Edit", vec![Operation::NodePatch { id, patch }])).unwrap().document;
+        let images = Images::default();
+        let comparison = compare(Arc::new(doc), &images, Arc::new(next), &images).expect("comparison");
+        assert_eq!(comparison.changes.len(), 1);
+        let change = &comparison.changes[0];
+        assert_ne!(change.before.as_ref().unwrap().png, change.after.as_ref().unwrap().png);
     }
 
     #[test]

@@ -3558,13 +3558,19 @@ fn phone_previews_include_contrasting_status_icons_without_changing_artwork() {
     use sheet_model::{Operation, Transaction, html::Target};
     use crate::capture::{PreviewOptions, preview};
 
-    for (preset, background, cy) in [(IPHONE_18_PRO, "#fff", 29), (PIXEL_11, "linear-gradient(#111,#222)", 32)] {
+    for (preset, header, cy, light_clock, light_icons) in [
+        (IPHONE_18_PRO, "background:#fff", 29, false, false),
+        (PIXEL_11, "background:linear-gradient(#111,#222)", 32, true, true),
+        (PIXEL_11, "display:inline-block;width:100%;background:#000", 32, true, true),
+        (PIXEL_11, "background:#000;background-image:linear-gradient(white,white);background-size:100% 1px;background-repeat:no-repeat", 32, true, true),
+        (IPHONE_18_PRO, "background:#000;background-image:linear-gradient(white,white);background-size:50% 10px;background-position:right top;background-repeat:repeat-y", 29, true, false),
+    ] {
         let frame = frame_node_with_device(FrameSpec {
             name: "Screen", parent: None, order: 1., width: preset.width, height: preset.height, left: 80., top: 80.,
         }, preset.device());
         let id = frame.id().to_owned();
         let doc = Document::empty("d", "Mobile", 0.).apply(&Transaction::new("Insert", vec![Operation::NodeInsert { node: frame }])).unwrap().document;
-        let html = format!("<main style='height:100%'><div style='height:100px;background:{background}'></div></main>");
+        let html = format!("<main style='height:100%'><div style='height:100px;{header}'></div></main>");
         let plan = doc.import_html(&html, Target::Append { parent: Some(&id) }).unwrap();
         let doc = Arc::new(doc.apply(&Transaction::new("Content", plan.operations)).unwrap().document);
         let opts = CaptureOptions { root: Some(&id), width: 1440., pixel_ratio: 1., format: ImageFormat::Png, images: no_images() };
@@ -3577,10 +3583,10 @@ fn phone_previews_include_contrasting_status_icons_without_changing_artwork() {
         assert_eq!(shown.dimensions(), (preset.width as u32, preset.height as u32));
         assert_eq!(shown.dimensions(), clean.dimensions());
         let battery = shown.width() - 47;
-        let light = preset == PIXEL_11;
-        assert_eq!(shown.get_pixel(battery, cy)[0] > 180, light, "{}", preset.name);
-        assert_eq!(clean.get_pixel(battery, cy)[0] > 180, !light);
-        assert!((20..100).any(|x| (cy-8..cy+8).any(|y| (shown.get_pixel(x, y)[0] > 180) == light)), "clock");
+        assert_eq!(clean.get_pixel(battery, cy)[0] > 180, !light_icons, "background: {header}");
+        assert_eq!(shown.get_pixel(battery, cy)[0] > 180, light_icons, "icons: {header}");
+        assert_eq!(clean.get_pixel(55, cy)[0] > 180, !light_clock, "clock background: {header}");
+        assert!((20..100).any(|x| (cy-8..cy+8).any(|y| (shown.get_pixel(x, y)[0] > 180) == light_clock)), "clock: {header}");
         assert!(shown.get_pixel(shown.width() / 2, cy)[0] < 30, "camera");
         assert_eq!(shown.rows().nth(70).unwrap().collect::<Vec<_>>(), clean.rows().nth(70).unwrap().collect::<Vec<_>>());
     }

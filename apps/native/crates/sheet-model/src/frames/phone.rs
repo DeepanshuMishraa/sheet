@@ -75,6 +75,11 @@ impl FramePreset {
     pub fn device(self) -> Option<DeviceFrame> {
         PHONES.iter().find(|d| d.preset == self).copied()
     }
+
+    /// Play keeps the hardware's aspect ratio even when the design scrolls past one screen.
+    pub fn screen_height(self, width: f32) -> f32 {
+        (f64::from(width) * self.height / self.width).round() as f32
+    }
 }
 
 impl DeviceFrame {
@@ -83,7 +88,11 @@ impl DeviceFrame {
     }
 
     pub fn of(node: &Node) -> Option<Self> {
-        Self::by_id(node.as_element()?.attributes.get(DEVICE_ATTRIBUTE)?)
+        Self::from_attributes(&node.as_element()?.attributes)
+    }
+
+    pub fn from_attributes(attributes: &crate::Props) -> Option<Self> {
+        Self::by_id(attributes.get(DEVICE_ATTRIBUTE)?)
     }
 
     pub fn scale(self, width: f64, height: f64) -> f64 {

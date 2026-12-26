@@ -52,10 +52,32 @@ impl PreviewDevice {
         }
     }
 
-    pub fn apply(self, element: &mut crate::ElementNode) {
-        let Some((width, height)) = self.size() else {
-            return;
+    /// The browser shell, HTML frame and reference image must agree on the viewport.
+    pub fn viewport(self, element: Option<&crate::ElementNode>) -> (f32, f32) {
+        let length = |name, fallback| {
+            element
+                .and_then(|e| e.styles.get(name))
+                .and_then(|value| value.split("!important").next()?.trim().strip_suffix("px"))
+                .and_then(|value| value.parse::<f32>().ok())
+                .filter(|value| value.is_finite() && *value >= 1.0)
+                .map_or(fallback, |value| value.min(4096.0).round())
         };
+        if self == Self::Phone
+            && let Some(phone) = element.and_then(|e| crate::frames::DeviceFrame::from_attributes(&e.attributes))
+        {
+            let width = length("width", phone.preset.width as f32);
+            return (width, phone.preset.screen_height(width).clamp(1.0, 4096.0));
+        }
+        self.size().unwrap_or_else(|| (length("width", 1440.0), length("height", 900.0)))
+    }
+
+    pub fn apply(self, element: &mut crate::ElementNode) {
+        if self == Self::Frame { return; }
+        let (width, height) = self.viewport(Some(element));
+        if self == Self::Phone && crate::frames::DeviceFrame::from_attributes(&element.attributes).is_some() {
+            element.styles.insert("overflow-x".into(), "hidden !important".into());
+            element.styles.insert("overflow-y".into(), "scroll !important".into());
+        }
         for (key, value) in [
             ("width", format!("{width}px")),
             ("height", format!("{height}px")),
