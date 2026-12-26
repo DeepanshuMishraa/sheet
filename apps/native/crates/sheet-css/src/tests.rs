@@ -597,6 +597,13 @@ fn background_repeat_resets_inherits_and_keeps_its_layer() {
 }
 
 /// The computed style of the one box `html` creates.
+/// The units of 16px text in an 800×600 window.
+const UNITS: crate::length::Units = crate::length::Units { em: 16.0, rem: 16.0, vw: 800.0, vh: 600.0 };
+
+fn tile_size(css: &str) -> crate::paint::TileSize {
+    crate::paint::TileSize::parse(css, &UNITS).expect(css)
+}
+
 fn style_of(html: &str) -> crate::style::ComputedStyle {
     let mut d = Document::empty("d", "D", 0.0);
     let import = d.import_html(html, sheet_model::html::Target::Append { parent: None }).unwrap();
@@ -623,8 +630,7 @@ fn one_background_size_covers_every_background_layer() {
         r#"<div style="background-image:linear-gradient(90deg,#2563eb 3px,transparent 3px),linear-gradient(#22c55e 3px,transparent 3px);background-size:20px 20px"></div>"#,
     );
     let effects = style.effects.as_deref().expect("background layers");
-    assert_eq!(effects.background_size_for(0).map(String::as_str), Some("20px 20px"));
-    assert_eq!(effects.background_size_for(1).map(String::as_str), Some("20px 20px"));
+    assert_eq!([0, 1].map(|i| effects.background_size_for(i).cloned()), [Some(tile_size("20px 20px")), Some(tile_size("20px 20px"))]);
 }
 
 #[test]
@@ -633,8 +639,8 @@ fn a_background_size_list_cycles_across_extra_layers() {
         r#"<div style="background-image:linear-gradient(#111,#111),linear-gradient(#222,#222),linear-gradient(#333,#333);background-size:10px 10px,30px 30px"></div>"#,
     );
     let effects = style.effects.as_deref().expect("background layers");
-    let sizes: Vec<_> = (0..3).map(|i| effects.background_size_for(i).map(String::as_str)).collect();
-    assert_eq!(sizes, [Some("10px 10px"), Some("30px 30px"), Some("10px 10px")]);
+    let sizes = [0, 1, 2].map(|i| effects.background_size_for(i).cloned());
+    assert_eq!(sizes, ["10px 10px", "30px 30px", "10px 10px"].map(|size| Some(tile_size(size))));
 }
 
 #[test]
@@ -789,7 +795,7 @@ fn a_span_that_drops_a_feature_gets_the_shapers_default_back() {
 #[test]
 fn gradients_mix_in_the_space_they_name_and_colors_mix_with_clear() {
     use crate::paint::{HueArc, Image, Reach, Space, parse_image};
-    let space = |css: &str| match parse_image(css) {
+    let space = |css: &str| match parse_image(css, &UNITS) {
         Some(Image::Linear { stops, .. } | Image::Radial { stops, .. } | Image::Conic { stops, .. }) => stops.space,
         other => panic!("{css}: {other:?}"),
     };
@@ -797,7 +803,7 @@ fn gradients_mix_in_the_space_they_name_and_colors_mix_with_clear() {
     assert_eq!(space("linear-gradient(in oklab 90deg, red, blue)"), Space::Oklab);
     assert_eq!(space("linear-gradient(90deg in oklch longer hue, red, blue)"), Space::Oklch(HueArc::Longer));
     assert_eq!(space("conic-gradient(in oklab from 45deg at 50% 50%, red, blue)"), Space::Oklab);
-    let Some(Image::Radial { reach, circle, center, .. }) = parse_image("radial-gradient(circle farthest-corner at 20% 30% in oklab, red, blue)") else { panic!("radial") };
+    let Some(Image::Radial { reach, circle, center, .. }) = parse_image("radial-gradient(circle farthest-corner at 20% 30% in oklab, red, blue)", &UNITS) else { panic!("radial") };
     assert_eq!((circle, center, reach), (true, [0.2, 0.3], Reach::FarthestCorner));
     let color = |css: &str| crate::color::parse_color(css).expect(css).resolve(Rgba::BLACK);
     let faded = color("color-mix(in oklab, #ff8000 40%, transparent)");
@@ -888,7 +894,7 @@ fn outlines_masks_clips_and_mixed_colors_follow_css_defaults() {
     let red = Rgba::rgb8(255, 0, 0);
     assert_eq!((effects(0).outline.used_width(), effects(0).outline.color), (3.0, red));
     assert_eq!((effects(1).outline.used_width(), effects(1).outline.color), (2.0, red));
-    assert_eq!(effects(2).mask_size, ["auto"]);
+    assert_eq!(effects(2).mask_size, [crate::paint::TileSize::AUTO]);
     assert_eq!(effects(3).mask_layers, [1]);
     assert!(matches!(effects(3).clip, Some(ClipShape::Ellipse { radii: [ClipRadius::FarthestSide, _], .. })));
     let mix = |css: &str| parse_color(css).map(|c| c.resolve(Rgba::BLACK).to_hex());
@@ -903,7 +909,7 @@ fn outlines_masks_clips_and_mixed_colors_follow_css_defaults() {
 fn gradients_mix_in_lab_and_lch_themselves() {
     use crate::color::{ColorValue, Rgba};
     use crate::paint::{HueArc, Image, Space, parse_image};
-    let space = |css: &str| match parse_image(css) {
+    let space = |css: &str| match parse_image(css, &UNITS) {
         Some(Image::Linear { stops, .. }) => stops.space,
         other => panic!("{css}: {other:?}"),
     };
@@ -1003,9 +1009,9 @@ fn background_shorthand_inherits_its_size_and_drops_invalid_values() {
     let size = |id: &str| effects(id).background_size_for(0).cloned();
     let kids = d.index().children(&plan.roots[0]).to_vec();
     assert_eq!(effects(&kids[0]).background_images, effects(&plan.roots[0]).background_images);
-    assert_eq!((size(&kids[0]).as_deref(), size(&kids[1]).as_deref()), (Some("30px"), Some("30px")), "inherit copies the parent's size");
-    assert_eq!(size(&plan.roots[1]).as_deref(), Some("20px"), "an invalid shorthand resets nothing");
-    assert!(size(&plan.roots[2]).is_none_or(|size| size == "auto"), "one its variables make invalid is unset");
+    assert_eq!((size(&kids[0]), size(&kids[1])), (Some(tile_size("30px")), Some(tile_size("30px"))), "inherit copies the parent's size");
+    assert_eq!(size(&plan.roots[1]), Some(tile_size("20px")), "an invalid shorthand resets nothing");
+    assert!(size(&plan.roots[2]).is_none_or(|size| size == crate::paint::TileSize::AUTO), "one its variables make invalid is unset");
 
     for good in ["#fff", "NONE", "0 0", "url(/a/b.png) No-Repeat center / COVER, #fff", "linear-gradient(red, blue) 0 0/20px 20px",
         "url(a) right 4px top 2px fixed padding-box", "repeating-conic-gradient(red, blue 10%), lab(50% 0 0)", "calc(100% - 4px) min(1px, 2px) red"] {
@@ -1264,7 +1270,7 @@ fn a_background_shorthand_resets_the_boxes_and_size_set_before_it() {
         let reset = style_over(boxes, &format!("background:{given}"));
         let fx = reset.effects.as_deref().cloned().unwrap_or_default();
         assert_eq!((fx.background_origin_for(0), ends_at(fx.background_clip_for(0)), ends_at(fx.color_clip())), (Padding, Border, Border), "{given}");
-        assert!(fx.background_size_for(0).is_none_or(|size| size == "auto"), "{given}");
+        assert!(fx.background_size_for(0).is_none_or(|size| *size == crate::paint::TileSize::AUTO), "{given}");
         // What the shorthand names itself still counts.
         let named = style_over(boxes, &format!("background:linear-gradient(red,blue) border-box padding-box, {given}"));
         let fx = named.effects.as_deref().expect("effects");
@@ -1285,7 +1291,7 @@ fn prefixed_longhands_and_their_shorthand_reset_each_other() {
     assert!(style_over(fill, "-webkit-background-clip:text").clips_to_text());
     assert!(!style_over("-webkit-background-clip:text", fill).clips_to_text());
     let mask = style_over("", "-webkit-mask:linear-gradient(red,blue);-webkit-mask-size:10px 10px");
-    assert_eq!(mask.effects.as_deref().map(|fx| fx.mask_size.clone()), Some(vec!["10px 10px".to_owned()]));
+    assert_eq!(mask.effects.as_deref().map(|fx| fx.mask_size.clone()), Some(vec![tile_size("10px 10px")]));
     for given in ["none", "linear-gradient(red,blue)"] {
         let names: Vec<_> = crate::shorthand::expand("-webkit-mask", given).into_iter().map(|(name, _)| name).collect();
         assert_eq!(names, ["mask-image", "mask-position", "mask-repeat", "mask-size"], "{given}");
@@ -1332,7 +1338,7 @@ fn a_background_told_to_inherit_takes_its_boxes_too() {
     assert_eq!((fx.background_origin_for(0), ends_at(fx.background_clip_for(0))), (Border, Padding));
     // The color ends at the lowest layer's box, though that layer has no picture.
     assert_eq!((fx.background_images.len(), fx.background_layer_count, ends_at(fx.color_clip())), (1, 2, Content));
-    assert_eq!((fx.background_size[0].as_str(), fx.background_position[0].clone()), ("3px 4px", [Length::px(1.0), Length::px(2.0)]));
+    assert_eq!((fx.background_size[0].clone(), fx.background_position[0].clone()), (tile_size("3px 4px"), [Length::px(1.0), Length::px(2.0)]));
     assert!(child(layers, "").background_images().is_empty());
 
     // `text` is a box of the shorthand like any other, and the next shorthand takes it back.
@@ -1486,7 +1492,7 @@ fn only_a_negative_literal_is_an_invalid_radius_and_math_below_zero_is_not() {
 fn gradient_stops_and_halfway_points_take_math() {
     use crate::paint::{Image, parse_image};
     let image = "linear-gradient(90deg, red min(20%, 30px), max(30%, 50px), blue clamp(60px, 80%, 500px), lime calc(100% - 10px))";
-    let Some(Image::Linear { stops, .. }) = parse_image(image) else { panic!("linear") };
+    let Some(Image::Linear { stops, .. }) = parse_image(image, &UNITS) else { panic!("linear") };
     assert_eq!(stops.list.len(), 3, "the lone length is a halfway point");
     let at = |line: f32| {
         let [a, b, c] = &stops.list[..] else { panic!("three stops") };
@@ -1497,9 +1503,9 @@ fn gradient_stops_and_halfway_points_take_math() {
     near(at(1000.0), [0.03, 0.3, 0.5, 0.99]);
     assert!(at(0.0).iter().all(|at| at.is_finite()), "a box with no room still has a gradient");
 
-    let Some(Image::Radial { stops, .. }) = parse_image("radial-gradient(red, blue min(50%, 40px))") else { panic!("radial") };
+    let Some(Image::Radial { stops, .. }) = parse_image("radial-gradient(red, blue min(50%, 40px))", &UNITS) else { panic!("radial") };
     assert_eq!(stops.list[1].at.as_ref().map(|at| at.resolve(200.0)), Some(0.2));
-    let Some(Image::Conic { stops, .. }) = parse_image("conic-gradient(red 25%, blue 180deg)") else { panic!("conic") };
+    let Some(Image::Conic { stops, .. }) = parse_image("conic-gradient(red 25%, blue 180deg)", &UNITS) else { panic!("conic") };
     assert_eq!(stops.list.iter().map(|s| s.at.as_ref().map(|at| at.resolve(0.0))).collect::<Vec<_>>(), [Some(0.25), Some(0.5)]);
 }
 
@@ -1540,9 +1546,49 @@ fn shorthands_and_positions_take_math_like_their_longhands() {
 
     let layered = fx("background:linear-gradient(red, blue) right min(10%, 20px) top 0 / min(100%, 40px) 20px no-repeat");
     let effects = layered.effects.as_deref().expect("effects");
-    assert_eq!(effects.background_size, ["min(100%, 40px) 20px"]);
+    assert_eq!(effects.background_size, [tile_size("min(100%, 40px) 20px")]);
     let object = fx("object-position:right min(10%, 20px) bottom max(10%, 20px)").object_position;
     // Of the room left over: as far from the far edge as it says.
     assert_eq!(object.each_ref().map(|at| at.resolve(100.0)), [Some(90.0), Some(80.0)]);
     assert_eq!(object.each_ref().map(|at| at.resolve(1000.0)), [Some(980.0), Some(900.0)]);
+}
+
+#[test]
+fn gradients_count_ems_and_the_viewport_of_the_element_they_are_on() {
+    use crate::paint::{Image, Reach};
+    let style = style_of(r#"<div style="font-size:24px;background-image:linear-gradient(90deg, red clamp(10px, 50%, 2em), max(5vw, 1%), blue min(90%, 5vh)),radial-gradient(2em max(10%, 1vw), red, blue 1em);mask-image:linear-gradient(red 1.5em, blue min(100%, 10vw))"></div>"#);
+    let at = |stop: &crate::paint::StopAt, line: f32| (stop.resolve(line) * line * 100.0).round() / 100.0;
+    let [Image::Linear { stops, .. }, Image::Radial { reach, stops: rings, .. }] = style.background_images() else { panic!("{:?}", style.background_images()) };
+    let [red, blue] = &stops.list[..] else { panic!("{stops:?}") };
+    let place = |at: &Option<crate::paint::StopAt>| at.clone().expect("a position");
+    // Half of an 80px line is 40px, which 2em of 24px text leaves room for.
+    assert_eq!([at(&place(&red.at), 80.0), at(&place(&red.at), 200.0)], [40.0, 48.0]);
+    assert_eq!([at(&place(&red.hint), 80.0), at(&place(&blue.at), 80.0)], [40.0, 30.0]);
+    assert_eq!(at(&place(&rings.list[1].at), 80.0), 24.0);
+    let Reach::Radii(across, down) = reach else { panic!("{reach:?}") };
+    assert_eq!([across.resolve(100.0), down.resolve(20.0), down.resolve(200.0)], [Some(48.0), Some(8.0), Some(20.0)]);
+    let mask = &style.effects.as_deref().expect("effects").mask_images[..];
+    let [Image::Linear { stops, .. }] = mask else { panic!("{mask:?}") };
+    assert_eq!([at(&place(&stops.list[0].at), 100.0), at(&place(&stops.list[1].at), 100.0)], [36.0, 80.0]);
+}
+
+#[test]
+fn a_tile_is_as_big_as_its_element_and_window_say() {
+    use crate::paint::TileSize;
+    let sizes = |css: &str| style_of(&format!(r#"<div style="font-size:24px;background-image:linear-gradient(red, blue);mask-image:linear-gradient(red, blue);{css}"></div>"#)).effects.map(|fx| (fx.background_size.clone(), fx.mask_size.clone())).expect("effects");
+    let sides = |x: f32, y: f32| TileSize::Sides([Some(Length::px(x)), Some(Length::px(y))]);
+    assert_eq!(sizes("background-size:2em 10vw;mask-size:1.5em 10vh").0, [sides(48.0, 80.0)]);
+    assert_eq!(sizes("background-size:2em 10vw;mask-size:1.5em 10vh").1, [sides(36.0, 60.0)]);
+    assert_eq!(sizes("background-size:Cover, CONTAIN, Auto 1em").0, [TileSize::Cover, TileSize::Contain, TileSize::Sides([None, Some(Length::px(24.0))])]);
+    assert_eq!(sizes("background-size:calc(-1em) min(-3px, 5vw)").0, [sides(-24.0, -3.0)], "counts, and is drawn as 0");
+    // A list with a layer CSS can't read counts for nothing, so the one before it holds.
+    for bad in ["-1px", "1px -2%", "10px, -10px", "cover 10px", "1px 2px 3px", "min-content", "5"] {
+        for name in ["background-size", "mask-size"] {
+            assert!(!crate::cascade::supports_declaration(name, bad), "{name}: {bad}");
+            let given = style_over(&format!("{name}:7px"), &format!("{name}:{bad}"));
+            let fx = given.effects.as_deref().expect("effects");
+            assert_eq!(if name == "mask-size" { &fx.mask_size } else { &fx.background_size }, &[tile_size("7px")], "{name}: {bad}");
+        }
+    }
+    assert!(["cover", "auto 20px", "min(30px, 50% - 60px) 1em, contain", "calc(-1px)"].iter().all(|good| crate::cascade::supports_declaration("background-size", good)));
 }

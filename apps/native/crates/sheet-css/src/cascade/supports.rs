@@ -82,8 +82,9 @@ pub fn supports_declaration(property: &str, value: &str) -> bool {
         "position" => matches!(v, "absolute" | "fixed" | "sticky" | "relative" | "static" | "-webkit-sticky"),
         "color" | "background-color" | "-webkit-text-fill-color" | "fill" | "stroke" => parse_color(v).is_some(),
         "background" | "background-image" | "mask-image" | "-webkit-mask-image" => name == "background" && parse_color(v).is_some()
-            || tokens::split_top(v, ',').iter().all(|s| *s == "none" || paint::parse_image(s).is_some()),
+            || tokens::split_top(v, ',').iter().all(|s| *s == "none" || paint::parse_image(s, &units).is_some()),
         "background-position" | "mask-position" | "-webkit-mask-position" => tokens::split_top(v, ',').into_iter().all(|s| paint::is_position(s, &units)),
+        "background-size" | "mask-size" | "-webkit-mask-size" => tokens::split_top(v, ',').into_iter().all(|s| paint::TileSize::parse(s, &units).is_some()),
         "background-origin" => tokens::split_top(v, ',').into_iter().all(|s| paint::BoxArea::parse(s).is_some()),
         "background-clip" | "-webkit-background-clip" => tokens::split_top(v, ',').into_iter().all(|s| paint::BackgroundClip::parse(s).is_some()),
         "filter" => v == "none" || tokens::split_ws(v).into_iter().all(|f| paint::filter_op(f, &units).is_some()),

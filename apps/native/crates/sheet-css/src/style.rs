@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::color::{ColorValue, Rgba, parse_color};
 use crate::length::{Length, Units, parse_length};
-use crate::paint::{BackgroundClip, Blend, BoxArea, ClipShape, ColorFilter, FilterOp, Image, Shadow, Transform, is_position, parse_blend, parse_clip, parse_filter, parse_image_layers, parse_position, parse_shadows, parse_transforms};
+use crate::paint::{BackgroundClip, Blend, BoxArea, ClipShape, ColorFilter, FilterOp, Image, Shadow, TileSize, Transform, is_position, parse_blend, parse_clip, parse_filter, parse_image_layers, parse_position, parse_shadows, parse_transforms};
 use crate::tokens::split_ws;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -559,8 +559,8 @@ pub struct EffectsStyle {
     pub background_layers: Vec<usize>,
     /// How many layers `background-image` names, each `none` included.
     pub background_layer_count: usize,
-    /// `background-size` per layer, raw (the paint pass resolves it against the box).
-    pub background_size: Vec<String>,
+    /// `background-size` per layer.
+    pub background_size: Vec<TileSize>,
     /// `background-position` per layer.
     pub background_position: Vec<[Length; 2]>,
     /// `background-repeat` per layer.
@@ -580,7 +580,7 @@ pub struct EffectsStyle {
     pub mask_images: Vec<Image>,
     /// Which CSS layer each mask picture is, where a `none` still counts as one.
     pub mask_layers: Vec<usize>,
-    pub mask_size: Vec<String>,
+    pub mask_size: Vec<TileSize>,
     pub mask_position: Vec<[Length; 2]>,
     pub mask_repeat: Vec<BackgroundRepeat>,
     pub shadows: Vec<Shadow>,
@@ -630,7 +630,7 @@ impl EffectsStyle {
 
     /// The `background-size` of the painted image at `index`: CSS repeats the list for any layers
     /// past its end, so one size covers every layer.
-    pub fn background_size_for(&self, index: usize) -> Option<&String> {
+    pub fn background_size_for(&self, index: usize) -> Option<&TileSize> {
         if self.background_size.is_empty() { None } else { self.background_size.get(self.background_layer(index) % self.background_size.len()) }
     }
 
@@ -1396,7 +1396,7 @@ pub(crate) fn compute_slice(declared: &[(String, String)], parent: &ComputedStyl
             "visibility" => s.visible = lower == "visible",
             "background-color" => s.background_color = color(v).unwrap_or(s.background_color),
             "background-image" => {
-                let (layers, imgs): (Vec<_>, Vec<_>) = parse_image_layers(v).into_iter().unzip();
+                let (layers, imgs): (Vec<_>, Vec<_>) = parse_image_layers(v, &u).into_iter().unzip();
                 let count = crate::tokens::split_top(v, ',').len().max(1);
                 if !imgs.is_empty() || count > 1 || s.effects.is_some() {
                     let effects = s.effects_mut();
@@ -1405,14 +1405,12 @@ pub(crate) fn compute_slice(declared: &[(String, String)], parent: &ComputedStyl
                     effects.background_layer_count = count;
                 }
             }
-            "background-size" => {
-                let sizes: Vec<String> = crate::tokens::split_top(v, ',').into_iter().map(str::to_owned).collect();
+            "background-size" | "mask-size" => {
+                let sizes = crate::tokens::split_top(v, ',').into_iter().map(|size| TileSize::parse(size, &u)).collect::<Option<Vec<_>>>();
                 // The initial value, which a plain `background` sets, adds no effects to a box without any.
-                if s.effects.is_none() && sizes.iter().all(|size| size == "auto") {
-                    continue;
-                }
-                if !sizes.is_empty() || s.effects.is_some() {
-                    s.effects_mut().background_size = sizes;
+                if let Some(sizes) = sizes.filter(|sizes| s.effects.is_some() || sizes.iter().any(|size| *size != TileSize::AUTO)) {
+                    let fx = s.effects_mut();
+                    if name == "background-size" { fx.background_size = sizes } else { fx.mask_size = sizes }
                 }
             }
             "background-repeat" | "mask-repeat" => {
@@ -1429,21 +1427,18 @@ pub(crate) fn compute_slice(declared: &[(String, String)], parent: &ComputedStyl
                     s.effects_mut().background_origin = areas;
                 }
             }
-            "background-position" | "mask-position" | "mask-size" => {
+            "background-position" | "mask-position" => {
                 // The initial value, which a plain `background` sets, adds no effects to a box without any.
-                if s.effects.is_none() && matches!(lower_str, "0% 0%" | "auto") {
+                if s.effects.is_none() && lower_str == "0% 0%" {
                     continue;
                 }
                 let layers = crate::tokens::split_top(v, ',');
                 let fx = s.effects_mut();
-                match name {
-                    "background-position" => fx.background_position = layers.into_iter().map(|l| parse_position(l, &u)).collect(),
-                    "mask-position" => fx.mask_position = layers.into_iter().map(|l| parse_position(l, &u)).collect(),
-                    _ => fx.mask_size = layers.into_iter().map(str::to_owned).collect(),
-                }
+                let positions = layers.into_iter().map(|l| parse_position(l, &u)).collect();
+                if name == "background-position" { fx.background_position = positions } else { fx.mask_position = positions }
             }
             "mask-image" => {
-                let (layers, images): (Vec<_>, Vec<_>) = parse_image_layers(v).into_iter().unzip();
+                let (layers, images): (Vec<_>, Vec<_>) = parse_image_layers(v, &u).into_iter().unzip();
                 if !images.is_empty() || s.effects.is_some() {
                     let fx = s.effects_mut();
                     fx.mask_images = images;

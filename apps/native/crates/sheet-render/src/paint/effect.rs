@@ -40,7 +40,7 @@ type Clip = ([f32; 4], Radii);
 
 /// How the layers of one property are sized, placed and repeated.
 pub(crate) struct Placement<'a> {
-    pub size: &'a [String],
+    pub size: &'a [TileSize],
     pub position: &'a [[Length; 2]],
     pub repeat: &'a [BackgroundRepeat],
     /// Which CSS layer each picture is, where a `none` still counts as one.
@@ -102,10 +102,10 @@ impl<'a> Placement<'a> {
         }
         let [ox, oy, w, h] = self.origin(k, w, h);
         let k = self.layer(k);
-        let (tw, th) = match (at(self.size, k).map(|s| s.trim()), natural) {
-            (Some(fit @ ("cover" | "contain")), Some((nw, nh))) => {
+        let (tw, th) = match (at(self.size, k), natural) {
+            (Some(fit @ (TileSize::Cover | TileSize::Contain)), Some((nw, nh))) => {
                 let (x, y) = (w / nw.max(1.0), h / nh.max(1.0));
-                let k = if fit == "cover" { x.max(y) } else { x.min(y) };
+                let k = if *fit == TileSize::Cover { x.max(y) } else { x.min(y) };
                 (nw * k, nh * k)
             }
             (Some(size), natural) => tile_size(size, w, h, natural).unwrap_or(natural.unwrap_or((w, h))),

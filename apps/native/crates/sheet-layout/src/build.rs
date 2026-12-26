@@ -64,8 +64,13 @@ pub struct LaidBox {
     /// coordinates (including shadows, blur, unclipped children, device chrome, and this
     /// box's transform) for universal viewport culling.
     pub paint_bounds: [f32; 4],
+    /// The border box as it was before its edges were put on whole points, from the corner of the
+    /// box around it.
+    pub unrounded: [f32; 4],
     /// The padding on each side: top, right, bottom, left. Percentages are resolved.
     pub padding: [f32; 4],
+    /// The margins, in the same order. What an `auto` one came to is included.
+    pub margin: [f32; 4],
     /// Dimensions inside the resolved padding, borders, and scrollbars.
     pub content_size: (f32, f32),
     pub children: Vec<usize>,
@@ -227,6 +232,9 @@ impl<'a> Builder<'a> {
             style.size.height = Dimension::percent(1.0);
         }
         let id = self.tree.add(style, Some(Ctx::Text(idx)), Vec::new());
+        if run.boxes.iter().any(|b| b.pad_left.fixed().is_none() || b.pad_right.fixed().is_none()) {
+            self.tree.takes_percentages(id);
+        }
         self.meta.insert(id, Meta { styled: owner, anonymous: true, content: Content::Text(Box::new(run)) });
         Some(id)
     }
@@ -423,7 +431,8 @@ impl<'a> Builder<'a> {
                 };
                 run.wrap = tag == "textarea";
                 if style.size.width.is_auto() && !in_flex_or_grid {
-                    style.size.width = Dimension::length(150.0 + s.padding.left.resolve(0.0).unwrap_or(0.0) + s.padding.right.resolve(0.0).unwrap_or(0.0));
+                    let room = Length::room([Length::px(150.0), s.padding.left.clone(), s.padding.right.clone()]);
+                    style.size.width = self.tree.lengths.natural_width(room);
                 }
                 let idx = self.runs.len();
                 self.runs.push(run.clone());
@@ -468,14 +477,15 @@ pub fn layout(styled: &StyledTree, page: (f32, f32), host: &mut dyn Host) -> Lay
     let avail = Size { width: AvailableSpace::Definite(page.0), height: AvailableSpace::Definite(page.1) };
     let mut runs = std::mem::take(&mut b.runs);
     let host = &mut *b.host;
-    let run_layout = |tree: &mut Tree<Ctx>, runs: &[TextRun], host: &mut dyn Host| {
-        tree.compute(root, avail, &mut |ctx, known, space| {
+    let run_layout = |tree: &mut Tree<Ctx>, runs: &mut [TextRun], host: &mut dyn Host| {
+        tree.compute(root, avail, &mut |ctx, known, space, around| {
                 if let Size { width: Some(w), height: Some(h) } = known {
                     return Size { width: w, height: h };
                 }
                 match ctx {
                     Some(Ctx::Text(i)) => {
-                        let run = &runs[*i];
+                        let run = &mut runs[*i];
+                        run.block_width = if run.is_vertical() { around.height } else { around.width }.unwrap_or(0.0);
                         if run.is_vertical() {
                             let max = known.height.or(match space.height {
                                 AvailableSpace::Definite(h) => Some(h.max(0.0)),
@@ -516,7 +526,7 @@ pub fn layout(styled: &StyledTree, page: (f32, f32), host: &mut dyn Host) -> Lay
                 }
         });
     };
-    run_layout(&mut b.tree, &runs, host);
+    run_layout(&mut b.tree, &mut runs, host);
 
     // A line limit counts every line of its block, wherever they come from. How many there are
     // is known only now.
@@ -525,15 +535,15 @@ pub fn layout(styled: &StyledTree, page: (f32, f32), host: &mut dyn Host) -> Lay
         spend_lines(&mut b.tree, &mut b.meta, &mut runs, styled, host, parts, *limit);
     }
     if !limits.is_empty() {
-        run_layout(&mut b.tree, &runs, host);
+        run_layout(&mut b.tree, &mut runs, host);
     }
 
     let mut boxes = Vec::with_capacity(cap);
     let mut by_node = HashMap::with_capacity(cap);
     for (id, meta) in &mut b.meta {
-        if let Content::Text(run) = &mut meta.content
-            && run.wrap && run.detail.as_deref().is_some_and(|d| d.balance)
-        {
+        let Content::Text(run) = &mut meta.content else { continue };
+        run.block_width = block_width(&b.tree, *id, run);
+        if run.wrap && run.detail.as_deref().is_some_and(|d| d.balance) {
             let l = b.tree.rounded(*id);
             let width = if run.is_vertical() { l.size.height } else { l.size.width };
             if let Some(text) = b.host.balance_text(run, width) {
@@ -552,6 +562,11 @@ pub fn layout(styled: &StyledTree, page: (f32, f32), host: &mut dyn Host) -> Lay
     }
 }
 
+/// How much room the block around text `id` came out with along its lines.
+fn block_width(tree: &Tree<Ctx>, id: NodeId, run: &TextRun) -> f32 {
+    tree.around(id).map_or(0.0, |room| if run.is_vertical() { room.height } else { room.width })
+}
+
 /// Shares `limit` lines among the texts and rows of one block, and drops what is past it.
 fn spend_lines(tree: &mut Tree<Ctx>, meta: &mut HashMap<NodeId, Meta>, runs: &mut [TextRun], styled: &StyledTree, host: &mut dyn Host, parts: &[NodeId], limit: u32) {
     let mut left = limit;
@@ -562,6 +577,7 @@ fn spend_lines(tree: &mut Tree<Ctx>, meta: &mut HashMap<NodeId, Meta>, runs: &mu
         }
         if let Some(&Ctx::Text(i)) = tree.context(part) {
             let size = tree.rounded(part).size;
+            runs[i].block_width = block_width(tree, part, &runs[i]);
             let lines = host.line_count(&runs[i], if runs[i].is_vertical() { size.height } else { size.width });
             runs[i].line_clamp = Some(left);
             if let Some(Meta { content: Content::Text(run), .. }) = meta.get_mut(&part) {
@@ -801,11 +817,12 @@ fn collect(
         (l.size.height - l.padding.top - l.padding.bottom - l.border.top - l.border.bottom - l.scrollbar_size.height).max(0.0),
     );
     // Borders are drawn at the width they are authored with, and so is the padding inside them.
-    let padding = tree.unrounded(id).padding;
-    let padding = [padding.top, padding.right, padding.bottom, padding.left];
+    let exact = tree.unrounded(id);
+    let [padding, margin] = [exact.padding, exact.margin].map(|sides| [sides.top, sides.right, sides.bottom, sides.left]);
+    let unrounded = [exact.location.x + dx, exact.location.y + dy, exact.size.width, exact.size.height];
     let rect = [x, y, l.size.width, l.size.height];
     let own = [x, y, x + l.size.width.max(0.0), y + l.size.height.max(0.0)];
-    boxes.push(LaidBox { padding, content_size, styled: m.styled, anonymous: m.anonymous, unclipped_svg: false, content: m.content, rect, hit_bounds: own, paint_bounds: own, children: Vec::new() });
+    boxes.push(LaidBox { unrounded, padding, margin, content_size, styled: m.styled, anonymous: m.anonymous, unclipped_svg: false, content: m.content, rect, hit_bounds: own, paint_bounds: own, children: Vec::new() });
     let kids = tree.children(id);
     let mut child_indices = Vec::with_capacity(kids.len());
     for &k in kids {

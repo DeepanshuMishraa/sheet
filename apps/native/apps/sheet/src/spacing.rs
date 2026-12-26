@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use sheet_css::style::{Align, FlexDirection, Position};
 use sheet_css::{ComputedStyle, Length};
 use sheet_db::Db;
+use sheet_layout::LaidBox;
 
 use crate::editor::{Editor, fmt_px};
 
@@ -49,9 +50,17 @@ pub struct Values {
     reverse: bool,
 }
 
-/// The points a gap comes to in a content box `reference` points across.
-fn used(length: &Length, reference: f32) -> f32 {
-    length.resolve(reference).unwrap_or(0.0).max(0.0)
+/// The points the gap between columns, or else between rows, comes to in `b`. A percentage is of
+/// the room its content had before the edges of the box were put on whole points.
+fn used_gap(b: &LaidBox, s: &ComputedStyle, columns: bool) -> f32 {
+    let [_, _, w, h] = b.unrounded;
+    let [top, right, bottom, left] = b.padding;
+    let border = &s.border;
+    let (gap, room) = match columns {
+        true => (&s.column_gap, w - left - right - border.left.used_width() - border.right.used_width()),
+        false => (&s.row_gap, h - top - bottom - border.top.used_width() - border.bottom.used_width()),
+    };
+    gap.resolve(room.max(0.0)).unwrap_or(0.0).max(0.0)
 }
 
 fn overlaps([x, y, w, h]: [f32; 4], [a, b, c, d]: [f32; 4]) -> bool {
@@ -73,8 +82,7 @@ impl Editor {
         let s = self.target_style()?;
         let frame = &self.layout.boxes[*self.layout.by_node.get(self.selected.as_ref()?)?];
         match name {
-            "row-gap" => Some(used(&s.row_gap, frame.content_size.1)),
-            "column-gap" => Some(used(&s.column_gap, frame.content_size.0)),
+            "row-gap" | "column-gap" => Some(used_gap(frame, s, name == "column-gap")),
             _ => None,
         }
     }
@@ -92,7 +100,7 @@ impl Editor {
         let row = matches!(s.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
         Some(Values {
             pads: b.padding,
-            gap: if row { used(&s.column_gap, b.content_size.0) } else { used(&s.row_gap, b.content_size.1) },
+            gap: used_gap(b, s, row),
             property: self.main_gap(),
             reverse: matches!(s.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse),
         })
@@ -142,18 +150,21 @@ impl Editor {
             let row = v.property == "column-gap";
             let axis = usize::from(!row);
             let cross = 1 - axis;
-            let mut kids: Vec<_> = b.children.iter().filter_map(|&i| {
+            // Each as it is drawn, and where it starts and ends along the gaps: drawn edges are on
+            // whole points, up to one further apart or closer than the gap.
+            let mut kids: Vec<([f32; 4], [f32; 2])> = b.children.iter().filter_map(|&i| {
                 let child = &self.layout.boxes[i];
                 let style = &self.styled.nodes[child.styled].style;
                 (child.anonymous || (!matches!(style.position, Position::Absolute | Position::Fixed)
-                    && style.transforms().is_empty() && style.visible)).then_some(child.rect)
+                    && style.transforms().is_empty() && style.visible))
+                    .then(|| (child.rect, [child.unrounded[axis], child.unrounded[axis] + child.unrounded[axis + 2]]))
             }).collect();
-            kids.sort_by(|a, b| a[cross].total_cmp(&b[cross]).then_with(|| a[axis].total_cmp(&b[axis])));
-            let mut lines: Vec<&mut [[f32; 4]]> = Vec::new();
+            kids.sort_by(|(a, _), (b, _)| a[cross].total_cmp(&b[cross]).then_with(|| a[axis].total_cmp(&b[axis])));
+            let mut lines: Vec<&mut [([f32; 4], [f32; 2])]> = Vec::new();
             let mut start = 0;
             let mut line_end = f32::NEG_INFINITY;
             let mut cuts = Vec::new();
-            for (idx, rect) in kids.iter().enumerate() {
+            for (idx, (rect, _)) in kids.iter().enumerate() {
                 if idx > start && rect[cross] >= line_end {
                     cuts.push(idx);
                     start = idx;
@@ -176,21 +187,20 @@ impl Editor {
             };
             let mut key_seq = 0usize;
             for line in lines {
-                line.sort_by(|a, b| a[axis].total_cmp(&b[axis]));
-                for (k, &a) in line.iter().enumerate() {
-                    let end = a[axis] + a[axis + 2];
+                line.sort_by(|(_, a), (_, b)| a[0].total_cmp(&b[0]));
+                for (k, &(a, [_, end])) in line.iter().enumerate() {
                     let mut next = None;
-                    for &c in &line[k + 1..] {
-                        if c[axis] - end > v.gap + 0.1 { break; }
+                    for &(c, [start, _]) in &line[k + 1..] {
+                        if start - end > v.gap + 0.1 { break; }
                         let (lo, hi) = shared(a, c);
                         if hi > lo {
-                            next = Some((c, lo, hi));
+                            next = Some((c, start - end, lo, hi));
                             break;
                         }
                     }
-                    let Some((c, lo, hi)) = next else { key_seq += 1; continue };
-                    if (c[axis] - end - v.gap).abs() > 0.1 { key_seq += 1; continue; }
-                    let main = (end + c[axis]) * z / 2.0;
+                    let Some((c, between, lo, hi)) = next else { key_seq += 1; continue };
+                    if (between - v.gap).abs() > 0.1 { key_seq += 1; continue; }
+                    let main = (a[axis] + a[axis + 2] + c[axis]) * z / 2.0;
                     let mid = (lo + hi) * z / 2.0;
                     let rect = if row { hit(main, mid, true) } else { hit(mid, main, false) };
                     try_push(Handle { key: 4 + key_seq, kind: Spacing::Gap, hit: rect, along_x: row, value: v.gap });

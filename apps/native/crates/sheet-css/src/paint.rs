@@ -1,7 +1,7 @@
 //! Paint values: gradients, shadows and transforms.
 
 use crate::color::{ColorValue, Rgba, parse_color};
-use crate::length::{Length, Units, parse_length, split_number};
+use crate::length::{Length, Units, negative_literal, parse_length, split_number};
 use crate::tokens::{corner_radii, four, function, split_top, split_ws};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -164,12 +164,12 @@ impl StopAt {
     }
 }
 
-fn stop_at(s: &str) -> Option<StopAt> {
+fn stop_at(s: &str, u: &Units) -> Option<StopAt> {
     let s = s.trim();
     if let Some(p) = s.strip_suffix('%') {
         return p.trim().parse::<f32>().ok().map(|v| StopAt(Length::pct(v)));
     }
-    parse_length(s, &Units { em: 16.0, rem: 16.0, vw: 0.0, vh: 0.0 }).filter(Length::is_size).map(StopAt)
+    parse_length(s, u).filter(Length::is_size).map(StopAt)
 }
 
 /// Where a linear gradient's line points.
@@ -331,7 +331,7 @@ fn default_space(parts: &[&str]) -> Space {
 }
 
 /// A radial gradient's shape and size: `circle`, `closest-side`, `40px`, `50% 30%`.
-fn reach(words: &[&str]) -> (bool, Reach) {
+fn reach(words: &[&str], u: &Units) -> (bool, Reach) {
     let mut circle = words.contains(&"circle");
     let mut keyword = Reach::FarthestCorner;
     let mut lengths = Vec::new();
@@ -341,7 +341,7 @@ fn reach(words: &[&str]) -> (bool, Reach) {
             "farthest-side" => keyword = Reach::FarthestSide,
             "closest-corner" => keyword = Reach::ClosestCorner,
             "closest-side" => keyword = Reach::ClosestSide,
-            word => lengths.extend(parse_length(word, &Units { em: 16.0, rem: 16.0, vw: 0.0, vh: 0.0 })),
+            word => lengths.extend(parse_length(word, u)),
         }
     }
     match lengths.as_slice() {
@@ -354,7 +354,8 @@ fn reach(words: &[&str]) -> (bool, Reach) {
     }
 }
 
-pub fn parse_image(s: &str) -> Option<Image> {
+/// One layer of a `background-image` or a `mask-image`, on an element whose lengths are in `u`.
+pub fn parse_image(s: &str, u: &Units) -> Option<Image> {
     let (name, body) = function(s)?;
     if name == "url" {
         return Some(Image::Url(body.trim().trim_matches(['"', '\'']).to_owned()));
@@ -368,7 +369,7 @@ pub fn parse_image(s: &str) -> Option<Image> {
     match name.as_str() {
         "linear-gradient" | "repeating-linear-gradient" | "-webkit-linear-gradient" => {
             let given = side_or_corner(first).or_else(|| angle(first).filter(|_| parse_color(first).is_none()).map(LinearDirection::Angle));
-            let stops = Stops { list: stops(rest(given.is_some()), stop_at), space };
+            let stops = Stops { list: stops(rest(given.is_some()), |at| stop_at(at, u)), space };
             let direction = given.unwrap_or(LinearDirection::Angle(std::f32::consts::PI));
             Some(Image::Linear { direction, stops, repeating: name.starts_with("repeating") })
         }
@@ -377,9 +378,9 @@ pub fn parse_image(s: &str) -> Option<Image> {
             let lower = if given { first.to_ascii_lowercase() } else { String::new() };
             let words = split_ws(&lower);
             let at = words.iter().position(|w| *w == "at").unwrap_or(words.len());
-            let (circle, reach) = reach(&words[..at]);
+            let (circle, reach) = reach(&words[..at], u);
             let center = words.get(at + 1..).filter(|w| !w.is_empty()).map_or([0.5, 0.5], |w| position(&w.join(" ")));
-            let stops = Stops { list: stops(rest(given), stop_at), space };
+            let stops = Stops { list: stops(rest(given), |at| stop_at(at, u)), space };
             Some(Image::Radial { center, circle, reach, stops, repeating: name.starts_with("repeating") })
         }
         "conic-gradient" => {
@@ -393,8 +394,37 @@ pub fn parse_image(s: &str) -> Option<Image> {
 }
 
 /// The images of a `background-image` list, each with its place among the CSS layers.
-pub fn parse_image_layers(s: &str) -> Vec<(usize, Image)> {
-    split_top(s, ',').into_iter().enumerate().filter_map(|(layer, s)| Some((layer, parse_image(s)?))).collect()
+pub fn parse_image_layers(s: &str, u: &Units) -> Vec<(usize, Image)> {
+    split_top(s, ',').into_iter().enumerate().filter_map(|(layer, s)| Some((layer, parse_image(s, u)?))).collect()
+}
+
+/// How big one tile of a background or a mask is.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TileSize {
+    Cover,
+    Contain,
+    /// The width and the height; `None` is `auto`. Percentages are of the box.
+    Sides([Option<Length>; 2]),
+}
+
+impl TileSize {
+    pub const AUTO: TileSize = TileSize::Sides([None, None]);
+
+    /// The `background-size` of one layer. A side that says it is negative makes it invalid, while
+    /// math that comes out negative is a size of nothing.
+    pub fn parse(s: &str, u: &Units) -> Option<TileSize> {
+        let side = |word: &str| match word.eq_ignore_ascii_case("auto") {
+            true => Some(None),
+            false => parse_length(word, u).filter(|side| side.is_size() && !negative_literal(word)).map(Some),
+        };
+        Some(match split_ws(s)[..] {
+            [fit] if fit.eq_ignore_ascii_case("cover") => TileSize::Cover,
+            [fit] if fit.eq_ignore_ascii_case("contain") => TileSize::Contain,
+            [width] => TileSize::Sides([side(width)?, None]),
+            [width, height] => TileSize::Sides([side(width)?, side(height)?]),
+            _ => return None,
+        })
+    }
 }
 
 pub(crate) fn parse_drop_shadow(s: &str, u: &Units) -> Option<Shadow> {

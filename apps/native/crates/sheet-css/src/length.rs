@@ -49,6 +49,11 @@ impl Length {
             _ => None,
         }
     }
+    /// All of `lengths` together, each no less than nothing. `auto` adds nothing.
+    pub fn room(lengths: impl IntoIterator<Item = Length>) -> Length {
+        let least = |math| Math::pick(true, vec![math, Math::Linear { px: 0.0, pct: 0.0 }]);
+        lengths.into_iter().filter_map(Math::from).map(least).reduce(Math::plus).map_or(Length::ZERO, Length::from)
+    }
     /// As far from the other end: `100%` minus this.
     pub fn from_end(self) -> Length {
         Math::from(self).map_or(Length::pct(100.0), |math| Math::Linear { px: 0.0, pct: 100.0 }.plus(math.times(-1.0)).into())

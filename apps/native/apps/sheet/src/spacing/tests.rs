@@ -180,6 +180,47 @@ fn math_spacing_shows_the_room_layout_gave_it() {
 }
 
 #[test]
+fn spacing_that_ends_between_points_keeps_its_handles() {
+    let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+    let pads = [("padding", "calc(1px + 0.75%) calc(2% + 3px)"), ("column-gap", "calc(10px + 5%)")];
+    for (frame, style, gap, dragged) in [
+        // Boxes are drawn on whole points, 27 apart here.
+        ("width:333px;height:100px", "column-gap:calc(10px + 5%)", 26.65, "36.65px"),
+        ("width:333.4px;height:100px", "column-gap:min(50%, 9000px)", 166.7, "176.7px"),
+        ("width:100px;height:333px", "flex-direction:column;row-gap:calc(10px + 5%)", 26.65, "36.65px"),
+        ("width:333px;height:100px", "flex-direction:row-reverse;column-gap:calc(10px + 5%)", 26.65, "16.65px"),
+        ("width:333px;height:100px", "flex-wrap:wrap;column-gap:calc(10px + 5%)", 26.65, "36.65px"),
+        ("width:333px;height:100px;border:1.5px solid #000;padding-left:2.2%;box-sizing:border-box", "column-gap:calc(10px + 5%)", 25.95, "35.95px"),
+    ] {
+        let kid = "<div style='width:20.3px;height:20.3px'></div>";
+        let mut app = scene(&format!("<div style='width:500px;height:400px'><div style='display:flex;{frame};{style}'>{kid}{kid}{kid}</div></div>"));
+        app.with_editor(|ed, db| {
+            let child = ed.index.children(ed.selected.as_deref().expect("parent"))[0].clone();
+            ed.select(Some(child));
+            let gaps: Vec<_> = handles(ed).into_iter().filter(|h| h.kind == Spacing::Gap).collect();
+            assert!(!gaps.is_empty() && gaps.iter().all(|h| near(h.value, gap)), "{frame};{style}: {gaps:?}, not {gap}");
+            let property = ed.main_gap();
+            assert!(ed.spacing_scrub_start(property).is_some_and(|start| near(start, gap)), "{frame};{style}");
+            // A drag goes on from the gap there is, not from the one between the drawn edges.
+            ed.begin_spacing();
+            ed.drag_spacing(Spacing::Gap, 10.0, false);
+            assert_eq!(ed.style(property), Some(dragged), "{frame};{style}");
+            ed.end_spacing(db, true);
+        });
+    }
+
+    // The sides of a frame say what they are, on whole points or not.
+    let mut app = scene(&format!("<div style='width:333px;height:200px'><div style='display:flex;width:200px;height:100px;{}'></div></div>", pads.map(|(name, value)| format!("{name}:{value}")).join(";")));
+    app.with_editor(|ed, _| {
+        let child = ed.index.children(ed.selected.as_deref().expect("parent"))[0].clone();
+        ed.select(Some(child));
+        let sides: Vec<_> = handles(ed).into_iter().filter_map(|h| if let Spacing::Pad(side) = h.kind { Some((side, h.value)) } else { None }).collect();
+        assert_eq!(sides.len(), 4, "{sides:?}");
+        assert!(sides.iter().all(|&(side, value)| near(value, if side % 2 == 0 { 3.4975 } else { 9.66 })), "{sides:?}");
+    });
+}
+
+#[test]
 fn padding_handles_follow_the_grid_track_around_the_frame() {
     let mut app = scene("<div style='display:grid;grid-template-columns:200px 200px;column-gap:20px;width:420px;height:100px'><div data-name='Cell' style='display:flex;padding-left:max(4px, 10%);padding-top:10%'></div></div>");
     app.with_editor(|ed, _| {

@@ -451,3 +451,98 @@ fn percentages_on_a_page_its_content_grew_are_of_the_grown_page() {
     assert_eq!(named(&page, "pin"), [90.0, 1510.0, 200.0, 300.0]);
     assert_eq!(named(&page, "end")[1], 3000.0 - 30.0 - 10.0);
 }
+
+/// CSS counts the percentages in a margin as 0 while it works out how wide the content is, and
+/// the points beside them in full. Then they are of the width that came out.
+#[test]
+fn a_box_that_hugs_its_content_makes_room_for_the_points_in_margins() {
+    for parent in ["display:flex", "display:flex;flex-direction:column", "display:block", "display:grid"] {
+        for (margin, points, want) in [
+            ("max(20px, 1%)", "20px", 140.0),
+            ("calc(20px + 5%)", "20px", 140.0),
+            ("clamp(10px, 5%, 30px)", "10px", 120.0),
+            ("min(20px, 5%)", "0", 100.0),
+            ("calc(-10px - 5%)", "-10px", 80.0),
+            ("max(-10px, 1% - 30px)", "-10px", 80.0),
+        ] {
+            let hug = |margin: &str| named(&lay_html(&format!(
+                r#"<div id="hug" style="position:absolute;{parent}"><div style="height:10px;margin:0 {margin}"><div style="width:100px"></div></div></div>"#
+            )), "hug")[2];
+            assert_eq!((hug(margin), hug(points)), (want, want), "{parent}: {margin}");
+        }
+    }
+}
+
+#[test]
+fn margins_in_a_box_that_hugs_its_content_are_of_the_width_it_ends_up_with() {
+    for parent in ["display:flex", "display:flex;flex-direction:column", "display:block", "display:grid"] {
+        let page = lay_html(&format!(
+            r#"<div id="hug" style="position:absolute;left:0;top:0;{parent}"><div style="height:10px;flex:none"><div style="width:400px"></div></div>
+            <div id="in" style="height:10px;width:20px;flex:none;margin:calc(4px + 1%) max(20px, 10%)"></div></div>"#
+        ));
+        let ([_, _, w, h], [x, y, ..]) = (named(&page, "hug"), named(&page, "in"));
+        // Only the row puts them side by side. The points are what the content needs room for.
+        let row = parent == "display:flex";
+        assert_eq!(w, if row { 460.0 } else { 400.0 }, "{parent}");
+        let (across, down) = (w / 10.0, 4.0 + w / 100.0);
+        let (before, above) = if row { (400.0, 0.0) } else { (0.0, 10.0) };
+        assert_eq!((x, y), (before + across, (above + down).round()), "{parent}");
+        assert_eq!(h, (above + down * 2.0 + 10.0).round(), "{parent}: as tall as the margins it ends up with");
+    }
+
+    // Text wraps in what its margins leave of the final width: 160 points of 200.
+    for parent in ["display:flex", "display:flex;flex-direction:column", "display:block", "display:grid"] {
+        let page = lay_html(&format!(
+            r#"<div id="hug" style="position:absolute;max-width:200px;font-size:10px;line-height:20px;{parent}"><p style="margin:0 calc(10px + 5%)">{}</p></div>"#,
+            "word ".repeat(8)
+        ));
+        assert_eq!(named(&page, "hug")[2..], [200.0, 40.0], "{parent}");
+    }
+}
+
+/// The numbers are what Chrome comes to.
+#[test]
+fn boxes_that_hug_boxes_with_math_margins_nest() {
+    let content = r#"<div style="width:100px;height:10px"></div>"#;
+    let page = |body: String| lay_html(&body.replace("CONTENT", content));
+    // Hugging within a least and a greatest width.
+    let bounded = page(r#"<div id="hug" style="position:absolute;display:flex;min-width:50px;max-width:700px"><div style="margin:0 max(20px, 1%)">CONTENT</div></div>"#.into());
+    assert_eq!(named(&bounded, "hug")[2..], [140.0, 10.0]);
+    // An item with a width of its own gives way down to what its content needs.
+    let item = page(r#"<div style="position:absolute;display:flex;width:60px"><div id="item" style="display:flex;width:300px"><div style="flex:none;margin:0 max(20px, 1%)">CONTENT</div></div></div>"#.into());
+    assert_eq!(named(&item, "item")[2..], [140.0, 10.0]);
+    // Margins above and below are of the width each hug comes out with: 140 around 120.
+    let nested = page(r#"<div id="hug" style="position:absolute;left:0;top:0;display:flex"><div id="inner" style="display:flex;margin:0 calc(10px + 5%)"><div id="item" style="margin:calc(4px + 10%) calc(10px + 5%)">CONTENT</div></div></div>"#.into());
+    assert_eq!(["hug", "inner", "item"].map(|name| named(&nested, name)), [[0.0, 0.0, 140.0, 42.0], [17.0, 0.0, 120.0, 42.0], [33.0, 16.0, 100.0, 10.0]]);
+}
+
+/// Items of a row are as wide as their content and the padding they end up with, whether the row
+/// is a flex box or a line of inline blocks.
+#[test]
+fn a_row_makes_room_for_the_padding_its_width_gives_its_items() {
+    let item = |row: &str, style: &str| named(&lay_html(&format!(
+        r#"<div style="position:absolute;{row}"><b style="display:inline-block;width:10px"></b><b id="item" style="{style}"><i style="display:block;width:100px;height:10px"></i></b></div>"#
+    )), "item")[2];
+    for (row, style) in [("width:200px;display:flex", "flex:none"), ("width:200px;display:flex", ""), ("width:200px", "display:inline-block")] {
+        for (padding, want) in [("0 min(10%, 12px)", 124.0), ("0 10%", 140.0), ("0 calc(2px + 5%) 0 max(3px, 10%)", 132.0), ("0 12px", 124.0)] {
+            assert_eq!(item(row, &format!("{style};padding:{padding}")), want, "{row};{style}: {padding}");
+        }
+    }
+    // Of the room inside the row's own padding and border.
+    let row = "box-sizing:border-box;width:240px;padding:0 5px;border:solid;border-width:0 15px;display:flex";
+    assert_eq!(item(row, "padding:0 10%"), 140.0);
+}
+
+#[test]
+fn a_field_keeps_the_width_of_its_text_beside_math_padding() {
+    let field = |outer: &str, padding: &str| {
+        let page = lay_html(&format!(r#"<div id="outer" style="position:absolute;{outer}"><input id="field" style="display:block;box-sizing:border-box;border:0;padding:{padding}"></div>"#));
+        (named(&page, "outer")[2], named(&page, "field")[2])
+    };
+    for (padding, points) in [("0 min(10%, 12px)", "0 12px"), ("0 max(4px, 10%)", "0 20px"), ("0 calc(2px + 5%)", "0 12px")] {
+        assert_eq!(field("width:200px", padding), field("width:200px", points), "{padding}");
+    }
+    assert_eq!(field("width:200px", "0 min(10%, 12px)"), (200.0, 174.0));
+    // The box around it hugs the points alone. The padding is then of the width that gave.
+    assert_eq!(field("", "0 calc(5px + 5%)"), (160.0, 176.0));
+}

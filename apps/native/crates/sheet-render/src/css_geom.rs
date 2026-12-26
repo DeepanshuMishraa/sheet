@@ -97,10 +97,9 @@ pub fn padding_box(rect: [f32; 4], s: &ComputedStyle) -> [f32; 4] {
     inset(rect, border_widths(s))
 }
 
-/// The padding of inline text, which is laid out without a box of its own to resolve percentages:
-/// they count for nothing, as in [`InlineBox`](sheet_layout::text::InlineBox).
-pub fn fixed_padding(s: &ComputedStyle) -> [f32; 4] {
-    [&s.padding.top, &s.padding.right, &s.padding.bottom, &s.padding.left].map(|side| side.resolve(0.0).unwrap_or(0.0).max(0.0))
+/// The padding of an inline element, whose percentages are of the `width` of the block around it.
+pub fn inline_padding(s: &ComputedStyle, width: f32) -> [f32; 4] {
+    [&s.padding.top, &s.padding.right, &s.padding.bottom, &s.padding.left].map(|side| side.resolve(width).unwrap_or(0.0).max(0.0))
 }
 
 /// How far the content is from the outer edge on each side of a box with `padding`.

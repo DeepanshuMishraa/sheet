@@ -8,7 +8,7 @@ use taffy::prelude::*;
 use taffy::style::BoxSizing;
 use taffy::{
     BlockContext, Cache, CacheTree, CompactLength, DetailedGridInfo, DetailedLayoutInfo, Layout, LayoutBlockContainer, LayoutContainingBlock,
-    LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree, RoundTree, RunMode,
+    LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree, RequestedAxis, ResolveOrZero, RoundTree, RunMode,
     TraversePartialTree, TraverseTree,
 };
 
@@ -21,18 +21,34 @@ struct Entry {
     length: Length,
     /// Margins and insets go below zero. Sizes, padding and gaps stop there.
     signed: bool,
+    /// The width of a box that has one without any content: its points hold where CSS counts a
+    /// `width` with a percentage as `auto`.
+    natural: bool,
 }
 
 impl Lengths {
     /// Taffy keeps a handle in a pointer it never follows: any address that isn't null and
     /// leaves the low three bits clear.
     pub fn handle(&mut self, length: Length, signed: bool) -> *const () {
-        self.0.push(Entry { length, signed });
+        self.push(Entry { length, signed, natural: false })
+    }
+
+    /// The width of a box that is as wide as `length` when nothing says otherwise.
+    pub fn natural_width(&mut self, length: Length) -> Dimension {
+        length.fixed().map_or_else(|| Dimension::calc(self.push(Entry { length, signed: false, natural: true })), Dimension::length)
+    }
+
+    fn push(&mut self, entry: Entry) -> *const () {
+        self.0.push(entry);
         std::ptr::without_provenance(self.0.len() << 3)
     }
 
+    fn entry(&self, handle: *const ()) -> Option<&Entry> {
+        (handle.addr() >> 3).checked_sub(1).and_then(|i| self.0.get(i))
+    }
+
     fn resolve(&self, handle: *const (), basis: f32) -> f32 {
-        let Some(entry) = (handle.addr() >> 3).checked_sub(1).and_then(|i| self.0.get(i)) else { return 0.0 };
+        let Some(entry) = self.entry(handle) else { return 0.0 };
         let length = entry.length.resolve(basis).unwrap_or(0.0);
         if entry.signed { length } else { length.max(0.0) }
     }
@@ -41,13 +57,19 @@ impl Lengths {
     fn before_width(&mut self, style: &Style) -> Option<Box<BeforeWidth>> {
         let at_zero = |raw: CompactLength| raw.is_plain_calc().then(|| self.resolve(raw.calc_value(), 0.0));
         let padding = style.padding.map(|side| at_zero(side.into_raw()).map_or(side, LengthPercentage::length));
+        let margin = style.margin.map(|side| at_zero(side.into_raw()).map_or(side, LengthPercentageAuto::length));
         let min = style.min_size.width;
         let min = at_zero(min.into_raw()).map_or(min, LengthPercentageAuto::length);
-        if padding == style.padding && min == style.min_size.width {
+        let width = style.size.width;
+        let raw = width.into_raw();
+        let natural = raw.is_plain_calc() && self.entry(raw.calc_value()).is_some_and(|entry| entry.natural);
+        let width = at_zero(raw).filter(|_| natural).map_or(width, Dimension::length);
+        let widens = padding != style.padding || min != style.min_size.width || width != style.size.width;
+        if !widens && margin == style.margin {
             return None;
         }
         let mut in_grid = style.clone();
-        if style.box_sizing == BoxSizing::ContentBox {
+        if widens && style.box_sizing == BoxSizing::ContentBox {
             let mut wait = |raw: CompactLength| (raw.tag() == CompactLength::LENGTH_TAG).then(|| self.handle(Length::px(raw.value()), false));
             if let Some(width) = wait(style.size.width.into_raw()) {
                 in_grid.size.width = Dimension::calc(width);
@@ -56,14 +78,15 @@ impl Lengths {
                 in_grid.max_size.width = LengthPercentageAuto::calc(max);
             }
         }
-        let at_zero = Style { padding, min_size: Size { width: min, height: style.min_size.height }, ..style.clone() };
+        let size = Size { width, height: style.size.height };
+        let at_zero = Style { padding, margin, size, min_size: Size { width: min, height: style.min_size.height }, ..style.clone() };
         Some(Box::new(BeforeWidth { at_zero, in_grid }))
     }
 }
 
 /// How a style reads while the width it takes percentages of is still being worked out from
-/// content. CSS then counts the percentages in its padding and `min-width` as 0. Taffy, which
-/// resolves nothing without a width, would leave out the points beside them too.
+/// content. CSS then counts the percentages in its padding, margins and `min-width` as 0. Taffy,
+/// which resolves nothing without a width, would leave out the points beside them too.
 struct BeforeWidth {
     /// Those points, without the percentages.
     at_zero: Style,
@@ -73,17 +96,24 @@ struct BeforeWidth {
     in_grid: Style,
 }
 
-/// Sizes the content of a childless box from the dimensions already known and the room there is.
-type Measure<'a, C> = dyn FnMut(Option<&C>, Size<Option<f32>>, Size<AvailableSpace>) -> Size<f32> + 'a;
+/// Sizes the content of a childless box from the dimensions already known, the room there is and
+/// the size of the box around it, as far as that is known.
+type Measure<'a, C> = dyn FnMut(Option<&C>, Size<Option<f32>>, Size<AvailableSpace>, Size<Option<f32>>) -> Size<f32> + 'a;
 
 struct Node<C> {
     parent: Option<NodeId>,
     style: Style,
     before_width: Option<Box<BeforeWidth>>,
+    /// Whether a child in its flow has a [`BeforeWidth`].
+    mixed: bool,
+    /// Whether the padding of this box, or in its text, has a percentage of the width around it.
+    relative: bool,
     /// Whether the pass under way knows the width this box's percentages are of.
     placed: bool,
     /// Whether it knows this box's own width, which its children's percentages are of.
     sized: bool,
+    /// The width inside this flex box, where the pass under way knows it.
+    inner_width: Option<f32>,
     children: Vec<NodeId>,
     context: Option<C>,
     cache: Cache,
@@ -106,14 +136,20 @@ impl<C> Tree<C> {
 
     pub fn add(&mut self, style: Style, context: Option<C>, children: Vec<NodeId>) -> NodeId {
         let id = NodeId::from(self.nodes.len());
+        let mut mixed = false;
         for &child in &children {
-            self.nodes[usize::from(child)].parent = Some(id);
+            let child = &mut self.nodes[usize::from(child)];
+            child.parent = Some(id);
+            mixed |= child.before_width.is_some() && !child.style.position.is_out_of_flow();
         }
         self.nodes.push(Node {
             parent: None,
             before_width: self.lengths.before_width(&style),
+            mixed,
+            relative: [style.padding.left, style.padding.right].into_iter().any(|side| side.into_raw().uses_percentage()),
             placed: true,
             sized: true,
+            inner_width: None,
             style,
             children,
             context,
@@ -126,8 +162,22 @@ impl<C> Tree<C> {
         id
     }
 
+    /// Says that how wide the content of `id` is has a percentage of the width around it in it.
+    pub fn takes_percentages(&mut self, id: NodeId) {
+        self.nodes[usize::from(id)].relative = true;
+    }
+
     pub fn children(&self, id: NodeId) -> &[NodeId] {
         &self.nodes[usize::from(id)].children
+    }
+
+    /// How big the box around `id` is inside its border and padding.
+    pub fn around(&self, id: NodeId) -> Option<Size<f32>> {
+        let outer = &self.nodes[usize::from(self.nodes[usize::from(id)].parent?)].unrounded;
+        Some(Size {
+            width: outer.size.width - (outer.padding + outer.border).horizontal_axis_sum(),
+            height: outer.size.height - (outer.padding + outer.border).vertical_axis_sum(),
+        })
     }
 
     pub fn context(&self, id: NodeId) -> Option<&C> {
@@ -207,34 +257,49 @@ impl<C> Node<C> {
             _ => &self.style,
         }
     }
-
-    /// Whether `inputs` or this box's style give its width before its content does. Says so too
-    /// where they only might, as with `aspect-ratio`.
-    fn has_width(&self, inputs: &LayoutInput) -> bool {
-        let width = self.style.size.width.into_raw();
-        let content = width.is_auto() || width.is_sizing_keyword() || (width.uses_percentage() && inputs.parent_size.width.is_none());
-        let bounded = !self.style.min_size.width.is_auto() && !self.style.max_size.width.is_auto();
-        inputs.known_dimensions.width.is_some() || !content || bounded || self.style.aspect_ratio.is_some()
-    }
 }
 
 impl<C> Pass<'_, C> {
-    fn lay_out(&mut self, id: NodeId, inputs: LayoutInput, block: Option<&mut BlockContext<'_>>) -> LayoutOutput {
+    fn lay_out(&mut self, id: NodeId, mut inputs: LayoutInput, block: Option<&mut BlockContext<'_>>) -> LayoutOutput {
         if inputs.run_mode == RunMode::PerformHiddenLayout {
             // Rounding never reaches an absolute box inside a hidden one.
             self.node_mut(id).rounded = Layout::with_order(0);
             return taffy::compute_hidden_layout(self, id);
         }
-        taffy::compute_cached_layout(self, id, inputs, |pass, id, inputs| {
+        // Taffy asks the items of a row how wide they are without the width of the row, even when it
+        // knows that. Only those with a percentage of it need it: sizes are kept per width.
+        let node = self.node(id);
+        if node.relative && inputs.parent_size.width.is_none() {
+            inputs.parent_size.width = node.parent.and_then(|row| self.node(row).inner_width);
+        }
+        taffy::compute_cached_layout(self, id, inputs, |pass, id, mut inputs| {
+            // How tall the content is depends on how wide this box is, and in one pass Taffy would
+            // work both out from the same margins and padding. So the width comes first, from their
+            // points alone, and the rest from what their percentages are of it. A box that has to
+            // keep its proportions takes its content's height as it is.
+            let node = pass.node(id);
+            if node.mixed && inputs.known_dimensions.width.is_none() && inputs.axis != RequestedAxis::Horizontal && node.style.aspect_ratio.is_none() {
+                let across = LayoutInput { run_mode: RunMode::ComputeSize, axis: RequestedAxis::Horizontal, ..inputs };
+                inputs.known_dimensions.width = Some(pass.lay_out(id, across, None).size.width);
+                inputs.known_dimensions_are_definite.width = true;
+            }
             let node = pass.node_mut(id);
             node.placed = inputs.parent_size.width.is_some();
-            node.sized = node.has_width(&inputs);
+            node.sized = inputs.known_dimensions.width.is_some();
+            let style = pass.node(id).own_style();
+            let inner_width = inputs.known_dimensions.width.filter(|_| style.display == Display::Flex).map(|width| {
+                let points = |handle, basis| pass.resolve_calc_value(handle, basis);
+                let [padding, border] = [style.padding, style.border].map(|sides| sides.resolve_or_zero(inputs.parent_size.width, points).horizontal_axis_sum());
+                (width - padding - border).max(0.0)
+            });
+            let node = pass.node_mut(id);
+            node.inner_width = inner_width;
             let mut output = match (node.style.display, node.children.is_empty()) {
                 (Display::None, _) => taffy::compute_hidden_layout(pass, id),
                 (_, true) => {
                     let Pass { tree, measure } = &mut *pass;
                     let node = &tree.nodes[usize::from(id)];
-                    taffy::compute_leaf_layout(inputs, node.own_style(), |handle, basis| tree.lengths.resolve(handle, basis), |known, space| measure(node.context.as_ref(), known, space))
+                    taffy::compute_leaf_layout(inputs, node.own_style(), |handle, basis| tree.lengths.resolve(handle, basis), |known, space| measure(node.context.as_ref(), known, space, inputs.parent_size))
                 }
                 (Display::Block, _) => taffy::compute_block_layout(pass, id, inputs, block),
                 (Display::FlowRoot, _) => taffy::compute_block_layout(pass, id, inputs, None),
@@ -434,7 +499,7 @@ mod tests {
         let outer = tree.add(Style::default(), None, vec![middle]);
         let root = tree.add(Style::default(), None, vec![outer]);
         let laid_out = |tree: &mut Tree<()>, height: f32| {
-            tree.compute(root, Size::MAX_CONTENT, &mut |_, _, _| Size { width: 5.0, height });
+            tree.compute(root, Size::MAX_CONTENT, &mut |_, _, _, _| Size { width: 5.0, height });
             tree.rounded(root).size.height
         };
         assert_eq!(laid_out(&mut tree, 10.0), 10.0);
