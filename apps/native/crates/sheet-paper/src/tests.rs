@@ -714,6 +714,30 @@ mod files {
     }
 
     #[test]
+    fn fallback_component_children_inherit_the_instance_state() {
+        let mut data = snapshot();
+        let card = &mut data["file"]["nodes"]["z"];
+        card["ref"] = json!({"id":"Missing"});
+        card["isLocked"] = json!(true);
+        card["isVisible"] = json!(false);
+        let file = from_snapshot(&file_link(URL).unwrap(), &data.to_string()).unwrap();
+        let before = Document::empty("test", "Before", 0.);
+        let plan = file.plan(&before).unwrap();
+        assert!(plan.warnings.iter().any(|w| w.contains("couldn't be drawn")));
+        let result = before.apply(&Transaction::new("Paper", plan.operations)).unwrap();
+        let doc = &result.document;
+        let wrapper = &plan.roots[0];
+        let state = sheet_model::LayerState { locked: true, hidden: true };
+        assert_eq!(doc.layer_state(wrapper), state);
+        let children = doc.ordered_children(Some(wrapper));
+        assert_eq!(children.len(), 2);
+        for child in children {
+            assert_eq!(doc.layer_state(child.id()), state);
+        }
+        assert_eq!(doc.apply(&result.inverse).unwrap().document, before);
+    }
+
+    #[test]
     fn named_slots_come_from_the_relationship_and_use_the_file_component() {
         let mut data = snapshot();
         data["file"]["components"] = json!({"Card":{

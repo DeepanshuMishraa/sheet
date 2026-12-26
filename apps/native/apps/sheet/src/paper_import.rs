@@ -119,11 +119,10 @@ impl LocalPictures<'_> {
     }
 
     fn declarations(&mut self, styles: &mut sheet_model::Props) {
-        // A shorthand containing a single color token can keep its binding
-        // without ever being interpreted as an image by the cascade.
+        // Restrict a standalone color binding to the color slot. A variable
+        // from the destination library must never supply an image instead.
         if let Some(value) = styles.get("background")
-            && value.starts_with("var(--") && value.ends_with(')') && !value.contains(',')
-            && value.matches('(').count() == 1
+            && Self::color_binding(value)
             && let Some(color) = styles.remove("background")
         {
             styles.entry("background-color".into()).or_insert(color);
@@ -131,43 +130,79 @@ impl LocalPictures<'_> {
         styles.retain(|key, value| self.css(key, value));
     }
 
-    fn css(&mut self, key: &str, value: &mut String) -> bool {
-        use sheet_css::tokens::{function, split_top};
-        let image = matches!(key, "background" | "background-image" | "mask" | "mask-image" | "-webkit-mask" | "-webkit-mask-image");
-        let has_url = |s: &str| s.match_indices('(').any(|(i, _)| {
-            let prefix = s[..i].trim_end().as_bytes();
-            prefix.len() >= 3 && prefix[prefix.len() - 3..].eq_ignore_ascii_case(b"url")
-        });
-        if !has_url(value) {
-            if key.starts_with("--") && (value.contains("asset:") || value.contains("/api/asset/") || value.contains("://")) {
-                self.omitted = true;
-                return false;
-            }
-            if !image || !value.contains("var(") { return true; }
+    fn color_binding(value: &str) -> bool {
+        use sheet_css::tokens::{function, split_once_top, split_ws};
+        if !value.starts_with("var(--") || split_ws(value).len() != 1 { return false; }
+        let Some((_, body)) = function(value) else { return false };
+        match split_once_top(body, ',') {
+            None => !body.contains(['(', ')']),
+            Some((_, fallback)) => sheet_css::color::parse_color(fallback).is_some(),
         }
+    }
 
-        // Fills are separate layers. A missing picture must not remove its
-        // neighbouring gradients or shift their size and position lists.
-        let layers = split_top(value, ',').into_iter().map(|layer| {
-            match function(layer) {
-                Some((name, body)) if name == "url" => {
-                    let src = body.trim().trim_matches(['"', '\'']).trim();
-                    if !src.contains(['(', ')', '"', '\'']) {
-                        if src.starts_with('#') && !key.starts_with("background") { return layer.to_owned(); }
-                        if let Some(local) = self.picture(src) { return format!("url('{local}')"); }
-                    }
-                }
-                // var() in an image position could resolve to an existing
-                // library asset. Color stops inside a gradient remain editable.
-                Some((name, _)) if name.ends_with("gradient") && !has_url(layer) => return layer.to_owned(),
-                _ if !(has_url(layer) || image && layer.contains("var(")) => return layer.to_owned(),
-                _ => {}
-            }
+    fn css(&mut self, key: &str, value: &mut String) -> bool {
+        if key.starts_with("--") && (value.contains("asset:") || value.contains("/api/asset/") || value.contains("://")) {
             self.omitted = true;
-            "none".into()
+            return false;
+        }
+        if !value.contains('(') { return true; }
+        let image = matches!(key, "background" | "background-image" | "mask" | "mask-image" | "-webkit-mask" | "-webkit-mask-image");
+        let lower = value.to_ascii_lowercase();
+        if !(lower.contains("url") || lower.contains("image") || lower.contains("src") || image && lower.contains("var(")) {
+            return true;
+        }
+        // Preserve the layer count so size and position lists still line up.
+        let layers = sheet_css::tokens::split_top(value, ',').into_iter().map(|layer| {
+            self.layer(key, layer, image).unwrap_or_else(|| {
+                self.omitted = true;
+                "none".into()
+            })
         }).collect::<Vec<_>>();
         *value = layers.join(", ");
         true
+    }
+
+    fn layer(&mut self, key: &str, layer: &str, image: bool) -> Option<String> {
+        use sheet_css::tokens::{function, split_ws};
+        let lower = layer.to_ascii_lowercase();
+        let mut urls = 0;
+        for (i, _) in lower.match_indices('(') {
+            let prefix = lower[..i].trim_end();
+            // These functions also accept bare strings as picture sources.
+            // Sheet cannot render the candidates or select a resolution.
+            if prefix.ends_with("image-set") || prefix.ends_with("image") || prefix.ends_with("src") {
+                return None;
+            }
+            if prefix.ends_with("url") { urls += 1; }
+        }
+        if urls == 0 && !(image && lower.contains("var(")) { return Some(layer.to_owned()); }
+
+        // Rewrite only the image token of a shorthand. Whitespace in quoted
+        // URLs, gradients and color functions is internal to their token.
+        let mut parts = Vec::new();
+        for token in split_ws(layer) {
+            match function(token) {
+                Some((name, body)) if name == "url" => {
+                    let src = body.trim().trim_matches(['"', '\'']).trim();
+                    if src.contains(['(', ')', '"', '\'']) { return None; }
+                    urls -= 1;
+                    if src.starts_with('#') && !key.starts_with("background") {
+                        parts.push(token.to_owned());
+                    } else {
+                        parts.push(format!("url('{}')", self.picture(src)?));
+                    }
+                }
+                // Variables within color functions are color inputs. A bare
+                // variable in an image slot could name an unrelated asset.
+                Some((name, _)) if name.ends_with("gradient") || matches!(name.as_str(),
+                    "color-mix" | "color" | "rgb" | "rgba" | "hsl" | "hsla" | "oklab" | "oklch"
+                ) => parts.push(token.to_owned()),
+                _ if image && token.to_ascii_lowercase().contains("var(") => return None,
+                _ => parts.push(token.to_owned()),
+            }
+        }
+        // Reject unparsed or nested URLs, including a space before '('.
+        (urls == 0).then(|| parts.join(" "))
     }
 }
 
@@ -286,6 +321,43 @@ mod tests {
         let html = after.portable_node_html(&prepared.roots[0]);
         assert_eq!(html.matches(prepared.assets[0].id()).count(), 3, "{html}");
         assert_eq!(html.matches(src).count(), 2, "text and layer names are unchanged");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn background_shorthands_keep_local_pictures_and_color_bindings() {
+        let src = "https://app.paper.design/file-assets/Test/Photo.png";
+        let mut local = LocalPictures { saved: [(src, "/api/asset/local".into())].into(), omitted: false };
+        let mut styles = sheet_model::Props::from([
+            ("background".into(), format!("url('{src}') center / cover no-repeat #123456")),
+        ]);
+        local.declarations(&mut styles);
+        assert_eq!(styles["background"], "url('/api/asset/local') center / cover no-repeat #123456");
+        for color in ["var(--ink, #ffffff)", "color-mix(in oklab, var(--ink) 50%, transparent)"] {
+            let mut styles = sheet_model::Props::from([("background".into(), color.into())]);
+            local.declarations(&mut styles);
+            assert_eq!(styles.values().next().unwrap(), color);
+        }
+        assert!(!local.omitted);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn string_image_sources_are_omitted_and_reported_even_without_collected_pictures() {
+        use sheet_model::html::Target;
+        let doc = sheet_model::Document::empty("test", "Before", 0.);
+        for image in ["image-set('https://example.com/photo.png' 1x)", "-webkit-image-set('asset:other' 2x)", "image('photo.png')"] {
+            let html = format!(r#"<div style="background-image:{image},linear-gradient(red,blue)"></div>"#);
+            let tree = doc.import_html(&html, Target::Append { parent: None }).unwrap();
+            let prepared = prepare(sheet_paper::file::Plan {
+                operations: tree.operations, roots: tree.roots, warnings: vec![],
+                pictures: vec![], page_count: 1, layer_count: tree.node_count,
+            }, &[]);
+            assert!(prepared.report.details.iter().any(|d| d.contains("left out")), "{image}");
+            let saved = doc.apply(&prepared.tx).unwrap().document;
+            let element = saved.element(&prepared.roots[0]).unwrap();
+            assert_eq!(element.styles["background-image"], "none, linear-gradient(red,blue)");
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]

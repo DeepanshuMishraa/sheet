@@ -96,7 +96,7 @@ impl<'a> Writer<'a> {
                 self.warnings.insert(format!("The “{name}” component couldn't be drawn, so only the layers placed inside it came over."));
                 self.html.push_str(&format!("<div{} data-name=\"{}\"{}>", state_attribute(state), escape(&name), styles.attribute()));
                 for child in self.children(id) {
-                    self.node(child, Parent::Layer(Holder::default()), depth + 1, LayerState::default())?;
+                    self.node(child, Parent::Layer(Holder::default()), depth + 1, state)?;
                 }
                 self.html.push_str("</div>");
             }
