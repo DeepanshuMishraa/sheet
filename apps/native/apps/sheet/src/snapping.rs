@@ -50,8 +50,8 @@ pub struct Snapping {
     parent: Option<Rect>,
     /// Built on the first move past slop, never for a click or resize.
     spaces: Option<[Vec<Spacing>; 2]>,
-    /// How far the pointer has travelled since the press, in screen points.
-    travel: [f32; 2],
+    /// Replay the same pointer when a modifier changes without motion.
+    last: Option<MovePointer>,
     pub guides: Vec<Guide>,
     pub gaps: Vec<GapGuide>,
 }
@@ -76,12 +76,13 @@ impl Snapping {
             if locked == Some(axis) { continue; }
             let line = nearest(rect, targets.clone(), moved[axis], axis, reach, slack);
             aligned[axis] = line.map(|d| (moved[axis] + d).round());
-            // A line wins a tie. If both land on the same point, show both.
+            // A line wins a tie. Compare whole-point landings, not the corrections
+            // from different edges, which can round differently at fractional zoom.
             let distance = |s: &Spacing| (s.start - rect[axis]).abs();
             spaced[axis] = spaces[axis].iter().copied()
                 .filter(|s| distance(s) <= reach && s.overlap(rect, axis).is_some())
                 .min_by(|a, b| distance(a).total_cmp(&distance(b)))
-                .filter(|s| line.is_none_or(|l| distance(s) < l.abs() || s.start - rect[axis] == l));
+                .filter(|s| line.is_none_or(|l| distance(s) < l.abs() || aligned[axis] == Some(s.start - self.rect[axis])));
             out[axis] = spaced[axis].map(|s| s.start - self.rect[axis]).or(aligned[axis]).unwrap_or(moved[axis]);
         }
         rect[0] = self.rect[0] + out[0];
@@ -226,55 +227,127 @@ impl Spacing {
         let hi = self.band[1].min(rect[cross] + rect[cross + 2]);
         (lo < hi).then_some((lo + hi) / 2.0)
     }
+
+    /// Keep only clear bands. A label sharing a card's edge can split the sweep
+    /// without splitting the gap, so join consecutive bands with identical spans.
+    fn push_clear(self, blocked: &mut [(f32, f32)], previous: &mut Option<usize>, out: &mut Vec<Self>) {
+        blocked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let [mut from, end] = self.band;
+        for (to, next) in blocked.iter().copied().chain([(end, end)]) {
+            if from < to {
+                if let Some(last) = previous.and_then(|i| out.get_mut(i))
+                    && last.band[1] == from && last.start == self.start && last.spans == self.spans
+                {
+                    last.band[1] = to;
+                } else {
+                    *previous = Some(out.len());
+                    out.push(Self { band: [from, to], ..self });
+                }
+            }
+            from = from.max(next);
+        }
+    }
 }
 
-/// Sweep across rows (or columns) once per drag. At any height, a gap is between
-/// consecutive siblings in the active row. A large selection can meet several rows,
-/// so keep the band where each landing is valid, not just the nearest two boxes.
+/// Sweep across rows (or columns) once per drag. Only facing edges with no other
+/// edge between them can bound a gap. Track edges rather than whole boxes: a
+/// label starting after a card can end before the card's exposed edge.
 fn spacings(siblings: &[Rect], axis: usize, size: f32) -> Vec<Spacing> {
     if siblings.len() < 2 { return Vec::new(); }
     let cross = 1 - axis;
-    let mut boxes = siblings.to_vec();
-    boxes.sort_by(|a, b| a[axis].total_cmp(&b[axis]));
-    let mut events: Vec<_> = boxes.iter().enumerate().flat_map(|(i, r)| {
+    let start = |i: usize| siblings[i][axis];
+    let end = |i: usize| start(i) + siblings[i][axis + 2];
+    let mut edges: Vec<_> = (0..siblings.len()).flat_map(|i| [(start(i), true, i), (end(i), false, i)]).collect();
+    // Touching boxes leave no gap. Sort coincident edges from the narrowest
+    // box to the widest, so the active group exposes both extents.
+    edges.sort_by(|&(x, is_start, a), &(y, other_start, b)| {
+        x.total_cmp(&y).then(is_start.cmp(&other_start))
+            .then_with(|| siblings[a][axis + 2].total_cmp(&siblings[b][axis + 2]))
+    });
+    let mut groups = Vec::with_capacity(edges.len());
+    for group in edges.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
+        let first = groups.len();
+        groups.resize(first + group.len(), first..first + group.len());
+    }
+    let mut events: Vec<_> = edges.iter().enumerate().flat_map(|(i, &(_, _, id))| {
+        let r = siblings[id];
         [(r[cross], i, true), (r[cross] + r[cross + 2], i, false)]
     }).collect();
     events.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let mut row = std::collections::BTreeSet::<usize>::new();
-    let mut since = vec![0.; boxes.len()];
+    let mut since = vec![0; edges.len()];
+    let mut previous_bands = vec![[None; 3]; edges.len()];
     let mut out = Vec::new();
-    let start = |i: usize| boxes[i][axis];
-    let end = |i: usize| start(i) + boxes[i][axis + 2];
-    for (at, i, entering) in events {
-        // Only the pair either side of i and their immediate neighbours can change:
-        // the next box beyond a pair limits how far its gap can extend.
-        let affected = row.range(..i).rev().take(2).copied()
-            .chain(std::iter::once(i))
-            .chain(row.range(i + 1..).take(1).copied());
-        for a in affected {
-            let from = std::mem::replace(&mut since[a], at);
-            if from >= at || !row.contains(&a) { continue; }
-            let mut following = row.range(a + 1..);
-            let Some(&b) = following.next() else { continue };
-            let gap = start(b) - end(a);
+    let mut blocked = Vec::new();
+    for (now, &(at, i, entering)) in events.iter().enumerate() {
+        // Only this edge group and its predecessor can gain or lose a gap.
+        let previous = row.range(..groups[i].start).next_back().copied();
+        for left in previous.into_iter().chain([i]) {
+            let group = groups[left].clone();
+            let opened = std::mem::replace(&mut since[group.start], now);
+            let from = events[opened].0;
+            if from >= at || edges[left].1 { continue; }
+            let Some(&right) = row.range(group.end..).next() else { continue };
+            let (x, true, _) = edges[right] else { continue };
+            let gap = x - edges[left].0;
             if gap <= OFF { continue; }
-            let band = [from, at];
+            // The narrowest pair suffices for containment. When extending,
+            // measure from the outside edge of the widest box on that side.
+            let extents = |edge: usize| {
+                let mut boxes = row.range(groups[edge].clone()).map(|&j| edges[j].2);
+                let inner = boxes.next()?;
+                Some((inner, boxes.next_back().unwrap_or(inner)))
+            };
+            let Some((a, outer_a)) = extents(left) else { continue };
+            let Some((b, outer_b)) = extents(right) else { continue };
+
+            // A sibling can cover the gap or the proposed landing in just part
+            // of this band. A backdrop containing the whole arrangement has
+            // neither edge strictly inside it, so it never obstructs the row.
+            let [split, forward, backward] = &mut previous_bands[group.start];
+            let mut add = |x: f32, spans: [[f32; 2]; 2], previous: &mut Option<usize>| {
+                let lo = x.min(start(a));
+                let hi = (x + size).max(end(b));
+                blocked.clear();
+                let first = edges.partition_point(|&(p, ..)| p <= lo);
+                let last = edges.partition_point(|&(p, ..)| p < hi);
+                let obstructs = |edge: usize| {
+                    let (_, is_start, j) = edges[edge];
+                    if !is_start && start(j) > lo { return false; } // Already checked at its start.
+                    let r = siblings[j];
+                    let top = r[cross].max(from);
+                    let bottom = (r[cross] + r[cross + 2]).min(at);
+                    if top < bottom && spans.into_iter().chain([[x, x + size]]).any(|[l, h]| start(j) < h && end(j) > l) {
+                        if top == from && bottom == at { return true; }
+                        blocked.push((top, bottom));
+                    }
+                    false
+                };
+                // In a grid, avoid scanning the same columns across every row.
+                // Any obstacle is still active or left since this gap opened.
+                let covered = if now - opened < last - first {
+                    let gone = events[opened..now].iter().filter_map(|&(_, j, enter)| {
+                        (!enter && (first..last).contains(&j)).then_some(j)
+                    });
+                    row.range(first..last).copied().chain(gone).any(obstructs)
+                } else {
+                    (first..last).any(obstructs)
+                };
+                if !covered {
+                    Spacing { start: x, spans, band: [from, at] }.push_clear(&mut blocked, previous, &mut out);
+                }
+            };
             // Split the space. Don't label unequal gaps if layout has to round.
             let half = (gap - size) / 2.0;
             if half > OFF && half.fract() == 0.0 {
                 let x = end(a) + half;
-                out.push(Spacing { start: x, spans: [[end(a), x], [x + size, start(b)]], band });
+                add(x, [[end(a), x], [x + size, start(b)]], split);
             }
-            // Extend the row forward or backward, without crossing another sibling.
-            let after = end(b) + gap;
-            if following.next().is_none_or(|&next| after + size <= start(next)) {
-                out.push(Spacing { start: after, spans: [[end(a), start(b)], [end(b), after]], band });
-            }
-            let before = start(a) - gap - size;
-            if row.range(..a).next_back().is_none_or(|&prev| end(prev) <= before) {
-                out.push(Spacing { start: before, spans: [[before + size, start(a)], [end(a), start(b)]], band });
-            }
+            let after = end(outer_b) + gap;
+            add(after, [[end(a), start(b)], [end(outer_b), after]], forward);
+            let before = start(outer_a) - gap - size;
+            add(before, [[before + size, start(outer_a)], [end(a), start(b)]], backward);
         }
         if entering { row.insert(i); } else { row.remove(&i); }
     }
@@ -304,17 +377,34 @@ fn guides(rect: Rect, targets: impl Iterator<Item = Rect>, axis: usize, slack: f
     }
 }
 
+/// Pointer travel in screen points and both ends of the drag in page points.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct MovePointer {
+    travel: [f32; 2],
+    press: [f32; 2],
+    at: [f32; 2],
+}
+
 impl Editor {
-    /// Keep raw travel so each modifier change can replay the pointer without drift.
-    /// Return whether guides are showing or just left, so the view must rebuild.
-    pub fn steer_move(&mut self, travel: [f32; 2], mods: Mods) -> bool {
+    /// The drop point follows the axis lock, but not the pull of a nearby guide.
+    pub fn preview_move(&mut self, d: &rune::Drag, at: [f32; 2], mods: Mods) -> ([f32; 2], bool) {
+        let pointer = MovePointer { travel: [d.dx, d.dy], press: self.to_page([d.start_x, d.start_y]), at };
+        self.steer_move(pointer, mods)
+    }
+
+    /// Return the drop point and whether a guide or a slot needs redrawing.
+    fn steer_move(&mut self, pointer: MovePointer, mods: Mods) -> ([f32; 2], bool) {
         let zoom = self.zoom;
-        let Gesture::Moving { moved, snap, .. } = &mut self.gesture else { return false };
+        let MovePointer { travel, press, mut at } = pointer;
+        let Gesture::Moving { id, rest, moved, snap, .. } = &mut self.gesture else { return (at, false) };
         let guided = snap.showing();
-        snap.travel = travel;
+        snap.last = Some(pointer);
         *moved = [travel[0] / zoom, travel[1] / zoom];
         let locked = mods.shift.then(|| usize::from(travel[0].abs() >= travel[1].abs()));
-        if let Some(axis) = locked { moved[axis] = 0.0; }
+        if let Some(axis) = locked {
+            moved[axis] = 0.0;
+            at[axis] = press[axis];
+        }
         if !(mods.cmd || mods.ctrl) && travel[0].hypot(travel[1]) > SLOP {
             *moved = snap.apply(*moved, REACH / zoom, locked);
         } else {
@@ -323,13 +413,16 @@ impl Editor {
         let (moved, guided) = (*moved, guided || snap.showing());
         self.drag_live.set(moved);
         self.drag_screen.set([moved[0] * zoom, moved[1] * zoom]);
-        guided
+        // A slot takes one layer. Refresh it even if a guide already needs a redraw.
+        let single = (rest.is_empty() && !self.slots.is_empty()).then(|| id.clone());
+        let changed = single.is_some_and(|id| self.preview_slot_drop(&id, at));
+        (at, guided || changed)
     }
 
     /// Reapply the modifiers at the last pointer move, if the drag is underway.
     pub fn drag_modifiers(&mut self, mods: Mods) {
         match &self.gesture {
-            Gesture::Moving { snap, .. } => { self.steer_move(snap.travel, mods); }
+            Gesture::Moving { snap: Snapping { last: Some(pointer), .. }, .. } => { self.steer_move(*pointer, mods); }
             Gesture::Resizing { last: Some(delta), .. } => { self.preview_resize_with(*delta, mods.shift, mods.cmd || mods.ctrl); }
             _ => {}
         }

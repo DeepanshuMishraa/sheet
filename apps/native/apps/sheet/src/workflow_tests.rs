@@ -2369,6 +2369,89 @@ fn dragging_a_selection_snaps_its_centre_without_pulling_the_shift_locked_axis()
 }
 
 #[test]
+fn shift_dragging_an_instance_along_a_frame_edge_keeps_it_inside() {
+    use rune::{Mods, PhysicalInput};
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| {
+        ed.add_rect(db, [80., 80., 480., 300.]);
+        ed.add_rect(db, [110., 90., 60., 30.]);
+        ed.define_component(db);
+        ed.fitted = true;
+        ed.set_camera([60., 60.], 1.);
+    });
+    let mut rt = rune::Runtime::new(app, crate::view, (1440., 900.), rune::Env::default());
+    rt.hooks.on_mods = Some(crate::on_modifiers);
+    rt.frame(0.);
+    rt.frame(0.001);
+    let ed = rt.state.editor().expect("editor");
+    let id = ed.selected_instance().expect("instance").0.root_id.clone();
+    let frame = ed.doc.roots[0].clone();
+    assert!(ed.instance_leaves_frame(&id, [290., 70.]));
+    let (x, y) = (ed.viewport[0] + ed.pan[0] + 140., ed.viewport[1] + ed.pan[1] + 105.);
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::SHIFT));
+    rt.pointer_move(x + 150., y - 35.);
+    rt.frame(1.);
+    let ed = rt.state.editor().expect("preview");
+    let crate::editor::Gesture::Moving { moved, .. } = &ed.gesture else { panic!("moving") };
+    assert_eq!(*moved, [150., 0.]);
+    rt.pointer_up(x + 150., y - 35.);
+    rt.frame(2.);
+    let ed = rt.state.editor().expect("drop");
+    assert_eq!(ed.doc.nodes[&id].parent_id(), Some(frame.as_str()));
+    assert_eq!(ed.displayed_rect(&id), Some([260., 90., 60., 30.]));
+}
+
+#[test]
+fn shift_projects_the_slot_preview_and_drop_even_without_pointer_motion() {
+    use rune::{Mods, PhysicalInput};
+    // Either the raw pointer or the locked pointer is over the slot, never both.
+    for (from, to) in [(210., 120.), (120., 210.)] {
+        let mut app = App::init_at(":memory:".into(), true);
+        app.create();
+        app.with_editor(|ed, db| {
+            ed.add_rect(db, [320., 180., 120., 60.]);
+            ed.define_component(db);
+            ed.make_slot(db);
+            ed.add_rect(db, [80., from - 20., 40., 40.]);
+            ed.fitted = true;
+            ed.set_camera([60., 60.], 1.5);
+        });
+        let mut rt = rune::Runtime::new(app, crate::view, (1440., 900.), rune::Env::default());
+        rt.hooks.on_mods = Some(crate::on_modifiers);
+        rt.frame(0.);
+        rt.frame(0.001);
+        let ed = rt.state.editor().expect("editor");
+        let slot = ed.doc.roots[0].clone();
+        assert!(ed.slots.contains(&slot));
+        let id = ed.selected.clone().expect("layer");
+        let (x, y) = (ed.viewport[0] + ed.pan[0], ed.viewport[1] + ed.pan[1]);
+        let start = (x + 100. * ed.zoom, y + from * ed.zoom);
+        let end = (x + 380. * ed.zoom, y + to * ed.zoom);
+        rt.pointer_move(start.0, start.1);
+        rt.pointer_down(start.0, start.1);
+        rt.physical_input(PhysicalInput::Modifiers(Mods::SHIFT));
+        rt.pointer_move(end.0, end.1);
+        rt.frame(1.);
+        let locked = (from == 210.).then_some(slot.as_str());
+        let free = (to == 210.).then_some(slot.as_str());
+        assert_eq!(rt.state.editor().expect("moving").slot_drop.as_deref(), locked);
+        for (at, mods, target) in [(1.1, Mods::NONE, free), (1.2, Mods::SHIFT, locked)] {
+            rt.physical_input(PhysicalInput::Modifiers(mods));
+            rt.frame(at);
+            assert_eq!(rt.state.editor().expect("preview").slot_drop.as_deref(), target);
+        }
+        rt.pointer_up(end.0, end.1);
+        rt.frame(2.);
+        let ed = rt.state.editor().expect("drop");
+        assert_eq!(ed.doc.nodes[&id].parent_id(), locked);
+        assert!(ed.slot_drop.is_none());
+    }
+}
+
+#[test]
 fn resizing_an_edge_snaps_to_a_sibling_and_command_lets_it_go() {
     use rune::{Mods, PhysicalInput};
     let mut app = App::init_at(":memory:".into(), true);

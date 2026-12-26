@@ -2553,12 +2553,9 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx, sp
                     tx.live_only();
                 }
             }
-            Gesture::Moving { id, rest, .. } => {
-                // A slot takes one layer.
-                let id = rest.is_empty().then(|| id.clone());
-                // Guides are part of the view, so it rebuilds while any are showing or leaving.
-                let guided = ed.steer_move([d.dx, d.dy], tx.mods());
-                if !id.is_some_and(|id| ed.preview_slot_drop(&id, at)) && !guided {
+            Gesture::Moving { .. } => {
+                let (_, redraw) = ed.preview_move(d, at, tx.mods());
+                if !redraw {
                     tx.live_only();
                 }
             }
@@ -2566,6 +2563,10 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx, sp
             _ => {}
         },
         Phase::Up => {
+            // Hit-test the release while empty slots are still visible to the drag.
+            let at = if !d.cancelled() && matches!(ed.gesture, Gesture::Moving { moved, .. } if moved != [0., 0.]) {
+                ed.preview_move(d, at, tx.mods()).0
+            } else { at };
             let layers = ed.dragged();
             let gesture = std::mem::replace(&mut ed.gesture, Gesture::Idle);
             let slot_drop = ed.slot_drop.take();

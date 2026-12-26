@@ -82,6 +82,60 @@ fn a_middle_layer_splits_the_space_between_its_neighbours() {
 }
 
 #[test]
+fn a_label_on_a_card_neither_breaks_the_row_nor_measures_through_the_card() {
+    let mut snap = snapping([0., 20., 60., 20.], &[
+        [380., 0., 100., 80.], [390., 10., 30., 40.], [580., 0., 100., 80.],
+    ]);
+    assert_eq!(snap.apply([497., 0.], 6., None)[0], 500.);
+    assert_eq!(snap.gaps, [
+        GapGuide { vertical: false, at: 30., from: 480., to: 500. },
+        GapGuide { vertical: false, at: 30., from: 560., to: 580. },
+    ]);
+    assert_eq!(snap.apply([217., 0.], 6., None)[0], 220.);
+    assert_eq!(snap.gaps.iter().map(|g| g.distance()).collect::<Vec<_>>(), [100., 100.]);
+    assert_eq!(snap.apply([467., 0.], 6., None)[0], 467.);
+    assert!(snap.gaps.is_empty());
+    assert_eq!(super::spacings(&snap.siblings, 0, 60.).len(), 3);
+}
+
+#[test]
+fn shared_edges_define_one_gap_and_extensions_clear_the_widest_box() {
+    let cards = [[380., 0., 100., 80.], [580., 0., 100., 80.]];
+    let mut row = vec![cards[0], cards[0], cards[1], [580., 10., 30., 40.]];
+    let starts = |row: &[_]| {
+        let mut xs: Vec<_> = super::spacings(row, 0, 60.).into_iter().map(|s| s.start).collect();
+        xs.sort_by(f32::total_cmp);
+        xs
+    };
+    assert_eq!(starts(&row), [220., 500., 780.]);
+    // The backdrop covers the shorter box on the shared edge, but the
+    // forward extension would pass through it.
+    row.push([100., 0., 550., 80.]);
+    assert_eq!(starts(&row), [220., 500.]);
+}
+
+#[test]
+fn a_backdrop_must_contain_the_whole_row_including_the_landing() {
+    let row = [[100., 0., 700., 80.], [380., 0., 100., 80.], [580., 0., 100., 80.]];
+    let mut snap = snapping([0., 20., 60., 20.], &row);
+    for (x, expected) in [(497., 500.), (217., 220.), (777., 777.)] {
+        assert_eq!(snap.apply([x, 0.], 6., None)[0], expected);
+        assert_eq!(snap.gaps.len(), if x == expected { 0 } else { 2 });
+    }
+
+    // Obstruct just one band, in the measured space or on the landing itself.
+    for (left, width, x) in [(465., 24., 500.), (510., 20., 500.), (330., 60., 220.), (205., 40., 220.)] {
+        let mut targets = row.to_vec();
+        targets.push([left, 20., width, 20.]);
+        let mut snap = snapping([0., 20., 60., 20.], &targets);
+        snap.apply([x, 0.], 6., None);
+        assert!(snap.gaps.is_empty(), "obstacle at {left}: {:?}", snap.gaps);
+        assert_eq!(snap.apply([x - 3., 35.], 6., None)[0], x);
+        assert_eq!(snap.gaps.len(), 2);
+    }
+}
+
+#[test]
 fn spacing_can_catch_both_axes_and_measures_the_final_overlap() {
     let mut snap = snapping([0., 0., 40., 40.], &[
         [0., 100., 40., 70.], [56., 100., 40., 70.],
@@ -163,6 +217,23 @@ fn closest_catch_wins_with_stable_line_priority_on_ties() {
 }
 
 #[test]
+fn fractional_zoom_keeps_both_badges_on_a_coincident_centre_or_edge() {
+    for (other, line) in [([92., 150., 80., 20.], 132.), ([72., 150., 80., 20.], 152.)] {
+        let mut snap = snapping([0., 10., 40., 20.], &[
+            [0., 0., 32., 60.], [56., 0., 32., 60.], other,
+        ]);
+        for zoom in [0.62, 0.77, 0.8437] {
+            let centre = 112. * zoom;
+            for px in (centre - super::REACH).ceil() as i32..=(centre + super::REACH).floor() as i32 {
+                assert_eq!(snap.apply([px as f32 / zoom, 0.], super::REACH / zoom, None)[0], 112.);
+                assert_eq!(snap.guides, [Guide { vertical: true, at: line, from: 10., to: 170. }]);
+                assert_eq!(snap.gaps.len(), 2, "line {line}, zoom {zoom}, screen x {px}");
+            }
+        }
+    }
+}
+
+#[test]
 fn selected_siblings_snap_by_their_union_not_the_held_box_or_its_contents() {
     let mut app = crate::App::init_at(":memory:".into(), true);
     app.create();
@@ -213,10 +284,14 @@ fn spacing_respects_screen_slop_reach_and_live_modifiers() {
             let super::Gesture::Moving { moved, snap, .. } = &ed.gesture else { panic!("moving") };
             (*moved, snap.gaps.len())
         };
-        assert!(!ed.steer_move([super::SLOP, 0.], Mods::NONE));
+        let steer = |ed: &mut super::Editor, dx| {
+            let pointer = super::MovePointer { travel: [dx, 0.], ..Default::default() };
+            ed.steer_move(pointer, Mods::NONE).1
+        };
+        assert!(!steer(ed, super::SLOP));
         assert_eq!(preview(ed), ([1.5, 0.], 0));
-        assert!(!ed.steer_move([17., 0.], Mods::NONE));
-        assert!(ed.steer_move([16., 0.], Mods::NONE));
+        assert!(!steer(ed, 17.));
+        assert!(steer(ed, 16.));
         for free in [Mods::CMD, Mods::CTRL] {
             assert_eq!(preview(ed), ([5., 0.], 2));
             ed.drag_modifiers(free);
@@ -225,7 +300,7 @@ fn spacing_respects_screen_slop_reach_and_live_modifiers() {
             ed.drag_modifiers(Mods::NONE);
             assert!(ed.snap_guides_showing());
         }
-        assert!(ed.steer_move([17., 0.], Mods::NONE), "clear the last pair on leaving");
+        assert!(steer(ed, 17.), "clear the last pair on leaving");
         assert!(!ed.snap_guides_showing());
     });
 }
