@@ -1511,6 +1511,8 @@ fn component_library_inserts_by_button_or_drag_and_the_slot_accepts_a_real_paste
     assert!(rt.find(&format!("slot/{slot}")).is_some());
     rt.click(&format!("layer/{}", card.root_id));
     rt.frame(0.016);
+    rt.click("components/open");
+    rt.frame(0.016);
     rt.click(&format!("{library}/insert"));
     rt.frame(0.016);
     let ed = rt.state.editor().expect("instance inserted");
@@ -1536,6 +1538,8 @@ fn component_library_inserts_by_button_or_drag_and_the_slot_accepts_a_real_paste
     assert_eq!(ed.revision(), before + 1, "{:?}", ed.status);
     assert_eq!(ed.component_uses(&card.component_id).count(), 3);
     assert!(ed.component_drag.is_none());
+    rt.click("left-tabs/layers");
+    rt.frame(0.016);
     rt.update(|app, tx| app.copy_layers(tx));
     rt.frame(0.016);
     rt.click(&format!("layer/{}", card.root_id));

@@ -55,22 +55,23 @@ In **Export → Code → Three.js**, choose one scene or a frame containing one.
 
 The canvas and image exports use a fast vertex-lit preview. The module uses the Three.js WebGL renderer, so lighting and specular highlights can differ.
 
-## UI kits
+## Component libraries
 
-The **UI kits** tab in the left panel holds component libraries. [shadcn/ui](https://ui.shadcn.com) is there from the start.
+Open **Components** in the left panel. **This design** lists your local components, followed by [shadcn/ui](https://ui.shadcn.com) and any libraries you’ve added. Search covers all of them, including collapsed sections.
 
-- **Browse:** Pick a component to see its variants, sizes and available examples drawn live. Click one to add it, or drag it onto the canvas.
+- **Create a custom library:** On desktop, choose **Add library → Create library**. Name it and select components from **This design**, or add them later. Search by name and use **Select all** or **Clear** on the matching rows. Click the selected count to review your choices. You can also right-click a component under **This design** and choose **Add to library…**. Choose **… → Edit library** to rename it or change its contents. Click or drag an entry to reuse it in any design on this computer. The library stores copies, so editing or deleting it won’t affect components already placed.
+- **Browse:** In shadcn/ui and other registry libraries, click a component to see its variants, sizes and available examples drawn live, then click one to add it. In a custom library, clicking a component adds it right away. You can drag either onto the canvas.
 - **Edit:** What you place is ordinary layers. Buttons, badges and other simple pieces stay linked, so you can switch their variant in the Design tab.
-- **Add a kit:** Press **+** to search shadcn's directory, or paste a registry link. Sheet reads the kit once and keeps it in your library. Components that need a browser, such as cursor effects, are left out.
-- **Remove a kit:** Press the trash button beside the kit's name, or **Remove** in the list of kits. Designs keep the components they use. shadcn/ui is built in and stays.
-- **In a browser:** The web version shows the same kits. Adding or removing one there changes the library on your computer, which must be running.
+- **Browse registry libraries:** Choose **Add library → Browse libraries** on desktop or **Add library** in the browser to search shadcn’s directory or paste a registry link. Components that need a browser, such as cursor effects, are left out.
+- **Manage registry libraries:** Open **…** beside a library to update or remove it. Designs keep the components they use. The built-in shadcn/ui library stays.
+- **In a browser:** The web editor shares registry libraries with your computer, which must be running.
 
 ## Components and linked JSX/TSX code sync
 
 ### Visual components
 
 - Create reusable components (highlighted in purple in Layers) with **props**, **variants**, and **slots**.
-- Drag a component from the **Components** library (under Layers) or click its insert button to place a linked instance.
+- In **Components → This design**, drag a component or click its insert button to place a linked instance.
 - Expand an instance in Layers to override text, styles, or slot content.
 - **Duplicate** preserves the component definition link (never copying a source call-site link). **Detach** removes the outer link only. **Reset** restores a single slot or the whole instance without moving it.
 

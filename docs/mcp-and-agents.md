@@ -205,7 +205,8 @@ Everything Sheet saves lives in your OS application-data folder:
 ### Files in the data directory
 
 - `sheet.db` — SQLite database holding designs, canvas transactions, comments, inline assets (≤ 8 MiB), and layer/view state.
-- `assets/` — Content-addressed (SHA-256) files for binary assets larger than 8 MiB (up to 1 GiB each). **Always back up `sheet.db`, `assets/` and `ui-kits/` together.**
+- `assets/` — Content-addressed (SHA-256) files for binary assets larger than 8 MiB (up to 1 GiB each). **Always back up `sheet.db`, `assets/`, `ui-kits/` and `sheet.db.packs.json` (if present) together.**
+- `sheet.db.packs.json` — Custom component libraries created in the desktop app. These are saved beside the database, using its filename followed by `.packs.json`.
 - `ui-kits/` — The UI kits you added, one `.kit` file each. Without them, designs keep the components they already use, but you must add the kits again to place more.
 - `settings.json` — UI preferences (theme, accent, interface size, vibrancy, shared assets, onboarding state).
 - `handoff.key` — Random 32-byte local secret created on demand to sign hand-off and browser Play tokens.

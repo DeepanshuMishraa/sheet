@@ -30,6 +30,73 @@ fn doc() -> Document {
 }
 
 #[test]
+fn packed_theme_modes_apply_above_on_and_inside_the_component_only() {
+    use sheet_model::{Operation, Transaction, component_pack::Snapshot, html::Target, jsx};
+    let source = Document::empty("source", "Source", 0.);
+    let panel = source.import_component(&jsx::Import {
+        symbol: "Panel".into(),
+        code: r#"function Panel({mode}) { return <main data-theme={mode} style={{color:'var(--ink)'}}><section data-theme="dark"><span style={{color:'var(--ink)'}}>Text</span></section></main>; }"#.into(),
+        css: Some(r#":root { --ink: black } [data-theme="dark"] { --ink: white }"#.into()),
+        ..Default::default()
+    }).unwrap();
+    let source = source.apply(&Transaction::new("Panel", panel.operations)).unwrap().document;
+    let dest = Document::empty("dest", "Destination", 0.);
+    let page = dest.import_html("<div data-theme='dark' style='--ink:red;color:var(--ink)'></div>", Target::Append { parent: None }).unwrap();
+    let ancestor = &page.roots[0];
+    let dest = dest.apply(&Transaction::new("Page", page.operations)).unwrap().document;
+    let (id, mut ops) = Snapshot::capture(&source, &panel.component_id).unwrap().plan(&dest).unwrap();
+    for (root, parent) in [("plain", None), ("on", None), ("inside", Some(ancestor.clone()))] {
+        let mut props = std::collections::BTreeMap::new();
+        if root == "on" { props.insert("mode".into(), sheet_model::PropValue::Text("dark".into())); }
+        ops.push(Operation::InstanceCreate {
+            id: None, component_id: id.clone(), root_id: Some(root.into()), parent_id: parent, order: 2.,
+            props, slots: Default::default(),
+        });
+    }
+    let doc = dest.apply(&Transaction::new("Place", ops)).unwrap().document;
+    let tree = StyledTree::build(&doc, &doc.roots, Env { viewport: (800., 600.) });
+    let color = |id: &str| tree.nodes[tree.by_id[id]].style.color.to_hex();
+    let index = doc.index();
+    assert_eq!(color(ancestor), "#ff0000");
+    assert_eq!(color("plain"), "#000000");
+    assert_eq!(color("on"), "#ffffff");
+    assert_eq!(color("inside"), "#ffffff");
+    assert_eq!(color(&index.children(&index.children("plain")[0])[0]), "#ffffff");
+}
+
+#[test]
+fn packed_animation_names_leave_shared_colour_variables_intact() {
+    use sheet_model::{Condition, Operation, Transaction, component_pack::Snapshot, jsx};
+    let source = Document::empty("source", "Source", 0.);
+    let panel = source.import_component(&jsx::Import {
+        symbol: "Panel".into(),
+        code: "function Panel() { return <article className='panel'><span /></article>; }".into(),
+        css: Some("@keyframes red { to { opacity: 0 } }
+            .panel { --token: red; color: var(--token); animation: var(--token) 1s }
+            span { --alias: var(--token); color: var(--alias); animation-name: var(--alias) }".into()),
+        ..Default::default()
+    }).unwrap();
+    let source = source.apply(&Transaction::new("Panel", panel.operations)).unwrap().document;
+    let dest = Document::empty("dest", "Destination", 0.);
+    let (id, mut ops) = Snapshot::capture(&source, &panel.component_id).unwrap().plan(&dest).unwrap();
+    ops.push(Operation::InstanceCreate {
+        id: None, component_id: id, root_id: Some("placed".into()), parent_id: None, order: 1.,
+        props: Default::default(), slots: Default::default(),
+    });
+    let doc = dest.apply(&Transaction::new("Place", ops)).unwrap().document;
+    let name = doc.stylesheets.values().flat_map(|s| s.rules.values()).flat_map(|r| &r.conditions)
+        .find_map(|c| match c { Condition::Keyframes { name, .. } => Some(name), _ => None }).unwrap();
+    assert_ne!(name, "red");
+    let child = doc.index().children("placed")[0].clone();
+    let ids = ["placed".to_owned(), child.clone()].into();
+    let styles = StyledTree::matched_declarations(&doc, &None, Env { viewport: (800., 600.) }, &ids, &Default::default());
+    assert_eq!(styles["placed"]["color"], "red");
+    assert_eq!(styles["placed"]["animation"], format!("{name} 1s"));
+    assert_eq!(styles[&child]["color"], "red");
+    assert_eq!(&styles[&child]["animation-name"], name);
+}
+
+#[test]
 fn repeated_cards_match_the_uncached_inspection_cascade() {
     use crate::cascade::DynamicState;
     let html = "<style>

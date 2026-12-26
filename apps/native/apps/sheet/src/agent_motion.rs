@@ -1217,7 +1217,7 @@ mod tests {
         rt.frame(0.);
         crate::workflow_tests::show_layers(&mut rt);
         rt.frame(0.016);
-        assert!(rt.find("components/divider").is_some());
+        assert!(rt.find("components/open").is_some());
         rt.update(|app, tx| {
             app.with_editor(|ed, db| {
                 ed.set_camera([40., 40.], 1.);

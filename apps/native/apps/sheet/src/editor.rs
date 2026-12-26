@@ -347,7 +347,7 @@ pub struct Editor {
     pub reset_preview: Option<crate::component_props::ResetPreview>,
     pub editing_shared_props: bool,
     pub component_drag: Option<(String, [f32; 2])>,
-    /// A UI kit component being dragged from the panel: its name and the page point under it.
+    /// A library component being dragged from the panel: its name and the page point under it.
     pub kit_drag: Option<(String, [f32; 2])>,
     /// What a kit placed last, which the next one goes beside rather than inside.
     pub kit_placed: Option<NodeId>,
@@ -380,9 +380,6 @@ pub struct Editor {
     /// False when the last `design_guides` read failed, blocking writes so empty state cannot wipe saved guides.
     pub(crate) canvas_guides_loaded: bool,
     pub(crate) frame_grids: crate::frame_grids::FrameGrids,
-    /// The Components panel's height at the press while the rule above it is dragged; the
-    /// height itself is a preference (`Prefs::components_h`), kept across launches.
-    pub components_resize: Option<f32>,
     /// The inspector's raw CSS list, folded by default.
     pub css_open: bool,
     /// A numeric field being scrubbed (its label dragged): the field and its value at the press.
@@ -606,7 +603,7 @@ pub enum LeftTab {
     Layers,
     Assets,
     Icons,
-    Kits,
+    Components,
     Shaders,
 }
 
@@ -903,7 +900,6 @@ impl Editor {
             canvas_guides: Default::default(),
             canvas_guides_loaded: true,
             frame_grids: Default::default(),
-            components_resize: None,
             css_open: false,
             scrub: None,
             playing: None,
@@ -3427,12 +3423,17 @@ impl Editor {
     }
 
     pub fn drop_instance(&mut self, db: &Db, component: &str, at: [f32; 2]) {
+        self.place_component(db, component, Some(at), Vec::new());
+    }
+
+    pub(crate) fn place_component(&mut self, db: &Db, component: &str, at: Option<[f32; 2]>, ops: Vec<Operation>) {
+        let Some(at) = at else { return self.insert_instance_in(db, component, None, ops) };
         let (parent, [x, y]) = self.draw_parent(at);
         if parent.as_ref().is_some_and(|id| !self.doc.accepts_children(id)) {
             self.status = Some("Drop into an editable slot, or outside the instance.".into());
             return;
         }
-        self.insert_instance_in(db, component, Some((parent, [(at[0] - x).round(), (at[1] - y).round()])), Vec::new());
+        self.insert_instance_in(db, component, Some((parent, [(at[0] - x).round(), (at[1] - y).round()])), ops);
     }
 
     fn insert_instance_in(&mut self, db: &Db, component: &str, drop: Option<(PageId, [f32; 2])>, mut ops: Vec<Operation>) {
@@ -3451,7 +3452,7 @@ impl Editor {
         });
         let reveal = automatic && parent == self.page;
         let order = self.doc.next_order(parent.as_deref());
-        let label = self.doc.components.get(component).map_or_else(|| "Paste code component".to_owned(), |c| format!("Insert {}", c.name));
+        let label = self.doc.components.get(component).map_or_else(|| "Insert component".to_owned(), |c| format!("Insert {}", c.name));
         let place = if parent.as_ref().is_some_and(|id| self.slots.contains(id)) {
             BTreeMap::new()
         } else {

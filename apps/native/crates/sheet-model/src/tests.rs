@@ -3359,3 +3359,324 @@ fn three_typescript_only_sets_flat_shading_on_materials_that_accept_it() {
         assert_eq!(code.contains("flatShading: true"), material != "MeshBasicMaterial", "{material}");
     }
 }
+
+mod component_packs {
+    use crate::{Document, Node, Operation, PropValue, Transaction, component_pack::Snapshot, jsx};
+
+    fn insert(component_id: String, root: &str, props: &[(&str, &str)]) -> Operation {
+        Operation::InstanceCreate {
+            id: Some(format!("use-{root}")), root_id: Some(root.into()), component_id,
+            parent_id: None, order: 10., slots: Default::default(),
+            props: props.iter().map(|(name, value)| ((*name).into(), PropValue::Text((*value).into()))).collect(),
+        }
+    }
+
+    #[test]
+    fn pack_reuses_the_edited_definition_and_undoes_each_insertion() {
+        let source = Document::empty("source", "Source", 0.);
+        let imported = source.import_component(&jsx::Import {
+            symbol: "Badge".into(), code: "export function Badge({ label = 'New' }) { return <span>{label}</span>; }".into(),
+            path: Some("src/badge.tsx".into()), ..Default::default()
+        }).unwrap();
+        let source = source.apply(&Transaction::new("Import", imported.operations)).unwrap().document;
+        let snapshot = Snapshot::capture(&source, &imported.component_id).unwrap();
+        let json = serde_json::to_string(&snapshot).unwrap();
+        assert!(!json.contains("src/badge.tsx"));
+        let snapshot: Snapshot = serde_json::from_str(&json).unwrap();
+        let (id, mut ops) = snapshot.plan(&source).unwrap();
+        assert_ne!(id, imported.component_id);
+        ops.push(insert(id.clone(), "first", &[("label", "Custom")]));
+        let first = source.apply(&Transaction::new("Pack", ops)).unwrap();
+        let child = first.document.index().children("first")[0].clone();
+        assert!(matches!(&first.document.nodes[&child], Node::Text(t) if t.text == "Custom"));
+        assert_eq!(first.document.apply(&first.inverse).unwrap().document, source);
+        let edited = first.document.apply(&Transaction::new("Rename", vec![Operation::ComponentRename {
+            id: id.clone(), name: "My badge".into(),
+        }])).unwrap().document;
+        let edited = Document::parse(&edited.to_json()).unwrap();
+        let (same_id, mut ops) = snapshot.plan(&edited).unwrap();
+        assert_eq!(same_id, id);
+        assert!(ops.is_empty());
+        ops.push(insert(same_id, "second", &[]));
+        let second = edited.apply(&Transaction::new("Pack again", ops)).unwrap();
+        assert_eq!(second.document.components[&id].name, "My badge");
+        assert_eq!(second.document.apply(&second.inverse).unwrap().document, edited);
+    }
+
+    #[test]
+    fn visual_pack_keeps_local_rules_and_transitive_variables_without_the_source_design() {
+        use crate::{Component, PropDef, PropKind, html::{CssScope, Target}};
+        let source = Document::empty("design", "Source", 0.);
+        let global = source.import_html(
+            "<style>:root { --ink: var(--color-blue); --color-blue: #113355; --unrelated: salmon; } .private { color: purple; }</style><div>Not part of the pack</div>",
+            Target::Append { parent: None },
+        ).unwrap();
+        let source = source.apply(&Transaction::new("Theme", global.operations)).unwrap().document;
+        let visual = source.import_html_with_scope(
+            "<style>.tile { color: var(--ink); border-radius: 12px; }</style><aside class='tile' style='padding: 8px'>Original</aside>",
+            Target::Append { parent: None }, CssScope::Local,
+        ).unwrap();
+        let visual_root = visual.roots[0].clone();
+        let source = source.apply(&Transaction::new("Visual", visual.operations)).unwrap().document;
+        let index = source.index();
+        let label = &index.children(&visual_root)[0];
+        let layers = crate::clipboard::Layers::capture(&source, &[visual_root.clone()]).fresh_copy().unwrap();
+        let [root, text] = layers.nodes.as_slice() else { panic!("two template layers") };
+        assert_ne!(label, text.id());
+        let component = Component {
+            id: "tile".into(), name: "Tile".into(), template_root_ids: vec![root.id().into()], stylesheet_id: None,
+            description: None, program: None, props: vec![PropDef { name: "label".into(), kind: PropKind::Text { target: text.id().into() } }],
+        };
+        let source = source.apply(&Transaction::new("Make component", vec![Operation::ComponentDefine {
+            component, template: layers.nodes, stylesheet: None,
+        }])).unwrap().document;
+        let snapshot = Snapshot::capture(&source, "tile").unwrap();
+        let json = serde_json::to_string(&snapshot).unwrap();
+        for unrelated in ["Not part of the pack", "--unrelated", ".private"] {
+            assert!(!json.contains(unrelated));
+        }
+        let destination = Document::empty("other", "Other", 0.);
+        let (id, mut ops) = snapshot.plan(&destination).unwrap();
+        ops.push(insert(id, "placed", &[("label", "Welcome")]));
+        let result = destination.apply(&Transaction::new("Place", ops)).unwrap();
+        let css = result.document.to_css();
+        let html = result.document.node_html("placed");
+        assert!(html.contains("Welcome") && html.contains("padding:8px"), "{html}");
+        assert!(css.contains("border-radius:12px") && css.contains("#113355"), "{css}");
+        let color = result.document.variables().into_iter().find(|(_, value)| value == "#113355").unwrap().0;
+        assert!(css.contains(&format!("var(--{color})")), "{css}");
+        let marker = result.document.element("placed").unwrap().attributes.keys().find(|k| k.starts_with("data-scope_")).unwrap();
+        assert!(css.contains(&format!("[{marker}]")));
+        assert_ne!(Some(marker), source.element(&visual_root).unwrap().attributes.keys().find(|k| k.starts_with("data-scope_")));
+        assert_eq!(result.document.roots, ["placed"]);
+        assert_eq!(result.document.apply(&result.inverse).unwrap().document, destination);
+        // Missing components, including live nodes, cannot be captured as definitions.
+        assert!(Snapshot::capture(&source, &visual_root).is_err());
+    }
+
+
+    #[test]
+    fn jsx_pack_preserves_nested_props_slots_and_styles_without_linking_the_source() {
+        let source = Document::empty("source", "Source", 0.);
+        let panel = source.import_component(&jsx::Import {
+            symbol: "Panel".into(), path: Some("src/panel.tsx".into()),
+            code: "function Panel({ label, children }) { return <article className='panel'><b>{label}</b><footer>{children}</footer></article>; }".into(),
+            css: Some(".panel { border: 1px solid; }".into()), ..Default::default()
+        }).unwrap();
+        let source = source.apply(&Transaction::new("Panel", panel.operations)).unwrap().document;
+        let campaign = source.import_component(&jsx::Import {
+            symbol: "Campaign".into(), path: Some("src/campaign.tsx".into()),
+            code: "function Campaign({ title = 'Launch' }) { return <main><Panel label={title} style={{padding:8}}><i>Buy now</i></Panel></main>; }".into(),
+            ..Default::default()
+        }).unwrap();
+        let source = source.apply(&Transaction::new("Campaign", campaign.operations)).unwrap().document;
+        let snapshot = Snapshot::capture(&source, &campaign.component_id).unwrap();
+        let unrelated_pack = Snapshot::capture(&source, &campaign.component_id).unwrap();
+        let json = serde_json::to_string(&snapshot).unwrap();
+        assert!(!json.contains("src/"));
+        let snapshot: Snapshot = serde_json::from_str(&json).unwrap();
+        let destination = Document::empty("target", "Target", 0.);
+        let (id, mut ops) = snapshot.plan(&destination).unwrap();
+        ops.push(insert(id.clone(), "campaign", &[("title", "Live today")]));
+        let placed = destination.apply(&Transaction::new("Place", ops)).unwrap();
+        let view = &placed.document;
+        let html = view.node_html("campaign");
+        assert!(html.contains("Live today") && html.contains("Buy now") && html.contains("padding:8px"), "{html}");
+        assert!(view.to_css().contains("border:1px solid"));
+        let nested = view.instance_rooted_at(&view.index().children("campaign")[0]).unwrap();
+        assert_ne!(nested.component_id, panel.component_id);
+        assert_eq!(view.components.len(), 2);
+        let (other, ops) = unrelated_pack.plan(view).unwrap();
+        assert_ne!(id, other);
+        assert!(!ops.is_empty());
+        let undone = view.apply(&placed.inverse).unwrap();
+        assert_eq!(undone.document, destination);
+        let redone = undone.document.apply(&undone.inverse).unwrap();
+        assert_eq!(redone.document, *view);
+    }
+
+    fn jsx_component(doc: &Document, symbol: &str, code: &str, css: Option<&str>) -> (Document, String) {
+        let plan = doc.import_component(&jsx::Import {
+            symbol: symbol.into(), code: code.into(), css: css.map(str::to_owned), ..Default::default()
+        }).unwrap();
+        (doc.apply(&Transaction::new("Import", plan.operations)).unwrap().document, plan.component_id)
+    }
+
+    fn page(html: &str) -> Document {
+        let doc = Document::empty("other", "Other", 0.);
+        let plan = doc.import_html(html, crate::html::Target::Append { parent: None }).unwrap();
+        doc.apply(&Transaction::new("Page", plan.operations)).unwrap().document
+    }
+
+    #[test]
+    fn placing_an_older_library_entry_scopes_its_saved_styles() {
+        let (source, id) = jsx_component(&page("<p>Source</p>"), "Panel",
+            "function Panel() { return <article className='panel' />; }", Some(".panel, article { color: red }"));
+        let component = &source.components[&id];
+        // The original library format saved the source stylesheet and template verbatim.
+        let snapshot: Snapshot = serde_json::from_value(serde_json::json!({
+            "key": crate::new_id("pack"), "context": [],
+            "definitions": [{
+                "component": component, "instances": [],
+                "template": [source.nodes[&component.template_root_ids[0]]],
+                "stylesheet": source.stylesheets[component.stylesheet_id.as_ref().unwrap()]
+            }]
+        })).unwrap();
+        let dest = page("<article class='panel'>Mine</article>");
+        let (id, mut ops) = snapshot.plan(&dest).unwrap();
+        ops.push(insert(id, "placed", &[]));
+        let view = dest.apply(&Transaction::new("Place", ops)).unwrap().document;
+        let markers = crate::html::scope_markers(&view.nodes["placed"]).collect();
+        let rule = view.stylesheets.values().flat_map(|s| s.rules.values()).find(|r| r.selector.contains(".panel")).unwrap();
+        assert!(crate::html::needs_marker(&rule.selector, &markers), "{}", rule.selector);
+    }
+
+    #[test]
+    fn packed_css_styles_the_pack_and_no_other_layer() {
+        let source = Document::empty("source", "Source", 0.);
+        let (source, _) = jsx_component(&source, "Panel", "function Panel() { return <article className='panel'>Inside</article>; }",
+            Some(":root { --gap: 4px; } .panel { color: red; } .panel::before, .panel > svg { color: green; } [data-theme=\"dark\"] .panel { color: blue; }"));
+        let (source, card) = jsx_component(&source, "Card", "function Card() { return <main><Panel /></main>; }", None);
+        let snapshot = Snapshot::capture(&source, &card).unwrap();
+        let destination = page("<div class='panel'>Mine</div>");
+        let (id, mut ops) = snapshot.plan(&destination).unwrap();
+        ops.push(insert(id, "placed", &[]));
+        let placed = destination.apply(&Transaction::new("Place", ops)).unwrap();
+        let view = &placed.document;
+        let rules: Vec<_> = view.stylesheets.values().flat_map(|s| s.rules.values()).filter(|r| r.selector.contains("panel") || r.declarations.contains_key("--gap")).collect();
+        assert_eq!(rules.len(), 4);
+        let root = view.element("placed").unwrap();
+        let marker = root.attributes.keys().find(|k| k.starts_with("data-scope_")).expect("the pack root is marked");
+        let nested = view.index().children("placed")[0].clone();
+        assert!(view.element(&nested).unwrap().attributes.contains_key(marker.as_str()), "a nested component keeps its look when used alone");
+        for rule in &rules {
+            assert!(crate::html::needs_marker(&rule.selector, &[marker.as_str()].into()), "{}", rule.selector);
+            assert!(!rule.selector.contains("::before:where"), "{}", rule.selector);
+        }
+        assert_eq!(placed.document.apply(&placed.inverse).unwrap().document, destination);
+        // Saving the placed copy again keeps one scope, not one inside another.
+        let again = Snapshot::capture(view, view.components.values().find(|c| c.name == "Card").unwrap().id.as_str()).unwrap();
+        let (id, mut ops) = again.plan(&page("<p>Empty</p>")).unwrap();
+        ops.push(insert(id, "again", &[]));
+        let copy = page("<p>Empty</p>").apply(&Transaction::new("Place", ops)).unwrap().document;
+        for rule in copy.stylesheets.values().flat_map(|s| s.rules.values()).filter(|r| r.selector.starts_with(".panel:where")) {
+            assert_eq!(rule.selector.matches(":where").count(), rule.selector.matches(".panel").count(), "{}", rule.selector);
+        }
+    }
+
+    #[test]
+    fn packed_nested_svg_attribute_props_keep_paint_and_literal_labels() {
+        use crate::{PropDef, PropKind};
+        let (source, id) = jsx_component(&page("<style>:root { --ink: blue }</style><p>Source</p>"),
+            "Mark", "function Mark() { return <svg />; }", None);
+        let target = &source.components[&id].template_root_ids[0];
+        let props = [("ink", "fill"), ("label", "aria-label")].into_iter().map(|(name, attribute)| PropDef {
+            name: name.into(), kind: PropKind::Attribute { target: target.clone(), attribute: attribute.into() },
+        }).collect();
+        let source = source.apply(&Transaction::new("Bind", vec![Operation::ComponentSetProps { id, props }])).unwrap().document;
+        let (source, card) = jsx_component(&source, "Card",
+            "function Card() { return <main><Mark ink='var(--ink)' label='var(--ink)' /></main>; }", None);
+        let dest = page("<style>:root { --ink: red }</style><p>Destination</p>");
+        let (id, mut ops) = Snapshot::capture(&source, &card).unwrap().plan(&dest).unwrap();
+        ops.push(insert(id, "placed", &[]));
+        let view = dest.apply(&Transaction::new("Place", ops)).unwrap().document;
+        let attrs = &view.element(&view.index().children("placed")[0]).unwrap().attributes;
+        let ink = attrs["fill"].strip_prefix("var(--").and_then(|v| v.strip_suffix(')')).unwrap();
+        assert_eq!(view.variables()[ink], "blue");
+        assert_eq!(attrs["aria-label"], "var(--ink)");
+    }
+
+    #[test]
+    fn packed_keyframes_and_their_references_are_private_in_the_export() {
+        use crate::interactions::{Action, Interaction, Trigger};
+        let source = page("<style>:root { --motion: var(--name) 2s; --name: pulse; --font: pulse }</style><p>Source</p>");
+        let (source, id) = jsx_component(&source, "Panel",
+            r#"function Panel({motion = 'pulse'}) { return <article className="panel" title={motion} style={{animationName:motion}}><span style={{animation:'pulse 3s ease'}} /></article>; }"#,
+            Some(r#"@keyframes pulse { from { opacity:0 } to { opacity:1 } }
+                    @keyframes linear { to { opacity:0.1 } }
+                    .panel { animation: 1s linear pulse, other 1s steps(2, end); font-family: var(--font) }
+                    em { animation: var(--missing, pulse 1s ease) }
+                    span { animation-name: "pulse", pulse-more; animation: var(--motion) }"#));
+        let root = source.components[&id].template_root_ids[0].clone();
+        let source = source.apply(&Transaction::new("Animate", vec![Operation::InteractionAdd {
+            id: root.clone(), interaction: Interaction {
+                id: "play".into(), trigger: Trigger::Click, action: Action::PlayAnimation { target: root, name: "pulse".into() },
+            },
+        }])).unwrap().document;
+        let dest = page("<style>@keyframes pulse { to { opacity:0.5 } } .existing { animation:pulse 5s }</style><div class='existing'/>");
+        let existing = dest.to_css();
+        let (id, mut ops) = Snapshot::capture(&source, &id).unwrap().plan(&dest).unwrap();
+        ops.push(insert(id, "placed", &[]));
+        let placed = dest.apply(&Transaction::new("Place", ops)).unwrap();
+        let doc = &placed.document;
+        let name = &doc.element("placed").unwrap().styles["animation-name"];
+        assert_ne!(name, "pulse");
+        assert_eq!(doc.element("placed").unwrap().attributes["title"], "pulse");
+        assert_eq!(doc.element(&doc.index().children("placed")[0]).unwrap().styles["animation"], format!("{name} 3s ease"));
+        let html = doc.to_page();
+        assert!(html.contains(&existing) && html.contains(&format!("@keyframes {name}{{from{{opacity:0}}to{{opacity:1}}}}")), "{html}");
+        assert!(html.contains(&format!("1s linear {name}, other 1s steps(2, end)")));
+        assert!(html.contains(&format!("animation-name:{name}, pulse-more")));
+        assert!(html.contains(&format!("var(--missing, {name} 1s ease)")));
+        assert!(doc.variables().values().any(|value| value == name));
+        assert!(doc.variables().values().any(|value| value == "pulse"));
+        assert_eq!(doc.interactions("placed")[0].action, Action::PlayAnimation { target: "placed".into(), name: name.clone() });
+        assert_eq!(doc.apply(&placed.inverse).unwrap().document, dest);
+    }
+
+    #[test]
+    fn packed_shared_props_translate_only_their_css_uses() {
+        let source = page("<style>:root { --brand: red; --accent: orange }</style><p>Source</p>");
+        let (source, _) = jsx_component(&source, "Swatch",
+            "function Swatch({color = 'var(--brand)'}) { return <span style={{color}} title={color} data-brand={color === 'var(--brand)'}>{color}</span>; }", None);
+        let (source, card) = jsx_component(&source, "Card",
+            "function Card({tone = 'var(--accent)'}) { return <div><Swatch/><Swatch color='var(--accent)'/><Swatch color={tone}/></div>; }", None);
+        let snapshot = Snapshot::capture(&source, &card).unwrap();
+        let dest = page("<style>:root { --brand: green; --accent: blue }</style><p>Destination</p>");
+        let (id, mut ops) = snapshot.plan(&dest).unwrap();
+        ops.push(insert(id, "placed", &[]));
+        let placed = dest.apply(&Transaction::new("Place", ops)).unwrap().document;
+        let doc = Document::parse(&placed.to_json()).unwrap();
+        let index = doc.index();
+        let vars = doc.variables();
+        let swatches = index.children("placed");
+        assert_eq!(swatches.len(), 3);
+        for (root, (authored, expected)) in swatches.iter().zip([("var(--brand)", "red"), ("var(--accent)", "orange"), ("var(--accent)", "orange")]) {
+            let el = doc.element(root).unwrap();
+            let name = el.styles["color"].strip_prefix("var(--").and_then(|v| v.strip_suffix(')')).unwrap();
+            assert_eq!(vars[name], expected);
+            assert_eq!(el.attributes["title"], authored);
+            assert_eq!(el.attributes["data-brand"], (expected == "red").to_string());
+            assert!(matches!(&doc.nodes[&index.children(root)[0]], Node::Text(t) if t.text == authored));
+        }
+        let edited = doc.apply(&Transaction::new("Change tone", vec![Operation::InstanceSetProps {
+            instance_id: "use-placed".into(), props: [("tone".into(), Some(PropValue::Text("purple".into())))].into(),
+        }])).unwrap().document;
+        let swatch = edited.element(&edited.index().children("placed")[2]).unwrap();
+        assert_eq!(swatch.styles["color"], "purple");
+        assert_eq!(swatch.attributes["title"], "purple");
+    }
+
+    #[test]
+    fn packed_props_keep_the_theme_colours_they_name() {
+        let theme = "<style>:root { --brand: #e11d48; --quiet: #334155; }</style><p>Source</p>";
+        let (source, _) = jsx_component(&page(theme), "Badge",
+            "function Badge({ color = 'var(--brand)', label = 'var(--brand)' }) { return <span style={{ color }}>{label}</span>; }", None);
+        let (source, card) = jsx_component(&source, "Card",
+            "function Card({ tone = 'var(--quiet)' }) { return <main><Badge /><Badge color='var(--quiet)' /><Badge color={tone} /></main>; }", None);
+        let snapshot = Snapshot::capture(&source, &card).unwrap();
+        let destination = page("<style>:root { --brand: #00ff00; --quiet: #ffff00; }</style><p>Destination</p>");
+        let (id, mut ops) = snapshot.plan(&destination).unwrap();
+        ops.push(insert(id, "placed", &[]));
+        let view = destination.apply(&Transaction::new("Place", ops)).unwrap().document;
+        let variables = view.variables();
+        assert_eq!((variables["brand"].as_str(), variables["quiet"].as_str()), ("#00ff00", "#ffff00"));
+        let colours: Vec<_> = view.index().children("placed").iter().map(|id| {
+            let value = &view.element(id).unwrap().styles["color"];
+            variables[value.strip_prefix("var(--").and_then(|v| v.strip_suffix(')')).unwrap()].clone()
+        }).collect();
+        assert_eq!(colours, ["#e11d48", "#334155", "#334155"]);
+        assert!(view.node_html("placed").contains(">var(--brand)<"), "text is not a colour");
+    }
+
+}

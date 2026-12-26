@@ -12,6 +12,7 @@ pub mod clipboard;
 pub mod code;
 pub mod effect_ui;
 mod component_edits;
+pub mod component_pack;
 pub mod components;
 pub mod controls;
 pub mod relink;
