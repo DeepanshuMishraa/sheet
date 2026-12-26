@@ -1573,6 +1573,7 @@
   "Search components": "搜索组件",
   "Delete \u201c{{0}}\u201d from this computer? Placed components won\u2019t change.": "从此电脑删除“{{0}}”？已放置的组件不会改变。",
   "Libraries changed in another window. Reopen Sheet and try again.": "组件库已在其他窗口中更改。请重新打开 Sheet 并重试。",
+  "Libraries changed in another window. Select the component again.": "组件库已在其他窗口中更改。请重新选择组件。",
   "{{0}} selected": "已选 {{0}} 项",
   "Select all": "全选",
   "Show selected": "仅显示已选项",

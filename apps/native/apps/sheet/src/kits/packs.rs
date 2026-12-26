@@ -63,19 +63,23 @@ impl Packs {
     pub(super) fn load(database: Option<&Path>) -> Self {
         let Some(database) = database else { return Self::default() };
         let path = database.with_added_extension("packs.json");
-        let mut packs = Self { path: Some(path.clone()), ..Self::default() };
-        match std::fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str::<Vec<Pack>>(&text) {
-                Ok(saved) => {
-                    packs.saved = saved.into_iter().map(Rc::new).collect();
-                    packs.stamp = Some(digest(&text));
-                }
-                Err(e) => packs.load_error = Some(e.to_string()),
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => packs.load_error = Some(e.to_string()),
-        }
+        let mut packs = Self { path: Some(path), ..Self::default() };
+        if let Err(error) = packs.refresh() { packs.load_error = Some(error); }
         packs
+    }
+
+    /// Read one complete version of the atomically replaced file. Reuse the row
+    /// handles only while they still identify that version.
+    fn refresh(&mut self) -> Result<(), String> {
+        let Some(path) = &self.path else { return Ok(()) };
+        let text = read_file(path).map_err(|e| e.to_string())?;
+        let stamp = text.as_deref().map(digest);
+        if stamp == self.stamp { return Ok(()) }
+        let saved: Vec<Pack> = serde_json::from_str(text.as_deref().unwrap_or("[]")).map_err(|e| e.to_string())?;
+        self.open = self.open.and_then(|i| self.saved.get(i)).and_then(|old| saved.iter().position(|p| p.name == old.name));
+        self.saved = saved.into_iter().map(Rc::new).collect();
+        self.stamp = stamp;
+        Ok(())
     }
 
     pub(super) fn showing(&self) -> bool { self.draft.is_some() }
@@ -107,6 +111,14 @@ impl Packs {
     }
 }
 
+fn read_file(path: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Replaces the library file if it still is the one `stamp` names (none for no file), and
 /// returns the new stamp. Every window saves through here: the lock covers the check and the
 /// write, so of two windows saving at once the second is told instead of undoing the first.
@@ -114,11 +126,7 @@ fn replace(path: &Path, stamp: Option<&str>, text: &str) -> Result<String, Strin
     let failed = |e: std::io::Error| tr!("Could not save component libraries: {{0}}", e);
     let lock = std::fs::File::options().create(true).truncate(false).write(true).open(path.with_extension("lock")).map_err(failed)?;
     lock.lock().map_err(failed)?;
-    let current = match std::fs::read_to_string(path) {
-        Ok(text) => Some(digest(&text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(tr!("Could not load component libraries: {{0}}", e)),
-    };
+    let current = read_file(path).map_err(|e| tr!("Could not load component libraries: {{0}}", e))?.as_deref().map(digest);
     if current.as_deref() != stamp { return Err(tr!("Libraries changed in another window. Reopen Sheet and try again.").into()) }
     sheet_setup::write_atomic(path, text).map_err(failed)?;
     Ok(digest(text))
@@ -333,8 +341,8 @@ pub(super) fn sections(t: &Theme, packs: &Packs, query: &str, mut separated: boo
                 let item = crate::editor_view::component_entry(t, &entry.name).key(key.clone())
                     .label(tr!("Insert {{0}} instance", entry.name))
                     .child(icon("plus", 14., t.component))
-                    .on_press(move |s: &mut App| place(s, &click.entries[j], None));
-                rows = rows.child(super::with_drop(item, entry.name.clone(), move |s, at| place(s, &drag.entries[j], at)).mb(1.));
+                    .on_press(move |s: &mut App| place(s, &click, j, None));
+                rows = rows.child(super::with_drop(item, entry.name.clone(), move |s, at| place(s, &drag, j, at)).mb(1.));
             }
         }
         if open && pack.entries.is_empty() && all {
@@ -365,8 +373,22 @@ pub(super) fn sections(t: &Theme, packs: &Packs, query: &str, mut separated: boo
     found.then_some(list)
 }
 
-fn place(s: &mut App, entry: &Entry, at: Option<[f32; 2]>) {
-    s.with_editor(|ed, db| match entry.snapshot.plan(&ed.doc) {
+fn place(s: &mut App, pack: &Rc<Pack>, index: usize, at: Option<[f32; 2]>) {
+    let packs = &mut s.kits.packs;
+    if packs.showing() { return }
+    // A drag can outlive the row that started it. Never use its old index in a new list.
+    let error = match packs.refresh() {
+        Err(e) => Some(tr!("Could not load component libraries: {{0}}", e)),
+        Ok(()) if !packs.saved.iter().any(|p| Rc::ptr_eq(p, pack)) => {
+            Some(tr!("Libraries changed in another window. Select the component again.").to_owned())
+        }
+        Ok(()) => None,
+    };
+    if let Some(error) = error {
+        if let Some(ed) = s.editor_mut() { ed.status = Some(error); }
+        return;
+    }
+    s.with_editor(|ed, db| match pack.entries[index].snapshot.plan(&ed.doc) {
         Ok((id, ops)) => ed.place_component(db, &id, at, ops),
         Err(error) => ed.status = Some(error),
     });
@@ -375,6 +397,39 @@ fn place(s: &mut App, entry: &Entry, at: Option<[f32; 2]>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_clicks_and_drops_refresh_the_library_without_placing_an_old_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("sheet.db");
+        let path = database.with_added_extension("packs.json");
+        let library = |symbol: &str| {
+            let doc = sheet_model::Document::empty("source", "Source", 0.);
+            let plan = doc.import_component(&sheet_model::jsx::Import {
+                symbol: symbol.into(), code: format!("function {symbol}() {{ return <div/>; }}"), ..Default::default()
+            }).unwrap();
+            let doc = doc.apply(&sheet_model::Transaction::new("Import", plan.operations)).unwrap().document;
+            let snapshot = Snapshot::capture(&doc, &plan.component_id).unwrap();
+            serde_json::to_string(&[Pack { name: "Kit".into(), entries: vec![Entry { name: symbol.into(), snapshot }] }]).unwrap()
+        };
+        let stamp = replace(&path, None, &library("Old")).unwrap();
+        let mut app = App::init_at(database, true);
+        app.create();
+        let old = app.kits.packs.saved[0].clone();
+        let stamp = replace(&path, Some(&stamp), &library("New")).unwrap();
+        place(&mut app, &old, 0, None);
+        let current = app.kits.packs.saved[0].clone();
+        assert_eq!(current.entries[0].name, "New");
+        place(&mut app, &old, 0, Some([100., 100.]));
+        assert!(app.editor().unwrap().doc.components.is_empty());
+        place(&mut app, &current, 0, None);
+        let before = app.editor().unwrap().doc.clone();
+        assert_eq!(before.components.values().next().unwrap().name, "New");
+        replace(&path, Some(&stamp), "[]").unwrap();
+        place(&mut app, &current, 0, Some([100., 100.]));
+        assert!(app.kits.packs.saved.is_empty());
+        assert_eq!(app.editor().unwrap().doc, before);
+    }
 
     #[test]
     fn of_windows_saving_at_once_one_wins_and_the_rest_are_told() {

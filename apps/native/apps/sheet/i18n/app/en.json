@@ -1573,6 +1573,7 @@
   "Search components": "Search components",
   "Delete \u201c{{0}}\u201d from this computer? Placed components won\u2019t change.": "Delete “{{0}}” from this computer? Placed components won’t change.",
   "Libraries changed in another window. Reopen Sheet and try again.": "Libraries changed in another window. Reopen Sheet and try again.",
+  "Libraries changed in another window. Select the component again.": "Libraries changed in another window. Select the component again.",
   "{{0}} selected": "{{0}} selected",
   "Select all": "Select all",
   "Show selected": "Show selected",

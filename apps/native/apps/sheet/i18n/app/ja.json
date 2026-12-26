@@ -1573,6 +1573,7 @@
   "Search components": "コンポーネントを検索",
   "Delete \u201c{{0}}\u201d from this computer? Placed components won\u2019t change.": "このコンピュータから「{{0}}」を削除しますか？配置済みのコンポーネントは変わりません。",
   "Libraries changed in another window. Reopen Sheet and try again.": "別のウィンドウでライブラリが変更されました。Sheetを開き直してもう一度お試しください。",
+  "Libraries changed in another window. Select the component again.": "別のウィンドウでライブラリが変更されました。コンポーネントをもう一度選択してください。",
   "{{0}} selected": "{{0}} 件選択中",
   "Select all": "すべて選択",
   "Show selected": "選択中のみ表示",
