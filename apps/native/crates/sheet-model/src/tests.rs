@@ -5769,21 +5769,42 @@ mod merges {
             },
         ]);
         assert_eq!(linked_after, linked_authored, "both edit orders produce the same snapshot");
-        let deleted = edit(&throw_away(&inked, "q2"), vec![color("q-t", "blue")]);
+        // `q` turns blue whichever side recolored it, so it is the same choice on either.
+        let deleted = throw_away(&inked, "q2");
+        let blue = |doc: &Document| edit(doc, vec![color("q-t", "blue")]);
         let color_pick = "instance:lone:overrides.lonely.properties.color";
-        for (main, branch, mine) in [(&linked_after, &deleted, Side::Main), (&deleted, &linked_after, Side::Branch)] {
+        for (linked, deleted) in [(&linked_authored, &blue(&deleted)), (&blue(&linked_authored), &deleted)] {
+            for (main, branch, mine) in [(linked, deleted, Side::Main), (deleted, linked, Side::Branch)] {
+                let review = every_mix(&inked, main, branch, |merged, picks| {
+                    let doc = &merged.document;
+                    assert_instances_mirror(doc);
+                    let kept_link = picks["component:q2:$"] == mine;
+                    let kept_red = kept_link || picks[color_pick] == mine;
+                    assert_eq!(of(doc, "lone").as_str(), if kept_link { "q2" } else { "q" }, "{picks:?}");
+                    assert_eq!(has(doc, "lonely", "color").as_deref(), Some(if kept_red { "red" } else { "blue" }), "{picks:?}");
+                });
+                assert_eq!(
+                    listed(&review).into_iter().collect::<BTreeSet<_>>(),
+                    BTreeSet::from(["component:q2:$", "node:q2-t:$", color_pick]),
+                );
+            }
+        }
+        // Where the deleting side set a color on `lone` too, the two overrides are the one choice.
+        let gold = edit(&deleted, vec![Operation::InstanceSetOverride {
+            instance_id: "lone".into(),
+            id: "lonely".into(),
+            value: Override::Attributes { attributes: Default::default(), properties: [("color".to_owned(), Some("gold".to_owned()))].into() },
+        }]);
+        let linked = blue(&linked_authored);
+        for (main, branch, mine) in [(&linked, &gold, Side::Main), (&gold, &linked, Side::Branch)] {
             let review = every_mix(&inked, main, branch, |merged, picks| {
                 let doc = &merged.document;
                 assert_instances_mirror(doc);
-                let kept_link = picks["component:q2:$"] == mine;
-                let kept_red = kept_link || picks[color_pick] == mine;
-                assert_eq!(of(doc, "lone").as_str(), if kept_link { "q2" } else { "q" }, "{picks:?}");
-                assert_eq!(has(doc, "lonely", "color").as_deref(), Some(if kept_red { "red" } else { "blue" }), "{picks:?}");
+                assert_eq!(has(doc, "lonely", "color").as_deref(), Some(if picks[color_pick] == mine { "red" } else { "gold" }), "{picks:?}");
             });
-            assert_eq!(
-                listed(&review).into_iter().collect::<BTreeSet<_>>(),
-                BTreeSet::from(["component:q2:$", "node:q2-t:$", color_pick]),
-            );
+            let mut ids = listed(&review);
+            ids.sort_unstable();
+            assert_eq!(ids, ["component:q2:$", color_pick, "node:q2-t:$"]);
         }
         // Each side threw away the component that the other one has the instance of.
         let linked = throw_away(&relink(&base, "q2"), "q");

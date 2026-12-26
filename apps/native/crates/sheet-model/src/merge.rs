@@ -481,11 +481,12 @@ fn link_alike<'a>(base: &mut Cow<'a, Document>, main: &mut Cow<'a, Document>, br
             }
         }.clone();
         let (from, bindings) = (base.clone(), base.relinked_bindings(&like));
-        let other_for = [None, Some(branch.clone()), Some(main.clone())];
-        for ((doc, side), other) in [&mut *base, &mut *main, &mut *branch].into_iter().zip([None, Some(Side::Main), Some(Side::Branch)]).zip(&other_for) {
+        let sides = [main.clone(), branch.clone()];
+        for (doc, on) in [(&mut *base, None), (&mut *main, Some(Side::Main)), (&mut *branch, Some(Side::Branch))] {
             if doc.instances.get(&id).is_some_and(|inst| inst.component_id != like.component_id) {
                 doc.to_mut().relink_like(&id, &like.component_id, &bindings, &from, |live, key, value| {
-                    let (Some(side), Some(other)) = (side, other.as_ref()) else { return false };
+                    let Some(side) = on else { return false };
+                    let other = if side == Side::Main { &sides[1] } else { &sides[0] };
                     let other_overrides = other.instances.get(&id).and_then(|inst| inst.overrides.get(live)).is_some_and(|look| match look {
                         crate::Override::Attributes { properties, .. } | crate::Override::CustomProperties { properties } => properties.contains_key(key),
                         _ => false,
@@ -493,11 +494,12 @@ fn link_alike<'a>(base: &mut Cow<'a, Document>, main: &mut Cow<'a, Document>, br
                     if other_overrides {
                         return true;
                     }
-                    let other_changed = bindings.get(live).and_then(|model| match other.nodes.get(model)? {
-                        crate::Node::Element(el) => Some(el.styles.get(key).map(String::as_str) != value),
-                        _ => None,
-                    }).unwrap_or(false);
-                    if !other_changed {
+                    // Without the override the instance looks like its old template does after the merge,
+                    // and either side can have changed that.
+                    let template_changed = bindings.get(live).is_some_and(|model| sides.iter().any(|doc| {
+                        matches!(doc.nodes.get(model), Some(crate::Node::Element(el)) if el.styles.get(key).map(String::as_str) != value)
+                    }));
+                    if !template_changed {
                         return false;
                     }
                     let path = format!("overrides.{live}.properties.{key}");
