@@ -1648,7 +1648,14 @@ fn mcp_catalog_is_flat_compact_and_covers_each_operation() {
     let props = |name| &listed_tool(name)["inputSchema"]["properties"];
     assert_eq!(props("edit")["color"]["type"], "string");
     assert!(props("edit")["color"].get("pattern").is_none(), "icon colors are not limited to text-range colors");
-    assert_eq!(props("insert")["width"]["type"], "number", "captures use integer widths, shaders can use fractions");
+    let insert = &listed_tool("insert")["inputSchema"];
+    assert_eq!(insert["if"]["properties"]["op"]["const"], "captureWebsite");
+    let viewport = &insert["then"]["properties"];
+    assert_eq!(viewport["width"], json!({"type":"integer","minimum":320,"maximum":3840}));
+    assert_eq!(viewport["height"], json!({"type":"integer","minimum":200,"maximum":3000}));
+    for key in ["width", "height"] {
+        assert_eq!(props("insert")[key]["type"], "number", "shaders can use fractions");
+    }
     assert_eq!(props("catalog")["families"]["items"]["type"], "string");
 
     let libraries = json!(["hugeicons","lucide","phosphor"]);
@@ -1718,6 +1725,9 @@ fn hybrid_http_rejects_misrouted_and_ignored_fields_before_mutation() {
         ("design", json!({"op":"createPage","designId":d,"statusBar":{}}), "does not accept `statusBar`"),
         ("catalog", json!({"op":"listIconLibraries","variant":"fill"}), "does not accept `variant`"),
         ("insert", json!({"op":"insertUiKit","designId":d,"component":"button","registry":"@magicui"}), "does not accept `registry`"),
+        ("insert", json!({"op":"captureWebsite","designId":d,"url":"file:///never-opened","width":4096}), "320"),
+        ("insert", json!({"op":"captureWebsite","designId":d,"url":"file:///never-opened","height":4096}), "3000"),
+        ("insert", json!({"op":"captureWebsite","designId":d,"url":"file:///never-opened","width":640.5}), "integer"),
         ("shareDesign", json!({"designId":d}), "`design` with `op: \"shareDesign\"`"),
         ("createDesign", json!({"name":"Legacy creation"}), "`design` with `op: \"createDesign\"`"),
         ("renameDesign", json!({"designId":d,"name":"Legacy rename"}), "`design` with `op: \"renameDesign\"`"),

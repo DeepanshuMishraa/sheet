@@ -197,7 +197,11 @@
     ]
   },
   {"name":"insert","description":"Insert assets or a website.",
-    "inputSchema":{"type":"object","required":["op"],"additionalProperties":false,"properties":{
+    "inputSchema":{"type":"object","required":["op"],"additionalProperties":false,
+    "if":{"properties":{"op":{"const":"captureWebsite"}}},
+    "then":{"properties":{"width":{"type":"integer","minimum":320,"maximum":3840},"height":{"type":"integer","minimum":200,"maximum":3000}}},
+    "else":{"if":{"properties":{"op":{"const":"insertShader"}}},"then":{"properties":{"width":{"exclusiveMinimum":0,"maximum":8192}}}},
+    "properties":{
       "op":{"type":"string"},
       "designId":{"type":"string"},
       "library":{"type":"string","enum":["hugeicons","lucide","phosphor"]},

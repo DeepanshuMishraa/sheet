@@ -144,7 +144,17 @@ impl Session {
     }
 }
 
+fn viewport_dimension(args: &Value, key: &str, default: u64, min: u64, max: u64) -> Result<u64, ToolError> {
+    let Some(value) = args.get(key) else { return Ok(default) };
+    match value.as_f64() {
+        Some(n) if n.fract() == 0. && (min as f64..=max as f64).contains(&n) => Ok(n as u64),
+        _ => Err(format!("Pass `{key}` as an integer from {min} to {max} pixels or omit it.").into()),
+    }
+}
+
 pub(super) fn capture(args: &Value) -> Result<Snapshot, ToolError> {
+    let width = viewport_dimension(args, "width", 1440, 320, 3840)?;
+    let height = viewport_dimension(args, "height", 900, 200, 3000)?;
     let url = url::Url::parse(str_arg(args, "url")?)?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
@@ -152,8 +162,6 @@ pub(super) fn capture(args: &Value) -> Result<Snapshot, ToolError> {
     {
         return Err("Use an HTTP or HTTPS URL without credentials.".into());
     }
-    let width = args["width"].as_u64().unwrap_or(1440).clamp(320, 3840);
-    let height = args["height"].as_u64().unwrap_or(900).clamp(200, 3000);
     let full = args["fullPage"].as_bool().unwrap_or(false);
     let executable = executable()?;
     let profile = profile(&executable, std::env::home_dir().as_deref())?;

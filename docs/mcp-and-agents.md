@@ -70,6 +70,8 @@ If any managed guide file was modified locally, Sheet shows the changed paths an
 
 The live `tools/list` exposes all 19 callable tools. For each group it lists the allowed `op` values in the schema and the operation signatures in the description. The [source `tools.json`](../apps/native/crates/sheet-server/src/tools.json) and the installed skill’s `references/mcp-tools.json` contain the same 19 native definitions, with an `operations` metadata array under each group.
 
+**Migrating from Code mode:** Sheet removed Code mode and its `search` and `execute` tools. Remove `--code` or `?mode=code` from your connection settings. Refreshing the tool list won't convert scripts previously sent to `execute`. Move their loops, branching, and result handling into your client, use `tools/list` instead of `search`, and call each operation through its published tool.
+
 **Migrating an existing client:** Refresh its tool list and replace direct calls to grouped operations with calls to their group. Use the [tool mapping and argument tables](../skills/sheet-design-guide/references/mcp-tools.md#tool-mapping) to route the operations listed below.
 
 | Category | Operations |
