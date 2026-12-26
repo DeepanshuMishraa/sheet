@@ -690,6 +690,27 @@ fn play_uses_rendered_behavior_not_layer_names_size_or_source_language() {
 }
 
 #[test]
+fn phone_play_matches_browser_dimensions_for_fractional_and_oversized_frames() {
+    use sheet_model::frames::IPHONE_18_PRO;
+    use sheet_model::interactions::PreviewDevice;
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| {
+        ed.add_preset_frame(db, IPHONE_18_PRO);
+        let id = ed.selected.clone().expect("phone");
+        for width in ["393.5px", "2400px"] {
+            ed.set_style(db, "width", Some(width.into()));
+            let browser = PreviewDevice::Phone.viewport(ed.doc.element(&id));
+            ed.start_prototype(id.clone(), 0.);
+            let [_, _, w, h] = ed.displayed_rect(&id).expect("playing frame");
+            assert_eq!((w, h), browser, "{width}");
+            ed.stop_prototype();
+            assert_eq!(ed.doc.element(&id).unwrap().styles["width"], width);
+        }
+    });
+}
+
+#[test]
 fn phone_inspector_edits_are_undoable_and_play_keeps_pixel_dimensions() {
     use sheet_model::frames::{PIXEL_11, status};
     let mut app = App::init_at(":memory:".into(), true);

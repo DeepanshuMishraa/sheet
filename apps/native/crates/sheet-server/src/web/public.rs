@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use std::io::{self, Write};
 
 use sheet_css::{paint::Image, style::Display};
+use sheet_model::frames::status;
 use sheet_model::guest::{Change, Update};
 use sheet_render::images::{asset_id, intrinsic_size, percent_decode};
 
@@ -35,6 +36,21 @@ fn projection(db: &Db, id: &str, doc: &Document) -> Document {
         .filter(|asset| !owned(db, id, asset)).map(|asset| asset.into_owned()).collect();
     for asset in private {
         sheet_model::assets::replace(&mut public, &asset, "");
+    }
+    // A layer with display:contents still carries its children, but has no bar of its own.
+    // Only resolve the cascade for a stream update when it includes phone overrides.
+    let mut unpainted: HashSet<_> = public.nodes.iter().filter_map(|(id, node)| {
+        node.as_element()?.attributes.keys().any(|key| status::attribute(key)).then(|| id.clone())
+    }).collect();
+    if !unpainted.is_empty() {
+        visible_boxes(db, id, &public, |node| {
+            if let Some(id) = node.node_id() { unpainted.remove(id); }
+        });
+        for id in unpainted {
+            if let Some(sheet_model::Node::Element(node)) = public.nodes.get_mut(&id) {
+                node.attributes.retain(|key, _| !status::attribute(key));
+            }
+        }
     }
     public
 }
@@ -148,18 +164,11 @@ impl Read for Delivery {
     }
 }
 
-fn sources(db: &Db, id: &str, doc: &Document) -> HashSet<String> {
+fn visible_boxes(db: &Db, id: &str, doc: &Document, mut visit: impl FnMut(&sheet_css::Styled)) {
     let natural = |src: &str| {
         let id = asset_id(src).filter(|asset| owned(db, id, asset))?;
         let (_, bytes) = db.asset_bytes(id).ok()??;
         intrinsic_size(&bytes).ok()
-    };
-    let mut pictures = HashSet::new();
-    let mut add = |src: &str| {
-        let src = src.trim();
-        if asset_id(src).is_some_and(|asset| owned(db, id, asset)) || src.starts_with("https://") || src.starts_with("http://") {
-            pictures.insert(src.to_owned());
-        }
     };
     for page in doc.pages() {
         let roots = doc.visible_roots(&page.id);
@@ -175,21 +184,33 @@ fn sources(db: &Db, id: &str, doc: &Document) -> HashSet<String> {
             if style.display == Display::None { continue; }
             if style.display != Display::Contents && (!style.visible || style.opacity <= 0.001) { continue; }
             pending.extend(node.children.iter().copied());
-            if style.display == Display::Contents { continue; }
-            let attr = |key: &str| node.attributes.get(key);
-            let direct = match node.tag() {
-                Some("img") => attr("src"),
-                Some("image") => attr("href").or_else(|| attr("xlink:href")),
-                Some("video") => attr("poster"),
-                _ => None,
-            };
-            if let Some(src) = direct { add(src); }
-            if let Some((_, params)) = sheet_shaders::read(&node.attributes) && let Some(src) = params.image() { add(src); }
-            let masks = style.effects.as_deref().map_or(&[][..], |fx| &fx.mask_images);
-            for layer in style.background_images().iter().chain(masks) {
-                if let Image::Url(src) = layer { add(src); }
-            }
+            if style.display != Display::Contents { visit(node); }
         }
     }
+}
+
+fn sources(db: &Db, id: &str, doc: &Document) -> HashSet<String> {
+    let mut pictures = HashSet::new();
+    let mut add = |src: &str| {
+        let src = src.trim();
+        if asset_id(src).is_some_and(|asset| owned(db, id, asset)) || src.starts_with("https://") || src.starts_with("http://") {
+            pictures.insert(src.to_owned());
+        }
+    };
+    visible_boxes(db, id, doc, |node| {
+        let attr = |key: &str| node.attributes.get(key);
+        let direct = match node.tag() {
+            Some("img") => attr("src"),
+            Some("image") => attr("href").or_else(|| attr("xlink:href")),
+            Some("video") => attr("poster"),
+            _ => None,
+        };
+        if let Some(src) = direct { add(src); }
+        if let Some((_, params)) = sheet_shaders::read(&node.attributes) && let Some(src) = params.image() { add(src); }
+        let masks = node.style.effects.as_deref().map_or(&[][..], |fx| &fx.mask_images);
+        for layer in node.style.background_images().iter().chain(masks) {
+            if let Image::Url(src) = layer { add(src); }
+        }
+    });
     pictures
 }

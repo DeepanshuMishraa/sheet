@@ -282,7 +282,7 @@ fn configure_frames(doc: &mut Document, device: PreviewDevice, still_root: &str)
         .collect();
     for (id, (w, h)) in frames {
         if let Some(Node::Element(root)) = doc.nodes.get_mut(&id) {
-            device.apply(root);
+            device.apply_viewport(root, (w, h));
             root.attributes.insert(SIZE_ATTR.into(), format!("{w},{h}"));
         }
     }
@@ -347,7 +347,7 @@ fn capture_preview(
     doc.nodes.retain(|id, _| nodes.contains(id));
     doc.roots = vec![root.to_owned()];
     if let Some(Node::Element(element)) = doc.nodes.get_mut(root) {
-        device.apply(element);
+        device.apply_viewport(element, size);
         element.attributes.remove("hidden");
     }
     let kind = match material {
@@ -618,21 +618,31 @@ mod tests {
     fn phone_play_preserves_the_preset_aspect_for_scrolling_frames() {
         use sheet_model::frames::{FrameSpec, IPHONE_18_PRO, PIXEL_11, frame_node_with_device};
         use sheet_model::{Operation, Transaction};
-        for (preset, width, height) in [(IPHONE_18_PRO, 402., 874.), (PIXEL_11, 412., 924.), (PIXEL_11, 206., 462.)] {
+        for (device, authored, width, height) in [
+            (IPHONE_18_PRO.device(), 402., 402., 874.),
+            (PIXEL_11.device(), 412., 412., 924.),
+            (PIXEL_11.device(), 206., 206., 462.),
+            (IPHONE_18_PRO.device(), 393.5, 394., 857.),
+            (IPHONE_18_PRO.device(), 2400., 1884., 4096.),
+            (None, 390., 390., 848.),
+            (None, 1440., 402., 874.),
+        ] {
             let frame = frame_node_with_device(FrameSpec {
-                name: "Scroll", parent: None, order: 1., width, height: 1600., left: 0., top: 0.,
-            }, preset.device());
+                name: "Scroll", parent: None, order: 1., width: authored, height: 1600., left: 0., top: 0.,
+            }, device);
             let id = frame.id().to_owned();
             let doc = Document::empty("d", "Mobile", 0.).apply(&Transaction::new("Insert", vec![Operation::NodeInsert { node: frame }])).unwrap().document;
             let mut scoped = scope(&doc, &doc.index(), &id, "/api/asset/").expect("preview");
-            assert_eq!(viewport(&scoped, &id, PreviewDevice::Frame), (width as f32, 1600.));
-            assert_eq!(viewport(&scoped, &id, PreviewDevice::Phone), (width as f32, height));
+            assert_eq!(viewport(&scoped, &id, PreviewDevice::Frame), (authored.round() as f32, 1600.));
+            assert_eq!(viewport(&scoped, &id, PreviewDevice::Phone), (width, height));
             configure_frames(&mut scoped, PreviewDevice::Phone, "/still/");
             let screen = scoped.element(&id).unwrap();
             assert_eq!(screen.attributes[SIZE_ATTR], format!("{width},{height}"));
+            assert_eq!(screen.styles["width"], format!("{width}px !important"));
             assert_eq!(screen.styles["height"], format!("{height}px !important"));
+            assert_eq!(screen.styles["overflow-x"], "hidden !important");
             assert_eq!(screen.styles["overflow-y"], "scroll !important");
-            assert_eq!(viewport(&scoped, &id, PreviewDevice::Phone), (width as f32, height));
+            assert_eq!(viewport(&scoped, &id, PreviewDevice::Phone), (width, height));
         }
     }
 

@@ -9,7 +9,7 @@ use sheet_css::cascade::{DynamicState, LiveInputs};
 use sheet_css::style::Overflow;
 use sheet_model::frames::{DeviceFrame, IPHONE_18_PRO};
 use sheet_model::controls::{Change, Controls};
-use sheet_model::interactions::{Action, Transition, Trigger, web_url};
+use sheet_model::interactions::{Action, PreviewDevice, Transition, Trigger, web_url};
 use sheet_model::{Document, Node, NodeId, PageId};
 
 use crate::{App, editor::Editor, icons::solid, playback::Playback};
@@ -81,16 +81,12 @@ pub(crate) enum Device {
 impl Device {
     /// `None` for boxes too small to be a screen, such as a label beside the frames.
     fn of(width: f32, height: f32) -> Option<Self> {
-        if width < 240.0 || height < 300.0 {
-            return None;
+        match PreviewDevice::for_screen(width, height) {
+            PreviewDevice::Frame => None,
+            PreviewDevice::Phone => Some(Self::Phone),
+            PreviewDevice::Tablet => Some(Self::Tablet),
+            PreviewDevice::Desktop => Some(Self::Desktop),
         }
-        Some(if width <= 600.0 {
-            Self::Phone
-        } else if width <= 1100.0 {
-            Self::Tablet
-        } else {
-            Self::Desktop
-        })
     }
 
     pub(crate) fn label(self) -> &'static str {
@@ -110,9 +106,9 @@ impl Device {
     }
 }
 
-fn phone_height(doc: &Document, frame: &str, width: f32) -> f32 {
+fn phone_size(doc: &Document, frame: &str, width: f32) -> (f32, f32) {
     let phone = doc.nodes.get(frame).and_then(DeviceFrame::of).map_or(IPHONE_18_PRO, |d| d.preset);
-    phone.screen_height(width)
+    phone.screen_size(width)
 }
 
 pub(crate) fn frame_for(doc: &Document, id: &str) -> Option<NodeId> {
@@ -230,34 +226,23 @@ impl Prototype {
             .collect();
     }
 
-    /// The authored width of the playing frame when it is a phone screen, which Play shows
-    /// in the phone mockup.
-    fn phone_width(&self, ed: &Editor) -> Option<f32> {
+    fn phone_viewport(&self, ed: &Editor) -> Option<(f32, f32)> {
         let [_, _, w, _] = ed.layout.boxes[*ed.layout.by_node.get(&self.current)?].rect;
-        (ed.screen_device(&self.current) == Some(Device::Phone)).then_some(w)
+        (ed.screen_device(&self.current) == Some(Device::Phone)).then(|| phone_size(&ed.doc, &self.current, w))
     }
 
     fn runtime_doc(&self, ed: &Editor) -> Document {
         let doc: &Document = &ed.doc;
         let mut live = doc.clone();
         // A phone screen plays inside the phone mockup, at the phone's shape, scrolling.
-        if let Some(width) = self.phone_width(ed)
+        if let Some(size) = self.phone_viewport(ed)
             && let Some(device) = IPHONE_18_PRO.device()
             && let Some(Node::Element(root)) = live.nodes.get_mut(&self.current)
         {
-            let height = phone_height(doc, &self.current, width);
             root.attributes
                 .entry(sheet_model::frames::DEVICE_ATTRIBUTE.into())
                 .or_insert_with(|| device.id.into());
-            for (key, value) in [
-                ("height", format!("{height}px")),
-                ("min-height", "0".into()),
-                ("max-height", "none".into()),
-                ("overflow-x", "hidden".into()),
-                ("overflow-y", "scroll".into()),
-            ] {
-                root.styles.insert(key.into(), format!("{value} !important"));
-            }
+            PreviewDevice::Phone.apply_viewport(root, size);
         }
         for (id, attrs) in &self.attrs {
             let Some(Node::Element(node)) = live.nodes.get_mut(id) else {
@@ -312,8 +297,8 @@ impl Prototype {
     }
 
     fn viewport(&self, ed: &Editor) -> (f32, f32) {
-        if let Some(width) = self.phone_width(ed) {
-            return (width, phone_height(&ed.doc, &self.current, width));
+        if let Some(size) = self.phone_viewport(ed) {
+            return size;
         }
         (|| {
             let layout = &ed.layout;
@@ -827,7 +812,7 @@ impl Editor {
         let (top, bottom, side) = (68.0, 28.0, 32.0);
         let bezel = if let Some(device) = self.doc.nodes.get(&play.current).and_then(DeviceFrame::of) {
             (device.outset * device.scale(w.into(), h.into())) as f32
-        } else if play.phone_width(self).is_some() {
+        } else if play.phone_viewport(self).is_some() {
             0.06 * w
         } else {
             0.0

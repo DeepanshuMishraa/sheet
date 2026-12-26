@@ -174,6 +174,35 @@ fn until(reader: &mut BufReader<TcpStream>, accept: impl Fn(&Update) -> bool) ->
 }
 
 #[test]
+fn phone_status_only_reaches_public_viewers_when_the_layer_draws_a_box() {
+    use sheet_model::{frames::status, ops::NodePatch};
+    let rig = Rig::new();
+    rig.insert("<style>.flat {display:contents}</style>
+        <div class='flat' data-sheet-device='pixel-11' data-sheet-status-time='7:23'>
+            <div style='height:120px'>Visible child</div>
+        </div>");
+    let (_, doc) = rig.db.live_document(&rig.id).expect("document");
+    let id = doc.ordered_roots()[0].clone();
+    assert_eq!(doc.element(&id).unwrap().attributes[status::TIME], "7:23");
+    rig.db.set_public(&rig.id, true).expect("publish");
+    let (_, mut stream) = request(&rig.web, "GET", &format!("/public/{}/live", rig.id), "", 0, "", b"");
+    let mut public = event(&mut stream).expect("initial").document.expect("document");
+    assert!(public.to_json().contains("Visible child"));
+    assert!(!public.to_json().contains("7:23"));
+    for (class, time, visible) in [("box", "8:24", true), ("flat", "9:25", false)] {
+        let (revision, _) = rig.db.live_document(&rig.id).expect("document");
+        let attributes = [("class".into(), Some(class.into())), (status::TIME.into(), Some(time.into()))].into();
+        let patch = NodePatch::Element { tag: None, attributes, styles: Default::default() };
+        let edit = Transaction::new("Change display", vec![Operation::NodePatch { id: id.clone(), patch }]);
+        rig.db.apply(&rig.id, revision, &edit, "user").expect("save");
+        let update = event(&mut stream).expect("live");
+        assert_eq!(serde_json::to_string(&update).unwrap().contains(time), visible);
+        update.change.expect("change").apply(&mut public);
+        assert_eq!(public.element(&id).unwrap().attributes.contains_key(status::TIME), visible);
+    }
+}
+
+#[test]
 fn public_streams_follow_only_visible_edits_and_close_when_access_ends() {
     let rig = Rig::new();
     let public = |action: &str| format!("/public/{}/{action}", rig.id);

@@ -3141,6 +3141,25 @@ fn phone_status_is_shared_only_while_the_layer_has_a_known_device() {
 }
 
 #[test]
+fn phone_viewports_fit_the_play_limit_and_stay_stable_on_repeated_resizes() {
+    use crate::frames::{FRAME_PRESET_GROUPS, FrameSpec, frame_node_with_device};
+    use crate::interactions::PreviewDevice;
+    let phones = FRAME_PRESET_GROUPS.iter().find(|group| group.id == "phone").unwrap();
+    for preset in phones.presets {
+        let Node::Element(mut frame) = frame_node_with_device(FrameSpec {
+            name: "Oversized", parent: None, order: 1., width: 8000., height: 9000., left: 0., top: 0.,
+        }, preset.device()) else { panic!("expected an element") };
+        let (w, h) = PreviewDevice::Phone.viewport(Some(&frame));
+        assert_eq!(w.max(h), 4096.);
+        let scale = 4096. / preset.width.max(preset.height);
+        assert!((f64::from(w) - preset.width * scale).abs() <= 0.5, "{}", preset.name);
+        assert!((f64::from(h) - preset.height * scale).abs() <= 0.5, "{}", preset.name);
+        PreviewDevice::Phone.apply(&mut frame);
+        assert_eq!(PreviewDevice::Phone.viewport(Some(&frame)), (w, h), "{}", preset.name);
+    }
+}
+
+#[test]
 fn phone_presets_have_stable_hardware_and_editable_chrome_only_on_the_frame() {
     use crate::frames::{DeviceFrame, FRAME_PRESET_GROUPS, FrameSpec, IPHONE_18_PRO, PIXEL_11, frame_node_with_device, status};
     for group in FRAME_PRESET_GROUPS {

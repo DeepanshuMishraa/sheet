@@ -3,7 +3,7 @@
 use rune::{Color, El, Icon, TextStyle, el, icon, text};
 use sheet_model::frames::{DeviceFrame, Hardware, status::Bar};
 
-use crate::{Paint, color, paint};
+use crate::{Paint, paint};
 
 fn ink(hex: &str) -> Color {
     rune::color::hex(hex).unwrap_or(Color::BLACK)
@@ -70,6 +70,8 @@ impl Paint<'_> {
     // Sample the painted header under each group, including nested full-bleed backgrounds.
     // For photographic backgrounds the inspector also offers explicit light and dark ink.
     fn backdrop(&self, i: usize, x: f32, y: f32, mut bg: Color) -> Color {
+        // The subtree bounds include children that extend outside an overflow-visible box.
+        if self.clipped_outside(i, [x, y, x, y]) { return bg; }
         let b = &self.layout.boxes[i];
         let children = |mut bg| {
             for &c in paint::in_paint_order(self.layout, self.styled, &b.children).iter() {
@@ -81,14 +83,13 @@ impl Paint<'_> {
         if b.anonymous { return children(bg); }
         let [left, top, w, h] = b.rect;
         let s = &self.styled.nodes[b.styled].style;
-        if !s.visible || s.opacity <= 0. || x < left || x >= left + w || y < top || y >= top + h {
+        if !s.visible || s.opacity <= 0.001 { return bg; }
+        let under = bg;
+        if x >= left && x < left + w && y >= top && y < top + h {
+            bg = paint::effect::background_at(s, b, (x - left, y - top), bg);
+        } else if s.overflow_x != sheet_css::style::Overflow::Visible || s.overflow_y != sheet_css::style::Overflow::Visible {
             return bg;
         }
-        let under = bg;
-        if let Some(fill) = s.box_color() {
-            bg = bg.mix(color(fill), fill.a);
-        }
-        bg = paint::effect::gradients_at(s, b, (x - left, y - top), bg);
         under.mix(children(bg), s.opacity)
     }
 }

@@ -76,9 +76,13 @@ impl FramePreset {
         PHONES.iter().find(|d| d.preset == self).copied()
     }
 
-    /// Play keeps the hardware's aspect ratio even when the design scrolls past one screen.
-    pub fn screen_height(self, width: f32) -> f32 {
-        (f64::from(width) * self.height / self.width).round() as f32
+    /// Match native layout's pixel rounding and fit both axes inside the Play shell's limit.
+    pub fn screen_size(self, width: f32) -> (f32, f32) {
+        let width = f64::from(width).round().max(1.);
+        let limit = 4096. / self.width.max(self.height);
+        // A capped width can round down. Reading that width back must keep the same height.
+        let scale = if width >= (self.width * limit).round() { limit } else { width / self.width };
+        ((self.width * scale).round() as f32, (self.height * scale).round().max(1.) as f32)
     }
 }
 
