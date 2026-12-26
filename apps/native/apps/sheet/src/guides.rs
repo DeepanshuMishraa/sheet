@@ -78,7 +78,7 @@ impl Editor {
                 self.status = Some(tr!("Each page can have up to {{0}} guides. Drag a guide back to its ruler to remove it.", LIMIT));
                 return;
             }
-            let preview = CanvasGuide { vertical, at: self.to_page(pointer)[axis(vertical)].round() };
+            let preview = CanvasGuide { vertical, at: self.to_page(pointer)[axis(vertical)].round() + 0.0 };
             self.gesture = Gesture::Guide { index: None, preview, pointer };
         } else {
             self.guide_drag(db, d, pointer);
@@ -102,7 +102,7 @@ impl Editor {
     pub(crate) fn guide_drag(&mut self, db: &Db, d: &Drag, pointer: [f32; 2]) {
         let Gesture::Guide { index, mut preview, .. } = self.gesture else { return };
         let i = axis(preview.vertical);
-        preview.at = self.to_page(pointer)[i].round();
+        preview.at = self.to_page(pointer)[i].round() + 0.0;
         if d.phase == Phase::Move {
             self.gesture = Gesture::Guide { index, preview, pointer };
             return;

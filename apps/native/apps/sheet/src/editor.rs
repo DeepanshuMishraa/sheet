@@ -2989,7 +2989,7 @@ impl Editor {
     fn commit_step(&mut self, db: &Db, tx: &Transaction, change: Option<crate::guides::PageChange>) -> Option<Step> {
         let Some(change) = change else { return self.commit(db, tx).map(|tx| Step::Edit(tx, None)) };
         let (pages, reverse) = change.plan(self);
-        let inverse = self.commit_edit(db, tx, &[], false, &pages)?;
+        let inverse = self.commit_edit(db, tx, &[], true, &pages)?;
         for (page, guides) in pages { self.replace_guides(page, guides); }
         Some(Step::Edit(inverse, Some(reverse)))
     }
