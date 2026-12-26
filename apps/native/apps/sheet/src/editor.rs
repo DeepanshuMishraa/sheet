@@ -48,6 +48,8 @@ fn bound_instance<'a>(doc: &'a Document, id: &str) -> Option<&'a sheet_model::In
 #[derive(Clone, Debug, PartialEq)]
 pub enum Gesture {
     Idle,
+    /// The saved guides stay untouched during preview. Returning to the source ruler removes one.
+    Guide { index: Option<usize>, preview: sheet_db::guides::CanvasGuide, pointer: [f32; 2] },
     Panning { pan_at_press: [f32; 2] },
     /// Moving a free-positioned box; `left`/`top` are its authored values at the press, and
     /// `rest` the other selected boxes that go with it, with theirs.
@@ -372,6 +374,11 @@ pub struct Editor {
     pub rulers: bool,
     /// View > Pixel Grid: a one-pixel grid drawn once zoomed in far enough to see pixels.
     pub pixel_grid: bool,
+    /// View > Design grids. The grids themselves belong to their frames.
+    pub layout_grids: bool,
+    pub(crate) canvas_guides: HashMap<PageId, Vec<sheet_db::guides::CanvasGuide>>,
+    /// False when the last `design_guides` read failed, blocking writes so empty state cannot wipe saved guides.
+    pub(crate) canvas_guides_loaded: bool,
     pub(crate) frame_grids: crate::frame_grids::FrameGrids,
     /// The Components panel's height at the press while the rule above it is dragged; the
     /// height itself is a preference (`Prefs::components_h`), kept across launches.
@@ -892,6 +899,9 @@ impl Editor {
             prefer_layers: false,
             rulers: false,
             pixel_grid: true,
+            layout_grids: true,
+            canvas_guides: Default::default(),
+            canvas_guides_loaded: true,
             frame_grids: Default::default(),
             components_resize: None,
             css_open: false,
@@ -1881,7 +1891,7 @@ impl Editor {
     fn reset_page(&mut self, page: PageId) {
         self.agent_motion.clear();
         self.agent_motion.land();
-        if matches!(self.gesture, Gesture::Stage { .. }) { self.gesture = Gesture::Idle; }
+        if matches!(self.gesture, Gesture::Stage { .. } | Gesture::Guide { .. }) { self.gesture = Gesture::Idle; }
         if self.page != page {
             self.comment_ui.clear_draft();
             self.comment_draft = TextEdit::new("");
@@ -2866,9 +2876,13 @@ impl Editor {
     }
 
     pub(crate) fn commit_with_assets(&mut self, db: &Db, tx: &Transaction, assets: &[ImportAsset<'_>], allow_rebase: bool) -> Option<Transaction> {
+        self.commit_edit(db, tx, assets, allow_rebase, &[])
+    }
+
+    fn commit_edit(&mut self, db: &Db, tx: &Transaction, assets: &[ImportAsset<'_>], allow_rebase: bool, pages: &[crate::guides::PageUpdate]) -> Option<Transaction> {
         for _ in 0..2 {
             let applied = if assets.is_empty() {
-                db.apply(&self.design.id, self.design.revision, tx, "editor")
+                db.apply_with_guides(&self.design.id, self.design.revision, tx, "editor", None, pages)
             } else {
                 db.apply_import(&self.design.id, self.revision(), tx, assets)
             };
@@ -2964,33 +2978,49 @@ impl Editor {
     }
 
     pub(crate) fn record_undo(&mut self, inverse: Transaction) {
-        self.undo.push(Step::Edit(inverse));
+        self.push_undo(Step::Edit(inverse, None));
+    }
+
+    fn push_undo(&mut self, step: Step) {
+        self.undo.push(step);
         if self.undo.len() > 200 {
             self.undo.remove(0);
         }
         self.redo.clear();
     }
 
+    fn commit_step(&mut self, db: &Db, tx: &Transaction, change: Option<crate::guides::PageChange>) -> Option<Step> {
+        let Some(change) = change else { return self.commit(db, tx).map(|tx| Step::Edit(tx, None)) };
+        if !self.canvas_guides_loaded {
+            self.load_canvas_guides(db);
+            if !self.canvas_guides_loaded { return None; }
+        }
+        let (pages, reverse) = change.plan(self);
+        let inverse = self.commit_edit(db, tx, &[], true, &pages)?;
+        for (page, guides) in pages { self.replace_guides(page, guides); }
+        Some(Step::Edit(inverse, Some(reverse)))
+    }
+
     fn replay(&mut self, db: &Db, undo: bool) {
         let stack = if undo { &mut self.undo } else { &mut self.redo };
-        let mut tx = match stack.last() {
+        let (mut tx, change) = match stack.last() {
             None => return,
             Some(Step::Superseded) => {
                 stack.pop();
                 self.status = Some(SUPERSEDED.into());
                 return;
             }
-            Some(Step::Edit(tx)) => tx.clone(),
+            Some(Step::Edit(tx, change)) => (tx.clone(), change.clone()),
         };
         // A replayed inverse is a new write: it needs its own idempotency id.
         tx.id = sheet_model::new_id("tx");
         let before = self.doc.clone();
-        match self.commit(db, &tx) {
+        match self.commit_step(db, &tx, change) {
             Some(inverse) => {
                 let stack = if undo { &mut self.undo } else { &mut self.redo };
                 stack.pop();
                 let reverse = if undo { &mut self.redo } else { &mut self.undo };
-                reverse.push(Step::Edit(inverse));
+                reverse.push(inverse);
                 self.refresh_text_after_replay();
             }
             None => {
@@ -4729,8 +4759,10 @@ impl Editor {
         let order = self.doc.ordered_roots().iter().filter_map(|r| self.doc.nodes.get(r)).map(Node::order).fold(0.0, f64::max) + 1024.0;
         let node = sheet_model::frames::page_node(sheet_model::frames::PageSpec { name: &format!("Page {n}"), order, width: w, height: h, background: None, open: true });
         let id = node.id().to_owned();
-        self.transact(db, Transaction::new("Add page", vec![Operation::NodeInsert { node }]));
-        if self.doc.nodes.contains_key(&id) {
+        let tx = Transaction::new("Add page", vec![Operation::NodeInsert { node }]);
+        if let Some(inverse) = self.commit(db, &tx) {
+            let remove = crate::guides::PageChange::Remove { page: Some(id.clone()), promoted: None };
+            self.push_undo(Step::Edit(inverse, Some(remove)));
             self.set_page(Some(id));
         }
     }
@@ -4744,8 +4776,11 @@ impl Editor {
         let current = self.page.clone();
         let promoted = if page.is_none() { self.doc.pages().into_iter().nth(1) } else { None };
         let tx = Transaction::new("Delete page", ops);
-        let Some(inverse) = self.commit(db, &tx) else { return };
-        self.record_undo(inverse);
+        let remove = crate::guides::PageChange::Remove {
+            page: page.clone(), promoted: promoted.as_ref().and_then(|p| p.id.clone()),
+        };
+        let Some(inverse) = self.commit_step(db, &tx, Some(remove)) else { return };
+        self.push_undo(inverse);
         self.parked_pens.remove(page);
         // Deleting Page 1 reuses its implicit id for the next page.
         if let Some(promoted) = promoted {

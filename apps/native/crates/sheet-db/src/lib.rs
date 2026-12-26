@@ -11,6 +11,7 @@ mod drafts;
 mod snapshots;
 pub mod comments;
 pub mod frame_grids;
+pub mod guides;
 pub mod figma;
 pub mod remote;
 mod pairing;
@@ -331,6 +332,11 @@ CREATE TABLE IF NOT EXISTS `user_preferences` (`user_id` text PRIMARY KEY NOT NU
 CREATE TABLE IF NOT EXISTS `design_comment` (`id` text NOT NULL, `design_id` text NOT NULL, `user_id` text NOT NULL, `node_id` text NOT NULL, `node_label` text NOT NULL, `body` text NOT NULL, `author` text DEFAULT 'user' NOT NULL, `resolved_at` integer, `created_at` integer NOT NULL, `updated_at` integer NOT NULL, PRIMARY KEY(`id`, `user_id`), FOREIGN KEY (`design_id`,`user_id`) REFERENCES `design`(`id`,`user_id`) ON UPDATE no action ON DELETE cascade);
 CREATE TABLE IF NOT EXISTS `design_layer_state` (`design_id` text NOT NULL, `user_id` text NOT NULL, `collapsed` text NOT NULL, `updated_at` integer NOT NULL, PRIMARY KEY(`design_id`, `user_id`), FOREIGN KEY (`design_id`,`user_id`) REFERENCES `design`(`id`,`user_id`) ON UPDATE no action ON DELETE cascade);
 CREATE TABLE IF NOT EXISTS `design_view_state` (`design_id` text NOT NULL, `user_id` text NOT NULL, `page_key` text NOT NULL, `pan_x` real NOT NULL, `pan_y` real NOT NULL, `zoom` real NOT NULL, `updated_at` integer NOT NULL, PRIMARY KEY(`design_id`, `user_id`, `page_key`), FOREIGN KEY (`design_id`,`user_id`) REFERENCES `design`(`id`,`user_id`) ON UPDATE no action ON DELETE cascade);
+CREATE TABLE IF NOT EXISTS design_guides (
+    design_id TEXT NOT NULL, user_id TEXT NOT NULL, page_key TEXT NOT NULL, guides TEXT NOT NULL,
+    PRIMARY KEY (design_id, user_id, page_key),
+    FOREIGN KEY (design_id, user_id) REFERENCES design(id, user_id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS design_frame_grids (
     design_id TEXT NOT NULL, user_id TEXT NOT NULL, frame_id TEXT NOT NULL, grids TEXT NOT NULL,
     PRIMARY KEY (design_id, user_id, frame_id),
@@ -939,6 +945,15 @@ impl Db {
     }
 
     pub fn apply_canvas(&self, design: &str, expected: i64, tx: &sheet_model::Transaction, author: &str, receipt: Option<Receipt<'_>>) -> Result<Applied, DbError> {
+        self.apply_with_guides(design, expected, tx, author, receipt, &[])
+    }
+
+    /// Keep a page promotion and its local ruler guides atomic. Only the document
+    /// transaction travels to other editors or goes in the log.
+    pub fn apply_with_guides(
+        &self, design: &str, expected: i64, tx: &sheet_model::Transaction, author: &str,
+        receipt: Option<Receipt<'_>>, pages: &[(sheet_model::PageId, Vec<guides::CanvasGuide>)],
+    ) -> Result<Applied, DbError> {
         let writer = self.shared.writer();
         let write = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate).map_err(sql("begin design edit"))?;
         if let Some(request) = &receipt
@@ -952,6 +967,11 @@ impl Db {
                 "INSERT INTO canvas_receipt (user_id, design_id, target_key, transaction_id, fingerprint, result) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![LOCAL_USER, design, MAIN, tx.id, fingerprint.as_slice(), result.to_string()],
             ).map_err(sql("save edit receipt"))?;
+        }
+        if matches!(applied, Applied::Applied { .. }) {
+            for (page, guides) in pages {
+                self.set_canvas_guides(design, page.as_deref(), guides)?;
+            }
         }
         write.commit().map_err(sql("commit design edit"))?;
         if matches!(applied, Applied::Applied { .. }) {

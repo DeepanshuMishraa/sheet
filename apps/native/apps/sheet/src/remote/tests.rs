@@ -254,7 +254,7 @@ fn a_resent_grid_edit_the_owner_has_since_changed_shows_theirs() {
     commit(&owner.db, &owner.design.clone(), &frame);
     let (db, mut remote) = page(&mut owner);
     let design = owner.design.clone();
-    let grid = |spacing| [sheet_db::frame_grids::Grid { spacing, rgb: 0, opacity: 50, visible: true }];
+    let grid = |spacing| [sheet_db::frame_grids::Grid { spacing, rgb: 0, opacity: 50, ..Default::default() }];
     db.set_frame_grids(&design, "frame", &grid(8)).expect("mine");
     let sent = remote.next(&db).expect("edit");
     owner.answer(&sent);

@@ -2,10 +2,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rune::{Color, El, Pixels, TextEdit, Tx, col, el, row, text_input};
-use sheet_db::{Db, frame_grids::{Grid, LIMIT, MAX_SPACING}};
+use sheet_db::{Db, frame_grids::{Grid, GridAlign, GridKind, LIMIT, MAX_COUNT, MAX_SPACING}};
 use sheet_model::{Namespace, NodeId};
 
-use crate::{App, editor::Editor, theme::{Theme, ty}, widgets::{icon_button, label}};
+use crate::{App, editor::Editor, menu::{Item, Menu}, theme::{Theme, ty}, widgets::{icon_button, label}};
 
 #[derive(Default)]
 pub(crate) struct FrameGrids {
@@ -14,7 +14,7 @@ pub(crate) struct FrameGrids {
 
 struct Guide {
     spec: Grid,
-    fields: [TextEdit; 3],
+    fields: [TextEdit; 6],
     vertical: Pixels,
     horizontal: Pixels,
 }
@@ -24,12 +24,18 @@ enum Field {
     Size,
     Colour,
     Opacity,
+    Count,
+    Gutter,
+    Margin,
 }
 
 impl Field {
     fn text(self, grid: Grid) -> TextEdit {
         TextEdit::new(match self {
             Self::Size => grid.spacing.to_string(),
+            Self::Count => grid.count.to_string(),
+            Self::Gutter => grid.gutter.to_string(),
+            Self::Margin => grid.margin.to_string(),
             Self::Colour => format!("{:06X}", grid.rgb),
             Self::Opacity => grid.opacity.to_string(),
         })
@@ -38,10 +44,21 @@ impl Field {
     fn apply(self, grid: &mut Grid, input: &str) -> Result<(), String> {
         let value = input.trim();
         match self {
-            Self::Size => {
-                grid.spacing = value.trim_end_matches("px").trim().parse::<u16>().ok()
-                    .filter(|n| (1..=MAX_SPACING).contains(n))
-                    .ok_or_else(|| format!("Enter a grid size from 1 to {MAX_SPACING} px."))?;
+            Self::Count => {
+                grid.count = value.parse::<u16>().ok().filter(|n| (1..=MAX_COUNT).contains(n))
+                    .ok_or_else(|| tr!("Enter a count from 1 to {{0}}.", MAX_COUNT))?;
+            }
+            Self::Size | Self::Margin | Self::Gutter => {
+                let min = u16::from(matches!(self, Self::Size));
+                let pixels = value.strip_suffix("px").unwrap_or(value).trim().parse::<u16>().ok()
+                    .filter(|n| (min..=MAX_SPACING).contains(n))
+                    .ok_or_else(|| if min == 1 { tr!("Enter a grid size from 1 to {{0}} px.", MAX_SPACING) }
+                        else { tr!("Enter a gutter or margin from 0 to {{0}} px.", MAX_SPACING) })?;
+                match self {
+                    Self::Margin => grid.margin = pixels,
+                    Self::Gutter => grid.gutter = pixels,
+                    _ => grid.spacing = pixels,
+                }
             }
             Self::Colour => {
                 let digits = value.strip_prefix('#').unwrap_or(value);
@@ -52,11 +69,11 @@ impl Field {
                 };
                 grid.rgb = u32::from_str_radix(&hex, 16).ok()
                     .filter(|_| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
-                    .ok_or("Enter a grid colour such as #4D6BFA.")?;
+                    .ok_or_else(|| tr!("Enter a grid colour such as #4D6BFA."))?;
             }
             Self::Opacity => {
                 grid.opacity = value.trim_end_matches('%').trim().parse::<u8>().ok()
-                    .filter(|n| *n <= 100).ok_or("Enter a grid opacity from 0 to 100%.")?;
+                    .filter(|n| *n <= 100).ok_or_else(|| tr!("Enter a grid opacity from 0 to 100%."))?;
             }
         }
         Ok(())
@@ -67,7 +84,7 @@ impl Guide {
     fn new(spec: Grid) -> Self {
         Self {
             spec,
-            fields: [Field::Size, Field::Colour, Field::Opacity].map(|field| field.text(spec)),
+            fields: [Field::Size, Field::Colour, Field::Opacity, Field::Count, Field::Gutter, Field::Margin].map(|field| field.text(spec)),
             vertical: Pixels::new(),
             horizontal: Pixels::new(),
         }
@@ -97,12 +114,47 @@ pub(crate) fn is_board(ed: &Editor, id: &str) -> bool {
             || ed.frame_grids.frames.contains_key(id))
 }
 
+/// Whole-point local bands shared by paint and snap. Round each absolute edge, not
+/// the pitch: fractional stretch widths must not accumulate error across the frame.
+pub(crate) fn bands(grid: Grid, len: f32) -> Vec<[f32; 2]> {
+    let count = f32::from(grid.count);
+    let margin = f32::from(grid.margin);
+    let gutter = f32::from(grid.gutter);
+    let available = len - 2. * margin - (count - 1.) * gutter;
+    let size = if grid.align == GridAlign::Stretch { available / count } else { f32::from(grid.spacing) };
+    if !len.is_finite() || grid.count == 0 || available < count
+        || (grid.align != GridAlign::Stretch && size * count > available)
+    {
+        return Vec::new();
+    }
+    let offset = match grid.align {
+        GridAlign::Stretch | GridAlign::Start => margin,
+        GridAlign::Center => margin + (available - size * count) / 2.,
+        GridAlign::End => margin + available - size * count,
+    };
+    (0..grid.count).map(|i| {
+        let start = offset + f32::from(i) * (size + gutter);
+        [start.round(), (start + size).round()]
+    }).collect()
+}
+
 impl FrameGrids {
+    pub(crate) fn is_empty(&self) -> bool { self.frames.is_empty() }
+
+    fn visible(&self, id: &str) -> impl Iterator<Item = (usize, &Guide)> {
+        self.frames.get(id).into_iter().flatten().enumerate()
+            .filter(|(_, g)| g.spec.visible && g.spec.opacity > 0)
+    }
+
+    pub(crate) fn visible_grids(&self, id: &str) -> impl Iterator<Item = Grid> {
+        self.visible(id).map(|(_, guide)| guide.spec)
+    }
+
     pub fn sync_tiles(&self, ed: &Editor, scale: f32) {
-        if ed.prototype.is_some() { return; }
+        if !ed.layout_grids || ed.prototype.is_some() { return; }
         for (frame, grids) in &self.frames {
             if ed.layout.by_node.contains_key(frame) {
-                for guide in grids.iter().filter(|g| g.spec.visible) {
+                for guide in grids.iter().filter(|g| g.spec.visible && g.spec.kind == GridKind::Grid) {
                     guide.sync_tile(ed.zoom * scale);
                 }
             }
@@ -110,17 +162,33 @@ impl FrameGrids {
     }
 
     pub fn paint(&self, ed: &Editor, id: &str, [_, _, w, h]: [f32; 4], mut content: El) -> El {
-        let Some(grids) = self.frames.get(id) else { return content };
-        if ed.prototype.is_some() || !is_board(ed, id) || w <= 0. || h <= 0. {
+        if !ed.layout_grids || ed.prototype.is_some() || !self.frames.contains_key(id)
+            || !is_board(ed, id) || w <= 0. || h <= 0.
+        {
             return content;
         }
-        for (index, guide) in grids.iter().enumerate().filter(|(_, g)| g.spec.visible && g.spec.opacity > 0) {
-            let size = f32::from(guide.spec.spacing);
-            let colour = Color::srgb(guide.spec.rgb).alpha(f32::from(guide.spec.opacity) / 100.);
-            let lines = |strip| el().absolute(0., 0.).size(w, h)
-                .pixels_tile(strip, [size, size]).pixels_tint(colour);
-            content = content.child(el().key(format!("frame-grid/{id}/{index}")).absolute(0., 0.).size(w, h)
-                .inert().a11y_hidden().child(lines(&guide.vertical)).child(lines(&guide.horizontal)));
+        for (index, guide) in self.visible(id) {
+            let grid = guide.spec;
+            let colour = Color::srgb(grid.rgb).alpha(f32::from(grid.opacity) / 100.);
+            let key = format!("frame-grid/{id}/{index}");
+            let mut overlay = el().key(key.clone()).absolute(0., 0.).size(w, h).clip_rounded(0.).inert().a11y_hidden();
+            if grid.kind == GridKind::Grid {
+                let size = f32::from(grid.spacing);
+                let lines = |strip| el().absolute(0., 0.).size(w, h)
+                    .pixels_tile(strip, [size, size]).pixels_tint(colour);
+                overlay = overlay.child(lines(&guide.vertical)).child(lines(&guide.horizontal));
+            } else {
+                let vertical = grid.kind == GridKind::Columns;
+                for (i, [start, end]) in bands(grid, if vertical { w } else { h }).into_iter().enumerate() {
+                    let band = el().key(format!("{key}/band/{i}")).fill(colour);
+                    overlay = overlay.child(if vertical {
+                        band.absolute(start, 0.).size(end - start, h)
+                    } else {
+                        band.absolute(0., start).size(w, end - start)
+                    });
+                }
+            }
+            content = content.child(overlay);
         }
         content
     }
@@ -133,7 +201,7 @@ impl Editor {
                 self.frame_grids.frames = saved.into_iter()
                     .map(|(id, specs)| (id, specs.into_iter().map(Guide::new).collect())).collect();
             }
-            Err(e) => self.status = Some(format!("Could not read frame grids ({e}). Reopen the design to try again.")),
+            Err(e) => self.status = Some(tr!("Could not read frame grids ({{0}}). Reopen the design to try again.", e)),
         }
     }
 
@@ -154,27 +222,30 @@ impl Editor {
             self.frame_gens.insert(root, crate::editor::next_frame_gen());
         }
         if let Err(e) = db.set_frame_grids(&self.design.id, frame, &after) {
-            self.status = Some(format!("Could not save grids ({e}). They apply until this design closes."));
+            self.status = Some(tr!("Could not save grids ({{0}}). They apply until this design closes.", e));
         }
     }
 }
 
 fn add(grids: &mut Vec<Guide>) -> Result<(), String> {
     if grids.len() >= LIMIT {
-        return Err(format!("Each frame can have up to {LIMIT} grids."));
+        return Err(tr!("Each frame can have up to {{0}} grids.", LIMIT));
     }
     let spacing = [8, 32, 16, 64, 4, 12, 24, 48].into_iter()
         .find(|s| !grids.iter().any(|g| g.spec.spacing == *s)).unwrap_or(8);
     let rgb = if grids.is_empty() { 0x4d6bfa } else { 0xee4e87 };
-    grids.push(Guide::new(Grid { spacing, rgb, opacity: 10, visible: true }));
+    grids.push(Guide::new(Grid { spacing, rgb, ..Grid::default() }));
     Ok(())
 }
 
 fn field(t: &Theme, frame: &str, grid: &Guide, index: usize, part: Field) -> El {
-    let (id, desc, width, suffix) = match part {
-        Field::Size => ("spacing", tr!("spacing in pixels"), 58., "px"),
-        Field::Colour => ("colour", tr!("hex colour"), 86., ""),
-        Field::Opacity => ("opacity", tr!("opacity in percent"), 48., "%"),
+    let (id, title, width, suffix) = match part {
+        Field::Size => ("spacing", tr!("Size"), 58., "px"),
+        Field::Count => ("count", tr!("Count"), 48., ""),
+        Field::Gutter => ("gutter", tr!("Gutter"), 58., "px"),
+        Field::Margin => ("margin", tr!("Margin"), 58., "px"),
+        Field::Colour => ("colour", tr!("Colour"), 86., ""),
+        Field::Opacity => ("opacity", tr!("Opacity"), 52., "%"),
     };
     let key = format!("prop/grid/{frame}/{index}/{id}");
     let frame = frame.to_owned();
@@ -189,7 +260,7 @@ fn field(t: &Theme, frame: &str, grid: &Guide, index: usize, part: Field) -> El 
             result
         }));
     };
-    let label_text = tr!("Grid {{0}} {{1}}", index + 1, desc);
+    let label_text = tr!("Grid {{0}} {{1}}", index + 1, title);
     let input = text_input(&grid.fields[part as usize], ty::MONO_SM)
         .key(key).single_line().label(label_text.clone()).grow(1.0).min_w(0.0).color(t.ink)
         .on_input_key(move |s: &mut App, key, tx| {
@@ -205,11 +276,39 @@ fn field(t: &Theme, frame: &str, grid: &Guide, index: usize, part: Field) -> El 
             Some(&mut guide.fields[part as usize])
         }))
         .on_submit(commit.clone()).on_focus_lost(commit);
-    row().w(width).h(28.).px(6.).gap(4.).radius(6.).items_center()
+    let control = row().w_full().h(28.).px(6.).gap(4.).radius(6.).items_center()
         .fill(t.field).border(1., t.field_edge).help(label_text)
         .children(matches!(part, Field::Colour).then(|| el().size(14., 14.).radius(4.).fill(Color::srgb(grid.spec.rgb))))
         .child(input)
-        .children((!suffix.is_empty()).then(|| label(suffix, ty::XS, t.muted_fg)))
+        .children((!suffix.is_empty()).then(|| label(suffix, ty::XS, t.muted_fg)));
+    col().w(width).grow(1.).gap(3.).child(label(title, ty::XS, t.muted_fg)).child(control)
+}
+
+fn selector<T: Copy + Eq + 'static, const N: usize>(
+    t: &Theme, frame: &str, index: usize, (part, title): (&str, &str), current: T,
+    choices: [(T, &'static str, &'static str); N], apply: fn(&mut Grid, T),
+) -> El {
+    let key = format!("grids/{part}/{index}");
+    let anchor = key.clone();
+    let target = frame.to_owned();
+    let selected = choices.iter().find(|(value, ..)| *value == current).map_or(title, |(_, _, name)| *name);
+    crate::inspector::dropdown(t, &key, selected.into(), title, move |s| {
+        let target = target.clone();
+        let mut menu = Menu::new(anchor.as_str(), move |s, id, _| {
+            let Some(&(value, ..)) = choices.iter().find(|(_, key, _)| *key == id) else { return };
+            s.with_editor(|ed, db| ed.change_grids(db, &target, |rows| {
+                if let Some(row) = rows.get_mut(index) && value != current {
+                    apply(&mut row.spec, value);
+                    row.fields[Field::Count as usize] = Field::Count.text(row.spec);
+                }
+                Ok(())
+            }));
+        });
+        for (value, id, name) in choices {
+            menu = menu.item(Item::new(id, name).checked(value == current));
+        }
+        s.open_menu(menu);
+    }).has_popup(rune::HasPopup::Menu)
 }
 
 pub(crate) fn controls(t: &Theme, ed: &Editor, frame: &str) -> Option<El> {
@@ -234,11 +333,29 @@ pub(crate) fn controls(t: &Theme, ed: &Editor, frame: &str) -> Option<El> {
                 if i < rows.len() { rows.remove(i); }
                 Ok(())
             })));
-        body = body.child(row().w_full().gap(4.).items_center()
-            .child(field(t, frame, grid, i, Field::Size))
-            .child(field(t, frame, grid, i, Field::Colour))
-            .child(field(t, frame, grid, i, Field::Opacity))
-            .child(visibility).child(remove));
+        let pattern = selector(t, frame, i, ("pattern", tr!("Grid pattern")), grid.spec.kind,
+            [(GridKind::Grid, "grid", tr!("Grid")), (GridKind::Columns, "columns", tr!("Columns")), (GridKind::Rows, "rows", tr!("Rows"))],
+            |grid, kind| {
+                grid.kind = kind;
+                if kind != GridKind::Grid { grid.count = if kind == GridKind::Rows { 6 } else { 12 }; }
+            });
+        let mut fields = col().w_full().gap(6.).child(row().w_full().gap(4.).items_center()
+            .child(col().grow(1.).min_w(0.).child(pattern)).child(visibility).child(remove));
+        let input = |part| field(t, frame, grid, i, part);
+        let line = || row().w_full().gap(6.);
+        if grid.spec.kind != GridKind::Grid {
+            let align = selector(t, frame, i, ("align", tr!("Align")), grid.spec.align,
+                [(GridAlign::Stretch, "stretch", tr!("Stretch")), (GridAlign::Start, "start", tr!("Start")),
+                 (GridAlign::Center, "center", tr!("Center")), (GridAlign::End, "end", tr!("End"))],
+                |grid, align| grid.align = align);
+            fields = fields.child(line().child(input(Field::Count)).child(input(Field::Gutter)).child(input(Field::Margin)))
+                .child(line().items_center().child(label(tr!("Align"), ty::SM, t.muted_fg))
+                    .child(col().grow(1.).min_w(0.).child(align)));
+        }
+        let size = grid.spec.kind == GridKind::Grid || grid.spec.align != GridAlign::Stretch;
+        fields = fields.child(line().children(size.then(|| input(Field::Size)))
+            .child(input(Field::Colour)).child(input(Field::Opacity)));
+        body = body.child(fields);
     }
     body = body.child(label(tr!("Only visible here. Not included in exports."), ty::XS, t.muted_fg).wrap().w_full());
     Some(crate::inspector::section(t, tr!("Design grids"), !grids.is_empty(), Some(button), (!grids.is_empty()).then_some(body)))
@@ -247,6 +364,75 @@ pub(crate) fn controls(t: &Theme, ed: &Editor, frame: &str) -> Option<El> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracks_round_absolute_edges_and_refuse_overflow() {
+        let grid = Grid { kind: GridKind::Columns, ..Grid::default() };
+        let columns = bands(grid, 1440.);
+        assert_eq!(columns.len(), 12);
+        assert_eq!(columns[0], [0., 102.]);
+        assert_eq!(columns[1], [122., 223.]);
+        assert_eq!(columns[11], [1338., 1440.]);
+        assert!(columns.windows(2).all(|pair| pair[1][0] - pair[0][1] == 20.));
+        assert!(bands(Grid { count: 64, ..grid }, 390.).is_empty());
+        let fixed = Grid { count: 2, spacing: 40, margin: 10, gutter: 8, align: GridAlign::Start, ..grid };
+        assert_eq!(bands(fixed, 200.), [[10., 50.], [58., 98.]]);
+        assert_eq!(bands(Grid { align: GridAlign::Center, ..fixed }, 200.), [[56., 96.], [104., 144.]]);
+        assert_eq!(bands(Grid { align: GridAlign::End, ..fixed }, 200.), [[102., 142.], [150., 190.]]);
+        assert!(bands(fixed, 100.).is_empty());
+        let mut spec = grid;
+        for (part, invalid) in [(Field::Count, "0"), (Field::Count, "65"), (Field::Gutter, "-1"), (Field::Margin, "513")] {
+            assert!(part.apply(&mut spec, invalid).is_err());
+            assert_eq!(spec, grid);
+        }
+    }
+
+    #[test]
+    fn choosing_patterns_paints_bands_and_shift_g_only_changes_the_view() {
+        let mut app = App::init_at(":memory:".into(), true);
+        app.create();
+        app.with_editor(|ed, db| ed.add_frame(db, 600., 400., "Poster"));
+        let ed = app.editor().expect("editor");
+        let frame = ed.selected.clone().expect("frame");
+        let revision = ed.revision();
+        let mut rt = rune::Runtime::new(app, crate::view, (1440., 1000.), rune::Env::default());
+        rt.on_key = Some(crate::on_key);
+        rt.hooks.on_key_capture = Some(crate::on_key_capture);
+        rt.frame(0.);
+        rt.click("grids/add");
+        rt.frame(0.016);
+        let band = |i| format!("frame-grid/{frame}/0/band/{i}");
+        for (key, count) in [("menu/item/1/columns", 12), ("menu/item/2/rows", 6)] {
+            rt.click("grids/pattern/0");
+            rt.frame(0.016);
+            rt.click(key);
+            rt.frame(0.016);
+            let ed = rt.state.editor().expect("editor");
+            assert_eq!(ed.frame_grids.frames[&frame][0].spec.count, count);
+            let first = rt.find(&band(0)).expect("first band");
+            let last = rt.find(&band(count - 1)).expect("last band");
+            assert_eq!(first.0 < last.0, count == 12);
+            assert_eq!(first.1 < last.1, count == 6);
+            assert!(rt.find(&band(count)).is_none());
+        }
+        let size = format!("prop/grid/{frame}/0/spacing");
+        assert!(rt.find(&size).is_none());
+        rt.click("grids/align/0");
+        rt.frame(0.016);
+        rt.click("menu/item/2/center");
+        rt.frame(0.016);
+        assert!(rt.find(&size).is_some());
+        let generations = rt.state.editor().expect("editor").frame_gens.clone();
+        for visible in [false, true] {
+            rt.key(rune::KeyEvent { key: rune::Key::Text("G".into()), mods: rune::Mods::SHIFT });
+            rt.frame(0.016);
+            let ed = rt.state.editor().expect("editor");
+            assert_eq!(ed.layout_grids, visible);
+            assert_eq!(rt.find(&band(0)).is_some(), visible);
+            assert_eq!(ed.frame_gens, generations);
+            assert_eq!(ed.revision(), revision);
+        }
+    }
 
     #[test]
     fn grids_stay_on_their_frame_and_out_of_the_document() {
@@ -342,7 +528,7 @@ mod tests {
         assert!(Field::Opacity.apply(&mut fine.spec, "101").is_err());
         assert!(Field::Size.apply(&mut fine.spec, "0").is_err());
         assert!(Field::Colour.apply(&mut fine.spec, "000000ff").is_err());
-        assert_eq!(fine.spec, Grid { spacing: 12, rgb: 0x33bbdd, opacity: 25, visible: true });
+        assert_eq!(fine.spec, Grid { spacing: 12, rgb: 0x33bbdd, opacity: 25, ..Grid::default() });
         fine.sync_tile(1.);
         assert_eq!(fine.vertical.size(), (12, 1));
         fine.sync_tile(2.);

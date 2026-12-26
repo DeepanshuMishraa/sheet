@@ -379,3 +379,116 @@ fn zoomed_in_a_centre_that_cannot_be_drawn_does_not_catch_a_resize() {
     // The target centre is x=150.5; rounding the width can only land on 150 or 151.
     assert_eq!(snap.apply_resize([1, 0], [100.6, 0.], reach), ([100.6, 0.], [None; 2]));
 }
+
+#[test]
+fn guides_are_not_siblings_and_dense_squares_never_win_over_lines_or_gaps() {
+    let mut snap = snapping([0., 10., 40., 20.], &[[0., 0., 40., 60.], [56., 0., 40., 60.]]);
+    snap.extra[0].squares.push(super::GridStep { origin: 0., step: 1., len: 500. });
+    assert_eq!(snap.apply([109., 0.], 6., None)[0], 112.);
+    assert_eq!(snap.gaps.len(), 2);
+    assert_eq!(snap.apply([52., 0.], 6., None)[0], 56.);
+    assert_eq!(snap.apply_resize([1, 0], [13., 0.], 6.).0[0], 16.);
+    snap.extra[0].fixed = vec![156., 180.];
+    assert_eq!(snap.apply([153., 0.], 6., None)[0], 156.);
+    assert_eq!(snap.apply_resize([1, 0], [138., 0.], 6.).0[0], 140.);
+    assert!(snap.gaps.is_empty());
+    assert_eq!(snap.apply([241.3, 0.], 6., None)[0], 241.);
+    assert_eq!(snap.apply_resize([1, 0], [241.3, 0.], 6.).0[0], 241.);
+    assert_eq!(snap.apply([521.3, 0.], 6., None)[0], 521.3);
+}
+
+#[test]
+fn visible_ruler_guides_snap_moves_and_resizes_without_creating_gaps() {
+    use crate::{App, editor::Gesture};
+    use sheet_db::guides::CanvasGuide;
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| {
+        ed.add_rect(db, [10., 30., 20., 20.]);
+        let id = ed.selected.clone().expect("selected");
+        ed.canvas_guides.insert(None, vec![
+            CanvasGuide { vertical: true, at: 110. },
+            CanvasGuide { vertical: true, at: 210. },
+            CanvasGuide { vertical: false, at: 130. },
+        ]);
+        ed.rulers = false;
+        assert_eq!(ed.snapping(&[&id]).apply([97., 97.], 6., None), [97., 97.]);
+        ed.rulers = true;
+        let mut snap = ed.snapping(&[&id]);
+        assert_eq!(snap.apply([97., 97.], 6., None), [100., 100.]);
+        assert!(snap.caught(0) && snap.caught(1));
+        assert!(snap.siblings.is_empty() && snap.gaps.is_empty());
+        assert_eq!(snap.apply([137., 0.], 6., None), [137., 0.]);
+        assert!(snap.gaps.is_empty());
+        assert_eq!(snap.apply([97., 0.], 6., Some(0)), [97., 0.]);
+        let (delta, lines) = snap.apply_resize([1, 1], [78., 78.], 6.);
+        assert_eq!(delta, [80., 80.]);
+        snap.guide_resize([1, 1], lines, Some([10., 30., 100., 100.]), 6.);
+        assert!(snap.caught(0) && snap.caught(1));
+        ed.set_camera([0., 0.], 1.);
+        ed.gesture = ed.begin_move(&id, [20., 40.]);
+        let pointer = super::MovePointer { travel: [97., 97.], at: [117., 137.] };
+        ed.steer_move(pointer, rune::Mods::NONE);
+        assert!(ed.snap_guides_showing());
+        for rulers in [false, true] {
+            ed.rulers = rulers;
+            ed.refresh_snap_lines(rune::Mods::NONE);
+            assert_eq!(ed.snap_guides_showing(), rulers);
+        }
+        for mods in [rune::Mods { cmd: true, ..Default::default() }, rune::Mods { ctrl: true, ..Default::default() }] {
+            ed.drag_modifiers(mods);
+            assert!(!ed.snap_guides_showing());
+            assert!(matches!(ed.gesture, Gesture::Moving { moved: [97., 97.], .. }));
+            ed.drag_modifiers(rune::Mods::NONE);
+            assert!(ed.snap_guides_showing());
+        }
+        ed.gesture = Gesture::Idle;
+        ed.begin_resize([1, 1]);
+        ed.preview_resize([78., 78.], false);
+        assert!(ed.snap_guides_showing());
+        ed.drag_modifiers(rune::Mods { ctrl: true, ..Default::default() });
+        assert!(!ed.snap_guides_showing());
+        ed.end_resize(db, true);
+    });
+}
+
+#[test]
+fn nested_layers_snap_to_the_enclosing_boards_whole_point_bands_on_any_page() {
+    use sheet_db::frame_grids::{Grid, GridKind};
+    let mut app = crate::App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| {
+        for added in [false, true] {
+            if added { ed.add_page(db); }
+            ed.add_frame(db, 1440., 640., "Board");
+            let board = ed.selected.clone().expect("frame");
+            let [x, y, ..] = ed.displayed_rect(&board).expect("frame rect");
+            ed.add_rect(db, [x + 30., y + 30., 24., 24.]);
+            let id = ed.selected.clone().expect("layer");
+            ed.group(db);
+            assert_ne!(ed.doc.nodes[&id].parent_id(), Some(board.as_str()));
+            ed.select(Some(id.clone()));
+            let columns = Grid { kind: GridKind::Columns, ..Grid::default() };
+            let rows = Grid { kind: GridKind::Rows, count: 6, ..Grid::default() };
+            db.set_frame_grids(&ed.design.id, &board, &[columns, rows, Grid::default()]).expect("grids");
+            ed.load_frame_grids(db);
+            let mut snap = ed.snapping(&[&id]);
+            assert_eq!(snap.extra[0].fixed.first(), Some(&x));
+            assert_eq!(snap.extra[0].fixed[1], x + 102.);
+            assert_eq!(snap.extra[1].fixed[1], y + 90.);
+            assert_eq!(snap.extra[0].squares.len(), 1);
+            let reach = super::REACH / 4.;
+            assert_eq!(snap.apply([71., 59.], reach, None), [72., 60.]);
+            assert!(snap.caught(0) && snap.caught(1));
+            let (delta, lines) = snap.apply_resize([1, 1], [47., 35.], reach);
+            assert_eq!(delta, [48., 36.]);
+            snap.guide_resize([1, 1], lines, Some([x + 30., y + 30., 72., 60.]), reach);
+            assert!(snap.caught(0) && snap.caught(1));
+            ed.layout_grids = false;
+            assert_eq!(ed.snapping(&[&id]).apply([71., 59.], reach, None), [71., 59.]);
+            ed.layout_grids = true;
+            ed.select(Some(board.clone()));
+            assert!(ed.snapping(&[&board]).extra[0].fixed.is_empty());
+        }
+    });
+}

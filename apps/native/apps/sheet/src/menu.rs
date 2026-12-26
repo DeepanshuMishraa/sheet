@@ -230,6 +230,7 @@ pub fn menu_bar() -> Vec<rune::MenuItem<App>> {
         }).id("view/actual-size").menu("View"),
         rune::MenuItem::separator().menu("View"),
         named(RULERS).menu("View"),
+        named(LAYOUT_GRIDS).menu("View"),
         named(PIXEL_GRID).menu("View"),
         named(TOGGLE_UI).menu("View"),
         rune::MenuItem::separator().menu("View"),
@@ -260,8 +261,17 @@ pub fn menu_bar() -> Vec<rune::MenuItem<App>> {
 }
 
 // View, Object and Help commands shared by the macOS menu bar and the File button elsewhere.
-pub(crate) const RULERS: FileAction = ("view/rulers", "Rulers", |s, _| {
-    if let Some(e) = s.editor_mut() { e.rulers = !e.rulers; }
+pub(crate) const RULERS: FileAction = ("view/rulers", "Rulers", |s, tx| {
+    if let Some(e) = s.editor_mut() {
+        e.rulers = !e.rulers;
+        e.refresh_snap_lines(tx.mods());
+    }
+});
+pub(crate) const LAYOUT_GRIDS: FileAction = ("view/layout-grids", "Design grids", |s, tx| {
+    if let Some(e) = s.editor_mut() {
+        e.layout_grids = !e.layout_grids;
+        e.refresh_snap_lines(tx.mods());
+    }
 });
 pub(crate) const PIXEL_GRID: FileAction = ("view/pixel-grid", "Pixel Grid", |s, _| {
     if let Some(e) = s.editor_mut() {
@@ -279,7 +289,7 @@ pub(crate) const WRAP_LAYOUT: FileAction = ("object/wrap-layout", "Wrap in Auto 
 const DOCS: FileAction = ("help/docs", "Sheet Documentation", |s, tx| open_link(s, tx, "https://github.com/DeepanshuMishraa/sheet#readme"));
 const REPORT_BUG: FileAction = ("help/bug", "Report a Bug…", |s, tx| open_link(s, tx, "https://github.com/DeepanshuMishraa/sheet/issues/new"));
 #[cfg(not(target_os = "macos"))]
-const MORE: [FileAction; 7] = [RULERS, PIXEL_GRID, TOGGLE_UI, FRAME_SELECTION, WRAP_LAYOUT, DOCS, REPORT_BUG];
+const MORE: [FileAction; 8] = [RULERS, LAYOUT_GRIDS, PIXEL_GRID, TOGGLE_UI, FRAME_SELECTION, WRAP_LAYOUT, DOCS, REPORT_BUG];
 
 fn open_link(s: &mut App, tx: &mut Tx, url: &str) {
     if let Err(err) = tx.open_url(url) {
@@ -328,6 +338,7 @@ fn file_menu(keys: &Bindings, editing: bool, linked: bool) -> Menu {
         if !linked { menu = menu.item(item(RELINK).icon(&solid::LINK)); }
         menu = menu.separator()
             .item(item(RULERS).icon(&solid::RULER).keys(keys, Command::Rulers))
+            .item(item(LAYOUT_GRIDS).icon(&solid::GRID_3X3).keys(keys, Command::LayoutGrids))
             .item(item(PIXEL_GRID).icon(&solid::GRID_3X3).keys(keys, Command::PixelGrid))
             .item(item(TOGGLE_UI).icon(&solid::SIDEBAR_BOTH).keys(keys, Command::ToggleUi))
             .item(item(FRAME_SELECTION).icon(&solid::FRAME).keys(keys, Command::FrameSelection))
@@ -611,7 +622,7 @@ mod tests {
                 expected.extend([SKETCH_FILE.0, PENPOT_FILE.0, HTML.0]);
                 if editing && !linked { expected.push(RELINK.0); }
                 if editing {
-                    expected.extend([RULERS.0, PIXEL_GRID.0, TOGGLE_UI.0, FRAME_SELECTION.0, WRAP_LAYOUT.0]);
+                    expected.extend([RULERS.0, LAYOUT_GRIDS.0, PIXEL_GRID.0, TOGGLE_UI.0, FRAME_SELECTION.0, WRAP_LAYOUT.0]);
                 }
                 expected.extend([DOCS.0, REPORT_BUG.0]);
                 if linked { expected.push("log-out"); }
