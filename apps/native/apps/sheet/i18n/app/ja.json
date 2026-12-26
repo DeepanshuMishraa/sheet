@@ -211,6 +211,7 @@
   "Clear the component override before wrapping.": "囲む前にコンポーネントの上書きをクリアしてください。",
   "Clear the existing component override before editing this SVG colour.": "このSVGの色を編集する前に、既存のコンポーネントの上書きをクリアしてください。",
   "Click Canvas preview": "「キャンバスプレビュー」をクリック",
+  "Click SVG preview": "「SVGプレビュー」をクリック",
   "Click a shortcut to change it. Use + to add another.": "ショートカットをクリックして変更します。+で追加できます。",
   "Click or drag on the canvas to comment.": "キャンバスをクリックまたはドラッグしてコメントします。",
   "Click the branch at the top to switch, or to start a new one. Once committed, each branch keeps its own version of the design.": "上部のブランチをクリックして切り替え、または新規作成します。コミットすると、ブランチごとに独自のデザインが保持されます。",

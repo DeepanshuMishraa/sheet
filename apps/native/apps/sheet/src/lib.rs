@@ -134,6 +134,9 @@ pub struct App {
     uncommitted: repository::Uncommitted,
     new_branch: Option<repository::NewBranch>,
     save_wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// Rune allows one native file dialog at a time; queued saves wait for it to close.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) save_dialog_open: bool,
     /// Rebuilds the menu bar in the current language.
     #[cfg(target_os = "macos")]
     pub refresh_menu_bar: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
@@ -316,6 +319,8 @@ impl App {
             uncommitted: Default::default(),
             new_branch: None,
             save_wake: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            save_dialog_open: false,
             #[cfg(target_os = "macos")]
             refresh_menu_bar: None,
             _projects: projects,
@@ -404,6 +409,15 @@ impl App {
             Screen::Editor(e) => Some(e),
             Screen::Home(_) => None,
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn editor_by_id_mut(&mut self, id: &str) -> Option<&mut Editor> {
+        let Self { screen, background, .. } = self;
+        if let Screen::Editor(ed) = screen && ed.design.id == id {
+            return Some(ed);
+        }
+        background.iter_mut().find(|e| e.design.id == id).map(Box::as_mut)
     }
 
     /// The editor's text field `f` names, or a scratch field when the editor has gone.
@@ -847,6 +861,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
     }
     let mut navigating = false;
+    let mut refresh_preview = false;
     match screen {
         Screen::Editor(e) => {
             // Observe the request against the old layout before applying its revision.
@@ -856,7 +871,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             }
             changed |= external_edits.poll(e, db, clock, event.is_some(), tx);
             if !navigating && e.images_arrived() {
-                panels::refresh_awaiting_export_preview(e);
+                refresh_preview = panels::refresh_awaiting_export_preview(e);
                 changed = true;
             }
             if !navigating {
@@ -947,6 +962,13 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if dithering && !navigating {
         tx.wake_after(Duration::from_millis(agent_motion::dither::STEP_MS));
         changed = true;
+    }
+    if refresh_preview {
+        if s.editor().is_some_and(|e| e.export_format == editor::ExportFormat::Svg) {
+            s.preview_svg(tx);
+        } else {
+            s.preview_canvas(tx);
+        }
     }
     s.publish_play();
     changed

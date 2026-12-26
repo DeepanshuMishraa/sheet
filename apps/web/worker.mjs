@@ -469,6 +469,7 @@ export class Relay extends DurableObject {
     headers.set('Content-Type', mime)
     if (msg.missing) headers.set('X-Sheet-Images', 'missing')
     if (msg.stale) headers.set('X-Sheet-Stale', '1')
+    if (msg.svg) headers.set('X-Sheet-Svg', '1')
     const status = Number.isInteger(msg.status) && msg.status >= 200 && msg.status <= 599 ? msg.status : 502
     if (entry.hash && status === 200 && !msg.stale) {
       if (entry.path.endsWith('/live') && this.sync.hasConflict(entry.path.split('/')[2])) headers.set('X-Sheet-Conflict', '1')

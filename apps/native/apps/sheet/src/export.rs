@@ -50,12 +50,15 @@ pub struct Notes {
     pub svg: bool,
     pub lines: Vec<String>,
     pub images_missing: bool,
+    pub images_pending: bool,
 }
 
 impl Notes {
     fn messages(self) -> Vec<Message> {
         let mut lines: Vec<_> = self.lines.into_iter().map(Message::Plain).collect();
-        if self.images_missing { lines.push(notice!("Some pictures could not be loaded and are missing from the export.")); }
+        if self.images_missing || self.images_pending {
+            lines.push(notice!("Some pictures could not be loaded and are missing from the export."));
+        }
         lines
     }
 
@@ -144,7 +147,9 @@ impl App {
         let generation = NEXT.fetch_add(1, Ordering::Relaxed);
         let (send, done) = mpsc::channel();
         let Some(ed) = self.editor_mut() else { return };
-        ed.exports.pending.retain(|job| job.kind != kind);
+        if kind != Kind::Save {
+            ed.exports.pending.retain(|job| job.kind != kind);
+        }
         if kind == Kind::Copy { ed.exports.copy = Some(generation); }
         ed.exports.pending.push(Job { generation, kind, done });
         ed.set_notice(notice!("Preparing export…"));
@@ -224,12 +229,14 @@ impl App {
         let scope = ed.export_scope(Source::Panel);
         let (doc, scale, outline) = (Arc::downgrade(&ed.doc), ed.export_scale, ed.export_outline_text);
         let file = ("preview.svg".into(), ed.svg_request(Source::Panel));
-        self.prepare_one(Kind::Preview, tx, file, move |_, bytes, notes| {
+        self.prepare_one(Kind::Preview, tx, file, move |_, bytes, mut notes| {
             let pixels = match sheet_render::images::svg_pixels(&bytes, 640) {
                 Ok(image) => image,
                 Err(e) => return Err(notes.failure(notice!("Could not preview the SVG ({{0}}).", e))),
             };
-            Ok(Output::Preview(ExportPreview { doc, scope, svg: Some((scale, outline)), pixels, images: ImagesShown::All }, notes))
+            let images = ImagesShown::of(notes.images_pending, notes.images_missing);
+            notes.images_pending = false;
+            Ok(Output::Preview(ExportPreview { doc, scope, svg: Some((scale, outline)), pixels, images }, notes))
         });
     }
 
@@ -239,9 +246,10 @@ impl App {
         if scope.single().is_err() { return; }
         let doc = Arc::downgrade(&ed.doc);
         let file = ("preview.png".into(), scope.clone().request(ExportFormat::Png, 1., false, false));
-        self.prepare_one(Kind::Preview, tx, file, move |_, bytes, notes| {
+        self.prepare_one(Kind::Preview, tx, file, move |_, bytes, mut notes| {
             let pixels = sheet_render::capture::decode_png(&bytes).map_err(|e| notice!("Could not preview the image ({{0}}).", e))?;
-            let images = ImagesShown::of(false, notes.images_missing);
+            let images = ImagesShown::of(notes.images_pending, notes.images_missing);
+            notes.images_pending = false;
             Ok(Output::Preview(ExportPreview { doc, scope, svg: None, pixels, images }, notes))
         });
     }
@@ -353,6 +361,11 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     let mut changed = false;
     let Some(ed) = app.editor_mut() else { return changed };
     for job in std::mem::take(&mut ed.exports.pending) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if job.kind == Kind::Save && app.save_dialog_open {
+            if let Some(ed) = app.editor_mut() { ed.exports.pending.push(job); }
+            continue;
+        }
         let result = match job.done.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => {

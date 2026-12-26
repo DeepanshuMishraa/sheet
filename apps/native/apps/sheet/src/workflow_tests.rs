@@ -2740,3 +2740,101 @@ fn svg_save_keeps_the_rendered_files_notes_after_the_selection_and_language_chan
     settle_export(&mut rt, |rt| rt.find("export/image-preview").is_some());
     assert!(rt.find("export/svg-notes").is_none(), "a clean render replaces prior warnings");
 }
+
+#[test]
+fn concurrent_saves_stay_queued_and_dialog_results_reach_background_tabs() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    let mut app = svg_editor();
+    app.with_editor(|ed, db| {
+        ed.select(None);
+        assert!(ed.paste_html(db, "<img src='/api/asset/slow-1' style='width:32px;height:32px'>"));
+    });
+    let (mut rt, _) = export_runtime(app);
+    let ed = rt.state.editor().expect("editor");
+    let (design, image, rect) = (ed.design.id.clone(), ed.selected.clone().expect("image"), ed.doc.roots[0].clone());
+    let ui = std::thread::current().id();
+    let timeout = Duration::from_secs(20);
+    let (entered, started) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let (completed1, finished1) = mpsc::channel();
+    let (completed2, finished2) = mpsc::channel();
+    let slow = sheet_render::Images::new(Arc::new(move |_| {
+        let worker = std::thread::current().id();
+        entered.send(worker).expect("signal save start");
+        if worker != ui { wait.lock().expect("lock").recv_timeout(timeout).expect("release save"); }
+        None
+    }), false);
+
+    // Start two SVG saves and let BOTH workers finish before the next poll opens either dialog.
+    rt.update(|app, tx| {
+        let ed = app.editor_mut().expect("editor");
+        ed.select(Some(image.clone()));
+        ed.export_format = crate::editor::ExportFormat::Svg;
+        ed.export_selection = true;
+        let original = std::mem::replace(&mut ed.images, slow);
+        app.save_wake = Some(Arc::new(move || { let _ = completed1.send(()); }));
+        app.save_export(tx);
+        let ed = app.editor_mut().expect("editor");
+        ed.images = original;
+        ed.select(Some(rect.clone()));
+        app.save_wake = Some(Arc::new(move || { let _ = completed2.send(()); }));
+        app.save_export(tx);
+        app.save_wake = None;
+    });
+    assert_ne!(started.recv_timeout(timeout).expect("first save worker started"), ui);
+    finished2.recv_timeout(timeout).expect("second save worker finished");
+    release.send(()).expect("release first save");
+    finished1.recv_timeout(timeout).expect("first save worker finished");
+
+    // First poll opens one dialog without rejecting the second; switch tabs before resolving it.
+    settle_export(&mut rt, |rt| rt.file_dialog().is_some());
+    let dir = tempfile::tempdir().expect("dir");
+    rt.update(|app, _| app.create());
+    let first_path = dir.path().join("first.svg");
+    rt.resolve_file_dialog(Some(first_path.clone())).expect("resolve first save while on another tab");
+    rt.frame(0.1);
+    assert!(std::fs::read_to_string(&first_path).expect("first svg").starts_with("<svg "));
+    assert!(rt.state.editor().expect("new tab").status.is_none(), "other tab stays clean");
+
+    // Returning to the originating tab shows the first save's status and opens the queued second dialog.
+    rt.update(|app, _| app.open(&design));
+    let status = rt.state.editor().expect("originating tab").status.as_deref().expect("save status").to_owned();
+    assert!(status.starts_with("Exported first.svg."), "{status}");
+    settle_export(&mut rt, |rt| rt.file_dialog().is_some());
+    let second_path = dir.path().join("second.svg");
+    rt.resolve_file_dialog(Some(second_path.clone())).expect("resolve queued second save");
+    rt.frame(0.1);
+    assert!(std::fs::read_to_string(&second_path).expect("second svg").contains("viewBox=\"0 0 80 50\""));
+}
+
+#[test]
+fn loading_svg_preview_requests_an_svg_refresh_instead_of_drawing_a_canvas_preview() {
+    let mut app = svg_editor();
+    app.with_editor(|ed, _| {
+        ed.export_format = crate::editor::ExportFormat::Svg;
+        ed.export_preview = Some(crate::panels::ExportPreview {
+            doc: std::sync::Arc::downgrade(&ed.doc),
+            scope: ed.export_scope(crate::export::Source::Panel),
+            svg: Some((ed.export_scale, ed.export_outline_text)),
+            pixels: rune::Pixels::from_rgba(1, 1, vec![0, 0, 0, 255]),
+            images: crate::panels::ImagesShown::Loading,
+        });
+        assert!(crate::panels::refresh_awaiting_export_preview(ed));
+        assert!(ed.export_preview.as_ref().expect("kept svg preview").svg.is_some());
+
+        // Switching to a code format must not refresh a stale canvas preview or cancel a code preview.
+        ed.export_format = crate::editor::ExportFormat::Html;
+        ed.export_preview = Some(crate::panels::ExportPreview {
+            doc: std::sync::Arc::downgrade(&ed.doc),
+            scope: ed.export_scope(crate::export::Source::Panel),
+            svg: None,
+            pixels: rune::Pixels::from_rgba(1, 1, vec![0, 0, 0, 255]),
+            images: crate::panels::ImagesShown::Loading,
+        });
+        assert!(!crate::panels::refresh_awaiting_export_preview(ed));
+        assert!(ed.export_preview.is_none());
+    });
+}

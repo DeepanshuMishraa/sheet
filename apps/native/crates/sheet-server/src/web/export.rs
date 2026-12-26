@@ -43,7 +43,15 @@ impl State {
         }
         let images = self.images();
         let (made, failed) = sheet_render::Images::failing(|| wanted.run(&db, &doc, &images));
-        let (mime, bytes) = match made.map_err(|e| refused(409, &e))? {
+        let made = match made {
+            Ok(made) => made,
+            Err(e) => {
+                let mut err = refused(409, &e);
+                if wanted.svg.is_some() && let Some(h) = crate::header("X-Sheet-Svg", "1") { err.add_header(h); }
+                return Err(err);
+            }
+        };
+        let (mime, bytes) = match made {
             Rendered::Bytes(bytes) => ("application/octet-stream", bytes),
             // Older editors download raw SVG and don't know about notes.
             Rendered::Svg(file) if wanted.svg.is_none() => ("application/octet-stream", file.svg.into_bytes()),

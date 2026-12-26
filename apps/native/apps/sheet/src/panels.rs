@@ -126,7 +126,8 @@ pub struct ExportPreview {
 
 impl ExportPreview {
     pub fn current(&self, ed: &Editor) -> bool {
-        self.doc.ptr_eq(&std::sync::Arc::downgrade(&ed.doc))
+        ed.export_format.is_image()
+            && self.doc.ptr_eq(&std::sync::Arc::downgrade(&ed.doc))
             && self.svg == (ed.export_format == ExportFormat::Svg).then_some((ed.export_scale, ed.export_outline_text))
             && self.scope == ed.export_scope(Source::Panel)
     }
@@ -271,13 +272,18 @@ fn draw_export_preview(ed: &mut Editor) {
 }
 
 /// Redraws a canvas preview drawn while images were loading, if it still shows the design.
-pub fn refresh_awaiting_export_preview(ed: &mut Editor) {
-    let Some(preview) = ed.export_preview.as_ref().filter(|p| p.images == ImagesShown::Loading) else { return };
-    if preview.current(ed) {
-        draw_export_preview(ed);
-    } else {
+/// Returns `true` when an async preview (SVG or linked canvas) must be requested again.
+pub fn refresh_awaiting_export_preview(ed: &mut Editor) -> bool {
+    let Some(preview) = ed.export_preview.as_ref().filter(|p| p.images == ImagesShown::Loading) else { return false };
+    if !preview.current(ed) {
         ed.export_preview = None;
+        return false;
     }
+    if preview.svg.is_some() || crate::LINKED {
+        return true;
+    }
+    draw_export_preview(ed);
+    false
 }
 
 fn image_preview(ed: &Editor, root: Option<&str>) -> Result<rune::Pixels, String> {
@@ -403,7 +409,8 @@ pub fn export(t: &Theme, ed: &Editor) -> El {
         if let Some(preview) = ed.export_preview.as_ref().filter(|preview| preview.current(ed)) {
             body = body.child(label(title, ty::XS, t.muted_fg).key("export/preview-label")).child(el().key("export/image-preview").w_full().h(144.0)
                 .fill(t.well).pixels_fit(&preview.pixels, rune::SurfaceFit::Fit));
-            if let Some(note) = preview.images.note(tr!("Click Canvas preview")) {
+            let retry = if svg { tr!("Click SVG preview") } else { tr!("Click Canvas preview") };
+            if let Some(note) = preview.images.note(retry) {
                 body = body.child(label(note, ty::XS, t.muted_fg).key("export/preview-note").wrap().w_full());
             }
         }

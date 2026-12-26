@@ -897,6 +897,8 @@ async fn drawn(handle: &Handle, access: &Access, design: &str, files: &[(String,
                 made.notes.images_missing |= response.headers().has("X-Sheet-Images").unwrap_or(false);
                 made.push(name.clone(), rendered);
             }
+            // A desktop predating SVG options ignores additional_roots and can refuse a valid multi-selection.
+            409 if file.svg.is_some() && !response.headers().has("X-Sheet-Svg").unwrap_or(false) => return Ok(None),
             409 => return Err(String::from_utf8_lossy(&bytes).into_owned()),
             413 if file.svg.is_some() => return Ok(None),
             502..=504 => return Ok(None),
@@ -922,7 +924,8 @@ pub fn export(s: &App, files: Vec<(String, Request)>, then: impl FnOnce(Result<M
                     files.into_iter().try_for_each(|(name, file)| file.run(db, &doc, &images).map(|file| made.push(name, file)))
                 }));
                 result?;
-                made.notes.images_missing = pending || missing;
+                made.notes.images_pending = pending;
+                made.notes.images_missing = missing;
                 Ok(made)
             });
             then(made);

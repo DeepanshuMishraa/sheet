@@ -92,9 +92,9 @@ layer name and preset suffix. Keep names distinct and suffixes free of path
 characters.
 
 In the editor, right-click **Copy as SVG** to copy selected layers together
-at their combined bounds without the stage. With no layers selected, it copies
-the page with its stage. **Export → SVG** saves, copies or previews the area
-chosen in the panel. **Outline text** converts text to paths where possible
+at their combined bounds without the stage. With no layers selected,
+right-click blank canvas (or use a custom shortcut) to copy the page with its
+stage. **Export → SVG** saves, copies or previews the area chosen in the panel. **Outline text** converts text to paths where possible
 for SVG files, presets and copies in this tab. Leave it off for editable text.
 These controls do not change MCP requests.
 

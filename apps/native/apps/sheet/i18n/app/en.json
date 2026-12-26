@@ -211,6 +211,7 @@
   "Clear the component override before wrapping.": "Clear the component override before wrapping.",
   "Clear the existing component override before editing this SVG colour.": "Clear the existing component override before editing this SVG colour.",
   "Click Canvas preview": "Click Canvas preview",
+  "Click SVG preview": "Click SVG preview",
   "Click a shortcut to change it. Use + to add another.": "Click a shortcut to change it. Use + to add another.",
   "Click or drag on the canvas to comment.": "Click or drag on the canvas to comment.",
   "Click the branch at the top to switch, or to start a new one. Once committed, each branch keeps its own version of the design.": "Click the branch at the top to switch, or to start a new one. Once committed, each branch keeps its own version of the design.",

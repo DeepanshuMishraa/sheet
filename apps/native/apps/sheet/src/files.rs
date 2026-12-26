@@ -42,7 +42,10 @@ mod place {
     pub fn save(s: &mut App, tx: &mut Tx, name: String, bytes: Vec<u8>, notes: Notes) {
         let Some(design) = s.editor().map(|ed| ed.design.id.clone()) else { return };
         let options = FileDialogOptions { title: tr!("Export").into(), file_name: Some(name), ..Default::default() };
-        tx.save_file(options, move |s: &mut App, result, _| {
+        s.save_dialog_open = true;
+        tx.save_file(options, move |s: &mut App, result, tx| {
+            s.save_dialog_open = false;
+            tx.wake_after(std::time::Duration::ZERO);
             let message = match result {
                 Ok(Some(path)) => Some(match std::fs::write(&path, &bytes) {
                     Ok(()) => notice!("Exported {{0}}.", path.file_name().unwrap_or(path.as_os_str()).to_string_lossy()),
@@ -51,7 +54,7 @@ mod place {
                 Ok(None) => None,
                 Err(err) => Some(notice!("The save dialog could not open ({{0}}).", err)),
             };
-            if let Some(e) = s.editor_mut().filter(|e| e.design.id == design) && let Some(message) = message {
+            if let Some(e) = s.editor_by_id_mut(&design) && let Some(message) = message {
                 e.export_notice(Some(message), notes);
             }
         });
@@ -62,7 +65,10 @@ mod place {
         let notes = made.notes;
         let files = made.files;
         let options = FileDialogOptions { title: tr!("Export layer to folder").into(), ..Default::default() };
-        tx.open_folder(options, move |s: &mut App, result, _| {
+        s.save_dialog_open = true;
+        tx.open_folder(options, move |s: &mut App, result, tx| {
+            s.save_dialog_open = false;
+            tx.wake_after(std::time::Duration::ZERO);
             let message = match result {
                 Ok(Some(dir)) => {
                     let failed: Vec<String> = files.iter()
@@ -77,7 +83,7 @@ mod place {
                 Ok(None) => None,
                 Err(err) => Some(notice!("The folder dialog could not open ({{0}}). Nothing was exported.", err)),
             };
-            if let Some(e) = s.editor_mut().filter(|e| e.design.id == design) && let Some(message) = message {
+            if let Some(e) = s.editor_by_id_mut(&design) && let Some(message) = message {
                 e.export_notice(Some(message), notes);
             }
         });

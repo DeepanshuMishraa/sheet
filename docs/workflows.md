@@ -171,7 +171,7 @@ Image and PDF exports use the artwork’s bounds on open pages. A bounded page k
 
 ### Copy or export SVG
 
-Right-click **Copy as SVG** to copy one layer or several together, without grouping. Sheet keeps their positions and crops the SVG to their combined artwork, with no stage background. With nothing selected, it copies the current page with its stage. The command has no shortcut by default. You can assign one in **Settings → Keyboard shortcuts**.
+Right-click **Copy as SVG** to copy one layer or several together, without grouping. Sheet keeps their positions and crops the SVG to their combined artwork, with no stage background. With nothing selected, right-click blank canvas and choose **Copy as SVG** (or press your assigned shortcut) to copy the current page with its stage. The command has no shortcut by default. You can assign one in **Settings → Keyboard shortcuts**.
 
 In **Export → SVG**, **Export…**, **Copy SVG** and **SVG preview** use the same **Selection** or **Page** area. The right-click command always follows the selection instead. **Outline text** converts glyphs to paths where possible for files, layer presets and copies in this tab. Leave it off for editable text. **Raster scale** affects embedded raster effects (minimum 2×), not the SVG dimensions.
 

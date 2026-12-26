@@ -211,6 +211,7 @@
   "Clear the component override before wrapping.": "包裹前请清除组件覆盖。",
   "Clear the existing component override before editing this SVG colour.": "编辑此 SVG 颜色前，请清除现有的组件覆盖。",
   "Click Canvas preview": "点击“画布预览”",
+  "Click SVG preview": "点击“SVG 预览”",
   "Click a shortcut to change it. Use + to add another.": "点击快捷键进行更改。使用 + 添加更多。",
   "Click or drag on the canvas to comment.": "在画布上点击或拖动即可评论。",
   "Click the branch at the top to switch, or to start a new one. Once committed, each branch keeps its own version of the design.": "点击顶部的分支进行切换或新建。提交后，每个分支都会保留各自的设计版本。",

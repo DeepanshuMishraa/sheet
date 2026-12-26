@@ -307,6 +307,7 @@ impl RequestHead {
         let head = json!({
             "id": self.id, "gzip": gzip, "status": reply.status(), "mime": reply.content_type(),
             "missing": reply.header("X-Sheet-Images").is_some(), "stale": reply.header("X-Sheet-Stale").is_some(),
+            "svg": reply.header("X-Sheet-Svg").is_some(),
         });
         send.send(Out::Send(Message::text(head.to_string())))?;
         let mut reader = reply.into_reader();
@@ -542,5 +543,31 @@ mod tests {
         });
         assert_eq!(status, Some(200));
         assert!(db.is_public(&id).expect("published"));
+
+        // Relay forwards the SVG marker on SVG-option 409 refusals and omits it on legacy requests.
+        let export_route = format!("/design/{id}/export");
+        let auth = format!("Bearer {}", token["token"].as_str().expect("token"));
+        let export_head = |body: serde_json::Value| {
+            let bytes = body.to_string().into_bytes();
+            (0..50).find_map(|_| {
+                let mut req = request(&export_route, "POST");
+                req.auth = auth.clone();
+                req.bytes = bytes.clone();
+                let (tx, rx) = sync_channel(8);
+                req.forward(&web.state, &agent, addr, &tx, &AtomicBool::new(false)).expect("forward");
+                let Out::Send(Message::Text(head)) = rx.recv().expect("head") else { panic!("head") };
+                let head: serde_json::Value = serde_json::from_str(&head).expect("json");
+                if head["status"] == 503 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    None
+                } else { Some(head) }
+            }).expect("export response")
+        };
+        let tagged = export_head(json!({"format":"svg", "scale":1, "root":"no_such_node", "svg":{"additionalRoots":[],"outlineText":false}}));
+        assert_eq!(tagged["status"], 409);
+        assert_eq!(tagged["svg"], true);
+        let legacy = export_head(json!({"format":"svg", "scale":1, "root":"no_such_node"}));
+        assert_eq!(legacy["status"], 409);
+        assert_eq!(legacy["svg"], false);
     }
 }
