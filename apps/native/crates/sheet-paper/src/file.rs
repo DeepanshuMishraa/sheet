@@ -200,7 +200,7 @@ impl PaperFile {
             for root in writer.children(&canvas) {
                 let node = &self.data["nodes"][root];
                 let pos = (coordinate(node, "left", "x"), coordinate(node, "top", "y"));
-                writer.node(root, Parent::Canvas(Some(pos)), 0)?;
+                writer.node(root, Parent::Canvas(Some(pos)), 0, LayerState::default())?;
                 if writer.html.is_empty() { return Err(UNREADABLE.into()); }
                 let tree = empty.plan_html(&writer.html, Target::Append { parent: None }, CssScope::Global, None, FramePositioning::DeferToLayout)?;
                 writer.html.clear();
@@ -216,9 +216,11 @@ impl PaperFile {
                             e.order = child_order;
                             child_order += 1024.;
                         }
-                        if let Some(source) = e.attributes.remove("data-paper-state") {
-                            let layer = &self.data["nodes"][source];
-                            let flags = LayerState { locked: layer["isLocked"] == true, hidden: layer["isVisible"] == false };
+                        if let Some(marker) = e.attributes.remove("data-paper-state") {
+                            let flags = LayerState {
+                                locked: matches!(marker.as_str(), "locked" | "locked hidden"),
+                                hidden: matches!(marker.as_str(), "hidden" | "locked hidden"),
+                            };
                             state = Some(Operation::LayerSetState { id: e.id.clone(), state: flags });
                         }
                     }

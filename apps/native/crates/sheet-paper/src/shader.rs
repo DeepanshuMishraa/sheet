@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::Writer;
+use crate::{LayerState, Writer, state_attribute};
 use crate::style::{Styles, escape, faded, kebab};
 
 /// The fill Paper puts behind each shader that has a `colorBack`.
@@ -37,9 +37,9 @@ pub fn back(name: &str) -> Option<&'static str> {
 }
 
 impl Writer<'_> {
-    pub(crate) fn shader(&mut self, name: &str, label: &str, params: Map<String, Value>, styles: &Styles) {
-        self.html.push_str(&format!("<div data-name=\"{}\" data-shader=\"{}\" data-shader-params=\"{}\"{}></div>",
-            escape(label), escape(&slug(name)), escape(&Value::Object(params).to_string()), styles.attribute()));
+    pub(crate) fn shader(&mut self, name: &str, label: &str, params: Map<String, Value>, styles: &Styles, state: LayerState) {
+        self.html.push_str(&format!("<div{} data-name=\"{}\" data-shader=\"{}\" data-shader-params=\"{}\"{}></div>",
+            state_attribute(state), escape(label), escape(&slug(name)), escape(&Value::Object(params).to_string()), styles.attribute()));
     }
 
     /// A shader's settings, from the props of a layer or of component code. Paper leaves out

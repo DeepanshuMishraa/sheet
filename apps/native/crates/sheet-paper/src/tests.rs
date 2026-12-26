@@ -656,6 +656,64 @@ mod files {
     }
 
     #[test]
+    fn importing_locks_beside_an_existing_lock_keeps_both_and_cannot_insert_under_it() {
+        use sheet_model::{ApplyError, LayerState, Node, Operation};
+        let file = from_snapshot(&file_link(URL).unwrap(), &snapshot().to_string()).unwrap();
+        let doc = Document::empty("test", "Before", 0.);
+        let mut existing = doc.import_html("<div>Keep</div>", sheet_model::html::Target::Append { parent: None }).unwrap();
+        let original = &existing.roots[0];
+        let locked = LayerState { locked: true, hidden: false };
+        existing.operations.push(Operation::LayerSetState { id: original.clone(), state: locked });
+        let before = doc.apply(&Transaction::new("Existing", existing.operations)).unwrap().document;
+        let mut plan = file.plan(&before).unwrap();
+        let imported = &plan.roots[1];
+        let result = before.apply(&Transaction::new("Import", plan.operations.clone())).unwrap();
+        for id in [original, imported] {
+            assert_eq!(result.document.layer_state(id), locked);
+        }
+        let undone = result.document.apply(&result.inverse).unwrap();
+        assert_eq!(undone.document, before);
+        assert_eq!(before.apply(&undone.inverse).unwrap().document, result.document);
+
+        for op in &mut plan.operations {
+            if let Operation::NodeInsert { node: Node::Element(e) } = op && &e.id == imported {
+                e.parent_id = Some(original.clone());
+            }
+        }
+        assert!(matches!(before.apply(&Transaction::new("Under lock", plan.operations)),
+            Err(ApplyError::Locked { id }) if &id == original));
+    }
+
+    #[test]
+    fn every_root_of_a_hidden_locked_component_gets_its_state() {
+        let mut data = snapshot();
+        data["file"]["components"] = json!({"Pair":{
+            "name":"Pair","compiled":{"code":"exports.default = () => [$j('div', {}, 'One'), $j('div', {}, 'Two')]"}
+        }});
+        for id in ["a", "c"] {
+            let item = &mut data["file"]["nodes"][id];
+            item["ref"] = json!({"id":"Pair"});
+            item["isLocked"] = json!(true);
+            item["isVisible"] = json!(false);
+        }
+        let file = from_snapshot(&file_link(URL).unwrap(), &data.to_string()).unwrap();
+        let before = Document::empty("test", "Before", 0.);
+        let plan = file.plan(&before).unwrap();
+        let result = before.apply(&Transaction::new("Paper", plan.operations)).unwrap();
+        let doc = &result.document;
+        assert_eq!(plan.roots.len(), 4);
+        let children = doc.ordered_children(Some(&plan.roots[0]));
+        assert_eq!(children.len(), 3);
+        for id in [plan.roots[1].as_str(), &plan.roots[2], children[0].id(), children[1].id()] {
+            assert_eq!(doc.layer_state(id), sheet_model::LayerState { locked: true, hidden: true });
+        }
+        assert_eq!(doc.layer_state(&plan.roots[0]), sheet_model::LayerState::default());
+        assert!(!doc.layer_state(children[2].id()).locked);
+        assert!(!doc.to_json().contains("data-paper-state"));
+        assert_eq!(doc.apply(&result.inverse).unwrap().document, before);
+    }
+
+    #[test]
     fn named_slots_come_from_the_relationship_and_use_the_file_component() {
         let mut data = snapshot();
         data["file"]["components"] = json!({"Card":{
