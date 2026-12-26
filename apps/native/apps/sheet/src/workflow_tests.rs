@@ -2240,6 +2240,135 @@ fn dragging_a_layer_snaps_it_to_a_sibling_and_command_moves_it_freely() {
 }
 
 #[test]
+fn dragging_one_or_several_layers_matches_the_gap_live_and_saves_once() {
+    use rune::{Mods, PhysicalInput};
+    for group in [false, true] {
+        let mut app = App::init_at(":memory:".into(), true);
+        app.create();
+        app.with_editor(|ed, db| {
+            ed.add_rect(db, [80., 80., 60., 80.]);
+            ed.add_rect(db, [156., 80., 60., 80.]);
+            // Stagger the heights so there are no alignment guides to force a redraw.
+            ed.add_rect(db, [340., 92., 40., 40.]);
+            if group {
+                ed.add_rect(db, [400., 92., 40., 40.]);
+                // Rounding the held layer's authored left a second time on release
+                // would pull the other layer one point off the preview.
+                for (i, left) in [(2, "339.6px"), (3, "400.4px")] {
+                    ed.patch_styles(db, &ed.doc.roots[i].clone(), [("left".into(), Some(left.into()))].into(), "Place");
+                }
+                ed.select_pointer(ed.doc.roots[2].clone(), true);
+            }
+            ed.fitted = true;
+            ed.set_camera([60., 60.], 2.);
+        });
+        let mut rt = rune::Runtime::new(app, crate::view, (1440., 900.), rune::Env::default());
+        rt.hooks.on_mods = Some(crate::on_modifiers);
+        rt.frame(0.);
+        rt.frame(0.001);
+        let ed = rt.state.editor().expect("editor");
+        let before = ed.doc.clone();
+        let revision = ed.revision();
+        let ids = &before.roots[2..];
+        let starts: Vec<_> = ids.iter().map(|id| {
+            let [x, y, ..] = ed.displayed_rect(id).expect("layer");
+            [ed.viewport[0] + ed.pan[0] + x * ed.zoom, ed.viewport[1] + ed.pan[1] + y * ed.zoom]
+        }).collect();
+        let [left, top] = *starts.last().expect("held layer");
+        let (x, y) = (left + 20. * ed.zoom, top + 20. * ed.zoom);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        // The left of the selection is at 234, two page points past the 16-point gap.
+        rt.pointer_move(x - 212., y);
+        rt.frame(1.);
+        for (i, mods) in [Mods::NONE, Mods::CMD, Mods::NONE, Mods::CTRL, Mods::NONE].into_iter().enumerate() {
+            rt.physical_input(PhysicalInput::Modifiers(mods));
+            rt.frame(1.1 + i as f64 * 0.1);
+            let guided = !mods.cmd && !mods.ctrl;
+            assert!(rt.find("snap-guide/0").is_none());
+            for (gap, centre) in [148., 224.].into_iter().enumerate() {
+                let measure = rt.find(&format!("snap-gap/{gap}"));
+                assert_eq!(measure.is_some(), guided);
+                let key = format!("snap-distance/{gap}");
+                let pill = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(&key));
+                assert_eq!(pill.as_ref().and_then(|e| e.text.as_deref()), guided.then_some("16"));
+                if let Some((mid, _)) = measure {
+                    let ed = rt.state.editor().expect("editor");
+                    assert!((mid - (ed.viewport[0] + ed.pan[0] + centre * ed.zoom)).abs() <= 0.5);
+                    assert!((mid - rt.find(&key).expect("distance").0).abs() <= 0.5);
+                }
+            }
+            for (id, start) in ids.iter().zip(&starts) {
+                let shown = rt.presented(id).expect("preview").0;
+                assert_eq!(shown[0] - start[0], if guided { -216. } else { -212. });
+            }
+            let ed = rt.state.editor().expect("editor");
+            assert_eq!(ed.doc, before);
+            assert_eq!(ed.revision(), revision);
+        }
+        rt.pointer_up(x - 212., y);
+        rt.frame(2.);
+        assert!(rt.find("snap-gap/0").is_none() && rt.find("snap-distance/0").is_none());
+        rt.state.with_editor(|ed, db| {
+            assert_eq!(ed.revision(), revision + 1);
+            for (id, x) in ids.iter().zip([232., 292.]) {
+                assert_eq!(ed.displayed_rect(id), Some([x, 92., 40., 40.]));
+            }
+            ed.undo(db);
+            same_design(&ed.doc, &before);
+        });
+    }
+}
+
+#[test]
+fn dragging_a_selection_snaps_its_centre_without_pulling_the_shift_locked_axis() {
+    use rune::{Mods, PhysicalInput};
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| {
+        ed.add_rect(db, [80., 80., 100., 60.]);
+        ed.add_rect(db, [340., 84., 40., 40.]);
+        ed.add_rect(db, [440., 84., 40., 40.]);
+        ed.select_pointer(ed.doc.roots[1].clone(), true);
+        ed.fitted = true;
+        ed.set_camera([60., 60.], 1.);
+    });
+    let mut rt = rune::Runtime::new(app, crate::view, (1440., 900.), rune::Env::default());
+    rt.hooks.on_mods = Some(crate::on_modifiers);
+    rt.frame(0.);
+    rt.frame(0.001);
+    let ed = rt.state.editor().expect("editor");
+    let before = ed.doc.clone();
+    let revision = ed.revision();
+    let (x, y) = (ed.viewport[0] + ed.pan[0] + 360., ed.viewport[1] + ed.pan[1] + 104.);
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::SHIFT));
+    rt.pointer_move(x - 276., y + 1.);
+    rt.frame(1.);
+    // The pair's centre catches at 130. Only releasing Shift lets the tops catch too.
+    for (at, mods, dy) in [(1.1, Mods::SHIFT, 0.), (1.2, Mods::NONE, -4.), (1.3, Mods::SHIFT, 0.)] {
+        rt.physical_input(PhysicalInput::Modifiers(mods));
+        rt.frame(at);
+        let ed = rt.state.editor().expect("editor");
+        let crate::editor::Gesture::Moving { moved, .. } = &ed.gesture else { panic!("moving") };
+        assert_eq!(*moved, [-280., dy]);
+        assert_eq!(rt.find("snap-guide/1").is_some(), !mods.shift);
+        assert_eq!(ed.doc, before);
+        assert_eq!(ed.revision(), revision);
+    }
+    rt.pointer_up(x - 276., y + 1.);
+    rt.frame(2.);
+    rt.state.with_editor(|ed, db| {
+        assert_eq!(ed.revision(), revision + 1);
+        assert_eq!(ed.displayed_rect(&before.roots[1]), Some([60., 84., 40., 40.]));
+        assert_eq!(ed.displayed_rect(&before.roots[2]), Some([160., 84., 40., 40.]));
+        ed.undo(db);
+        same_design(&ed.doc, &before);
+    });
+}
+
+#[test]
 fn resizing_an_edge_snaps_to_a_sibling_and_command_lets_it_go() {
     use rune::{Mods, PhysicalInput};
     let mut app = App::init_at(":memory:".into(), true);

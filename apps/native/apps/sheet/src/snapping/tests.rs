@@ -1,20 +1,20 @@
-use super::{Guide, Snapping};
+use super::{GapGuide, Guide, Snapping};
 
 fn snapping(rect: [f32; 4], targets: &[[f32; 4]]) -> Snapping {
-    Snapping { rect, targets: targets.to_vec(), ..Default::default() }
+    Snapping { rect, siblings: targets.to_vec(), ..Default::default() }
 }
 
 #[test]
 fn an_edge_within_reach_catches_and_draws_one_guide_across_both_boxes() {
     let mut snap = snapping([0., 200., 50., 50.], &[[100., 0., 80., 40.]]);
-    assert_eq!(snap.apply([96., 0.], 6.), [100., 0.]);
+    assert_eq!(snap.apply([96., 0.], 6., None), [100., 0.]);
     assert_eq!(snap.guides, [Guide { vertical: true, at: 100., from: 0., to: 250. }]);
 }
 
 #[test]
 fn centres_catch_each_other_on_whole_points() {
     let mut snap = snapping([0., 0., 51., 20.], &[[100., 100., 100., 100.]]);
-    let moved = snap.apply([123., 138.], 3.);
+    let moved = snap.apply([123., 138.], 3., None);
     // Exactly centred would be x = 124.5, which layout cannot draw.
     assert_eq!(moved, [125., 140.]);
     assert_eq!(snap.guides.len(), 2);
@@ -25,24 +25,209 @@ fn boxes_abut_but_a_centre_ignores_an_edge() {
     let target = [[100., 0., 100., 100.]];
     let mut snap = snapping([0., 300., 40., 40.], &target);
     // Its right edge meets the target's left edge.
-    assert_eq!(snap.apply([58., 0.], 6.), [60., 0.]);
+    assert_eq!(snap.apply([58., 0.], 6., None), [60., 0.]);
     // Its centre over the target's left edge is not an alignment.
-    assert_eq!(snap.apply([80., 0.], 6.), [80., 0.]);
+    assert_eq!(snap.apply([80., 0.], 6., None), [80., 0.]);
     assert!(snap.guides.is_empty());
 }
 
 #[test]
 fn the_nearest_line_wins_and_nothing_catches_out_of_reach() {
     let mut snap = snapping([0., 500., 10., 10.], &[[100., 0., 50., 50.], [103., 60., 50., 50.]]);
-    assert_eq!(snap.apply([102., 0.], 6.)[0], 103.);
-    assert_eq!(snap.apply([30., 0.], 6.), [30., 0.]);
+    assert_eq!(snap.apply([102., 0.], 6., None)[0], 103.);
+    assert_eq!(snap.apply([30., 0.], 6., None), [30., 0.]);
 }
 
 #[test]
 fn targets_on_one_line_share_a_guide() {
     let mut snap = snapping([0., 100., 30., 30.], &[[50., 0., 20., 20.], [50., 200., 60., 20.]]);
-    snap.apply([49., 0.], 6.);
+    snap.apply([49., 0.], 6., None);
     assert_eq!(snap.guides, [Guide { vertical: true, at: 50., from: 0., to: 220. }]);
+}
+
+#[test]
+fn a_row_or_column_extends_by_its_existing_gap_in_either_direction() {
+    let mut row = snapping([0., 10., 40., 20.], &[[56., 0., 40., 60.], [0., 0., 40., 60.]]);
+    assert_eq!(row.apply([109., 0.], 6., None), [112., 0.]);
+    assert_eq!(row.gaps, [
+        GapGuide { vertical: false, at: 20., from: 40., to: 56. },
+        GapGuide { vertical: false, at: 20., from: 96., to: 112. },
+    ]);
+    assert!(row.gaps.iter().all(|g| g.distance() == 16.));
+    assert_eq!(row.apply([-54., 0.], 6., None), [-56., 0.]);
+    assert_eq!(row.gaps[0], GapGuide { vertical: false, at: 20., from: -16., to: 0. });
+
+    let mut column = snapping([10., 0., 20., 40.], &[[0., 0., 60., 40.], [0., 56., 60., 40.]]);
+    assert_eq!(column.apply([0., 115.], 6., None), [0., 112.]);
+    assert_eq!(column.gaps, [
+        GapGuide { vertical: true, at: 20., from: 40., to: 56. },
+        GapGuide { vertical: true, at: 20., from: 96., to: 112. },
+    ]);
+    assert_eq!(column.apply([0., -53.], 6., None), [0., -56.]);
+    assert_eq!(column.gaps[0], GapGuide { vertical: true, at: 20., from: -16., to: 0. });
+}
+
+#[test]
+fn a_middle_layer_splits_the_space_between_its_neighbours() {
+    let mut snap = snapping([200., 10., 40., 20.], &[[0., 0., 40., 60.], [112., 0., 80., 60.]]);
+    assert_eq!(snap.apply([-141., 0.], 6., None), [-144., 0.]);
+    assert_eq!(snap.gaps, [
+        GapGuide { vertical: false, at: 20., from: 40., to: 56. },
+        GapGuide { vertical: false, at: 20., from: 96., to: 112. },
+    ]);
+    // An odd point left over cannot be split evenly in whole-point layout.
+    let mut snap = snapping([200., 10., 40., 20.], &[[0., 0., 40., 60.], [113., 0., 80., 60.]]);
+    assert_eq!(snap.apply([-141., 0.], 6., None), [-141., 0.]);
+    assert!(snap.gaps.is_empty());
+}
+
+#[test]
+fn spacing_can_catch_both_axes_and_measures_the_final_overlap() {
+    let mut snap = snapping([0., 0., 40., 40.], &[
+        [0., 100., 40., 70.], [56., 100., 40., 70.],
+        [100., 0., 70., 40.], [100., 56., 70., 40.],
+    ]);
+    assert_eq!(snap.apply([110., 111.], 6., None), [112., 112.]);
+    assert_eq!(snap.gaps, [
+        GapGuide { vertical: false, at: 132., from: 40., to: 56. },
+        GapGuide { vertical: false, at: 132., from: 96., to: 112. },
+        GapGuide { vertical: true, at: 132., from: 40., to: 56. },
+        GapGuide { vertical: true, at: 132., from: 96., to: 112. },
+    ]);
+}
+
+#[test]
+fn unrelated_rows_touching_boxes_and_parent_edges_do_not_define_gaps() {
+    let pair = [[0., 0., 40., 60.], [56., 0., 40., 60.]];
+    let mut snap = snapping([0., 0., 40., 20.], &pair);
+    for y in [60., 100., 58.] {
+        // At 58 the perpendicular edge catches, leaving the boxes just touching.
+        assert_eq!(snap.apply([109., y], 6., None)[0], 109.);
+        assert!(snap.gaps.is_empty());
+    }
+    let mut column = snapping([100., 0., 20., 40.], &[[0., 0., 60., 40.], [0., 56., 60., 40.]]);
+    assert_eq!(column.apply([0., 109.], 6., None), [0., 109.]);
+    assert!(column.gaps.is_empty());
+
+    // The moving box overlaps both neighbours, but they don't overlap each other.
+    let mut snap = snapping([0., 0., 40., 20.], &[pair[0], [56., 60., 40., 60.]]);
+    assert_eq!(snap.apply([109., 50.], 6., None)[0], 109.);
+    assert!(snap.gaps.is_empty());
+    let mut snap = snapping([0., 0., 40., 20.], &pair[..1]);
+    snap.parent = Some(pair[1]);
+    assert_eq!(snap.apply([109., 10.], 6., None)[0], 109.);
+    assert!(snap.gaps.is_empty());
+    for gap in [-1., 0., 0.5] {
+        let mut snap = snapping([0., 10., 40., 20.], &[pair[0], [40. + gap, 0., 40., 60.]]);
+        snap.apply([80. + 2. * gap, 0.], 6., None);
+        assert!(snap.gaps.is_empty());
+    }
+}
+
+#[test]
+fn a_tall_selection_uses_the_closest_gap_across_rows_and_never_skips_an_intervening_card() {
+    let mut snap = snapping([0., 0., 40., 90.], &[
+        [0., 0., 40., 40.], [56., 0., 40., 40.],
+        [4., 50., 40., 40.], [59., 50., 40., 40.],
+    ]);
+    // Both rows overlap the selection. The upper one lands at 112, the lower one at 114.
+    assert_eq!(snap.apply([111., 0.], 6., None)[0], 112.);
+    assert_eq!(snap.gaps[0].at, 20.);
+    assert_eq!(snap.apply([115., 0.], 6., None)[0], 114.);
+    assert_eq!(snap.gaps[0].at, 70.);
+
+    let mut blocked = snapping([0., 10., 40., 20.], &[
+        [0., 0., 40., 60.], [56., 0., 40., 60.], [100., 0., 24., 60.],
+    ]);
+    assert_eq!(blocked.apply([109., 0.], 6., None)[0], 109.);
+    assert!(blocked.gaps.is_empty());
+}
+
+#[test]
+fn closest_catch_wins_with_stable_line_priority_on_ties() {
+    let mut snap = snapping([0., 10., 40., 20.], &[
+        [0., 0., 40., 60.], [56., 0., 40., 60.], [118., 150., 80., 20.],
+    ]);
+    for (x, expected) in [(114., 112.), (115., 118.), (116., 118.), (115., 118.)] {
+        assert_eq!(snap.apply([x, 0.], 6., None)[0], expected);
+        assert_eq!(snap.gaps.len(), if expected == 112. { 2 } else { 0 });
+        assert_eq!(snap.guides.len(), usize::from(expected == 118.));
+    }
+    // A coincident alignment and gap should show both.
+    let mut snap = snapping([0., 10., 40., 20.], &[
+        [0., 0., 40., 60.], [56., 0., 40., 60.], [112., 150., 80., 20.],
+    ]);
+    assert_eq!(snap.apply([110., 0.], 6., None)[0], 112.);
+    assert_eq!(snap.guides.len(), 1);
+    assert_eq!(snap.gaps.len(), 2);
+}
+
+#[test]
+fn selected_siblings_snap_by_their_union_not_the_held_box_or_its_contents() {
+    let mut app = crate::App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| {
+        ed.add_rect(db, [20., 20., 600., 400.]);
+        ed.add_rect(db, [60., 80., 40., 60.]);
+        ed.add_rect(db, [116., 80., 40., 60.]);
+        ed.add_rect(db, [340., 90., 40., 20.]);
+        ed.add_rect(db, [400., 90., 40., 20.]);
+        ed.add_rect(db, [350., 95., 12., 10.]);
+        let mut ids = ed.index.children(&ed.doc.roots[0]).to_vec();
+        let child = ids.pop().expect("child");
+        ed.move_layer(db, &child, Some((&ids[2], sheet_model::pages::DropZone::Inside)));
+        assert_eq!(ed.index.children(&ids[2]), [child]);
+        ed.select(Some(ids[2].clone()));
+        ed.select_pointer(ids[3].clone(), true);
+        for held in &ids[2..] {
+            let super::Gesture::Moving { mut snap, .. } = ed.begin_move(held) else { panic!("moving") };
+            assert_eq!(snap.rect, [340., 90., 100., 20.]);
+            assert_eq!(snap.siblings, [[60., 80., 40., 60.], [116., 80., 40., 60.]]);
+            assert_eq!(snap.parent, Some([20., 20., 600., 400.]));
+            // Left edge, sibling centre, frame centre, then extend the row.
+            assert_eq!(snap.apply([-277., 0.], 6., None)[0], -280.);
+            assert_eq!(snap.apply([-251., 0.], 6., None)[0], -254.);
+            assert_eq!(snap.apply([-67., 0.], 6., None)[0], -70.);
+            assert_eq!(snap.apply([-165., 0.], 6., None)[0], -168.);
+            assert_eq!(snap.gaps, [
+                GapGuide { vertical: false, at: 100., from: 100., to: 116. },
+                GapGuide { vertical: false, at: 100., from: 156., to: 172. },
+            ]);
+        }
+    });
+}
+
+#[test]
+fn spacing_respects_screen_slop_reach_and_live_modifiers() {
+    use rune::Mods;
+    let mut app = crate::App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| {
+        ed.add_page(db);
+        ed.add_rect(db, [0., 0., 40., 60.]);
+        ed.add_rect(db, [56., 0., 40., 60.]);
+        ed.add_rect(db, [107., 10., 40., 20.]);
+        ed.set_camera([0., 0.], 2.);
+        ed.gesture = ed.begin_move(ed.selected.as_deref().expect("layer"));
+        let preview = |ed: &super::Editor| {
+            let super::Gesture::Moving { moved, snap, .. } = &ed.gesture else { panic!("moving") };
+            (*moved, snap.gaps.len())
+        };
+        assert!(!ed.steer_move([super::SLOP, 0.], Mods::NONE));
+        assert_eq!(preview(ed), ([1.5, 0.], 0));
+        assert!(!ed.steer_move([17., 0.], Mods::NONE));
+        assert!(ed.steer_move([16., 0.], Mods::NONE));
+        for free in [Mods::CMD, Mods::CTRL] {
+            assert_eq!(preview(ed), ([5., 0.], 2));
+            ed.drag_modifiers(free);
+            assert_eq!(preview(ed), ([8., 0.], 0));
+            assert!(!ed.snap_guides_showing());
+            ed.drag_modifiers(Mods::NONE);
+            assert!(ed.snap_guides_showing());
+        }
+        assert!(ed.steer_move([17., 0.], Mods::NONE), "clear the last pair on leaving");
+        assert!(!ed.snap_guides_showing());
+    });
 }
 
 #[test]
@@ -50,10 +235,10 @@ fn zoomed_in_a_centre_that_cannot_be_drawn_is_not_claimed() {
     // At 16x, half a point is 8 screen points: far enough to see the guide miss.
     let reach = super::REACH / 16.;
     let mut snap = snapping([0., 0., 51., 20.], &[[100., 100., 100., 100.]]);
-    assert_eq!(snap.apply([124.4, 0.], reach), [124.4, 0.]);
+    assert_eq!(snap.apply([124.4, 0.], reach, None), [124.4, 0.]);
     assert!(snap.guides.is_empty());
     // An edge that whole points can meet still catches.
-    assert_eq!(snap.apply([99.8, 0.], reach), [100., 0.]);
+    assert_eq!(snap.apply([99.8, 0.], reach, None), [100., 0.]);
     assert_eq!(snap.guides.len(), 1);
 }
 

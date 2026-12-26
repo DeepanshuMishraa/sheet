@@ -1706,23 +1706,6 @@ fn overlay(t: &Theme, ed: &Editor, scale: f32) -> El {
                 .child(label(name.clone(), ty::SM, Color::WHITE).truncate().max_w(180.0)));
         }
     }
-    // What a dragged layer or a resized edge has caught on.
-    let snapped = match &ed.gesture {
-        Gesture::Moving { snap, .. } | Gesture::Resizing { snap, .. } => Some(&snap.guides),
-        _ => None,
-    };
-    if let Some(guides) = snapped {
-        let z = ed.zoom;
-        for (i, guide) in guides.iter().enumerate() {
-            let (at, from, length) = (guide.at * z, guide.from * z, ((guide.to - guide.from) * z).max(1.0));
-            let line = el().key(format!("snap-guide/{i}")).fill(Color::srgb(0xff3b7f));
-            layer = layer.child(if guide.vertical {
-                line.absolute(at - 0.5, from).size(1.0, length)
-            } else {
-                line.absolute(from, at - 0.5).size(length, 1.0)
-            });
-        }
-    }
     // Where a dragged flow layer will land: a line in the gap it will take.
     if let Gesture::Reordering { drop: Some(drop), .. } = &ed.gesture {
         let [x, y, w, h] = drop.line;
@@ -1799,6 +1782,10 @@ fn overlay(t: &Theme, ed: &Editor, scale: f32) -> El {
                 el().px(6.0).py(2.0).radius(6.0).fill(tint).child(label(size, ty::MONO_XS, Color::WHITE)),
             )));
     }
+    // Keep measurements above the selection outline and its size label.
+    if let Gesture::Moving { snap, .. } | Gesture::Resizing { snap, .. } = &ed.gesture {
+        layer = snap_overlay(layer, snap, ed.zoom);
+    }
     if let Gesture::Drawing { start, now } = &ed.gesture {
         let [x, y, w, h] = drag_rect(*start, *now);
         let z = ed.zoom;
@@ -1820,6 +1807,48 @@ fn overlay(t: &Theme, ed: &Editor, scale: f32) -> El {
         layer = layer.child(pen_preview(t, ed));
     }
     crate::prototype::outline(t, ed, layer)
+}
+
+/// Positions zoom with the canvas, but the strokes, end ticks and distance pills
+/// stay the same size on screen.
+fn snap_overlay(mut layer: El, snap: &crate::snapping::Snapping, zoom: f32) -> El {
+    let pink = Color::srgb(0xff3b7f);
+    let line = |vertical, at: f32, from: f32, to: f32| {
+        let length = ((to - from) * zoom).max(1.0);
+        let stroke = el().fill(pink);
+        if vertical {
+            stroke.absolute(at * zoom - 0.5, from * zoom).size(1.0, length)
+        } else {
+            stroke.absolute(from * zoom, at * zoom - 0.5).size(length, 1.0)
+        }
+    };
+    for (i, g) in snap.guides.iter().enumerate() {
+        layer = layer.child(line(g.vertical, g.at, g.from, g.to).key(format!("snap-guide/{i}")));
+    }
+    let mut previous = None;
+    for (i, g) in snap.gaps.iter().enumerate() {
+        layer = layer.child(line(g.vertical, g.at, g.from, g.to).key(format!("snap-gap/{i}")));
+        let tick = 3.0 / zoom;
+        for end in [g.from, g.to] {
+            layer = layer.child(line(!g.vertical, end, g.at - tick, g.at + tick));
+        }
+        let text = g.distance().to_string();
+        let width = rune::text::measure(&text, &[], ty::MONO_XS, None).0.ceil() + 10.0;
+        let mid = (g.from + g.to) * zoom / 2.0;
+        // Centre along the gap. If the pills would overlap when zoomed out, put
+        // the second one on the opposite side of the measure.
+        let extent = if g.vertical { 18.0 } else { width };
+        let flip = previous.is_some_and(|(vertical, last)| vertical == g.vertical && mid - last < extent + 2.0);
+        previous = Some((g.vertical, mid));
+        let (x, y) = if g.vertical {
+            (g.at * zoom + if flip { -width - 5.0 } else { 5.0 }, mid - 9.0)
+        } else {
+            (mid - width / 2.0, g.at * zoom + if flip { 5.0 } else { -23.0 })
+        };
+        layer = layer.child(el().absolute(x, y).size(width, 18.0).center().radius(9.0).fill(pink)
+            .child(label(text, ty::MONO_XS, Color::WHITE).key(format!("snap-distance/{i}"))));
+    }
+    layer
 }
 
 /// The selected auto-layout frame's padding and gap handles: a pill in each band (kept a
@@ -2527,10 +2556,8 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx, sp
             Gesture::Moving { id, rest, .. } => {
                 // A slot takes one layer.
                 let id = rest.is_empty().then(|| id.clone());
-                // ⌘ or Ctrl moves freely.
-                let mods = tx.mods();
                 // Guides are part of the view, so it rebuilds while any are showing or leaving.
-                let guided = ed.steer_move([d.dx, d.dy], mods.cmd || mods.ctrl);
+                let guided = ed.steer_move([d.dx, d.dy], tx.mods());
                 if !id.is_some_and(|id| ed.preview_slot_drop(&id, at)) && !guided {
                     tx.live_only();
                 }
@@ -2547,15 +2574,23 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx, sp
             let clicked = matches!(gesture, Gesture::Moving { .. } | Gesture::Reordering { .. } | Gesture::Inert)
                 && !d.cancelled() && !d.press_mods().shift && d.dx.hypot(d.dy) <= crate::snapping::SLOP;
             match gesture {
-                Gesture::Moving { id, left, top, rest, moved, .. } if !d.cancelled() && (moved[0].abs() > 0.01 || moved[1].abs() > 0.01) => {
+                Gesture::Moving { id, left, top, rest, moved, snap } if !d.cancelled() && (moved[0].abs() > 0.01 || moved[1].abs() > 0.01) => {
                     crate::widgets::thud(tx);
                     if let Some(slot) = slot_drop {
                         ed.move_to_slot(db, &id, &slot);
                     } else if rest.is_empty() && ed.instance_leaves_frame(&id, at) {
                         ed.commit_instance_canvas_drop(db, &id, moved);
                     } else {
-                        // The held layer lands on whole points and the rest keep their distance.
-                        let by = [(left + moved[0]).round() - left, (top + moved[1]).round() - top];
+                        // A snapped group already moved by whole points. Rounding the held
+                        // layer's fractional CSS offset again can shift the far edge a pixel.
+                        let by = [0, 1].map(|axis| {
+                            let start = [left, top][axis];
+                            if moved[axis] == 0.0 || !rest.is_empty() && snap.caught(axis) {
+                                moved[axis]
+                            } else {
+                                (start + moved[axis]).round() - start
+                            }
+                        });
                         let layers: Vec<_> = std::iter::once((id, left, top)).chain(rest).collect();
                         ed.commit_move(db, &layers, by);
                     }
