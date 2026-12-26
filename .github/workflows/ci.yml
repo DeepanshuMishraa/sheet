@@ -84,9 +84,10 @@ jobs:
           skip=()
           if [[ "$RUNNER_OS" == Linux ]]; then
             # The limits were set on hardware GPUs. Ubuntu 22.04's software one (Mesa 23.2)
-            # smooths these edges differently, the same way every time. macOS compares them.
+            # smooths these edges and scaled color-emoji bitmaps differently. macOS compares them.
             for name in borders::double_round inline::a_group \
-              letters::in_a_box letters::right_to_left letters::some_filled_in_two_places; do
+              letters::in_a_box letters::pictures_of_faces \
+              letters::right_to_left letters::some_filled_in_two_places; do
               skip+=(--skip "pixels::$name")
             done
           fi
