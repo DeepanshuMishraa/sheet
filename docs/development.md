@@ -210,7 +210,7 @@ bun run build
 
 ## CI and release workflow
 
-[.github/workflows/ci.yml](../.github/workflows/ci.yml) runs on pull requests and `main` when the native app, the web relay or the workflow changes. It typechecks the web version, runs the relay's `store: …` tests, and runs `cargo test --workspace` on Ubuntu 22.04 and macOS. Linux runners have no GPU, so it installs Mesa's software Vulkan driver. `RUNE_ALLOW_NO_GPU=1` is not enough there: captures then use the CPU painter, which leaves out blends and skews, and the tests that compare pixels fail.
+[.github/workflows/ci.yml](../.github/workflows/ci.yml) runs on pull requests and `main` when the native app, embedded skill or capture assets, or the workflow changes. It typechecks the web version and runs `cargo test --workspace` on Ubuntu 22.04 and macOS. Linux runners have no GPU, so it installs Mesa's software Vulkan driver. `RUNE_ALLOW_NO_GPU=1` is not enough there: captures then use the CPU painter, which leaves out blends and skews, and the tests that compare pixels fail. [.github/workflows/web-relay.yml](../.github/workflows/web-relay.yml) runs the relay syntax checks and `store: …` tests when `apps/web/` changes without starting native Rust builds.
 
 [.github/workflows/release.yml](../.github/workflows/release.yml) runs only when a `vX.Y.Z` tag is pushed:
 

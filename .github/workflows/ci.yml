@@ -9,7 +9,8 @@ on:
     paths:
       - "apps/native/**"
       - "!apps/native/**/*.md"
-      - "apps/web/**"
+      - "skills/sheet-design-guide/**"
+      - "extensions/browser-capture/generated/**"
       - ".github/actions/setup-native/**"
       - ".github/workflows/ci.yml"
   push:
@@ -17,7 +18,8 @@ on:
     paths:
       - "apps/native/**"
       - "!apps/native/**/*.md"
-      - "apps/web/**"
+      - "skills/sheet-design-guide/**"
+      - "extensions/browser-capture/generated/**"
       - ".github/actions/setup-native/**"
       - ".github/workflows/ci.yml"
 
@@ -31,25 +33,13 @@ permissions:
 
 jobs:
   web:
-    name: Web editor and relay
+    name: Web editor
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: "1.4.2"
-
-      # The other relay tests need `wrangler dev`; see docs/development.md.
-      - name: Check the relay
-        working-directory: apps/web
-        run: |
-          node --check worker.mjs
-          node --check sync.mjs
-          bun test --test-name-pattern '^store: ' sync.test.mjs
 
       - uses: ./.github/actions/setup-native
         with:
