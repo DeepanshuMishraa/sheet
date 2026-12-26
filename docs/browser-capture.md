@@ -1,6 +1,6 @@
 # Browser Capture (Sheet Web Capture)
 
-Use the **Sheet Web Capture** Chrome extension or the `captureWebsite` MCP tool to turn rendered web pages into editable frames, boxes, text runs, and cropped image assets.
+Use the **Sheet Web Capture** Chrome extension or the MCP `insert` tool with `op:"captureWebsite"` to turn rendered web pages into editable frames, boxes, text runs, and cropped image assets.
 
 ## Capture a browser tab (Chrome extension)
 
@@ -31,10 +31,11 @@ Visible personal information on the tab can appear in captured text and pixels (
 
 ## Capture a URL with an AI agent (`captureWebsite`)
 
-Ask a connected MCP agent to call `captureWebsite` with a design ID and URL — no browser extension required:
+Ask a connected MCP agent to call `insert` with these arguments — no browser extension required:
 
 ```json
 {
+  "op": "captureWebsite",
   "designId": "<design id>",
   "url": "https://www.google.com/",
   "width": 1440,

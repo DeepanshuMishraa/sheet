@@ -1,8 +1,9 @@
 # Two builds and a targeted edit
 
 Borrow the **method**, not the art direction. These are independent fictional
-briefs. Use real content for the task. Each JSON block is one tool's arguments,
-not a batch. Substitute the IDs from your own results. For HTML blocks, send
+briefs. Use real content for the task. Route operation names through the
+[tool mapping](mcp-tools.md#tool-mapping). Each JSON block is one call's
+arguments, not a batch. Substitute the IDs from your own results. For HTML blocks, send
 the entire block as the `html` string in `writeHtml`; use your client's JSON
 encoder rather than escaping the CSS by hand. Check `warnings` after each call.
 
@@ -13,17 +14,17 @@ slipping out of sync. Split the composition in two and offset two halves of a
 wave. Let the title and the print dominate; save the details for the bottom.
 No photography, stock icons or external fonts needed.
 
-1. `createDesign` → use `id` as `D`.
+1. Call `design` to create the design. Use `id` as `D`.
 
 ```json
-{"name":"Phase Shift · Opening night"}
+{"op":"createDesign","name":"Phase Shift · Opening night"}
 ```
 
-2. `setVariables` → editable in Sheet's Variables panel.
+2. Call `edit` to set tokens. They are editable in Sheet’s Variables panel.
 
 ```json
 {
-  "designId":"D",
+  "op":"setVariables","designId":"D",
   "variables":{
     "paper":"#F5F2E9","ink":"#191916","signal":"#FF562D",
     "sans":"Arial, sans-serif","mono":"Menlo, monospace","bold":"700",
@@ -32,10 +33,10 @@ No photography, stock icons or external fonts needed.
 }
 ```
 
-3. `createFrame` → use `frameId` as `F`. This is an event page, not a phone.
+3. Call `design` to create the frame. Use `frameId` as `F`. This is an event page, not a phone.
 
 ```json
-{"designId":"D","name":"Opening night","width":1120,"height":680}
+{"op":"createFrame","designId":"D","name":"Opening night","width":1120,"height":680}
 ```
 
 4. `writeHtml` with `designId: D`, `parentId: F` and this `html`. Keep the
@@ -96,11 +97,12 @@ No photography, stock icons or external fonts needed.
 ## Edit the event without rebuilding it
 
 **Brief:** Change just the price to €22 and give the booking row more room.
-For a current selection, start with `getSelection {}`. For the frame above,
-`getTreeSummary` identifies the button by its text and `.ps-buy` class:
+For a current selection, start with `context` and `{"op":"getSelection"}`.
+For the frame above, call `inspect` to identify the button by its text and
+`.ps-buy` class:
 
 ```json
-{"designId":"D","rootId":"F","depth":6}
+{"op":"getTreeSummary","designId":"D","rootId":"F","depth":6}
 ```
 
 `setText` can take the button's Sheet ID `B` because its only child is text.
@@ -118,7 +120,7 @@ actual numeric revision, and use a fresh transaction ID.
 
 ```json
 {
-  "designId":"D","expectedRevision":5,"dryRun":true,
+  "op":"applyWebTransaction","designId":"D","expectedRevision":5,"dryRun":true,
   "transaction":{
     "id":"opening-booking-gap-01","label":"Separate booking details from the rule",
     "operations":[
@@ -138,17 +140,17 @@ requested, skip the spacing change entirely.
 **Brief:** A rider at Pier 11 needs to know how long until the next ferry,
 where to board, and what happens if they miss it. Use one prominent number,
 a small ferry illustration and a quiet list of later boats. These are sample times, not a
-live feed. Start with a **new** `createDesign` → `D`:
+live feed. Call `design` to create a new design. Use `id` as `D`:
 
 ```json
-{"name":"East River · Departures"}
+{"op":"createDesign","name":"East River · Departures"}
 ```
 
-`setVariables`:
+Call `edit` to set tokens:
 
 ```json
 {
-  "designId":"D",
+  "op":"setVariables","designId":"D",
   "variables":{
     "water":"#093C40","foam":"#F5FAF7","wake":"#ABF3CD","line":"#C6DAD3",
     "muted":"#476664","sans":"Arial, sans-serif","bold":"700",
@@ -157,10 +159,11 @@ live feed. Start with a **new** `createDesign` → `D`:
 }
 ```
 
-`createFrame` → `F`. Read `device.safeArea` (here 62 top and 34 bottom).
+Call `design` to create a frame. Use `frameId` as `F` and read
+`device.safeArea` (here 62 top and 34 bottom).
 
 ```json
-{"designId":"D","preset":"iPhone 18 Pro","name":"Pier 11 · Northbound"}
+{"op":"createFrame","designId":"D","preset":"iPhone 18 Pro","name":"Pier 11 · Northbound"}
 ```
 
 `writeHtml` with `designId: D`, `parentId: F`. Reserve the inset **inside**
@@ -216,7 +219,7 @@ you; `parentId: null` belongs on the template root.
 
 ```json
 {
-  "designId":"D","expectedRevision":3,
+  "op":"applyWebTransaction","designId":"D","expectedRevision":3,
   "transaction":{
     "id":"sailing-template-01","label":"Define a departure row",
     "operations":[
@@ -261,5 +264,5 @@ screen, repeat `createFrame` without coordinates and reuse the styles and
 components, not a copy of their definitions.
 
 For either example, finish all checks and requested exports, then call
-`finishWork` with `{"designId":"D"}` once. Report the real design ID, frame,
+`design` with `{"op":"finishWork","designId":"D"}` once. Report the real design ID, frame,
 revision and any untested interaction.

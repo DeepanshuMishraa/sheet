@@ -72,8 +72,8 @@ Standalone HTTP workers require a real SQLite file on disk. Set `SHEET_DATA_DIR`
 
 Sheet won't render a tree deeper than 128 elements, counting frames, page elements and expanded components. It leaves the stored design unchanged. Back up the [library and assets](mcp-and-agents.md#local-data-storage-and-backups) before repairing it.
 
-1. Use `listDesigns` to find the design ID, then `getWebDocument` with `fields: ["roots", "nodes"]` to read the flat `parentId` links and revision without rendering.
-2. Use `applyWebTransaction` with that `expectedRevision` and `dryRun: true`. Include only `node.move` operations, for example `{"type":"node.move","id":"deep-section","parentId":"frame","order":2}`. Use actual IDs and move enough subtrees to bring every branch within the limit in one transaction.
+1. Call `context` with `{"op":"listDesigns"}`. Omit `name` to skip the outline that failed. Use the matching entry's `id` as `designId`. Call `inspect` with `op:"getWebDocument"`, `designId`, and `fields:["roots","nodes"]` to read the flat `parentId` links and revision without rendering.
+2. Call `edit` with `op:"applyWebTransaction"`, `designId`, that `expectedRevision`, `dryRun:true` and a `transaction`. Include only `node.move` operations, for example `{"type":"node.move","id":"deep-section","parentId":"frame","order":2}`. Use actual IDs and move enough subtrees to bring every branch within the limit in one transaction.
 3. When `valid` and `fresh` are both true, repeat the same transaction without `dryRun`. Reopen the design and check its layout. Moving a subtree can change inherited styles and positioning.
 
 For a project whose files can't be imported, correct the `parentId` links in the affected `designs/<name>/frames/*.json` file in Git, keeping each layer under its frame, then reopen the project.

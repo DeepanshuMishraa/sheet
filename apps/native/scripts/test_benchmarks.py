@@ -3,6 +3,7 @@
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import re
 import sqlite3
@@ -23,6 +24,79 @@ def load_script(name):
 driver = load_script("mcp-load")
 bench = load_script("bench-native")
 canvas = load_script("bench-canvas-gpu")
+macos = load_script("bench-macos")
+tokens = load_script("mcp-tokens")
+
+
+class TokenSurfaceTests(unittest.TestCase):
+    def test_comparisons_use_advertised_groups_and_keep_standalones(self):
+        compact = {"design", "catalog", "inspect", "writeHtml", "exportDesign"}
+        cases = (
+            ("createDesign", {"name": "Tokens"}, "design"),
+            ("listShaders", {}, "catalog"),
+            ("listFramePresets", {}, "catalog"),
+            ("getWebDocument", {"designId": "demo", "fields": ["stylesheets"]}, "inspect"),
+            ("getWebHTML", {"designId": "demo", "rootId": "frame"}, "inspect"),
+            ("getWebCSS", {"designId": "demo"}, "inspect"),
+            ("writeHtml", {"designId": "demo", "html": "<main/>"}, None),
+            ("exportDesign", {"designId": "demo", "format": "tsx"}, None),
+        )
+        legacy = {op for op, _, _ in cases}
+        for op, fields, group in cases:
+            with self.subTest(op=op):
+                direct = dict(name=op, arguments=fields)
+                self.assertEqual(tokens.tool_params(op, fields, legacy), direct)
+                self.assertEqual(tokens.tool_params(op, fields, compact),
+                                 dict(name=group, arguments=dict(op=op, **fields)) if group else direct)
+
+
+class BenchmarkWireTests(unittest.TestCase):
+    def test_load_comparison_preserves_flat_current_calls_and_old_baseline_calls(self):
+        def catalog(*names):
+            return {"tools": [{"name": name} for name in names]}
+
+        self.assertFalse(driver.comparison_uses_legacy_tools(catalog("design")))
+        self.assertTrue(driver.comparison_uses_legacy_tools(catalog("createDesign")))
+        self.assertFalse(driver.comparison_uses_legacy_tools(catalog("design", "createDesign")))
+        with self.assertRaises(RuntimeError):
+            driver.comparison_uses_legacy_tools(catalog("writeHtml"))
+        fields = dict(op="getWebDocument", designId="demo", rootId="frame")
+        self.assertEqual(driver.tool_params("inspect", fields), dict(name="inspect", arguments=fields))
+        self.assertEqual(driver.tool_params("inspect", fields, legacy=True),
+                         dict(name="getWebDocument", arguments=dict(designId="demo", rootId="frame")))
+        self.assertEqual(fields["op"], "getWebDocument")
+        args = dict(designId="demo", text="Updated.", nodeId="text")
+        self.assertEqual(driver.tool_params("setText", args, legacy=True), dict(name="setText", arguments=args))
+
+    def test_window_seeds_use_design_and_insert_groups(self):
+        for module, name, scenario in ((macos, "Frame Bench", ()),
+                                        (canvas, "static-shaders-idle", ("static-shaders-idle",))):
+            with self.subTest(script=module.__name__):
+                calls = []
+
+                def run(command, *, input, **options):
+                    request = json.loads(input.splitlines()[1])
+                    self.assertEqual(command, ["sheet", "mcp", "--stdio"])
+                    self.assertEqual(request["method"], "tools/call")
+                    params = request["params"]
+                    calls.append(params)
+                    data = {"design": {"id": "demo"}, "writeHtml": {"rootIds": ["frame"] * (12 if not scenario else 6)},
+                            "insert": {}}[params["name"]]
+                    return module.subprocess.CompletedProcess(command, 0, stdout=json.dumps({
+                        "id": 2, "result": {"content": [{"text": json.dumps(data)}]},
+                    }))
+
+                with patch.object(module.subprocess, "run", side_effect=run):
+                    self.assertEqual(module.seed("sheet", {}, *scenario), "demo")
+                self.assertEqual(calls[0], dict(name="design", arguments=dict(op="createDesign", name=name)))
+                self.assertEqual(calls[1]["name"], "writeHtml")
+                self.assertEqual(set(calls[1]["arguments"]), {"designId", "html"})
+                self.assertEqual(len(calls), 6 if scenario else 2)
+                for i, call in enumerate(calls[2:]):
+                    self.assertEqual(call, dict(name="insert", arguments=dict(
+                        op="insertShader", designId="demo", shader="mesh-gradient", width=300, height=200,
+                        left=i % 3 * 380 + 30, top=i // 3 * 250 + 25, params={"speed": 0},
+                    )))
 
 
 class CanvasSummaryTests(unittest.TestCase):

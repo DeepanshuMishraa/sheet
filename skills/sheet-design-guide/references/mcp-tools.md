@@ -25,32 +25,57 @@
 | Available capability | What still works |
 |---|---|
 | Read-only | Review a frame, explain a binding, or plan an edit. Don't claim it was applied. |
-| `setText` but no transaction tool | Edit a single unambiguous text value. Not a way to resolve feedback that requires a known transaction ID. |
-| Typed transactions but no `writeHtml` | Use `node.insert` and `rule.insert` with the [web schema](web-schema.md); insert parents first. |
-| No `getSelection` | For an explicit design and frame use scoped reads. For an ambiguous “this” ask for the target; don't guess from list order. |
+| `setText` but no `edit` | Edit a single unambiguous text value. Not a way to resolve feedback that requires a known transaction ID. |
+| `edit` but no `writeHtml` | Set `op:"applyWebTransaction"` and use `node.insert` and `rule.insert` from the [web schema](web-schema.md); insert parents first. |
+| No `context` | For an explicit design and frame use scoped reads. For an ambiguous “this” ask for the target; don't guess from list order. |
 | No visible image blocks | Use [file or geometry checks](tool-workflows.md#without-image-vision). Report the level of verification. |
+
+## Tool mapping
+
+The live `tools/list` exposes 19 callable tools covering 66 operations. Names in the `op` column are
+operation selectors, not callable tool names. This guide uses operation notation:
+`listPages {designId}` means call `context` with
+`{"op":"listPages","designId":"…"}`. For grouped tools, pass the original
+operation name in `op` and its fields alongside `op`, never inside `args`.
+Standalone tools take their original fields without `op`.
+
+| Grouped tool | `op` values |
+|---|---|
+| `context` | `listDesigns`, `getSelection`, `listPages`, `listAgents`, `listShares` |
+| `inspect` | `getTreeSummary`, `getWebDocument`, `getWebHTML`, `getWebCSS`, `getComputedStyles`, `listVariables`, `getPlayState`, `getPlayUrl` |
+| `catalog` | `listFramePresets`, `searchIcons`, `listShaders`, `listAssets`, `checkFonts`, `listComponents`, `getComponent`, `previewComponentSync`, `listIconLibraries`, `previewIcons`, `listUiKits` |
+| `review` | `listComments`, `waitForComments`, `getCommentContext` |
+| `design` | `createDesign`, `renameDesign`, `createPage`, `createFrame`, `createHandOffLink`, `finishWork`, `shareDesign` |
+| `edit` | `editLayer`, `styleTextRange`, `applyWebTransaction`, `setVariables`, `setInteractions`, `styleIcon`, `styleShader` |
+| `insert` | `insertIcon`, `insertShader`, `insertSvg`, `captureWebsite`, `addUiKit`, `insertUiKit` |
+| `comment` | `createComment`, `replyToComment`, `editCommentMessage`, `reactToComment`, `claimComment`, `resolveComment` |
+| `sync` | `importComponent`, `linkComponentUsage`, `confirmComponentSync` |
+
+**Standalone:** `getWebScreenshot`, `exportCode`, `writeHtml`, `setText`,
+`deleteDesign`, `resetInstance`, `exportDesign`, `stopSharing`, `replaceIcon`,
+`uploadAsset`.
 
 ## Argument catalog
 
-The table lists argument names for the available tools. The callable server’s
-`tools/list` response gives exact JSON Schema, including types, defaults,
-enums, and bounds. Sheet’s installed skill also includes `mcp-tools.json`, a
-snapshot embedded directly from `apps/native/crates/sheet-server/src/tools.json`.
+The live `tools/list` gives the callable schemas. Group schemas enumerate `op`
+values, and group descriptions show operation signatures (`?` means optional).
+The source `tools.json` and installed skill’s `references/mcp-tools.json` contain
+the same 19 native definitions, with an `operations` metadata array under each
+group listing its selectors and fields.
 
-The convention below marks fields required by the advertised schema. Some
-tools require one of several optional fields at runtime. For instance,
-`claimComment` needs `commentId` or `commentIds`, and `createComment` needs
-`anchor` or `nodeId`. Tool calls take the objects below as their arguments.
+Tables list per-operation fields; add `op` for grouped calls as shown above.
+Some operations require one of several optional fields: `claimComment` needs
+`commentId` or `commentIds`, and `createComment` needs `anchor` or `nodeId`.
 
-For payloads that the advertised schema describes as generic objects, read
+For fields described as generic objects, read
 [transactions](web-schema.md), [prototype interactions](prototypes.md),
 [assets](assets-and-exports.md), or [comment anchors and markup](tool-workflows.md#review-comments).
 
 ## Read and orient
 
-| Tool | Required arguments | Optional arguments |
+| Operation | Required arguments | Optional arguments |
 |---|---|---|
-| `listDesigns` | — | — |
+| `listDesigns` | — | `name` |
 | `getSelection` | — | `designId`, `strict`, `compact`, `limit`, `maxBytes`, `cursor` |
 | `getTreeSummary` | `designId` | `rootId`, `depth`, `pageId`, `query`, `field`, `property`, `limit`, `maxBytes`, `cursor` |
 | `getWebDocument` | `designId` | `rootId`, `fields`, `nodesOnly`, `nodeIds`, `ifChangedSince`, `limit`, `maxBytes`, `cursor` |
@@ -71,7 +96,7 @@ person asks to share or stop sharing.
 
 ## Edit and author
 
-| Tool | Required arguments | Optional arguments |
+| Operation | Required arguments | Optional arguments |
 |---|---|---|
 | `applyWebTransaction` | `designId`, `expectedRevision`, `transaction` | `dryRun`, `checkOverflowIn`, `verbose` |
 | `writeHtml` | `designId`, `html` | `parentId`, `pageId`, `replaceId`, `label`, `expectedRevision`, `idempotencyKey`, `cssScope`, `preview` |
@@ -106,7 +131,7 @@ The table lists unconditional schema requirements. Choose the other inputs by in
 
 ## Designs and pages
 
-| Tool | Required arguments | Optional arguments |
+| Operation | Required arguments | Optional arguments |
 |---|---|---|
 | `createDesign` | `name` | `project` (your working folder, when the user has it open in Sheet) |
 | `renameDesign` | `designId`, `name` | — |
@@ -120,7 +145,7 @@ The table lists unconditional schema requirements. Choose the other inputs by in
 
 ## Shaders and assets
 
-| Tool | Required arguments | Optional arguments |
+| Operation | Required arguments | Optional arguments |
 |---|---|---|
 | `listIconLibraries` | — | — |
 | `searchIcons` | — | `query`, `library`, `variant`, `limit` |
@@ -140,7 +165,7 @@ The table lists unconditional schema requirements. Choose the other inputs by in
 
 ## Review and delivery
 
-| Tool | Required arguments | Optional arguments |
+| Operation | Required arguments | Optional arguments |
 |---|---|---|
 | `listShares` | — | `designId` |
 | `shareDesign` | `designId` | — |
@@ -160,8 +185,12 @@ The table lists unconditional schema requirements. Choose the other inputs by in
 
 ## Read results before continuing
 
-- `listDesigns` returns an array with each design’s `id`, `name`, `revision`,
-  and agents. `blank: true` marks an empty canvas.
+- `context` with `op:"listDesigns"` and `name` returns `designId`, `revision`
+  and `outline` from one snapshot for a unique exact match. Zero or multiple
+  matches, or omitting `name`, return the design list (entries have `id`,
+  `name`, `revision` and agents). If the outline fails, omit `name` to recover
+  the ID. See [nesting repair](tool-workflows.md#repair-a-deeply-nested-design).
+  `blank: true` marks an empty canvas.
   The macOS app bundle also returns a local `openUrl`
   for the design. You can always open a design by pasting its ID into Sheet’s
   search palette (⌘K on macOS, Ctrl+K elsewhere). `getWebDocument` returns `status: "ready"`,
@@ -194,7 +223,7 @@ The table lists unconditional schema requirements. Choose the other inputs by in
   optional `designId` narrows the library to that design’s uploads and shared
   assets. Asset uploads and comment writes do not advance canvas revisions.
 - `exportDesign` returns inline SVG as UTF-8 and PDF as base64 in `data`. Pass an absolute `path` for file output and inspect `complete` before delivery. Use `pdf` for a single page.
-- For a [PDF deck](assets-and-exports.md#pick-an-export), verify `pdf-deck` and `rootIds` in the current schema via `tools/list` or Code mode’s `search`. Use `format: "pdf-deck"` with `rootIds` and omit `rootId`. Never fall back to `pdf`. Before delivery, check `pageCount` and `pages[].rootId` against the requested count and order.
+- For a [PDF deck](assets-and-exports.md#pick-an-export), verify `pdf-deck` and `rootIds` in the current schema via `tools/list`. Use `format: "pdf-deck"` with `rootIds` and omit `rootId`. Never fall back to `pdf`. Before delivery, check `pageCount` and `pages[].rootId` against the requested count and order.
 - `finishWork` accepts only `designId` and ends your presence for that design.
 - `shareDesign` makes a design public at its hosted `https://web.sheet.dipxsy.app/d/<device>/<id>` link; anyone with the link can view but not edit. `stopSharing` ends public access and needs `confirmed:true` after the person approves. Neither links to the loopback MCP port.
 
@@ -219,7 +248,7 @@ For an authorized client implementing MCP directly against Sheet:
 3. Call tools with `params.name` and `params.arguments`. For example:
 
 ```json
-{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"getSelection","arguments":{}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"context","arguments":{"op":"getSelection"}}}
 ```
 
 4. Check both RPC `error` and `result.isError`. Read **all** `result.content`
@@ -228,7 +257,8 @@ For an authorized client implementing MCP directly against Sheet:
    than dumping bytes into context. Read trailing collaboration notes too.
    On an expired session, initialize again and recheck target, claims and
    prior writes. Never replay a whole batch blindly.
-5. Send `finishWork` unless a complete final preview ended work on that design.
+5. Call `design` with `{"op":"finishWork","designId":"…"}` unless a complete
+   final preview ended work on that design.
    For HTTP, close the session
    with `DELETE /mcp` and its session header. For stdio, use the same RPC
    messages one per line in a single process, without HTTP headers.

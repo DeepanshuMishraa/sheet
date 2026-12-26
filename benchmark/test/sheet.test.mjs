@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { attempts, createAttempt, save, settings } from '../scripts/attempts.mjs';
 import { checkLogin, launchEnvironment, measure } from '../scripts/measure.mjs';
-import { binary, brief, digest, makeArgs, model } from '../scripts/protocol.mjs';
+import { binary, brief, digest, historicalInstructions, makeArgs, model, templateHash } from '../scripts/protocol.mjs';
 import { recordAttempt } from '../scripts/record.mjs';
 import { checks, evaluate } from '../scripts/review.mjs';
 import { callSheet, inspectSheet, prepareSheet } from '../scripts/sheet.mjs';
@@ -30,6 +30,7 @@ test('one unchanged brief, one Sheet connection, no built-ins or shell overrides
   assert.equal(flag('--tools'), '');
   assert.equal(flag('--allowedTools'), 'mcp__sheet');
   assert.equal(flag('--permission-mode'), 'dontAsk');
+  assert.match(flag('--append-system-prompt'), /context tool with op: "listDesigns"/);
   assert.ok(args.includes('--strict-mcp-config'));
   assert.deepEqual(JSON.parse(flag('--mcp-config')).mcpServers, {
     sheet: { type: 'stdio', command: binary, args: ['--stdio'], env: { SHEET_DATA_DIR: join(dir, 'sheet') } },
@@ -72,14 +73,20 @@ test('setup and inspection address only a fresh catalog and its original design'
     const requests = input.trim().split('\n').map((line) => JSON.parse(line));
     assert.deepEqual(requests.map((r) => r.method), ['initialize', 'notifications/initialized', 'tools/call']);
     const { name, arguments: params } = requests[2].params;
-    const data = {
-      createDesign: { id: 'original', revision: 0 },
-      listDesigns: [{ id: 'original' }],
-      getWebDocument: { designId: params.designId, revision: 0, document: { roots: [] } },
+    const calls = {
+      design: [{ op: 'createDesign', name: 'Signal' }, { id: 'original', revision: 0 }],
+      context: [{ op: 'listDesigns' }, [{ id: 'original' }]],
+      inspect: [
+        { op: 'getWebDocument', designId: 'original' },
+        { designId: 'original', revision: 0, document: { roots: [] } },
+      ],
     };
+    assert.ok(Object.hasOwn(calls, name), 'Expected a published MCP group');
+    const [expected, data] = calls[name];
+    assert.deepEqual(params, expected);
     return [
       { id: 1, result: { serverInfo: { name: 'sheet' } } },
-      { id: 2, result: { isError: false, content: [{ type: 'text', text: JSON.stringify(data[name]) }] } },
+      { id: 2, result: { isError: false, content: [{ type: 'text', text: JSON.stringify(data) }] } },
     ].map((r) => JSON.stringify(r)).join('\n');
   };
   const call = (path, name, args) => callSheet(path, name, args, execute);
@@ -91,9 +98,9 @@ test('setup and inspection address only a fresh catalog and its original design'
 });
 
 const usage = { input_tokens: 2, output_tokens: 4, cache_creation_input_tokens: 8, cache_read_input_tokens: 16 };
-const action = (name) => ({
+const action = (name, input = 'PRIVATE') => ({
   type: 'assistant',
-  message: { id: 'step', model, usage, content: [{ type: 'tool_use', name, input: 'PRIVATE' }] },
+  message: { id: 'step', model, usage, content: [{ type: 'tool_use', name, input }] },
 });
 const edit = action('mcp__sheet__writeHtml');
 const done = { type: 'result', subtype: 'success', result: 'Done.', usage: { ...usage, output_tokens: 8 } };
@@ -140,6 +147,27 @@ test('selecting a series includes failures from the same build and capture mode'
   assert.throws(() => series(other, 'missing'), /No recorded/);
 });
 
+test('saved settings with the original prompt still summarize as a separate series', (t) => {
+  const dir = temporary(t);
+  const config = settings(dir, makeArgs(dir), false, hash);
+  const current = { id: 'current', config, status: 'interrupted' };
+  const historical = {
+    ...current,
+    id: 'historical',
+    config: {
+      ...config,
+      instructions_sha256: digest(historicalInstructions),
+      launch_template_sha256: templateHash(undefined, historicalInstructions),
+    },
+  };
+  assert.equal(summarize([historical]).interrupted, 1);
+  assert.deepEqual(series([current, historical], current.id), [current]);
+  assert.throws(() => summarize([current, historical]), /Different benchmark instructions/);
+  assert.throws(() => summarize([{
+    ...historical, config: { ...historical.config, launch_template_sha256: templateHash() },
+  }]), /Incompatible benchmark settings/);
+});
+
 test('only reviewed edits count, using the final four usage fields once', async (t) => {
   const root = temporary(t);
   const report = await simulate(root, [edit, edit, done]);
@@ -172,7 +200,7 @@ test('foreign tools, denials, failed calls, missing usage and unchanged canvases
     [edit, { ...done, result: 'Almost' }],
     [edit],
   ]) assert.equal((await simulate(root, events)).status, 'excluded');
-  await simulate(root, [action('mcp__sheet__listDesigns'), done], { revision: 0, roots: 0 });
+  await simulate(root, [action('mcp__sheet__context', { op: 'listDesigns' }), done], { revision: 0, roots: 0 });
   const summary = summarize(attempts(root));
   assert.equal(summary.excluded, 9);
   assert.equal(summary.median_seconds, null);

@@ -2,7 +2,7 @@ import { pathToFileURL } from 'node:url';
 import { attempts } from './attempts.mjs';
 import { checks, interventions, evaluate } from './review.mjs';
 import { isDeepStrictEqual } from 'node:util';
-import { digest, brief, instructions, templateHash } from './protocol.mjs';
+import { digest, brief, historicalInstructions, instructions, templateHash } from './protocol.mjs';
 import { savedProfile } from './profiles.mjs';
 import { fields, total } from './meter.mjs';
 import { validCodexUsage } from './codex-meter.mjs';
@@ -42,6 +42,7 @@ export function series(rows, reference) {
   if (!anchor?.sheet_mcp_sha256) throw Error('No recorded Sheet build for ' + reference);
   return rows.filter(({ config }) =>
     config.protocol === anchor.protocol &&
+    config.instructions_sha256 === anchor.instructions_sha256 &&
     config.sheet_mcp_sha256 === anchor.sheet_mcp_sha256 && captureMethod(config) === captureMethod(anchor),
   );
 }
@@ -50,6 +51,7 @@ export function summarize(rows) {
   if (new Set(rows.map((r) => r.config.protocol)).size > 1)
     throw Error('Different agents. Summarize each series separately.');
   const configs = new Set();
+  const prompts = new Set();
   const systems = new Set();
   const contexts = new Set();
   const versions = new Set();
@@ -57,6 +59,9 @@ export function summarize(rows) {
   const advertised = new Set();
   for (const { config, report, review, status, id } of rows) {
     const profile = savedProfile(config);
+    // Recognize the original prompt only when reviewing recorded measurements.
+    const systemPrompt = config.instructions_sha256 === digest(historicalInstructions)
+      ? historicalInstructions : instructions;
     if (
       config.requested_model !== profile.model ||
       config.effort !== profile.effort ||
@@ -67,8 +72,8 @@ export function summarize(rows) {
       config.prompt_sha256 !== digest(brief) ||
       config.tool !== 'Sheet' ||
       config.adapter !== 'sheet' ||
-      config.instructions_sha256 !== digest(instructions) ||
-      config.launch_template_sha256 !== templateHash(profile) ||
+      config.instructions_sha256 !== digest(systemPrompt) ||
+      config.launch_template_sha256 !== templateHash(profile, systemPrompt) ||
       typeof config.sheet_mcp_sha256 !== 'string' ||
       !/^[a-f0-9]{64}$/.test(config.sheet_mcp_sha256) ||
       ![config.os, config.os_release, config.architecture, config.node].every(
@@ -79,6 +84,7 @@ export function summarize(rows) {
     )
       throw Error('Incompatible benchmark settings in ' + id);
     configs.add(captureMethod(config));
+    prompts.add(config.instructions_sha256);
     contexts.add(JSON.stringify(config.context ?? null));
     if (report) {
       for (const field of ['tool_errors', 'permission_denial_events', 'api_retries']) {
@@ -145,6 +151,8 @@ export function summarize(rows) {
   }
   if (configs.size > 1)
     throw Error('Different capture settings. Summarize each series separately.');
+  if (prompts.size > 1)
+    throw Error('Different benchmark instructions. Summarize each series separately.');
   if (contexts.size > 1)
     throw Error(
       'Different detected settings or instruction files. Summarize each series separately.',

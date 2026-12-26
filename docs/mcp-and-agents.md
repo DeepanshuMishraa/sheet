@@ -63,20 +63,18 @@ Connecting the MCP server and installing the design skill are separate steps. Cl
 
 If any managed guide file was modified locally, Sheet shows the changed paths and backs them up outside skill discovery before updating.
 
-## MCP tool catalog (66 tools)
+## MCP tool catalog (19 tools, 66 operations)
 
-### Code mode (opt-in)
+- **Grouped:** `context`, `inspect`, `catalog`, `review`, `design`, `edit`, `insert`, `comment`, `sync`. Set `op` to the original operation name and pass its fields alongside `op`, never in `args`. For example, call `inspect` with `{"op":"getTreeSummary","designId":"…"}`.
+- **Standalone:** `getWebScreenshot`, `exportCode`, `writeHtml`, `setText`, `deleteDesign`, `resetInstance`, `exportDesign`, `stopSharing`, `replaceIcon`, `uploadAsset`. Pass the original fields without `op`.
 
-Code mode lists two tools, `search` and `execute`, in place of all 63. The agent looks up the operations it needs, then writes JavaScript that calls them as `sheet.<name>(args)`. Turn it on with `sheet mcp --stdio --code` (or `sheet-mcp --stdio --code`), or point an HTTP client at `http://127.0.0.1:4100/mcp?mode=code`.
+The live `tools/list` exposes all 19 callable tools. For each group it lists the allowed `op` values in the schema and the operation signatures in the description. The [source `tools.json`](../apps/native/crates/sheet-server/src/tools.json) and the installed skill’s `references/mcp-tools.json` contain the same 19 native definitions, with an `operations` metadata array under each group.
 
-- A script can be a function body or an async arrow function. `await` is optional, since calls finish at once. What it logs with `console` comes back with the result (up to 4 KB), and a failed promise nothing caught fails the script.
-- Scripts run in a separate process with no filesystem or network access of their own. It is stopped after 5 seconds of computing, and on Linux and macOS above 512 MB.
-- A script may make 100 calls, return 48 KB of text and attach four images. Calls made before a failure stay committed; the error lists them.
-- The client sees one `execute` call, so **per-tool approval rules cannot tell a read from a delete**. Operations that need `confirmed:true` still require it. Stay on the full list if you rely on per-tool prompts.
+**Migrating from Code mode:** Sheet removed Code mode and its `search` and `execute` tools. Remove `--code` or `?mode=code` from your connection settings. Refreshing the tool list won't convert scripts previously sent to `execute`. Move their loops, branching, and result handling into your client, use `tools/list` instead of `search`, and call each operation through its published tool.
 
-The live server's `tools/list` response (backed by [apps/native/crates/sheet-server/src/tools.json](../apps/native/crates/sheet-server/src/tools.json)) provides the authoritative JSON Schema for every tool. See [skills/sheet-design-guide/references/mcp-tools.md](../skills/sheet-design-guide/references/mcp-tools.md) for argument tables and usage patterns.
+**Migrating an existing client:** Refresh its tool list and replace direct calls to grouped operations with calls to their group. Use the [tool mapping and argument tables](../skills/sheet-design-guide/references/mcp-tools.md#tool-mapping) to route the operations listed below.
 
-| Category | Tools |
+| Category | Operations |
 | --- | --- |
 | **Designs & orientation** | `listDesigns`, `createDesign`, `renameDesign`, `deleteDesign`, `getSelection`, `getTreeSummary`, `getWebDocument`, `getWebHTML`, `getWebCSS`, `getComputedStyles`, `checkFonts` |
 | **Pages, frames & editing** | `listPages`, `createPage`, `listFramePresets`, `createFrame`, `writeHtml`, `editLayer`, `setText`, `styleTextRange`, `applyWebTransaction`, `captureWebsite` |
@@ -92,7 +90,7 @@ The live server's `tools/list` response (backed by [apps/native/crates/sheet-ser
 
 Call `exportDesign` with `designId`, `format: "svg"` or `"pdf"`, and an optional `rootId`. Omit the root for Page 1. SVG exports the subtree as vectors where supported. PDF captures the visible region as a single flattened JPEG page, including overlapping artwork. A device frame is captured alone, without artwork that overlaps it on the canvas. SVG dimensions are canvas units. PDF dimensions are raster pixels at the requested `pixelRatio` (1 to 3).
 
-For a **PDF deck**, check the current connection’s `exportDesign` schema for both `pdf-deck` in the `format` enum and the `rootIds` property. Use `tools/list` or, in Code mode, call `search` with `return tools.find(t => t.name === 'exportDesign')`. If either is missing, report that the server needs updating. The original `pdf` plus `rootIds` call remains supported for existing clients. Never fall back to it on an older server, which can ignore `rootIds` and export only Page 1.
+For a **PDF deck**, use `tools/list` to check the current connection’s `exportDesign` schema for both `pdf-deck` in the `format` enum and the `rootIds` property. If either is missing, report that the server needs updating. The original `pdf` plus `rootIds` call remains supported for existing clients. Never fall back to it on an older server, which can ignore `rootIds` and export only Page 1.
 
 Use `{"designId":"…","format":"pdf-deck","rootIds":["cover","details",null]}` to export two layers followed by Page 1. Supply 1 to 32 entries from one design in presentation order, including repeats. Each layer, frame or page ID uses the same capture rules as a single PDF. Use `null` for Page 1, omit `rootId` and keep the `.pdf` file extension.
 
@@ -100,25 +98,25 @@ Each page can be up to 8,192 raster pixels per side. Lower `pixelRatio` to a min
 
 Before delivery, verify that `pageCount` matches the list length and `pages[].rootId` matches `rootIds` in order. Check each 1-based page number, raster width and height, `complete`, `skippedImages` and any `limitation`. The overall `complete` is true only when every page is complete. The summary lists each skipped node and reason once, in first-seen order.
 
-Inline results contain `data` with `encoding: "utf8"` for SVG or `"base64"` for PDF. For large results, especially in Code mode, use an absolute `path` to receive metadata only. Replacing an existing file requires user approval and `confirmed: true`. Inspect `complete`, `skippedImages`, SVG `warnings` and any PDF `limitation`. Unsupported inline SVG content, including external image references, is omitted with a warning. Nested SVG images are flagged as `unverified` because their pixels cannot be confirmed by the normal image loader.
+Inline results contain `data` with `encoding: "utf8"` for SVG or `"base64"` for PDF. For large results, use an absolute `path` to receive metadata only. Replacing an existing file requires user approval and `confirmed: true`. Inspect `complete`, `skippedImages`, SVG `warnings` and any PDF `limitation`. Unsupported inline SVG content, including external image references, is omitted with a warning. Nested SVG images are flagged as `unverified` because their pixels cannot be confirmed by the normal image loader.
 
 ### Building a frame
 
 - **Blank desktop single-screen frame:** Send one sized root element (`<div data-name="…" style="width:1200px;height:800px">`) plus shared `<style>` (`:root` variables and shared classes) in a single `writeHtml` call with `preview:"final"`.
-- **Mobile presets or multi-section pages:** Call `createFrame` first (by preset or size, omitting `left`/`top` for free space; respect `device.safeArea` on mobile), then build inside `frameId` in 1–2 cohesive `writeHtml` calls with `preview:"final"` on the last call.
+- **Mobile presets or multi-section pages:** Start with `design` and `op:"createFrame"` (by preset or size, omitting `left`/`top` for free space; respect `device.safeArea` on mobile), then build inside `frameId` in 1–2 cohesive `writeHtml` calls with `preview:"final"` on the last call.
 - **Zero-lookup container targeting:** Give major containers `data-name` attributes. `writeHtml` returns `namedIds` (up to 32 `data-name` → node ID entries) and `stylesheetIds`, so follow-up appends or `replaceId` polish calls target containers directly without extra `getTreeSummary` round-trips.
 - **Compact native primitives:** Use [`<sheet-icon>` and `data-sheet-repeat`](../skills/sheet-design-guide/references/web-authoring.md#write-html-into-a-design) for bundled SVGs and repeated editable layers; use inline `<svg>` or rotated/rounded CSS boxes for geometric artwork (avoid `clip-path` and CSS border-triangle hacks).
-- **Separate frames:** Omit `parentId`, `replaceId` and root insets on `writeHtml` (or call `createFrame` omitting `left`/`top`) so Sheet places the frame in free space, and pass `cssScope:"local"` for frame-specific rules.
+- **Separate frames:** Omit `parentId`, `replaceId` and root insets on `writeHtml` (or use the `createFrame` operation without `left`/`top`) so Sheet places the frame in free space, and pass `cssScope:"local"` for frame-specific rules.
 - **Inline previews:** `preview:"frame"` returns the enclosing frame PNG (capped at 1.6 MP without changing layout) alongside the receipt; `preview:"final"` also ends presence on a complete capture. Inspect the image, `preview.complete`, and `preview.skippedImages`, and fix any real visual defect in at most one targeted call. If a saved edit reports `preview.error`, request `getWebScreenshot` at the current revision — the edit is intact.
 
 ### Using a UI kit
 
-shadcn/ui is built in. `listUiKits` names the kits in the library. With `kit` it lists that kit's components and variants, and with `component` too it returns props, exports and the kit's own example code.
+shadcn/ui is built in. Call `catalog` with `op:"listUiKits"` to list the kits in the library. With `kit` it lists that kit's components and variants, and with `component` too it returns props, exports and the kit's own example code.
 
-- `insertUiKit` with `code` takes the kit's JSX, such as `<Card><Button variant="outline">Save</Button></Card>`. It can use any component the kit exports, lucide icons and Tailwind classes. Pass `open:true` to draw dialogs, menus and popovers open, and `width` to pick which `sm:`/`md:` classes apply.
+- Call `insert` with `op:"insertUiKit"`. The `code` field takes the kit's JSX, such as `<Card><Button variant="outline">Save</Button></Card>`. It can use any component the kit exports, lucide icons and Tailwind classes. Pass `open:true` to draw dialogs, menus and popovers open, and `width` to pick which `sm:`/`md:` classes apply.
 - With `component` it places one component, optionally with `props` or a named `example`.
 - Everything arrives as ordinary layers. Simple pieces such as Button and Badge are linked components, so later variant changes are prop changes on the instance. Colours are the kit's variables (`--primary`, `--border`), with dark values under `[data-theme="dark"]`.
-- `addUiKit` adds a kit from shadcn's directory or a registry URL. It takes a few seconds, depending on the connection, and changes the person's library, so call it only when asked. `notDrawable` lists components that need a browser or data the kit has no example of.
+- Call `insert` with `op:"addUiKit"` to add a kit from shadcn's directory or a registry URL. It takes a few seconds, depending on the connection, and changes the person's library, so call it only when asked. `notDrawable` lists components that need a browser or data the kit has no example of.
 
 ### Upload an image
 
@@ -126,18 +124,19 @@ Send `uploadAsset` a live `designId`, a display `name` (1 to 255 characters with
 
 Use the returned `url` as the image source in `writeHtml`. The receipt also includes `id`, `name`, `mediaType`, `size` in bytes, `width` and `height`. Uploading leaves the canvas and its revision unchanged.
 
-Before the first keyed call and after reconnecting, check that the connected server lists `idempotencyKey` on `uploadAsset` using `tools/list` or Code mode's `search`. If support is absent, stop. Never remove the key to retry. Keep standalone servers on the same build as Sheet.
+Before the first keyed call and after reconnecting, check that the connected server lists `idempotencyKey` on `uploadAsset` using `tools/list`. If support is absent, stop. Never remove the key to retry. Keep standalone servers on the same build as Sheet.
 
 For safe retries, include a fresh `idempotencyKey` (1 to 256 characters, nonblank, no controls) on the first call. If the response is lost, repeat the same request with the same key. Within the same Sheet library and design, the same trimmed name and image bytes return the original receipt with `duplicate: true`, even after restarting Sheet. Changed inputs, a missing or replaced asset, or an archived design cause an error. Check the design before starting a new upload with a new key.
 
 Permanent design deletion removes upload receipts. Sheet keeps a local one-way fingerprint of the user, design ID and key to reject stale retries if project files restore the same design ID. This safeguard cannot recover receipts already lost before the upgrade or moved to a different library. Reconcile outstanding uploads before a rollback or library restore. A key identifies a request, not its author.
 
-Without a key every successful call creates a new asset. Save the IDs from `listAssets` for the target design before uploading without a key. If that response is lost, call `listAssets` again for the same design. Compare only new IDs against the trimmed `name`, detected `mediaType` and original byte `size`. Even one match could be another caller’s upload. If authorised, compare the candidate’s bytes from its returned Sheet URL with the original before reusing it. Identical bytes confirm the content. They cannot establish who uploaded it. If ownership matters or you cannot verify a match, ask the user before choosing an asset or retrying. Do not guess or retry automatically, even if no match appears.
+Without a key every successful call creates a new asset. Save the IDs by calling `catalog` with `op:"listAssets"` for the target design before uploading without a key. If that response is lost, repeat the same asset listing. Compare only new IDs against the trimmed `name`, detected `mediaType` and original byte `size`. Even one match could be another caller’s upload. If authorised, compare the candidate’s bytes from its returned Sheet URL with the original before reusing it. Identical bytes confirm the content. They cannot establish who uploaded it. If ownership matters or you cannot verify a match, ask the user before choosing an asset or retrying. Do not guess or retry automatically, even if no match appears.
 
 ### Working on an existing design
 
+- For a named design, call `context` with `{"op":"listDesigns","name":"…"}`. A unique exact match returns `designId`, `revision` and `outline` from one snapshot. Zero or multiple matches return the list. If the outline fails, retry without `name` to get the ID and follow the [nesting repair steps](./troubleshooting.md#an-older-design-exceeds-128-nested-elements) for a depth error. Use `context` with `op:"getSelection"` for the active editor or selection.
 - **Icons:** `getSelection` reports `icon` on bundled SVG roots. Match the surrounding family, check `listIconLibraries`, filter `searchIcons` by `variant` and compare up to 12 candidates with `previewIcons` without writing. Use `styleIcon` to change weight or colour. `replaceIcon` needs the current revision and `confirmed:true`; it keeps the SVG root and refuses customized shapes.
-- To preview an edit, pass `dryRun:true` and `checkOverflowIn:"<frameId>"` to `applyWebTransaction`. The top-level frame must have a layout box before and after the edit. `frameOverflow.total` counts new crossings of frame edges by descendant elements. `warnings` lists the first 20 with `nodeId`, `edge` and `pixels` beyond that edge. Distances of 0.001px or less count as a fit to allow for fractional layout error. An element already outside the same edge is skipped even if it moves farther out. These are layout boxes before transforms or clipping, so intentional overflow can appear. The preview uses local assets and embedded images only. If either layout lacks an image, `frameOverflow.incomplete:true` means the measurements may change when it loads. Warnings leave `valid` unchanged. Omit `checkOverflowIn` when applying the edit.
+- To preview an edit, call `edit` with `op:"applyWebTransaction"`, `dryRun:true` and `checkOverflowIn:"<frameId>"`. The top-level frame must have a layout box before and after the edit. `frameOverflow.total` counts new crossings of frame edges by descendant elements. `warnings` lists the first 20 with `nodeId`, `edge` and `pixels` beyond that edge. Distances of 0.001px or less count as a fit to allow for fractional layout error. An element already outside the same edge is skipped even if it moves farther out. These are layout boxes before transforms or clipping, so intentional overflow can appear. The preview uses local assets and embedded images only. If either layout lacks an image, `frameOverflow.incomplete:true` means the measurements may change when it loads. Warnings leave `valid` unchanged. Omit `checkOverflowIn` when applying the edit.
 - Whole-design reads are large. Give `getWebDocument` `fields` for only the parts you need, and `getWebCSS` a `rootId` for only the rules and variables one subtree can use. `maxBytes` on `getWebDocument`, `getWebHTML` and `getWebCSS` returns the size and the layers to scope to instead of a longer response.
 - With `getSelection` use `strict:true` and the intended design, plus `compact:true` for IDs without markup. Search with `getTreeSummary` and `query`, then use `getWebDocument` with `nodeIds` for exact records. Continue with the returned cursor and the same scope, filters and revision.
 - `editLayer` clones or moves a layer. Use `mapIds` to identify descendants of a copy. `styleTextRange` applies a color or weight to `[start,end)` in grapheme clusters, not bytes. Both require `expectedRevision`. For range edits `idempotencyKey` is also required.
@@ -147,11 +146,12 @@ Without a key every successful call creates a new asset. Save the IDs from `list
 
 ### Concurrency and safety invariants
 
+- A name can move to another design after lookup. Renames leave the canvas revision unchanged, so `expectedRevision` cannot verify the name. If the name determines which design you may edit, confirm the ID independently with the user or against a known project path before writing.
 - **Revision guards:** `applyWebTransaction` requires `expectedRevision`. `writeHtml`, `setText` and `setInteractions` accept it; omit it only to edit the latest state. A stale guard rejects the edit. For a dry run, `valid` checks the current document and `fresh` checks the requested revision. Neither reserves it.
 - **Retries:** Use a new `transaction.id` for each transaction, or `idempotencyKey` for `writeHtml`, `editLayer`, `setText` or `styleTextRange`. A committed key can only replay the same intent on the same design. A duplicate reports `originalRevision`, `currentRevision` and the original result IDs. Unkeyed appends always create new layers. Check `tools/list` before sending guards to other tools.
 - **Targeting:** Supply at most one of `parentId`, `pageId` and `replaceId`. With `replaceId`, a single plain replacement element keeps the target's node ID by default unless it reuses a descendant's `data-sheet-node` or wraps the target; multiple roots have no automatic root-ID retention (explicit eligible `data-sheet-node` IDs are still honored), and component layers always get new IDs, so use the returned `rootIds`. Descendants keep theirs, with their comments, locks and visibility, when the markup repeats their `data-sheet-node` from `getWebHTML`; an ID from outside the replaced layer is ignored. Locally scoped rules leave with the last layer they could match. Element placement does not scope CSS: `writeHtml` defaults to global rules. Use `cssScope:"local"` to limit imported styles to the new roots and their descendants. `getComputedStyles` with `includeSources:true` shows where effective values came from.
 - Destructive MCP calls require explicit confirmation (`confirmed: true`). `deleteDesign` permanently removes the design, its comments and the project files Sheet wrote. Ask the user before calling it. The action can’t be undone.
-- **Live presence:** Avatars and cursors show activity, not locks. A crossing warning means two sessions edited the same nodes within 30 seconds. Reads, rejected edits, previews and retries don't renew that window. Call `finishWork` unless the last call already returned a complete final preview.
+- **Live presence:** Avatars and cursors show activity, not locks. A crossing warning means two sessions edited the same nodes within 30 seconds. Reads, rejected edits, previews and retries don't renew that window. Call `design` with `op:"finishWork"` unless the last call already returned a complete final preview.
 
 ## Local HTTP endpoints
 

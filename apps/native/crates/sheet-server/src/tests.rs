@@ -140,7 +140,7 @@ fn one_shot_helpers_do_not_leave_extra_agents_beside_claude() {
     for _ in 0..10 {
         let sid = open("helper");
         let (_, reply) = post(addr, Some(&sid), &json!({
-            "id":2, "method":"tools/call", "params":{"name":"listPages", "arguments":args}
+            "id":2, "method":"tools/call", "params":{"name":"context", "arguments":{"op":"listPages","designId":design}}
         }));
         assert_eq!(reply["result"]["isError"], false);
         assert!(reply["result"]["content"][1]["text"].as_str().is_some_and(|note| note.contains("Claude")));
@@ -199,10 +199,8 @@ fn unknown_http_sessions_require_reinitialization_before_any_tool_runs() {
     let init = json!({"id":1, "method":"initialize", "params":{"clientInfo":{"name":"codex"}}});
     let first = post(addr, None, &init).0;
     assert!(!first.is_empty());
-    let read = json!({"id":2, "method":"tools/call", "params":{"name":"listDesigns"}});
-    let write = json!({"id":3, "method":"tools/call", "params":{
-        "name":"createDesign", "arguments":{"name":"Session test"}
-    }});
+    let read = mcp_request(2, "context", json!({"op":"listDesigns"}));
+    let write = mcp_request(3, "design", json!({"op":"createDesign","name":"Session test"}));
     assert_eq!(post(addr, None, &read).1["result"]["isError"], false);
     assert_eq!(post(addr, Some(&first), &read).1["result"]["isError"], false);
     assert_eq!(mcp_http(addr, "GET", Some(&first), "").0, 405);
@@ -221,7 +219,7 @@ fn unknown_http_sessions_require_reinitialization_before_any_tool_runs() {
     }
     assert!(db.list(sheet_db::Listing::Active).expect("designs").is_empty());
     let (fresh, batch) = post(addr, None, &json!([init, {
-        "id":4, "method":"tools/call", "params":{"name":"listAgents", "arguments":{"designId":"x"}}
+        "id":4, "method":"tools/call", "params":{"name":"context", "arguments":{"op":"listAgents","designId":"x"}}
     }]));
     assert!(!fresh.is_empty() && fresh != first);
     let agents: Value = serde_json::from_str(batch[1]["result"]["content"][0]["text"].as_str().expect("agents")).expect("JSON");
@@ -302,11 +300,49 @@ fn mcp_http(addr: std::net::SocketAddr, method: &str, session: Option<&str>, bod
     (status, session, serde_json::from_str(payload).unwrap_or(Value::Null))
 }
 
-fn call(addr: std::net::SocketAddr, sid: &str, name: &str, args: Value) -> (Value, bool) {
-    let (_, r) = post(addr, Some(sid), &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": name, "arguments": args } }));
-    let text = r.pointer("/result/content/0/text").and_then(Value::as_str).unwrap_or("").to_owned();
-    let is_error = r.pointer("/result/isError").and_then(Value::as_bool).unwrap_or(true);
-    (serde_json::from_str(&text).unwrap_or(Value::String(text)), is_error)
+fn mcp_request(id: u32, name: &str, args: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}})
+}
+
+// Translate operation names for semantic HTTP tests only. Contract tests use
+// mcp_request/mcp_call directly so incorrect wire requests cannot be repaired.
+fn operation_request(id: u32, op: &str, mut args: Value) -> Value {
+    let tools = crate::tool_catalog::listed().as_array().expect("listed tools");
+    for tool in tools {
+        let name = tool["name"].as_str().expect("tool name");
+        if let Some(ops) = tool["inputSchema"]["properties"]["op"]["enum"].as_array() {
+            if ops.iter().any(|candidate| candidate == op) {
+                assert!(args.as_object_mut().expect("operation arguments").insert("op".into(), json!(op)).is_none());
+                return mcp_request(id, name, args);
+            }
+        } else if name == op {
+            return mcp_request(id, name, args);
+        }
+    }
+    panic!("no public route for operation {op}");
+}
+
+fn call(addr: std::net::SocketAddr, sid: &str, op: &str, args: Value) -> (Value, bool) {
+    let (status, _, reply) = mcp_http(addr, "POST", Some(sid), &operation_request(2, op, args).to_string());
+    if status == 404 {
+        // Negative session tests can fail at HTTP admission, before MCP dispatch.
+        let error = &reply["error"]["message"];
+        assert!(error.as_str().is_some_and(|text| text.contains("initialize")), "{reply}");
+        return (error.clone(), true);
+    }
+    assert_eq!(status, 200, "{reply}");
+    call_result(&reply)
+}
+
+fn mcp_call(addr: std::net::SocketAddr, sid: &str, name: &str, args: Value) -> (Value, bool) {
+    let (_, r) = post(addr, Some(sid), &mcp_request(2, name, args));
+    call_result(&r)
+}
+
+fn call_result(reply: &Value) -> (Value, bool) {
+    let text = reply["result"]["content"][0]["text"].as_str().expect("MCP text block");
+    let is_error = reply["result"]["isError"].as_bool().expect("MCP tool status");
+    (serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.into())), is_error)
 }
 
 fn client(addr: std::net::SocketAddr, name: &str) -> String {
@@ -346,7 +382,7 @@ fn crossings_require_committed_changes_on_the_same_target_not_cursor_ids() {
     let design = db.create("Two writers").expect("design").id;
     let send = |sid: &str, name: &str, mut args: Value, error: bool, crossed: bool| {
         args["designId"] = json!(design);
-        let (_, response) = post(addr, Some(sid), &json!({"id":3, "method":"tools/call", "params":{"name":name,"arguments":args}}));
+        let (_, response) = post(addr, Some(sid), &operation_request(3, name, args));
         let r = &response["result"];
         assert_eq!(r["isError"], error, "{r}");
         let note = r["content"][1]["text"].as_str().unwrap_or_default();
@@ -650,17 +686,24 @@ fn drafts_and_versions_are_gone_and_a_named_draft_never_reaches_the_design() {
     let dir = tempfile::tempdir().expect("directory");
     let addr = crate::spawn("127.0.0.1:0", dir.path().join("sheet.db"), crate::Presence::default()).expect("server");
     let sid = client(addr, "codex");
-    let design = call(addr, &sid, "createDesign", json!({"name":"Plain"})).0["id"].clone();
+    let (design, failed) = mcp_call(addr, &sid, "design", json!({"op":"createDesign","name":"Plain"}));
+    assert!(!failed, "{design}");
+    let design = &design["id"];
     for name in ["createBranch", "applyBranch", "commitVersion", "listVersions", "gitStatus", "proposeFix"] {
-        assert!(call(addr, &sid, name, json!({"designId":design,"name":"Dark","message":"First"})).1, "{name}");
+        assert!(mcp_call(addr, &sid, name, json!({"designId":design,"name":"Dark","message":"First"})).1, "{name}");
     }
-    for (name, mut args) in [("writeHtml", json!({"html":"<div>Dark</div>"})), ("getWebDocument", json!({})), ("getPlayUrl", json!({"rootId":"a"}))] {
+    for (name, mut args) in [
+        ("writeHtml", json!({"html":"<div>Dark</div>"})),
+        ("inspect", json!({"op":"getWebDocument"})),
+        ("inspect", json!({"op":"getPlayUrl","rootId":"a"})),
+    ] {
         args["designId"] = design.clone();
         args["draftId"] = json!("draft_1");
-        let (reply, error) = call(addr, &sid, name, args);
-        assert!(error && reply.to_string().contains("no drafts"), "{name} {reply}");
+        let (reply, error) = mcp_call(addr, &sid, name, args);
+        assert!(error && reply.as_str().is_some_and(|text| text.contains("no drafts")), "{name} {reply}");
     }
-    assert_eq!(call(addr, &sid, "getWebDocument", json!({"designId":design,"draftId":null})).0["revision"], 0);
+    let (doc, failed) = mcp_call(addr, &sid, "inspect", json!({"op":"getWebDocument","designId":design,"draftId":null}));
+    assert!(!failed && doc["revision"] == 0, "{doc}");
     disconnect(addr, &sid);
 }
 
@@ -1154,7 +1197,13 @@ fn legacy_deep_design_can_be_inspected_and_repaired_without_rendering() {
         }));
     }
     let revision = db.save(&design, &doc, 0).expect("legacy row");
-    let read = ctx.call("getWebDocument", &json!({"designId":design,"nodeIds":["2"]})).unwrap_or_else(|e| panic!("{}", e.0));
+    let shared = crate::Shared::new(Default::default(), ctx.presence.clone());
+    let lookup = |args| crate::tool_catalog::call(&shared, &ctx, "context", &args).0;
+    let error = lookup(json!({"op":"listDesigns","name":"Legacy"})).expect_err("cannot outline a deep tree");
+    assert!(error.0.contains("nested elements") && error.0.contains("listDesigns") && error.0.contains("omit `name`"), "{}", error.0);
+    let list = lookup(json!({"op":"listDesigns"})).unwrap_or_else(|e| panic!("{}", e.0));
+    assert_eq!(list[0]["id"], design);
+    let read = ctx.call("getWebDocument", &json!({"designId":list[0]["id"],"nodeIds":["2"]})).unwrap_or_else(|e| panic!("{}", e.0));
     assert_eq!(read["nodes"]["2"]["parentId"], "1");
     let apply = |id: &str, dry_run| ctx.call("applyWebTransaction", &json!({
         "designId":design,"expectedRevision":read["revision"],"dryRun":dry_run,
@@ -1497,20 +1546,367 @@ fn write_html_previews_the_committed_frame_and_finishes_only_on_request() {
     assert_eq!(retry["revision"], 4);
 }
 
+fn listed_tool(name: &str) -> &'static Value {
+    crate::tool_catalog::listed().as_array().expect("listed tools").iter()
+        .find(|tool| tool["name"] == name).unwrap_or_else(|| panic!("missing tool {name}"))
+}
+
+// Expected signatures, independent of discovery and routing. Keep this fixture
+// about the public flat fields and access hints, not the catalog storage format.
+fn expected_tools() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    include_str!("../tests/mcp_contract.txt").split("\n[").skip(1).map(|section| {
+        let (header, signatures) = section.split_once('\n').expect("tool signatures");
+        let (name, hints) = header.split_once(']').expect("tool header");
+        (name, hints, signatures)
+    })
+}
+
+fn signature(line: &str) -> (&str, &str) {
+    let (op, rest) = line.split_once('(').expect("operation signature");
+    let (fields, _) = rest.split_once(')').expect("signature fields");
+    (op, fields)
+}
+
 #[test]
-fn every_listed_tool_is_served() {
-    let tools: Vec<Value> = serde_json::from_str(include_str!("tools.json")).expect("tool catalog");
-    assert!(!tools.is_empty());
+fn every_native_operation_is_served() {
     let db = sheet_db::Db::in_memory().unwrap_or_else(|e| panic!("db: {e}"));
-    let agent = crate::Agent { session: "s".into(), kind: crate::AgentKind::Other, name: "Agent".into() };
-    let presence = crate::Presence::default();
-    let ctx = crate::tools::Ctx { db: &db, addr: None, screenshots: &Default::default(), pages: &Default::default(), agent: &agent, presence: &presence };
-    for tool in &tools {
-        let name = tool["name"].as_str().unwrap_or("");
-        assert!(tool["inputSchema"]["type"] == json!("object"), "{name} has an object schema");
-        if let Err(e) = ctx.call(name, &json!({})) {
-            assert!(!e.0.starts_with("There is no tool"), "{name} is listed but not served");
+    let agent = crate::Agent { session: String::new(), kind: crate::AgentKind::Other, name: "Agent".into() };
+    let ctx = crate::tools::Ctx { db: &db, addr: None, agent: &agent, presence: &Default::default(), screenshots: &Default::default(), pages: &Default::default() };
+    for (_, _, signatures) in expected_tools() {
+        for (op, _) in signatures.trim().lines().map(signature) {
+            if let Err(e) = ctx.call(op, &json!({})) {
+                assert!(!e.0.starts_with("There is no tool"), "{op} is listed but not served");
+            }
         }
+    }
+}
+
+#[test]
+fn mcp_catalog_is_flat_compact_and_covers_each_operation() {
+    use std::collections::BTreeSet;
+
+    let input = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    let mut output = Vec::new();
+    crate::serve_stdio(":memory:".into(), Default::default(), &input[..], &mut output).expect("tools/list");
+    let reply: Value = serde_json::from_slice(&output).expect("JSON");
+    let tools = &reply["result"]["tools"];
+    assert_eq!(tools, crate::tool_catalog::listed());
+    assert_eq!(tools.as_array().expect("tools").len(), 19);
+    assert_eq!(expected_tools().count(), 19);
+    let bytes = serde_json::to_vec(tools).expect("serialize tools").len();
+    // Scale the original 19,500-byte budget for 56 operations to 66 operations.
+    const BUDGET: usize = (19_500_usize * 66).div_ceil(56);
+    assert!(bytes <= BUDGET, "compact tools/list catalog is {bytes} bytes, budget is {BUDGET}");
+
+    let fields = |csv: &'static str| csv.split(',').map(str::trim).filter(|s| !s.is_empty()).collect::<BTreeSet<_>>();
+    let mut seen = BTreeSet::new();
+    let mut groups = BTreeSet::new();
+    for (name, hints, signatures) in expected_tools() {
+        assert!(groups.insert(name), "duplicate fixture tool {name}");
+        let tool = listed_tool(name);
+        assert!(tool.get("operations").is_none(), "private routing metadata leaked for {name}");
+        for hint in ["readOnlyHint", "destructiveHint"] {
+            assert_eq!(tool["annotations"][hint] == true, hints.split_whitespace().any(|h| h == hint), "{name}: {hint}");
+        }
+        let schema = &tool["inputSchema"];
+        let props = schema["properties"].as_object().expect("properties");
+        assert_eq!(schema["type"], "object", "{name}");
+        assert_eq!(schema["additionalProperties"], false, "{name}");
+        let ops: Vec<_> = signatures.trim().lines().map(signature).collect();
+        let grouped = ops.len() > 1;
+        let mut keys = BTreeSet::new();
+        if grouped {
+            assert_eq!(schema["required"], json!(["op"]), "{name}");
+            assert_eq!(props["op"]["type"], "string", "{name}");
+            let options = props["op"]["enum"].as_array().expect("op enum");
+            assert_eq!(options.len(), ops.len(), "{name}");
+            let advertised: BTreeSet<_> = options.iter().map(|op| op.as_str().expect("string op")).collect();
+            assert_eq!(advertised, ops.iter().map(|(op, _)| *op).collect::<BTreeSet<_>>(), "{name}");
+            keys.insert("op");
+        } else {
+            assert_eq!(ops[0].0, name);
+            assert!(!props.contains_key("op"), "{name}");
+        }
+        for (op, csv) in ops {
+            assert!(seen.insert(op), "duplicate operation {op}");
+            let expected = fields(csv);
+            keys.extend(expected.iter().copied().map(|key| key.trim_end_matches('?')));
+            if grouped {
+                let desc = tool["description"].as_str().expect("tool description");
+                let prefix = format!("{op}(");
+                let mut lines = desc.lines().map(str::trim).filter(|line| line.starts_with(prefix.as_str()));
+                let (_, actual) = signature(lines.next().unwrap_or_else(|| panic!("missing signature for {name}/{op}")));
+                assert!(lines.next().is_none(), "duplicate signature for {name}/{op}");
+                let field_count = if actual.is_empty() { 0 } else { actual.split(',').count() };
+                assert_eq!(field_count, expected.len(), "{name}/{op}: {actual}");
+                assert_eq!(fields(actual), expected, "{name}/{op}");
+            } else {
+                let required: BTreeSet<_> = schema["required"].as_array().expect("required fields")
+                    .iter().map(|k| k.as_str().expect("field name")).collect();
+                let expected_required: BTreeSet<_> = expected.iter().copied().filter(|k| !k.ends_with('?')).collect();
+                assert_eq!(required, expected_required, "{name}");
+                assert_eq!(schema["required"].as_array().expect("required fields").len(), required.len(), "duplicate required field in {name}");
+            }
+        }
+        assert_eq!(props.keys().map(String::as_str).collect::<BTreeSet<_>>(), keys, "{name}");
+    }
+    assert_eq!(seen.len(), 66);
+    let props = |name| &listed_tool(name)["inputSchema"]["properties"];
+    assert_eq!(props("edit")["color"]["type"], "string");
+    assert!(props("edit")["color"].get("pattern").is_none(), "icon colors are not limited to text-range colors");
+    let insert = &listed_tool("insert")["inputSchema"];
+    assert_eq!(insert["if"]["properties"]["op"]["const"], "captureWebsite");
+    let viewport = &insert["then"]["properties"];
+    assert_eq!(viewport["width"], json!({"type":"integer","minimum":320,"maximum":3840}));
+    assert_eq!(viewport["height"], json!({"type":"integer","minimum":200,"maximum":3000}));
+    for key in ["width", "height"] {
+        assert_eq!(props("insert")[key]["type"], "number", "shaders can use fractions");
+    }
+    assert_eq!(props("catalog")["families"]["items"]["type"], "string");
+
+    let libraries = json!(["hugeicons","lucide","phosphor"]);
+    for tool in ["catalog", "insert", "replaceIcon"] {
+        assert_eq!(props(tool)["library"]["enum"], libraries, "{tool}");
+    }
+    let variants = json!(["thin","light","regular","bold","fill","duotone"]);
+    for tool in ["catalog", "insert", "edit", "replaceIcon"] {
+        assert_eq!(props(tool)["variant"]["enum"], variants, "{tool}");
+    }
+    let icons = &props("catalog")["icons"];
+    assert_eq!((icons["minItems"].as_u64(), icons["maxItems"].as_u64()), (Some(1), Some(12)));
+    assert_eq!(icons["items"]["required"], json!(["library","name"]));
+    assert_eq!(icons["items"]["properties"]["library"]["enum"], libraries);
+    assert_eq!(icons["items"]["properties"]["variant"]["enum"], variants);
+    assert_eq!(props("design")["statusBar"]["additionalProperties"], false);
+    assert_eq!(props("edit")["checkOverflowIn"]["minLength"], 1);
+    assert_eq!(props("stopSharing")["confirmed"]["const"], true);
+    assert_eq!(listed_tool("uploadAsset")["annotations"], json!({
+        "readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false
+    }));
+    assert_eq!(props("catalog")["format"]["enum"], json!(["tsx","effect-ui"]));
+    assert_eq!(props("exportCode")["format"]["enum"], json!(["react","tailwind","effect-ui"]));
+    assert_eq!(props("exportCode")["language"]["enum"], json!(["tsx","jsx","effect-ui"]));
+    assert_eq!(props("exportDesign")["format"]["enum"], json!(["html","tsx","jsx","effect-ui","png","jpg","webp","svg","pdf","pdf-deck","json"]));
+    let roots = &props("exportDesign")["rootIds"];
+    assert_eq!((roots["minItems"].as_u64(), roots["maxItems"].as_u64()), (Some(1), Some(32)));
+    assert_eq!(roots["items"]["anyOf"], json!([{"type":"string","minLength":1},{"type":"null"}]));
+}
+
+#[test]
+fn hybrid_http_rejects_misrouted_and_ignored_fields_before_mutation() {
+    let dir = tempfile::tempdir().expect("db directory");
+    let addr = crate::spawn("127.0.0.1:0", dir.path().join("sheet.db"), Default::default()).expect("server");
+    let sid = client(addr, "codex");
+    let (_, list) = post(addr, Some(&sid), &json!({"id":2,"method":"tools/list"}));
+    assert_eq!(&list["result"]["tools"], crate::tool_catalog::listed());
+    let (design, failed) = mcp_call(addr, &sid, "design", json!({"op":"createDesign","name":"Hybrid"}));
+    assert!(!failed, "{design}");
+    let d = &design["id"];
+    let (created, failed) = mcp_call(addr, &sid, "writeHtml", json!({"designId":d,"html":"<div>Hello</div>"}));
+    assert!(!failed, "{created}");
+    let node = &created["rootIds"][0];
+    let document = || {
+        let (doc, failed) = mcp_call(addr, &sid, "inspect", json!({"op":"getWebDocument","designId":d}));
+        assert!(!failed, "{doc}");
+        doc
+    };
+    let before = document();
+    for (tool, args, expected) in [
+        ("context", json!({"op":"deleteDesign","designId":d,"confirmed":true}), "standalone `deleteDesign`"),
+        ("inspect", json!({"op":"setText","designId":d,"nodeId":node,"text":"wrong"}), "standalone `setText`"),
+        ("inspect", json!({"op":"renameDesign","designId":d,"name":"wrong"}), "`design` with `op: \"renameDesign\"`"),
+        ("inspect", json!({"designId":d}), "op"),
+        ("inspect", json!({"op":["getTreeSummary"],"designId":d}), "op"),
+        ("inspect", json!(["getTreeSummary"]), "object"),
+        ("inspect", json!({"op":"getTreeSummary","args":{"designId":d}}), "top level"),
+        ("inspect", json!({"op":"getWebHTML","designId":d,"nodeIds":[node]}), "nodeIds"),
+        ("edit", json!({"op":"setVariables","designId":d,"variables":{"accent":"red"},"expectedRevision":0}), "expectedRevision"),
+        ("design", json!({"op":"renameDesign","designId":d,"name":"wrong","confirmed":true}), "confirmed"),
+        ("design", json!({"op":"renameDesign","designId":d}), "`name` is required"),
+        ("deleteDesign", json!({"op":"deleteDesign","designId":d,"confirmed":true}), "op"),
+        ("design", json!({"op":"stopSharing","designId":d,"confirmed":true}), "standalone `stopSharing`"),
+        ("stopSharing", json!({"op":"stopSharing","designId":d,"confirmed":true}), "without `op`"),
+        ("uploadAsset", json!({"designId":d,"name":"Cover","url":"https://example.invalid/cover.png"}), "does not accept `url`"),
+        ("edit", json!({"op":"styleIcon","designId":d,"nodeId":node,"checkOverflowIn":node}), "does not accept `checkOverflowIn`"),
+        ("design", json!({"op":"createPage","designId":d,"statusBar":{}}), "does not accept `statusBar`"),
+        ("catalog", json!({"op":"listIconLibraries","variant":"fill"}), "does not accept `variant`"),
+        ("insert", json!({"op":"insertUiKit","designId":d,"component":"button","registry":"@magicui"}), "does not accept `registry`"),
+        ("insert", json!({"op":"captureWebsite","designId":d,"url":"file:///never-opened","width":4096}), "320"),
+        ("insert", json!({"op":"captureWebsite","designId":d,"url":"file:///never-opened","height":4096}), "3000"),
+        ("insert", json!({"op":"captureWebsite","designId":d,"url":"file:///never-opened","width":640.5}), "integer"),
+        ("shareDesign", json!({"designId":d}), "`design` with `op: \"shareDesign\"`"),
+        ("createDesign", json!({"name":"Legacy creation"}), "`design` with `op: \"createDesign\"`"),
+        ("renameDesign", json!({"designId":d,"name":"Legacy rename"}), "`design` with `op: \"renameDesign\"`"),
+        ("getWebDocument", json!({"designId":d}), "`inspect` with `op: \"getWebDocument\"`"),
+    ] {
+        let (error, failed) = mcp_call(addr, &sid, tool, args);
+        assert!(failed && error.as_str().is_some_and(|e| e.contains(expected)), "{tool}: {error}");
+    }
+    let doc = document();
+    assert_eq!(doc, before, "rejected requests must not change the document");
+    assert_eq!(doc["revision"], created["revision"]);
+    assert_eq!(doc["name"], "Hybrid");
+    let (designs, failed) = mcp_call(addr, &sid, "context", json!({"op":"listDesigns"}));
+    assert!(!failed, "{designs}");
+    let designs = designs.as_array().expect("designs");
+    assert_eq!(designs.len(), 1, "rejected requests must not create another design");
+    assert_eq!(designs[0]["id"], *d);
+    disconnect(addr, &sid);
+}
+
+#[test]
+fn hybrid_dispatch_preserves_native_edit_and_comment_contracts() {
+    let dir = tempfile::tempdir().expect("db directory");
+    let addr = crate::spawn("127.0.0.1:0", dir.path().join("sheet.db"), Default::default()).expect("server");
+    let sid = client(addr, "codex");
+    let (design, failed) = mcp_call(addr, &sid, "design", json!({"op":"createDesign","name":"Board"}));
+    assert!(!failed, "{design}");
+    let design = &design["id"];
+    let (built, failed) = mcp_call(addr, &sid, "design", json!({"op":"createFrame","designId":design,"width":240,"height":180}));
+    assert!(!failed, "{built}");
+    let (frame, revision) = (&built["frameId"], built["revision"].as_i64().expect("revision"));
+    let tx = json!({"id":"recolor","label":"Recolor","operations":[
+        {"type":"node.patch","id":frame,"patch":{"kind":"element","styles":{"color":"red"}}}
+    ]});
+    let mut args = json!({"op":"applyWebTransaction","designId":design,"expectedRevision":revision,"transaction":tx,"dryRun":true});
+    let (dry, failed) = mcp_call(addr, &sid, "edit", args.clone());
+    assert!(!failed && dry["valid"] == true && dry["revision"] == revision && dry["applied"] == false, "{dry}");
+    args["dryRun"] = json!(false);
+    args["expectedRevision"] = json!(revision - 1);
+    let (stale, failed) = mcp_call(addr, &sid, "edit", args.clone());
+    assert!(!failed && stale["reason"] == "stale", "{stale}");
+    args["expectedRevision"] = json!(revision);
+    let (saved, failed) = mcp_call(addr, &sid, "edit", args.clone());
+    assert!(!failed && saved["applied"] == true && saved["revision"] == revision + 1, "{saved}");
+    let (retry, failed) = mcp_call(addr, &sid, "edit", args);
+    assert!(!failed && retry["duplicate"] == true && retry["revision"] == revision + 1, "{retry}");
+    let (clone_error, failed) = mcp_call(addr, &sid, "edit", json!({
+        "op":"editLayer","designId":design,"nodeId":frame,"action":"clone","targetId":frame,"expectedRevision":revision+1
+    }));
+    assert!(failed && clone_error.as_str().is_some_and(|s| s.contains("only for move")), "{clone_error}");
+    let (comment, failed) = mcp_call(addr, &sid, "comment", json!({"op":"createComment","designId":design,"nodeId":frame,"body":"Review the color"}));
+    assert!(!failed && comment["nodeId"] == *frame, "{comment}");
+    let (threads, failed) = mcp_call(addr, &sid, "review", json!({"op":"listComments","designId":design,"nodeId":frame}));
+    assert!(!failed && threads[0]["id"] == comment["id"], "{threads}");
+    disconnect(addr, &sid);
+}
+
+#[test]
+fn hybrid_stdio_named_design_returns_outline_only_for_an_exact_unique_match() {
+    let dir = tempfile::tempdir().expect("db directory");
+    let path = dir.path().join("sheet.db");
+    let db = sheet_db::Db::open(&path).expect("db");
+    let board = db.create("Board").expect("board").id;
+    db.create("Other").expect("other board");
+    db.create("Other").expect("duplicate name");
+    let requests = [
+        json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"claude-code"}}}),
+        mcp_request(2, "writeHtml", json!({"designId":board,"html":"<div data-name='Panel'>A named board</div>"})),
+        mcp_request(3, "context", json!({"op":"listDesigns","name":"Board"})),
+        mcp_request(4, "context", json!({"op":"listDesigns","name":"board"})),
+        mcp_request(5, "context", json!({"op":"listDesigns","name":"Other"})),
+        mcp_request(6, "context", json!({"op":"listDesigns"})),
+        mcp_request(7, "context", json!({"op":"listPages","designId":board})),
+        mcp_request(8, "context", json!({"op":"listDesigns","name":17})),
+    ];
+    let input = requests.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+    let mut output = Vec::new();
+    crate::serve_stdio(path, Default::default(), input.as_bytes(), &mut output).expect("stdio");
+    let replies: Vec<Value> = String::from_utf8(output).expect("UTF-8").lines()
+        .map(|line| serde_json::from_str(line).expect("JSON-RPC response")).collect();
+    assert_eq!(replies.len(), requests.len());
+    assert!(replies[0]["result"]["instructions"].as_str().is_some_and(|s| s.contains("op:\"listDesigns\"")));
+    let result = |i: usize| -> Value {
+        let reply = &replies[i]["result"];
+        assert_eq!(reply["isError"], false, "{reply}");
+        serde_json::from_str(reply["content"][0]["text"].as_str().expect("text block")).expect("JSON result")
+    };
+    let named = result(2);
+    assert_eq!(named["designId"], board);
+    assert_eq!(named["name"], "Board");
+    assert_eq!(named["revision"], result(1)["revision"]);
+    assert!(named["outline"].as_str().is_some_and(|s| s.contains("Panel")), "{named}");
+    let all = result(5);
+    assert_eq!(all.as_array().expect("list").len(), 3);
+    assert_eq!(result(3), all, "miss returns the usual list rather than guessing");
+    assert_eq!(result(4), all, "ambiguous results return the usual list");
+    assert_eq!(result(6)["revision"], named["revision"]);
+    assert_eq!(replies[7]["result"]["isError"], true);
+}
+
+#[test]
+fn named_lookup_keeps_the_match_and_outline_on_one_snapshot() {
+    let dir = tempfile::tempdir().expect("db directory");
+    let path = dir.path().join("sheet.db");
+    let db = sheet_db::Db::open(&path).expect("db");
+    let original = db.create("Board").expect("board").id;
+    let replacement = db.create("Other").expect("other board").id;
+    let presence = crate::Presence::default();
+    let addr = crate::spawn("127.0.0.1:0", path.clone(), presence.clone()).expect("server");
+    let sid = client(addr, "codex");
+
+    // The presence notification runs after choosing the ID and before building the outline.
+    let once = std::sync::Once::new();
+    let (old, new) = (original.clone(), replacement.clone());
+    presence.on_change(move || once.call_once(|| {
+        let writer = sheet_db::Db::open_worker(&path).expect("writer");
+        writer.rename(&old, "Renamed").expect("release name");
+        writer.rename(&new, "Board").expect("reuse name");
+        let doc = writer.get(&old).expect("renamed design").document;
+        let plan = doc.import_html("<div>After rename</div>", sheet_model::html::Target::Append { parent: None }).expect("import");
+        writer.apply(&old, 0, &sheet_model::Transaction::new("Edit", plan.operations), "other").expect("edit");
+    }));
+
+    let lookup = || mcp_call(addr, &sid, "context", json!({"op":"listDesigns","name":"Board"}));
+    let (found, failed) = lookup();
+    assert!(!failed, "{found}");
+    assert_eq!(db.revision(&original).expect("edited"), Some(1));
+    assert_eq!(found["designId"], original);
+    assert_eq!(found["name"], "Board");
+    assert_eq!(found["revision"], 0);
+    assert_eq!(found["outline"], "");
+    assert_eq!(lookup().0["designId"], replacement);
+    disconnect(addr, &sid);
+}
+
+#[test]
+fn stdio_rejects_legacy_direct_mcp_names_without_mutation() {
+    let dir = tempfile::tempdir().expect("stdio database");
+    let path = dir.path().join("sheet.db");
+    let db = sheet_db::Db::open(&path).expect("db");
+    let board = db.create("Board").expect("board").id;
+    let list = |id| mcp_request(id, "context", json!({"op":"listDesigns"}));
+    let doc = |id| mcp_request(id, "inspect", json!({"op":"getWebDocument","designId":board}));
+    let requests = [
+        list(1),
+        doc(2),
+        mcp_request(3, "listDesigns", json!({"name":"Board"})),
+        mcp_request(4, "createDesign", json!({"name":"Legacy creation"})),
+        mcp_request(5, "renameDesign", json!({"designId":board,"name":"Legacy rename"})),
+        mcp_request(6, "createFrame", json!({"designId":board,"width":240,"height":180})),
+        list(7),
+        doc(8),
+    ];
+    let input = requests.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+    let mut output = Vec::new();
+    crate::serve_stdio(path, Default::default(), input.as_bytes(), &mut output).expect("stdio");
+    let replies: Vec<Value> = String::from_utf8(output).expect("UTF-8").lines()
+        .map(|line| serde_json::from_str(line).expect("JSON-RPC response")).collect();
+    assert_eq!(replies.len(), requests.len());
+    for (reply, request) in replies.iter().zip(&requests) {
+        assert_eq!(reply["id"], request["id"]);
+    }
+    for (reply, request) in replies[2..6].iter().zip(&requests[2..6]) {
+        let name = request["params"]["name"].as_str().expect("legacy tool name");
+        let (error, failed) = call_result(reply);
+        assert!(failed && error.as_str().is_some_and(|text| text.contains(name)), "{name}: {reply}");
+    }
+    for (first, last) in [(0, 6), (1, 7)] {
+        let (before, failed) = call_result(&replies[first]);
+        assert!(!failed, "{before}");
+        let (after, failed) = call_result(&replies[last]);
+        assert!(!failed, "{after}");
+        assert_eq!(before, after, "legacy calls must not mutate the database");
     }
 }
 
@@ -1521,8 +1917,8 @@ fn stdio_keeps_one_session_and_answers_line_by_line() {
     let input = [
         json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": "claude-code" }, "capabilities": {} } }),
         json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
-        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "createDesign", "arguments": { "name": "Over stdio" } } }),
-        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "listAgents", "arguments": { "designId": "x" } } }),
+        mcp_request(2, "design", json!({"op":"createDesign","name":"Over stdio"})),
+        mcp_request(3, "context", json!({"op":"listAgents","designId":"x"})),
     ]
     .iter()
     .map(Value::to_string)
@@ -1695,6 +2091,8 @@ fn web_exports_keep_the_selected_page_and_embed_assets_across_formats() {
         let file = export["data"].as_str().expect("source");
         assert!(file.contains("data:image/png;base64,") && !file.contains("/api/asset/"));
     }
+    let module = tool("exportCode", json!({"designId":design,"rootId":selected}));
+    assert!(module["code"].as_str().expect("default React module").contains("data:image/png;base64,"));
     for format in ["react", "effect-ui"] {
         let module = tool("exportCode", json!({"designId":design,"rootId":selected,"format":format}));
         assert!(module["code"].as_str().expect("module").contains("data:image/png;base64,"));
@@ -1931,8 +2329,7 @@ fn comment_pictures_reach_the_agent_even_when_the_anchor_is_gone() {
     let addr = crate::spawn("127.0.0.1:0", path, Default::default()).expect("server");
     let sid = post(addr, None, &json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"codex"}}})).0;
     let blocks = |name: &str, args: Value| {
-        let (_, r) = post(addr, Some(&sid), &json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
-            "params":{"name": name, "arguments": args}}));
+        let (_, r) = post(addr, Some(&sid), &operation_request(2, name, args));
         assert_eq!(r["result"]["isError"], false, "{r}");
         r["result"]["content"].as_array().expect("MCP content").clone()
     };
@@ -2687,11 +3084,16 @@ fn write_html_keeps_the_layer_when_a_replacement_holds_no_markup() {
 
 #[test]
 fn agent_guidance_does_not_take_revision_zero_for_a_blank_design() {
-    for text in [crate::INSTRUCTIONS, crate::TOOLS_JSON] {
+    let context = listed_tool("context")["description"].as_str().expect("context description");
+    for text in [crate::INSTRUCTIONS, context] {
         let line = text.lines().find(|line| line.contains("revision 0"));
         assert!(line.is_none(), "Git imports hold layers at revision 0, but agents are told: {line:?}");
         assert!(text.contains("blank:true"));
     }
+    for tool in crate::tool_catalog::listed().as_array().expect("listed tools") {
+        assert!(!tool.to_string().contains("revision 0"), "incorrect guidance in {}", tool["name"]);
+    }
+    assert!(crate::TOOLS_JSON.contains("blank:true"));
 }
 
 #[test]
@@ -2734,10 +3136,11 @@ fn comment_context_reads_a_comment_on_main_without_a_draft() {
 
 #[test]
 fn the_insert_shader_tool_lists_every_shader() {
-    let tools: serde_json::Value = serde_json::from_str(include_str!("tools.json")).expect("tools");
-    let list = tools.as_array().or_else(|| tools["tools"].as_array()).expect("list");
-    let tool = list.iter().find(|t| t["name"] == "insertShader").expect("insertShader");
-    let named: Vec<_> = tool["inputSchema"]["properties"]["shader"]["enum"].as_array().expect("enum").iter().filter_map(|v| v.as_str()).collect();
+    let tool = listed_tool("insert");
+    let ops = tool["inputSchema"]["properties"]["op"]["enum"].as_array().expect("insert operations");
+    assert!(ops.iter().any(|op| op == "insertShader"));
+    let named: Vec<_> = tool["inputSchema"]["properties"]["shader"]["enum"].as_array().expect("shader enum")
+        .iter().map(|v| v.as_str().expect("shader name")).collect();
     assert_eq!(named, sheet_shaders::all().iter().map(|s| s.name.as_str()).collect::<Vec<_>>());
 }
 
@@ -2779,7 +3182,7 @@ fn list_comments_leaves_subtree_html_out_unless_asked() {
     }
     assert_eq!(full, compact, "HTML is the only difference");
 
-    let listed = crate::TOOLS.as_array().and_then(|tools| tools.iter().find(|t| t["name"] == "listComments")).expect("listComments");
+    let listed = listed_tool("review");
     assert_eq!(listed["inputSchema"]["properties"]["includeHtml"], json!({"type": "boolean", "default": false}));
 }
 
@@ -2924,7 +3327,7 @@ fn reads_stay_lean_unless_more_is_asked_for() {
     // A second agent's presence is noted once on reads, and on every write.
     let (other, _) = post(addr, None, &json!({"id":1, "method":"initialize", "params":{"clientInfo":{"name":"claude"}}}));
     let footer = |name: &str, args: Value| {
-        let (_, r) = post(addr, Some(&other), &json!({"id":2, "method":"tools/call", "params":{"name":name,"arguments":args}}));
+        let (_, r) = post(addr, Some(&other), &operation_request(2, name, args));
         r["result"]["content"][1]["text"].as_str().map(str::to_owned)
     };
     let names_codex = |note: Option<String>| note.is_some_and(|n| n.starts_with("Also working in this design: Codex:"));
@@ -2948,7 +3351,7 @@ fn a_replacement_agent_under_a_reused_name_is_noted_on_the_next_read() {
     let (created, _) = call(addr, &observer, "createDesign", json!({"name":"Roster"}));
     let design = created["id"].as_str().expect("design").to_owned();
     let notes = |sid: &str| {
-        let (_, r) = post(addr, Some(sid), &json!({"id":2, "method":"tools/call", "params":{"name":"getWebCSS","arguments":{"designId":design}}}));
+        let (_, r) = post(addr, Some(sid), &mcp_request(2, "inspect", json!({"op":"getWebCSS","designId":design})));
         let footer = r["result"]["content"][1]["text"].as_str();
         assert!(footer.is_none_or(|n| n.starts_with("Also working in this design: Claude:")) || sid != observer, "{r}");
         usize::from(footer.is_some())
@@ -3715,8 +4118,11 @@ fn the_app_takes_the_address_from_a_background_server_and_agents_keep_their_sess
 
     let presence = crate::Presence::default();
     let next = crate::spawn("127.0.0.1:0", path.clone(), presence.clone()).expect("app");
-    let read = json!({"id":1, "method":"tools/call", "params":{"name":"listDesigns"}}).to_string();
-    assert_eq!(mcp_http(next, "POST", Some(&codex), &read).0, 200);
+    let read = mcp_request(1, "context", json!({"op":"listDesigns"})).to_string();
+    let (status, _, reply) = mcp_http(next, "POST", Some(&codex), &read);
+    assert_eq!(status, 200);
+    let (designs, failed) = call_result(&reply);
+    assert!(!failed && designs.is_array(), "{reply}");
     assert_eq!(mcp_http(next, "POST", Some(&claude), &read).0, 404);
     assert!(presence.connected_clients(sheet_db::now_ms()).contains(&crate::AgentKind::Codex));
     // Snapshot was consumed on restore: an ungraceful restart after DELETE must not revive codex.

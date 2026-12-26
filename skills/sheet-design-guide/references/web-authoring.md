@@ -1,6 +1,7 @@
 # Authoring in the web-native model
 
-Pair with [web schema](web-schema.md) for transaction shapes and
+Route operation names through the [tool mapping](mcp-tools.md#tool-mapping).
+See [web schema](web-schema.md) for transactions and
 [design craft](design-craft.md) for visual judgment.
 
 ## Contents
@@ -40,9 +41,10 @@ classes or conditions. They can also mask a later responsive rule.
 ## Write HTML into a design
 
 `writeHtml` imports plain HTML and optional `<style>` in one undoable step.
-Stream multi-section screens onto the canvas progressively: call `createFrame`
-first so the frame appears immediately, write the shell + shared `<style>` (with
-`:root` variables) and first section with `parentId: frameId`, then append each
+Stream multi-section screens onto the canvas progressively: call `design` with
+`op:"createFrame"` first so the frame appears immediately. Write the shell +
+shared `<style>` (with `:root` variables) and first section with
+`parentId: frameId`, then append each
 remaining section inside the returned shell ID one call at a time. Pass
 `preview:"frame"` on the last section (or `preview:"final"` when done) to
 receive the enclosing frame PNG for inspection without an extra screenshot call.
@@ -100,9 +102,9 @@ Here's a **section** inside an existing shell, assuming the variables exist:
 ## Pages and naming
 
 Page 1 is empty when a design is created and has no edge. For a new screen,
-variant or design system, call `createFrame` first with a preset from
-`listFramePresets` or explicit dimensions, then stream sections inside the new
-`frameId` (use `cssScope:"local"` for styles specific to the new frame, and
+variant or design system, call `design` with `op:"createFrame"` and either a
+preset from `listFramePresets` or explicit dimensions. Then stream sections
+inside the new `frameId` (use `cssScope:"local"` for styles specific to the new frame, and
 reuse existing tokens and components). Omit `left` and `top` to find free
 space, or set one to align a row or column. Supplying both sets the exact
 position and can cover existing work. Use canvas coordinates from
@@ -162,11 +164,11 @@ same transaction and carry its properties into the new override.
 ## Set up the system first
 
 `listVariables` returns `variables` and `modes`. Reuse them first. To extend
-an existing theme use `setVariables`.
+an existing theme call `edit` with `op:"setVariables"`.
 
 ```json
 {
-  "designId":"D",
+  "op":"setVariables","designId":"D",
   "variables":{"paper":"#F8FAF7","ink":"#142821","gap":"12px","label":"600"},
   "modes":{"dark":{"paper":"#142821","ink":"#F8FAF7"}}
 }
@@ -284,10 +286,10 @@ relative to that repo, never a user's home directory.
 
 1. Check `listComponents` for the same repository, path and symbol. Start
    with dependencies, then their parents. Use the current **Sheet revision**
-   as `expectedRevision` on each write. A small complete example:
+   as `expectedRevision` on each write. For example, call `sync` with:
 
    ```json
-   {"designId":"D","expectedRevision":0,"path":"src/Badge.tsx","symbol":"Badge","code":"export function Badge({ tone = 'ink', label }: { tone?: 'brand' | 'ink'; label: string }) { return <span style={{color: tone === 'brand' ? 'var(--brand)' : 'var(--ink)'}}>{label}</span> }"}
+   {"op":"importComponent","designId":"D","expectedRevision":0,"path":"src/Badge.tsx","symbol":"Badge","code":"export function Badge({ tone = 'ink', label }: { tone?: 'brand' | 'ink'; label: string }) { return <span style={{color: tone === 'brand' ? 'var(--brand)' : 'var(--ink)'}}>{label}</span> }"}
    ```
 
    `importComponent` returns `componentId` and a **sourceRevision** (SHA-256 of
@@ -359,10 +361,10 @@ custom marks; don't approximate familiar icons with emoji or text characters.
 
 - Name the action first: magnifier for search, sliders for filters, pencil for edit, bookmark for save-for-later, heart for favourite, trash for delete. Don't use a gear for every configuration task or a heart for every save action. Use text alongside unfamiliar or destructive actions.
 - Check `listIconLibraries {}` for supported variants. Search for a **shape** as well as a verb: `searchIcons {"library":"phosphor","query":"magnifying glass","limit":4}`. Names vary by family; a generic magnifier is not the zoom-in icon. Use returned names, not guesses.
-- Compare unfamiliar candidates at the intended size before inserting. `previewIcons` returns a PNG left to right, plus a legend; it writes nothing. For example:
+- Compare unfamiliar candidates at the intended size before inserting. Call `catalog` with `op:"previewIcons"` for a left-to-right PNG and a legend without writing to the design:
 
 ```json
-{"size":20,"icons":[{"library":"phosphor","name":"Bookmark","variant":"regular"},{"library":"phosphor","name":"Bookmark","variant":"fill"}]}
+{"op":"previewIcons","size":20,"icons":[{"library":"phosphor","name":"Bookmark","variant":"regular"},{"library":"phosphor","name":"Bookmark","variant":"fill"}]}
 ```
 
 - Start with regular at 16–20 px for dense controls or 20–24 px in navigation. Use fill for a selected state only when the system uses it; keep the same silhouette. Check thin strokes and duotone at actual size on the real background. Give icon-only controls an action label (`aria-label`), a comfortable target, and a visible state that doesn't rely on colour alone.

@@ -15,9 +15,11 @@ if (digest(brief) !== '9287028b4d10407591e60bb09bc667293cb8b08ca8b37c5e81f6f53c3
 
 const executable = process.platform === 'win32' ? 'sheet-mcp.exe' : 'sheet-mcp';
 export const binary = fileURLToPath(new URL('../../apps/native/target/debug/' + executable, import.meta.url));
-export const instructions =
+export const historicalInstructions =
   'Use only the Sheet MCP connection. Work only on Main in the single blank document returned by listDesigns. ' +
   'Do not share, publish, or comment. Native design tool scripting is allowed.';
+export const instructions = historicalInstructions.replace('returned by listDesigns',
+  'returned by the context tool with op: "listDesigns"');
 
 export function sheetConfig(dir) {
   return {
@@ -29,7 +31,11 @@ export function sheetConfig(dir) {
 }
 
 export function makeArgs(dir, profile = defaultProfile) {
-  if (profile.engine === 'codex') return codexArgs(sheetConfig(dir), instructions, brief, profile);
+  return launchArgs(dir, profile, instructions);
+}
+
+function launchArgs(dir, profile, systemPrompt) {
+  if (profile.engine === 'codex') return codexArgs(sheetConfig(dir), systemPrompt, brief, profile);
   return [
     '-p',
     '--model', profile.model,
@@ -44,14 +50,14 @@ export function makeArgs(dir, profile = defaultProfile) {
     '--tools', '',
     '--allowedTools', 'mcp__sheet',
     '--permission-mode', 'dontAsk',
-    '--append-system-prompt', instructions,
+    '--append-system-prompt', systemPrompt,
     '--', brief,
   ];
 }
 
 // Ignore machine-specific and per-attempt paths when comparing settings.
-export function templateHash(profile = defaultProfile) {
-  const args = makeArgs('ATTEMPT', profile);
+export function templateHash(profile = defaultProfile, systemPrompt = instructions) {
+  const args = launchArgs('ATTEMPT', profile, systemPrompt);
   if (profile.engine === 'codex') {
     const prefix = 'mcp_servers.sheet.command=';
     args[args.findIndex((v) => v.startsWith(prefix))] = prefix + JSON.stringify(executable);

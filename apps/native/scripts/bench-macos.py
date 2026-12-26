@@ -42,7 +42,7 @@ def seed(binary, env):
             html += (f"<article{extra}><h2>Project {i} · {j:02d}</h2><p>Inventory "
                      f"<span>{7+j} units</span> remaining · आर्ट {i+j}</p></article>")
         html += "</main>"
-    design = tool(binary, env, "createDesign", name="Frame Bench")["id"]
+    design = tool(binary, env, "design", op="createDesign", name="Frame Bench")["id"]
     result = tool(binary, env, "writeHtml", designId=design, html=html)
     if len(result["rootIds"]) != 12:
         raise RuntimeError("Expected 12 independent frames")

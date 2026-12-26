@@ -32,6 +32,26 @@ def screen(at):
             f"<h1 class='accent-{at}'>Screen {at}</h1>{cards}</main>")
 
 
+GROUPS = {
+    "createDesign": "design",
+    "listShaders": "catalog",
+    "listFramePresets": "catalog",
+    "getWebDocument": "inspect",
+    "getWebHTML": "inspect",
+    "getWebCSS": "inspect",
+}
+
+
+def tool_params(name, arguments, advertised):
+    # Compare against historical binaries too; use each binary's published names.
+    group = GROUPS.get(name)
+    if group in advertised:
+        return dict(name=group, arguments=dict(op=name, **arguments))
+    if name in advertised:
+        return dict(name=name, arguments=arguments)
+    raise RuntimeError(f"Binary does not advertise an MCP tool for {name}")
+
+
 def measure(binary):
     with tempfile.TemporaryDirectory() as data:
         server = subprocess.Popen(
@@ -47,7 +67,7 @@ def measure(binary):
             return reply["result"]
 
         def tool(name, /, **args):
-            result = rpc("tools/call", dict(name=name, arguments=args))
+            result = rpc("tools/call", tool_params(name, args, advertised))
             text = result["content"][0]["text"]
             if result.get("isError"):
                 raise RuntimeError(f"{name}: {text}")
@@ -65,9 +85,11 @@ def measure(binary):
 
         try:
             start = rpc("initialize", dict(protocolVersion="2025-06-18", capabilities={}, clientInfo=dict(name="tokens")))
+            catalog = rpc("tools/list", {})
+            advertised = {entry["name"] for entry in catalog["tools"]}
             rows = {
                 "initialize instructions": len(start["instructions"]),
-                "tools/list": len(json.dumps(rpc("tools/list", {}), separators=(",", ":"), ensure_ascii=False)),
+                "tools/list": len(json.dumps(catalog, separators=(",", ":"), ensure_ascii=False)),
                 "listShaders": size("listShaders"),
                 "listFramePresets": size("listFramePresets"),
             }

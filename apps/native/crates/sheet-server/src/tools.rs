@@ -1,11 +1,11 @@
-//! The MCP tools: the same names, inputs and results as the TS server, over the same SQLite.
+//! Native operation handlers. Public MCP names and flat arguments are routed by `tool_catalog`.
 
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use sheet_db::{Applied, Db, Listing, now_ms};
+use sheet_db::{Applied, Db, DesignHead, DesignLookup, Listing, now_ms};
 use sheet_model::frames::{DeviceFrame, FRAME_PRESET_GROUPS, FrameSpec, NEW_FRAME_SIZE, PageSpec, find_preset, frame_node_with_device, page_node, status};
 use sheet_model::{Document, Node, Operation, Transaction};
 
@@ -14,6 +14,7 @@ use sheet_render::ImageFormat;
 use crate::budget;
 use crate::canvas_tools::{check_selection_args, discovery, selection_guard};
 use crate::presence::{Activity, Agent, Commit, FramePlacement, Intent, Phase, Presence, Target as CanvasTarget};
+use crate::tool_catalog::{accepts_field, is_read_only};
 
 mod icons;
 
@@ -71,22 +72,12 @@ pub(crate) fn opt_str<'a>(args: &'a Value, k: &str) -> Option<&'a str> {
     args.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
-fn tool_spec(name: &str) -> Option<&'static Value> {
-    crate::TOOLS.as_array()?.iter().find(|t| t["name"] == name)
-}
-
-fn is_read_only(name: &str) -> bool {
-    tool_spec(name).is_some_and(|t| t["annotations"]["readOnlyHint"] == true)
-}
-
 fn check_write_args(name: &str, args: &Value) -> Result<(), ToolError> {
-    let Some(tool) = tool_spec(name) else { return Ok(()) };
     if is_read_only(name) { return Ok(()) }
-    let properties = &tool["inputSchema"]["properties"];
     let mut destinations = 0;
     for key in ["expectedRevision", "dryRun", "checkOverflowIn", "idempotencyKey", "transactionId", "replaceId", "parentId", "pageId"] {
         let Some(value) = args.get(key) else { continue };
-        if properties.get(key).is_none() {
+        if !accepts_field(name, key) {
             return Err(ToolError(format!("`{name}` does not support `{key}`. Check tools/list before retrying. Nothing was changed.")));
         }
         match key {
@@ -156,7 +147,7 @@ pub(crate) fn load(db: &Db, design: &str) -> Result<(Arc<Document>, i64), ToolEr
 
 /// Clients set up for older releases may still name a draft. Never let such a
 /// call reach the design itself.
-fn refuse_draft(args: &Value) -> Result<(), ToolError> {
+pub(super) fn refuse_draft(args: &Value) -> Result<(), ToolError> {
     if args.get("draftId").is_none_or(Value::is_null) {
         return Ok(());
     }
@@ -361,8 +352,6 @@ fn describe(a: &Activity, now: i64) -> String {
 
 /// What a result says about the other agents in a design.
 pub(crate) struct Company {
-    /// The design the call read or changed, which for a selection may not be the one asked for.
-    pub design: String,
     pub roster: String,
     /// The nodes this call changed that another agent had edited.
     pub crossed: Vec<String>,
@@ -404,8 +393,31 @@ impl<'a> std::ops::Deref for Call<'a> {
 }
 
 impl Ctx<'_> {
-    pub fn call(&self, name: &str, args: &Value) -> Out {
+    #[cfg(test)]
+    pub(crate) fn call(&self, name: &str, args: &Value) -> Out {
         Call { ctx: self, commit: OnceCell::new(), id: None }.execute(name, args)
+    }
+
+    fn list_designs(&self, mut list: Vec<DesignHead>) -> Value {
+        let now = now_ms();
+        list.sort_by_key(|d| d.created_at);
+        Value::Array(list.into_iter().map(|d| {
+            let agents: Vec<String> = self.presence.in_design(&d.id, now).into_iter()
+                .filter(|a| a.agent.session != self.agent.session).map(|a| a.agent.name.clone()).collect();
+            let mut entry = json!({ "id": d.id, "name": d.name, "revision": d.revision, "updatedAt": iso(d.updated_at), "agents": agents });
+            if let Ok(Some(files)) = self.db.design_files(&d.id) {
+                entry["project"] = json!(files.root);
+                entry["files"] = json!(files.path());
+            }
+            // `db.get` rather than `load`: listing must not evict active snapshots.
+            if d.revision == 0 && self.db.get(&d.id).is_ok_and(|r| !r.document.differs(&Document::empty("", &d.name, 0.))) {
+                entry["blank"] = json!(true);
+            }
+            // Keep the deep link, not the per-row instructions.
+            let mut entry = with_open_info(&d.id, entry);
+            if let Some(entry) = entry.as_object_mut() { entry.remove("openHint"); }
+            entry
+        }).collect())
     }
 
     /// Applies `tx` to the target at `expected`.
@@ -453,10 +465,33 @@ fn ops_outcome(applied: Applied) -> Result<(i64, Vec<String>), ToolError> {
 }
 
 impl crate::Shared {
+    pub(super) fn call_named_design(&self, ctx: &Ctx<'_>, name: &str) -> (Out, Option<Company>) {
+        let (found, doc) = match ctx.db.lookup_design(name) {
+            Ok(DesignLookup::Unique(found, doc)) => (found, doc),
+            Ok(DesignLookup::List(list)) => return (Ok(ctx.list_designs(list)), None),
+            Err(error @ sheet_db::DbError::Document { source: sheet_model::ParseError::TooDeep, .. }) => {
+                return (Err(ToolError(format!("{error}. To find the design ID, retry `context` with `op: \"listDesigns\"` and omit `name`."))), None);
+            }
+            Err(error) => return (Err(error.into()), None),
+        };
+        let args = json!({"designId":found.id});
+        self.with_presence(ctx, "getTreeSummary", &args, |call| {
+            let mut summary = call.tree_summary_at(&args, doc, found.revision)?;
+            summary["designId"] = json!(found.id);
+            summary["name"] = json!(found.name);
+            Ok(summary)
+        })
+    }
+
     pub(super) fn call_tool(&self, ctx: &Ctx<'_>, name: &str, args: &Value) -> (Out, Option<Company>) {
         if let Err(error) = refuse_draft(args) { return (Err(error), None); }
+        self.with_presence(ctx, name, args, |call| call.execute(name, args))
+    }
+
+    fn with_presence(&self, ctx: &Ctx<'_>, name: &str, args: &Value, execute: impl FnOnce(&Call<'_>) -> Out) -> (Out, Option<Company>) {
+        let mut call = Call { ctx, commit: OnceCell::new(), id: None };
         if ctx.agent.session.is_empty() || name == "finishWork" {
-            return (ctx.call(name, args), None);
+            return (execute(&call), None);
         }
         // getSelection normally has no designId. Resolve it once so the signal
         // and the actual read refer to the same editor, even across tab switches.
@@ -474,7 +509,7 @@ impl crate::Shared {
             Some((f, _)) => f.design_id.as_str(),
             None => match opt_str(args, "designId") {
                 Some(design) => design,
-                None => return (ctx.call(name, args), None),
+                None => return (execute(&call), None),
             },
         };
         let nodes = touched_nodes(name, args);
@@ -488,11 +523,11 @@ impl crate::Shared {
         };
         let keyed_upload = name == "uploadAsset" && args.get("idempotencyKey").is_some();
         let id = self.begin_call(ctx.agent, design, name, &nodes, intent, keyed_upload);
-        let call = Call { ctx, commit: OnceCell::new(), id };
+        call.id = id;
         let result = if let Some(focus) = &focus {
             ctx.selection_at(args, Some(focus))
         } else {
-            call.execute(name, args)
+            execute(&call)
         };
         let success = result.as_ref().is_ok_and(|v| v["reason"] != "stale" && v["unresolved"].as_array().is_none_or(Vec::is_empty));
         let inactive = result.as_ref().is_ok_and(|v| v["applied"] == false || v["duplicate"] == true);
@@ -545,7 +580,7 @@ impl crate::Shared {
             return None;
         }
         let roster = others.iter().map(|a| describe(a, now)).collect::<Vec<_>>().join("; ");
-        Some(Company { design: design.to_owned(), roster, crossed })
+        Some(Company { roster, crossed })
     }
 }
 
@@ -755,31 +790,7 @@ impl Call<'_> {
         check_write_args(name, args)?;
         let db = self.db;
         match name {
-            "listDesigns" => {
-                let now = now_ms();
-                let mut list = db.design_heads(Listing::Active)?;
-                list.sort_by_key(|d| d.created_at);
-                Ok(Value::Array(
-                    list.into_iter()
-                        .map(|d| {
-                            let agents: Vec<String> = self.presence.in_design(&d.id, now).into_iter().filter(|a| a.agent.session != self.agent.session).map(|a| a.agent.name.clone()).collect();
-                            let mut entry = json!({ "id": d.id, "name": d.name, "revision": d.revision, "updatedAt": iso(d.updated_at), "agents": agents });
-                            if let Ok(Some(files)) = db.design_files(&d.id) {
-                                entry["project"] = json!(files.root);
-                                entry["files"] = json!(files.path());
-                            }
-                            // `db.get` rather than `load`: listing must not evict active snapshots.
-                            if d.revision == 0 && db.get(&d.id).is_ok_and(|r| !r.document.differs(&Document::empty("", &d.name, 0.))) {
-                                entry["blank"] = json!(true);
-                            }
-                            // One row per design: keep the deep link, not the per-row instructions.
-                            let mut entry = with_open_info(&d.id, entry);
-                            if let Some(entry) = entry.as_object_mut() { entry.remove("openHint"); }
-                            entry
-                        })
-                        .collect(),
-                ))
-            }
+            "listDesigns" => Ok(self.list_designs(db.design_heads(Listing::Active)?)),
             "getWebDocument" => {
                 let id = str_arg(args, "designId")?;
                 let (summary, document) = db.inspect_design(id)?;
@@ -1263,7 +1274,7 @@ impl Call<'_> {
             "importComponent" | "getComponent" | "linkComponentUsage" | "previewComponentSync"
             | "confirmComponentSync" | "resetInstance" => self.component_tool(name, args),
             "exportCode" => self.export_code(args),
-            _ => Err(ToolError(format!("There is no tool called `{name}`; tools/list names every tool."))),
+            _ => Err(ToolError(format!("There is no tool called `{name}`. See tools/list for available tools and their `op` values."))),
         }
     }
 

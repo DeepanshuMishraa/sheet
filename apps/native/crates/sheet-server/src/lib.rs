@@ -17,8 +17,6 @@ pub mod canvas_tools;
 #[cfg(not(target_arch = "wasm32"))]
 mod comment_tools;
 #[cfg(not(target_arch = "wasm32"))]
-mod code_mode;
-#[cfg(not(target_arch = "wasm32"))]
 mod component_tools;
 #[cfg(not(target_arch = "wasm32"))]
 mod capture;
@@ -44,6 +42,8 @@ pub mod projects;
 pub mod web;
 #[cfg(not(target_arch = "wasm32"))]
 mod screenshots;
+#[cfg(not(target_arch = "wasm32"))]
+mod tool_catalog;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tools;
 #[cfg(not(target_arch = "wasm32"))]
@@ -90,9 +90,6 @@ pub fn cli_main(args: impl IntoIterator<Item = String>) -> i32 {
         return projects::run(args.skip(1));
     }
     let flags: Vec<String> = args.collect();
-    if flags.iter().any(|a| a == code_mode::WORKER) {
-        return code_mode::worker();
-    }
     if flags.iter().any(|a| a == sheet_kits::engine::WORKER) {
         return sheet_kits::engine::worker();
     }
@@ -105,9 +102,8 @@ pub fn cli_main(args: impl IntoIterator<Item = String>) -> i32 {
         .and_then(|_| sheet_db::repository::projects::SyncWorker::start(&path))
         .inspect_err(|e| eprintln!("[sheet-mcp] project folders are not syncing ({e})"));
     if flags.iter().any(|a| a == "--stdio") {
-        let code = flags.iter().any(|a| a == "--code");
         eprintln!("[sheet-mcp] stdio ready, database {}", path.display());
-        return match serve_stdio_as(path, Presence::default(), std::io::stdin().lock(), std::io::stdout().lock(), code) {
+        return match serve_stdio(path, Presence::default(), std::io::stdin().lock(), std::io::stdout().lock()) {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("[sheet-mcp] {e}");
@@ -132,30 +128,28 @@ pub fn cli_main(args: impl IntoIterator<Item = String>) -> i32 {
 #[cfg(not(target_arch = "wasm32"))]
 const TOOLS_JSON: &str = include_str!("tools.json");
 #[cfg(not(target_arch = "wasm32"))]
-static TOOLS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| serde_json::from_str(TOOLS_JSON).unwrap_or(Value::Array(Vec::new())));
-#[cfg(not(target_arch = "wasm32"))]
 const MAX_BODY: usize = 8 * 1024 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
 const WORKERS: usize = 16;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub const INSTRUCTIONS: &str = r#"Use getSelection for the current editor or selection, listDesigns for a named design.
+pub const INSTRUCTIONS: &str = r#"Use context({op:"listDesigns",name}) for a unique match's ID, revision and outline, or the list if ambiguous or missing. Renames keep the revision. If edit permission depends on the name, confirm the ID independently. Use context op=getSelection only for an active editor or selection. Grouped calls take flat fields next to op, never an args object. Standalone tools take no op.
 
-Design: one dominant idea, 2-3 restrained grounds plus one accent, aligned spacing, clear type hierarchy, >=4.5:1 body contrast, no decorative clutter. Size frames with no dead space or clipping.
+Design: one dominant idea, 2-3 restrained grounds plus one accent, aligned spacing, clear hierarchy, >=4.5:1 body contrast. No dead space or clipping.
 
 Build in few calls:
 - New design, or blank:true: skip discovery and start building.
 - Desktop screen: one writeHtml with a sized root (<div data-name="…" style="width:1200px;height:800px">), shared <style> classes and preview:"final".
-- Mobile or multi-section: createFrame (omit left/top), then 1-2 writeHtml calls inside frameId, preview:"final" on the last.
+- Mobile or multi-section: design op=createFrame (omit left/top), then 1-2 writeHtml calls with parentId set to the frame ID, preview:"final" on the last.
 - For phones use the requested preset. Default to "iPhone 18 Pro", or "Google Pixel 11" for Android. The mockup includes an editable status bar. Fill to the edges, inset controls by device.safeArea once and check contrast in the preview. Never draw a second bar or camera.
 - Keep markup lean: <sheet-icon name='search'/> for icons, <i class='bar' data-sheet-repeat='height:14 28 20'/> for repeated marks, CSS gradients, and simple inline <svg> (no <defs>, url(#...) or clip-path).
-- Match nearby icons. Use listIconLibraries for styles, searchIcons for names and previewIcons to compare ambiguous choices. Pick a familiar action, not decoration. Use insertIcon, styleIcon or a confirmed replaceIcon on the SVG root.
-- When asked for shadcn/ui or another UI kit: listUiKits, then insertUiKit with the kit's own JSX (<Card><Button variant="outline">Save</Button></Card>). addUiKit adds a kit from shadcn's directory.
+- Match nearby icons. Use catalog op=listIconLibraries for styles, searchIcons for names and previewIcons to compare ambiguous choices. Pick a familiar action, not decoration. Use insert op=insertIcon, edit op=styleIcon or a confirmed replaceIcon on the SVG root.
+- When asked for shadcn/ui or another UI kit: catalog op=listUiKits, then insert op=insertUiKit with the kit's own JSX (<Card><Button variant="outline">Save</Button></Card>). insert op=addUiKit adds a kit from shadcn's directory.
 - A separate screen or variant: omit parentId and replaceId, use cssScope:"local".
 
-Inspect the returned PNG once and fix a real defect in at most one targeted call. When preview:"final" returns finished:true, stop; do not call finishWork.
+Inspect the PNG once; fix real defects in one targeted call. If preview:"final" returns finished:true, do not call design op=finishWork.
 
-Read narrowly (getTreeSummary, or rootId/nodeIds). Use expectedRevision for dependent writes; reuse idempotency keys only on identical retries. Website copies: captureWebsite. Code sync: previewComponentSync first. Review comments: claim, fix, resolveComment. Sheet keeps no versions: designs in a project are files in its Git repository (listDesigns shows the folder), so commit or branch there with Git when the user asks."#;
+Read narrowly: inspect op=getTreeSummary, or use rootId/nodeIds on supported reads. Pass expectedRevision where supported for dependent writes; reuse idempotency keys only on identical retries. Website copies: insert op=captureWebsite. Code sync: catalog op=previewComponentSync first. Review: comment op=claimComment, fix, then comment op=resolveComment. Sheet keeps no versions; project designs are files in Git. Use Git there when asked."#;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
@@ -306,13 +300,7 @@ impl Shared {
 #[cfg(not(target_arch = "wasm32"))]
 /// MCP over stdio: one JSON-RPC message per line in, one reply per line out. One process
 /// serves one client, so the session `initialize` opens is the process's for good.
-pub fn serve_stdio(db_path: PathBuf, presence: Presence, input: impl std::io::BufRead, output: impl std::io::Write) -> Result<(), ServeError> {
-    serve_stdio_as(db_path, presence, input, output, false)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-/// [`serve_stdio`], with `code` offering `search` and `execute` in place of every tool.
-fn serve_stdio_as(db_path: PathBuf, presence: Presence, input: impl std::io::BufRead, mut output: impl std::io::Write, code: bool) -> Result<(), ServeError> {
+pub fn serve_stdio(db_path: PathBuf, presence: Presence, input: impl std::io::BufRead, mut output: impl std::io::Write) -> Result<(), ServeError> {
     let db = Db::open(&db_path).map_err(ServeError::Db)?;
     let shared = Shared::new(db_path, presence);
     let mut session = None;
@@ -321,7 +309,7 @@ fn serve_stdio_as(db_path: PathBuf, presence: Presence, input: impl std::io::Buf
         if line.trim().is_empty() {
             continue;
         }
-        let (_, reply, opened) = mcp(&shared, &db, &line, session.as_ref(), code, None);
+        let (_, reply, opened) = mcp(&shared, &db, &line, session.as_ref(), None);
         if opened.is_some() {
             session = opened;
         }
@@ -539,12 +527,10 @@ fn handle(shared: &Shared, db: &Db, bound: SocketAddr, mut request: Request) {
                     Some(agent)
                 }
             };
-            // `/mcp?mode=code` offers `search` and `execute` in place of every tool.
             let query = url.split_once('?').map_or("", |(_, query)| query);
-            let code = query.split('&').any(|p| p == "mode=code");
             // `/mcp?client=<name>` names a client whose own `initialize` does not.
             let client = query.split('&').find_map(|p| p.strip_prefix("client="));
-            let (status, out, opened) = mcp(shared, db, &body, session.as_ref(), code, client);
+            let (status, out, opened) = mcp(shared, db, &body, session.as_ref(), client);
             let extra = opened.and_then(|a| header("Mcp-Session-Id", &a.session)).into_iter().collect();
             match out {
                 Some(v) => respond(request, status, v.to_string(), extra),
@@ -636,7 +622,7 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
 #[cfg(not(target_arch = "wasm32"))]
 /// One JSON-RPC message (or batch). `named` is who the address says is calling. Returns the HTTP status, the response (none for
 /// notifications), and the new session after `initialize`.
-fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<&Arc<Agent>>, code: bool, named: Option<&str>) -> (u16, Option<Value>, Option<Arc<Agent>>) {
+fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<&Arc<Agent>>, named: Option<&str>) -> (u16, Option<Value>, Option<Arc<Agent>>) {
     static ANONYMOUS: std::sync::LazyLock<Agent> = std::sync::LazyLock::new(|| Agent {
         session: String::new(), kind: AgentKind::Other, name: "Agent".into(),
     });
@@ -670,7 +656,7 @@ fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<&Arc<Agent>>, code:
                     "protocolVersion": version,
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": { "name": "sheet", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": if code { format!("{INSTRUCTIONS}\n\nOperations named here are called inside execute as sheet.<name>(args); search returns their arguments.") } else { INSTRUCTIONS.to_owned() },
+                    "instructions": INSTRUCTIONS,
                 } })
             }
             "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
@@ -680,8 +666,7 @@ fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<&Arc<Agent>>, code:
                 {
                     s.participation = Participation::Established;
                 }
-                let tools = if code { code_mode::tools(&TOOLS) } else { TOOLS.clone() };
-                json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tools } })
+                json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tool_catalog::listed() } })
             }
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
@@ -690,14 +675,7 @@ fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<&Arc<Agent>>, code:
                 let agent = session.or(new_session.as_ref()).map(Arc::as_ref).unwrap_or_else(|| &ANONYMOUS);
                 let ctx = tools::Ctx { db, addr: shared.addr, pages: &shared.pages, screenshots: &shared.screenshots, agent, presence: &shared.presence };
                 let started = std::time::Instant::now();
-                let (result, company) = match name {
-                    "search" if code => (code_mode::search(&TOOLS, args), None),
-                    "execute" if code => shared.execute_code(&ctx, &TOOLS, args),
-                    _ => {
-                        let (result, company) = shared.call_tool(&ctx, name, args);
-                        (result, company.map(|c| c.to_string()))
-                    }
-                };
+                let (result, company) = tool_catalog::call(shared, &ctx, name, args);
                 let is_error = result.is_err();
                 let text_block = |text: String| {
                     let mut block = json!({ "type": "text" });
@@ -712,7 +690,7 @@ fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<&Arc<Agent>>, code:
                     Err(e) => vec![text_block(e.0)],
                 };
                 if let Some(note) = company {
-                    content.push(text_block(note));
+                    content.push(text_block(note.to_string()));
                 }
                 if started.elapsed().as_millis() > 2_000 {
                     eprintln!("[sheet-mcp] slow tool {name} took {}ms", started.elapsed().as_millis());

@@ -35,7 +35,7 @@ Sheet writes the result to the design's files. Stage and commit it in Git to fin
 
 ## Work with an agent
 
-An agent with access to your repository uses Git directly. `listDesigns` returns the `files` folder of each project design.
+An agent with access to your repository uses Git directly. Call `context` with `{"op":"listDesigns"}` to find each project design’s `files` folder.
 
 For parallel work in separate worktrees, give each its own library:
 

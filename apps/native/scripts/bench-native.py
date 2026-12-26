@@ -74,7 +74,8 @@ def run(build, output, case):
     data = output / (case + ".csv")
     env = dict(os.environ, SHEET_BENCH_SAMPLES="100", SHEET_BENCH_FRAMES="24")
     if case in LOAD:
-        command = [sys.executable, str(Path(__file__).with_name("mcp-load.py")), str(build / "sheet-mcp"), *LOAD[case]]
+        command = [sys.executable, str(Path(__file__).with_name("mcp-load.py")), str(build / "sheet-mcp"),
+                   "--compare-builds", *LOAD[case]]
         if case in ("motion", "thumbnails", "open_tile"):
             command.extend(["--" + case.replace("_", "-"), str(build / "sheet-tooling")])
         if case == "idle":

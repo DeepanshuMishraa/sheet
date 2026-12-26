@@ -49,7 +49,7 @@ def tool(binary, env, method, **arguments):
     result = response.get("result", {})
     if "content" not in result or result.get("isError"):
         message = (result.get("content") or [{}])[0].get("text", response.get("error"))
-        raise RuntimeError(f"{method} failed: {message}")
+        raise RuntimeError(f"{arguments.get('op', method)} failed: {message}")
     return json.loads(result["content"][0]["text"])
 
 
@@ -105,7 +105,7 @@ def fixture(scenario):
 
 
 def seed(binary, env, scenario):
-    design = tool(binary, env, "createDesign", name=scenario)["id"]
+    design = tool(binary, env, "design", op="createDesign", name=scenario)["id"]
     html, frames = fixture(scenario)
     result = tool(binary, env, "writeHtml", designId=design, html=html)
     if len(result["rootIds"]) != frames:
@@ -113,7 +113,7 @@ def seed(binary, env, scenario):
     if scenario.endswith("-shaders-idle"):
         params = {"speed": 0} if scenario == "static-shaders-idle" else {}
         for i in range(4):
-            tool(binary, env, "insertShader", designId=design, shader="mesh-gradient",
+            tool(binary, env, "insert", op="insertShader", designId=design, shader="mesh-gradient",
                  width=300, height=200, left=i % 3 * 380 + 30, top=i // 3 * 250 + 25,
                  params=params)
     return design
