@@ -24,6 +24,7 @@ pub enum Target {
     Html,
     React(Lang),
     EffectUi,
+    Three,
 }
 
 impl Target {
@@ -104,6 +105,9 @@ pub(crate) fn export_with_images(
     let component_code = target.is_component_code();
     if options.embed_fonts && component_code {
         return Err("Choose HTML to embed bundled fonts. Nothing was exported.".into());
+    }
+    if target == Target::Three {
+        return Ok(Export { code: doc.to_three(root)?, fonts: Vec::new(), warnings: Vec::new() });
     }
     let mut out = project(doc, root, component_code)?;
     let mut warnings = Vec::new();
@@ -296,7 +300,7 @@ fn inline_code(db: &Db, mut out: Document, root: Option<&str>, styling: Styling,
         match target {
             Target::React(lang) => out.to_react(root, styling, lang),
             Target::EffectUi => out.to_effect_ui(root, styling),
-            Target::Html => unreachable!(),
+            Target::Html | Target::Three => unreachable!(),
         }
     } else if styling == Styling::Tailwind {
         Ok(out.to_tailwind_page())

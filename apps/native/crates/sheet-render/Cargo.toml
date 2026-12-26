@@ -5,6 +5,7 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+glam = { version = "0.34", default-features = false, features = ["std"] }
 sheet-model = { workspace = true }
 sheet-css = { workspace = true }
 sheet-layout = { workspace = true }
@@ -29,6 +30,7 @@ ureq = "2.12"
 wasm-bindgen-futures = "0.4"
 
 [dev-dependencies]
+serde_json = { workspace = true }
 resvg = { version = "0.51.0", default-features = false, features = ["raster-images"] }
 roxmltree = "0.21.3"
 

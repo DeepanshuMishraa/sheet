@@ -104,9 +104,9 @@ fn export(doc: Arc<Document>, opts: &CaptureOptions<'_>, svg_opts: &SvgOptions<'
     let [x, y, w, h] = selection.scene.region;
     let scene = &selection.scene;
     let mut writer = Writer {
-        scene, images: opts.images, origin: [exact(x), exact(y)], ratio, outline_text: svg_opts.outline_text, allow,
+        scene, images: opts.images, three: Default::default(), origin: [exact(x), exact(y)], ratio, outline_text: svg_opts.outline_text, allow,
         declared: &selection.declared, picked: selection.boxes.iter().copied().collect(), holds: HashSet::new(),
-        ids: Ids::default(), defs: Vec::new(), made: HashMap::new(), notes: Vec::new(), inlined: 0, own_masks: HashMap::new(),
+        ids: Ids::default(), defs: Vec::new(), made: HashMap::new(), notes: Vec::new(), skipped: Vec::new(), inlined: 0, own_masks: HashMap::new(),
     };
     for id in &selection.hidden {
         writer.note(&format!("\"{}\" shows nothing and was left out.", scene.doc.layer_name(id)));
@@ -137,11 +137,10 @@ fn export(doc: Arc<Document>, opts: &CaptureOptions<'_>, svg_opts: &SvgOptions<'
     }
     let mut notes = writer.notes;
     notes.sort();
-    let skipped = if allow.is_some() {
-        crate::capture::export_image_issues(&scene.styled, &scene.layout, opts.images, opts.root)
-    } else {
-        Vec::new()
-    };
+    let mut skipped = writer.skipped;
+    if allow.is_some() {
+        skipped.extend(crate::capture::export_image_issues(&scene.styled, &scene.layout, opts.images, opts.root));
+    }
     Ok((VectorExport { svg: XmlWriter::document(&root), width: w, height: h, notes }, skipped))
 }
 
@@ -234,6 +233,7 @@ const BLENDED: &str = "Blended backgrounds were flattened to pictures: SVG 1.1 c
 struct Writer<'a> {
     scene: &'a Scene,
     images: &'a crate::Images,
+    three: crate::three::StillBudget,
     /// Where the top left of the file is on the page.
     origin: [f64; 2],
     /// Pixels to a point in the pictures it holds.
@@ -251,6 +251,7 @@ struct Writer<'a> {
     /// The id of each definition, by what it holds, so that equal ones are there once.
     made: HashMap<String, String>,
     notes: Vec<String>,
+    skipped: Vec<SkippedImage>,
     /// How many inline SVGs went out.
     inlined: usize,
     /// What each `<mask>` in an inline SVG that masks its own box is drawn as, by that box and the
@@ -386,6 +387,22 @@ impl Writer<'_> {
         let mut content = Vec::new();
         if let Some(own) = node.node_id().filter(|_| node.attributes.contains_key(sheet_shaders::NAME_ATTRIBUTE)) {
             content.extend(self.still(own, rect, &radii));
+        } else if let Some(data) = node.attributes.get(sheet_model::three::ATTRIBUTE)
+            && let Some(own) = node.node_id()
+            && scene.shows_layer(b.styled, b.rect, |slot| !self.holds.contains(&slot))
+        {
+            let size = crate::three::still_size(rect[2], rect[3], self.ratio);
+            match self.three.get(self.images, own, data, size) {
+                Ok(frame) => content.extend(self.still_pixels(frame, rect, &radii)),
+                Err(reason) => {
+                    self.skipped.push(SkippedImage { node_id: own.to_owned(), reason });
+                    if reason == crate::three::CAPTURE_LIMIT {
+                        self.note("Some Three.js layers exceeded the capture budget. Export fewer layers at a time.");
+                    } else {
+                        self.note("A Three.js scene could not be rendered and was left out.");
+                    }
+                }
+            }
         }
         match &b.content {
             Content::Svg => content.extend(self.svg(i, rect)),
@@ -516,7 +533,7 @@ mod pdf_tests {
         let format = ImageFormat::Jpeg;
         let pixels = vec![255; (width * height * 4) as usize];
         let bytes = encode(&pixels, width, height, format).unwrap();
-        crate::Captured { bytes, width, height, format, approximate: false }
+        crate::Captured { bytes, width, height, format, approximate: false, gpu_limited: false }
     }
 
     #[test]

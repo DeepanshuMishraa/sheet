@@ -22,14 +22,20 @@ pub enum Format {
     Html,
     #[serde(rename = "effect-ui")]
     EffectUi,
+    Three,
     Json,
 }
 
 impl Format {
-    pub const ALL: [Format; 8] = [
+    pub const ALL: [Format; 9] = [
         Format::Png, Format::Jpg, Format::Webp, Format::Svg, Format::Pdf,
-        Format::Html, Format::EffectUi, Format::Json,
+        Format::Html, Format::EffectUi, Format::Three, Format::Json,
     ];
+
+    /// The two TypeScript formats share an extension but need distinct panel keys.
+    pub fn key(self) -> &'static str {
+        if self == Format::Three { "three" } else { self.ext() }
+    }
 
     pub fn ext(self) -> &'static str {
         match self {
@@ -39,7 +45,7 @@ impl Format {
             Format::Svg => "svg",
             Format::Pdf => "pdf",
             Format::Html => "html",
-            Format::EffectUi => "ts",
+            Format::EffectUi | Format::Three => "ts",
             Format::Json => "json",
         }
     }
@@ -53,13 +59,14 @@ impl Format {
             Format::Pdf => "PDF",
             Format::Html => "HTML",
             Format::EffectUi => "Effect UI",
+            Format::Three => "Three.js",
             Format::Json => "JSON",
         }
     }
 
     /// A picture of the design (with a scale), rather than code.
     pub fn is_image(self) -> bool {
-        !matches!(self, Format::Html | Format::EffectUi | Format::Json)
+        !matches!(self, Format::Html | Format::EffectUi | Format::Three | Format::Json)
     }
 }
 
@@ -106,6 +113,7 @@ impl Request {
                 let cache = cfg!(target_arch = "wasm32").then_some(images);
                 web_export::export_with_images(db, doc, self.root.as_deref(), sheet_model::code::Styling::Inline, target, options, cache)?.code.into_bytes()
             }
+            Format::Three => doc.to_three(self.root.as_deref())?.into_bytes(),
             Format::Json => serde_json::to_vec_pretty(&**doc).map_err(|e| e.to_string())?,
             _ => return self.image(doc, images),
         };
@@ -119,7 +127,7 @@ impl Request {
             Format::Png | Format::Svg => ImageFormat::Png,
             Format::Jpg | Format::Pdf => ImageFormat::Jpeg,
             Format::Webp => ImageFormat::Webp,
-            Format::Html | Format::EffectUi | Format::Json => return Err("Choose an image format.".into()),
+            Format::Html | Format::EffectUi | Format::Three | Format::Json => return Err("Choose an image format.".into()),
         };
         let capture = CaptureOptions { root, width: WIDTH, pixel_ratio: self.scale, format, images };
         let bytes = match self.format {

@@ -2416,7 +2416,7 @@ fn a_frame_records_the_pictures_its_shaders_sampled() {
     frame.attributes.insert(sheet_shaders::NAME_ATTRIBUTE.into(), "water".into());
     frame.attributes.insert(sheet_shaders::PARAMS_ATTRIBUTE.into(), r#"{"image":"asset:missing"}"#.into());
     let page = capture::scene(Arc::new(sample), &opts(None, 1.0), true).expect("scene");
-    let (_, reason) = capture::draw_with(Ok(gpu), page, 1.0, ImageFormat::Png, false, |_, painted| painted.get("asset:missing").copied())
+    let (_, reason) = capture::draw_with(Ok(gpu), page, 1.0, ImageFormat::Png, false, |_, painted| painted.sources.get("asset:missing").copied())
         .expect("a frame");
     assert!(matches!(reason, Some(Some(_))), "{reason:?}");
 }
@@ -3618,4 +3618,324 @@ fn check_phone_header(preset: sheet_model::frames::FramePreset, header: &str, cy
     assert!((20..100).any(|x| (cy-8..cy+8).any(|y| (shown.get_pixel(x, y)[0] > 180) == light_clock)), "clock: {header}");
     assert!(shown.get_pixel(shown.width() / 2, cy)[0] < 30, "camera");
     assert_eq!(shown.rows().nth(70).unwrap().collect::<Vec<_>>(), clean.rows().nth(70).unwrap().collect::<Vec<_>>());
+}
+
+#[test]
+fn three_scene_transform_matches_the_previous_parent_group_in_stills_and_play() {
+    use crate::three::{Renderer, View};
+    use sheet_model::three::Scene;
+    let data = include_str!("../../sheet-model/tests/fixtures/three.json");
+    let fixture = || Scene::parse(data).expect("fixture");
+    let mut scene = fixture();
+    let mut group = fixture().objects.remove(0);
+    group.mesh = None;
+    group.rotation = [0., 0., 0.6, 0.8];
+    scene.objects[0].parent = Some(0);
+    scene.objects.insert(0, group);
+    let mut root = fixture().objects.remove(0);
+    root.mesh = None;
+    root.scale = [1.3, 0.7, 1.];
+    root.spin = [0., 1., 0.];
+    scene.root = Some(root.transform());
+    let mut old = Scene::parse(&serde_json::to_string(&scene).expect("data")).expect("scene");
+    old.root = None;
+    old.objects[0].parent = Some(0);
+    old.objects[1].parent = Some(1);
+    old.objects.insert(0, root);
+    let (mut current, mut previous) = (Renderer::new(scene), Renderer::new(old));
+    for seconds in [0., 0.8] {
+        let view = View { seconds, ..View::default() };
+        let frame = current.render([128, 128], view).rgba();
+        assert!(frame.iter().any(|&v| v != 0));
+        assert!(frame == previous.render([128, 128], view).rgba(), "at {seconds}s");
+    }
+}
+
+#[test]
+fn three_stills_are_cached_and_play_uses_depth_orbit_and_zoom() {
+    use sheet_model::three::Scene;
+    use crate::three::{Renderer, Stills, View};
+    let data = include_str!("../../sheet-model/tests/fixtures/three.json");
+    let cache = Stills::default();
+    let still = || cache.get(data, [128, 128]).expect("still");
+    let first = still();
+    assert_eq!(first.signature(),still().signature());
+    let mut scene = Scene::parse(data).expect("box");
+    let mut behind = Scene::parse(data).expect("box").objects.remove(0);
+    behind.mesh.as_mut().expect("mesh").color = 255;
+    behind.position[2] = -1.;
+    scene.objects.push(behind);
+    let mut renderer = Renderer::new(scene);
+    let frame = renderer.render([128,128],View::default()).rgba();
+    let center = (64*128+64)*4;
+    assert_eq!(&frame[center..center+4], &[255,102,0,255]);
+    assert_eq!(frame[3], 0);
+    assert_eq!(frame,first.rgba());
+    let turn = renderer.render([128,128],View { yaw: 1., ..Default::default() }).rgba();
+    assert_ne!(frame,turn);
+    let close = renderer.render([128,128],View { zoom: 2., ..Default::default() }).rgba();
+    let count = |rgba: &[u8]| rgba.chunks_exact(4).filter(|p| p[3]>0).count();
+    assert!(count(&close)>count(&frame)*3);
+    assert_eq!(frame,renderer.render([128,128],View::default()).rgba());
+
+    // Keep alternating between views so stale spans show up in either buffer.
+    let live = rune::Pixels::new();
+    for _ in 0..3 {
+        renderer.present([128,128], View { zoom: 2., ..Default::default() }, &live);
+        assert_eq!(live.rgba(), close);
+        renderer.present([128,128], View::default(), &live);
+        assert_eq!(live.rgba(), frame);
+    }
+    assert_eq!(first.rgba(), frame);
+}
+
+#[test]
+fn three_geometry_is_visible_and_can_cross_the_camera_plane() {
+    use sheet_model::three::{Geometry::*,Scene};
+    use crate::three::{Renderer, View};
+    let tau = std::f32::consts::TAU;
+    for shape in [
+        PlaneGeometry(1.,1.,1,1),SphereGeometry(1.,16,12,0.,tau,0.,tau/2.),
+        CylinderGeometry(0.,1.,2.,12,1,false,0.,tau),CylinderGeometry(1.,1.,2.,12,1,false,0.,tau),
+        TorusGeometry(1.,0.4,8,32,tau),TorusKnotGeometry(1.,0.35,64,8,2,3),
+        OctahedronGeometry(1.,1),IcosahedronGeometry(1.,0),TetrahedronGeometry(1.,0),
+    ] {
+        let mut scene = Scene::parse(include_str!("../../sheet-model/tests/fixtures/three.json")).expect("scene");
+        scene.objects[0].mesh.as_mut().expect("mesh").geometry = shape;
+        scene.objects[0].spin = [0.2,0.7,0.];
+        let mut renderer = Renderer::new(scene);
+        let frame = renderer.render([100,100],View::default()).rgba();
+        assert!(frame.chunks_exact(4).filter(|p| p[3]>0).count()>200);
+        assert_ne!(frame, renderer.render([100,100],View { seconds: 1., ..Default::default() }).rgba());
+    }
+    let mut scene = Scene::parse(include_str!("../../sheet-model/tests/fixtures/three.json")).expect("scene");
+    scene.camera.position[2] = 0.3;
+    let mut renderer = Renderer::new(scene);
+    let _ = renderer.render([128,64],View { yaw:1., ..Default::default() });
+}
+
+#[test]
+#[ignore = "CPU renderer timing, run with --ignored --nocapture"]
+fn three_frame_cost() {
+    use sheet_model::three::{Geometry, Material, Scene, Light, LightKind};
+    use crate::three::{Renderer, View};
+    let mut scene = Scene::parse(include_str!("../../sheet-model/tests/fixtures/three.json")).expect("scene");
+    let mesh = scene.objects[0].mesh.as_mut().expect("mesh");
+    mesh.geometry = Geometry::TorusKnotGeometry(1.,0.32,220,48,2,3);
+    mesh.material = Material::MeshStandardMaterial;
+    mesh.roughness = 0.4;
+    for position in [[3.,5.,4.],[-4.,1.,3.],[1.,2.,-3.]] {
+        scene.lights.push(Light { kind:LightKind::DirectionalLight, position, color:0xffffff,
+            intensity:2.,distance:0.,decay:2. });
+    }
+    let mut renderer = Renderer::new(scene);
+    let mut times = Vec::new();
+    let live = rune::Pixels::new();
+    for i in 0..250 {
+        let start = std::time::Instant::now();
+        renderer.present([1035,816],View { yaw: i as f32 * 0.023, ..Default::default() }, &live);
+        if i>=10 { times.push(start.elapsed()); }
+    }
+    times.sort();
+    eprintln!("21,120 triangles, 1035 × 816, 240 frames: median {:?}, p95 {:?}",times[120],times[228]);
+}
+
+#[test]
+fn three_svg_export_embeds_the_rendered_layer() {
+    let data = include_str!("../../sheet-model/tests/fixtures/three.json");
+    let svg = svg_of(&format!("<div data-sheet-three='{data}' style='width:120px;height:90px'></div>"));
+    assert!(svg.contains("data:image/png;base64,"));
+    assert!(!svg.contains("BoxGeometry"));
+}
+
+#[test]
+fn three_hidden_layers_do_not_warm_the_still_cache() {
+    let data = include_str!("../../sheet-model/tests/fixtures/three.json");
+    for rule in ["visibility:hidden", "opacity:0"] {
+        let doc = Document::empty("hidden", "Hidden", 0.);
+        let html = format!("<div data-sheet-three='{data}' style='width:120px;height:90px;{rule}'></div>");
+        let plan = doc.import_html(&html, sheet_model::html::Target::Append { parent: None }).expect("markup");
+        let doc = doc.apply(&sheet_model::Transaction::new("Insert", plan.operations)).expect("insert").document;
+        let images = Images::default();
+        let (styled, layout) = lay_out(&doc, &None, &images);
+        let paint = Paint { doc: &doc, styled: &styled, layout: &layout, media: &NoMedia, images: &images, scale: 1., skip: None };
+        assert!(paint.boxed(paint.roots()[0], [0., 0.], &|_| None).is_none());
+        assert!(images.three.get().is_none(), "{rule}");
+    }
+}
+
+/// Simulate a saved document from before scene validation on writes.
+fn legacy_three_doc(html: &str) -> (Arc<Document>, String) {
+    let doc = Document::empty("invalid", "Scene capture", 0.);
+    let html = html.replace(sheet_model::three::ATTRIBUTE, "data-legacy-three");
+    let plan = doc.import_html(&html, sheet_model::html::Target::Append { parent: None }).expect("markup");
+    let doc = doc.apply(&sheet_model::Transaction::new("Insert", plan.operations)).expect("insert").document;
+    let saved = doc.to_json().replace("data-legacy-three", sheet_model::three::ATTRIBUTE);
+    (Arc::new(Document::parse(&saved).expect("legacy document")), plan.roots[0].clone())
+}
+
+#[test]
+fn three_capture_reports_only_rejected_layers_visible_in_the_current_crop() {
+    use crate::capture::{PreviewOptions, SkippedImage, preview};
+    let html = r#"<section style="position:relative;width:160px;height:80px;overflow:hidden">
+        <div data-sheet-three="{}" style="position:absolute;left:-80px;top:0;width:60px;height:60px;transform:translateX(180px)"></div>
+        <div style="width:60px;height:60px;overflow:hidden;position:relative">
+            <div data-sheet-three="{}" style="position:absolute;left:100px;top:0;width:60px;height:60px"></div>
+        </div>
+    </section>"#;
+    let (doc, root) = legacy_three_doc(html);
+    let id = doc.index().children(&root)[0].clone();
+    let images = Images::default();
+    let opts = CaptureOptions { root: Some(&root), width: 320., pixel_ratio: 1., format: ImageFormat::Png, images: &images };
+    let crop = |left| {
+        let request = PreviewOptions::new(1., None, Some([left, 0., 80., 80.])).expect("options");
+        Images::failing(|| preview(doc.clone(), &opts, request).expect("capture").skipped_images)
+    };
+    for _ in 0..2 {
+        assert_eq!(crop(80.), (vec![SkippedImage { node_id: id.clone(), reason: "invalid-three-scene" }], true));
+        assert_eq!(crop(0.), (vec![], false), "no failure carried to a different region");
+    }
+}
+
+#[test]
+fn three_capture_counts_filtered_pixels_and_preserves_a_gap_before_the_shadow() {
+    use crate::capture::{PreviewOptions, preview};
+    for (own, parent, left, expected) in [
+        ("drop-shadow(-100px 0 0 red)", "none", 0., true),
+        ("drop-shadow(-100px 0 0 red)", "none", 45., false),
+        ("none", "drop-shadow(-100px 0 0 red)", 0., true),
+        ("none", "drop-shadow(-100px 0 0 red)", 45., false),
+        ("drop-shadow(-100px 0 0 transparent)", "none", 0., false),
+        ("blur(5px)", "none", 70., true),
+        ("none", "blur(5px)", 70., true),
+        ("none", "blur(5px)", 45., false),
+    ] {
+        let html = format!(r#"<section style="position:relative;width:160px;height:80px;filter:{parent}">
+            <div data-sheet-three="invalid" style="position:absolute;left:100px;top:10px;width:20px;height:20px;filter:{own}"></div>
+        </section>"#);
+        let (doc, root) = legacy_three_doc(&html);
+        let images = Images::default();
+        let opts = CaptureOptions { root: Some(&root), width: 320., pixel_ratio: 1., format: ImageFormat::Png, images: &images };
+        let request = PreviewOptions::new(1., None, Some([left, 0., 20., 80.])).expect("options");
+        let shot = preview(doc, &opts, request).expect("capture");
+        assert_eq!(shot.skipped_images.len(), usize::from(expected), "{own} / {parent} at {left}");
+        assert_eq!(images.three.get().is_some(), expected, "cull before validation");
+    }
+}
+
+#[test]
+fn three_capture_blending_repaints_siblings_without_charging_their_layers_again() {
+    let scene = include_str!("../../sheet-model/tests/fixtures/three.json");
+    let layer = format!("<div data-sheet-three='{scene}' style='position:absolute;left:0;top:0;width:24px;height:24px'></div>");
+    let html = format!("<section style='position:relative;width:80px;height:60px'>{}
+        <div style='position:absolute;left:0;top:0;width:24px;height:24px'>
+            <div style='width:24px;height:24px;background:red;mix-blend-mode:multiply'></div>
+        </div>{layer}</section>", layer.repeat(8));
+    let doc = Document::empty("blend", "Blending", 0.);
+    let plan = doc.import_html(&html, sheet_model::html::Target::Append { parent: None }).expect("markup");
+    let doc = Arc::new(doc.apply(&sheet_model::Transaction::new("Insert", plan.operations)).expect("insert").document);
+    let images = Images::default();
+    let opts = CaptureOptions { root: Some(&plan.roots[0]), width: 320., pixel_ratio: 1., format: ImageFormat::Png, images: &images };
+    let shot = capture::preview(doc, &opts, capture::PreviewOptions::for_export()).expect("blend");
+    assert!(shot.skipped_images.is_empty(), "{:?}", shot.skipped_images);
+}
+
+#[test]
+fn three_plain_capture_marks_omitted_layers_without_a_gpu_warning() {
+    let (doc, root) = legacy_three_doc("<div data-sheet-three='invalid' style='width:24px;height:24px'></div>");
+    let images = Images::default();
+    let opts = CaptureOptions { root: Some(&root), width: 320., pixel_ratio: 1., format: ImageFormat::Png, images: &images };
+    let shot = capture::capture(doc, &opts).expect("plain capture");
+    assert!(shot.approximate);
+    assert!(!shot.gpu_limited);
+}
+
+#[test]
+fn three_capture_budgets_still_pixels_even_on_cache_hits() {
+    use crate::three::{CAPTURE_LIMIT, StillBudget};
+    let data = include_str!("../../sheet-model/tests/fixtures/three.json");
+    let images = Images::default();
+    let budget = StillBudget::default();
+    for id in ["a", "b", "c", "d", "e"] {
+        let frame = budget.get(&images, id, data, [1600, 1000]).expect("fits");
+        assert_eq!(frame.size(), (1600, 1000));
+        assert_eq!(budget.get(&images, id, data, [1600, 1000]).expect("repaint").signature(), frame.signature());
+    }
+    assert_eq!(budget.get(&images, "f", "invalid", [1, 1]).err(), Some(CAPTURE_LIMIT), "before parsing");
+    assert_eq!(budget.get(&images, "g", data, [1600, 1000]).err(), Some(CAPTURE_LIMIT));
+    let first = budget.get(&images, "a", data, [1600, 1000]).expect("original");
+    images.three.get().expect("cache").clear();
+    assert_eq!(budget.get(&images, "a", data, [1600, 1000]).expect("after eviction").signature(), first.signature());
+    assert!(StillBudget::default().get(&images, "g", data, [1600, 1000]).is_ok());
+}
+
+#[test]
+fn three_overdraw_retries_before_caching_or_presenting_nearer_geometry() {
+    use crate::three::{Renderer, StillBudget, Stills, View};
+    use sheet_model::three::{Geometry, Scene};
+    let fixture = include_str!("../../sheet-model/tests/fixtures/three.json");
+    let mut scene = Scene::parse(fixture).expect("scene");
+    let mut front = scene.objects.remove(0);
+    for _ in 0..24 {
+        let mut plane = Scene::parse(fixture).expect("plane").objects.remove(0);
+        plane.mesh.as_mut().expect("material").geometry = Geometry::PlaneGeometry(20., 20., 1, 1);
+        scene.objects.push(plane);
+    }
+    front.position[2] = 1.;
+    front.mesh.as_mut().expect("front").color = 0x00ff00;
+    scene.objects.push(front);
+    let data = serde_json::to_string(&scene).expect("data");
+    let images = Images::default();
+    let cache = images.three.get_or_init(Stills::default);
+    let still = || cache.get(&data, [256, 256]).expect("still");
+    let pixels = still();
+    assert_eq!(pixels.signature(), still().signature());
+    let (w, h) = pixels.size();
+    assert!(w < 256 && w == h, "expected a reduced render");
+    let center = ((h / 2 * w + w / 2) * 4) as usize;
+    let rgba = pixels.rgba();
+    assert_eq!(&rgba[center..center + 4], &[0, 255, 0, 255]);
+    assert_eq!(&rgba[..4], &[255, 102, 0, 255]);
+    let live = rune::Pixels::new();
+    Renderer::new(scene).present([256, 256], View::default(), &live);
+    assert_eq!(live.size(), pixels.size());
+    assert_eq!(live.rgba(), rgba);
+
+    // Three requested frames exceed 4 MP together, but their reduced stills fit.
+    let large = || cache.get(&data, [1600, 1000]).expect("large still");
+    let first = large();
+    assert!(first.size().0 < 1600);
+    for background in [0x00ff00, 0xff0000] {
+        let mut opaque = Scene::parse(&data).expect("opaque");
+        opaque.background = Some(background);
+        let painted = cache.get(&serde_json::to_string(&opaque).expect("scene"), [1600, 1000]).expect("still");
+        assert_eq!(painted.size(), first.size());
+    }
+    assert_eq!(first.signature(), large().signature(), "reuse reduced still at its requested size");
+    let budget = StillBudget::default();
+    for id in ["a", "b", "c", "d", "e", "f"] {
+        let frame = budget.get(&images, id, &data, [1600, 1000]).expect("reduced frames share the capture");
+        assert_eq!(frame.signature(), first.signature());
+    }
+
+    let full = |w| cache.get(fixture, [w, 1000]).expect("full size");
+    let oldest = full(1600);
+    full(1500);
+    full(1400);
+    assert_ne!(oldest.signature(), full(1600).signature(), "evict when actual pixels exceed 4 MP");
+}
+
+#[test]
+fn three_wireframes_clip_long_edges_before_sampling() {
+    use sheet_model::three::{Geometry, Scene};
+    let mut scene = Scene::parse(include_str!("../../sheet-model/tests/fixtures/three.json")).expect("scene");
+    scene.objects[0].position = [0.; 3];
+    let mesh = scene.objects[0].mesh.as_mut().expect("plane");
+    mesh.geometry = Geometry::PlaneGeometry(100., 100., 1, 1);
+    mesh.wireframe = true;
+    let frame = crate::three::Renderer::new(scene).render([1000, 1000], Default::default());
+    assert_eq!(frame.size(), (1000, 1000));
+    for (y, row) in frame.rgba().chunks_exact(4000).enumerate() {
+        assert!(row.chunks_exact(4).any(|pixel| pixel[3] == 255), "gap at row {y}");
+    }
 }

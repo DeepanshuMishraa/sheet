@@ -49,6 +49,19 @@ globalThis.__call = (name, args) => {
 ";
 
 #[derive(Serialize, Deserialize)]
+struct SceneJob {
+    code: String,
+    aspect: f64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Input {
+    Three(SceneJob),
+    Kit(Job),
+}
+
+#[derive(Serialize, Deserialize)]
 struct Job {
     kit: Value,
     shared: Option<Value>,
@@ -94,15 +107,22 @@ pub(crate) struct Runtime {
 
 impl Runtime {
     pub(crate) fn new() -> Result<Runtime, String> {
+        Self::reader(false)
+    }
+
+    fn reader(three: bool) -> Result<Runtime, String> {
         let broken = |e: rquickjs::Error| format!("The kit reader could not start ({e}).");
         let engine = rquickjs::Runtime::new().map_err(broken)?;
-        engine.set_memory_limit(MEMORY);
+        engine.set_memory_limit(if three { 96 << 20 } else { MEMORY });
         engine.set_max_stack_size(STACK - (8 << 20));
         let until = Rc::new(Cell::new(Instant::now() + TIME));
         let end = until.clone();
         engine.set_interrupt_handler(Some(Box::new(move || Instant::now() > end.get())));
         let context = Context::full(&engine).map_err(broken)?;
         context.with(|ctx| {
+            if three {
+                return ctx.eval::<(), _>(include_str!("three.js"));
+            }
             ctx.globals().set("__icon", Function::new(ctx.clone(), host_icon)?)?;
             ctx.eval::<(), _>(RUNTIME)?;
             ctx.eval::<(), _>(CALLS)
@@ -112,13 +132,28 @@ impl Runtime {
 
     /// `SheetKit.<name>(...args)` as JSON, waiting for a promise.
     pub(crate) fn call(&mut self, name: &str, args: &Value) -> Result<Value, Failure> {
-        self.until.set(Instant::now() + TIME);
-        let text = self.context.with(|ctx| {
-            let run = |ctx: &Ctx<'_>| -> rquickjs::Result<String> {
-                let call: Function = ctx.globals().get("__call")?;
-                let got: Js = call.call((name, args.to_string()))?;
-                if got.is_promise() { got.get::<Promise>()?.finish() } else { got.get() }
-            };
+        let text = self.run(TIME, |ctx| {
+            let call: Function = ctx.globals().get("__call")?;
+            let got: Js = call.call((name, args.to_string()))?;
+            if got.is_promise() { got.get::<Promise>()?.finish() } else { got.get() }
+        })?;
+        serde_json::from_str(&text).map_err(|e| Failure::Kit(e.to_string()))
+    }
+
+    fn scene(&mut self, job: SceneJob) -> Result<String, Failure> {
+        let data = self.run(Duration::from_secs(2), |ctx| {
+            let call: Function = ctx.globals().get("readScene")?;
+            call.call((job.code, job.aspect))
+        })?;
+        if data.len() > 256 * 1024 {
+            return Err(Failure::Kit("Use a smaller Three.js scene.".into()));
+        }
+        Ok(data)
+    }
+
+    fn run(&mut self, limit: Duration, run: impl FnOnce(&Ctx<'_>) -> rquickjs::Result<String>) -> Result<String, Failure> {
+        self.until.set(Instant::now() + limit);
+        self.context.with(|ctx| {
             run(&ctx).catch(&ctx).map_err(|e| {
                 let said = match e {
                     CaughtError::Exception(e) => {
@@ -133,8 +168,7 @@ impl Runtime {
                 else if said.contains("out of memory") { Failure::Spent(LARGE) }
                 else { Failure::Kit(said) }
             })
-        })?;
-        serde_json::from_str(&text).map_err(|e| Failure::Kit(e.to_string()))
+        })
     }
 }
 
@@ -170,9 +204,19 @@ pub fn worker() -> i32 {
     let run = || {
         let mut lines = std::io::stdin().lines().map_while(Result::ok);
         let Some(job) = lines.next() else { return 1 };
-        let done = serde_json::from_str::<Job>(&job).map_err(|e| Failure::Kit(e.to_string())).and_then(|job| work(job, lines));
+        let Ok(job) = serde_json::from_str::<Input>(&job) else { return 1 };
+        let scene = matches!(job, Input::Three(_));
+        let done = (|| match job {
+            Input::Kit(kit) => work(kit, lines),
+            Input::Three(scene) => {
+                let mut reader = Runtime::reader(true).map_err(Failure::Kit)?;
+                say(&json!({ "scene": reader.scene(scene)? }));
+                Ok(())
+            }
+        })();
         let error = match done {
             Ok(()) => return 0,
+            Err(Failure::Kit(reason)) if scene => format!("Check the Three.js builder ({reason})."),
             Err(Failure::Kit(reason)) => plain(&reason),
             Err(Failure::Spent(reason)) => reason.into(),
         };
@@ -247,6 +291,17 @@ impl Worker {
             }
         }
     }
+}
+
+/// Draw a Three.js builder once in its own bounded process, without host functions.
+pub fn three(code: &str, aspect: f64) -> Result<String, String> {
+    if code.len() > 64 * 1024 {
+        return Err("Keep the Three.js builder under 64 KiB.".into());
+    }
+    let input = SceneJob { code: code.into(), aspect };
+    let worker = Worker::start(&serde_json::to_string(&input).map_err(|e| e.to_string())?)?;
+    let result = worker.answer(&AtomicBool::new(false))?;
+    result["scene"].as_str().map(str::to_owned).ok_or_else(|| "The Three.js builder returned no scene.".into())
 }
 
 /// Adds a component a drawing uses. Its own page knows its best default content, and any use

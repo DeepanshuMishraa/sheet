@@ -68,6 +68,7 @@ styleShader(designId,height?,nodeId,params?,width?)
 
 [insert]
 insertIcon(color?,designId,library,name,pageId?,parentId?,size?,strokeWidth?,variant?)
+insertThree(code,designId,expectedRevision?,height?,idempotencyKey?,left?,name?,pageId?,parentId?,replaceId?,top?,width?)
 insertShader(designId,height?,left?,pageId?,params?,parentId?,shader,top?,width?)
 insertSvg(color?,designId,left?,name?,pageId?,parentId?,size?,svg,top?)
 captureWebsite(designId,expectedRevision?,fullPage?,height?,pageId?,replaceId?,url,waitMs?,width?)

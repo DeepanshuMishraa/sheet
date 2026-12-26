@@ -129,6 +129,8 @@ IDs from HTML. Respect locks: ask the designer to unlock the layer in Layers.
   the kit's JSX, composing whole sections in one call. Change a placed Button's
   variant through its instance props. Use `addUiKit` only when asked for a kit
   that isn't listed. Don't use a kit nobody asked for.
+- For 3D, [write a Three.js scene](references/assets-and-exports.md#threejs-scenes)
+  with `insertThree`. Check the still, then use Play for orbit and zoom.
 - **Existing React component:** follow the [source-link workflow](references/web-authoring.md#linked-code-components).
   Import the named function with `importComponent`, reuse its tag, and link a
   specific use with `linkComponentUsage`. Preview changes before touching the

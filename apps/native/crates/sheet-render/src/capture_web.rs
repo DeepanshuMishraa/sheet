@@ -11,10 +11,11 @@ pub(super) fn draw_observed<T>(mut scene: Scene, ratio: f32, format: ImageFormat
     let size = (scene.region[2], scene.region[3]);
     let mut rt = Runtime::new(scene, view, size, rune::Env::new(false, ratio));
     rt.set_transparent(transparent);
-    let Drawn { mut rgba, approximate, .. } = draw_cpu_pixels(&mut rt, width, height, transparent)?;
+    let (drawn, painted) = crate::Images::painted(|| draw_cpu_pixels(&mut rt, width, height, transparent));
+    let Drawn { mut rgba, approximate, .. } = drawn?;
     if transparent { straight_alpha(&mut rgba); }
     let bytes = encode(&rgba, width, height, format)?;
-    Ok((Captured { bytes, width, height, format, approximate }, inspect(&rt.state, &Default::default())))
+    Ok((Captured::painted(bytes, width, height, format, approximate, &painted), inspect(&rt.state, &painted)))
 }
 
 pub mod review {

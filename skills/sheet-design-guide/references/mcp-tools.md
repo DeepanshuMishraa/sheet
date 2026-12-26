@@ -32,7 +32,7 @@
 
 ## Tool mapping
 
-The live `tools/list` exposes 19 callable tools covering 66 operations. Names in the `op` column are
+The live `tools/list` exposes 19 callable tools covering 67 operations. Names in the `op` column are
 operation selectors, not callable tool names. This guide uses operation notation:
 `listPages {designId}` means call `context` with
 `{"op":"listPages","designId":"…"}`. For grouped tools, pass the original
@@ -47,7 +47,7 @@ Standalone tools take their original fields without `op`.
 | `review` | `listComments`, `waitForComments`, `getCommentContext` |
 | `design` | `createDesign`, `renameDesign`, `createPage`, `createFrame`, `createHandOffLink`, `finishWork`, `shareDesign` |
 | `edit` | `editLayer`, `styleTextRange`, `applyWebTransaction`, `setVariables`, `setInteractions`, `styleIcon`, `styleShader` |
-| `insert` | `insertIcon`, `insertShader`, `insertSvg`, `captureWebsite`, `addUiKit`, `insertUiKit` |
+| `insert` | `insertIcon`, `insertThree`, `insertShader`, `insertSvg`, `captureWebsite`, `addUiKit`, `insertUiKit` |
 | `comment` | `createComment`, `replyToComment`, `editCommentMessage`, `reactToComment`, `claimComment`, `resolveComment` |
 | `sync` | `importComponent`, `linkComponentUsage`, `confirmComponentSync` |
 
@@ -158,6 +158,7 @@ The table lists unconditional schema requirements. Choose the other inputs by in
 | `addUiKit` | `registry` | — |
 | `insertUiKit` | `designId` | `code`, `component`, `kit`, `props`, `example`, `open`, `parentId`, `pageId`, `left`, `top`, `width`, `expectedRevision`, `idempotencyKey`, `preview` |
 | `listShaders` | — | `compact`, `shader` |
+| `insertThree` | `designId`, `code` | `name`, `parentId`, `pageId`, `replaceId`, `width`, `height`, `left`, `top`, `expectedRevision`, `idempotencyKey` |
 | `insertShader` | `designId`, `shader` | `parentId`, `pageId`, `width`, `height`, `left`, `top`, `params` |
 | `styleShader` | `designId`, `nodeId` | `width`, `height`, `params` |
 | `listAssets` | — | `designId` |

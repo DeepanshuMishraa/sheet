@@ -3228,3 +3228,134 @@ fn frame_picker_device_ids_round_trip_and_leave_exported_markup_clean() {
     }
     assert!(DeviceFrame::by_id("unknown").is_none());
 }
+
+#[test]
+fn three_export_is_scoped_and_only_emits_validated_constructors() {
+    let mut doc = sample();
+    let data = include_str!("../tests/fixtures/three.json");
+    let add = |id: &str| Operation::NodePatch {
+        id: id.into(),
+        patch: NodePatch::Element { tag: None, styles: Default::default(),
+            attributes: [(three::ATTRIBUTE.into(),Some(data.into()))].into() },
+    };
+    assert!(doc.to_three(None).is_err());
+    let applied = doc.apply(&Transaction::new("Insert",vec![add("b")])).expect("insert");
+    doc = applied.document;
+    let code = doc.to_three(Some("a")).expect("frame");
+    assert!(code.contains("new THREE.BoxGeometry(2, 1.5, 0.5, 1, 1, 1)"));
+    assert!(code.contains("new THREE.WebGLRenderer") && code.contains("renderer.dispose()"));
+    assert_eq!(doc.to_three(None), Ok(code.clone()));
+    assert_eq!(doc.for_guests().to_three(Some("b")), Ok(code.clone()));
+    assert!(doc.apply(&applied.inverse).expect("undo").document.to_three(None).is_err());
+    let both = doc.apply(&Transaction::new("Second",vec![add("a")])).expect("second").document;
+    assert!(both.to_three(None).is_err());
+    assert_eq!(both.to_three(Some("b")),Ok(code));
+    doc.metadata.layer_states.insert("a".into(), LayerState { hidden:true,locked:false });
+    assert!(doc.to_three(Some("b")).is_err());
+    assert!(doc.to_three(None).is_err());
+}
+
+#[test]
+fn three_transactions_validate_insert_and_patch_and_allow_removal() {
+    let doc = sample();
+    let insert = |value: &str| {
+        let mut node = layer_element("new", "div");
+        if let Node::Element(e) = &mut node {
+            e.attributes.insert(three::ATTRIBUTE.into(), value.to_owned());
+        }
+        Operation::NodeInsert { node }
+    };
+    let patch = |value: Option<&str>| Operation::NodePatch {
+        id: "a".into(),
+        patch: NodePatch::Element {
+            tag: None, styles: Default::default(),
+            attributes: [(three::ATTRIBUTE.into(), value.map(str::to_owned))].into(),
+        },
+    };
+    let data = include_str!("../tests/fixtures/three.json");
+    for bad in [r#"{"PRIVATE":true}"#.to_owned(), data.replace("\"near\":0.1", "\"near\":0")] {
+        for op in [insert(&bad), patch(Some(&bad))] {
+            let err = doc.apply(&Transaction::new("Bad scene", vec![op])).expect_err("invalid scene");
+            let message = err.to_string();
+            assert!(message.contains(three::ATTRIBUTE) && !message.contains("PRIVATE"), "{message}");
+        }
+    }
+    let applied = doc.apply(&Transaction::new("Scenes", vec![insert(data), patch(Some(data))])).expect("valid scenes");
+    assert_eq!(applied.document.apply(&applied.inverse).expect("undo").document, doc);
+    let mut legacy = doc.clone();
+    if let Some(Node::Element(e)) = legacy.nodes.get_mut("a") {
+        e.attributes.insert(three::ATTRIBUTE.into(), "broken".into());
+    }
+    for replacement in [None, Some(data)] {
+        let cleaned = legacy.apply(&Transaction::new("Repair", vec![patch(replacement)])).expect("repair invalid data");
+        assert_eq!(cleaned.document.element("a").expect("node").attributes.get(three::ATTRIBUTE).map(String::as_str), replacement);
+        let undo = cleaned.document.apply(&cleaned.inverse).expect("undo legacy repair");
+        assert_eq!(undo.document, legacy);
+        assert_eq!(undo.document.apply(&undo.inverse).expect("redo repair").document, cleaned.document);
+    }
+}
+
+#[test]
+fn three_checks_external_scene_data_before_allocating_geometry_or_exporting() {
+    let data = include_str!("../tests/fixtures/three.json");
+    for invalid in [
+        data.replace("BoxGeometry","BoxGeometry(); alert(1)"),
+        data.replace("0.5,1,1,1", "0.5,65535,65535,65535"),
+        data.replace("\"near\":0.1", "\"near\":0"),
+        data.replace("\"objects\":[", "\"code\":\"private\",\"objects\":["),
+        data.replace("\"mesh\":", "\"parent\":0,\"mesh\":"),
+        data.replace("\"spin\":[0", "\"spin\":[1e90"),
+    ] {
+        assert!(three::Scene::parse(&invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn three_scene_transform_is_validated_separately_from_the_object_limit() {
+    let data = include_str!("../tests/fixtures/three.json");
+    let mut scene: serde_json::Value = serde_json::from_str(data).expect("fixture");
+    let object = scene["objects"][0].clone();
+    scene["objects"] = serde_json::Value::Array(vec![object.clone(); 256]);
+    scene["root"] = serde_json::json!({
+        "position":[1,2,3], "rotation":[0,0,0,1], "scale":[1,1,1], "spin":[0,1,0]
+    });
+    let parse = |s: &serde_json::Value| three::Scene::parse(&s.to_string());
+    let full = parse(&scene).expect("256 meshes with a scene transform");
+    assert_eq!(full.objects.len(), 256);
+    assert!(full.animated());
+    scene["root"]["rotation"][3] = 2.into();
+    assert!(parse(&scene).is_err(), "non-unit root quaternion");
+    scene["root"]["rotation"][3] = 1.into();
+    scene["root"]["mesh"] = object["mesh"].clone();
+    assert!(parse(&scene).is_err(), "a transform cannot carry an extra mesh");
+    scene["root"].as_object_mut().expect("root").remove("mesh");
+    scene["objects"].as_array_mut().expect("objects").push(object);
+    assert!(parse(&scene).is_err(), "257 meshes");
+}
+
+#[test]
+fn three_polyhedra_use_their_own_face_count_at_the_triangle_limit() {
+    let source = include_str!("../tests/fixtures/three.json");
+    for (shape, last) in [("Tetrahedron", 127), ("Octahedron", 89), ("Icosahedron", 56)] {
+        let scene = |detail| {
+            let geometry = format!("{shape}Geometry\":[1,{detail}]");
+            three::Scene::parse(&source.replace("BoxGeometry\":[2,1.5,0.5,1,1,1]", &geometry))
+        };
+        assert!(scene(last).is_ok(), "{shape} at detail {last}");
+        assert!(scene(last + 1).is_err(), "{shape} over the limit");
+    }
+}
+
+#[test]
+fn three_typescript_only_sets_flat_shading_on_materials_that_accept_it() {
+    let source = include_str!("../tests/fixtures/three.json").replace("\"flat\":false", "\"flat\":true");
+    for material in ["MeshBasicMaterial", "MeshNormalMaterial", "MeshStandardMaterial"] {
+        let data = source.replace("MeshBasicMaterial", material);
+        let patch = NodePatch::Element {
+            tag: None, styles: Default::default(), attributes: [(three::ATTRIBUTE.into(), Some(data))].into(),
+        };
+        let tx = Transaction::new("Insert", vec![Operation::NodePatch { id: "b".into(), patch }]);
+        let code = sample().apply(&tx).expect("patch").document.to_three(Some("b")).expect("module");
+        assert_eq!(code.contains("flatShading: true"), material != "MeshBasicMaterial", "{material}");
+    }
+}

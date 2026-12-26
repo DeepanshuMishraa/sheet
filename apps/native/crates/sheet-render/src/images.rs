@@ -134,8 +134,13 @@ thread_local! {
     static PAINTED: std::cell::RefCell<Option<Painted>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The sources one frame asked for, with the reason each omitted one drew a placeholder.
-pub(crate) type Painted = HashMap<String, Option<&'static str>>;
+/// Generated layers have no image URL. Keep their IDs separate from the
+/// arbitrary image sources in the same frame.
+#[derive(Default)]
+pub(crate) struct Painted {
+    pub sources: HashMap<String, Option<&'static str>>,
+    pub rejected_layers: std::collections::BTreeMap<String, &'static str>,
+}
 
 /// Numbers each background load, so one that finishes after its slot was forgotten (or
 /// loaded again) is dropped instead of bringing back what was there.
@@ -187,6 +192,7 @@ type Untrusted = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Images {
+    pub(crate) three: Arc<OnceLock<crate::three::Stills>>,
     slots: Arc<Mutex<Slots>>,
     sync_done: Arc<Condvar>,
     wake: Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>,
@@ -216,7 +222,7 @@ impl Default for Images {
 impl Images {
     /// `background`: load remote images on a thread instead of inline.
     pub fn new(assets: AssetSource, background: bool) -> Images {
-        Images { slots: Arc::default(), sync_done: Arc::default(), wake: Arc::default(), assets, generation: Arc::default(), epoch: Arc::default(), background, decode_side: MAX_SIDE, sources: Sources::All, remote_via: None, ask: None, download: None, untrusted: None }
+        Images { three: Arc::default(), slots: Arc::default(), sync_done: Arc::default(), wake: Arc::default(), assets, generation: Arc::default(), epoch: Arc::default(), background, decode_side: MAX_SIDE, sources: Sources::All, remote_via: None, ask: None, download: None, untrusted: None }
     }
 
     /// A store that decodes nothing itself: `ask` is told each source once, and the owner
@@ -284,6 +290,7 @@ impl Images {
     /// the session. Loads still in flight are kept. A dropped image decodes again if it is
     /// asked for later.
     pub fn sweep<R>(&self, f: impl FnOnce() -> R) -> R {
+        if let Some(cache) = self.three.get() { cache.clear(); }
         let epoch = self.epoch.fetch_add(1, Ordering::Relaxed) + 1;
         let out = f();
         if let Ok(mut slots) = self.slots.lock() {
@@ -412,11 +419,22 @@ impl Images {
 
     /// Runs `f` and returns what each image it asked for drew as, fixed when it was asked for.
     /// A load that finishes later does not change what this frame recorded.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn painted<R>(f: impl FnOnce() -> R) -> (R, Painted) {
-        let before = PAINTED.replace(Some(Painted::new()));
+        let before = PAINTED.replace(Some(Painted::default()));
         let out = f();
-        (out, PAINTED.replace(before).unwrap_or_default())
+        let painted = PAINTED.replace(before).unwrap_or_default();
+        if !painted.rejected_layers.is_empty() { FAILED.set(true); }
+        (out, painted)
+    }
+
+    pub(crate) fn rejected_layer(id: &str, reason: &'static str) {
+        PAINTED.with_borrow_mut(|painted| {
+            if let Some(painted) = painted {
+                painted.rejected_layers.insert(id.to_owned(), reason);
+            } else {
+                FAILED.set(true);
+            }
+        });
     }
 
     /// The image `src` names and its natural size in px, starting a load when it is new.
@@ -460,7 +478,7 @@ impl Images {
             let reason = out.is_none().then(|| self.skipped_at(src, side).unwrap_or("pending"));
             PAINTED.with_borrow_mut(|painted| {
                 if let Some(painted) = painted {
-                    let slot = painted.entry(src.to_owned()).or_insert(reason);
+                    let slot = painted.sources.entry(src.to_owned()).or_insert(reason);
                     if reason.is_some() { *slot = reason; }
                 }
             });

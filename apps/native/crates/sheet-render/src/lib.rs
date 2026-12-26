@@ -16,6 +16,7 @@ pub mod paint;
 mod path;
 pub mod restyle;
 pub mod text_host;
+pub mod three;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod workers;
 #[cfg(target_arch = "wasm32")]
@@ -41,6 +42,7 @@ pub use text_host::{RuneHost, color};
 pub fn layer_glyph(node: &Node, depth: usize) -> &'static str {
     match node {
         Node::Text(_) => "type",
+        Node::Element(e) if e.attributes.contains_key(sheet_model::three::ATTRIBUTE) => "shapes",
         Node::Element(e) => match e.tag.as_str() {
             "svg" | "path" | "rect" | "circle" => "shapes",
             "img" => "image",
