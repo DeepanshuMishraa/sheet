@@ -271,6 +271,21 @@ fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 impl Db {
+    /// Matches an exact stored project root first, then its canonical path so symlinked aliases
+    /// (such as `/var` on macOS) match `open_project` without redirecting a stored root that was
+    /// later replaced by a symlink to another open project.
+    fn resolve_project_root(&self, root: &Path) -> Result<PathBuf> {
+        let projects = self.projects()?;
+        if projects.iter().any(|p| p.root == root) {
+            return Ok(root.to_path_buf());
+        }
+        if let Ok(canonical) = root.canonicalize()
+            && projects.iter().any(|p| p.root == canonical)
+        {
+            return Ok(canonical);
+        }
+        Ok(root.to_path_buf())
+    }
     /// One sync at a time across the app, `sheet-mcp` and the CLI.
     pub(super) fn project_lock(&self) -> Result<Option<fs::File>> {
         let Some(path) = self.database_path().map(|p| p.with_file_name("projects.lock")) else { return Ok(None) };
@@ -296,7 +311,8 @@ impl Db {
     }
 
     pub fn set_current_project(&self, root: Option<&Path>) -> Result<()> {
-        let root = root.map(utf8).transpose()?;
+        let root = root.map(|r| self.resolve_project_root(r)).transpose()?;
+        let root = root.as_deref().map(utf8).transpose()?;
         self.conn
             .execute("UPDATE project SET current = (root IS ?2) WHERE user_id = ?1", params![LOCAL_USER, root])
             .map_err(sql("choose project"))?;
@@ -336,7 +352,8 @@ impl Db {
     pub fn close_project(&self, root: &Path) -> Result<()> {
         self.sync_projects(Scope::Edits)?;
         let _lock = self.project_lock()?;
-        let root = utf8(root)?;
+        let root = self.resolve_project_root(root)?;
+        let root = utf8(&root)?;
         let tx = self.conn.unchecked_transaction().map_err(sql("begin closing project"))?;
         tx.execute("DELETE FROM project_design WHERE user_id = ?1 AND root = ?2", params![LOCAL_USER, root]).map_err(sql("unlink designs"))?;
         tx.execute("DELETE FROM project WHERE user_id = ?1 AND root = ?2", params![LOCAL_USER, root]).map_err(sql("close project"))?;
@@ -371,11 +388,12 @@ impl Db {
     }
 
     pub(crate) fn link_project(&self, id: &str, root: &Path) -> Result<()> {
+        let root = self.resolve_project_root(root)?;
         if !self.projects()?.iter().any(|p| p.root == root) {
             return Err(error(format!("Open {} as a project in Sheet first.", root.display())));
         }
         self.conn
-            .execute("INSERT INTO project_design (design_id, user_id, root) VALUES (?1, ?2, ?3)", params![id, LOCAL_USER, utf8(root)?])
+            .execute("INSERT INTO project_design (design_id, user_id, root) VALUES (?1, ?2, ?3)", params![id, LOCAL_USER, utf8(&root)?])
             .map_err(sql("link design to project"))?;
         Ok(())
     }
@@ -416,12 +434,13 @@ impl Db {
 
     /// Designs with a `project_design` row matching `filter`, or without one when `root` is `None`.
     fn heads(&self, root: Option<&Path>, filter: &'static str) -> Result<Vec<DesignHead>> {
+        let root = root.map(|r| self.resolve_project_root(r)).transpose()?;
         let mut stmt = self
             .conn
             .prepare_cached(&format!("SELECT design_id FROM project_design WHERE user_id = ?1 AND (?2 IS NULL OR root = ?2) AND {filter}"))
             .map_err(sql("list project designs"))?;
         let ids: BTreeSet<String> = stmt
-            .query_map(params![LOCAL_USER, root.map(utf8).transpose()?], |r| r.get(0))
+            .query_map(params![LOCAL_USER, root.as_deref().map(utf8).transpose()?], |r| r.get(0))
             .and_then(Iterator::collect)
             .map_err(sql("read project designs"))?;
         let mut heads = self.design_heads(Listing::Active)?;

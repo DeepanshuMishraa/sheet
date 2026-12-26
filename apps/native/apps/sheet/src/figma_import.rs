@@ -1199,6 +1199,7 @@ mod tests {
         });
         let page = rt.state.editor().unwrap().doc.pages()[1].id.clone().unwrap();
         rt.frame(time);
+        crate::workflow_tests::show_layers(&mut rt);
         rt.click(&format!("page/{page}"));
         rt.frame(time + 0.1);
         rt.state.with_editor(|ed, db| {
