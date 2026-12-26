@@ -138,6 +138,31 @@ fn three_native_reader_and_export_agree_on_primitive_constructors() {
 }
 
 #[test]
+fn three_transformed_scene_keeps_all_256_object_slots() {
+    with_server(|call| {
+        let design = call("design", json!({"op":"createDesign","name":"Full scene"})).expect("design");
+        let id = &design["id"];
+        let code = r#"
+            scene.position.x = 1;
+            scene.userData.spin = [0, 1, 0];
+            const box = new THREE.BoxGeometry();
+            const material = new THREE.MeshNormalMaterial();
+            for (let i = 0; i < 256; i++) scene.add(new THREE.Mesh(box, material));
+        "#;
+        let insert = |code: &str| json!({"op":"insertThree","designId":id,"code":code});
+        let full = call("insert", insert(code)).expect("full scene");
+        assert_eq!(full["objects"], 256);
+        let file = call("exportCode", json!({"designId":id,"format":"three"})).expect("export");
+        let ts = file["code"].as_str().expect("module");
+        assert!(ts.contains("root.position.fromArray([1.0, 0.0, 0.0])"));
+        assert!(ts.contains("spin(root, 0, 1, 0)"));
+        assert_eq!(ts.matches("root.add(object").count(), 256);
+        let err = call("insert", insert(&code.replace("256", "257"))).expect_err("over the limit");
+        assert!(err.contains("256"), "{err}");
+    });
+}
+
+#[test]
 fn three_scenes_wrap_on_bounded_pages_and_stop_when_full() {
     with_server(|call| {
         let design = call("design", json!({"op":"createDesign","name":"Placement"})).expect("design");

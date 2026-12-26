@@ -49,7 +49,7 @@ struct Frames {
 impl Layer {
     fn new(data: &str, size: [u32; 2], start: f64, images: &Images) -> Option<Self> {
         let scene = Scene::parse(data).ok()?;
-        let animated = scene.objects.iter().any(|o| o.spin != [0.; 3]);
+        let animated = scene.animated();
         let mut renderer = Renderer::new(scene);
         let view = View::default();
         let poster = images.three_poster(data);
@@ -118,7 +118,10 @@ impl Scenes {
         let (doc, styled, layout) = frame;
         let mut old = std::mem::take(&mut self.layers);
         let Some(&root_index) = layout.by_node.get(root) else { return };
-        let viewport = layout.boxes[root_index].rect;
+        // The visibility walk includes the selected root's transform. Compare
+        // against its own painted box, excluding any overflowing descendants.
+        let root_box = &layout.boxes[root_index];
+        let viewport = BoxTransform::new(root_box.rect, &styled.nodes[root_box.styled].style).bounds(root_box.rect);
         let visible = |id: &str| {
             let b = &layout.boxes[*layout.by_node.get(id)?];
             // Walk outwards. A parent's overflow clips in its local box before

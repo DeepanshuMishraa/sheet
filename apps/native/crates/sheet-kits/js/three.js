@@ -52,6 +52,10 @@ globalThis.readScene = (code, aspect) => {
     throw Error('Use a THREE.Scene and a separate PerspectiveCamera.');
   if (scene.background && !scene.background.isColor) throw Error('Use a THREE.Color background.');
   const objects = [], lights = [];
+  function transformOf(o) {
+    return { position: o.position.toArray(), rotation: o.quaternion.toArray(),
+      scale: o.scale.toArray(), spin: o.userData.spin ?? [0, 0, 0] };
+  }
   function visit(o, parent) {
     if (!o.visible) return;
     if (o.isLight) {
@@ -64,22 +68,18 @@ globalThis.readScene = (code, aspect) => {
         position: position.toArray(), distance: o.distance ?? 0, decay: o.decay ?? 2 });
       return;
     }
-    if (o !== scene && !o.isMesh && !o.isGroup && o.type !== 'Object3D') throw Error('Add meshes and groups to the scene.');
+    if (!o.isMesh && !o.isGroup && o.type !== 'Object3D') throw Error('Add meshes and groups to the scene.');
     if (objects.length >= 256) throw Error('Use at most 256 meshes and groups.');
     const index = objects.length;
-    objects.push({ parent, position: o.position.toArray(), rotation: o.quaternion.toArray(),
-      scale: o.scale.toArray(), spin: o.userData.spin ?? [0, 0, 0], mesh: o.isMesh && o.material.visible !== false ? mesh(o) : null });
+    objects.push({ parent, ...transformOf(o), mesh: o.isMesh && o.material.visible !== false ? mesh(o) : null });
     for (const child of o.children) visit(child, index);
   }
-  // A transform-only root preserves even non-uniform scale followed by
-  // child rotation. Keep the usual identity scene free of a synthetic group.
+  // Keep the scene transform separate so non-uniform scale followed by a
+  // child's rotation stays exact and all 256 slots remain available.
   scene.updateMatrix();
-  if (!scene.matrix.equals(new Matrix4())) {
-    visit(scene, null);
-  } else if (scene.visible) {
-    for (const child of scene.children) visit(child, null);
-  }
-  return JSON.stringify({ objects, lights, background: scene.background?.getHex(),
+  const sceneTransform = scene.matrix.equals(new Matrix4()) && scene.userData.spin == null ? undefined : transformOf(scene);
+  if (scene.visible) for (const child of scene.children) visit(child, null);
+  return JSON.stringify({ root: sceneTransform, objects, lights, background: scene.background?.getHex(),
     camera: { position: camera.position.toArray(), rotation: camera.quaternion.toArray(),
       fov: camera.getEffectiveFOV(), near: camera.near, far: camera.far } });
 };

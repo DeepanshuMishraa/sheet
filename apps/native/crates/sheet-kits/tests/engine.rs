@@ -242,14 +242,14 @@ fn three_parent_transforms() {
     let data = engine::three(source, 1.).expect("transformed scene");
     let scene: Value = serde_json::from_str(&data).expect("scene");
     let objects = scene["objects"].as_array().expect("objects");
-    assert_eq!(objects.len(), 4, "root, hidden material, visible child and target");
-    assert_eq!(objects[0]["position"], serde_json::json!([1, 2, -1]));
-    assert_eq!(objects[0]["scale"], serde_json::json!([2, 3, 1]));
+    assert_eq!(objects.len(), 3, "hidden material, visible child and target");
+    assert_eq!(scene["root"]["position"], serde_json::json!([1, 2, -1]));
+    assert_eq!(scene["root"]["scale"], serde_json::json!([2, 3, 1]));
+    assert!(objects[0]["parent"].is_null());
+    assert_eq!(objects[0]["position"][1], 4);
+    assert!(objects[0]["mesh"].is_null());
     assert_eq!(objects[1]["parent"], 0);
-    assert_eq!(objects[1]["position"][1], 4);
-    assert!(objects[1]["mesh"].is_null());
-    assert_eq!(objects[2]["parent"], 1);
-    assert!(objects[2]["mesh"]["geometry"]["SphereGeometry"].is_array());
+    assert!(objects[1]["mesh"]["geometry"]["SphereGeometry"].is_array());
     assert_eq!(scene["lights"][0]["position"], serde_json::json!([3, 8, 2]));
     assert_eq!(scene["lights"][1]["position"], serde_json::json!([0, -1, 0]));
 }

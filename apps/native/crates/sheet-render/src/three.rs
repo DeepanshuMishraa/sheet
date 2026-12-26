@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3, vec3};
 use rune::Pixels;
-use sheet_model::three::{LightKind, Material, Scene};
+use sheet_model::three::{LightKind, Material, Scene, Transform};
 
 use raster::{Target, Vertex};
 use shape::Shape;
@@ -114,12 +114,16 @@ impl Renderer {
                 (l, dir, linear(l.color) * l.intensity)
             })
             .collect();
+        let matrix = |t: Transform| {
+            let [x, y, z] = t.spin.map(|r| r * view.seconds);
+            let rotation = Quat::from_array(t.rotation) * Quat::from_euler(EulerRot::XYZ, x, y, z);
+            Mat4::from_scale_rotation_translation(t.scale.into(), rotation, t.position.into())
+        };
+        let root = self.scene.root.map(matrix);
         self.world.clear();
         for (object, shape) in self.scene.objects.iter().zip(&self.shapes) {
-            let [x, y, z] = object.spin.map(|r| r * view.seconds);
-            let rotation = Quat::from_array(object.rotation) * Quat::from_euler(EulerRot::XYZ, x, y, z);
-            let local = Mat4::from_scale_rotation_translation(object.scale.into(), rotation, object.position.into());
-            let world = object.parent.map_or(local, |p| self.world[p] * local);
+            let local = matrix(object.transform());
+            let world = object.parent.map(|p| self.world[p]).or(root).map_or(local, |parent| parent * local);
             self.world.push(world);
             let (Some(mesh), Some(shape)) = (&object.mesh, shape) else { continue };
             let det = world.determinant();

@@ -1,7 +1,7 @@
 //! Generate editable constructors from validated values. No source text from
 //! the design or the importer is interpolated into the TypeScript module.
 
-use super::{ATTRIBUTE, LightKind, Material, Scene};
+use super::{ATTRIBUTE, LightKind, Material, Scene, Transform};
 use crate::Document;
 use std::fmt::Write;
 
@@ -43,10 +43,27 @@ impl Document {
     }
 }
 
+fn write_transform(out: &mut String, name: &str, t: Transform) -> std::fmt::Result {
+    if t.position != [0.; 3] {
+        writeln!(out, "  {name}.position.fromArray({:?})", t.position)?;
+    }
+    if t.rotation != [0., 0., 0., 1.] {
+        writeln!(out, "  {name}.quaternion.fromArray({:?})", t.rotation)?;
+    }
+    if t.scale != [1.; 3] {
+        writeln!(out, "  {name}.scale.fromArray({:?})", t.scale)?;
+    }
+    if t.spin != [0.; 3] {
+        let [x, y, z] = t.spin;
+        writeln!(out, "  spin({name}, {x}, {y}, {z})")?;
+    }
+    Ok(())
+}
+
 impl Scene {
     fn typescript(&self) -> Result<String, std::fmt::Error> {
         let mut out = START.to_owned();
-        if self.objects.iter().any(|o| o.spin != [0.; 3]) {
+        if self.animated() {
             out.push_str(SPIN);
         }
         let c = &self.camera;
@@ -63,6 +80,15 @@ impl Scene {
             writeln!(out, "  light{i}.position.fromArray({:?})", l.position)?;
             writeln!(out, "  scene.add(light{i})")?;
         }
+        // Keep world-space lights outside the group that transforms the meshes.
+        let root = if let Some(t) = self.root {
+            writeln!(out, "  const root = new THREE.Group()")?;
+            write_transform(&mut out, "root", t)?;
+            writeln!(out, "  scene.add(root)")?;
+            "root"
+        } else {
+            "scene"
+        };
         for (i, o) in self.objects.iter().enumerate() {
             let name = format!("object{i}");
             if let Some(m) = &o.mesh {
@@ -103,20 +129,8 @@ impl Scene {
             } else {
                 writeln!(out, "\n  const {name} = new THREE.Group()")?;
             }
-            if o.position != [0.; 3] {
-                writeln!(out, "  {name}.position.fromArray({:?})", o.position)?;
-            }
-            if o.rotation != [0., 0., 0., 1.] {
-                writeln!(out, "  {name}.quaternion.fromArray({:?})", o.rotation)?;
-            }
-            if o.scale != [1.; 3] {
-                writeln!(out, "  {name}.scale.fromArray({:?})", o.scale)?;
-            }
-            if o.spin != [0.; 3] {
-                let [x, y, z] = o.spin;
-                writeln!(out, "  spin({name}, {x}, {y}, {z})")?;
-            }
-            let parent = o.parent.map_or_else(|| "scene".into(), |p| format!("object{p}"));
+            write_transform(&mut out, &name, o.transform())?;
+            let parent = o.parent.map_or_else(|| root.to_owned(), |p| format!("object{p}"));
             writeln!(out, "  {parent}.add({name})")?;
         }
         out.push_str(include_str!("mount.ts"));

@@ -3621,6 +3621,37 @@ fn check_phone_header(preset: sheet_model::frames::FramePreset, header: &str, cy
 }
 
 #[test]
+fn three_scene_transform_matches_the_previous_parent_group_in_stills_and_play() {
+    use crate::three::{Renderer, View};
+    use sheet_model::three::Scene;
+    let data = include_str!("../../sheet-model/tests/fixtures/three.json");
+    let fixture = || Scene::parse(data).expect("fixture");
+    let mut scene = fixture();
+    let mut group = fixture().objects.remove(0);
+    group.mesh = None;
+    group.rotation = [0., 0., 0.6, 0.8];
+    scene.objects[0].parent = Some(0);
+    scene.objects.insert(0, group);
+    let mut root = fixture().objects.remove(0);
+    root.mesh = None;
+    root.scale = [1.3, 0.7, 1.];
+    root.spin = [0., 1., 0.];
+    scene.root = Some(root.transform());
+    let mut old = Scene::parse(&serde_json::to_string(&scene).expect("data")).expect("scene");
+    old.root = None;
+    old.objects[0].parent = Some(0);
+    old.objects[1].parent = Some(1);
+    old.objects.insert(0, root);
+    let (mut current, mut previous) = (Renderer::new(scene), Renderer::new(old));
+    for seconds in [0., 0.8] {
+        let view = View { seconds, ..View::default() };
+        let frame = current.render([128, 128], view).rgba();
+        assert!(frame.iter().any(|&v| v != 0));
+        assert!(frame == previous.render([128, 128], view).rgba(), "at {seconds}s");
+    }
+}
+
+#[test]
 fn three_stills_are_cached_and_play_uses_depth_orbit_and_zoom() {
     use sheet_model::three::Scene;
     use crate::three::{Renderer, Stills, View};

@@ -14,7 +14,19 @@ pub struct Scene {
     pub camera: Camera,
     pub background: Option<u32>,
     pub lights: Vec<Light>,
+    /// Parent of the authored objects only. Lights are already in world space.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<Transform>,
     pub objects: Vec<Object>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy)]
+#[serde(deny_unknown_fields)]
+pub struct Transform {
+    pub position: [f32; 3],
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+    pub spin: [f32; 3],
 }
 
 #[derive(Serialize, Deserialize)]
@@ -36,6 +48,12 @@ pub struct Object {
     pub scale: [f32; 3],
     pub spin: [f32; 3],
     pub mesh: Option<Mesh>,
+}
+
+impl Object {
+    pub fn transform(&self) -> Transform {
+        Transform { position: self.position, rotation: self.rotation, scale: self.scale, spin: self.spin }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -122,6 +140,10 @@ impl Geometry {
 }
 
 impl Scene {
+    pub fn animated(&self) -> bool {
+        self.root.is_some_and(|t| t.spin != [0.; 3]) || self.objects.iter().any(|o| o.spin != [0.; 3])
+    }
+
     pub fn parse(data: &str) -> Result<Self, String> {
         if data.len() > 256 * 1024 {
             return Err("Use a smaller Three.js scene.".into());
@@ -147,9 +169,13 @@ impl Scene {
         if scene.objects.len() > 256 || scene.background.is_some_and(|v| v > 0xffffff) {
             return Err("Use up to 256 objects and an RGB background.".into());
         }
+        let valid = |t: Transform| xyz(t.position) && xyz(t.scale) && xyz(t.spin) && unit(t.rotation);
+        if scene.root.is_some_and(|t| !valid(t)) {
+            return Err("Check the Three.js scene transform and userData.spin = [x, y, z].".into());
+        }
         let mut triangles = 0;
         for (i, o) in scene.objects.iter().enumerate() {
-            if o.parent.is_some_and(|p| p >= i) || !xyz(o.position) || !xyz(o.scale) || !xyz(o.spin) || !unit(o.rotation) {
+            if o.parent.is_some_and(|p| p >= i) || !valid(o.transform()) {
                 return Err("Check the Three.js hierarchy, transforms and userData.spin = [x, y, z].".into());
             }
             if let Some(m) = &o.mesh {

@@ -3271,6 +3271,29 @@ fn three_checks_external_scene_data_before_allocating_geometry_or_exporting() {
 }
 
 #[test]
+fn three_scene_transform_is_validated_separately_from_the_object_limit() {
+    let data = include_str!("../tests/fixtures/three.json");
+    let mut scene: serde_json::Value = serde_json::from_str(data).expect("fixture");
+    let object = scene["objects"][0].clone();
+    scene["objects"] = serde_json::Value::Array(vec![object.clone(); 256]);
+    scene["root"] = serde_json::json!({
+        "position":[1,2,3], "rotation":[0,0,0,1], "scale":[1,1,1], "spin":[0,1,0]
+    });
+    let parse = |s: &serde_json::Value| three::Scene::parse(&s.to_string());
+    let full = parse(&scene).expect("256 meshes with a scene transform");
+    assert_eq!(full.objects.len(), 256);
+    assert!(full.animated());
+    scene["root"]["rotation"][3] = 2.into();
+    assert!(parse(&scene).is_err(), "non-unit root quaternion");
+    scene["root"]["rotation"][3] = 1.into();
+    scene["root"]["mesh"] = object["mesh"].clone();
+    assert!(parse(&scene).is_err(), "a transform cannot carry an extra mesh");
+    scene["root"].as_object_mut().expect("root").remove("mesh");
+    scene["objects"].as_array_mut().expect("objects").push(object);
+    assert!(parse(&scene).is_err(), "257 meshes");
+}
+
+#[test]
 fn three_polyhedra_use_their_own_face_count_at_the_triangle_limit() {
     let source = include_str!("../tests/fixtures/three.json");
     for (shape, last) in [("Tetrahedron", 127), ("Octahedron", 89), ("Icosahedron", 56)] {

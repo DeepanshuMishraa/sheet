@@ -33,6 +33,22 @@ fn three_visibility_clips_in_each_transformed_ancestors_own_space() {
 }
 
 #[test]
+fn three_play_checks_visibility_in_the_selected_roots_painted_space() {
+    let images = Images::default();
+    let (frame, _, ids) = frame(&format!(
+        "<div style='position:relative;width:100px;height:100px;transform:translateX(200px);overflow:visible'>
+            <div data-sheet-three='{BOX}' style='position:absolute;left:0;top:0;width:100px;height:80px'></div>
+            <div data-sheet-three='{BOX}' style='position:absolute;left:-200px;top:0;width:100px;height:80px'></div>
+        </div>"), &images);
+    let root = frame.0.element(&ids[0]).expect("layer").parent_id.as_deref().expect("selected frame");
+    let mut scenes = Scenes::default();
+    scenes.sync(&frame, root, &ids, 0., &images);
+    assert!(scenes.wheel(&ids[0], -100.), "visible layer accepts zoom");
+    assert_eq!(scenes.layers[&ids[0]].size, [150, 120]);
+    assert!(!scenes.layers.contains_key(&ids[1]), "only overlaps the untransformed frame");
+}
+
+#[test]
 fn three_resize_keeps_the_live_view_and_clock_and_renders_the_latest_size() {
     let images = Images::default();
     let data = BOX.replace("\"spin\":[0,0,0]", "\"spin\":[0,1,0]");
