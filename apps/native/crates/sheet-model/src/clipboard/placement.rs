@@ -43,6 +43,8 @@ struct Board<'a> {
     width: f64,
     height: f64,
     outset: f64,
+    upper: f64,
+    lower: f64,
 }
 
 impl<'a> Board<'a> {
@@ -56,13 +58,14 @@ impl<'a> Board<'a> {
         }
         let width = pixels(e, "width").or_else(|| device.map(|d| d.preset.width))?;
         let height = pixels(e, "height").or_else(|| device.map(|d| d.preset.height))?;
+        let [outset, upper, lower] = device.map_or([0.; 3], |d| d.outsets(width, height));
         (width > 0. && height > 0.).then(|| Self {
             id: &e.id,
             left: pixels(e, "left").unwrap_or_default(),
             top: pixels(e, "top").unwrap_or_default(),
             width,
             height,
-            outset: device.map_or(0., |d| d.outset * d.scale(width, height)),
+            outset, upper, lower,
         })
     }
 }
@@ -72,9 +75,9 @@ fn board_shift(doc: &Document, parent: &Option<NodeId>, boards: &[Board<'_>]) ->
     let top = boards.iter().map(|b| b.top).fold(f64::INFINITY, f64::min);
     let start = boards.iter().map(|b| b.left - b.outset).fold(left, f64::min);
     if let Some(page) = parent.as_deref().filter(|_| doc.is_bounded_page(parent)) {
-        let upper = boards.iter().map(|b| b.top - b.outset).fold(top, f64::min);
+        let upper = boards.iter().map(|b| b.top - b.upper).fold(top, f64::min);
         let right = boards.iter().map(|b| b.left + b.width + b.outset).fold(left, f64::max);
-        let bottom = boards.iter().map(|b| b.top + b.height + b.outset).fold(top, f64::max);
+        let bottom = boards.iter().map(|b| b.top + b.height + b.lower).fold(top, f64::max);
         let (x, y) = doc.bounded_frame_spot(page, right - start, bottom - upper, None, None)?;
         return Ok((x - start, y - upper));
     }

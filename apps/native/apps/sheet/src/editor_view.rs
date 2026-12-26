@@ -1127,7 +1127,7 @@ pub fn view(s: &App, ed: &Editor, cx: &mut Cx<App>) -> El {
     let mut root = workspace(t, s, ed, cx.chrome_insets(), &layout, center);
     if cx.is_reduced_motion() { root = root.instant_entrances(); }
     if let Some(picker) = &ed.frame_picker {
-        root = root.child(crate::frame_picker::dialog(t, picker, cx.window_size()));
+        root = root.child(crate::frame_picker::dialog(t, picker, s.prefs.device_frames, cx.window_size()));
     }
     if let Some(preview) = &ed.layout_preview {
         root = root.child(crate::editor::preview_dialog(t, preview));
@@ -1426,9 +1426,9 @@ fn overlay(t: &Theme, ed: &Editor, scale: f32) -> El {
         let [x, y, w, h] = ed.displayed_rect(id)?;
         Some([x * ed.zoom, y * ed.zoom, w * ed.zoom, h * ed.zoom])
     };
-    let device_outset = |id: &str, w, h| {
+    let device_outsets = |id: &str, w, h| {
         ed.doc.nodes.get(id).and_then(sheet_model::frames::DeviceFrame::of)
-            .map_or(0.0, |d| (d.outset * d.scale(w, h)) as f32)
+            .map_or([0.; 3], |d| d.outsets(w, h).map(|v| v as f32))
     };
     let resizing = matches!(ed.gesture, Gesture::Resizing { .. });
     // Each top-level frame's name above it, as the editor labels frames.
@@ -1475,7 +1475,7 @@ fn overlay(t: &Theme, ed: &Editor, scale: f32) -> El {
             if w < 44.0 || h < 20.0 {
                 return None;
             }
-            let outset = device_outset(&id, w.into(), h.into());
+            let [_, outset, _] = device_outsets(&id, w.into(), h.into());
             if let Some([vl, vt, vr, vb]) = view {
                 let title_top = raw[1] - (20.0 + outset) / zoom;
                 let title_bottom = raw[1] + 4.0 / zoom;
@@ -1508,10 +1508,10 @@ fn overlay(t: &Theme, ed: &Editor, scale: f32) -> El {
         if let Some(sel) = &ed.selected
             && let Some([x, y, w, h]) = rect_of(sel)
         {
-            let outset = device_outset(sel, w.into(), h.into());
+            let [_, outset, lower] = device_outsets(sel, w.into(), h.into());
             titles.push([x, y - 17.0 - outset, w.max(80.0)]);
             if !(outset > 0.0 && w >= 150.0) {
-                titles.push([x + w / 2.0 - 40.0, y + h + 6.0 + outset, 80.0]);
+                titles.push([x + w / 2.0 - 40.0, y + h + 6.0 + lower, 80.0]);
             }
         }
         for (idx, (id, x, y, w)) in candidates.iter().enumerate() {
@@ -1776,13 +1776,13 @@ fn overlay(t: &Theme, ed: &Editor, scale: f32) -> El {
                 );
             }
         }
-        let outset = device_outset(sel, w.into(), h.into());
+        let [_, outset, lower] = device_outsets(sel, w.into(), h.into());
         let title_y = y - 17.0 - outset;
         let size_above = outset > 0.0 && w >= 150.0;
         let (size_x, size_y, title_w) = if size_above {
             (x + w - 80.0, title_y, w - 80.0)
         } else {
-            (x + w / 2.0 - 40.0, y + h + 6.0 + outset, w.max(80.0))
+            (x + w / 2.0 - 40.0, y + h + 6.0 + lower, w.max(80.0))
         };
         layer = layer
             // Above the box, as frame titles sit: these are page coordinates before the pan, so

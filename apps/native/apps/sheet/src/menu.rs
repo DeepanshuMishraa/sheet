@@ -324,11 +324,13 @@ pub struct Menu {
     pub entries: Vec<Entry>,
     pub pick: Pick,
     pub expanded: Option<String>,
+    /// A preference the user can change without closing the menu.
+    pub footer: Option<fn(&Theme, &App) -> El>,
 }
 
 impl Menu {
     pub fn new(anchor: impl Into<Anchor>, pick: impl Fn(&mut App, &str, &mut Tx) + 'static) -> Menu {
-        Menu { anchor: anchor.into(), entries: Vec::new(), pick: Rc::new(pick), expanded: None }
+        Menu { anchor: anchor.into(), entries: Vec::new(), pick: Rc::new(pick), expanded: None, footer: None }
     }
     pub fn item(mut self, item: Item) -> Menu {
         self.entries.push(Entry::Item(item));
@@ -429,6 +431,9 @@ pub fn view(t: &Theme, menu: &Menu, app: &App, window: f32) -> El {
                 r
             }
         });
+    }
+    if let Some(footer) = menu.footer {
+        list = list.child(footer(t, app));
     }
     let mut panel = col().key("menu/panel").role("menu").min_w(min_width).max_w(MAX_WIDTH);
     if branches {

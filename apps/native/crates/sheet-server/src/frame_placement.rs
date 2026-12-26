@@ -38,12 +38,12 @@ type Bounds = [f64; 4];
 fn bounds(doc: &Document, layout: &Layout, id: &str) -> Option<Bounds> {
     let layer = &layout.boxes[*layout.by_node.get(id)?];
     let [x, y, right, bottom] = layer.hit_bounds.map(f64::from);
-    let pad = DeviceFrame::of(doc.nodes.get(id)?).map_or(0., |d| {
-        d.outset * d.scale(layer.rect[2].into(), layer.rect[3].into())
+    let [pad, upper, lower] = DeviceFrame::of(doc.nodes.get(id)?).map_or([0.; 3], |d| {
+        d.outsets(layer.rect[2].into(), layer.rect[3].into())
     });
     // Give an empty shell an anchor before a later write supplies its content.
     // The minimum is for collision checks only. Its CSS size stays automatic.
-    Some([x - pad, y - pad, right.max(x + 1.) + pad, bottom.max(y + 1.) + pad])
+    Some([x - pad, y - upper, right.max(x + 1.) + pad, bottom.max(y + 1.) + lower])
 }
 
 struct Space {

@@ -103,6 +103,8 @@ pub struct Prefs {
     pub always_show_title_bar: bool,
     /// Every design's uploads show in each design's Assets tab; off keeps them per design.
     pub global_assets: bool,
+    /// Include hardware when inserting a device from either frame picker.
+    pub device_frames: bool,
     /// The editor's Components panel height, as last dragged.
     pub components_h: f32,
     /// Preferred sidebar widths. A narrow window can show them smaller without saving over them.
@@ -161,7 +163,7 @@ impl Default for Prefs {
         Prefs {
             shortcuts: Default::default(),
             theme: ThemeChoice::System, accent: Accent::Mono, language: Language::default(), app_icon: AppIcon::default(), automatic_updates: true, background_agents: true, vibrancy: true,
-            liquid_glass: true, always_show_title_bar: true, global_assets: false, components_h: COMPONENTS_H, layers_w: LAYERS_W,
+            liquid_glass: true, always_show_title_bar: true, global_assets: false, device_frames: false, components_h: COMPONENTS_H, layers_w: LAYERS_W,
             inspector_w: INSPECTOR_W, onboarded: false, git_tour_seen: false, web_capture_opened: false, ui_scale: 1.0,
         }
     }
@@ -190,6 +192,7 @@ impl Prefs {
             liquid_glass: v["liquidGlass"].as_bool().unwrap_or(true),
             always_show_title_bar: v["alwaysShowTitleBar"].as_bool().unwrap_or(true),
             global_assets: v["globalAssets"].as_bool().unwrap_or(false),
+            device_frames: v["deviceFrames"].as_bool().unwrap_or(false),
             components_h: dimension("componentsHeight", COMPONENTS_H),
             layers_w: dimension("layersWidth", LAYERS_W),
             inspector_w: dimension("inspectorWidth", INSPECTOR_W),
@@ -210,7 +213,7 @@ impl Prefs {
         let text = serde_json::to_string_pretty(&json!({
             "shortcuts": self.shortcuts.save(),
             "theme": theme, "accent": self.accent.id(), "language": self.language.id(), "appIcon": self.app_icon.id(), "automaticUpdates": self.automatic_updates, "backgroundAgents": self.background_agents,
-            "vibrancy": self.vibrancy, "liquidGlass": self.liquid_glass, "globalAssets": self.global_assets,
+            "vibrancy": self.vibrancy, "liquidGlass": self.liquid_glass, "globalAssets": self.global_assets, "deviceFrames": self.device_frames,
             "alwaysShowTitleBar": self.always_show_title_bar,
             "componentsHeight": self.components_h.round(), "layersWidth": self.layers_w.round(),
             "inspectorWidth": self.inspector_w.round(), "onboarded": self.onboarded, "gitTourSeen": self.git_tour_seen, "uiScale": self.ui_scale,

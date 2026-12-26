@@ -864,6 +864,7 @@ fn selection(t: &Theme, ed: &Editor, id: String, keys: &crate::shortcuts::Bindin
     ));
     if let Some(actions) = crate::editor_view::navigation::restricted(t, ed, &id) { return body.child(actions.key("selection/restricted")); }
     if let Some(device) = ed.doc.nodes.get(&id).and_then(sheet_model::frames::DeviceFrame::of)
+        && (device.safe_top > 0. || device.safe_bottom > 0.)
         && let Some(i) = ed.layout.by_node.get(&id)
     {
         let [_, _, w, h] = ed.layout.boxes[*i].rect;

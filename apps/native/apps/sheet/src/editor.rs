@@ -1954,14 +1954,13 @@ impl Editor {
         if vw <= 0.0 || vh <= 0.0 {
             return None;
         }
-        let open_page_content = self.page.as_ref()
-            .filter(|_| !self.doc.is_bounded_page(&self.page))
-            .and_then(|page| self.layout.by_node.get(page).copied())
-            .and_then(|root| sheet_render::paint::content_bounds_in(&self.layout, root));
-        let bounds = open_page_content.or_else(|| sheet_render::content_bounds(&self.layout))
-            .unwrap_or([0.0, 0.0, self.layout.size.0, self.layout.size.1]);
-        let margin = 64.0;
-        let zoom = ((vw - margin * 2.0) / bounds[2].max(1.0)).min((vh - margin * 2.0) / bounds[3].max(1.0)).clamp(MIN_ZOOM, 1.0);
+        let open_page_content = if self.doc.is_bounded_page(&self.page) { None } else { self.page_artwork() };
+        let (bounds, has_device) = open_page_content.unwrap_or_else(|| {
+            let rect = sheet_render::content_bounds(&self.layout).unwrap_or([0.0, 0.0, self.layout.size.0, self.layout.size.1]);
+            (rect, false)
+        });
+        let vertical = if has_device { 84. } else { 64. };
+        let zoom = ((vw - 128.) / bounds[2].max(1.0)).min((vh - vertical * 2.) / bounds[3].max(1.0)).clamp(MIN_ZOOM, 1.0);
         let pan = [(vw - bounds[2] * zoom) / 2.0 - bounds[0] * zoom, (vh - bounds[3] * zoom) / 2.0 - bounds[1] * zoom];
         Some((pan, zoom))
     }
@@ -4698,28 +4697,52 @@ impl Editor {
         }
     }
 
-    pub fn add_preset_frame(&mut self, db: &Db, preset: sheet_model::frames::FramePreset) {
+    pub fn add_preset_frame(&mut self, db: &Db, preset: sheet_model::frames::FramePreset, devices: bool) {
+        self.commit_canvas_text(db);
+        if self.canvas_text.is_some() { return; }
+        let device = if devices { preset.mockup() } else { None };
+        let [side, top, bottom] = device.map_or([0.; 3], |d| d.outsets(preset.width, preset.height));
+        let (w, h) = (preset.width + 2. * side, preset.height + top + bottom);
+
+        // A pending path can occupy the last free spot on a bounded page. Try
+        // its exact geometry on a temporary document before leaving the Pen.
+        if let Some(page) = self.page.as_deref().filter(|_| self.doc.is_bounded_page(&self.page)) {
+            let preview = if self.tool == Tool::Pen && self.pen.len() >= 2 {
+                let (_, tx) = self.pen_transaction(false);
+                match self.doc.apply(&tx) {
+                    Ok(applied) => Some(applied.document),
+                    Err(e) => { self.status = Some(e.to_string()); return; }
+                }
+            } else { None };
+            let doc = preview.as_ref().unwrap_or(&self.doc);
+            if let Err(message) = doc.bounded_frame_spot(page, w, h, None, None) {
+                self.status = Some(message);
+                return;
+            }
+        }
         self.set_tool(db, Tool::Select);
-        if let Some(id) = self.insert_frame(db, preset.width, preset.height, preset.name, preset.device()) {
+        if self.tool != Tool::Select { return; }
+        if let Some(id) = self.insert_frame(db, preset.width, preset.height, preset.name, device) {
             self.select_media(id);
         }
     }
 
     fn insert_frame(&mut self, db: &Db, width: f64, height: f64, name: &str, device: Option<sheet_model::frames::DeviceFrame>) -> Option<NodeId> {
         use sheet_model::frames::{FrameSpec, frame_node_with_device};
+        let [side, upper, lower] = device.map_or([0.; 3], |d| d.outsets(width, height));
         let (left, top) = if let Some(page) = self.page.as_deref().filter(|_| self.doc.is_bounded_page(&self.page)) {
-            match self.doc.bounded_frame_spot(page, width, height, None, None) {
-                Ok(at) => at,
+            match self.doc.bounded_frame_spot(page, width + 2. * side, height + upper + lower, None, None) {
+                Ok((x, y)) => (x + side, y + upper),
                 Err(message) => {
                     self.status = Some(message);
                     return None;
                 }
             }
         } else {
-            match (device, sheet_render::content_bounds(&self.layout)) {
-                (Some(d), _) => self.doc.free_frame_spot_with_outset(self.page.as_deref(), d.outset),
-                (_, Some(b)) => ((b[0] + b[2] + 80.0).into(), b[1].into()),
-                (_, None) => (80.0, 80.0),
+            let gap = if device.is_some() { sheet_model::frames::FRAME_GAP } else { 80. };
+            match self.page_artwork() {
+                Some(([x, y, w, _], _)) => (f64::from(x + w) + gap + side, f64::from(y) + upper),
+                None => sheet_model::frames::FIRST_FRAME_ORIGIN,
             }
         };
         let spec = FrameSpec { parent: self.page.clone(), order: self.doc.next_order(self.page.as_deref()), name, width, height, left, top };
@@ -4760,6 +4783,18 @@ impl Editor {
     /// Inserts `d` free-positioned under whatever frame holds its top-left corner, selects it
     /// and returns its id.
     fn insert_drawn(&mut self, db: &Db, d: Drawn<'_>) -> Option<NodeId> {
+        let (id, tx) = self.drawn_transaction(d);
+        self.save_drawing(db, id, tx)
+    }
+
+    fn save_drawing(&mut self, db: &Db, id: NodeId, tx: Transaction) -> Option<NodeId> {
+        self.transact(db, tx);
+        if !self.doc.nodes.contains_key(&id) { return None; }
+        self.select(Some(id.clone()));
+        Some(id)
+    }
+
+    fn drawn_transaction(&self, d: Drawn<'_>) -> (NodeId, Transaction) {
         let Drawn { rect, size, name, namespace, tag, extra, attributes, children, label } = d;
         let (parent, origin) = self.draw_parent([rect[0], rect[1]]);
         let id = sheet_model::new_id("element");
@@ -4790,13 +4825,7 @@ impl Editor {
             }
             Operation::NodeInsert { node: c }
         }));
-        let before = self.doc.nodes.len();
-        self.transact(db, Transaction::new(label, ops));
-        if self.doc.nodes.len() == before {
-            return None;
-        }
-        self.select(Some(id.clone()));
-        Some(id)
+        (id, Transaction::new(label, ops))
     }
 
     /// The rectangle tool: a grey box over `rect` in page points; a click (a box under 2
@@ -4878,16 +4907,21 @@ impl Editor {
     /// Turns the pen path into an SVG layer (a stroke, filled when `closed`), or drops it when
     /// it has fewer than two points. The tool stays on the pen for the next path.
     pub fn finish_pen(&mut self, db: &Db, closed: bool) {
-        let points = std::mem::take(&mut self.pen);
-        self.pen_hover = None;
-        if points.len() < 2 {
-            return;
+        if self.pen.len() >= 2 {
+            let (id, tx) = self.pen_transaction(closed);
+            if self.save_drawing(db, id, tx).is_none() { return; }
         }
+        self.pen.clear();
+        self.pen_hover = None;
+    }
+
+    fn pen_transaction(&self, closed: bool) -> (NodeId, Transaction) {
+        let points = &self.pen;
         // The stroke is centred on the path: room for half of it on every side.
         const STROKE: f32 = 2.0;
-        let [x, y, w, h] = crate::props::pen_bounds(&points);
+        let [x, y, w, h] = crate::props::pen_bounds(points);
         let (x, y, w, h) = (x - STROKE, y - STROKE, w + 2.0 * STROKE, h + 2.0 * STROKE);
-        let d = crate::props::pen_d(&points, [x, y], closed);
+        let d = crate::props::pen_d(points, [x, y], closed);
         let attributes = BTreeMap::from([("viewBox".into(), format!("0 0 {} {}", w.round(), h.round())), ("fill".into(), "none".to_owned())]);
         let path = Node::Element(sheet_model::ElementNode {
             id: sheet_model::new_id("element"),
@@ -4913,7 +4947,7 @@ impl Editor {
             children: vec![path],
             ..Drawn::html([x, y, w, h], if closed { "Shape" } else { "Path" }, &extra, "Draw path")
         };
-        self.insert_drawn(db, drawn);
+        self.drawn_transaction(drawn)
     }
 
     /// The inspector target's box and its parent's, when it is free-positioned inside a parent
@@ -4940,6 +4974,7 @@ impl Editor {
     pub fn set_tool(&mut self, db: &Db, tool: Tool) {
         if self.tool == Tool::Pen && tool != Tool::Pen {
             self.finish_pen(db, false);
+            if !self.pen.is_empty() { return; }
         }
         self.tool = tool;
     }

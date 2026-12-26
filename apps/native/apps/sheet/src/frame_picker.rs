@@ -42,7 +42,9 @@ impl App {
                 menu = menu.item(Item::new(name, text(name)).icon(symbol(group.id)).detail(dimensions(preset)));
             }
         }
-        self.open_menu(menu.separator().item(Item::new("more", tr!("View more")).icon(&solid::MAGNIFIER)));
+        menu = menu.separator().item(Item::new("more", tr!("View more")).icon(&solid::MAGNIFIER));
+        menu.footer = Some(|t, s| device_switch(t, s.prefs.device_frames, true));
+        self.open_menu(menu.separator());
     }
 }
 
@@ -52,7 +54,21 @@ fn dismiss(s: &mut App) {
 
 fn insert(s: &mut App, preset: FramePreset) {
     dismiss(s);
-    s.with_editor(|ed, db| ed.add_preset_frame(db, preset));
+    let device_frames = s.prefs.device_frames;
+    s.with_editor(|ed, db| ed.add_preset_frame(db, preset, device_frames));
+}
+
+fn device_switch(t: &Theme, on: bool, quick: bool) -> El {
+    let name = tr!("Show device frames");
+    let change = move |s: &mut App, on, tx: &mut Tx| {
+        s.set_prefs(|p| p.device_frames = on);
+        if !quick { tx.focus(SEARCH, false); }
+    };
+    row().w_full().h(if quick { 36. } else { 48. }).px(if quick { 10. } else { 20. }).gap(12.).items_center()
+        .child(row().grow(1.).min_w(0.).h_full().items_center()
+            .child(label(name, ty::MEDIUM, t.ink).truncate().help_when_truncated(name))
+            .on_press(move |s: &mut App, tx: &mut Tx| change(s, !on, tx)))
+        .child(crate::widgets::switch(t, "frames/devices", name, on, change))
 }
 
 pub struct Picker {
@@ -174,7 +190,7 @@ fn categories(t: &Theme, picker: &Picker, compact: bool) -> El {
     col().key("frames/groups").w(if compact { 56. } else { 188. }).h_full().scroll(ScrollSpec::default()).child(tabs)
 }
 
-fn preset_row(t: &Theme, preset: FramePreset, n: usize, active: bool, narrow: bool) -> El {
+fn preset_row(t: &Theme, preset: FramePreset, n: usize, active: bool, narrow: bool, glyph: Option<&'static Icon>) -> El {
     let name = text(preset.name);
     let size = dimensions(preset);
     // A small silhouette makes orientations and foldable displays easy to scan.
@@ -182,6 +198,10 @@ fn preset_row(t: &Theme, preset: FramePreset, n: usize, active: bool, narrow: bo
     let (w, h) = ((preset.width * scale).round() as f32, (preset.height * scale).round() as f32);
     let swatch = el().size(w, h).radius(2.).continuous_corners()
         .fill(t.ink.alpha(0.06)).border(1., t.ink.alpha(0.45));
+    let swatch = match glyph {
+        Some(icon) => rune::icon(icon, 16.).color(t.muted_fg),
+        None => swatch,
+    };
     let button = row().key(hit_key(preset)).role("option").label(format!("{name}, {size}")).a11y_selected(active)
         .focusable(true).felt().w_full().h(if narrow { 46. } else { 34. }).px(12.).gap(10.).items_center().radius(8.).continuous_corners()
         .fill(if active { t.ink.alpha(if t.dark { 0.09 } else { 0.055 }) } else { Color::TRANSPARENT })
@@ -204,7 +224,7 @@ fn preset_row(t: &Theme, preset: FramePreset, n: usize, active: bool, narrow: bo
     }
 }
 
-fn results(t: &Theme, hits: &[(&FramePresetGroup, FramePreset)], at: Option<usize>, narrow: bool) -> El {
+fn results(t: &Theme, hits: &[(&FramePresetGroup, FramePreset)], at: Option<usize>, narrow: bool, devices: bool) -> El {
     let mut list = col().w_full().padding(8.);
     let mut previous = None;
     for (n, &(group, preset)) in hits.iter().enumerate() {
@@ -213,7 +233,16 @@ fn results(t: &Theme, hits: &[(&FramePresetGroup, FramePreset)], at: Option<usiz
             list = list.child(row().w_full().h(30.).px(12.).items_center()
                 .child(label(text(group.label), ty::LABEL, t.muted_fg).role("heading")));
         }
-        list = list.child(preset_row(t, preset, n, at == Some(n), narrow));
+        let glyph = preset.mockup().filter(|_| devices).map(|d| {
+            use sheet_model::frames::DeviceKind::*;
+            symbol(match d.kind {
+                DuoOpen | PixelFold => "fold",
+                MacBookAir | MacBookPro => "laptop",
+                PixelTablet | Surface => "landscape",
+                _ => group.id,
+            })
+        });
+        list = list.child(preset_row(t, preset, n, at == Some(n), narrow, glyph));
     }
     let pane = col().key(LIST).grow(1.).min_w(0.).h_full().fill(t.surface);
     if hits.is_empty() {
@@ -222,19 +251,21 @@ fn results(t: &Theme, hits: &[(&FramePresetGroup, FramePreset)], at: Option<usiz
     pane.role("listbox").label(tr!("Frame")).focus_group().scroll(ScrollSpec::default()).child(list)
 }
 
-pub fn dialog(t: &Theme, picker: &Picker, window: (f32, f32)) -> El {
+pub fn dialog(t: &Theme, picker: &Picker, devices: bool, window: (f32, f32)) -> El {
     let width = (window.0 - 40.).clamp(300., 620.);
     let hits = picker.hits();
     let active = picker.at.and_then(|i| hits.get(i)).map(|&(_, preset)| preset);
     let panel = col().key("frames/dialog").role("dialog").label(tr!("Frame"))
         .modal(true, dismiss).focus_return(TOOL)
-        .size(width, (window.1 - 48.).clamp(240., 442.))
+        .size(width, (window.1 - 48.).clamp(260., 486.))
         .child(search(t, picker, active))
         .child(el().w_full().h(1.).fill(t.edge))
         .child(row().w_full().grow(1.).min_h(0.)
             .child(categories(t, picker, width < 526.))
             .child(el().w(1.).h_full().fill(t.edge))
-            .child(results(t, &hits, picker.at, width < 394.)));
+            .child(results(t, &hits, picker.at, width < 394., devices)))
+        .child(el().w_full().h(1.).fill(t.edge))
+        .child(device_switch(t, devices, false));
     modal(t, "frames", panel, dismiss)
 }
 
@@ -250,6 +281,9 @@ fn symbol(group: &str) -> &'static Icon {
         }};
     }
     match group {
+        "fold" => mark!("fold", r#"<rect x="1.25" y="3" width="13.5" height="10" rx="2.25"/><path d="M8 3v2m0 6v2"/>"#),
+        "laptop" => mark!("laptop", r#"<rect x="2.5" y="3" width="11" height="8" rx="1.25"/><path d="M1 13h14"/>"#),
+        "landscape" => mark!("landscape", r#"<rect x="1.5" y="2.25" width="13" height="11.5" rx="2.25"/><path d="M6.5 11.25h3"/>"#),
         "phone" => mark!("phone", r#"<rect x="3.75" y="1.5" width="8.5" height="13" rx="2.25"/><path d="M7 12.25h2"/>"#),
         "tablet" => mark!("tablet", r#"<rect x="2.25" y="1.5" width="11.5" height="13" rx="2.25"/><path d="M6.5 12.25h3"/>"#),
         "desktop" => mark!("desktop", r#"<rect x="1.25" y="2" width="13.5" height="9.5" rx="2"/><path d="M8 11.5V14m-2.5 0h5"/>"#),
