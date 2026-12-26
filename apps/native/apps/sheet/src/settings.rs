@@ -329,6 +329,7 @@ fn copy_field(t: &Theme, key: &str, help: &'static str, display: &str, text: Str
     let copy = icon_button(t, key, "copy", help).label(help)
         .on_press(move |s: &mut App, tx: &mut rune::Tx| {
             let Some(section) = s.settings.as_ref().map(|st| st.section) else { return };
+            s.cancel_pending_copy();
             tx.copy_then(text.clone(), move |s: &mut App, result, _| {
                 if let Some(st) = s.settings.as_mut().filter(|st| st.section == section) {
                     st.skill_changes.clear();

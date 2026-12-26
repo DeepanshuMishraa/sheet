@@ -347,6 +347,26 @@ pub async fn bytes(response: &Response) -> Result<Vec<u8>, JsValue> {
     Ok(Uint8Array::new(&JsFuture::from(response.array_buffer()?).await?).to_vec())
 }
 
+/// Rune's web clipboard carries only text, HTML and PNG. Offer the SVG as an
+/// image and as source in one write when the browser supports that combination.
+pub async fn copy_svg(svg: &str) -> Result<(), JsValue> {
+    let clipboard = window().navigator().clipboard();
+    if clipboard.is_undefined() || !js_sys::Reflect::has(&clipboard, &"write".into())? {
+        return Err(JsValue::UNDEFINED);
+    }
+    let forms = js_sys::Object::new();
+    let data = js_sys::Array::of1(&Uint8Array::from(svg.as_bytes()));
+    for mime in ["image/svg+xml", "text/plain"] {
+        let options = web_sys::BlobPropertyBag::new();
+        options.set_type(mime);
+        let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&data, &options)?;
+        js_sys::Reflect::set(&forms, &mime.into(), &blob)?;
+    }
+    let item = web_sys::ClipboardItem::new_with_record_from_str_to_blob_promise(&forms)?;
+    JsFuture::from(clipboard.write(&js_sys::Array::of1(&item))).await?;
+    Ok(())
+}
+
 /// Hands a file to the browser's downloads.
 pub fn download(name: &str, bytes: &[u8]) -> Result<(), JsValue> {
     let blob = web_sys::Blob::new_with_u8_array_sequence(&js_sys::Array::of1(&Uint8Array::from(bytes)))?;

@@ -1,5 +1,5 @@
 //! Files a page asks for. It can't read its own GPU back, so the desktop draws them.
-use crate::export::Request as Wanted;
+use crate::export::{Format, Rendered, Request as Wanted};
 
 use super::edit::busy;
 use super::*;
@@ -31,14 +31,26 @@ impl State {
         let body = body(req, MAX_REQUEST)?;
         let wanted: Wanted = serde_json::from_slice(&body).map_err(|_| error(400))?;
         if !(0.1..=4.0).contains(&wanted.scale) { return Err(error(400)); }
+        if wanted.svg.is_some() && wanted.format != Format::Svg { return Err(error(400)); }
         let Ok(_drawing) = DRAWING.try_lock() else { return Err(busy()) };
         let db = Db::open_worker(&self.path).map_err(|_| error(503))?;
         let (_, doc) = db.live_document(id).map_err(|e| error(unread(&e)))?;
+        // A selection is a nonempty list of layers, never a page plus layers.
+        if let Some(svg) = &wanted.svg && !svg.additional_roots.is_empty()
+            && (wanted.root.as_deref().is_none_or(|id| doc.is_page_node(id)) || svg.additional_roots.iter().any(|id| doc.is_page_node(id)))
+        {
+            return Err(error(400));
+        }
         let images = self.images();
         let (made, failed) = sheet_render::Images::failing(|| wanted.run(&db, &doc, &images));
-        let bytes = made.map_err(|e| refused(409, &e))?;
+        let (mime, bytes) = match made.map_err(|e| refused(409, &e))? {
+            Rendered::Bytes(bytes) => ("application/octet-stream", bytes),
+            // Older editors download raw SVG and don't know about notes.
+            Rendered::Svg(file) if wanted.svg.is_none() => ("application/octet-stream", file.svg.into_bytes()),
+            Rendered::Svg(file) => ("application/json", serde_json::to_vec(&file).map_err(|_| error(500))?),
+        };
         if browser.ended() { return Err(error(403)); }
-        let mut file = reply(200, "application/octet-stream", bytes);
+        let mut file = reply(200, mime, bytes);
         if failed && let Some(h) = crate::header("X-Sheet-Images", "missing") { file.add_header(h); }
         Ok(file)
     }

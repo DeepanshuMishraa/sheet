@@ -267,6 +267,9 @@ pub struct Editor {
     /// Export the selection alone (else the page).
     pub export_selection: bool,
     pub export_embed_fonts: bool,
+    /// Also applies to Copy as SVG and layer presets in this tab.
+    pub export_outline_text: bool,
+    pub exports: crate::export::Jobs,
     /// Text being edited in place on the canvas.
     pub canvas_text: Option<CanvasText>,
     parked: bool,
@@ -827,6 +830,8 @@ impl Editor {
             figma_report: None,
             export_selection: true,
             export_embed_fonts: false,
+            export_outline_text: false,
+            exports: Default::default(),
             canvas_text: None,
             parked: false,
             shader_plan: None,
@@ -1149,36 +1154,61 @@ impl Editor {
         self.refresh_comments(db);
     }
 
-    /// The file the Export tab makes, and its name.
-    pub fn export_request(&self, db: &Db) -> Result<(String, Request), String> {
-        if self.export_format != ExportFormat::Json && self.export_selection && !self.additional_selection.is_empty() {
-            return Err("Group the selected layers to export them together, or choose Page.".into());
+    /// The Export panel can target the current page even while layers are selected.
+    /// Layer commands and presets target the layers regardless of the panel setting.
+    pub fn export_scope(&self, source: crate::export::Source) -> crate::export::Scope {
+        use crate::export::{Scope, Source};
+        if source == Source::Panel && !self.export_selection {
+            return Scope::Page(self.page.clone());
         }
-        let selected = self.selected.clone().filter(|_| self.export_selection && self.export_format != ExportFormat::Json);
-        let base = match &selected {
-            Some(id) => self.layer_file_base(id),
-            None => slug(&db.design_name(&self.design.id).map_err(|e| say(&e))?),
-        };
-        Ok((format!("{base}.{}", self.export_format.ext()), Request {
-            format: self.export_format, root: selected.or_else(|| self.page.clone()), scale: self.export_scale, embed_fonts: self.export_embed_fonts,
-        }))
+        let mut selected = HashSet::new();
+        let mut layers: Vec<_> = self.selection()
+            .filter(|id| self.doc.nodes.contains_key(*id) && !self.doc.is_page_node(id) && selected.insert(id.as_str()))
+            .collect();
+        if layers.len() > 1 {
+            // A selected ancestor already draws its entire subtree.
+            let parent = |id: &str| self.doc.nodes.get(id).and_then(Node::parent_id);
+            layers.retain(|id| !std::iter::successors(parent(id), |id| parent(id)).any(|id| selected.contains(id)));
+        }
+        match layers.split_first() {
+            Some((first, rest)) => Scope::Selection { first: (*first).clone(), rest: rest.iter().copied().cloned().collect() },
+            None => Scope::Page(self.selection().find(|id| self.doc.is_page_node(id)).cloned().or_else(|| self.page.clone())),
+        }
     }
 
-    /// Makes files here, as (file name, bytes).
-    pub fn export(&self, db: &Db, files: Vec<(String, Request)>) -> Result<Vec<(String, Vec<u8>)>, String> {
-        // Exports need every image now; the shared store would leave decoding ones out.
-        let images = self.images.synchronous();
+    pub fn svg_request(&self, source: crate::export::Source) -> Request {
+        self.export_scope(source).request(ExportFormat::Svg, self.export_scale, false, self.export_outline_text)
+    }
+
+    /// The file the Export tab makes, and its name. JSON always contains the entire document.
+    pub fn export_request(&self, db: &Db) -> Result<(String, Request), String> {
+        use crate::export::{Scope, Source};
+        let scope = if self.export_format == ExportFormat::Json { Scope::Page(None) } else { self.export_scope(Source::Panel) };
+        if self.export_format != ExportFormat::Svg { scope.single()?; }
+        let base = match &scope {
+            Scope::Selection { first, rest } if rest.is_empty() => self.layer_file_base(first),
+            _ => slug(&db.design_name(&self.design.id).map_err(|e| say(&e))?),
+        };
+        let request = scope.request(self.export_format, self.export_scale, self.export_embed_fonts, self.export_outline_text);
+        Ok((format!("{base}.{}", self.export_format.ext()), request))
+    }
+
+    /// Use the name on disk even before the next refresh after a rename.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub fn export_document(&self, db: &Db) -> Result<Arc<Document>, String> {
         let name = db.design_name(&self.design.id).map_err(|e| say(&e))?;
         let mut doc = self.doc.clone();
         if doc.name != name { Arc::make_mut(&mut doc).name = name; }
-        let many = files.len() > 1;
-        files.into_iter().map(|(name, file)| file.run(db, &doc, &images).map_err(|e| if many { format!("{name} failed ({e})") } else { e }).map(|bytes| (name, bytes))).collect()
+        Ok(doc)
     }
 
     #[cfg(test)]
     pub fn export_file(&self, db: &Db) -> Result<(Vec<u8>, String), String> {
-        let file = self.export_request(db)?;
-        self.export(db, vec![file])?.pop().map(|(name, bytes)| (bytes, name)).ok_or_else(|| "nothing was made".into())
+        let (name, request) = self.export_request(db)?;
+        let file = request.run(db, &self.export_document(db)?, &self.images.synchronous())?;
+        let mut made = crate::files::Made::default();
+        made.push(name, file);
+        made.files.pop().map(|(name, bytes)| (bytes, name)).ok_or_else(|| "nothing was made".into())
     }
 
     /// The selected layer's export presets, or why they could not be read.
@@ -1239,7 +1269,8 @@ impl Editor {
                 PresetFormat::Svg => ExportFormat::Svg,
                 PresetFormat::Pdf => ExportFormat::Pdf,
             };
-            (p.file_name(&base), Request { format, root: Some(id.to_owned()), scale: f32::from(p.scale.get()), embed_fonts: false })
+            let scope = crate::export::Scope::Selection { first: id.to_owned(), rest: Vec::new() };
+            (p.file_name(&base), scope.request(format, f32::from(p.scale.get()), false, self.export_outline_text))
         }).collect())
     }
 
@@ -2227,6 +2258,7 @@ impl Editor {
     /// Parked tabs keep their editable state. The player belongs to the visible
     /// screen, which will produce fresh pixel handles when the tab is restored.
     pub fn park(&mut self) {
+        self.park_exports();
         self.text_field_focused = false;
         self.frame_cache.clear();
         self.display_lists.take();

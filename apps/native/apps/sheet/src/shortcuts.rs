@@ -79,6 +79,7 @@ commands! {
         Undo "undo" "Undo" "mod+z";
         Redo "redo" "Redo" "mod+shift+z";
         Copy "copy" "Copy layers" "mod+c";
+        CopySvg "copy-svg" "Copy as SVG";
         Paste "paste" "Paste layers or HTML" "mod+v";
         PasteLocal "paste-local" "Paste HTML with local CSS";
         Duplicate "duplicate" "Duplicate" "mod+d";

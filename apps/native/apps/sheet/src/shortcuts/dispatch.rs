@@ -130,6 +130,7 @@ impl Command {
             FrameSelection => (menu::FRAME_SELECTION.2)(s, tx),
             Wrap if s.editor().is_some_and(|e| e.canvas_text.is_some()) => return false,
             Copy => s.copy_layers(tx),
+            CopySvg => s.copy_svg(crate::export::Source::Layers, tx),
             Paste => s.paste_layers(tx),
             PasteLocal => s.paste_local_html(tx),
             Duplicate => s.with_editor(|e, db| e.duplicate(db)),

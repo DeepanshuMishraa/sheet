@@ -811,3 +811,30 @@ fn history_follows_git_without_a_design_save() {
     git(&["switch", "-qc", "studio/review"]);
     until(&mut stream, |u| u.git.as_ref().is_some_and(|g| g.branch.as_deref() == Some("studio/review")));
 }
+
+#[test]
+fn svg_exports_return_the_selected_art_and_its_notes_without_changing_legacy_downloads() {
+    let rig = Rig::new();
+    rig.insert("<div style='position:absolute;left:10px;top:10px;width:80px;height:40px;background:red;backdrop-filter:blur(4px)'>Hi</div>\
+                <div style='position:absolute;left:110px;top:10px;width:20px;height:40px;background:blue'></div>\
+                <div style='position:absolute;left:210px;top:10px;width:20px;height:40px;background:green'></div>");
+    let (_, doc) = rig.db.live_document(&rig.id).expect("document");
+    let mut request = serde_json::json!({"format":"svg", "scale":2, "root":doc.roots[0]});
+    let export = |request: &serde_json::Value| {
+        let (status, body) = rig.post(&rig.at("export"), request.to_string().as_bytes());
+        assert_eq!(status, 200, "{body}");
+        body
+    };
+    let legacy = export(&request);
+    assert!(legacy.contains("<svg") && legacy.contains("<text"), "{legacy}");
+    request["svg"] = serde_json::json!({"additionalRoots":[doc.roots[1]], "outlineText":true});
+    let file: serde_json::Value = serde_json::from_str(&export(&request)).expect("SVG and notes");
+    let svg = file["svg"].as_str().expect("markup");
+    assert!(svg.contains("viewBox=\"0 0 120 40\"") && !svg.contains("<text") && svg.contains("<path"), "{svg}");
+    assert!(file["notes"].as_array().expect("notes").iter().any(|note| note.as_str().is_some_and(|s| s.contains("Backdrop blur"))));
+    request["root"] = serde_json::Value::Null;
+    assert_eq!(rig.post(&rig.at("export"), request.to_string().as_bytes()).0, 400);
+    request["root"] = serde_json::json!(doc.roots[0]);
+    request["format"] = serde_json::json!("png");
+    assert_eq!(rig.post(&rig.at("export"), request.to_string().as_bytes()).0, 400);
+}

@@ -30,6 +30,7 @@ mod crash;
 mod text_keys;
 mod variable_modes;
 mod editor;
+mod export;
 mod git_tour;
 mod history;
 mod repository;
@@ -775,6 +776,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     // work waiting for that writer from this UI thread; the modal owns input.
     if s.figma_import.is_importing() { return changed; }
     changed |= s.poll_paper_imports(tx);
+    changed |= export::poll(s, tx);
     changed |= kits::poll(s, tx);
     changed |= repository::poll(s, tx);
     changed |= match &mut s.screen {
@@ -886,6 +888,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             match (&e.status, &e.status_seen) {
                 (None, _) => e.status_seen = None,
                 (Some(m), _) if s.git_job.as_ref().is_some_and(|job| job.progress == m) => {}
+                (Some(m), _) if e.export_in_progress(m) => e.status_seen = None,
                 (Some(m), Some((seen, at))) if m == seen => {
                     if clock - at >= 6.0 {
                         e.set_notice(None);

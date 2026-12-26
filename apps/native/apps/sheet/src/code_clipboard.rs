@@ -1,5 +1,5 @@
 //! Code through the clipboard: HTML pasted from anywhere lands as editable layers, and the
-//! selection copies out as HTML or React.
+//! selection copies out as HTML or SVG.
 
 use sheet_db::{Db, ImportAsset};
 use sheet_model::html::{CssScope, Target};
@@ -7,6 +7,21 @@ use sheet_model::{Node, Transaction};
 
 use crate::editor::Editor;
 use crate::paper_import::Picture;
+
+/// Rune silently omits oversize custom types. Keep the text and tell the user
+/// which kind of paste will work, but only after Rune confirms the write.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn svg_content(svg: String) -> (rune::ClipboardContent, crate::i18n::Message) {
+    let mut content = rune::ClipboardContent::new(svg);
+    let message = if content.text().len() <= rune::clipboard::MAX_FORMAT_BYTES {
+        let bytes = content.text().as_bytes().to_vec();
+        content = content.with_type("image/svg+xml", bytes);
+        notice!("Copied as SVG.")
+    } else {
+        notice!("SVG exceeded 32 MiB, so only plain text was copied; use Export to save a file.")
+    };
+    (content, message)
+}
 
 /// Tags HTML is pasted into when selected; anything else gets it beside.
 const CONTAINERS: &[&str] = &["div", "section", "main", "header", "footer", "nav", "article", "aside", "ul", "ol", "form", "figure", "body"];
@@ -134,11 +149,11 @@ impl crate::App {
         if copied.is_empty() {
             return;
         }
-        self.clipboard = copied;
         if let Some(html) = html {
-            tx.copy_rich(rune::ClipboardContent::new(html.clone()).with_html(html.clone()));
+            e.copy_now(tx, rune::ClipboardContent::new(html.clone()).with_html(html.clone()));
             self.clipboard_html = html;
         }
+        self.clipboard = copied;
     }
 
     /// ⌘V: paste Sheet layers, layers copied in Figma or Paper, HTML, or an image.
@@ -371,4 +386,15 @@ fn canvas_paste_converts_images_to_undoable_assets() {
         ed.redo(db);
         assert!(ed.doc.element(&id).is_some());
     });
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn oversize_svg_keeps_the_text_and_reports_the_limit() {
+    let limit = 32 * 1024 * 1024;
+    assert_eq!(rune::clipboard::MAX_FORMAT_BYTES, limit);
+    let (content, message) = svg_content("x".repeat(limit + 1));
+    assert_eq!(content.text().len(), limit + 1);
+    assert!(content.custom_type("image/svg+xml").is_none());
+    assert_eq!(message.english(), "SVG exceeded 32 MiB, so only plain text was copied; use Export to save a file.");
 }

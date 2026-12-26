@@ -376,8 +376,8 @@ export const Badge = <M>(h: Html.H<M>, { label = "New" }: { readonly label?: str
     assert!(design_export["data"].as_str().expect("data").contains("Html.component("), "{design_export}");
 
     let doc = std::sync::Arc::new(db.get(&design).expect("design").document);
-    let req = crate::export::Request { format: crate::export::Format::EffectUi, root: None, scale: 1.0, embed_fonts: false };
-    let bytes = req.run(&db, &doc, &Default::default()).expect("native export effect-ui");
+    let req = crate::export::Request { format: crate::export::Format::EffectUi, root: None, scale: 1.0, embed_fonts: false, svg: None };
+    let crate::export::Rendered::Bytes(bytes) = req.run(&db, &doc, &Default::default()).expect("native export effect-ui") else { panic!("expected code") };
     let text = String::from_utf8(bytes).expect("utf8");
     assert!(text.contains("Html.component("), "{text}");
 }

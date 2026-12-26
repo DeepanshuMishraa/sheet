@@ -2241,3 +2241,502 @@ fn export_starts_with_the_selected_layer_and_its_name() {
         assert_eq!(ed.export_file(db).expect("no selection").1, "untitled.html");
     });
 }
+
+fn svg_editor() -> App {
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| {
+        ed.transact(db, sheet_model::Transaction::new("Stage", vec![sheet_model::Operation::PageSetStage {
+            page_id: None, color: Some("#1749ba".into()),
+        }]));
+        ed.add_rect(db, [100., 100., 80., 50.]);
+        ed.add_rect(db, [260., 180., 40., 30.]);
+        ed.add_rect(db, [500., 200., 70., 60.]);
+        ed.select(Some(ed.doc.roots[0].clone()));
+        ed.fitted = true;
+        ed.set_camera([80., 80.], 1.);
+        ed.status = None;
+    });
+    app
+}
+
+fn export_runtime(app: App) -> (rune::Runtime<App>, rune::clipboard::MemoryClipboard) {
+    let board = rune::clipboard::memory();
+    let mut rt = rune::Runtime::new(app, crate::view, (1440., 1050.), rune::Env::default());
+    rt.poll = Some(crate::poll);
+    rt.use_clipboard(&board);
+    rt.frame(0.);
+    rt.settle_all();
+    rt.frame(0.016);
+    (rt, board)
+}
+
+#[track_caller]
+fn settle_export(rt: &mut rune::Runtime<App>, mut done: impl FnMut(&mut rune::Runtime<App>) -> bool) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !done(rt) {
+        assert!(std::time::Instant::now() < end, "export did not finish: {:?}", rt.state.editor().and_then(|e| e.status.as_deref()));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        rt.frame(0.016);
+    }
+}
+
+fn copied_svg(board: &rune::clipboard::MemoryClipboard) -> String {
+    let content = board.content().expect("clipboard");
+    let svg = content.text();
+    assert_eq!(content.custom_type("image/svg+xml"), Some(svg.as_bytes()));
+    assert!(svg.contains("version=\"1.1\""));
+    rune::image::svg_rgba(svg.as_bytes(), 200).expect("readable SVG");
+    svg.to_owned()
+}
+
+#[test]
+fn copy_svg_waits_for_the_clipboard_and_reports_rejection() {
+    let (mut rt, board) = export_runtime(svg_editor());
+    rt.update(|app, tx| app.layer_action("copy-svg", tx));
+    assert!(!rt.state.editor().is_some_and(|e| e.status.as_deref() == Some("Copied as SVG.")));
+    settle_export(&mut rt, |rt| rt.state.editor().is_some_and(|e| e.status.as_deref() == Some("Copied as SVG.")));
+    let svg = copied_svg(&board);
+    assert!(svg.contains("viewBox=\"0 0 80 50\"") && !svg.contains("#1749ba"), "{svg}");
+    board.fail_writes(Some("denied"));
+    rt.update(|app, tx| app.layer_action("copy-svg", tx));
+    settle_export(&mut rt, |rt| rt.state.editor().is_some_and(|e| e.status.as_deref() == Some("Could not copy as SVG.")));
+    assert_eq!(board.revision(), 1);
+}
+
+#[test]
+fn a_late_svg_acknowledgement_cannot_confirm_a_newer_request() {
+    let mut rt = rune::Runtime::new(svg_editor(), crate::view, (1100., 760.), rune::Env::default());
+    rt.poll = Some(crate::poll);
+    rt.frame(0.);
+    let request = |rt: &mut rune::Runtime<App>| {
+        rt.update(|app, tx| app.layer_action("copy-svg", tx));
+        let mut id = None;
+        settle_export(rt, |rt| {
+            id = rt.take_copy_request().and_then(|write| write.id());
+            id.is_some()
+        });
+        id.expect("a copy awaiting acknowledgement")
+    };
+    let first = request(&mut rt);
+    assert!(rt.state.editor().expect("editor").status.is_none(), "preparation is not confirmation");
+    assert!(rt.complete_copy(first, Ok(())));
+    let second = request(&mut rt);
+    assert!(rt.state.editor().expect("editor").status.is_none(), "the first acknowledgement is stale");
+    assert!(rt.complete_copy(second, Ok(())));
+    rt.frame(0.016);
+    assert_eq!(rt.state.editor().expect("editor").status.as_deref(), Some("Copied as SVG."));
+}
+
+#[test]
+fn canvas_secondary_press_keeps_both_layers_for_copy_as_svg() {
+    let mut app = svg_editor();
+    app.with_editor(|ed, db| {
+        let first = ed.doc.roots[0].clone();
+        let plan = ed.doc.import_html(
+            "<div style='position:absolute;left:10px;top:10px;width:60px;height:30px;background:#224466'></div>",
+            sheet_model::html::Target::Append { parent: Some(&first) },
+        ).expect("child html");
+        ed.transact(db, sheet_model::Transaction::new("Child", plan.operations));
+        ed.export_selection = false;
+        ed.select(Some(first));
+        ed.select_pointer(ed.doc.roots[1].clone(), true);
+    });
+    let (mut rt, board) = export_runtime(app);
+    // Right-click a child inside the FIRST-selected layer: multi-selection must survive.
+    let ed = rt.state.editor().expect("editor");
+    let x = ed.viewport[0] + ed.pan[0] + 140. * ed.zoom;
+    let y = ed.viewport[1] + ed.pan[1] + 125. * ed.zoom;
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(0.032);
+    assert!(rt.state.menu.is_some());
+    assert_eq!(rt.state.editor().expect("editor").selection().count(), 2);
+    rt.click("menu/item/1/copy-svg");
+    settle_export(&mut rt, |_| board.revision() > 0);
+    let svg = copied_svg(&board);
+    assert!(svg.contains("viewBox=\"0 0 200 110\"") && !svg.contains("#1749ba"), "{svg}");
+}
+
+#[test]
+fn svg_panel_exports_and_copies_the_same_union_or_page_and_previews_the_svg() {
+    let mut app = svg_editor();
+    app.with_editor(|ed, db| {
+        ed.select_pointer(ed.doc.roots[1].clone(), true);
+        ed.set_right(db, crate::editor::RightTab::Export);
+    });
+    let (mut rt, board) = export_runtime(app);
+    assert!(rt.find("export/group-note").is_some(), "PNG still needs a single root");
+    rt.click("export/format/svg");
+    rt.frame(0.032);
+    assert!(rt.find("export/group-note").is_none());
+    assert!(rt.find("export/multi").is_some());
+    rt.click("export/preview");
+    settle_export(&mut rt, |rt| rt.find("export/image-preview").is_some());
+    let preview = rt.state.editor().expect("editor").export_preview.as_ref().expect("SVG preview");
+    let (w, h) = preview.pixels.size();
+    assert_eq!(w * 110, h * 200);
+    assert_eq!(preview.pixels.rgba()[((h / 2 * w + w / 2) * 4 + 3) as usize], 0, "transparent gap between the two rectangles");
+    let selection = panel_svg(&mut rt, &board);
+    assert!(selection.contains("viewBox=\"0 0 200 110\"") && !selection.contains("#1749ba"), "{selection}");
+    rt.click("export/what/page");
+    rt.frame(0.016);
+    assert!(rt.find("export/image-preview").is_none(), "selection preview is stale");
+    assert_eq!(rt.state.editor().expect("editor").selection().count(), 2);
+    let page = panel_svg(&mut rt, &board);
+    assert!(page.contains("#1749ba") && page.matches("#d9d9d9").count() == 3, "{page}");
+    rt.click("export/what/selection");
+    rt.frame(0.016);
+    assert_eq!(panel_svg(&mut rt, &board), selection);
+    rt.click("export/group/code");
+    rt.frame(0.016);
+    assert!(rt.find("export/group-note").is_some(), "HTML needs one root");
+    rt.click("export/format/json");
+    rt.frame(0.016);
+    assert!(rt.find("export/save").is_some() && rt.find("export/group-note").is_none());
+}
+
+/// Exercise both panel buttons, including Rune's file dialog and clipboard acknowledgement.
+#[track_caller]
+fn panel_svg(rt: &mut rune::Runtime<App>, board: &rune::clipboard::MemoryClipboard) -> String {
+    let before = board.revision();
+    rt.click("export/copy");
+    settle_export(rt, |rt| board.revision() > before && rt.state.editor().and_then(|e| e.status.as_deref()).is_some_and(|s| s.starts_with("Copied as SVG.")));
+    let svg = copied_svg(board);
+    let copy_status = rt.state.editor().expect("editor").status.clone().expect("copy status");
+    let dir = tempfile::tempdir().expect("export folder");
+    let path = dir.path().join("chosen.svg");
+    rt.click("export/save");
+    settle_export(rt, |rt| rt.file_dialog().is_some());
+    assert!(rt.file_dialog().is_some_and(|(kind, opts)| kind == rune::FileDialogKind::Save && opts.file_name.as_deref().is_some_and(|n| n.ends_with(".svg"))));
+    rt.resolve_file_dialog(Some(path.clone())).expect("save");
+    rt.frame(0.016);
+    assert_eq!(std::fs::read_to_string(path).expect("saved SVG"), svg);
+    let status = rt.state.editor().expect("editor").status.as_deref().expect("save status");
+    assert_eq!(status.strip_prefix("Exported chosen.svg."), Some(copy_status.strip_prefix("Copied as SVG.").expect("copy status")));
+    svg
+}
+
+#[test]
+fn outlining_in_the_panel_also_applies_to_the_copy_svg_shortcut() {
+    use crate::Command;
+    let mut app = editor_with_text();
+    assert!(app.prefs.shortcuts.keys(Command::CopySvg).is_empty());
+    app.prefs.shortcuts.assign(Command::CopySvg, vec!["f6".parse().expect("F6")]);
+    app.with_editor(|ed, db| {
+        ed.export_format = crate::editor::ExportFormat::Svg;
+        ed.set_right(db, crate::editor::RightTab::Export);
+    });
+    let (mut rt, board) = export_runtime(app);
+    assert!(panel_svg(&mut rt, &board).contains("<text"));
+    rt.click("export/preview");
+    settle_export(&mut rt, |rt| rt.find("export/image-preview").is_some());
+    let preview = rt.state.editor().expect("editor").export_preview.as_ref().expect("editable text preview");
+    assert!(preview.pixels.rgba().chunks_exact(4).any(|pixel| pixel[3] > 0), "the SVG preview must draw editable text");
+    rt.click("export/outline-text");
+    rt.frame(0.016);
+    assert!(rt.find("export/image-preview").is_none(), "changing outlines invalidates the preview");
+    let outlined = panel_svg(&mut rt, &board);
+    assert!(!outlined.contains("<text") && outlined.contains("<path"), "{outlined}");
+    let before = board.revision();
+    rt.update(|app, tx| {
+        assert!(crate::on_key(app, &rune::KeyEvent { key: rune::Key::Function(6), mods: rune::Mods::NONE }, tx));
+    });
+    settle_export(&mut rt, |_| board.revision() > before);
+    assert_eq!(copied_svg(&board), outlined);
+}
+
+#[test]
+fn svg_copies_files_and_layer_presets_report_the_exporters_notes() {
+    use sheet_model::export_presets::{ExportPreset, PresetFormat, Scale};
+    let mut app = svg_editor();
+    app.with_editor(|ed, db| {
+        let id = ed.selected.clone().expect("layer");
+        ed.patch_styles(db, &id, [("backdrop-filter".into(), Some("blur(4px)".into()))].into(), "Glass");
+        ed.set_export_presets(db, &[ExportPreset { scale: Scale::new(2).expect("scale"), format: PresetFormat::Svg, suffix: "-glass".into() }], "Export");
+        ed.export_format = crate::editor::ExportFormat::Svg;
+        ed.set_right(db, crate::editor::RightTab::Export);
+    });
+    let (mut rt, board) = export_runtime(app);
+    let svg = panel_svg(&mut rt, &board);
+    assert!(!svg.contains("#1749ba"));
+    let status = |rt: &rune::Runtime<App>| rt.state.editor().expect("editor").status.clone().expect("status");
+    let copy_status = status(&rt);
+    assert!(copy_status.contains("Backdrop blur was left out"), "{copy_status}");
+    assert_eq!(crate::widgets::Notice::of(&copy_status), crate::widgets::Notice::Success, "{copy_status}");
+    rt.click("export/what/page");
+    rt.click("right-tabs/design");
+    rt.update(|_, tx| tx.scroll_into_view_in("inspector", "export-layer/save"));
+    rt.settle_all();
+    rt.click("export-layer/save");
+    settle_export(&mut rt, |rt| rt.file_dialog().is_some());
+    let dir = tempfile::tempdir().expect("preset folder");
+    rt.resolve_file_dialog(Some(dir.path().into())).expect("export layer");
+    rt.frame(0.016);
+    assert_eq!(std::fs::read_to_string(dir.path().join("rectangle-glass.svg")).expect("preset SVG"), svg);
+    let save_status = status(&rt);
+    assert!(save_status.contains("Backdrop blur was left out"), "{save_status}");
+    assert_eq!(crate::widgets::Notice::of(&save_status), crate::widgets::Notice::Success, "{save_status}");
+    assert_eq!(
+        crate::widgets::Notice::of("Downloaded a.svg. Backdrop blur was left out: SVG 1.1 can't blur what is behind a layer."),
+        crate::widgets::Notice::Success
+    );
+}
+
+#[test]
+fn svg_scope_counts_a_subtree_once_even_with_duplicate_or_missing_ids() {
+    let mut app = editor_with_text();
+    app.with_editor(|ed, db| {
+        let first = ed.doc.roots[0].clone();
+        let child = ed.index.children(&first)[0].clone();
+        ed.select(Some(child));
+        ed.additional_selection.extend([first.clone(), "removed".into(), first.clone()]);
+        ed.export_format = crate::editor::ExportFormat::Svg;
+        assert_eq!(ed.export_scope(crate::export::Source::Panel).single(), Ok(Some(first.as_str())));
+        let (bytes, name) = ed.export_file(db).expect("selection");
+        assert_eq!(name, format!("{}.svg", ed.layer_file_base(&first)));
+        ed.select(Some(first));
+        assert_eq!(ed.export_file(db).expect("subtree").0, bytes);
+    });
+}
+
+#[test]
+fn copy_svg_resolves_page_nodes_and_rejects_layers_from_different_pages() {
+    let mut app = svg_editor();
+    app.with_editor(|ed, db| {
+        ed.add_page(db);
+        let page = ed.page.clone();
+        ed.transact(db, sheet_model::Transaction::new("Stage", vec![sheet_model::Operation::PageSetStage {
+            page_id: page.clone(), color: Some("#ac3521".into()),
+        }]));
+        ed.add_rect(db, [20., 60., 100., 90.]);
+        ed.set_page(None);
+        ed.select(page);
+    });
+    let (mut rt, board) = export_runtime(app);
+    rt.update(|app, tx| app.layer_action("copy-svg", tx));
+    settle_export(&mut rt, |_| board.revision() > 0);
+    let page = copied_svg(&board);
+    assert!(page.contains("#ac3521") && !page.contains("#1749ba"), "{page}");
+    rt.update(|app, tx| {
+        app.editor_mut().expect("editor").select(None);
+        app.layer_action("copy-svg", tx);
+    });
+    settle_export(&mut rt, |_| board.revision() == 2);
+    let first = copied_svg(&board);
+    assert!(first.contains("#1749ba") && !first.contains("#ac3521"), "{first}");
+    rt.update(|app, tx| {
+        let ed = app.editor_mut().expect("editor");
+        let other = ed.doc.pages()[1].id.clone().expect("other page");
+        ed.select(Some(ed.doc.roots[0].clone()));
+        ed.additional_selection.push(ed.index.children(&other)[0].clone());
+        app.layer_action("copy-svg", tx);
+    });
+    settle_export(&mut rt, |rt| rt.state.editor().and_then(|e| e.status.as_deref()).is_some_and(|s| s.contains("different pages")));
+    assert_eq!(board.revision(), 2);
+}
+
+#[test]
+fn a_slow_svg_never_writes_over_a_new_copy_or_a_switched_tab() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    let mut app = svg_editor();
+    app.with_editor(|ed, db| {
+        ed.select(None);
+        assert!(ed.paste_html(db, "<img src='/api/asset/slow' style='width:32px;height:32px'>"));
+    });
+    let (mut rt, board) = export_runtime(app);
+    let ed = rt.state.editor().expect("editor");
+    let (design, image) = (ed.design.id.clone(), ed.selected.clone().expect("image"));
+    let ui = std::thread::current().id();
+    let timeout = Duration::from_secs(20);
+    // Hold the real exporter in the image source. Returning from the press and processing
+    // another action before releasing that source must not depend on rendering speed.
+    for action in ["copy-svg", "copy", "switch"] {
+        let (entered, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let (completed, finished) = mpsc::channel();
+        let slow = sheet_render::Images::new(Arc::new(move |_| {
+            let worker = std::thread::current().id();
+            entered.send(worker).expect("signal start");
+            if worker != ui { wait.lock().expect("lock").recv_timeout(timeout).expect("release"); }
+            None
+        }), false);
+        rt.update(|app, tx| {
+            let ed = app.editor_mut().expect("editor");
+            ed.select(Some(image.clone()));
+            let original = std::mem::replace(&mut ed.images, slow);
+            app.save_wake = Some(Arc::new(move || { let _ = completed.send(()); }));
+            app.layer_action("copy-svg", tx);
+            app.save_wake = None;
+            app.editor_mut().expect("editor").images = original;
+        });
+        assert_ne!(started.recv_timeout(timeout).expect("worker started"), ui);
+        let before = board.revision();
+        rt.update(|app, tx| {
+            if action == "switch" {
+                app.create();
+                app.open(&design);
+            } else {
+                let ed = app.editor_mut().expect("editor");
+                ed.select(Some(ed.doc.roots[1].clone()));
+                app.layer_action(action, tx);
+            }
+        });
+        release.send(()).expect("release exporter");
+        finished.recv_timeout(timeout).expect("old worker finished");
+        if action != "switch" { settle_export(&mut rt, |_| board.revision() > before); }
+        rt.frame(0.1);
+        rt.frame(0.1);
+        assert_eq!(board.revision(), before + u64::from(action != "switch"), "{action}");
+        if action == "copy-svg" {
+            assert!(copied_svg(&board).contains("viewBox=\"0 0 40 30\""));
+        } else {
+            assert!(board.content().expect("clipboard").html().is_some());
+        }
+    }
+
+    // A file save survives switching away and opens its dialog when the tab becomes active again.
+    let (entered, started) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let (completed, finished) = mpsc::channel();
+    let slow = sheet_render::Images::new(Arc::new(move |_| {
+        let worker = std::thread::current().id();
+        entered.send(worker).expect("signal save start");
+        if worker != ui { wait.lock().expect("lock").recv_timeout(timeout).expect("release save"); }
+        None
+    }), false);
+    rt.update(|app, tx| {
+        let ed = app.editor_mut().expect("editor");
+        ed.select(Some(image.clone()));
+        ed.export_format = crate::editor::ExportFormat::Svg;
+        ed.export_selection = true;
+        let original = std::mem::replace(&mut ed.images, slow);
+        app.save_wake = Some(Arc::new(move || { let _ = completed.send(()); }));
+        app.save_export(tx);
+        app.save_wake = None;
+        app.editor_mut().expect("editor").images = original;
+    });
+    assert_ne!(started.recv_timeout(timeout).expect("save worker started"), ui);
+    rt.update(|app, _| app.create());
+    release.send(()).expect("release save exporter");
+    finished.recv_timeout(timeout).expect("save worker finished");
+    rt.frame(0.1);
+    assert!(rt.file_dialog().is_none(), "parked tab must not open a dialog on another tab");
+    rt.update(|app, _| app.open(&design));
+    settle_export(&mut rt, |rt| rt.file_dialog().is_some());
+    let dir = tempfile::tempdir().expect("save dialog dir");
+    let target = dir.path().join("saved.svg");
+    rt.resolve_file_dialog(Some(target.clone())).expect("resolve saved svg");
+    rt.frame(0.1);
+    let written = std::fs::read_to_string(&target).expect("written svg");
+    assert!(written.starts_with("<svg "), "{written}");
+}
+
+#[test]
+fn repeated_export_preview_note_survives_across_notice_timeout() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| {
+        let plan = ed.doc.import_html(
+            "<div style='position:absolute;left:20px;top:20px;width:80px;height:50px;background:rgba(255,255,255,0.5);backdrop-filter:blur(4px)'><img src='/api/asset/hold' style='width:16px;height:16px'></div>",
+            sheet_model::html::Target::Append { parent: None },
+        ).expect("backdrop html");
+        ed.transact(db, sheet_model::Transaction::new("Blur", plan.operations));
+        ed.select(Some(ed.doc.roots[0].clone()));
+        ed.export_format = crate::editor::ExportFormat::Svg;
+        ed.export_selection = true;
+    });
+    let (mut rt, _board) = export_runtime(app);
+    rt.update(|app, tx| app.preview_svg(tx));
+    settle_export(&mut rt, |rt| rt.state.editor().and_then(|e| e.export_preview.as_ref()).is_some());
+    rt.frame(1.0);
+    let note = rt.state.editor().and_then(|e| e.status.clone()).expect("first preview note");
+    assert!(note.contains("Backdrop blur"), "{note}");
+
+    // Hold the second preview worker across the 6s notice limit so Preparing export runs in poll.
+    let ui = std::thread::current().id();
+    let timeout = Duration::from_secs(20);
+    let (entered, started) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let slow = sheet_render::Images::new(Arc::new(move |_| {
+        let worker = std::thread::current().id();
+        let _ = entered.send(worker);
+        if worker != ui { let _ = wait.lock().expect("lock").recv_timeout(timeout); }
+        None
+    }), false);
+    rt.update(|app, tx| {
+        let ed = app.editor_mut().expect("editor");
+        ed.export_preview = None;
+        let original = std::mem::replace(&mut ed.images, slow);
+        app.preview_svg(tx);
+        app.editor_mut().expect("editor").images = original;
+    });
+    assert_ne!(started.recv_timeout(timeout).expect("worker started"), ui);
+    rt.frame(7.0);
+    assert_eq!(rt.state.editor().and_then(|e| e.status.as_deref()), Some("Preparing export…"));
+    release.send(()).expect("release worker");
+    settle_export(&mut rt, |rt| rt.state.editor().and_then(|e| e.export_preview.as_ref()).is_some());
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.editor().and_then(|e| e.status.as_deref()),
+        Some(note.as_str()),
+        "repeated note after Preparing export must get a fresh 6s timer, not be cleared immediately"
+    );
+}
+
+#[test]
+fn svg_save_keeps_the_rendered_files_notes_after_the_selection_and_language_change() {
+    use crate::i18n::Language;
+
+    let mut app = svg_editor();
+    app.with_editor(|ed, db| {
+        let id = ed.selected.clone().expect("layer");
+        ed.patch_styles(db, &id, [("backdrop-filter".into(), Some("blur(4px)".into()))].into(), "Glass");
+        ed.export_format = crate::editor::ExportFormat::Svg;
+        ed.set_right(db, crate::editor::RightTab::Export);
+    });
+    let (mut rt, _) = export_runtime(app);
+    let dir = tempfile::tempdir().expect("folder");
+    let path = dir.path().join("glass (1).svg");
+    // No preview or copy to borrow notes from. Select a different, opaque rectangle
+    // after preparation. A second draw of the live selection would have no notes.
+    rt.click("export/save");
+    settle_export(&mut rt, |rt| rt.file_dialog().is_some());
+    rt.update(|app, _| {
+        let ed = app.editor_mut().expect("editor");
+        ed.select(Some(ed.doc.roots[1].clone()));
+    });
+    rt.resolve_file_dialog(Some(path.clone())).expect("save");
+    rt.frame(0.016);
+    assert!(std::fs::read_to_string(path).expect("saved SVG").contains("viewBox=\"0 0 80 50\""));
+    // Selecting a layer on macOS brings the Design inspector back.
+    rt.click("right-tabs/export");
+    rt.frame(0.016);
+    assert!(rt.find("export/svg-notes").is_some());
+    let ed = rt.state.editor().expect("editor");
+    let status = ed.status.as_deref().expect("save message");
+    assert!(status.starts_with("Exported glass (1).svg. Backdrop blur was left out"), "{status}");
+    for language in [Language::Korean, Language::Japanese, Language::Chinese] {
+        language.apply();
+        let note = tr!("Backdrop blur was left out: SVG 1.1 can't blur what is behind a layer.");
+        assert!(!note.starts_with("Backdrop blur"));
+        assert_eq!(ed.status_text(status), format!("{} {note}", tr!("Exported {{0}}.", "glass (1).svg")));
+        assert_ne!(crate::Command::CopySvg.title(), "Copy as SVG");
+        assert_eq!(crate::Command::CopySvg.title(), tr!("Copy as SVG"));
+    }
+    Language::English.apply();
+    rt.frame(7.);
+    assert!(rt.state.editor().expect("editor").status.is_none());
+    assert!(rt.find("export/svg-note/0").is_some(), "the panel outlasts the temporary status");
+    rt.click("export/preview");
+    settle_export(&mut rt, |rt| rt.find("export/image-preview").is_some());
+    assert!(rt.find("export/svg-notes").is_none(), "a clean render replaces prior warnings");
+}

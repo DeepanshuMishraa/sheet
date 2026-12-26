@@ -14,7 +14,7 @@ js-sys = "0.3"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = [
-  "AbortController", "AbortSignal", "Blob", "BlobPropertyBag", "Crypto", "Document", "Headers", "HtmlAnchorElement", "HtmlElement", "HtmlImageElement", "ImageData", "Location",
-  "MediaQueryList", "OffscreenCanvas", "OffscreenCanvasRenderingContext2d", "ReadableStream",
+  "AbortController", "AbortSignal", "Blob", "BlobPropertyBag", "Clipboard", "ClipboardItem", "Crypto", "Document", "Headers", "HtmlAnchorElement", "HtmlElement", "HtmlImageElement", "ImageData", "Location",
+  "MediaQueryList", "Navigator", "OffscreenCanvas", "OffscreenCanvasRenderingContext2d", "ReadableStream",
   "ReadableStreamDefaultReader", "RequestCache", "RequestInit", "RequestRedirect", "Response", "Storage", "Url", "Window",
 ] }

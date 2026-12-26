@@ -37,10 +37,12 @@ macro_rules! notice {
     }};
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Message {
     Plain(String),
     Template(Key, Vec<String>),
+    /// A status followed by independent renderer notes, each translated at display time.
+    Series(Vec<Message>),
 }
 
 impl From<String> for Message {
@@ -51,6 +53,7 @@ impl Message {
     pub fn english(&self) -> String {
         match self {
             Self::Plain(s) => s.clone(),
+            Self::Series(parts) => parts.iter().map(Self::english).collect::<Vec<_>>().join(" "),
             Self::Template(key, args) => render(I18N.text_in(0, *key), args),
         }
     }
@@ -58,6 +61,7 @@ impl Message {
     pub fn shown(&self) -> String {
         match self {
             Self::Plain(s) => message(s),
+            Self::Series(parts) => parts.iter().map(Self::shown).collect::<Vec<_>>().join(" "),
             Self::Template(key, args) => render(get(*key), args),
         }
     }

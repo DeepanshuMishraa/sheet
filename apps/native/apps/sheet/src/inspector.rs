@@ -229,20 +229,7 @@ fn export_section(t: &Theme, ed: &Editor, id: &str) -> El {
     }
     let n = presets.len();
     let export = ghost(t, "export-layer/save", if n == 1 { tr!("Export layer…").to_owned() } else { tr!("Export {{0}} files…", n) })
-        .on_press(|s: &mut App, tx: &mut Tx| {
-            let Some(e) = s.editor_mut() else { return };
-            let files = match e.layer_export_requests() {
-                Ok(f) => f,
-                Err(err) => {
-                    e.status = Some(format!("The layer could not be exported: {err} The design is unchanged."));
-                    return;
-                }
-            };
-            crate::files::export(s, tx, files, |s, made, tx| match made {
-                Ok(made) => crate::files::save_all(s, tx, made),
-                Err(err) => s.show_error(format!("The layer could not be exported: {err} The design is unchanged.")),
-            });
-        });
+        .on_press(App::save_presets);
     section(t, tr!("Export"), true, Some(add), Some(body.children(crate::panels::export_check(t, ed, Some(id), false)).child(export)))
 }
 
@@ -375,7 +362,10 @@ fn variable_menu(name: &str, value: &str, resettable: bool, at: rune::PointerPre
             }
             tx.focus(&format!("var/name/{name}"), false);
         }
-        "copy" => tx.copy_rich(rune::ClipboardContent::new(format!("var(--{name})"))),
+        "copy" => {
+            s.cancel_pending_copy();
+            tx.copy_rich(rune::ClipboardContent::new(format!("var(--{name})")));
+        }
         "delete" => s.with_editor(|e, db| e.delete_variable(db, &name)),
         _ => {}
     });
@@ -989,7 +979,7 @@ fn component_request_menu(instance: String, linked: bool, usage: bool, nested: b
         let Some(ed) = s.editor_mut() else { return };
         match ed.component_request(&instance, action) {
             Ok(request) => {
-                tx.copy_rich(rune::ClipboardContent::new(request));
+                ed.copy_now(tx, rune::ClipboardContent::new(request));
                 ed.status = Some("Request copied. Paste it into your coding agent to review the changes.".into());
             }
             Err(reason) => ed.status = Some(reason),

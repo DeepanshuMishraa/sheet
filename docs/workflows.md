@@ -163,11 +163,21 @@ Image and PDF exports use the artwork’s bounds on open pages. A bounded page k
 | Format | Where to use it | Behavior |
 | --- | --- | --- |
 | **PNG / JPG / WebP** | Export panel (WebP), layer presets PNG/JPG (1×/2×/3×), or MCP (`exportDesign`, `getWebScreenshot`) | GPU-rendered raster; WebP keeps alpha like PNG. Paper shaders render a still frame. |
-| **SVG** | Export panel, layer presets or `exportDesign` with `svg` | Editable vector boxes, borders, gradients, shadows, blurs, icons, images, and text. On desktop with a usable GPU, shaders render as still pictures; without a GPU or on browser local fallback, shaders are omitted (the Export panel does not show omission notes, so check the exported file). Backdrop blur is omitted, and some apps ignore blend modes: use PNG, JPG, or WebP when those must stay visible. MCP `exportDesign` reports rasterized effects and omitted features in `warnings` (linked SVG image files rasterized as PNG are not listed). |
+| **SVG** | Export panel, layer presets, right-click **Copy as SVG**, or `exportDesign` with `svg` | SVG 1.1 keeps supported shapes, gradients, shadows, blurs, icons and text editable. Smooth conic gradients and blended backgrounds become images. Shaders become still images on a desktop with a usable GPU. Without one, or when the browser renders locally, shaders are omitted. Backdrop blur is omitted and some apps ignore blend modes. Use PNG, JPG or WebP when those effects must stay visible. |
 | **PDF** | Export panel, layer presets or `exportDesign` with `pdf` for one page | One flattened raster per page at the selected scale. For a [PDF deck over MCP](./mcp-and-agents.md#export-svg-or-pdf), use `format: "pdf-deck"` with ordered `rootIds` and a `.pdf` filename. |
 | **HTML** | Export panel, right-click → **Copy as HTML**, or MCP (`exportDesign`) | Embeds local images. **Embed licensed fonts** packages supported Inter, IBM Plex Mono and Space Mono faces with notices. Agents can ask for Tailwind classes, whose browser script needs network access. |
 | **React (TSX / JSX)** | MCP (`exportCode`, `exportDesign`) | CSS or Tailwind styling; keeps component props; embeds local images. |
 | **JSON** | Export panel or MCP (`exportDesign`) | Exports the entire document (all pages); local assets stay references. |
+
+### Copy or export SVG
+
+Right-click **Copy as SVG** to copy one layer or several together, without grouping. Sheet keeps their positions and crops the SVG to their combined artwork, with no stage background. With nothing selected, it copies the current page with its stage. The command has no shortcut by default. You can assign one in **Settings → Keyboard shortcuts**.
+
+In **Export → SVG**, **Export…**, **Copy SVG** and **SVG preview** use the same **Selection** or **Page** area. The right-click command always follows the selection instead. **Outline text** converts glyphs to paths where possible for files, layer presets and copies in this tab. Leave it off for editable text. **Raster scale** affects embedded raster effects (minimum 2×), not the SVG dimensions.
+
+Sheet prepares the artwork in the background. The status message and **Last SVG export** in the panel report what the renderer flattened or left out. A saved file's notes come from the render that produced that file, not the preview. Copy offers both SVG artwork and plain text markup. If a browser accepts only text, or the desktop SVG exceeds 32 MiB, use **Export…** for a file.
+
+For MCP, check `exportDesign`'s `warnings` for rasterized effects and omitted features. Linked SVG image files rasterized as PNG are not listed.
 
 ### Hand-off links
 

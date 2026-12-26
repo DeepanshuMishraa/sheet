@@ -52,6 +52,7 @@ fn code_button(t: &Theme, code: Option<String>, copied: bool) -> El {
             let Phase::Live(web) = &s.pairing.phase else { return };
             let Some((active, left)) = web.ready_code() else { return };
             if active != code { return; }
+            s.cancel_pending_copy();
             s.pairing.copied = None;
             s.pairing.code_copy = Some(tx.copy_secret(active, left));
             tx.wake_after(std::time::Duration::from_millis(50));
@@ -113,7 +114,8 @@ fn paired(t: &Theme, browser: &Browser) -> El {
         .child(ghost(t, &format!("pair/remove/{}", browser.id), tr!("Remove")).on_press(move |s: &mut App| s.pairing.remove(&id)))
 }
 
-fn copy(_: &mut App, tx: &mut Tx) {
+fn copy(s: &mut App, tx: &mut Tx) {
+    s.cancel_pending_copy();
     tx.copy_then(format!("https://{HOST}"), |s: &mut App, result, tx| {
         s.pairing.copied = Some(result.map(|()| tx.clock()).map_err(|_| ()));
         tx.wake_after(std::time::Duration::from_secs(2));
