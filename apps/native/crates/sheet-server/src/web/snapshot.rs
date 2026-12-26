@@ -41,6 +41,8 @@ pub(super) struct Wanted {
     pub parts: bool,
     /// The copies it has, each with the version this library gave it.
     pub have: HashMap<String, String>,
+    /// Last delivered journal entry covered by each copy when the relay requested this pass.
+    pub receipts: HashMap<String, i64>,
     /// How many bytes of pictures still fit.
     pub room: usize,
     pub answers: Receiver<Stored>,
@@ -75,6 +77,7 @@ struct Sender<'a> {
     send: SyncSender<Copy>,
     parts: bool,
     have: HashMap<String, String>,
+    receipts: HashMap<String, i64>,
     room: usize,
     answers: Receiver<Stored>,
     running: &'a dyn Fn() -> bool,
@@ -107,7 +110,14 @@ impl Sender<'_> {
 
     /// Sends the list or a design, unless the relay has this version of it.
     fn json(&mut self, path: &str, tag: Option<String>, data: &impl serde::Serialize) -> Result<(), Over> {
-        if tag.is_some() && self.have.get(path) == tag.as_ref() { return Ok(()); }
+        let through = self.receipts.remove(path);
+        if tag.is_some() && self.have.get(path) == tag.as_ref() {
+            // A retry can succeed without changing an already mirrored document.
+            if let Some(through) = through {
+                self.put(Copy::Whole(Message::text(json!({"copy": path, "tag": tag, "through": through}).to_string())))?;
+            }
+            return Ok(());
+        }
         let text = if self.parts { serde_json::to_string(data) } else { serde_json::to_string(&CopyFrame { copy: path, data }) };
         match text.ok().filter(|text| text.len() <= MAX_COPY) {
             None => self.put(missing(path))?,
@@ -147,9 +157,12 @@ impl Sender<'_> {
 
     /// Has the relay drop the pictures no design shows, and hears which it holds and how much more fits.
     /// Designs that came meanwhile may have taken the place of some.
-    fn settle(&mut self, shown: &[&String]) -> Result<bool, Over> {
+    fn settle(&mut self, shown: &[&String], complete: bool) -> Result<bool, Over> {
         let settlement = NEXT_SETTLEMENT.fetch_add(1, Ordering::Relaxed);
-        self.put(Copy::Whole(Message::text(json!({ "shown": shown, "settlement": settlement }).to_string())))?;
+        // Even older relays must never receive a partial list as permission to prune.
+        let request = if complete { json!({"shown": shown, "complete": true, "settlement": settlement}) }
+            else { json!({"complete": false, "settlement": settlement}) };
+        self.put(Copy::Whole(Message::text(request.to_string())))?;
         let end = Instant::now() + ANSWER;
         while Instant::now() < end {
             if !(self.running)() { return Err(Over); }
@@ -168,8 +181,8 @@ impl Sender<'_> {
         Ok(false)
     }
 
-    fn pictures(&mut self, db: &Db, shown: &[&String]) -> Result<bool, Over> {
-        if !self.settle(shown)? { return Ok(false); }
+    fn pictures(&mut self, db: &Db, shown: &[&String], complete: bool) -> Result<bool, Over> {
+        if !self.settle(shown, complete)? { return Ok(false); }
         // Replace held pictures first. Only the relay knows how many bytes the old ones freed.
         let mut replaced = false;
         let mut new = Vec::new();
@@ -180,7 +193,7 @@ impl Sender<'_> {
                 new.push(*id);
             }
         }
-        if replaced && !new.is_empty() && !self.settle(shown)? { return Ok(false); }
+        if replaced && !new.is_empty() && !self.settle(shown, complete)? { return Ok(false); }
         for id in new { self.asset(db, id)?; }
         Ok(true)
     }
@@ -197,8 +210,8 @@ impl State {
         let Ok(db) = Db::open_worker(&self.path) else { return };
         let running = || !self.stopped.load(Ordering::Acquire) && !cancelled.load(Ordering::Acquire)
             && lock(&self.browsers).iter().any(|b| b.sync && !b.ended());
-        let Wanted { parts, have, room, answers } = wanted;
-        let mut out = Sender { send, parts, have, room: if parts { room } else { usize::MAX }, answers, running: &running };
+        let Wanted { parts, have, receipts, room, answers } = wanted;
+        let mut out = Sender { send, parts, have, receipts, room: if parts { room } else { usize::MAX }, answers, running: &running };
         let mut seen = Seen::default();
         while running() {
             let edits = db.edit_generation();
@@ -259,7 +272,9 @@ impl State {
             let mut unique = HashSet::new();
             let shown: Vec<_> = list.designs.iter().filter_map(|head| seen.designs.get(&head.id))
                 .flat_map(|d| &d.assets).filter(|id| unique.insert(*id)).collect();
-            seen.settled = out.pictures(db, &shown)?;
+            // A missing scene or a failed picture lookup leaves its references unknown.
+            let complete = seen.designs.len() == list.designs.len();
+            seen.settled = out.pictures(db, &shown, complete)? && complete;
         }
         // Designs come first: they are what a page can't do without.
         let mut waiting = false;

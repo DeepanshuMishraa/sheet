@@ -19,6 +19,7 @@ const silence = 45000
 // How long a page waits for the desktop before it is shown the cloud copy.
 const patience = 4000
 const imageMime = /^image\/(png|gif|jpeg|webp|avif|svg\+xml)$/
+const recoveryPath = /^\/(?:design\/([\w-]{1,80})\/)?recovery(?:\/(batches|([1-9]\d*)-([1-9]\d*)))?$/
 
 function cacheKey(path, image) {
   if (path === '/image') {
@@ -135,9 +136,9 @@ export default {
       return room(env, guest[1]).fetch(`${url.origin}/public/${guest[2]}/${guest[3]}`, { headers })
     }
     if (!owner) return reply(403)
-    const allowed = get ? /^\/(library|recovery|copy\/library|copy\/design\/[\w-]{1,80}|image|kits|kit\/[\w-]{1,80}|design\/[\w-]{1,80}\/(live|picture|thumbnail|recovery))$/ :
+    const allowed = get ? /^\/(library|copy\/library|copy\/design\/[\w-]{1,80}|image|kits|kit\/[\w-]{1,80}|design\/[\w-]{1,80}\/(live|picture|thumbnail))$/ :
       /^\/(logout|designs|kits|kit\/[\w-]{1,80}\/delete|design\/[\w-]{1,80}\/(edit|export|delete|visibility))$/
-    if (!allowed.test(path)) return reply(404)
+    if (!allowed.test(path) && !(get && recoveryPath.test(path))) return reply(404)
     if (Number(request.headers.get('Content-Length')) > maxUpload) return reply(413)
     headers.set('Authorization', `Bearer ${owner[2]}`)
     if (request.headers.get('X-Sheet-Sync') === '1') headers.set('X-Sheet-Sync', '1')
@@ -207,13 +208,20 @@ export class Relay extends DurableObject {
       const state = session && this.sync.state(path === '/copy/library' ? '/library' : `/design/${path.split('/')[3]}/live`)
       return state ? packed(state) : reply(404)
     }
-    const design = path.split('/')[2]
-    if (path === '/recovery' || (path.startsWith('/design/') && path.endsWith('/recovery'))) {
+    const recovery = recoveryPath.exec(path)
+    if (recovery) {
       if (!session) return reply(403)
-      const body = this.sync.recovery(hash, design)
-      if (!body) return design ? Response.json({ design, edits: [] }, { headers: privateHeaders }) : reply(204, null)
+      const [, design, part, start, end] = recovery
+      const first = start && Number(start), last = end && Number(end)
+      if (start && (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first > last)) return reply(400)
+      const rows = this.sync.recoveryRows(design, first, last)
+      if (part === 'batches') return Response.json(this.sync.batches(rows), { headers: privateHeaders })
+      if (!rows.length) return !part && design ? Response.json({ design, edits: [] }, { headers: privateHeaders }) : reply(204, null)
+      if (part && this.sync.batches(rows).length > 1) return reply(413)
+      const body = this.sync.recovery(hash, design, rows, !!part)
       return new Response(body, { headers: { ...privateHeaders, 'Content-Type': 'application/json' } })
     }
+    const design = path.split('/')[2]
     const socket = this.desktop()
     const key = cacheKey(path, request.headers.get('X-Sheet-Image') || '')
     const revision = path.endsWith('/thumbnail') && request.headers.get('X-Sheet-Revision')
@@ -383,7 +391,8 @@ export class Relay extends DurableObject {
       if (attachment.supportsMirror && attachment.mirroring !== until) {
         socket.serializeAttachment({ ...attachment, mirroring: until })
         const parts = session && attachment.supportsParts
-        socket.send(JSON.stringify(parts ? { mirror: true, parts: true, settlements: true, have: this.sync.held(session), room: this.sync.pictureRoom() } : { mirror: !!until }))
+        socket.send(JSON.stringify(parts ? { mirror: true, parts: true, settlements: true,
+          ...this.sync.held(session, attachment.supportsReceipts), room: this.sync.pictureRoom() } : { mirror: !!until }))
       }
       this.tellEnded(socket)
       return this.refresh()
@@ -501,19 +510,21 @@ export class Relay extends DurableObject {
       const session = this.sync?.active()
       if (!session || this.replaying) return
       if (msg.missing) this.sync.forget(msg.copy)
+      else if (msg.through !== undefined) this.sync.confirm(msg.copy, msg.tag, msg.through)
       else this.sync.remember(msg.copy, msg.data, session, socket.deserializeAttachment().epoch)
       return
     }
-    if (Array.isArray(msg.shown)) {
+    if (Array.isArray(msg.shown) || (msg.complete === false && Number.isSafeInteger(msg.settlement))) {
       const active = this.sync?.active()
-      if (active) this.sync.prune(msg.shown)
+      if (active && msg.complete === true) this.sync.prune(msg.shown)
       if (socket.deserializeAttachment().supportsParts) {
         socket.send(JSON.stringify({ settlement: msg.settlement, stored: active ? this.sync.pictures() : {}, room: active ? this.sync.pictureRoom() : 0 }))
       }
       return
     }
     if (msg.sync === 1 && Array.isArray(msg.browsers)) {
-      socket.serializeAttachment({ ...socket.deserializeAttachment(), ready: true, supportsMirror: msg.mirrorVersion === 1, supportsParts: msg.parts === 1, supportsLogOut: msg.logOut === 1 })
+      socket.serializeAttachment({ ...socket.deserializeAttachment(), ready: true, supportsMirror: msg.mirrorVersion === 1,
+        supportsParts: msg.parts === 1, supportsReceipts: msg.receipts === 1, supportsLogOut: msg.logOut === 1 })
       if (!this.sync && msg.browsers.some(b => b.sync)) this.sync = new Sync(this.ctx.storage)
       if (this.sync) {
         this.sync.reconcile(msg.browsers)

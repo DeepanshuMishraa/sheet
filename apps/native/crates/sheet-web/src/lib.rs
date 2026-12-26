@@ -391,17 +391,22 @@ pub fn download(name: &str, bytes: &[u8]) -> Result<(), JsValue> {
     download_blob(name, &blob)
 }
 
-/// Let the browser hold recovery files, including attachments, outside WebAssembly memory.
+/// Time out only when a recovery download stops making progress. Keep each Uint8Array
+/// in the browser so attachments never pass through WebAssembly memory.
 pub async fn download_from(access: &Access, url: &str, name: &str) -> Result<u16, JsValue> {
     let stop = AbortController::new()?;
-    within(GET_MS, async {
-        let response = fetch(url, &[("Authorization", &bearer(access))], Some(&stop.signal())).await?;
-        if response.status() == 200 {
-            let blob = JsFuture::from(response.blob()?).await?.dyn_into()?;
-            download_blob(name, &blob)?;
-        }
-        Ok(response.status())
-    }, &stop).await
+    let response = within(GET_MS, fetch(url, &[("Authorization", &bearer(access))], Some(&stop.signal())), &stop).await?;
+    if response.status() != 200 { return Ok(response.status()); }
+    let reader: web_sys::ReadableStreamDefaultReader = response.body().ok_or(JsValue::NULL)?.get_reader().unchecked_into();
+    let parts = js_sys::Array::new();
+    loop {
+        let next = within(GET_MS, JsFuture::from(reader.read()), &stop).await?;
+        if js_sys::Reflect::get(&next, &"done".into())?.is_truthy() { break; }
+        parts.push(&js_sys::Reflect::get(&next, &"value".into())?);
+    }
+    let blob = web_sys::Blob::new_with_u8_array_sequence(&parts)?;
+    download_blob(name, &blob)?;
+    Ok(200)
 }
 
 fn download_blob(name: &str, blob: &web_sys::Blob) -> Result<(), JsValue> {

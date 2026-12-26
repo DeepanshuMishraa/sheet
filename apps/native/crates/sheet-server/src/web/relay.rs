@@ -115,6 +115,8 @@ enum Incoming {
         #[serde(default)]
         have: HashMap<String, String>,
         #[serde(default)]
+        receipts: HashMap<String, i64>,
+        #[serde(default)]
         room: usize,
     },
     Stored { stored: HashMap<String, String>, room: usize, #[serde(default)] settlement: u64 },
@@ -165,7 +167,7 @@ impl State {
             }
             entry
         }).collect();
-        Message::text(json!({"sync": 1, "browsers": browsers, "pendingRemoval": pending, "mirrorVersion": 1, "parts": 1, "logOut": 1}).to_string())
+        Message::text(json!({"sync": 1, "browsers": browsers, "pendingRemoval": pending, "mirrorVersion": 1, "parts": 1, "receipts": 1, "logOut": 1}).to_string())
     }
 
     fn serve(self: &Arc<Self>, mut socket: Socket, addr: SocketAddr) -> Result<(), Failure> {
@@ -253,7 +255,7 @@ impl State {
                         if let Some((_, _, answer)) = &mirror { let _ = answer.send(snapshot::Stored { assets: stored, room, settlement }); }
                     }
                     Incoming::Ended { ended } => self.end(&ended)?,
-                    Incoming::Mirror { mirror: enabled, parts, settlements, have, room } => {
+                    Incoming::Mirror { mirror: enabled, parts, settlements, have, receipts, room } => {
                         drop(mirror.take());
                         if enabled && roster.iter().any(|(b, _)| b.sync && !b.ended()) {
                             let cancelled = Arc::new(AtomicBool::new(false));
@@ -264,7 +266,7 @@ impl State {
                             // A relay that can't identify replies still understands the original whole copies.
                             let parts = parts && settlements;
                             std::thread::Builder::new().name("sheet-cloud-copy".into()).stack_size(8 * 1024 * 1024)
-                                .spawn(move || state.mirror(send, &cancelled, snapshot::Wanted { parts, have, room, answers }))?;
+                                .spawn(move || state.mirror(send, &cancelled, snapshot::Wanted { parts, have, receipts, room, answers }))?;
                         }
                     }
                     Incoming::Removal { removed } => {

@@ -468,7 +468,7 @@ fn cloud_mirror_sends_unopened_active_designs_without_a_browser_stream() {
 
 /// What a relay from before copies came in parts asks for.
 fn whole() -> snapshot::Wanted {
-    snapshot::Wanted { parts: false, have: HashMap::new(), room: 0, answers: std::sync::mpsc::channel().1 }
+    snapshot::Wanted { parts: false, have: HashMap::new(), receipts: HashMap::new(), room: 0, answers: std::sync::mpsc::channel().1 }
 }
 
 /// What the relay is sent when it holds `have`. It answers each list of pictures with the next of `rooms`.
@@ -481,7 +481,7 @@ fn mirrored(rig: &Rig, have: HashMap<String, String>, rooms: &[usize], during: i
     let mut rooms = rooms.iter().copied();
     let mut room = rooms.next().expect("room");
     std::thread::scope(|scope| {
-        let (wanted, cancelled) = (snapshot::Wanted { parts: true, have, room, answers }, &cancelled);
+        let (wanted, cancelled) = (snapshot::Wanted { parts: true, have, receipts: HashMap::new(), room, answers }, &cancelled);
         scope.spawn(move || state.mirror(send, cancelled, wanted));
         during();
         let mut got = Vec::new();
@@ -512,6 +512,70 @@ fn mirrored(rig: &Rig, have: HashMap<String, String>, rooms: &[usize], during: i
 }
 
 #[test]
+fn matching_copies_confirm_replay_without_sending_the_bytes_again() {
+    let rig = Rig::new();
+    rig.web.new_code_with_sync(true).expect("sync code");
+    assert_eq!(redeem(&rig.web, &rig.web.code().expect("shown").0, "Tablet").0, 200);
+    let have: HashMap<_, _> = mirrored(&rig, HashMap::new(), &[1024], || {})
+        .into_iter().map(|(path, tag, _)| (path, tag)).collect();
+    let receipts = HashMap::from([("/library".to_owned(), 5), (rig.at("live"), 3)]);
+    let (send, receive) = std::sync::mpsc::sync_channel(4);
+    let (_answer, answers) = std::sync::mpsc::channel();
+    let wanted = snapshot::Wanted { parts: true, have: have.clone(), receipts: receipts.clone(), room: 1024, answers };
+    let cancelled = &AtomicBool::new(false);
+    let state = &rig.web.state;
+    std::thread::scope(|scope| {
+        scope.spawn(move || state.mirror(send, cancelled, wanted));
+        let mut got = HashMap::new();
+        while let Ok(snapshot::Copy::Whole(message)) = receive.recv_timeout(Duration::from_secs(3)) {
+            let head: serde_json::Value = serde_json::from_str(message.to_text().expect("text")).expect("json");
+            let Some(copy) = head["copy"].as_str() else { break };
+            assert_eq!(head["tag"], have[copy]);
+            assert!(head.get("data").is_none());
+            got.insert(copy.to_owned(), head["through"].as_i64().expect("receipt"));
+        }
+        cancelled.store(true, Ordering::Release);
+        drop(receive);
+        assert_eq!(got, receipts);
+    });
+}
+
+#[test]
+fn an_incomplete_pass_withholds_picture_references_until_the_design_can_be_read() {
+    let rig = Rig::new();
+    let hero = rig.db.create_asset(Some(&rig.id), "hero.png", "image/png", b"picture").expect("asset");
+    rig.web.new_code_with_sync(true).expect("sync code");
+    assert_eq!(redeem(&rig.web, &rig.web.code().expect("shown").0, "Tablet").0, 200);
+    let state = &rig.web.state;
+    // Simulate a design disappearing between the library listing and its refresh.
+    lock(&state.designs).insert(rig.id.clone(), Arc::new(Design::new("gone")));
+    let (send, receive) = std::sync::mpsc::sync_channel(4);
+    let (answer, answers) = std::sync::mpsc::channel();
+    let wanted = snapshot::Wanted { parts: true, answers, ..whole() };
+    let cancelled = &AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(move || state.mirror(send, cancelled, wanted));
+        let mut inventories = Vec::new();
+        while let Ok(copy) = receive.recv_timeout(Duration::from_secs(5)) {
+            let snapshot::Copy::Whole(message) = copy else { continue };
+            let head: serde_json::Value = serde_json::from_str(message.to_text().expect("text")).expect("json");
+            let Some(settlement) = head["settlement"].as_u64() else { continue };
+            inventories.push(head);
+            if inventories.len() == 2 { break; }
+            lock(&state.designs).remove(&rig.id);
+            let _ = answer.send(snapshot::Stored { settlement, assets: HashMap::new(), room: 1024 });
+        }
+        cancelled.store(true, Ordering::Release);
+        drop(receive);
+        assert_eq!(inventories.len(), 2);
+        assert_eq!(inventories[0]["complete"], false);
+        assert!(inventories[0].get("shown").is_none());
+        assert_eq!(inventories[1]["complete"], true);
+        assert_eq!(inventories[1]["shown"], serde_json::json!([hero]));
+    });
+}
+
+#[test]
 fn a_late_reply_cannot_settle_the_next_list_of_pictures() {
     let rig = Rig::new();
     let hero = rig.db.create_asset(Some(&rig.id), "hero.png", "image/png", b"picture").expect("asset");
@@ -522,7 +586,7 @@ fn a_late_reply_cannot_settle_the_next_list_of_pictures() {
     let cancelled = &AtomicBool::new(false);
     let state = &rig.web.state;
     std::thread::scope(|scope| {
-        let wanted = snapshot::Wanted { parts: true, have: HashMap::new(), room: 0, answers };
+        let wanted = snapshot::Wanted { parts: true, have: HashMap::new(), receipts: HashMap::new(), room: 0, answers };
         scope.spawn(move || state.mirror(send, cancelled, wanted));
         let mut requests = Vec::new();
         let asset = loop {

@@ -11,16 +11,28 @@ const path = '/design/design_test'
 const data = obj => `data: ${JSON.stringify(obj)}\n\n`
 const rename = (name, id) => Buffer.from(JSON.stringify({ id, edit: { kind: 'rename', name }, files: [] }) + '\n')
 
+// Run the relay's synchronous queries against SQLite with controlled acceptance and expiry times.
+function syncOver(db) {
+  db.exec('PRAGMA foreign_keys = ON')
+  return new Sync({
+    transactionSync: work => db.transaction(work)(),
+    sql: { exec(query, ...params) {
+      if (query.trimStart().startsWith('CREATE TABLE')) return db.exec(query)
+      const statement = db.query(query)
+      const rows = statement.all(...params)
+      const cursor = rows.values()
+      return { columnNames: statement.columnNames, next: () => cursor.next(), toArray: () => rows, [Symbol.iterator]: () => cursor }
+    } },
+  })
+}
+
 test('upgrading existing tags keeps older copy writes working and blocks revoked roster inserts', () => {
   const db = new Database(':memory:')
   try {
     db.exec(`CREATE TABLE copies(path TEXT PRIMARY KEY, type TEXT, size INTEGER, expires INTEGER, epoch TEXT, turn INTEGER, tag TEXT);
       INSERT INTO copies VALUES ('/library','application/json',0,1,'desktop',0,'v1')`)
     // Run the real schema migration, then the positional inserts used by the earlier Worker.
-    new Sync({
-      transactionSync: work => db.transaction(work)(),
-      sql: { exec: query => query.startsWith('SELECT') ? db.query(query) : db.exec(query) },
-    })
+    syncOver(db)
     expect(db.query('SELECT tag FROM copy_tags').get().tag).toBe('v1')
     db.exec(`DELETE FROM copies;
       INSERT INTO copies VALUES ('/library','application/json',0,1,'desktop',0);
@@ -29,6 +41,56 @@ test('upgrading existing tags keeps older copy writes working and blocks revoked
         DO UPDATE SET hash = excluded.hash, expires = min(expires,excluded.expires)`)
     expect(db.query('SELECT * FROM copy_tags').all()).toEqual([])
     expect(db.query('SELECT * FROM sessions').all()).toEqual([])
+  } finally { db.close() }
+})
+
+test('recovery reserves bytes and row capacity across pairings without evicting accepted work', () => {
+  const db = new Database(':memory:')
+  try {
+    const sync = syncOver(db)
+    const now = Date.now()
+    const session = { browser: 'new', expires: now + 600000 }
+    db.run("INSERT INTO sessions VALUES ('current','new',?)", session.expires)
+    sync.remember('/library', { designs: [{ id: 'd' }] }, session, 'epoch')
+    const offer = () => sync.enqueue(session, 'visibility', 'd', Buffer.from('true'))
+    const insert = db.query("INSERT INTO edits (design,id,browser,accepted,size,action,status) VALUES ('d', ?, ?, ?, ?, 'edit', 409)")
+    const deadline = now + 60000
+    // Four previous pairings each filled their 8 MiB journal and signed out.
+    for (let i = 0; i < 8; i++) insert.run(String(i), 'old' + (i >> 1), deadline - 30 * 86400000, 4 * 1024 * 1024)
+    db.exec('INSERT INTO logout_edits SELECT seq FROM edits')
+    expect(offer()).toBe(507)
+    expect(sync.recoveryRows().length).toBe(8)
+    sync.expire(deadline)
+    expect(offer()).toBe(202)
+    // Pending edits also need space if they fail, including when attachments are tiny.
+    db.transaction(() => {
+      for (let i = 0; i < 4095; i++) insert.run(String(i), 'prior' + (i >> 10), now, 1)
+    })()
+    db.exec('INSERT INTO logout_edits SELECT seq FROM edits WHERE status = 409')
+    expect(sync.batches(sync.recoveryRows())).toHaveLength(32)
+    expect(offer()).toBe(507)
+    expect(sync.next().browser).toBe('new')
+  } finally { db.close() }
+})
+
+test('an accepted batch survives expiry during download and later ranges do not shift', async () => {
+  const db = new Database(':memory:')
+  try {
+    const sync = syncOver(db)
+    const now = Date.now()
+    db.run("INSERT INTO sessions VALUES ('current','new',?)", now + 600000)
+    for (const [seq, design, accepted] of [[1, 'a', now], [2, 'b', now - 30 * 86400000 + 60000], [3, 'c', now]]) {
+      db.run("INSERT INTO edits (design,id,browser,accepted,size,action,status) VALUES (?, 'id', 'old', ?, 1, 'edit', 410)", design, accepted)
+      sync.write('edit:' + seq, Uint8Array.of(seq))
+    }
+    const batch = sync.recovery('current', null, sync.recoveryRows(null, 1, 2), true)
+    const legacy = sync.recovery('current', null, sync.recoveryRows(), false)
+    sync.expire(now + 60000)
+    const expected = (design, byte) => ({ design, edits: [Buffer.from([byte]).toString('base64')] })
+    expect(await new Response(batch).json()).toEqual([expected('a', 1), expected('b', 2)])
+    expect(await new Response(legacy).json()).toEqual([expected('a', 1), expected('c', 3)])
+    expect(sync.recoveryRows(null, 2, 2)).toEqual([])
+    expect(sync.recoveryRows(null, 3, 3)[0].design).toBe('c')
   } finally { db.close() }
 })
 
@@ -341,9 +403,12 @@ test('create, edit, share and delete work with the desktop closed and replay in 
   expect((await app.post(path + '/delete', '')).status).toBe(202)
   expect((await app.get(path + '/live')).status).toBe(410)
   expect((await snapshot(await app.get('/library'))).designs.map(d => d.id)).toEqual(['design_new'])
-  const close = await app.connect()
-  await Bun.sleep(100)
-  await close()
+  const replayed = Promise.withResolvers()
+  const close = await app.connect(undefined, req => {
+    if (req.path === path + '/delete') replayed.resolve()
+    return 200
+  })
+  try { await replayed.promise } finally { await close() }
   expect(app.saved.map(s => s.path)).toEqual(['/designs', created + '/edit', created + '/visibility', path + '/delete'])
   expect(app.saved.map(s => s.replay.seq)).toEqual([1, 2, 3, 4])
 })
@@ -395,7 +460,7 @@ async function mirroring(app, answer, asked = []) {
     for (const wake of waiting.splice(0)) wake()
   }
   await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject })
-  send({ sync: 1, browsers: app.browsers ?? [app.browser], mirrorVersion: 1, parts: 1, logOut: 1 })
+  send({ sync: 1, browsers: app.browsers ?? [app.browser], mirrorVersion: 1, parts: 1, receipts: app.receipts ?? 1, logOut: 1 })
   /** One copy, 64 KB at a time, each part taken before the next. */
   const copy = async (head, body) => {
     const bytes = Buffer.from(body)
@@ -426,7 +491,7 @@ test('the desktop is told what the cloud holds and sends large copies in parts',
   await desktop.copy({ copy: path + '/thumbnail', type: 'image/png', tag: '3.abc' }, 'thumb')
 
   expect(first.settlements).toBeTrue()
-  desktop.send({ shown: ['hero'], settlement: 127 })
+  desktop.send({ shown: ['hero'], settlement: 127, complete: true })
   const { stored, room, settlement } = await desktop.until(message => message.stored)
   expect(settlement).toBe(127)
   expect(stored).toEqual({ 'asset:hero': 'hero' })
@@ -455,6 +520,86 @@ test('the desktop is told what the cloud holds and sends large copies in parts',
   expect(have['asset:hero']).toBe('hero')
   expect(have[path + '/thumbnail']).toBe('3.abc')
   await again.close()
+})
+
+test('only an explicitly complete inventory may discard pictures', async () => {
+  const app = library()
+  const desktop = await mirroring(app)
+  try {
+    await desktop.until(message => message.mirror)
+    await desktop.copy({ copy: '/library', tag: 'l' }, list(1))
+    await desktop.copy({ copy: path + '/live', tag: 'd' }, live('Mirrored'))
+    await desktop.copy({ asset: 'hero', type: 'image/png', tag: 'v1' }, 'pixels')
+    for (const inventory of [{ complete: false }, { shown: [] }, { complete: false, shown: [] }]) {
+      desktop.send({ ...inventory, settlement: 123 })
+      const answer = await desktop.until(message => message.settlement === 123)
+      expect(answer.stored).toEqual({ 'asset:hero': 'v1' })
+    }
+    desktop.send({ complete: true, shown: [], settlement: 124 })
+    expect((await desktop.until(message => message.settlement === 124)).stored).toEqual({})
+  } finally { await desktop.close() }
+})
+
+test('a replay receipt retires only delivered edits covered by the matching copy', async () => {
+  const app = library()
+  const copy = path + '/live'
+  const first = await mirroring(app)
+  await first.until(message => message.mirror)
+  await first.copy({ copy: '/library', tag: 'list' }, list(1))
+  await first.copy({ copy, tag: 'doc' }, live('Mirrored'))
+  await first.close()
+  const a = rename('Mirrored', 'already_applied'), b = rename('Mirrored', 'later')
+  for (const edit of [a, b]) expect((await app.edit(edit)).status).toBe(202)
+  expect((await app.post(path + '/visibility', 'false')).status).toBe(202)
+  const lost = await mirroring(app)
+  await lost.until(message => message.ready)
+  await lost.close()
+  const desktop = await mirroring(app, ({ id }, send) => {
+    send({ id, status: 200 })
+    send({ id, done: true })
+  })
+  try {
+    const { have, receipts } = await desktop.until(message => message.mirror)
+    expect(have[copy]).toBe('doc')
+    expect(receipts).toEqual({ [copy]: 2, '/library': 3 })
+    const edits = async () => {
+      desktop.send({ complete: false, settlement: 1 })
+      await desktop.until(message => message.stored)
+      return (await (await app.get('/copy' + path)).json()).cloudEdits
+    }
+    desktop.send({ copy, tag: 'old', through: 2 })
+    expect(await edits()).toEqual([a.toString('base64'), b.toString('base64')])
+    desktop.send({ copy, tag: 'doc', through: 1 })
+    expect(await edits()).toEqual([b.toString('base64')])
+    desktop.send({ copy, tag: 'doc', through: receipts[copy] })
+    desktop.send({ copy: '/library', tag: 'list', through: receipts['/library'] })
+    expect(await edits()).toEqual([])
+  } finally { await desktop.close() }
+  const again = await mirroring(app)
+  expect((await again.until(message => message.mirror)).receipts).toEqual({})
+  await again.close()
+})
+
+test('an older desktop is asked to resend just the copies needed to retire delivered work', async () => {
+  const app = library()
+  app.receipts = 0
+  const first = await mirroring(app)
+  await first.until(message => message.mirror)
+  await first.copy({ copy: '/library', tag: 'list' }, list(1))
+  await first.copy({ copy: path + '/live', tag: 'doc' }, live('Mirrored'))
+  await first.copy({ copy: path + '/thumbnail', tag: '1.t' }, 'thumbnail')
+  await first.close()
+  expect((await app.edit(rename('Mirrored', 'duplicate'))).status).toBe(202)
+  const desktop = await mirroring(app, ({ id }, send) => {
+    send({ id, status: 200 })
+    send({ id, done: true })
+  })
+  try {
+    const { have } = await desktop.until(message => message.mirror)
+    expect(have).toEqual({ [path + '/thumbnail']: '1.t' })
+    await desktop.copy({ copy: path + '/live', tag: 'doc' }, live('Mirrored'))
+    expect((await (await app.get('/copy' + path)).json()).cloudEdits).toEqual([])
+  } finally { await desktop.close() }
 })
 
 test('logging out works at once with the desktop closed, after its queued edits', async () => {
@@ -512,6 +657,8 @@ test('a refused replay survives logout, roster removal and pairing another brows
     const auth = { Authorization: `Bearer ${app.device}.${token}` }
     expect((await app.get(recovery)).status).toBe(403)
     expect((await app.get('/recovery')).status).toBe(403)
+    expect((await app.get('/recovery/batches')).status).toBe(403)
+    expect((await app.get('/recovery/1-1')).status).toBe(403)
     expect((await app.get('/recovery', { ...auth, 'X-Sheet-Sync': '0' })).status).toBe(403)
     // A 410 closes the editor. Home still offers the bytes without any design or library copy.
     expect((await app.get('/copy' + path, auth)).status).toBe(404)
@@ -519,6 +666,13 @@ test('a refused replay survives logout, roster removal and pairing another brows
     expect(await home.json()).toEqual([{ design: 'design_test', edits: [edit.toString('base64')] }])
     const response = await app.get(recovery, auth)
     expect((await response.json()).edits).toEqual([edit.toString('base64')])
+    for (const url of ['/recovery', recovery]) {
+      expect(await (await app.get(url + '/batches', auth)).json()).toEqual([{ first: 1, last: 1, count: 1, bytes: edit.length }])
+      const file = await (await app.get(url + '/1-1', auth)).json()
+      expect((url === recovery ? file : file[0]).edits).toEqual([edit.toString('base64')])
+      expect((await app.get(url + '/2-2', auth)).status).toBe(204)
+      expect((await app.get(url + '/2-1', auth)).status).toBe(400)
+    }
   } finally { await down() }
 })
 
@@ -602,8 +756,14 @@ test('a full journal still counts pending logout edits, then frees their space o
   await desktop.until(message => message.ended)
   await desktop.close()
   expect((await app.post(path + '/edit', next, auth)).status).toBe(202)
-  const recovery = await (await app.get('/recovery', auth)).json()
-  expect(recovery[0].edits.map(bytes => Buffer.from(bytes, 'base64').subarray(-payload.length).equals(payload))).toEqual([true, true])
+  const batches = await (await app.get('/recovery/batches', auth)).json()
+  expect(batches.map(b => [b.first, b.last])).toEqual([[1, 1], [2, 2]])
+  expect((await app.get('/recovery/1-2', auth)).status).toBe(413)
+  for (const { first, last } of batches.reverse()) {
+    const recovery = await (await app.get(`/recovery/${first}-${last}`, auth)).json()
+    expect(recovery[0].edits).toHaveLength(1)
+    expect(Buffer.from(recovery[0].edits[0], 'base64').subarray(-payload.length).equals(payload)).toBeTrue()
+  }
 })
 
 test('an older desktop lets a logged out browser back in no more than a new one does', async () => {
@@ -717,7 +877,7 @@ test('thumbnails make way for pictures, and pictures only make way for designs t
   }
   const thumbnail = n => desktop.copy({ copy: '/design/d0/thumbnail', tag: '1.x' }, mb(n))
   const inventory = async (shown = ['hero']) => {
-    desktop.send({ shown })
+    desktop.send({ shown, complete: true })
     return desktop.until(message => message.stored)
   }
   try {

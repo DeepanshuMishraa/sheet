@@ -4,6 +4,10 @@ const editLife = 30 * day
 export const maxSnapshot = 4 * 1024 * 1024
 const maxCache = 64 * 1024 * 1024
 const maxQueue = 8 * 1024 * 1024
+// Reserve recovery space at admission. Even a full journal can be refused after logout.
+const maxRecovery = 32 * 1024 * 1024
+const maxRecoveryRows = 4096
+const batchRows = 128
 const chunkSize = 512 * 1024
 const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', { fatal: true })
@@ -278,10 +282,46 @@ export class Sync {
   }
 
   /** What is here already, for a desktop about to bring the copies up to date. */
-  held(session) {
+  held(session, canConfirm) {
     // The copies are the library's, so they last as long as the longest session does.
     this.sql.exec('UPDATE copies SET expires = ? WHERE expires < ?', session.expires, session.expires)
-    return Object.fromEntries(this.sql.exec('SELECT path,tag FROM copy_tags').toArray().map(({ path, tag }) => [path, tag]))
+    const have = Object.fromEntries(this.sql.exec('SELECT path,tag FROM copy_tags').toArray().map(({ path, tag }) => [path, tag]))
+    const receipts = {}
+    // Only the paths affected by replay need confirmation. Ask older desktops for the bytes again.
+    const request = (path, seq) => {
+      if (!have[path]) return
+      if (canConfirm) receipts[path] = seq
+      else delete have[path]
+    }
+    for (const { seq, design, action } of this.sql.exec('SELECT seq,design,action FROM edits WHERE status = 200 ORDER BY seq')) {
+      request('/library', seq)
+      if (action === 'edit' || action === 'designs') request(`/design/${design}/live`, seq)
+    }
+    return { have, receipts }
+  }
+
+  /** The desktop found the same version after replay. A stale reply cannot cover a newer edit. */
+  confirm(path, tag, through) {
+    if (!Number.isSafeInteger(through) || through < 1 || !tag) return
+    if (path === '/library') {
+      const copy = this.copy(path)
+      if (copy?.tag !== tag) return
+      const { designs } = JSON.parse(decoder.decode(copy.bytes))
+      this.retireLibrary(new Set(designs.map(d => d.id)), through)
+    } else if (this.tag(path) === tag) {
+      this.retireDesign(path.split('/')[2], through)
+    }
+  }
+
+  retireLibrary(heads, through = Number.MAX_SAFE_INTEGER) {
+    for (const { design } of this.sql.exec('SELECT DISTINCT design FROM edits WHERE status = 200 AND seq <= ?', through).toArray()) {
+      const actions = heads.has(design) ? "AND action IN ('visibility','delete')" : ''
+      this.sql.exec(`DELETE FROM edits WHERE status = 200 AND design = ? AND seq <= ? ${actions}`, design, through)
+    }
+  }
+
+  retireDesign(design, through = Number.MAX_SAFE_INTEGER) {
+    this.sql.exec("DELETE FROM edits WHERE design = ? AND status = 200 AND seq <= ? AND action IN ('designs','edit')", design, through)
   }
 
   /** The pictures that are here, and the version of each. */
@@ -334,13 +374,7 @@ export class Sync {
         if (!heads.has(path.split('/')[2])) this.forget(path)
       }
       this.store(path, 'application/json', encoder.encode(JSON.stringify(message)), session, epoch, 0, tag)
-      for (const { design } of this.sql.exec('SELECT DISTINCT design FROM edits WHERE status = 200').toArray()) {
-        if (!heads.has(design)) {
-          this.sql.exec('DELETE FROM edits WHERE status = 200 AND design = ?', design)
-        } else {
-          this.sql.exec("DELETE FROM edits WHERE status = 200 AND design = ? AND action = 'visibility'", design)
-        }
-      }
+      this.retireLibrary(heads)
       return
     }
     const design = path.split('/')[2]
@@ -349,15 +383,16 @@ export class Sync {
     if (!message.document && !same) return
     if (same && (message.turn === undefined || message.turn <= prior.turn)) {
       if (tag && message.turn === prior.turn) this.sql.exec('INSERT OR REPLACE INTO copy_tags VALUES (?, ?)', path, tag)
-      if (message.document && message.turn === prior.turn && session.expires > prior.expires) {
-        this.sql.exec('UPDATE copies SET expires = ? WHERE path = ?', session.expires, path)
+      if (message.document?.id === design && message.turn === prior.turn) {
+        this.retireDesign(design)
+        if (session.expires > prior.expires) this.sql.exec('UPDATE copies SET expires = ? WHERE path = ?', session.expires, path)
       }
       return
     }
     const next = updateSnapshot(message.document ? null : JSON.parse(decoder.decode(prior.bytes)), message)
     if (!next || next.document.id !== design) return
     this.store(path, 'application/json', encoder.encode(JSON.stringify(next)), session, epoch, next.turn ?? 0, tag)
-    if (message.document) this.sql.exec("DELETE FROM edits WHERE design = ? AND status = 200 AND action IN ('designs','edit')", design)
+    if (message.document) this.retireDesign(design)
   }
 
   hasConflict(design) {
@@ -373,26 +408,53 @@ export class Sync {
       .toArray().map(row => base64(this.read(`edit:${row.seq}`, row.size)))
   }
 
+  /** Stable sequence ranges keep later downloads independent of earlier files expiring. */
+  recoveryRows(design, first = 1, last = Number.MAX_SAFE_INTEGER) {
+    return this.sql.exec(`SELECT design,seq,size FROM edits WHERE status >= 400 AND accepted > ?
+      AND (? IS NULL OR design = ?) AND seq BETWEEN ? AND ? ORDER BY seq`,
+      Date.now() - editLife, design ?? null, design ?? null, first, last).toArray()
+  }
+
+  batches(rows) {
+    const files = []
+    for (const { seq, size } of rows) {
+      let file = files.at(-1)
+      if (!file || file.count >= batchRows || file.bytes + size > maxSnapshot) {
+        file = { first: seq, last: seq, bytes: 0, count: 0 }
+        files.push(file)
+      }
+      file.last = seq
+      file.bytes += size
+      file.count++
+    }
+    return files
+  }
+
   /** One design's recovery file, or an array of them for Home, including deleted designs. */
-  recovery(hash, design) {
-    // Several logged-out browsers' attachments can exceed the journal limit. Read one at a time.
-    const rows = this.sql.exec(`SELECT design,seq FROM edits WHERE status >= 400 AND accepted > ?
-      AND (? IS NULL OR design = ?) ORDER BY design,seq`, Date.now() - editLife, design ?? null, design ?? null).toArray()
-    if (!rows.length) return
-    let at = 0
+  recovery(hash, design, rows, bounded) {
+    // Take the bounded file's bytes at request time, before an alarm can remove any parts.
+    // Older pages ask for everything. Read those rows lazily and skip any that have expired.
+    rows.sort((a, b) => a.design < b.design ? -1 : a.design > b.design ? 1 : a.seq - b.seq)
+    if (bounded) for (const row of rows) row.data = this.read(`edit:${row.seq}`, row.size)
+    let at = 0, previous
     return new ReadableStream({
       pull: controller => {
-        const { seq, design: id } = rows[at]
-        const row = this.one('SELECT size FROM edits WHERE seq = ? AND accepted > ?', seq, Date.now() - editLife)
-        if (!this.session(hash) || !row) return controller.error(new Error('Recovery expired'))
-        // A comma separates both successive edits and successive design objects.
-        let chunk = at ? ',' : design ? '' : '['
-        if (rows[at - 1]?.design !== id) chunk += `{"design":${JSON.stringify(id)},"edits":[`
-        chunk += `"${base64(this.read(`edit:${seq}`, row.size))}"`
-        if (rows[at + 1]?.design !== id) chunk += ']}'
-        if (++at === rows.length && !design) chunk += ']'
-        controller.enqueue(encoder.encode(chunk))
-        if (at === rows.length) controller.close()
+        if (!this.session(hash)) return controller.error(new Error('Recovery session ended'))
+        while (at < rows.length) {
+          const { seq, design: id, size, data } = rows[at++]
+          if (!bounded && !this.one('SELECT 1 FROM edits WHERE seq = ? AND accepted > ?', seq, Date.now() - editLife)) continue
+          let prefix = ','
+          if (previous !== id) {
+            prefix = previous ? ']},' : (design ? '' : '[')
+            prefix += `{"design":${JSON.stringify(id)},"edits":[`
+          }
+          previous = id
+          controller.enqueue(encoder.encode(`${prefix}"${base64(data ?? this.read(`edit:${seq}`, size))}"`))
+          return
+        }
+        const suffix = design ? ']}' : ']}]'
+        controller.enqueue(encoder.encode(previous ? suffix : JSON.stringify(design ? { design, edits: [] } : [])))
+        controller.close()
       },
     })
   }
@@ -502,6 +564,9 @@ export class Sync {
       !this.one('SELECT 1 FROM copies WHERE path = ? AND expires > ?', `/design/${design}/live`, accepted)) return 503
     const { total, count } = this.one('SELECT coalesce(sum(size),0) AS total,count(*) AS count FROM active_edits')
     if (total + bytes.length > maxQueue || count >= 1024) return 507
+    // Never evict an accepted edit to admit a new one. A 507 leaves it with the page for live delivery.
+    const reserved = this.one('SELECT coalesce(sum(size),0) AS total,count(*) AS count FROM edits WHERE status <> 200')
+    if (reserved.total + bytes.length > maxRecovery || reserved.count >= maxRecoveryRows) return 507
     this.storage.transactionSync(() => {
       // Reusing a retired id (in particular :create or :delete) must not replace its recovery bytes.
       this.sql.exec(`UPDATE edits SET id = ':recovery:' || seq WHERE design = ? AND id = ?

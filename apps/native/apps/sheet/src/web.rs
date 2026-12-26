@@ -449,26 +449,66 @@ pub fn remove_kit(s: &App, id: String, done: impl FnOnce(&mut App, Result<(), St
     });
 }
 
+#[derive(serde::Deserialize)]
+struct RecoveryBatch {
+    first: u64,
+    last: u64,
+    bytes: usize,
+}
+
 /// Home can recover edits even when the desktop has deleted the design and closed its tab.
 pub fn recover(s: &mut App, design: Option<&str>) {
+    use crate::menu::{Item, Menu};
     let Some(page) = &s.page else { return };
     let (access, handle) = (page.access.clone(), page.handle.clone());
-    let (path, name) = match design {
-        Some(id) => (format!("/design/{id}/recovery"), format!("{id}-recovery.json")),
-        None => ("/recovery".into(), "sheet-recovery.json".into()),
+    let (path, stem, anchor) = match design {
+        Some(id) => (format!("/design/{id}/recovery"), format!("{id}-recovery"), "remote/recover"),
+        None => ("/recovery".into(), "sheet-recovery".into(), "home/options"),
     };
     spawn_local(async move {
-        let status = sheet_web::download_from(&access, &path, &name).await.ok();
-        if status == Some(200) { return; }
+        let answer = get(&access, &format!("{path}/batches"), None).await.ok();
         handle.change(move |s, _| {
-            let message = match status {
-                Some(204) => tr!("There are no cloud edits to recover."),
-                Some(403) => tr!("Pair with cloud sync enabled to recover edits."),
-                _ => tr!("Could not download your cloud edits. Try again."),
+            let batches = match answer {
+                Some((200, bytes)) => serde_json::from_slice::<Vec<RecoveryBatch>>(&bytes).ok(),
+                // A relay from before batches offered only the full file.
+                Some((404, _)) => return download_edits(s, path, format!("{stem}.json")),
+                Some((status, _)) => return recovery_error(s, Some(status)),
+                None => None,
             };
-            s.show_error(message.into());
+            let Some(batches) = batches else { return recovery_error(s, None) };
+            if batches.is_empty() { return recovery_error(s, Some(204)); }
+            if let [batch] = batches.as_slice() {
+                return download_edits(s, format!("{path}/{}-{}", batch.first, batch.last), format!("{stem}.json"));
+            }
+            let mut menu = Menu::new(anchor, move |s, range, _| {
+                download_edits(s, format!("{path}/{range}"), format!("{stem}-{range}.json"));
+            }).heading(tr!("Recover edits"));
+            for (i, batch) in batches.iter().enumerate() {
+                let size = format!("{} KiB", batch.bytes.div_ceil(1024));
+                let label = tr!("File {{0}} of {{1}} · {{2}}", i + 1, batches.len(), size);
+                menu = menu.item(Item::new(format!("{}-{}", batch.first, batch.last), label));
+            }
+            s.open_menu(menu);
         });
     });
+}
+
+fn download_edits(s: &App, path: String, name: String) {
+    let Some(page) = &s.page else { return };
+    let (access, handle) = (page.access.clone(), page.handle.clone());
+    spawn_local(async move {
+        let status = sheet_web::download_from(&access, &path, &name).await.ok();
+        if status != Some(200) { handle.change(move |s, _| recovery_error(s, status)); }
+    });
+}
+
+fn recovery_error(s: &mut App, status: Option<u16>) {
+    let message = match status {
+        Some(204) => tr!("There are no cloud edits to recover."),
+        Some(403) => tr!("Pair with cloud sync enabled to recover edits."),
+        _ => tr!("Could not download your cloud edits. Try again."),
+    };
+    s.show_error(message.into());
 }
 
 /// What was kept as `key` and the revision it is of.
