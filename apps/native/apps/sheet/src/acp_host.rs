@@ -94,13 +94,14 @@ impl DesignGate {
 #[cfg(not(target_arch = "wasm32"))]
 mod transport {
     use std::path::Path;
+    use std::sync::{Arc, Mutex};
 
     use agent_client_protocol::schema::ProtocolVersion;
     use agent_client_protocol::v1::ConnectionTo;
     use agent_client_protocol::v1::schema::{
-        ContentBlock, InitializeRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
+        ContentBlock, ContentChunk, InitializeRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
         RequestPermissionRequest, RequestPermissionResponse, RequestPermissionOutcome,
-        SelectedPermissionOutcome, SessionNotification, TextContent,
+        SelectedPermissionOutcome, SessionNotification, SessionUpdate, TextContent,
     };
     use agent_client_protocol::{AcpAgent, Agent, Client};
 
@@ -109,6 +110,8 @@ mod transport {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct PromptResult {
         pub stop_reason: String,
+        /// Agent message text from `session/update` notifications, concatenated in order.
+        pub text: String,
     }
 
     /// A prompt running on its own thread so the Rune event loop never blocks on an adapter.
@@ -146,8 +149,17 @@ mod transport {
         runtime.block_on(async {
             let agent = AcpAgent::from_str(adapter).map_err(|e| e.to_string())?;
             let gate = DesignGate::new();
+            let transcript = Arc::new(Mutex::new(String::new()));
+            let received = Arc::clone(&transcript);
             Client.v1()
-                .on_receive_notification(async move |_notification: SessionNotification, _cx| Ok(()), agent_client_protocol::on_receive_notification!())
+                .on_receive_notification(async move |notification: SessionNotification, _cx| {
+                    if let SessionUpdate::AgentMessageChunk(ContentChunk { content: ContentBlock::Text(text), .. }) = notification.update {
+                        if let Ok(mut transcript) = received.lock() {
+                            transcript.push_str(&text.text);
+                        }
+                    }
+                    Ok(())
+                }, agent_client_protocol::on_receive_notification!())
                 .on_receive_request(async move |request: RequestPermissionRequest, responder, _connection| {
                     let access = Access::from_tool_kind(request.tool_call.fields.kind);
                     let allowed = gate.decide(access) == Decision::AllowOnce;
@@ -160,14 +172,15 @@ mod transport {
                     responder.respond(RequestPermissionResponse::new(outcome))?;
                     Ok(())
                 }, agent_client_protocol::on_receive_request!())
-                .connect_with(agent, |connection: ConnectionTo<Agent>| async move {
+                .connect_with(agent, move |connection: ConnectionTo<Agent>| async move {
                     connection.send_request(InitializeRequest::new(ProtocolVersion::V1)).block_task().await?;
                     let session = connection.send_request(NewSessionRequest::new(cwd.to_path_buf())).block_task().await?;
                     let response = connection.send_request(PromptRequest::new(
                         session.session_id,
                         vec![ContentBlock::Text(TextContent::new(text.to_owned()))],
                     )).block_task().await?;
-                    Ok(PromptResult { stop_reason: format!("{:?}", response.stop_reason) })
+                    let text = transcript.lock().map(|transcript| transcript.clone()).unwrap_or_default();
+                    Ok(PromptResult { stop_reason: format!("{:?}", response.stop_reason), text })
                 })
                 .await
                 .map_err(|e| e.to_string())
@@ -230,6 +243,7 @@ for line in sys.stdin:
     elif method == "session/new":
         send({"jsonrpc":"2.0","id":ident,"result":{"sessionId":"fake-session"}})
     elif method == "session/prompt":
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Draw a card"}}}})
         send({"jsonrpc":"2.0","id":ident,"result":{"stopReason":"end_turn"}})
     else:
         send({"jsonrpc":"2.0","id":ident,"error":{"code":-32601,"message":"not found"}})
@@ -242,6 +256,7 @@ for line in sys.stdin:
         };
         let result = crate::acp_host::prompt_design(&python, dir.path(), "draw a card");
         assert!(result.is_ok(), "fake ACP adapter failed: {result:?}");
+        assert_eq!(result.expect("prompt result").text, "Draw a card");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
