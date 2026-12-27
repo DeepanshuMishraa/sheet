@@ -35,6 +35,21 @@ pub enum Decision {
     Cancel,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl Access {
+    /// Map an ACP tool-call kind to the access this host's gate understands. Unknown and new
+    /// protocol kinds remain `Other`, which always asks the person.
+    pub fn from_tool_kind(kind: Option<agent_client_protocol::v1::schema::ToolKind>) -> Self {
+        use agent_client_protocol::v1::schema::ToolKind;
+        match kind {
+            Some(ToolKind::Read | ToolKind::Search | ToolKind::Think | ToolKind::Fetch) => Self::Read,
+            Some(ToolKind::Edit | ToolKind::Delete | ToolKind::Move) => Self::SourceWrite,
+            Some(ToolKind::Execute) => Self::Shell,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// The approval state for one ACP session. It starts in Designing; only an explicit
 /// `accept_design` moves it to Implementing, and a session cannot move back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -100,5 +115,18 @@ mod tests {
     fn unknown_access_is_asked_never_assumed() {
         let gate = DesignGate::new();
         assert_eq!(gate.decide(Access::Other), Decision::AskUser);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn acp_tool_kinds_map_to_the_design_gate() {
+        use agent_client_protocol::v1::schema::ToolKind;
+        assert_eq!(Access::from_tool_kind(Some(ToolKind::Read)), Access::Read);
+        assert_eq!(Access::from_tool_kind(Some(ToolKind::Edit)), Access::SourceWrite);
+        assert_eq!(Access::from_tool_kind(Some(ToolKind::Delete)), Access::SourceWrite);
+        assert_eq!(Access::from_tool_kind(Some(ToolKind::Move)), Access::SourceWrite);
+        assert_eq!(Access::from_tool_kind(Some(ToolKind::Execute)), Access::Shell);
+        assert_eq!(Access::from_tool_kind(Some(ToolKind::Other)), Access::Other);
+        assert_eq!(Access::from_tool_kind(None), Access::Other);
     }
 }
