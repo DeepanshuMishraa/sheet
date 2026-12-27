@@ -111,6 +111,30 @@ mod transport {
         pub stop_reason: String,
     }
 
+    /// A prompt running on its own thread so the Rune event loop never blocks on an adapter.
+    pub struct BackgroundPrompt {
+        result: std::sync::mpsc::Receiver<Result<PromptResult, String>>,
+    }
+
+    impl BackgroundPrompt {
+        pub fn poll(&self) -> Option<Result<PromptResult, String>> {
+            self.result.try_recv().ok()
+        }
+    }
+
+    /// Spawn a design-stage prompt in the background. Poll `BackgroundPrompt::poll` from the UI
+    /// frame loop until it yields the result.
+    pub fn prompt_design_in_background(adapter: String, cwd: std::path::PathBuf, text: String) -> BackgroundPrompt {
+        let (sender, result) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("sheet-acp".into())
+            .spawn(move || {
+                let _ = sender.send(prompt_design(&adapter, &cwd, &text));
+            })
+            .expect("spawn ACP host thread");
+        BackgroundPrompt { result }
+    }
+
     /// Run one design-stage prompt against an ACP adapter over stdio. Any permission request
     /// that asks for source writes or shell access is cancelled by the design gate; reads are
     /// allowed. Unknown tool kinds are cancelled too because there is no UI in this helper.
@@ -154,7 +178,7 @@ mod transport {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use transport::{PromptResult, prompt_design};
+pub use transport::{BackgroundPrompt, PromptResult, prompt_design, prompt_design_in_background};
 
 #[cfg(test)]
 mod tests {
@@ -278,6 +302,23 @@ for line in sys.stdin:
             &std::fs::read_to_string(&outcome).expect("adapter recorded the permission outcome"),
         ).expect("outcome JSON");
         assert_eq!(answer["outcome"], "cancelled", "designing must refuse an edit permission request");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_background_prompt_reports_a_missing_adapter_without_blocking_the_caller() {
+        let prompt = crate::acp_host::prompt_design_in_background(
+            "sheet-definitely-missing-acp-adapter".into(),
+            std::path::PathBuf::from("."),
+            "hello".into(),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let answer = loop {
+            if let Some(answer) = prompt.poll() { break answer; }
+            assert!(std::time::Instant::now() < deadline, "background prompt did not answer");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(answer.is_err());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
