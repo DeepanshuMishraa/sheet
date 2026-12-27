@@ -222,6 +222,66 @@ for line in sys.stdin:
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn a_fake_acp_adapter_permission_request_for_an_edit_is_cancelled_in_design() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("permission_acp_agent.py");
+        let outcome = dir.path().join("permission_outcome.json");
+        std::fs::write(&script, r#"
+import sys, json
+def send(value):
+    print(json.dumps(value), flush=True)
+prompt_id = None
+prompt_text = ""
+outcome_path = None
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except Exception:
+        break
+    if "id" in message and "method" not in message:
+        if message["id"] == "perm-1":
+            result = message.get("result") or {}
+            if outcome_path:
+                with open(outcome_path, "w", encoding="utf-8") as handle:
+                    json.dump(result.get("outcome"), handle)
+            send({"jsonrpc":"2.0","id":prompt_id,"result":{"stopReason":"end_turn"}})
+        continue
+    ident = message.get("id")
+    method = message.get("method")
+    params = message.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":ident,"result":{"protocolVersion":params.get("protocolVersion",1),"agentCapabilities":{},"agentInfo":{"name":"fake-permission","version":"1"}}})
+    elif method == "session/new":
+        send({"jsonrpc":"2.0","id":ident,"result":{"sessionId":"fake-session"}})
+    elif method == "session/prompt":
+        prompt_id = ident
+        prompt_text = "".join(block.get("text", "") for block in params.get("prompt", []) if isinstance(block, dict))
+        outcome_path = prompt_text.split("|", 1)[1] if "|" in prompt_text else None
+        send({"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{
+            "sessionId":"fake-session",
+            "toolCall":{"toolCallId":"edit-1","kind":"edit"},
+            "options":[{"optionId":"allow","name":"Allow once","kind":"allow_once"}]
+        }})
+    else:
+        send({"jsonrpc":"2.0","id":ident,"error":{"code":-32601,"message":"not found"}})
+"#).expect("fake permission adapter script");
+        let script_path = script.display().to_string().replace('\\', "/");
+        let outcome_path = outcome.display().to_string().replace('\\', "/");
+        let adapter = if cfg!(windows) {
+            format!("cmd /c python -u {script_path}")
+        } else {
+            format!("python3 -u {script_path}")
+        };
+        let result = crate::acp_host::prompt_design(&adapter, dir.path(), &format!("draw a card|{outcome_path}"));
+        assert!(result.is_ok(), "fake permission adapter failed: {result:?}");
+        let answer: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&outcome).expect("adapter recorded the permission outcome"),
+        ).expect("outcome JSON");
+        assert_eq!(answer["outcome"], "cancelled", "designing must refuse an edit permission request");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn a_missing_adapter_is_reported_without_panicking() {
         let result = crate::acp_host::prompt_design(
             "sheet-definitely-missing-acp-adapter",
