@@ -184,6 +184,44 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn a_fake_acp_adapter_runs_initialize_new_session_and_prompt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("fake_acp_agent.py");
+        std::fs::write(&script, r#"
+import sys, json
+def send(value):
+    print(json.dumps(value), flush=True)
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except Exception:
+        break
+    if "id" not in message:
+        continue
+    ident = message["id"]
+    method = message.get("method")
+    params = message.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":ident,"result":{"protocolVersion":params.get("protocolVersion",1),"agentCapabilities":{},"agentInfo":{"name":"fake","version":"1"}}})
+    elif method == "session/new":
+        send({"jsonrpc":"2.0","id":ident,"result":{"sessionId":"fake-session"}})
+    elif method == "session/prompt":
+        send({"jsonrpc":"2.0","id":ident,"result":{"stopReason":"end_turn"}})
+    else:
+        send({"jsonrpc":"2.0","id":ident,"error":{"code":-32601,"message":"not found"}})
+"#).expect("fake ACP adapter script");
+        let script_path = script.display().to_string().replace('\\', "/");
+        let python = if cfg!(windows) {
+            format!("cmd /c python -u {script_path}")
+        } else {
+            format!("python3 -u {script_path}")
+        };
+        let result = crate::acp_host::prompt_design(&python, dir.path(), "draw a card");
+        assert!(result.is_ok(), "fake ACP adapter failed: {result:?}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn a_missing_adapter_is_reported_without_panicking() {
         let result = crate::acp_host::prompt_design(
             "sheet-definitely-missing-acp-adapter",
