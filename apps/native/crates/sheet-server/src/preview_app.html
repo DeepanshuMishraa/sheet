@@ -57,6 +57,7 @@
       return;
     }
     shown = url;
+    parsed.searchParams.set("embed", "mcp-app");
     frame.src = parsed.href;
     frame.hidden = false;
     message.hidden = true;
@@ -98,10 +99,13 @@
       parent.postMessage({ jsonrpc: "2.0", id: data.id, result: {} }, "*");
       return;
     }
-    if (data.method === "ui/notifications/host-context-changed" && data.params && data.params.theme === "dark") {
-      document.documentElement.style.colorScheme = "dark";
+    if (data.method === "ui/notifications/host-context-changed" && data.params && data.params.theme) {
+      setTheme(data.params.theme);
     }
   });
+  function setTheme(theme) {
+    if (theme === "dark" || theme === "light") document.documentElement.style.colorScheme = theme;
+  }
 
   send("ui/initialize", {
     protocolVersion: "2026-01-26",
@@ -109,6 +113,8 @@
     appInfo: { name: "Sheet Preview", version: "1.0.0" },
   }).then((reply) => {
     if (reply && reply.error) { fail(reply.error.message || "The host could not initialize the preview."); return; }
+    const theme = reply && reply.result && reply.result.hostContext && reply.result.hostContext.theme;
+    if (theme) setTheme(theme);
     notify("ui/notifications/initialized", {});
   });
 })();

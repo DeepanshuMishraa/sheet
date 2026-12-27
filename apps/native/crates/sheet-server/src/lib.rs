@@ -633,8 +633,10 @@ const UI_HTML: &str = include_str!("preview_app.html");
 /// from Sheet's own loopback listener, so only that origin is allowed as a nested frame.
 #[cfg(not(target_arch = "wasm32"))]
 fn ui_meta(addr: Option<SocketAddr>) -> Value {
-    let port = addr.map_or(4100, |addr| addr.port());
-    json!({ "csp": { "frameDomains": [format!("http://127.0.0.1:{port}")] }, "prefersBorder": true })
+    let addr = addr
+        .or_else(|| std::env::var("SHEET_MCP_ADDR").ok().and_then(|value| value.parse().ok()))
+        .unwrap_or_else(|| crate::DEFAULT_ADDR.parse().expect("default MCP address"));
+    json!({ "csp": { "frameDomains": [format!("http://{addr}")] }, "prefersBorder": true })
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -467,6 +467,7 @@ fn events(request: Request, db_path: PathBuf, claims: Claims) {
 
 pub(super) fn serve(request: Request, db: &Db, db_path: &Path, bound: SocketAddr, path: &str) {
     let (token, route) = path.split_once('/').unwrap_or((path, ""));
+    let embed = query(request.url(), "embed") == Some("mcp-app");
     let missing = |request| {
         crate::respond(
             request,
@@ -582,7 +583,8 @@ pub(super) fn serve(request: Request, db: &Db, db_path: &Path, bound: SocketAddr
                 request,
                 page,
                 &format!(
-                    "default-src 'none'; frame-src 'self'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+                    "default-src 'none'; frame-src 'self'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; connect-src 'self'; img-src 'self'; frame-ancestors {}; base-uri 'none'; form-action 'none'",
+                    if embed { "*" } else { "'none'" }
                 ),
             );
         }
@@ -602,7 +604,7 @@ pub(super) fn serve(request: Request, db: &Db, db_path: &Path, bound: SocketAddr
                 request,
                 page,
                 &format!(
-                    "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox; default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; img-src http://{bound}{asset_path} http://{bound}{still_root} data: https:; media-src http://{bound}{asset_path} data: https:; font-src http://{bound}{asset_path} data: https:; base-uri 'none'; form-action 'none'; frame-ancestors http://{bound}"
+                    "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox; default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; img-src http://{bound}{asset_path} http://{bound}{still_root} data: https:; media-src http://{bound}{asset_path} data: https:; font-src http://{bound}{asset_path} data: https:; base-uri 'none'; form-action 'none'; frame-ancestors http://{bound} *"
                 ),
             );
         }
