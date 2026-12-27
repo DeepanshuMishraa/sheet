@@ -184,6 +184,17 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn a_missing_adapter_is_reported_without_panicking() {
+        let result = crate::acp_host::prompt_design(
+            "sheet-definitely-missing-acp-adapter",
+            std::path::Path::new("."),
+            "hello",
+        );
+        assert!(result.is_err(), "a missing adapter must not look like a successful prompt");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn acp_tool_kinds_map_to_the_design_gate() {
         use agent_client_protocol::v1::schema::ToolKind;
         assert_eq!(Access::from_tool_kind(Some(ToolKind::Read)), Access::Read);
