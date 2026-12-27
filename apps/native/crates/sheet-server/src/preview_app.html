@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sheet preview</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif; font-size: 13px; }
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; flex-direction: column; background: transparent; }
+  #bar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; color: CanvasText; }
+  #title { font-weight: 600; }
+  #hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .7; }
+  #frame { flex: 1; width: 100%; border: 0; background: transparent; }
+  #message { flex: 1; display: flex; align-items: center; justify-content: center; padding: 16px; text-align: center; color: CanvasText; opacity: .75; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div id="bar"><span id="title">Sheet preview</span><span id="hint">Connecting…</span></div>
+<div id="message">A live preview will appear here after an inspect call with op: "getPlayUrl".</div>
+<iframe id="frame" title="Sheet Play preview" allow="fullscreen" hidden></iframe>
+<script>
+(() => {
+  "use strict";
+  const parent = window.parent;
+  const frame = document.getElementById("frame");
+  const message = document.getElementById("message");
+  const hint = document.getElementById("hint");
+  const pending = new Map();
+  let nextId = 1;
+  let shown = "";
+
+  function send(method, params) {
+    return new Promise((resolve) => {
+      const id = nextId++;
+      pending.set(id, resolve);
+      parent.postMessage({ jsonrpc: "2.0", id, method, params }, "*");
+    });
+  }
+  function notify(method, params) {
+    parent.postMessage({ jsonrpc: "2.0", method, params }, "*");
+  }
+  function fail(text) {
+    frame.hidden = true;
+    message.hidden = false;
+    message.textContent = text;
+    hint.textContent = "No preview";
+  }
+  function show(url) {
+    if (url === shown) return;
+    let parsed;
+    try { parsed = new URL(url); } catch { fail("Sheet returned an invalid preview address."); return; }
+    // The Play page is served only by Sheet's own loopback server; never load another origin.
+    if (parsed.protocol !== "http:" || !["127.0.0.1", "localhost", "[::1]"].includes(parsed.hostname)) {
+      fail("Sheet returned a preview address that is not on this computer.");
+      return;
+    }
+    shown = url;
+    frame.src = parsed.href;
+    frame.hidden = false;
+    message.hidden = true;
+    hint.textContent = "Play preview";
+  }
+  function toolResult(result) {
+    if (!result || typeof result !== "object") { fail("Sheet sent an empty preview result."); return; }
+    if (result.isError) {
+      const text = Array.isArray(result.content) ? result.content.find((b) => b && b.type === "text") : null;
+      fail(text && typeof text.text === "string" ? text.text : "Sheet could not make a preview for this result.");
+      return;
+    }
+    const blocks = Array.isArray(result.content) ? result.content : [];
+    const block = blocks.find((b) => b && b.type === "text");
+    if (!block || typeof block.text !== "string") { fail("This inspect result has no browser preview. Call it with op: \"getPlayUrl\"."); return; }
+    let payload;
+    try { payload = JSON.parse(block.text); } catch { fail("This inspect result has no browser preview. Call it with op: \"getPlayUrl\"."); return; }
+    if (!payload || typeof payload.url !== "string") { fail("This inspect result has no browser preview. Call it with op: \"getPlayUrl\"."); return; }
+    show(payload.url);
+  }
+
+  window.addEventListener("message", (event) => {
+    if (event.source !== parent) return;
+    const data = event.data;
+    if (!data || typeof data !== "object" || data.jsonrpc !== "2.0") return;
+    if (data.id !== undefined && pending.has(data.id)) {
+      pending.get(data.id)(data);
+      pending.delete(data.id);
+      return;
+    }
+    if (data.method === "ui/notifications/tool-input") {
+      const args = data.params && data.params.arguments;
+      if (args && args.op === "getPlayUrl") hint.textContent = "Preparing preview…";
+      else if (args && args.op) hint.textContent = "Waiting for a Play preview…";
+      return;
+    }
+    if (data.method === "ui/notifications/tool-result") { toolResult(data.params); return; }
+    if (data.method === "ui/resource-teardown") {
+      parent.postMessage({ jsonrpc: "2.0", id: data.id, result: {} }, "*");
+      return;
+    }
+    if (data.method === "ui/notifications/host-context-changed" && data.params && data.params.theme === "dark") {
+      document.documentElement.style.colorScheme = "dark";
+    }
+  });
+
+  send("ui/initialize", {
+    protocolVersion: "2026-01-26",
+    appCapabilities: { availableDisplayModes: ["inline"] },
+    appInfo: { name: "Sheet Preview", version: "1.0.0" },
+  }).then((reply) => {
+    if (reply && reply.error) { fail(reply.error.message || "The host could not initialize the preview."); return; }
+    notify("ui/notifications/initialized", {});
+  });
+})();
+</script>
+</body>
+</html>
