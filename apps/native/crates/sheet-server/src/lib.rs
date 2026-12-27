@@ -622,12 +622,16 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 const UI_RESOURCE_URI: &str = "ui://sheet/preview";
+#[cfg(not(target_arch = "wasm32"))]
 const UI_MIME: &str = "text/html;profile=mcp-app";
+#[cfg(not(target_arch = "wasm32"))]
 const UI_HTML: &str = include_str!("preview_app.html");
 
 /// The CSP and presentation metadata for Sheet's MCP Apps view. The view loads the Play page
 /// from Sheet's own loopback listener, so only that origin is allowed as a nested frame.
+#[cfg(not(target_arch = "wasm32"))]
 fn ui_meta(addr: Option<SocketAddr>) -> Value {
     let port = addr.map_or(4100, |addr| addr.port());
     json!({ "csp": { "frameDomains": [format!("http://127.0.0.1:{port}")] }, "prefersBorder": true })
