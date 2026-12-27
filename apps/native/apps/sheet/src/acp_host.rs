@@ -91,6 +91,71 @@ impl DesignGate {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod transport {
+    use std::path::Path;
+
+    use agent_client_protocol::schema::ProtocolVersion;
+    use agent_client_protocol::v1::ConnectionTo;
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, InitializeRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
+        RequestPermissionRequest, RequestPermissionResponse, RequestPermissionOutcome,
+        SelectedPermissionOutcome, SessionNotification, TextContent,
+    };
+    use agent_client_protocol::{AcpAgent, Agent, Client};
+
+    use super::{Access, Decision, DesignGate};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct PromptResult {
+        pub stop_reason: String,
+    }
+
+    /// Run one design-stage prompt against an ACP adapter over stdio. Any permission request
+    /// that asks for source writes or shell access is cancelled by the design gate; reads are
+    /// allowed. Unknown tool kinds are cancelled too because there is no UI in this helper.
+    pub fn prompt_design(adapter: &str, cwd: &Path, text: &str) -> Result<PromptResult, String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .map_err(|e| e.to_string())?;
+        runtime.block_on(async {
+            let agent = AcpAgent::from_str(adapter).map_err(|e| e.to_string())?;
+            let gate = DesignGate::new();
+            Client.v1()
+                .on_receive_notification(async move |_notification: SessionNotification, _cx| Ok(()), agent_client_protocol::on_receive_notification!())
+                .on_receive_request(async move |request: RequestPermissionRequest, responder, _connection| {
+                    let access = Access::from_tool_kind(request.tool_call.fields.kind);
+                    let allowed = gate.decide(access) == Decision::AllowOnce;
+                    let option = allowed.then(|| request.options.iter()
+                        .find(|option| option.kind == PermissionOptionKind::AllowOnce)
+                        .map(|option| option.option_id.clone())).flatten();
+                    let outcome = option.map_or(RequestPermissionOutcome::Cancelled, |id| {
+                        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id))
+                    });
+                    responder.respond(RequestPermissionResponse::new(outcome))?;
+                    Ok(())
+                }, agent_client_protocol::on_receive_request!())
+                .connect_with(agent, |connection: ConnectionTo<Agent>| async move {
+                    connection.send_request(InitializeRequest::new(ProtocolVersion::V1)).block_task().await?;
+                    let session = connection.send_request(NewSessionRequest::new(cwd.to_path_buf())).block_task().await?;
+                    let response = connection.send_request(PromptRequest::new(
+                        session.session_id,
+                        vec![ContentBlock::Text(TextContent::new(text.to_owned()))],
+                    )).block_task().await?;
+                    Ok(PromptResult { stop_reason: format!("{:?}", response.stop_reason) })
+                })
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    use std::str::FromStr;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use transport::{PromptResult, prompt_design};
+
 #[cfg(test)]
 mod tests {
     use super::*;
