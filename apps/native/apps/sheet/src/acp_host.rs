@@ -39,8 +39,8 @@ pub enum Decision {
 impl Access {
     /// Map an ACP tool-call kind to the access this host's gate understands. Unknown and new
     /// protocol kinds remain `Other`, which always asks the person.
-    pub fn from_tool_kind(kind: Option<agent_client_protocol::v1::schema::ToolKind>) -> Self {
-        use agent_client_protocol::v1::schema::ToolKind;
+    pub fn from_tool_kind(kind: Option<agent_client_protocol::schema::ToolKind>) -> Self {
+        use agent_client_protocol::schema::ToolKind;
         match kind {
             Some(ToolKind::Read | ToolKind::Search | ToolKind::Think | ToolKind::Fetch) => Self::Read,
             Some(ToolKind::Edit | ToolKind::Delete | ToolKind::Move) => Self::SourceWrite,
@@ -97,8 +97,8 @@ mod transport {
     use std::sync::{Arc, Mutex};
 
     use agent_client_protocol::schema::ProtocolVersion;
-    use agent_client_protocol::v1::ConnectionTo;
-    use agent_client_protocol::v1::schema::{
+    use agent_client_protocol::ConnectionTo;
+    use agent_client_protocol::schema::{
         ContentBlock, ContentChunk, InitializeRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
         RequestPermissionRequest, RequestPermissionResponse, RequestPermissionOutcome,
         SelectedPermissionOutcome, SessionNotification, SessionUpdate, TextContent,
@@ -151,7 +151,7 @@ mod transport {
             let gate = DesignGate::new();
             let transcript = Arc::new(Mutex::new(String::new()));
             let received = Arc::clone(&transcript);
-            Client.v1()
+            Client.builder()
                 .on_receive_notification(async move |notification: SessionNotification, _cx| {
                     if let SessionUpdate::AgentMessageChunk(ContentChunk { content: ContentBlock::Text(text), .. }) = notification.update {
                         if let Ok(mut transcript) = received.lock() {
@@ -350,7 +350,7 @@ for line in sys.stdin:
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn acp_tool_kinds_map_to_the_design_gate() {
-        use agent_client_protocol::v1::schema::ToolKind;
+        use agent_client_protocol::schema::ToolKind;
         assert_eq!(Access::from_tool_kind(Some(ToolKind::Read)), Access::Read);
         assert_eq!(Access::from_tool_kind(Some(ToolKind::Edit)), Access::SourceWrite);
         assert_eq!(Access::from_tool_kind(Some(ToolKind::Delete)), Access::SourceWrite);
