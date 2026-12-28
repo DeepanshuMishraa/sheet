@@ -7,6 +7,7 @@
 
 #[macro_use]
 mod i18n;
+pub mod acp_host;
 #[cfg(test)]
 mod benchmarks;
 #[cfg(test)]
