@@ -1649,9 +1649,10 @@ fn mcp_catalog_is_flat_compact_and_covers_each_operation() {
     assert_eq!(tools.as_array().expect("tools").len(), 19);
     assert_eq!(expected_tools().count(), 19);
     let bytes = serde_json::to_vec(tools).expect("serialize tools").len();
-    // Scale the original 19,500-byte budget for 56 operations.
+    // Scale the original 19,500-byte budget for 56 operations, plus the MCP Apps `_meta.ui`
+    // resource link that lets a UI-capable host render the inspect tool inline.
     const OPERATIONS: usize = 67;
-    const BUDGET: usize = (19_500_usize * OPERATIONS).div_ceil(56);
+    const BUDGET: usize = (19_500_usize * OPERATIONS).div_ceil(56) + 96;
     assert!(bytes <= BUDGET, "compact tools/list catalog is {bytes} bytes, budget is {BUDGET}");
 
     let fields = |csv: &'static str| csv.split(',').map(str::trim).filter(|s| !s.is_empty()).collect::<BTreeSet<_>>();
@@ -4274,4 +4275,35 @@ fn phone_frames_report_scaled_insets_and_validate_overrides_before_writing() {
     let desktop = call("createFrame", json!({"designId":design,"preset":"Desktop"}));
     assert_eq!(desktop["revision"], 3);
     assert!(desktop.get("device").is_none());
+}
+
+#[test]
+fn mcp_apps_resource_exposes_the_inline_play_view() {
+    let dir = tempfile::tempdir().expect("directory");
+    let addr = crate::spawn("127.0.0.1:0", dir.path().join("sheet.db"), Default::default()).expect("server");
+    let (sid, init) = post(addr, None, &json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"claude"}}}));
+    let caps = &init["result"]["capabilities"];
+    assert_eq!(caps["extensions"]["io.modelcontextprotocol/ui"]["mimeTypes"], json!(["text/html;profile=mcp-app"]));
+    assert!(caps["resources"].is_object());
+
+    let (_, list) = post(addr, Some(&sid), &json!({"id":2,"method":"resources/list"}));
+    let resource = &list["result"]["resources"][0];
+    assert_eq!(resource["uri"], "ui://sheet/preview");
+    assert_eq!(resource["mimeType"], "text/html;profile=mcp-app");
+    assert_eq!(resource["_meta"]["ui"]["csp"]["frameDomains"], json!([format!("http://127.0.0.1:{}", addr.port())]));
+
+    let (_, read) = post(addr, Some(&sid), &json!({"id":3,"method":"resources/read","params":{"uri":"ui://sheet/preview"}}));
+    let content = &read["result"]["contents"][0];
+    assert_eq!(content["uri"], "ui://sheet/preview");
+    assert_eq!(content["mimeType"], "text/html;profile=mcp-app");
+    assert_eq!(content["_meta"]["ui"]["prefersBorder"], true);
+    let html = content["text"].as_str().expect("UI HTML");
+    assert!(html.contains("ui/initialize") && html.contains("ui/notifications/tool-result") && html.contains("<iframe"), "the view speaks MCP Apps");
+
+    let (_, bad) = post(addr, Some(&sid), &json!({"id":4,"method":"resources/read","params":{"uri":"ui://missing"}}));
+    assert_eq!(bad["error"]["code"], -32602);
+
+    let (_, tools) = post(addr, Some(&sid), &json!({"id":5,"method":"tools/list"}));
+    let inspect = tools["result"]["tools"].as_array().expect("tools").iter().find(|tool| tool["name"] == "inspect").expect("inspect");
+    assert_eq!(inspect["_meta"]["ui"]["resourceUri"], "ui://sheet/preview");
 }

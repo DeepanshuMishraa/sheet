@@ -72,6 +72,8 @@ Sheet keeps comments in OpenCode's JSONC file. If it finds its older entry at `m
 
 Prime Agent sends a generic client name. Sheet adds `?client=prime-agent` to its HTTP address or passes `--client=prime-agent` between `--stdio` and `--database` so it can claim comments assigned to Prime Agent.
 
+When a host supports [MCP Apps](https://modelcontextprotocol.io/docs/extensions/apps), Sheet advertises the `ui://sheet/preview` resource and links it to the `inspect` tool. Calling `inspect` with `op: "getPlayUrl"` can then render the existing interactive Play page inline in the host; hosts without MCP Apps keep the text and browser link. The view is only allowed to frame Sheet's own loopback Play origin, and the MCP server stays loopback-only.
+
 ### Installing the Sheet Design Guide skill
 
 Connecting the MCP server and installing the design skill are separate steps. Click **Install skill** in **Settings → Agents** to copy [skills/sheet-design-guide](../skills/sheet-design-guide/SKILL.md) (including its `references/` docs and `mcp-tools.json` schema snapshot) into:

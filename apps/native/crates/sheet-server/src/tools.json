@@ -19,7 +19,7 @@
       {"op":"listShares","optional":["designId"]}
     ]
   },
-  {"name":"inspect","description":"Read canvas or Play state.",
+  {"name":"inspect","description":"Read canvas or Play state.","_meta":{"ui":{"resourceUri":"ui://sheet/preview"}},
     "inputSchema":{"type":"object","required":["op"],"additionalProperties":false,"properties":{
       "op":{"type":"string"},
       "designId":{"type":"string"},

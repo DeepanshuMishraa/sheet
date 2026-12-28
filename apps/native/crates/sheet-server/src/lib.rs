@@ -655,6 +655,23 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+const UI_RESOURCE_URI: &str = "ui://sheet/preview";
+#[cfg(not(target_arch = "wasm32"))]
+const UI_MIME: &str = "text/html;profile=mcp-app";
+#[cfg(not(target_arch = "wasm32"))]
+const UI_HTML: &str = include_str!("preview_app.html");
+
+/// The CSP and presentation metadata for Sheet's MCP Apps view. The view loads the Play page
+/// from Sheet's own loopback listener, so only that origin is allowed as a nested frame.
+#[cfg(not(target_arch = "wasm32"))]
+fn ui_meta(addr: Option<SocketAddr>) -> Value {
+    let addr = addr
+        .or_else(|| std::env::var("SHEET_MCP_ADDR").ok().and_then(|value| value.parse().ok()))
+        .unwrap_or_else(|| crate::DEFAULT_ADDR.parse().expect("default MCP address"));
+    json!({ "csp": { "frameDomains": [format!("http://{addr}")] }, "prefersBorder": true })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 /// One JSON-RPC message (or batch). `named` is who the address says is calling. Returns the HTTP status, the response (none for
 /// notifications), and the new session after `initialize`.
 fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<&Arc<Agent>>, named: Option<&str>) -> (u16, Option<Value>, Option<Arc<Agent>>) {
@@ -666,8 +683,7 @@ fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<&Arc<Agent>>, named
         Err(e) => return (400, Some(rpc_error(Value::Null, -32700, &format!("The body is not JSON: {e}"))), None),
     };
     let mut new_session: Option<Arc<Agent>> = None;
-    let mut one = |msg: &Value| -> Option<Value> {
-        let id = msg.get("id").cloned();
+    let mut one = |msg: &Value| -> Option<Value> {        let id = msg.get("id").cloned();
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         let params = msg.get("params").unwrap_or(&Value::Null);
         let id = id?;
@@ -689,7 +705,11 @@ fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<&Arc<Agent>>, named
                 let version = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("2025-06-18");
                 json!({ "jsonrpc": "2.0", "id": id, "result": {
                     "protocolVersion": version,
-                    "capabilities": { "tools": { "listChanged": false } },
+                    "capabilities": {
+                        "tools": { "listChanged": false },
+                        "resources": {},
+                        "extensions": { "io.modelcontextprotocol/ui": { "mimeTypes": [UI_MIME] } },
+                    },
                     "serverInfo": { "name": "sheet", "version": env!("CARGO_PKG_VERSION") },
                     "instructions": INSTRUCTIONS,
                 } })
@@ -734,7 +754,26 @@ fn mcp(shared: &Shared, db: &Db, body: &str, session: Option<&Arc<Agent>>, named
                 reply["result"]["content"] = Value::Array(content);
                 reply
             }
-            "resources/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "resources": [] } }),
+            "resources/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "resources": [{
+                "uri": UI_RESOURCE_URI,
+                "name": "Sheet Play preview",
+                "description": "Interactive browser preview of a Sheet frame. Call inspect with op getPlayUrl to load one.",
+                "mimeType": UI_MIME,
+                "_meta": { "ui": ui_meta(shared.addr) },
+            }] } }),
+            "resources/read" => {
+                let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+                if uri == UI_RESOURCE_URI {
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "contents": [{
+                        "uri": UI_RESOURCE_URI,
+                        "mimeType": UI_MIME,
+                        "text": UI_HTML,
+                        "_meta": { "ui": ui_meta(shared.addr) },
+                    }] } })
+                } else {
+                    rpc_error(id, -32602, "Unknown resource. Sheet serves ui://sheet/preview.")
+                }
+            }
             "prompts/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "prompts": [] } }),
             _ => rpc_error(id, -32601, &format!("Method `{method}` is not supported by Sheet's MCP server.")),
         })
