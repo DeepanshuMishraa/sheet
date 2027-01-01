@@ -1010,3 +1010,83 @@ fn multiplatform_triggers_fire_in_native_play() {
     rt.frame(0.016);
     assert_eq!(frame_attr(&rt, "data-crown").as_deref(), Some("up"));
 }
+
+#[test]
+fn desktop_window_resize_in_play_clamps_bounds_and_reflows_container_queries() {
+    use sheet_model::{
+        Operation, Transaction,
+        frames::{RESIZE_CONSTRAINTS_ATTRIBUTE, ResizeConstraints, SizeConstraint},
+        ops::NodePatch,
+    };
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    let mut frame = String::new();
+    let mut sidebar = String::new();
+    app.with_editor(|ed, db| {
+        ed.add_frame(db, 900., 600., "Desktop Window");
+        frame = ed.selected.clone().expect("frame");
+        let constraints = ResizeConstraints {
+            min: SizeConstraint { width: 480., height: 320. },
+            default: SizeConstraint { width: 900., height: 600. },
+            max: Some(SizeConstraint { width: 1100., height: 700. }),
+        };
+        ed.transact(db, Transaction::new("Add resize constraints", vec![Operation::NodePatch {
+            id: frame.clone(),
+            patch: NodePatch::Element {
+                tag: None,
+                attributes: [(RESIZE_CONSTRAINTS_ATTRIBUTE.into(), Some(constraints.encode().unwrap()))].into(),
+                styles: [("container-type".into(), Some("inline-size".into()))].into(),
+            },
+        }]));
+        assert!(ed.paste_html(
+            db,
+            "<style>@container (max-width: 600px) { .sidebar { display: none; } }</style>\
+             <div class='sidebar' style='width:200px;height:100px'>Nav</div>"
+        ));
+        sidebar = ed.index.children(&frame)[0].clone();
+        ed.select(Some(frame.clone()));
+    });
+    let saved = app.editor().unwrap().doc.clone();
+    let mut rt = Runtime::new(app, crate::view, (1400., 900.), rune::Env::default());
+    rt.on_key = Some(crate::on_key);
+    rt.poll = Some(crate::poll);
+    rt.frame(0.);
+    rt.click("canvas/mode/live");
+    rt.frame(0.2);
+    rt.click("canvas/maximize");
+    rt.frame(0.4);
+
+    let sidebar_shown = |rt: &Runtime<App>| {
+        session(rt).render.as_ref().unwrap().2.by_node.contains_key(&sidebar)
+    };
+    assert!(sidebar_shown(&rt), "sidebar visible at default 900px width");
+    assert!(rt.find("prototype/resize/e").is_some());
+
+    // Drag right edge left far past min (480px) to verify clamping + @container reflow.
+    let (rx, ry, zoom) = {
+        let ed = editor(&rt);
+        let [fx, fy, fw, fh] = ed.displayed_rect(&frame).unwrap();
+        (
+            ed.viewport[0] + ed.pan[0] + (fx + fw) * ed.zoom,
+            ed.viewport[1] + ed.pan[1] + (fy + fh * 0.5) * ed.zoom,
+            ed.zoom,
+        )
+    };
+    rt.pointer_down(rx, ry);
+    rt.pointer_move(rx - 600. * zoom, ry);
+    rt.frame(0.016);
+    rt.pointer_up(rx - 600. * zoom, ry);
+    rt.frame(0.016);
+
+    let [_, _, resized_w, resized_h] = editor(&rt).displayed_rect(&frame).unwrap();
+    assert_eq!((resized_w.round(), resized_h.round()), (480., 600.));
+    assert!(!sidebar_shown(&rt), "@container (max-width: 600px) hid sidebar live");
+
+    // Reset pill snaps back to default 900x600 without mutating the saved document.
+    rt.click("prototype/resize/reset");
+    rt.frame(0.016);
+    let [_, _, reset_w, reset_h] = editor(&rt).displayed_rect(&frame).unwrap();
+    assert_eq!((reset_w.round(), reset_h.round()), (900., 600.));
+    assert!(sidebar_shown(&rt));
+    assert_eq!(editor(&rt).doc, saved);
+}

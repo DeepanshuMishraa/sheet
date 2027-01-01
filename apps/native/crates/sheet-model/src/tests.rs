@@ -2505,6 +2505,42 @@ fn multiplatform_triggers_roundtrip_validate_and_match() {
 }
 
 #[test]
+fn resize_constraints_validate_clamp_and_strip_on_export() {
+    use crate::frames::{RESIZE_CONSTRAINTS_ATTRIBUTE, ResizeConstraints, SizeConstraint};
+
+    let valid = ResizeConstraints {
+        min: SizeConstraint { width: 480.0, height: 320.0 },
+        default: SizeConstraint { width: 960.0, height: 640.0 },
+        max: Some(SizeConstraint { width: 1440.0, height: 900.0 }),
+    };
+    let encoded = valid.encode().expect("valid constraints");
+    assert_eq!(ResizeConstraints::decode(&encoded), Some(valid));
+    assert_eq!(valid.clamp(300.0, 200.0), (480.0, 320.0));
+    assert_eq!(valid.clamp(2000.0, 1200.0), (1440.0, 900.0));
+    assert_eq!(valid.clamp(720.4, 519.6), (720.0, 520.0));
+    assert_eq!(valid.wire_value(), "480,320,960,640,1440,900");
+
+    // Reject min > default or default > max.
+    assert!(ResizeConstraints {
+        min: SizeConstraint { width: 1000.0, height: 320.0 },
+        default: SizeConstraint { width: 800.0, height: 600.0 },
+        max: None,
+    }.validate().is_err());
+    assert!(ResizeConstraints {
+        min: SizeConstraint { width: 400.0, height: 320.0 },
+        default: SizeConstraint { width: 900.0, height: 600.0 },
+        max: Some(SizeConstraint { width: 800.0, height: 900.0 }),
+    }.validate().is_err());
+
+    // Stripped on HTML export.
+    let mut doc = sample();
+    if let Some(Node::Element(el)) = doc.nodes.get_mut("a") {
+        el.attributes.insert(RESIZE_CONSTRAINTS_ATTRIBUTE.into(), encoded);
+    }
+    assert!(!doc.to_html().contains(RESIZE_CONSTRAINTS_ATTRIBUTE));
+}
+
+#[test]
 fn deleting_page_one_promotes_the_next_page_and_deleting_a_page_removes_its_layers() {
     use crate::frames::{FrameSpec, PageSpec, frame_node, page_node};
 

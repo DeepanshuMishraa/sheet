@@ -199,8 +199,12 @@ impl Call<'_> {
             v.as_object().map(|settings| settings.iter().collect::<BTreeMap<_, _>>())
                 .ok_or("Pass statusBar as an object, or omit it. Nothing was imported.")
         }).transpose()?;
-        if preset.is_none() && (name.is_some() || bar.is_some()) {
-            return Err(ToolError("Use name and statusBar only with a new preset frame. Nothing was imported.".into()));
+        let resize_constraints = args.get("resizeConstraints").map(|v| {
+            v.is_object().then_some(v)
+                .ok_or("Pass resizeConstraints as an object, or omit it. Nothing was imported.")
+        }).transpose()?;
+        if preset.is_none() && (name.is_some() || bar.is_some() || resize_constraints.is_some()) {
+            return Err(ToolError("Use name, statusBar and resizeConstraints only with a new preset frame. Nothing was imported.".into()));
         }
         let label = match args.get("label") {
             Some(_) => str_arg(args, "label")?,
@@ -326,15 +330,17 @@ impl Call<'_> {
             if let Some((node, info)) = frame {
                 result["frameId"] = json!(node.id());
                 if let Some(device) = info.get("device") { result["device"] = device.clone(); }
+                if let Some(rc) = info.get("resizeConstraints") { result["resizeConstraints"] = rc.clone(); }
                 result["nodes"] = json!(plan.node_count + 1);
                 tx.operations.insert(0, Operation::NodeInsert { node });
             }
             Ok((tx, result))
         };
         // Keep existing receipt fingerprints byte-for-byte compatible.
-        let mut result = match preset {
-            Some(preset) => self.edit(args, (intent, preset, name, bar), build)?,
-            None => self.edit(args, intent, build)?,
+        let mut result = match (preset, resize_constraints) {
+            (Some(preset), Some(rc)) => self.edit(args, (intent, preset, name, bar, rc), build)?,
+            (Some(preset), None) => self.edit(args, (intent, preset, name, bar), build)?,
+            (None, _) => self.edit(args, intent, build)?,
         };
         if preview && result["applied"] == true {
             self.screenshots.attach_frame(self.db, args, &mut result);

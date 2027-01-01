@@ -2849,6 +2849,25 @@ fn play_browser_serves_a_read_only_scoped_frame_with_live_revision() {
     }));
     assert_eq!(multi["applied"], true);
     assert_eq!(multi["interactions"].as_array().expect("interactions").len(), 5);
+
+    // Desktop frame with resizeConstraints exposes data-sheet-play-resize in Browser Play.
+    let resizable = tool("createFrame", json!({
+        "designId": design,
+        "name": "Window",
+        "width": 960,
+        "height": 640,
+        "resizeConstraints": {
+            "min": { "width": 480, "height": 320 },
+            "default": { "width": 960, "height": 640 },
+            "max": { "width": 1280, "height": 900 }
+        }
+    }));
+    let win_id = resizable["frameId"].as_str().expect("window frame id");
+    assert_eq!(resizable["resizeConstraints"]["min"]["width"], 480.0);
+    let win_url = crate::play::url(addr, dir.path(), design, win_id).expect("window play url");
+    let win_path = &win_url[win_url.find("/api/play/").expect("play path")..];
+    let win_frame = get(addr, &format!("{win_path}/frame"));
+    assert!(win_frame.contains("data-sheet-play-resize=\"480,320,960,640,1280,900\""));
 }
 
 mod benchmarks;

@@ -896,6 +896,18 @@ impl Call<'_> {
         if let Some(options) = args.get("statusBar") {
             configure_bar(&mut node, options)?;
         }
+        let resize_constraints = if let Some(raw) = args.get("resizeConstraints") {
+            let constraints: sheet_model::frames::ResizeConstraints = serde_json::from_value(raw.clone())
+                .map_err(|e| ToolError(format!("Invalid resizeConstraints: {e}. Pass {{min, default, max?}} with {{width, height}}. Nothing was inserted.")))?;
+            let encoded = constraints.encode().map_err(|e| ToolError(format!("{e} Nothing was inserted.")))?;
+            if let Node::Element(frame) = &mut node {
+                frame.attributes.insert(sheet_model::frames::RESIZE_CONSTRAINTS_ATTRIBUTE.into(), encoded);
+                frame.styles.entry("container-type".into()).or_insert_with(|| "inline-size".into());
+            }
+            Some(constraints)
+        } else {
+            None
+        };
         let mockup = device.zip(node.as_element()).map(|(device, frame)| {
             let mut info = device_json(device, device.scale(width, height).max(0.));
             info["statusBar"] = json!(device.status_bar(&frame.attributes));
@@ -906,6 +918,9 @@ impl Call<'_> {
         let mut result = json!({ "frameId": id, "name": name, "left": left, "top": top, "width": width, "height": height });
         if let Some(info) = mockup {
             result["device"] = info;
+        }
+        if let Some(constraints) = resize_constraints {
+            result["resizeConstraints"] = json!(constraints);
         }
         Ok((node, result))
     }

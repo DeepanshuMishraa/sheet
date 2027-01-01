@@ -7,6 +7,16 @@ let showHotspots = false, flash, trail = [];
 function post(data) {
   parent.postMessage(data, "*");
 }
+function parseResize(raw) {
+  if (!raw) return null;
+  const nums = raw.split(",").map(Number);
+  if (nums.length < 4 || nums.some(n => !Number.isFinite(n))) return null;
+  return {
+    min: [nums[0], nums[1]],
+    default: [nums[2], nums[3]],
+    max: nums.length >= 6 ? [nums[4], nums[5]] : null,
+  };
+}
 function reportFrame(event) {
   if (Array.isArray(event?.detail?.trail)) trail = event.detail.trail.slice(-128);
   const frame = document.querySelector("[" + frameAttribute + "]:not([hidden])");
@@ -16,6 +26,7 @@ function reportFrame(event) {
     frame: frame.getAttribute(nodeAttribute),
     trail,
     size: (frame.getAttribute("data-sheet-play-size") || "").split(",").map(Number),
+    resize: parseResize(frame.getAttribute("data-sheet-play-resize")),
   });
 }
 function updateHotspots() {
@@ -46,6 +57,14 @@ window.addEventListener("message", event => {
   if (event.data?.type === "sheet-play-hotspots") {
     showHotspots = event.data.show === true;
     updateHotspots();
+  }
+  if (event.data?.type === "sheet-play-resize") {
+    const frame = document.querySelector("[" + frameAttribute + "]:not([hidden])");
+    const w = Number(event.data.width), h = Number(event.data.height);
+    if (frame instanceof HTMLElement && w >= 1 && w <= 8192 && h >= 1 && h <= 8192) {
+      frame.style.setProperty("width", w + "px", "important");
+      frame.style.setProperty("height", h + "px", "important");
+    }
   }
 });
 

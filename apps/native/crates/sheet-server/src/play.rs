@@ -23,6 +23,7 @@ const MAX_STREAMS: usize = 8;
 static STREAMS: AtomicUsize = AtomicUsize::new(0);
 const FRAME_ATTR: &str = "data-sheet-play-frame";
 const SIZE_ATTR: &str = "data-sheet-play-size";
+const RESIZE_ATTR: &str = "data-sheet-play-resize";
 const STILL_ATTR: &str = "data-sheet-play-still";
 const HIT_ATTR: &str = "data-sheet-play-hit";
 static CAPTURE: Mutex<()> = Mutex::new(());
@@ -184,6 +185,7 @@ fn scope(doc: &Document, index: &sheet_model::Index, root: &str) -> Option<Docum
                         | "nonce"
                         | FRAME_ATTR
                         | SIZE_ATTR
+                        | RESIZE_ATTR
                         | STILL_ATTR
                         | HIT_ATTR
                 )
@@ -285,11 +287,26 @@ fn configure_frames(doc: &mut Document, device: PreviewDevice, still_root: &str)
     let frames: Vec<_> = doc
         .roots
         .iter()
-        .map(|id| (id.clone(), viewport(doc, id, device)))
+        .map(|id| {
+            let resize = doc.nodes.get(id).and_then(sheet_model::frames::ResizeConstraints::of);
+            let size = match (device, resize) {
+                (PreviewDevice::Frame | PreviewDevice::Desktop, Some(c)) => (c.default.width, c.default.height),
+                _ => viewport(doc, id, device),
+            };
+            (id.clone(), size, resize)
+        })
         .collect();
-    for (id, (w, h)) in frames {
+    for (id, (w, h), resize) in frames {
         if let Some(Node::Element(root)) = doc.nodes.get_mut(&id) {
             device.apply_viewport(root, (w, h));
+            if let Some(constraints) = resize {
+                root.attributes.insert(RESIZE_ATTR.into(), constraints.wire_value());
+                root.styles.entry("container-type".into()).or_insert_with(|| "inline-size".into());
+                if device == PreviewDevice::Frame {
+                    root.styles.insert("width".into(), format!("{w}px !important"));
+                    root.styles.insert("height".into(), format!("{h}px !important"));
+                }
+            }
             root.attributes.insert(SIZE_ATTR.into(), format!("{w},{h}"));
         }
     }

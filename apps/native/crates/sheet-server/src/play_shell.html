@@ -16,6 +16,18 @@ main{display:flex;justify-content:safe center;align-items:flex-start;gap:24px;mi
 figure{margin:0}
 figcaption{margin:0 0 8px}
 .screen{display:block;width:var(--width);height:var(--height);border:0;background:white;box-shadow:0 0 0 1px color-mix(in srgb,CanvasText 18%,transparent)}
+.stage-wrap{position:relative;display:inline-block}
+.resize-handle{position:absolute;z-index:10;background:transparent;touch-action:none}
+.resize-handle[data-edge="e"]{top:0;right:-6px;width:12px;height:100%;cursor:ew-resize}
+.resize-handle[data-edge="s"]{left:0;bottom:-6px;height:12px;width:100%;cursor:ns-resize}
+.resize-handle[data-edge="se"]{right:-6px;bottom:-6px;width:14px;height:14px;cursor:nwse-resize}
+.resize-handle::after{content:"";position:absolute;border-radius:999px;background:color-mix(in srgb,CanvasText 28%,transparent);transition:background 120ms}
+.resize-handle[data-edge="e"]::after{top:50%;left:4px;width:4px;height:36px;transform:translateY(-50%)}
+.resize-handle[data-edge="s"]::after{left:50%;top:4px;height:4px;width:36px;transform:translateX(-50%)}
+.resize-handle[data-edge="se"]::after{right:3px;bottom:3px;width:8px;height:8px}
+.resize-handle:hover::after{background:#467cff}
+body.resizing iframe{pointer-events:none;user-select:none}
+#size-readout{font-variant-numeric:tabular-nums;opacity:.75}
 [hidden]{display:none!important}
 #status:not(:empty){margin-inline-start:auto}
 </style>
@@ -29,6 +41,8 @@ figcaption{margin:0 0 8px}
   </select></label>
   <button type="button" id="restart">Restart</button>
   <button type="button" id="hotspots" aria-pressed="false">Hotspots</button>
+  <span id="size-readout" hidden></span>
+  <button type="button" id="reset-size" hidden>Reset size</button>
   <span id="status" role="status"></span>
 </header>
 <div id="scroller"><main>
@@ -38,7 +52,12 @@ figcaption{margin:0 0 8px}
   </figure>
   <figure>
     <figcaption id="browser-caption" hidden>Browser Play</figcaption>
-    <iframe class="screen" id="design" title="Interactive design preview" sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox" src="@BASE@/@FRAME@?device=@DEVICE@"></iframe>
+    <div class="stage-wrap" id="stage-wrap">
+      <iframe class="screen" id="design" title="Interactive design preview" sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox" src="@BASE@/@FRAME@?device=@DEVICE@"></iframe>
+      <div class="resize-handle" data-edge="e" hidden aria-label="Resize width"></div>
+      <div class="resize-handle" data-edge="s" hidden aria-label="Resize height"></div>
+      <div class="resize-handle" data-edge="se" hidden aria-label="Resize width and height"></div>
+    </div>
   </figure>
 </main></div>
 <script nonce="@NONCE@">
@@ -46,12 +65,16 @@ const design = document.getElementById("design");
 const status = document.getElementById("status");
 const device = document.getElementById("device");
 const hotspots = document.getElementById("hotspots");
+const sizeReadout = document.getElementById("size-readout");
+const resetSize = document.getElementById("reset-size");
+const resizeHandles = Array.from(document.querySelectorAll(".resize-handle"));
 const native = document.getElementById("native");
 const comparing = @COMPARE@;
 document.getElementById("reference").hidden = !comparing;
 document.getElementById("browser-caption").hidden = !comparing;
 device.value = "@DEVICE@";
 let revision = @REVISION@, position = { x: 0, y: 0 }, frame, trail = [], retries = 0, loads = 0;
+let resizeConstraints = null, liveSize = null;
 function encoded(value) {
   const bytes = new TextEncoder().encode(value);
   return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -77,6 +100,56 @@ function viewport(size) {
     document.documentElement.style.setProperty("--height", height + "px");
   }
 }
+function applyLiveResize(width, height) {
+  if (!resizeConstraints) return;
+  const maxW = resizeConstraints.max ? resizeConstraints.max[0] : 4096;
+  const maxH = resizeConstraints.max ? resizeConstraints.max[1] : 4096;
+  const w = Math.round(Math.min(maxW, Math.max(resizeConstraints.min[0], width)));
+  const h = Math.round(Math.min(maxH, Math.max(resizeConstraints.min[1], height)));
+  liveSize = [w, h];
+  viewport(liveSize);
+  sizeReadout.textContent = w + " × " + h;
+  send({ type: "sheet-play-resize", width: w, height: h });
+}
+function updateResizeUi(next) {
+  resizeConstraints = (device.value === "frame" || device.value === "desktop") ? next : null;
+  const enabled = !!resizeConstraints;
+  for (const handle of resizeHandles) handle.hidden = !enabled;
+  sizeReadout.hidden = !enabled;
+  resetSize.hidden = !enabled;
+  if (enabled) {
+    const [w, h] = liveSize ?? resizeConstraints.default;
+    applyLiveResize(w, h);
+  }
+}
+for (const handle of resizeHandles) {
+  handle.addEventListener("pointerdown", down => {
+    if (!resizeConstraints || down.button !== 0) return;
+    down.preventDefault();
+    const edge = handle.dataset.edge;
+    const [startW, startH] = liveSize ?? resizeConstraints.default;
+    const startX = down.clientX, startY = down.clientY;
+    handle.setPointerCapture(down.pointerId);
+    document.body.classList.add("resizing");
+    const onMove = move => {
+      const nextW = edge.includes("e") ? startW + (move.clientX - startX) : startW;
+      const nextH = edge.includes("s") ? startH + (move.clientY - startY) : startH;
+      applyLiveResize(nextW, nextH);
+    };
+    const onUp = () => {
+      document.body.classList.remove("resizing");
+      handle.removeEventListener("pointermove", onMove);
+      handle.removeEventListener("pointerup", onUp);
+      handle.removeEventListener("pointercancel", onUp);
+    };
+    handle.addEventListener("pointermove", onMove);
+    handle.addEventListener("pointerup", onUp);
+    handle.addEventListener("pointercancel", onUp);
+  });
+}
+resetSize.addEventListener("click", () => {
+  if (resizeConstraints) applyLiveResize(resizeConstraints.default[0], resizeConstraints.default[1]);
+});
 function showHotspots() {
   return hotspots.getAttribute("aria-pressed") === "true";
 }
@@ -92,6 +165,7 @@ window.addEventListener("message", event => {
       trail = event.data.trail.filter(id => typeof id === "string" && id.length <= 512).slice(-128);
     }
     viewport(event.data.size);
+    updateResizeUi(event.data.resize || null);
     reference();
   }
   if (event.data?.type === "sheet-play-ready") {
@@ -108,6 +182,7 @@ document.getElementById("restart").addEventListener("click", () => {
   frame = undefined;
   trail = [];
   position = { x: 0, y: 0 };
+  liveSize = null;
   refresh();
 });
 hotspots.addEventListener("click", () => {

@@ -12,8 +12,87 @@ pub const DEVICE_ATTRIBUTE: &str = "data-sheet-device";
 /// A landscape screen can have the same size as a laptop. Preserve the
 /// selected preset independently of the layer name when the casing is off.
 pub const SCREEN_PRESET_ATTRIBUTE: &str = "data-sheet-screen-preset";
+/// Live Play window resize bounds (`{ min, default, max? }`). Markup exports omit this attribute.
+pub const RESIZE_CONSTRAINTS_ATTRIBUTE: &str = "data-sheet-resize-constraints";
 pub const PIXEL_11: FramePreset = p("Google Pixel 11", 412.0, 924.0);
 pub const IPHONE_18_PRO: FramePreset = p("iPhone 18 Pro", 402.0, 874.0);
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SizeConstraint {
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResizeConstraints {
+    pub min: SizeConstraint,
+    pub default: SizeConstraint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<SizeConstraint>,
+}
+
+impl ResizeConstraints {
+    pub fn validate(&self) -> Result<(), String> {
+        let valid_axis = |v: f32| v.is_finite() && (1.0..=8192.0).contains(&v);
+        if !valid_axis(self.min.width) || !valid_axis(self.min.height)
+            || !valid_axis(self.default.width) || !valid_axis(self.default.height)
+            || self.max.is_some_and(|m| !valid_axis(m.width) || !valid_axis(m.height))
+        {
+            return Err("resizeConstraints widths and heights must be finite numbers between 1 and 8192.".into());
+        }
+        if self.min.width > self.default.width || self.min.height > self.default.height {
+            return Err("resizeConstraints.min must not exceed resizeConstraints.default.".into());
+        }
+        if let Some(max) = self.max
+            && (self.default.width > max.width || self.default.height > max.height)
+        {
+            return Err("resizeConstraints.default must not exceed resizeConstraints.max.".into());
+        }
+        Ok(())
+    }
+
+    pub fn clamp(&self, width: f32, height: f32) -> (f32, f32) {
+        let max_w = self.max.map_or(8192.0, |m| m.width);
+        let max_h = self.max.map_or(8192.0, |m| m.height);
+        (
+            width.clamp(self.min.width, max_w).round(),
+            height.clamp(self.min.height, max_h).round(),
+        )
+    }
+
+    pub fn encode(&self) -> Result<String, String> {
+        self.validate()?;
+        serde_json::to_string(self).map_err(|e| e.to_string())
+    }
+
+    pub fn decode(raw: &str) -> Option<Self> {
+        let parsed: Self = serde_json::from_str(raw).ok()?;
+        parsed.validate().ok()?;
+        Some(parsed)
+    }
+
+    pub fn of(node: &Node) -> Option<Self> {
+        node.as_element()?
+            .attributes
+            .get(RESIZE_CONSTRAINTS_ATTRIBUTE)
+            .and_then(|raw| Self::decode(raw))
+    }
+
+    pub fn wire_value(&self) -> String {
+        match self.max {
+            Some(max) => format!(
+                "{},{},{},{},{},{}",
+                self.min.width, self.min.height, self.default.width, self.default.height, max.width, max.height
+            ),
+            None => format!(
+                "{},{},{},{}",
+                self.min.width, self.min.height, self.default.width, self.default.height
+            ),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceKind {

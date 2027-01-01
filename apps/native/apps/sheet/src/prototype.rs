@@ -9,7 +9,7 @@ use std::time::Duration;
 use rune::{Drag, Key, KeyEvent, Phase, Tx};
 use sheet_css::cascade::{DynamicState, LiveInputs};
 use sheet_css::style::Overflow;
-use sheet_model::frames::{DeviceFrame, IPHONE_18_PRO};
+use sheet_model::frames::{DeviceFrame, IPHONE_18_PRO, ResizeConstraints};
 use sheet_model::controls::{Change, Controls};
 use sheet_model::interactions::{Action, CrownDirection, PreviewDevice, SwipeDirection, Transition, Trigger, web_url};
 use sheet_model::{Document, Node, NodeId, PageId};
@@ -85,6 +85,8 @@ pub(crate) struct Prototype {
     long_press_fired: bool,
     crown_acc: f32,
     crown_at: f64,
+    play_sizes: HashMap<NodeId, (f32, f32)>,
+    window_resize: Option<WindowResize>,
     timers: Vec<(f64, NodeId, String, u32)>,
     visible: HashSet<NodeId>,
     scroll_triggers: Vec<NodeId>,
@@ -115,6 +117,15 @@ struct Camera {
     from: [f32; 2],
     to: [f32; 2],
     start: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WindowResize {
+    right: bool,
+    bottom: bool,
+    start_point: [f32; 2],
+    start_size: (f32, f32),
+    constraints: ResizeConstraints,
 }
 
 /// The kind of screen a frame is, from its width.
@@ -289,6 +300,8 @@ impl Prototype {
             long_press_fired: false,
             crown_acc: 0.0,
             crown_at: 0.0,
+            play_sizes: HashMap::new(),
+            window_resize: None,
             timers: Vec::new(),
             visible: HashSet::new(),
             scroll_triggers: Vec::new(),
@@ -327,6 +340,7 @@ impl Prototype {
         self.long_press_fired = false;
         self.crown_acc = 0.0;
         self.crown_at = 0.0;
+        self.window_resize = None;
         self.visible.clear();
         self.animations.clear();
         self.animating = false;
@@ -347,6 +361,22 @@ impl Prototype {
         (ed.screen_device(&self.current) == Some(Device::Phone)).then(|| phone_size(&ed.doc, &self.current, w, h))
     }
 
+    pub(crate) fn resize_constraints(&self, doc: &Document) -> Option<ResizeConstraints> {
+        (!self.inline)
+            .then(|| doc.nodes.get(&self.current).and_then(ResizeConstraints::of))
+            .flatten()
+    }
+
+    fn resizable_viewport(&self, doc: &Document) -> Option<(f32, f32)> {
+        let constraints = self.resize_constraints(doc)?;
+        Some(
+            self.play_sizes
+                .get(&self.current)
+                .copied()
+                .unwrap_or((constraints.default.width, constraints.default.height)),
+        )
+    }
+
     fn runtime_doc(&self, ed: &Editor, base: &Document, frame: &str) -> Document {
         let doc: &Document = &ed.doc;
         let mut live = base.clone();
@@ -360,6 +390,23 @@ impl Prototype {
                 .entry(sheet_model::frames::DEVICE_ATTRIBUTE.into())
                 .or_insert_with(|| device.id.into());
             PreviewDevice::Phone.apply_viewport(root, size);
+        } else if let Some((width, height)) = self.resizable_viewport(doc).filter(|_| current)
+            && let Some(Node::Element(root)) = live.nodes.get_mut(&self.current)
+        {
+            root.styles
+                .entry("container-type".into())
+                .or_insert_with(|| "inline-size".into());
+            for (key, value) in [
+                ("width", format!("{width}px")),
+                ("height", format!("{height}px")),
+                ("min-width", "0".into()),
+                ("min-height", "0".into()),
+                ("max-width", "none".into()),
+                ("max-height", "none".into()),
+                ("box-sizing", "border-box".into()),
+            ] {
+                root.styles.insert(key.into(), format!("{value} !important"));
+            }
         }
         // Keep the authored size and casing inline and on tablets. When the
         // page runs whole, screens scrolled earlier are in it too.
@@ -425,6 +472,9 @@ impl Prototype {
     fn viewport(&self, ed: &Editor) -> (f32, f32) {
         if self.inline { return sheet_render::page_box(&ed.doc, &ed.page); }
         if let Some(size) = self.phone_viewport(ed) {
+            return size;
+        }
+        if let Some(size) = self.resizable_viewport(&ed.doc) {
             return size;
         }
         (|| {
@@ -1312,6 +1362,58 @@ impl Editor {
     }
 
     pub(crate) fn prototype_drag(&mut self, point: [f32; 2], drag: &Drag, tx: &mut Tx) {
+        if self.prototype.as_ref().is_some_and(|play| play.window_resize.is_some()) {
+            let Some(mut play) = self.prototype.take() else { return };
+            if let Some(resize) = play.window_resize {
+                if drag.cancelled() {
+                    play.play_sizes.insert(play.current.clone(), resize.start_size);
+                    play.window_resize = None;
+                } else {
+                    let dx = if resize.right { point[0] - resize.start_point[0] } else { 0.0 };
+                    let dy = if resize.bottom { point[1] - resize.start_point[1] } else { 0.0 };
+                    let next = resize.constraints.clamp(resize.start_size.0 + dx, resize.start_size.1 + dy);
+                    play.play_sizes.insert(play.current.clone(), next);
+                    if drag.phase == Phase::Up {
+                        play.window_resize = None;
+                    }
+                }
+                play.refresh(self, tx.clock());
+                self.invalidate_play(&mut play);
+            }
+            self.show_prototype(play);
+            return;
+        }
+        if drag.phase == Phase::Down
+            && let Some(constraints) = self.prototype.as_ref().and_then(|play| play.resize_constraints(&self.doc))
+            && let Some(frame_id) = self.prototype.as_ref().map(|play| play.current.clone())
+            && let Some([fx, fy, fw, fh]) = self.displayed_rect(&frame_id)
+        {
+            let band = (10.0 / self.zoom.max(0.1)).clamp(8.0, 24.0);
+            let near_right = (point[0] - (fx + fw)).abs() <= band
+                && point[1] >= fy - band
+                && point[1] <= fy + fh + band;
+            let near_bottom = (point[1] - (fy + fh)).abs() <= band
+                && point[0] >= fx - band
+                && point[0] <= fx + fw + band;
+            if near_right || near_bottom {
+                if let Some(play) = self.prototype.as_mut() {
+                    let start_size = play
+                        .play_sizes
+                        .get(&frame_id)
+                        .copied()
+                        .unwrap_or((constraints.default.width, constraints.default.height));
+                    play.window_resize = Some(WindowResize {
+                        right: near_right,
+                        bottom: near_bottom,
+                        start_point: point,
+                        start_size,
+                        constraints,
+                    });
+                }
+                tx.live_only();
+                return;
+            }
+        }
         if self.prototype.as_ref().is_some_and(|play| play.scenes.any()) {
             let hit = self.prototype.as_ref().filter(|_| drag.phase == Phase::Down).and_then(|play| self.play_hit(play, point));
             // Preserve ordinary Press, Release and Click actions on a scene or its parent.
@@ -1848,19 +1950,46 @@ fn clipped_rect(rect: [f32; 4], clip: [f32; 4]) -> Option<[f32; 4]> {
 }
 
 
-/// While playing, the brief outline of what can be clicked after a click that hit nothing.
+/// While playing, the brief outline of what can be clicked after a click that hit nothing,
+/// plus live window resize edge grips when the frame declares `resizeConstraints`.
 pub(crate) fn outline(t: &crate::theme::Theme, ed: &Editor, mut layer: rune::El) -> rune::El {
     use rune::el;
     let Some(play) = &ed.prototype else {
         return layer;
     };
-    if play.hotspots_until.is_none() {
-        return layer;
-    }
     let id = &play.current;
     let Some(frame) = ed.displayed_rect(id) else {
         return layer;
     };
+    if play.resize_constraints(&ed.doc).is_some() {
+        let [fx, fy, fw, fh] = frame.map(|v| v * ed.zoom);
+        let grip = t.ink.alpha(0.32);
+        layer = layer
+            .child(
+                el().key("prototype/resize/e")
+                    .absolute(fx + fw + 4.0, fy + (fh - 36.0).max(0.0) * 0.5)
+                    .size(4.0, fh.min(36.0))
+                    .radius(2.0)
+                    .fill(grip),
+            )
+            .child(
+                el().key("prototype/resize/s")
+                    .absolute(fx + (fw - 36.0).max(0.0) * 0.5, fy + fh + 4.0)
+                    .size(fw.min(36.0), 4.0)
+                    .radius(2.0)
+                    .fill(grip),
+            )
+            .child(
+                el().key("prototype/resize/se")
+                    .absolute(fx + fw + 2.0, fy + fh + 2.0)
+                    .size(8.0, 8.0)
+                    .radius(4.0)
+                    .fill(grip),
+            );
+    }
+    if play.hotspots_until.is_none() {
+        return layer;
+    }
     for hotspot in tree_ids(&ed.doc, id)
         .into_iter()
         .filter(|id| focusable(&ed.doc, id))
@@ -2009,7 +2138,42 @@ pub(crate) fn play_bar(t: &crate::theme::Theme, ed: &Editor) -> rune::El {
         })))
         .pin(None, Some(16.0), Some(16.0), None);
     let mut bar = el().w_full().h_full().child(exit).child(previews);
-    if play.scenes.any() {
+    if let Some(constraints) = play.resize_constraints(&ed.doc) {
+        let (w, h) = play
+            .resizable_viewport(&ed.doc)
+            .unwrap_or((constraints.default.width, constraints.default.height));
+        let size_text = format!("{} × {}", w.round() as i32, h.round() as i32);
+        let reset = (w.round() != constraints.default.width.round()
+            || h.round() != constraints.default.height.round())
+        .then(|| {
+            let default_size = (constraints.default.width, constraints.default.height);
+            row()
+                .key("prototype/resize/reset")
+                .h(22.0)
+                .px(8.0)
+                .radius(6.0)
+                .items_center()
+                .hover(t.hover)
+                .focusable(true)
+                .felt()
+                .label(tr!("Reset window size"))
+                .child(label(tr!("Reset"), ty::XS, t.ink))
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    if let Some(ed) = s.editor_mut()
+                        && let Some(mut play) = ed.prototype.take()
+                    {
+                        play.play_sizes.insert(play.current.clone(), default_size);
+                        play.refresh(ed, tx.clock());
+                        ed.invalidate_play(&mut play);
+                        ed.show_prototype(play);
+                    }
+                })
+        });
+        let pill = chrome_glass(t, row().key("prototype/resize/pill").h(28.).px(10.).gap(6.).radius(10.).items_center(), 10.)
+            .child(label(size_text, ty::MONO_XS, t.ink))
+            .children(reset);
+        bar = bar.child(col().pin(Some(0.), None, Some(0.), Some(16.)).items_center().child(pill));
+    } else if play.scenes.any() {
         let hint = chrome_glass(t, row().h(28.).px(12.).radius(10.).items_center(), 10.)
             .child(label(tr!("Drag to orbit · Scroll to zoom"), ty::SM, t.ink));
         bar = bar.child(col().pin(Some(0.), None, Some(0.), Some(16.)).items_center().child(hint));

@@ -237,6 +237,7 @@ impl Editor {
         scope.extend(path.iter().map(String::as_str).filter(|id| layout.by_node.contains_key(*id)));
         if scope.iter().any(|&id| doc.element(id).is_some_and(|e| {
             e.attributes.get(sheet_model::three::ATTRIBUTE).is_some_and(|s| sheet_model::three::Scene::parse(s).is_ok())
+                || e.attributes.get(sheet_model::frames::RESIZE_CONSTRAINTS_ATTRIBUTE).is_some_and(|s| sheet_model::frames::ResizeConstraints::decode(s).is_some())
                 || (text_field(e) && !e.attributes.contains_key("readonly") && focusable(doc, id))
                 || sheet_model::controls::Input::of(&e.tag, &e.attributes).is_some()
                 || link(e).is_some() || sheet_model::controls::is_control(e)

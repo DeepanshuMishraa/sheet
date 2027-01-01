@@ -141,19 +141,20 @@
       "pageId":{"type":"string"},
       "left":{"type":"number"},
       "top":{"type":"number"},
-      "statusBar":{"type":"object","additionalProperties":false,"properties":{"time":{"type":"string","pattern":"^([01]?[0-9]|2[0-3]):[0-5][0-9]$"},"battery":{"type":"integer","minimum":0,"maximum":100},"signal":{"type":"integer","minimum":0,"maximum":4},"wifi":{"type":"boolean"},"tone":{"type":"string","enum":["auto","light","dark"],"description":"Colour of the time and icons."}}}
+      "statusBar":{"type":"object","additionalProperties":false,"properties":{"time":{"type":"string","pattern":"^([01]?[0-9]|2[0-3]):[0-5][0-9]$"},"battery":{"type":"integer","minimum":0,"maximum":100},"signal":{"type":"integer","minimum":0,"maximum":4},"wifi":{"type":"boolean"},"tone":{"type":"string","enum":["auto","light","dark"]}}},
+      "resizeConstraints":{"type":"object"}
     }},
     "operations":[
       {"op":"createDesign","required":["name"],"optional":["project"]},
       {"op":"renameDesign","required":["designId","name"]},
       {"op":"createPage","required":["designId"],"optional":["name","width","height","open","background"]},
-      {"op":"createFrame","required":["designId"],"optional":["preset","statusBar","width","height","name","pageId","left","top"],"note":"Presets: listFramePresets."},
+      {"op":"createFrame","required":["designId"],"optional":["preset","statusBar","resizeConstraints","width","height","name","pageId","left","top"],"note":"Presets: listFramePresets."},
       {"op":"createHandOffLink","required":["designId"],"note":"Irrevocable local link (7 days). Only if asked."},
       {"op":"finishWork","required":["designId"]},
       {"op":"shareDesign","required":["designId"],"note":"Public read-only link until stopSharing."}
     ]
   },
-  {"name":"writeHtml","description":"HTML + <style> → layers. data-name → namedIds. preset wraps a frame. <sheet-icon name='search'/>. data-sheet-repeat='height:8 24' or 'rows:A|1;B|2' with {0},{1}. preview:final → PNG.","inputSchema":{"type":"object","properties":{"designId":{"type":"string"},"html":{"type":"string"},"preset":{"type":"string","minLength":1},"name":{"type":"string","description":"Preset frame name."},"statusBar":{"type":"object","description":"Phone preset only. time, battery, signal, wifi, tone (auto/light/dark)."},"parentId":{"type":"string"},"pageId":{"type":"string"},"replaceId":{"type":"string","description":"Replaces layer. Plain root can retain ID."},"label":{"type":"string"},"expectedRevision":{"type":"integer","minimum":0},"idempotencyKey":{"type":"string","maxLength":256,"minLength":1},"cssScope":{"type":"string","enum":["global","local"],"default":"global"},"preview":{"type":"string","enum":["frame","final"]}},"required":["designId","html"],"additionalProperties":false}},
+  {"name":"writeHtml","description":"HTML + <style> → layers. data-name → namedIds. preset wraps a frame. <sheet-icon name='search'/>. data-sheet-repeat='height:8 24' or 'rows:A|1;B|2' with {0},{1}. preview:final → PNG.","inputSchema":{"type":"object","properties":{"designId":{"type":"string"},"html":{"type":"string"},"preset":{"type":"string","minLength":1},"name":{"type":"string","description":"Preset frame name."},"statusBar":{"type":"object","description":"Phone preset only."},"resizeConstraints":{"type":"object"},"parentId":{"type":"string"},"pageId":{"type":"string"},"replaceId":{"type":"string","description":"Replaces layer. Plain root can retain ID."},"label":{"type":"string"},"expectedRevision":{"type":"integer","minimum":0},"idempotencyKey":{"type":"string","maxLength":256,"minLength":1},"cssScope":{"type":"string","enum":["global","local"],"default":"global"},"preview":{"type":"string","enum":["frame","final"]}},"required":["designId","html"],"additionalProperties":false}},
   {"name":"setText","description":"Edit text or sole-text parent.","inputSchema":{"type":"object","properties":{"designId":{"type":"string"},"nodeId":{"type":"string"},"text":{"type":"string"},"expectedRevision":{"type":"integer","minimum":0},"idempotencyKey":{"type":"string","minLength":1,"maxLength":256}},"required":["designId","nodeId","text"],"additionalProperties":false}},
   {"name":"edit","description":"Layers and variables.",
     "inputSchema":{"type":"object","required":["op"],"additionalProperties":false,"properties":{

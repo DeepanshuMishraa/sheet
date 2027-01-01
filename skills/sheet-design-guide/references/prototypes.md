@@ -88,6 +88,7 @@ source element, while the changes they make in Play are temporary.
 
 ## Try the result
 
+- **Resizable desktop windows:** pass `resizeConstraints: { min: { width, height }, default: { width, height }, max?: { width, height } }` on `createFrame` or `writeHtml` (with `preset`). In maximized native Play and Browser Play, drag the right or bottom window edge (or corner) to test `@container` and responsive pane reflows live without mutating the saved frame.
 - In Sheet, use **Live** to try any playable frame directly on the canvas.
   Click a control or the frame label. Use the expand arrows above the active
   frame to focus it. In **Design**, select an interactive layer or frame to
