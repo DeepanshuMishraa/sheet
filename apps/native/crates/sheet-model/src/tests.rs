@@ -9473,3 +9473,49 @@ fn play_keyboard_and_labels_respect_native_control_semantics() {
     assert_eq!(steps[6].opened_urls, ["https://example.org"]);
     assert!(steps[6].changed_attributes.is_empty());
 }
+
+#[test]
+fn play_explores_and_replays_native_range_keys() {
+    use play::{ExploreOptions, InputKind, TraceOptions};
+    let base = Document::empty("d", "Slider", 0.);
+    let plan = base.import_html(r#"<main><input type="range" min="0" max="10" step="2" value="4">
+        <input type="range" disabled value="2"></main>"#, html::Target::Append { parent: None }).unwrap();
+    let doc = base.apply(&Transaction::new("Slider", plan.operations)).unwrap().document;
+    let explore = |kind| doc.explore_play(&ExploreOptions {
+        inputs: [kind].into_iter().collect(), ..Default::default()
+    }).unwrap().result;
+    assert_eq!(explore(InputKind::Click).states.len(), 1);
+    let graph = explore(InputKind::Key);
+    assert!(!graph.summary.truncated);
+    assert_eq!(graph.states.len(), 6);
+    let path = &graph.states.iter().find(|s| s.changed_attributes.iter().any(|a|
+        a.name == "value" && a.after.as_deref() == Some("6")
+    )).expect("one step to the right").path;
+    assert_eq!(path.len(), 1);
+    let trace = doc.run_play_trace(&TraceOptions { root_id: None, device: None, steps: path.clone() }).unwrap();
+    let change = &trace.result.steps[0].changed_attributes[0];
+    assert_eq!(change.before.as_deref(), Some("4"));
+    assert_eq!(change.after.as_deref(), Some("6"));
+}
+
+#[test]
+fn play_press_response_survives_unrelated_popup_dismissal() {
+    use interactions::{Action, Interaction, Trigger};
+    let base = Document::empty("d", "Popup", 0.);
+    let plan = base.import_html(r#"<main>
+        <button aria-expanded="true" aria-controls="menu" disabled>Open</button>
+        <div id="menu" role="menu" data-side="bottom" style="position:absolute">Menu</div>
+        <button id="save">Save</button>
+        </main>"#, html::Target::Append { parent: None }).unwrap();
+    let mut doc = base.apply(&Transaction::new("Popup", plan.operations)).unwrap().document;
+    let save = doc.nodes.values().filter_map(Node::as_element)
+        .find(|e| e.attributes.get("id").is_some_and(|v| v == "save")).unwrap().id.clone();
+    let action = Action::SetAttribute { target: save.clone(), name: "data-done".into(), value: Some("1".into()) };
+    let press = Interaction { id: "press".into(), trigger: Trigger::Press, action };
+    let Node::Element(button) = doc.nodes.get_mut(&save).unwrap() else { unreachable!() };
+    button.attributes.insert(interactions::ATTRIBUTE.into(), serde_json::to_string(&[press]).unwrap());
+    let graph = doc.explore_play(&play::ExploreOptions::default()).unwrap().result;
+    assert!(graph.states.iter().any(|s| s.path.len() == 1 && !s.hidden_nodes.is_empty()
+        && s.changed_attributes.iter().any(|a| a.name == "data-done")));
+    assert!(!graph.dead_controls.iter().any(|d| d.node_id == save));
+}

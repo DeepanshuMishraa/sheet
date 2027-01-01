@@ -5320,3 +5320,42 @@ fn mcp_play_uses_live_css_for_input_overflow_and_png_captures() {
     assert!(checked["steps"][1]["overflowError"].is_string());
     assert!(checked["steps"][2]["overflowError"].is_null());
 }
+
+#[test]
+fn mcp_play_measures_each_timed_destination_at_its_own_viewport() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = crate::spawn("127.0.0.1:0", dir.path().join("sheet.db"), Default::default()).unwrap();
+    let sid = client(addr, "PlayNavigation");
+    let design = call(addr, &sid, "createDesign", json!({"name":"Timed navigation"})).0["id"].clone();
+    let frame = |html: &str| {
+        let (written, err) = call(addr, &sid, "writeHtml", json!({"designId":design,"html":html}));
+        assert!(!err, "{written}");
+        written["rootIds"][0].clone()
+    };
+    let a = frame(r#"<main style="width:180px;height:200px">A</main>"#);
+    let b = frame(r#"<style>@media (max-width:200px){#b{display:none}}</style>
+        <main id="b" style="width:400px;height:200px">B</main>"#);
+    let c = frame(r#"<main style="display:none;width:400px;height:200px">C</main>"#);
+    for (from, to) in [(&a, &b), (&b, &c)] {
+        let (wire, err) = call(addr, &sid, "setInteractions", json!({
+            "designId":design, "nodeId":from, "interactions":[{
+                "id":"next", "trigger":{"kind":"afterDelay","ms":100},
+                "action":{"kind":"navigate","frame":to,"transition":"slide"}
+            }]
+        }));
+        assert!(!err, "{wire}");
+    }
+    for (ms, count) in [(200, 1), (100, 2)] {
+        let (trace, err) = call(addr, &sid, "runPlayTrace", json!({
+            "designId":design, "rootId":a, "steps":vec![json!({"kind":"advanceTime","ms":ms}); count]
+        }));
+        assert!(!err, "{trace}");
+        assert_eq!(trace["finalFrameId"], b, "{trace}");
+        assert_eq!(trace["finalClockMs"], 200);
+    }
+    let (graph, err) = call(addr, &sid, "explorePlay", json!({"designId":design,"rootId":a,"inputs":["delay"]}));
+    assert!(!err, "{graph}");
+    let states = graph["states"].as_array().unwrap();
+    assert!(states.iter().any(|s| s["frameId"] == b));
+    assert!(!states.iter().any(|s| s["frameId"] == c));
+}

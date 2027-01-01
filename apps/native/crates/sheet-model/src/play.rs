@@ -711,7 +711,6 @@ pub struct PlaySurface {
     pub drawn: HashSet<NodeId>,
     pub rtl: HashSet<NodeId>,
     pub hover: HashSet<NodeId>,
-    pub hidden_frames: HashSet<NodeId>,
     pub focus: HashSet<NodeId>,
 }
 
@@ -1324,7 +1323,7 @@ impl PlaySession {
         let before_focused = self.focused.clone();
         let before_hover = self.hovered.clone();
         let before_visible = self.focus_visible;
-        let before_overlay = self.overlay.clone();
+        let mut before_overlay = self.overlay.clone();
 
         let mut resolved_target: Option<NodeId> = None;
         let mut reason: Option<String> = None;
@@ -1458,14 +1457,21 @@ impl PlaySession {
         let hover_changed = before_hover != self.hovered && self.surface.as_ref()
             .is_some_and(|s| before_hover.iter().chain(&self.hovered).any(|id| s.hover.contains(id)));
 
-        let action_changed = !changed_attributes.is_empty()
-            || !changed_texts.is_empty()
-            || navigated_to.is_some()
+        let other_action = navigated_to.is_some()
             || mode_changed
             || viewport_changed
             || !effects.opened_urls.is_empty()
             || !effects.animations.is_empty()
             || !effects.scrolled_to.is_empty();
+        let action_changed = other_action || !changed_attributes.is_empty() || !changed_texts.is_empty();
+        // A click may both dismiss an unrelated popup and run Press or Release.
+        // Compare against dismissal alone so it cannot mask an authored response.
+        let control_acted = if effects.dismissal.is_empty() {
+            action_changed
+        } else {
+            before_overlay.apply_control_changes(base, effects.dismissal);
+            other_action || self.overlay != before_overlay
+        };
 
         let effect = if action_changed || focus_changed || hover_changed {
             StepEffect::Changed
@@ -1478,7 +1484,7 @@ impl PlaySession {
             step: step.clone(),
             resolved_target,
             effect,
-            control_acted: action_changed && !effects.dismiss_only,
+            control_acted,
             reason,
             frame_id: self.current_frame.clone(),
             navigated_to,
@@ -1833,8 +1839,27 @@ impl PlaySession {
             }
         }
         let (changes, acted) = Controls::new(live, &self.current_frame).press_outcome(Some(hit));
-        effects.dismiss_only = !acted && !changes.is_empty();
+        if !acted { effects.dismissal = changes.clone(); }
         self.overlay.apply_control_changes(base, changes);
+    }
+
+    // Measure each proposed arrival at its own viewport, even for multiple
+    // navigations in a single clock step. A rejected arrival must not consume Back
+    // history, reset focus or replace the current timers.
+    fn enter_frame(&mut self, base: &Document, frame: NodeId, ctx: &StepContext<'_>) -> bool {
+        if frame == self.current_frame || !base.is_top_level_frame(&frame) || base.hidden_by(&frame).is_some() {
+            return false;
+        }
+        let mut dest = self.clone();
+        dest.current_frame = frame;
+        dest.reset_frame(base);
+        if let Some(measure) = ctx.measure {
+            let surface = measure(&dest, &dest.materialize(base));
+            if !surface.drawn.contains(&dest.current_frame) { return false; }
+            dest.surface = Some(Arc::new(surface));
+        }
+        *self = dest;
+        true
     }
 
     fn apply_actions(
@@ -1846,23 +1871,16 @@ impl PlaySession {
         for action in actions.into_iter().take(256) {
             match action {
                 Action::Navigate { frame, .. } => {
-                    if frame != self.current_frame
-                        && base.is_top_level_frame(&frame)
-                        && base.hidden_by(&frame).is_none()
-                        && self.surface.as_ref().is_none_or(|s| !s.hidden_frames.contains(&frame))
-                    {
-                        let prev = std::mem::replace(&mut self.current_frame, frame);
+                    let prev = self.current_frame.clone();
+                    if self.enter_frame(base, frame, effects) {
                         self.trail.push(prev);
-                        self.reset_frame(base);
                     }
                 }
                 Action::Back => {
-                    if let Some(prev) = self.trail.pop()
-                        && base.is_top_level_frame(&prev)
-                        && base.hidden_by(&prev).is_none()
+                    if let Some(prev) = self.trail.last().cloned()
+                        && self.enter_frame(base, prev, effects)
                     {
-                        self.current_frame = prev;
-                        self.reset_frame(base);
+                        self.trail.pop();
                     }
                 }
                 Action::SetAttribute { target, name, value } => {
@@ -1902,7 +1920,7 @@ impl PlaySession {
 #[derive(Default)]
 struct StepContext<'a> {
     measure: Option<&'a MeasurePlay<'a>>,
-    dismiss_only: bool,
+    dismissal: Vec<Change>,
     opened_urls: Vec<String>,
     animations: Vec<AnimationEvent>,
     scrolled_to: Vec<NodeId>,
@@ -2251,8 +2269,25 @@ fn collect_candidates(
 
         // 2. Implicit built-in controls (only when not terminal).
         if !terminal {
-            let is_native_toggle = Input::of(&el.tag, &el.attributes)
-                .is_some_and(|kind| kind != Input::Range);
+            let input = Input::of(&el.tag, &el.attributes);
+            if input == Some(Input::Range) && inputs.contains(&InputKind::Key) && session.focusable(live, &id) {
+                // Two single-step directions plus the endpoints, independent of the number of ticks.
+                for key in ["ArrowLeft", "ArrowRight", "Home", "End"] {
+                    if seen_keys.insert((id.clone(), key.into(), Vec::new())) {
+                        out.push(CandidateInput {
+                            step: PlayStep::Key {
+                                key: key.into(), modifiers: Vec::new(),
+                                locator: StepTarget::node(id.clone()), capture: false,
+                            },
+                            control_id: Some(id.clone()),
+                            track_dead: !static_opt_out,
+                            unbound_probe: false,
+                            dead_reason: "Range keys produced no value change. Check min, max and step.",
+                        });
+                    }
+                }
+            }
+            let is_native_toggle = input.is_some_and(|kind| kind != Input::Range);
             let is_implicit = controls::is_control(el) || is_native_toggle
                 || matches!(attr(el, "role"), "menuitem" | "option");
             let is_button_or_tab = el.tag.eq_ignore_ascii_case("button")

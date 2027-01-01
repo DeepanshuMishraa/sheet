@@ -53,12 +53,13 @@ pub fn beside(doc: &Document, layout: &Layout, frame_id: &str, trigger: &str, ta
 
 /// Raise the ancestor chain as well, since z-index only orders siblings.
 pub fn place(live: &mut Document, frame: &str, id: &str, styles: &[(&'static str, String)]) {
-    let ancestors: Vec<_> = parents(live, id, frame).take_while(|&id| id != frame).map(str::to_owned).collect();
+    // Whole-page Play can retain popup styles from a previous frame.
+    let chain = sheet_model::play::parent_chain(live, Some(id), frame);
     let Some(Node::Element(node)) = live.nodes.get_mut(id) else { return };
     node.styles.extend(styles.iter().map(|(key, value)| ((*key).into(), value.clone())));
     if node.attributes.contains_key("hidden") { return; }
-    for ancestor in ancestors {
-        if let Some(Node::Element(node)) = live.nodes.get_mut(&ancestor) {
+    for ancestor in chain.iter().skip(1).take_while(|id| id.as_str() != frame) {
+        if let Some(Node::Element(node)) = live.nodes.get_mut(ancestor) {
             node.styles.insert("z-index".into(), "50".into());
             if node.styles.get("position").is_none_or(|p| p == "static") {
                 node.styles.insert("position".into(), "relative".into());

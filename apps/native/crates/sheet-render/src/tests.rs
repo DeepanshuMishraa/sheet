@@ -22,6 +22,15 @@ pub(crate) fn doc() -> Document {
     }
 }
 
+#[test]
+fn play_saved_popup_placement_does_not_raise_another_frame() {
+    let mut live = doc();
+    let original = live.element("f").unwrap().styles.clone();
+    play::place(&mut live, "p", "b", &[("left", "12px".into())]);
+    assert_eq!(live.element("b").unwrap().styles["left"], "12px");
+    assert_eq!(live.element("f").unwrap().styles, original);
+}
+
 fn no_images() -> &'static Images {
     static I: std::sync::OnceLock<Images> = std::sync::OnceLock::new();
     I.get_or_init(Images::default)

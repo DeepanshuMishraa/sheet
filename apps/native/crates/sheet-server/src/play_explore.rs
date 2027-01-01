@@ -141,11 +141,6 @@ fn surface(session: &PlaySession, doc: &Document, images: &Images) -> PlaySurfac
         if style.direction == sheet_css::style::Direction::Rtl { surface.rtl.insert(id.clone()); }
     }
     let page = sheet_render::page_of(&doc, &session.current_frame);
-    for frame in doc.top_level_frames() {
-        if sheet_render::page_of(&doc, &frame) == page && !surface.drawn.contains(&frame) {
-            surface.hidden_frames.insert(frame);
-        }
-    }
     if !doc.stylesheets.is_empty() {
         let roots = doc.visible_root_ids(&page);
         let sizes = sheet_render::container_sizes(&styled, &layout);
