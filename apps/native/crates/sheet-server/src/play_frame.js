@@ -86,7 +86,11 @@ window.addEventListener("message", event => {
   if (event.data?.type === "sheet-play-resize") {
     const frame = document.querySelector("[" + frameAttribute + "]:not([hidden])");
     const w = Number(event.data.width), h = Number(event.data.height);
-    if (frame instanceof HTMLElement && w >= 1 && w <= 8192 && h >= 1 && h <= 8192) {
+    const expected = typeof event.data.frame === "string" ? event.data.frame : "";
+    if (frame instanceof HTMLElement
+        && frame.hasAttribute("data-sheet-play-resize")
+        && (!expected || frame.getAttribute(idAttribute) === expected)
+        && w >= 1 && w <= 8192 && h >= 1 && h <= 8192) {
       frame.style.setProperty("width", w + "px", "important");
       frame.style.setProperty("height", h + "px", "important");
     }
@@ -128,7 +132,10 @@ window.addEventListener("message", event => {
   if (event.data?.type === "sheet-play-key-forward") {
     const init = event.data.event;
     if (init && typeof init.key === "string") {
-      document.dispatchEvent(new KeyboardEvent("keydown", {
+      const frame = document.querySelector("[" + frameAttribute + "]:not([hidden])");
+      const active = document.activeElement;
+      const target = active instanceof HTMLElement && frame && frame.contains(active) ? active : document;
+      target.dispatchEvent(new KeyboardEvent("keydown", {
         key: init.key,
         metaKey: !!init.metaKey,
         ctrlKey: !!init.ctrlKey,

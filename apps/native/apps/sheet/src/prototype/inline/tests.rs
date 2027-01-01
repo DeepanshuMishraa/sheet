@@ -875,11 +875,13 @@ fn multiplatform_triggers_fire_in_native_play() {
     app.create();
     let mut frame = String::new();
     let mut button = String::new();
+    let mut field = String::new();
     app.with_editor(|ed, db| {
         ed.add_frame(db, 400., 300., "App");
         frame = ed.selected.clone().expect("frame");
-        assert!(ed.paste_html(db, "<button style='position:absolute;left:120px;top:100px;width:160px;height:60px'>Action</button>"));
+        assert!(ed.paste_html(db, "<button style='position:absolute;left:120px;top:100px;width:160px;height:60px'>Action</button><input style='position:absolute;left:120px;top:180px;width:160px;height:36px'>"));
         button = ed.index.children(&frame)[0].clone();
+        field = ed.index.children(&frame)[1].clone();
         let set_attr = |name: &str, value: &str| Action::SetAttribute {
             target: frame.clone(),
             name: name.into(),
@@ -898,6 +900,11 @@ fn multiplatform_triggers_fire_in_native_play() {
                         id: "ctrl-k".into(),
                         trigger: Trigger::KeyDown { key: "k".into(), modifiers: vec![KeyModifier::Ctrl] },
                         action: set_attr("data-palette", "open"),
+                    },
+                    Interaction {
+                        id: "bare-slash".into(),
+                        trigger: Trigger::KeyDown { key: "/".into(), modifiers: vec![] },
+                        action: set_attr("data-search", "open"),
                     },
                     Interaction {
                         id: "edge-swipe".into(),
@@ -961,6 +968,19 @@ fn multiplatform_triggers_fire_in_native_play() {
     rt.key(KeyEvent { key: Key::Text("k".into()), mods: Mods { ctrl: true, ..Default::default() } });
     rt.frame(0.016);
     assert_eq!(frame_attr(&rt, "data-palette").as_deref(), Some("open"));
+
+    // Typing a bare frame-bound character into a focused input still inserts the character.
+    let (ix, iy) = point(&rt, &field);
+    rt.pointer_down(ix, iy);
+    rt.pointer_up(ix, iy);
+    rt.frame(0.016);
+    rt.key(KeyEvent { key: Key::Text("/".into()), mods: Mods::default() });
+    rt.frame(0.016);
+    assert_eq!(
+        session(&rt).render.as_ref().unwrap().0.element(&field).unwrap().attributes.get("value").map(String::as_str),
+        Some("/"),
+        "typing a bare bound key in a focused input must still insert the character"
+    );
 
     // 2. Context menu on right-click.
     let (bx, by) = point(&rt, &button);
@@ -1155,7 +1175,7 @@ fn terminal_play_is_keyboard_only_and_displays_pressed_key_hud() {
     use sheet_model::{
         Operation, Transaction,
         frames::TERMINAL_80X24,
-        interactions::{Action, Interaction, KeyModifier, Trigger},
+        interactions::{Action, CrownDirection, Interaction, KeyModifier, Trigger},
     };
     let mut app = App::init_at(":memory:".into(), true);
     app.create();
@@ -1169,15 +1189,26 @@ fn terminal_play_is_keyboard_only_and_displays_pressed_key_hud() {
         ed.transact(db, Transaction::new("Wire TUI keys", vec![
             Operation::InteractionSet {
                 id: frame.clone(),
-                interactions: vec![Interaction {
-                    id: "ctrl-k".into(),
-                    trigger: Trigger::KeyDown { key: "k".into(), modifiers: vec![KeyModifier::Ctrl] },
-                    action: Action::SetAttribute {
-                        target: frame.clone(),
-                        name: "data-palette".into(),
-                        value: Some("open".into()),
+                interactions: vec![
+                    Interaction {
+                        id: "ctrl-k".into(),
+                        trigger: Trigger::KeyDown { key: "k".into(), modifiers: vec![KeyModifier::Ctrl] },
+                        action: Action::SetAttribute {
+                            target: frame.clone(),
+                            name: "data-palette".into(),
+                            value: Some("open".into()),
+                        },
                     },
-                }],
+                    Interaction {
+                        id: "crown-down".into(),
+                        trigger: Trigger::Crown { direction: CrownDirection::Down },
+                        action: Action::SetAttribute {
+                            target: frame.clone(),
+                            name: "data-crown".into(),
+                            value: Some("turned".into()),
+                        },
+                    },
+                ],
             },
             Operation::InteractionSet {
                 id: button.clone(),
@@ -1223,10 +1254,10 @@ fn terminal_play_is_keyboard_only_and_displays_pressed_key_hud() {
     assert_eq!(session(&rt).key_hud[0].0, "Ctrl+K");
     assert!(rt.find("prototype/key-hud/0").is_some());
 
-    // Wheel events are ignored in keyboard-only Terminal Play.
+    // Wheel events are ignored in keyboard-only Terminal Play (must not fire crown or scroll).
     rt.wheel_event(WheelEvent::new(0., -40.).at(bx, by));
     rt.frame(0.016);
-    assert!(editor(&rt).presenting());
+    assert_eq!(live_root(&rt).attributes.get("data-crown"), None);
 }
 
 #[test]

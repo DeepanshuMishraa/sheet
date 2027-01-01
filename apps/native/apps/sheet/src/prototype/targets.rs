@@ -112,9 +112,7 @@ impl Editor {
         if !style.visible || style.opacity <= 0.001 { return false; }
         let [_, _, w, h] = b.rect;
         if !(w > 0. && h > 0.) { return false; }
-        if self.doc.nodes.get(frame).and_then(sheet_model::frames::ResizeConstraints::of).is_some()
-            && self.doc.nodes.get(frame).and_then(sheet_model::frames::DeviceFrame::of).is_none()
-        {
+        if self.is_resizable_window(frame) {
             return false;
         }
         if let Some(device) = super::screen_preset(&self.doc, frame, w, h) {
@@ -347,13 +345,19 @@ impl Editor {
         }
     }
 
+    pub(super) fn is_resizable_window(&self, id: &str) -> bool {
+        self.doc.nodes.get(id).is_some_and(|node| {
+            sheet_model::frames::ResizeConstraints::of(node).is_some()
+                && sheet_model::frames::DeviceFrame::of(node).is_none()
+                && sheet_model::frames::TerminalGrid::of(node).is_none()
+        })
+    }
+
     pub(super) fn screen_device(&self, id: &str) -> Option<Device> {
         if self.doc.nodes.get(id).and_then(sheet_model::frames::TerminalGrid::of).is_some() {
             return Some(Device::Terminal);
         }
-        if self.doc.nodes.get(id).and_then(sheet_model::frames::ResizeConstraints::of).is_some()
-            && self.doc.nodes.get(id).and_then(sheet_model::frames::DeviceFrame::of).is_none()
-        {
+        if self.is_resizable_window(id) {
             return Some(Device::Desktop);
         }
         let [_, _, w, h] = self.layout.boxes[*self.layout.by_node.get(id)?].rect;

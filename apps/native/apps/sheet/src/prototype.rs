@@ -391,9 +391,12 @@ impl Prototype {
     }
 
     pub(crate) fn resize_constraints(&self, doc: &Document) -> Option<ResizeConstraints> {
-        (!self.inline)
-            .then(|| doc.nodes.get(&self.current).and_then(ResizeConstraints::of))
-            .flatten()
+        if self.inline { return None; }
+        let node = doc.nodes.get(&self.current)?;
+        if DeviceFrame::of(node).is_some() || TerminalGrid::of(node).is_some() {
+            return None;
+        }
+        ResizeConstraints::of(node)
     }
 
     pub(crate) fn terminal_grid(&self, doc: &Document) -> Option<TerminalGrid> {
@@ -780,32 +783,20 @@ impl Prototype {
             .collect()
     }
 
-    fn swipe_actions(
+    fn matching_swipes(
         &self,
         doc: &Document,
-        start: [f32; 2],
-        end: [f32; 2],
         hit: Option<&str>,
+        start: [f32; 2],
+        direction: SwipeDirection,
     ) -> Vec<Action> {
         let Some(origin) = hit else { return Vec::new() };
-        let [dx, dy] = [end[0] - start[0], end[1] - start[1]];
-        if dx.hypot(dy) < 36.0 {
-            return Vec::new();
-        }
-        let direction = if dx.abs() >= dy.abs() {
-            if dx > 0.0 { SwipeDirection::Right } else { SwipeDirection::Left }
-        } else if dy > 0.0 {
-            SwipeDirection::Down
-        } else {
-            SwipeDirection::Up
-        };
         let layout = self.render.as_ref().map(|(_, _, layout)| layout);
         parent_chain(doc, Some(origin), &self.current)
             .into_iter()
             .filter(|id| self.can_activate(doc, id))
             .flat_map(|id| {
-                let rect = layout
-                    .and_then(|l| l.by_node.get(&id).map(|&i| l.boxes[i].rect));
+                let rect = layout.and_then(|l| l.by_node.get(&id).map(|&i| l.boxes[i].rect));
                 doc.interactions(&id).into_iter().filter_map(move |item| match item.trigger {
                     Trigger::Swipe { direction: d, edge } if d == direction => {
                         let edge_ok = edge.is_none_or(|e| rect.is_some_and(|r| e.contains(r, start)));
@@ -817,6 +808,20 @@ impl Prototype {
             .collect()
     }
 
+    fn swipe_actions(
+        &self,
+        doc: &Document,
+        start: [f32; 2],
+        end: [f32; 2],
+        hit: Option<&str>,
+    ) -> Vec<Action> {
+        let [dx, dy] = [end[0] - start[0], end[1] - start[1]];
+        if dx.hypot(dy) < 36.0 {
+            return Vec::new();
+        }
+        self.matching_swipes(doc, hit, start, SwipeDirection::from_delta(dx, dy))
+    }
+
     pub(super) fn has_swipe_trigger(
         &self,
         doc: &Document,
@@ -824,20 +829,7 @@ impl Prototype {
         start: [f32; 2],
         direction: SwipeDirection,
     ) -> bool {
-        let Some(origin) = hit else { return false };
-        let layout = self.render.as_ref().map(|(_, _, layout)| layout);
-        parent_chain(doc, Some(origin), &self.current)
-            .into_iter()
-            .filter(|id| self.can_activate(doc, id))
-            .any(|id| {
-                let rect = layout.and_then(|l| l.by_node.get(&id).map(|&i| l.boxes[i].rect));
-                doc.interactions(&id).into_iter().any(|item| match item.trigger {
-                    Trigger::Swipe { direction: d, edge } if d == direction => {
-                        edge.is_none_or(|e| rect.is_some_and(|r| e.contains(r, start)))
-                    }
-                    _ => false,
-                })
-            })
+        !self.matching_swipes(doc, hit, start, direction).is_empty()
     }
 
     fn has_crown_trigger(&self, doc: &Document, hit: Option<&str>) -> bool {
@@ -1847,26 +1839,24 @@ impl Editor {
                 if !chord && play.range_key(&id, &event.key) {
                     crate::widgets::tick(tx);
                 } else if let Some(value) = play.field(&self.doc, &id) {
-                    if actions.is_empty() {
-                        let multiline = self.doc.element(&id).is_some_and(|e| e.tag == "textarea");
-                        let edit = play.fields.entry(id.clone()).or_insert_with(|| {
-                            let mut edit = rune::TextEdit::new(&value);
-                            edit.set_single_line(!multiline);
-                            edit.set_return_inserts_newline(multiline);
-                            edit
-                        });
-                        if edit.text != value {
-                            edit.replace_text(&value);
-                        }
-                        if edit.text.len() < 64 * 1024 || !matches!(event.key, Key::Text(_)) {
-                            edit.key(event, None);
-                        }
-                        let text = edit.text.clone();
-                        let found = play.render.as_ref().filter(|_| text != value)
-                            .map(|(doc, ..)| Controls::new(doc, &play.current).search(&id, &text)).unwrap_or_default();
-                        play.change(found);
-                        play.set(id, "value", Some(text));
+                    let multiline = self.doc.element(&id).is_some_and(|e| e.tag == "textarea");
+                    let edit = play.fields.entry(id.clone()).or_insert_with(|| {
+                        let mut edit = rune::TextEdit::new(&value);
+                        edit.set_single_line(!multiline);
+                        edit.set_return_inserts_newline(multiline);
+                        edit
+                    });
+                    if edit.text != value {
+                        edit.replace_text(&value);
                     }
+                    if edit.text.len() < 64 * 1024 || !matches!(event.key, Key::Text(_)) {
+                        edit.key(event, None);
+                    }
+                    let text = edit.text.clone();
+                    let found = play.render.as_ref().filter(|_| text != value)
+                        .map(|(doc, ..)| Controls::new(doc, &play.current).search(&id, &text)).unwrap_or_default();
+                    play.change(found);
+                    play.set(id, "value", Some(text));
                 } else if !chord && matches!(named.as_deref(), Some("Enter" | " ")) {
                     let click = play.actions(&self.doc, Some(&id), &Trigger::Click, true);
                     if click.is_empty() {

@@ -115,6 +115,11 @@ function mountSheetPrototype(
     return false;
   }
 
+  function canActivate(node = items[0]) {
+    return node.isConnected
+      && !node.closest('[disabled],[inert],[hidden],[aria-disabled="true"],[data-disabled="true"]');
+  }
+
   function fire(source = items[0], kind = "", event = new Event("")) {
     if (kind === "click" && suppressNextClick) {
       event.preventDefault();
@@ -358,7 +363,11 @@ function mountSheetPrototype(
       if (frame && frames.includes(frame)) select(frame);
     }
   }, options);
-  document.addEventListener("pointerdown", () => { suppressNextClick = false; }, { capture: true, signal: abort.signal });
+  document.addEventListener("pointerdown", event => {
+    suppressNextClick = false;
+    if (event instanceof PointerEvent) consumedPointers.delete(event.pointerId);
+  }, { capture: true, signal: abort.signal });
+  document.addEventListener("keydown", () => { suppressNextClick = false; }, { capture: true, signal: abort.signal });
   document.addEventListener("click", event => {
     if (!suppressNextClick) return;
     suppressNextClick = false;
@@ -402,7 +411,13 @@ function mountSheetPrototype(
         if (!(event instanceof PointerEvent) || event.button !== 0) return;
         const startX = event.clientX, startY = event.clientY, pointerId = event.pointerId;
         const pressAbort = new AbortController();
+        const timers = [0];
+        timers.length = 0;
+        const clearTimers = () => {
+          while (timers.length) window.clearTimeout(timers.pop());
+        };
         const cancel = () => {
+          clearTimers();
           pressAbort.abort();
           abort.signal.removeEventListener("abort", cancel);
         };
@@ -410,28 +425,33 @@ function mountSheetPrototype(
         for (const entry of entries) {
           const delay = typeof entry.trigger.ms === "number" ? entry.trigger.ms : 500;
           const timer = window.setTimeout(() => {
-            if (pressAbort.signal.aborted || node.closest("[hidden]")) return;
-            if (node.hasAttribute("disabled") || node.hasAttribute("inert")
-                || get(node, "aria-disabled") === "true" || get(node, "data-disabled") === "true") return;
+            if (pressAbort.signal.aborted || !canActivate(node)) return;
+            if (current && node !== current && !current.contains(node)) return;
             consumedPointers.add(pointerId);
             suppressNextClick = true;
             run(entry.action, node, event);
           }, delay);
-          pressAbort.signal.addEventListener("abort", () => window.clearTimeout(timer), { once: true });
+          timers.push(timer);
         }
         const track = { signal: pressAbort.signal };
         window.addEventListener("pointermove", move => {
-          if (move.pointerId === pointerId && Math.hypot(move.clientX - startX, move.clientY - startY) > 6) cancel();
+          if (move.pointerId === pointerId && Math.hypot(move.clientX - startX, move.clientY - startY) > 6) {
+            clearTimers();
+          }
         }, track);
         window.addEventListener("pointerup", up => {
           if (up.pointerId !== pointerId) return;
           cancel();
-          window.setTimeout(() => consumedPointers.delete(pointerId), 0);
+          window.setTimeout(() => {
+            consumedPointers.delete(pointerId);
+            suppressNextClick = false;
+          }, 0);
         }, track);
         window.addEventListener("pointercancel", up => {
           if (up.pointerId !== pointerId) return;
           cancel();
           consumedPointers.delete(pointerId);
+          suppressNextClick = false;
         }, track);
       }, options);
     }
@@ -471,7 +491,10 @@ function mountSheetPrototype(
           if (matched) {
             consumedPointers.add(pointerId);
             suppressNextClick = true;
-            window.setTimeout(() => consumedPointers.delete(pointerId), 0);
+            window.setTimeout(() => {
+              consumedPointers.delete(pointerId);
+              suppressNextClick = false;
+            }, 0);
           }
         }, track);
         window.addEventListener("pointercancel", up => { if (up.pointerId === pointerId) stop(); }, track);

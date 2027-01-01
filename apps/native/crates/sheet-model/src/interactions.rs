@@ -277,6 +277,18 @@ impl Trigger {
     }
 }
 
+impl SwipeDirection {
+    pub fn from_delta(dx: f32, dy: f32) -> Self {
+        if dx.abs() >= dy.abs() {
+            if dx > 0.0 { Self::Right } else { Self::Left }
+        } else if dy > 0.0 {
+            Self::Down
+        } else {
+            Self::Up
+        }
+    }
+}
+
 impl SwipeEdge {
     /// Whether a press at `(x, y)` lies inside the edge band of `rect = [left, top, width, height]`.
     pub fn contains(self, [left, top, width, height]: [f32; 4], [x, y]: [f32; 2]) -> bool {

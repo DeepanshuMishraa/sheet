@@ -138,7 +138,7 @@ function applyLiveResize(width, height, persist = true) {
   if (persist && frame) liveSizes.set(frame, [w, h]);
   viewport([w, h]);
   sizeReadout.textContent = Math.round(w) + " × " + Math.round(h);
-  send({ type: "sheet-play-resize", width: w, height: h });
+  send({ type: "sheet-play-resize", frame, width: w, height: h });
 }
 function updateResizeUi(next) {
   resizeConstraints = (device.value === "frame" || device.value === "desktop") ? next : null;

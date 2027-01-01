@@ -332,13 +332,26 @@ fn configure_frames(doc: &mut Document, device: PreviewDevice, still_root: &str)
                 root.attributes.insert(RESIZE_ATTR.into(), constraints.wire_value());
                 root.styles.entry("container-type".into()).or_insert_with(|| "inline-size".into());
                 if device == PreviewDevice::Frame {
-                    root.styles.insert("width".into(), format!("{w}px !important"));
-                    root.styles.insert("height".into(), format!("{h}px !important"));
+                    for (key, value) in [
+                        ("width", format!("{w}px")),
+                        ("height", format!("{h}px")),
+                        ("min-width", "0".into()),
+                        ("min-height", "0".into()),
+                        ("max-width", "none".into()),
+                        ("max-height", "none".into()),
+                        ("box-sizing", "border-box".into()),
+                    ] {
+                        root.styles.insert(key.into(), format!("{value} !important"));
+                    }
                 }
             }
             if let Some(watch) = watch.filter(|_| device == PreviewDevice::Watch || device == PreviewDevice::Frame) {
                 let radius = (watch.corner_radius as f64 * watch.scale(w.into(), h.into()).max(0.1)).round();
                 root.attributes.insert(WATCH_ATTR.into(), radius.to_string());
+                if device == PreviewDevice::Frame {
+                    root.styles.insert("overflow-x".into(), "hidden !important".into());
+                    root.styles.insert("overflow-y".into(), "scroll !important".into());
+                }
             }
             if let Some(grid) = terminal.filter(|_| device == PreviewDevice::Terminal || device == PreviewDevice::Frame) {
                 root.attributes.insert(TERMINAL_ATTR.into(), grid.encode());
@@ -412,8 +425,17 @@ fn capture_preview(
         device.apply_viewport(element, size);
         if has_resize && matches!(device, PreviewDevice::Frame | PreviewDevice::Desktop) {
             element.styles.entry("container-type".into()).or_insert_with(|| "inline-size".into());
-            element.styles.insert("width".into(), format!("{}px !important", size.0));
-            element.styles.insert("height".into(), format!("{}px !important", size.1));
+            for (key, value) in [
+                ("width", format!("{}px", size.0)),
+                ("height", format!("{}px", size.1)),
+                ("min-width", "0".into()),
+                ("min-height", "0".into()),
+                ("max-width", "none".into()),
+                ("max-height", "none".into()),
+                ("box-sizing", "border-box".into()),
+            ] {
+                element.styles.insert(key.into(), format!("{value} !important"));
+            }
         }
         element.attributes.remove("hidden");
     }
@@ -747,7 +769,9 @@ mod tests {
             if device.is_none() && authored_h == f64::from(height) {
                 let mut plain = scope(&doc, &doc.index(), &id).expect("plain watch preview");
                 configure_frames(&mut plain, PreviewDevice::Frame, "/still/");
-                assert_eq!(plain.element(&id).unwrap().attributes.get(WATCH_ATTR).map(String::as_str), Some(expected_radius));
+                let plain_screen = plain.element(&id).unwrap();
+                assert_eq!(plain_screen.attributes.get(WATCH_ATTR).map(String::as_str), Some(expected_radius));
+                assert_eq!(plain_screen.styles.get("overflow-y").map(String::as_str), Some("scroll !important"));
             }
         }
 

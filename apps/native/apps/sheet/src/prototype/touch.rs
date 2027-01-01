@@ -235,13 +235,7 @@ impl Editor {
             }
             Touch::Scroll { hit, last, time, velocity, scrolling } => {
                 if !drag.cancelled() && (*scrolling || drag.dx.hypot(drag.dy) > 6.) {
-                    let swipe_dir = if drag.dx.abs() >= drag.dy.abs() {
-                        if drag.dx > 0. { SwipeDirection::Right } else { SwipeDirection::Left }
-                    } else if drag.dy > 0. {
-                        SwipeDirection::Down
-                    } else {
-                        SwipeDirection::Up
-                    };
+                    let swipe_dir = SwipeDirection::from_delta(drag.dx, drag.dy);
                     let swiping = !*scrolling
                         && play.press_origin.as_ref().is_some_and(|(start, origin)| {
                             play.has_swipe_trigger(&self.doc, origin.as_deref().or(Some(hit.as_str())), *start, swipe_dir)
