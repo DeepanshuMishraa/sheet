@@ -5,7 +5,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use sheet_db::Db;
+use sheet_css::{StyledTree, Env, cascade::{DynamicState, LiveInput}};
+use sheet_layout::Layout;
+use sheet_model::play::{self, PlaySurface};
+use crate::screenshots::add_diagnostics;
 use sheet_model::frames::{FrameSpec, frame_node};
 use sheet_model::interactions::PreviewDevice;
 use sheet_model::play::{
@@ -14,11 +17,11 @@ use sheet_model::play::{
     TraceOptions,
 };
 use sheet_model::{Document, ElementNode, Namespace, Node, Operation, Props, TextNode, Transaction};
-use sheet_render::capture::{PreviewOptions, preview};
+use sheet_render::capture::{Preview, PreviewOptions, preview, preview_layout};
 use sheet_render::{CaptureOptions, ImageFormat, Images};
 
 use crate::canvas_tools::discovery;
-use crate::frame_overflow::{EDGE_TOLERANCE_PX, crossings};
+use crate::frame_overflow::{EDGE_TOLERANCE_PX, layout_crossings, measure};
 use crate::tools::{CONTENT_KEY, Call, ToolError, design_images, load, opt_str, str_arg};
 
 const MAX_OVERFLOW_ENTRIES: usize = 20;
@@ -95,45 +98,114 @@ fn parse_inputs(args: &Value) -> Result<BTreeSet<InputKind>, ToolError> {
     Ok(set)
 }
 
-fn measure_frame_overflow(doc: &Document, frame_id: &str, images: &Images) -> Vec<OverflowEntry> {
-    let Ok(hits) = crossings(doc, frame_id, images) else {
-        return Vec::new();
-    };
+struct LiveFrame {
+    doc: Document,
+    viewport: (f32, f32),
+    styled: StyledTree,
+    layout: Layout,
+}
+
+fn dynamic(session: &PlaySession) -> DynamicState<'_> {
+    DynamicState {
+        hovered: session.hovered.as_deref(),
+        focus: session.focused.as_deref(),
+        focus_visible: session.focus_visible,
+        active: None,
+    }
+}
+
+fn live_frame(mut doc: Document, session: &PlaySession, images: &Images) -> LiveFrame {
+    let frame = &session.current_frame;
+    let page = sheet_render::page_of(&doc, frame);
+    let viewport = session.viewport_override.unwrap_or_else(|| PreviewDevice::Frame.viewport(doc.element(frame)));
+    let layout_in = |doc: &Document| sheet_render::lay_out_live_in(doc, &page, viewport, images, dynamic(session));
+    let (mut styled, mut layout) = layout_in(&doc);
+    let mut placed = false;
+    for (target, trigger) in &session.overlay.placements {
+        if doc.frame_of(target).as_ref() == Some(frame)
+            && let Some(styles) = sheet_render::play::beside(&doc, &layout, frame, trigger, target)
+        {
+            sheet_render::play::place(&mut doc, frame, target, &styles);
+            placed = true;
+        }
+    }
+    if placed { (styled, layout) = layout_in(&doc); }
+    LiveFrame { doc, viewport, styled, layout }
+}
+
+fn surface(session: &PlaySession, doc: &Document, images: &Images) -> PlaySurface {
+    let LiveFrame { doc, viewport, styled, layout } = live_frame(doc.clone(), session, images);
+    let mut surface = PlaySurface::default();
+    for (id, &i) in layout.by_node.iter() {
+        let style = &styled.nodes[layout.boxes[i].styled].style;
+        if style.visible { surface.drawn.insert(id.clone()); }
+        if style.direction == sheet_css::style::Direction::Rtl { surface.rtl.insert(id.clone()); }
+    }
+    let page = sheet_render::page_of(&doc, &session.current_frame);
+    for frame in doc.top_level_frames() {
+        if sheet_render::page_of(&doc, &frame) == page && !surface.drawn.contains(&frame) {
+            surface.hidden_frames.insert(frame);
+        }
+    }
+    if !doc.stylesheets.is_empty() {
+        let roots = doc.visible_root_ids(&page);
+        let sizes = sheet_render::container_sizes(&styled, &layout);
+        let live = StyledTree::live_styles(&doc, &roots, Env { viewport }, &sizes, dynamic(session), &Default::default());
+        for (id, inputs) in live.inputs {
+            if inputs.contains_key(&LiveInput::Hover) { surface.hover.insert(id.clone()); }
+            if inputs.keys().any(|input| matches!(input, LiveInput::Focus | LiveInput::FocusVisible | LiveInput::FocusWithin)) {
+                surface.focus.insert(id);
+            }
+        }
+    }
+    surface
+}
+
+fn overflow(base: &Document, session: &PlaySession, images: &Images) -> Result<(Vec<OverflowEntry>, bool), ToolError> {
+    let (live, mut incomplete) = measure(|| live_frame(session.materialize(base), session, images));
+    let hits = layout_crossings(&live.doc, &session.current_frame, &live.layout).map_err(|_| {
+        ToolError(format!("Frame {} has no layout box in Play. Check its visibility and viewport.", session.current_frame))
+    })?;
+    let doc = &live.doc;
     let mut out = Vec::new();
     for (node_id, edges) in hits {
         let name = doc.layer_name(&node_id);
         for (i, pixels) in edges.into_iter().enumerate() {
             if pixels > EDGE_TOLERANCE_PX {
+                if out.len() == MAX_OVERFLOW_ENTRIES {
+                    incomplete = true;
+                    return Ok((out, incomplete));
+                }
                 out.push(OverflowEntry {
                     node_id: node_id.clone(),
                     name: name.clone(),
                     edge: ["left", "top", "right", "bottom"][i].to_owned(),
                     pixels: (pixels * 100.0).round() / 100.0,
                 });
-                if out.len() >= MAX_OVERFLOW_ENTRIES {
-                    return out;
-                }
             }
         }
     }
-    out
+    Ok((out, incomplete))
 }
 
-struct TileSpec {
+struct TileSpec<'a> {
     badge: String,
     title: String,
     subtitle: String,
-    frame_id: String,
-    doc: Document,
+    session: &'a PlaySession,
 }
 
-struct ContactSheetOutput {
-    bytes: Vec<u8>,
-    width: u32,
-    height: u32,
-    tiles_rendered: usize,
-    tiles_omitted: usize,
-    tiles: Vec<Value>,
+fn capture_session(base: &Document, session: &PlaySession, images: &Images, pixels: u32) -> Result<Preview, ToolError> {
+    let LiveFrame { doc, viewport, styled, layout } = live_frame(session.materialize(base), session, images);
+    let opts = CaptureOptions {
+        root: Some(&session.current_frame), width: viewport.0, pixel_ratio: 1.0, format: ImageFormat::Png, images,
+    };
+    let request = PreviewOptions::new(1.0, Some(pixels), None)?.with_devices();
+    Ok(preview_layout(Arc::new(doc), &opts, request, viewport, styled, layout)?)
+}
+
+fn png(bytes: &[u8]) -> Value {
+    json!({ "type": "image", "data": crate::base64_encode(bytes), "mimeType": "image/png" })
 }
 
 fn clip_label(s: &str, max_chars: usize) -> String {
@@ -184,20 +256,16 @@ fn make_text(id: impl Into<String>, parent: String, order: f64, text: impl Into<
     })
 }
 
-fn render_contact_sheet(
-    db: &Db,
-    base_doc: &Arc<Document>,
-    all_tiles: Vec<TileSpec>,
-) -> Result<ContactSheetOutput, ToolError> {
-    if all_tiles.is_empty() {
-        return Err(ToolError("No states available to render in contactSheet.".into()));
-    }
+fn render_contact_sheet<'a>(
+    base_doc: &Document,
+    images: &Images,
+    all_tiles: impl ExactSizeIterator<Item = TileSpec<'a>>,
+    out: &mut Value,
+) -> Result<Value, ToolError> {
     let total = all_tiles.len();
-    let tiles_omitted = total.saturating_sub(MAX_CONTACT_SHEET_TILES);
-    let tiles: Vec<TileSpec> = all_tiles.into_iter().take(MAX_CONTACT_SHEET_TILES).collect();
+    let tiles: Vec<_> = all_tiles.take(MAX_CONTACT_SHEET_TILES).collect();
     let tiles_rendered = tiles.len();
-
-    let source_images = Images::embedded(design_images(db, base_doc).asset_source());
+    let tiles_omitted = total - tiles_rendered;
     let tile_pixel_budget = (1_400_000 / tiles_rendered.max(1) as u32).clamp(40_000, 320_000);
 
     let mut tile_assets: HashMap<String, Vec<u8>> = HashMap::new();
@@ -205,41 +273,25 @@ fn render_contact_sheet(
     let mut tile_meta: Vec<Value> = Vec::with_capacity(tiles_rendered);
 
     for (i, tile) in tiles.iter().enumerate() {
-        let opts = CaptureOptions {
-            root: Some(&tile.frame_id),
-            width: 1440.0,
-            pixel_ratio: 1.0,
-            format: ImageFormat::Png,
-            images: &source_images,
-        };
-        let preview_opts = PreviewOptions::new(1.0, Some(tile_pixel_budget), None)
-            .map_err(|e| ToolError(e.to_string()))?
-            .with_devices();
-        let captured = preview(Arc::new(tile.doc.clone()), &opts, preview_opts);
-        match captured {
+        let mut metadata = json!({
+            "badge": tile.badge, "frameId": tile.session.current_frame,
+            "title": tile.title, "subtitle": tile.subtitle,
+        });
+        match capture_session(base_doc, tile.session, images, tile_pixel_budget) {
             Ok(shot) => {
-                let (w, h) = (shot.image.width.max(1), shot.image.height.max(1));
+                add_diagnostics(&mut metadata, &shot);
+                metadata["rendered"] = json!(true);
+                rendered_dims.push(Some((shot.image.width.max(1), shot.image.height.max(1))));
                 tile_assets.insert(format!("tile_{i}"), shot.image.bytes);
-                rendered_dims.push(Some((w, h)));
-                tile_meta.push(json!({
-                    "badge": tile.badge,
-                    "frameId": tile.frame_id,
-                    "title": tile.title,
-                    "subtitle": tile.subtitle,
-                    "rendered": true,
-                }));
             }
-            Err(_) => {
+            Err(err) => {
+                metadata["rendered"] = json!(false);
+                metadata["complete"] = json!(false);
+                metadata["error"] = json!(err.0);
                 rendered_dims.push(None);
-                tile_meta.push(json!({
-                    "badge": tile.badge,
-                    "frameId": tile.frame_id,
-                    "title": tile.title,
-                    "subtitle": tile.subtitle,
-                    "rendered": false,
-                }));
             }
         }
+        tile_meta.push(metadata);
     }
 
     // Compute contact-sheet grid geometry.
@@ -550,37 +602,16 @@ fn render_contact_sheet(
             .map_err(|e| ToolError(e.to_string()))?,
     )?;
 
-    Ok(ContactSheetOutput {
-        bytes: shot.image.bytes,
-        width: shot.image.width,
-        height: shot.image.height,
-        tiles_rendered,
-        tiles_omitted,
-        tiles: tile_meta,
-    })
-}
-
-fn capture_single_session(
-    db: &Db,
-    base_doc: &Arc<Document>,
-    session: &PlaySession,
-) -> Result<(Vec<u8>, u32, u32), ToolError> {
-    let source_images = Images::embedded(design_images(db, base_doc).asset_source());
-    let live = session.materialize(base_doc);
-    let shot = preview(
-        Arc::new(live),
-        &CaptureOptions {
-            root: Some(&session.current_frame),
-            width: 1440.0,
-            pixel_ratio: 1.0,
-            format: ImageFormat::Png,
-            images: &source_images,
-        },
-        PreviewOptions::new(1.0, Some(1_000_000), None)
-            .map_err(|e| ToolError(e.to_string()))?
-            .with_devices(),
-    )?;
-    Ok((shot.image.bytes, shot.image.width, shot.image.height))
+    let rendered = tile_meta.iter().filter(|tile| tile["rendered"] == true).count();
+    let complete = tile_meta.iter().all(|tile| tile["complete"] == true);
+    let mut meta = json!({
+        "mimeType": "image/png", "width": shot.image.width, "height": shot.image.height,
+        "tilesRendered": rendered, "tilesOmitted": tiles_omitted, "tiles": tile_meta,
+    });
+    add_diagnostics(&mut meta, &shot);
+    if !complete || tiles_omitted > 0 { meta["complete"] = json!(false); }
+    out["contactSheet"] = meta;
+    Ok(png(&shot.image.bytes))
 }
 
 impl Call<'_> {
@@ -607,9 +638,8 @@ impl Call<'_> {
 
         let (doc, revision) = load(self.db, design)?;
         let options = ExploreOptions { root_id, max_states, max_depth, inputs, device };
-        let mut explored = doc.explore_play(&options).map_err(ToolError)?;
-
-        let measure_images = Images::embedded(design_images(self.db, &doc).asset_source());
+        let images = Images::embedded(design_images(self.db, &doc).asset_source());
+        let mut explored = play::explore_in(&doc, &options, Some(&|session, live| surface(session, live, &images))).map_err(ToolError)?;
         let mut overflow_states = 0usize;
         for (state, session) in explored
             .result
@@ -617,12 +647,8 @@ impl Call<'_> {
             .iter_mut()
             .zip(&explored.state_sessions)
         {
-            let live = session.materialize(&doc);
-            let overflows = measure_frame_overflow(&live, &session.current_frame, &measure_images);
-            if !overflows.is_empty() {
-                overflow_states += 1;
-                state.overflowing_nodes = overflows;
-            }
+            (state.overflowing_nodes, state.overflow_incomplete) = overflow(&doc, session, &images)?;
+            overflow_states += usize::from(!state.overflowing_nodes.is_empty());
         }
         explored.result.summary.overflow_states = overflow_states;
 
@@ -630,7 +656,7 @@ impl Call<'_> {
         out["revision"] = json!(revision);
 
         if contact_sheet {
-            let tiles: Vec<TileSpec> = explored
+            let tiles = explored
                 .result
                 .states
                 .iter()
@@ -650,24 +676,11 @@ impl Call<'_> {
                         badge: state.id.clone(),
                         title: state.frame_name.clone(),
                         subtitle,
-                        frame_id: session.current_frame.clone(),
-                        doc: session.materialize(&doc),
+                        session,
                     }
-                })
-                .collect();
-            let sheet = render_contact_sheet(self.db, &doc, tiles)?;
-            out["contactSheet"] = json!({
-                "mimeType": "image/png",
-                "width": sheet.width,
-                "height": sheet.height,
-                "tilesRendered": sheet.tiles_rendered,
-                "tilesOmitted": sheet.tiles_omitted,
-                "tiles": sheet.tiles,
-            });
-            return Ok(json!({ CONTENT_KEY: [
-                { "type": "image", "data": crate::base64_encode(&sheet.bytes), "mimeType": "image/png" },
-                { "type": "text", "text": out.to_string() },
-            ] }));
+                });
+            let sheet = render_contact_sheet(&doc, &images, tiles, &mut out)?;
+            return Ok(json!({ CONTENT_KEY: [sheet, { "type": "text", "text": out.to_string() }] }));
         }
 
         Ok(out)
@@ -699,11 +712,9 @@ impl Call<'_> {
         }
 
         let (doc, revision) = load(self.db, design)?;
-        let mut trace = doc
-            .run_play_trace(&TraceOptions { root_id, device, steps })
-            .map_err(ToolError)?;
-
-        let measure_images = Images::embedded(design_images(self.db, &doc).asset_source());
+        let images = Images::embedded(design_images(self.db, &doc).asset_source());
+        let options = TraceOptions { root_id, device, steps };
+        let mut trace = play::run_trace_in(&doc, &options, Some(&|session, live| surface(session, live, &images))).map_err(ToolError)?;
         let mut overflow_steps = 0usize;
         for (step_res, session) in trace
             .result
@@ -711,12 +722,8 @@ impl Call<'_> {
             .iter_mut()
             .zip(&trace.step_sessions)
         {
-            let live = session.materialize(&doc);
-            let overflows = measure_frame_overflow(&live, &session.current_frame, &measure_images);
-            if !overflows.is_empty() {
-                overflow_steps += 1;
-                step_res.overflowing_nodes = overflows;
-            }
+            (step_res.overflowing_nodes, step_res.overflow_incomplete) = overflow(&doc, session, &images)?;
+            overflow_steps += usize::from(!step_res.overflowing_nodes.is_empty());
         }
         trace.result.summary.overflow_steps = overflow_steps;
 
@@ -726,89 +733,55 @@ impl Call<'_> {
             out["rootId"] = json!(root);
         }
 
+        let mut blocks = Vec::new();
         if contact_sheet {
-            let mut tiles = Vec::with_capacity(trace.step_sessions.len() + 1);
-            tiles.push(TileSpec {
-                badge: "0".into(),
-                title: doc.layer_name(&trace.initial_session.current_frame),
-                subtitle: "initial".into(),
-                frame_id: trace.initial_session.current_frame.clone(),
-                doc: trace.initial_session.materialize(&doc),
+            let tiles = (0..trace.step_sessions.len() + 1).map(|i| {
+                let (session, subtitle) = if i == 0 {
+                    (&trace.initial_session, "initial".to_owned())
+                } else {
+                    let step = &trace.result.steps[i - 1];
+                    let mut label = step.step.short_label(&doc);
+                    if step.effect == StepEffect::Noop { label.push_str(" [noop]"); }
+                    (&trace.step_sessions[i - 1], label)
+                };
+                TileSpec { badge: i.to_string(), title: doc.layer_name(&session.current_frame), subtitle, session }
             });
-            for (step_res, session) in trace.result.steps.iter().zip(&trace.step_sessions) {
-                let mut label = step_res.step.short_label(&doc);
-                if step_res.effect == StepEffect::Noop {
-                    label.push_str(" [noop]");
-                }
-                tiles.push(TileSpec {
-                    badge: format!("{}", step_res.index + 1),
-                    title: doc.layer_name(&session.current_frame),
-                    subtitle: label,
-                    frame_id: session.current_frame.clone(),
-                    doc: session.materialize(&doc),
-                });
-            }
-            let sheet = render_contact_sheet(self.db, &doc, tiles)?;
-            out["contactSheet"] = json!({
-                "mimeType": "image/png",
-                "width": sheet.width,
-                "height": sheet.height,
-                "tilesRendered": sheet.tiles_rendered,
-                "tilesOmitted": sheet.tiles_omitted,
-                "tiles": sheet.tiles,
-            });
-            return Ok(json!({ CONTENT_KEY: [
-                { "type": "image", "data": crate::base64_encode(&sheet.bytes), "mimeType": "image/png" },
-                { "type": "text", "text": out.to_string() },
-            ] }));
+            blocks.push(render_contact_sheet(&doc, &images, tiles, &mut out)?);
         }
 
-        let captured_indices: Vec<usize> = trace
-            .result
-            .steps
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.step.wants_capture())
-            .map(|(i, _)| i)
-            .take(MAX_STEP_CAPTURES)
-            .collect();
-
-        if !captured_indices.is_empty() {
-            let mut blocks = Vec::with_capacity(captured_indices.len() + 1);
-            let mut captures_meta = Vec::with_capacity(captured_indices.len());
-            for idx in captured_indices {
-                let session = &trace.step_sessions[idx];
-                let step_res = &trace.result.steps[idx];
-                match capture_single_session(self.db, &doc, session) {
-                    Ok((bytes, width, height)) => {
-                        captures_meta.push(json!({
-                            "stepIndex": idx,
-                            "frameId": session.current_frame,
-                            "label": step_res.step.short_label(&doc),
-                            "width": width,
-                            "height": height,
-                            "mimeType": "image/png",
-                        }));
-                        blocks.push(json!({
-                            "type": "image",
-                            "data": crate::base64_encode(&bytes),
-                            "mimeType": "image/png",
-                        }));
-                    }
-                    Err(err) => {
-                        captures_meta.push(json!({
-                            "stepIndex": idx,
-                            "frameId": session.current_frame,
-                            "error": err.0,
-                        }));
-                    }
+        let mut captures = Vec::new();
+        let mut omitted = Vec::new();
+        for step in trace.result.steps.iter().filter(|s| s.step.wants_capture()) {
+            if captures.len() == MAX_STEP_CAPTURES {
+                omitted.push(step.index);
+                continue;
+            }
+            let session = &trace.step_sessions[step.index];
+            let mut metadata = json!({
+                "stepIndex": step.index, "frameId": session.current_frame, "label": step.step.short_label(&doc),
+            });
+            match capture_session(&doc, session, &images, 1_000_000) {
+                Ok(shot) => {
+                    add_diagnostics(&mut metadata, &shot);
+                    metadata["width"] = json!(shot.image.width);
+                    metadata["height"] = json!(shot.image.height);
+                    metadata["mimeType"] = json!("image/png");
+                    metadata["contentIndex"] = json!(blocks.len());
+                    blocks.push(png(&shot.image.bytes));
+                }
+                Err(err) => {
+                    metadata["complete"] = json!(false);
+                    metadata["error"] = json!(err.0);
                 }
             }
-            out["captures"] = Value::Array(captures_meta);
-            blocks.push(json!({ "type": "text", "text": out.to_string() }));
-            return Ok(json!({ CONTENT_KEY: blocks }));
+            captures.push(metadata);
         }
-
-        Ok(out)
+        if !captures.is_empty() {
+            out["captures"] = json!(captures);
+            out["omittedCaptureSteps"] = json!(omitted);
+        }
+        if blocks.is_empty() { return Ok(out); }
+        blocks.push(json!({ "type": "text", "text": out.to_string() }));
+        Ok(json!({ CONTENT_KEY: blocks }))
     }
 }

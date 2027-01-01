@@ -145,6 +145,26 @@ The live `tools/list` exposes all 19 callable tools. For each group it lists the
 | **Screenshots & exports** | `getWebScreenshot`, `exportDesign`, `exportCode` |
 | **Sharing & links** | `shareDesign`, `stopSharing`, `listShares`, `createHandOffLink`, `getPlayUrl` |
 
+### Explore and replay Play states
+
+Call `inspect` with `{"op":"explorePlay","designId":"…","contactSheet":true}`.
+Each state has a shortest input path. Check `summary.truncated` and the selected
+`inputs` before concluding that a frame is unreachable. Replay a nonempty path
+as `steps` in `runPlayTrace` with the same revision, `rootId` and `device`.
+
+```json
+{"op":"runPlayTrace","designId":"…","steps":[
+  {"kind":"click","target":{"role":"button","name":"Next"}},
+  {"kind":"advanceTime","ms":400},
+  {"kind":"resize","width":375,"height":667,"capture":true}
+]}
+```
+
+The grid includes up to 24 states including the initial state. The trace can
+also capture up to 16 individual steps. Check `contactSheet.tilesOmitted`,
+`omittedCaptureSteps` and each capture's `complete` flag.
+[Play inputs and diagnostics](../skills/sheet-design-guide/references/prototypes.md)
+
 ### Export an Expo project
 
 Pass `format: "expo"` with a visible, top-level phone or tablet frame as `rootId` to include that frame and the mobile screens it links to on the same page. A page ID exports its mobile frames and omits desktop content. Omit `rootId` for Page 1. A page without mobile screens, a nested layer or a non-mobile frame returns an error.

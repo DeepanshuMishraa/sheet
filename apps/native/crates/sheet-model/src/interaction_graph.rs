@@ -850,7 +850,7 @@ pub(crate) fn is_focusable(el: &ElementNode, has_explicit_click: bool) -> bool {
 
 /// Whether Play can deliver the element's keyboard actions: it holds focus itself or a
 /// focusable descendant's key event bubbles up to it.
-pub(crate) fn has_focus_source(doc: &Document, index: &Index, el: &ElementNode, has_explicit_click: bool) -> bool {
+fn has_focus_source(doc: &Document, index: &Index, el: &ElementNode, has_explicit_click: bool) -> bool {
     is_focusable(el, has_explicit_click)
         || doc.descendants(index, &el.id).into_iter().any(|id| {
             doc.element(&id).is_some_and(|desc| {
@@ -863,7 +863,7 @@ pub(crate) fn has_focus_source(doc: &Document, index: &Index, el: &ElementNode, 
 }
 
 /// Whether an explicit trigger can fire on `el` given disabled state and structural focusability.
-pub(crate) fn trigger_can_fire(
+fn trigger_can_fire(
     doc: &Document,
     index: &Index,
     trigger: &Trigger,

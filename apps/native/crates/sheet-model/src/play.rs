@@ -6,13 +6,14 @@
 //! precedence.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::controls::{self, Change, Controls, Input};
+use crate::controls::{self, Change, Controls, Input, RangeInput};
 use crate::frames::{ResizeConstraints, TerminalGrid};
 use crate::interaction_graph::{
-    has_focus_source, has_static_opt_out, is_focusable, is_valid_link, text_field,
+    has_static_opt_out, is_focusable, is_valid_link, text_field,
 };
 use crate::interactions::{
     Action, CrownDirection, KeyModifier, KeyMods, PreviewDevice, SwipeDirection, SwipeEdge,
@@ -33,6 +34,7 @@ pub const MAX_TRACE_STEPS: usize = 100;
 pub struct RuntimeOverlay {
     pub attributes: BTreeMap<(NodeId, String), Option<String>>,
     pub texts: BTreeMap<NodeId, String>,
+    pub placements: BTreeMap<NodeId, NodeId>,
 }
 
 impl RuntimeOverlay {
@@ -44,6 +46,9 @@ impl RuntimeOverlay {
         name: &str,
         value: Option<String>,
     ) {
+        if name == "hidden" && value.is_some() {
+            self.placements.remove(id);
+        }
         let key = (id.to_owned(), name.to_owned());
         if base.element(id).and_then(|e| e.attributes.get(name)) == value.as_ref() {
             self.attributes.remove(&key);
@@ -115,7 +120,7 @@ impl RuntimeOverlay {
                     self.set_attribute(base, &id, &name, value);
                 }
                 Change::Text { id, text } => self.set_text(base, &id, text),
-                Change::Place { .. } => {}
+                Change::Place { trigger, target } => { self.placements.insert(target, trigger); }
             }
         }
     }
@@ -123,7 +128,7 @@ impl RuntimeOverlay {
     /// Materializes a cloned [`Document`] with these attribute and text overrides applied.
     pub fn apply_to(&self, doc: &mut Document) {
         for ((id, key), value) in &self.attributes {
-            let Some(Node::Element(node)) = doc.nodes.get_mut(id) else {
+            let Some(Node::Element(node)) = doc.nodes.content_mut(id) else {
                 continue;
             };
             if let Some(value) = value {
@@ -133,7 +138,7 @@ impl RuntimeOverlay {
             }
         }
         for (id, value) in &self.texts {
-            if let Some(Node::Text(node)) = doc.nodes.get_mut(id) {
+            if let Some(Node::Text(node)) = doc.nodes.content_mut(id) {
                 node.text.clone_from(value);
             }
         }
@@ -387,13 +392,13 @@ impl InputKind {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "click" => Some(Self::Click),
-            "key" | "keyDown" => Some(Self::Key),
+            "key" => Some(Self::Key),
             "hover" => Some(Self::Hover),
             "contextMenu" => Some(Self::ContextMenu),
             "longPress" => Some(Self::LongPress),
             "swipe" => Some(Self::Swipe),
             "crown" => Some(Self::Crown),
-            "delay" | "afterDelay" | "advanceTime" => Some(Self::Delay),
+            "delay" => Some(Self::Delay),
             _ => None,
         }
     }
@@ -449,6 +454,8 @@ pub struct TraceStepResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_target: Option<NodeId>,
     pub effect: StepEffect,
+    #[serde(skip)]
+    dismiss_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     pub frame_id: NodeId,
@@ -477,6 +484,8 @@ pub struct TraceStepResult {
     pub scrolled_to: Vec<NodeId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overflowing_nodes: Vec<OverflowEntry>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overflow_incomplete: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -535,6 +544,8 @@ pub struct DiscoveredState {
     pub hidden_nodes: Vec<NodeId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overflowing_nodes: Vec<OverflowEntry>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overflow_incomplete: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -670,7 +681,6 @@ struct PendingTimer {
     order: usize,
     node_id: NodeId,
     interaction_id: String,
-    delay_ms: u32,
     action: Action,
 }
 
@@ -681,8 +691,23 @@ pub struct StateKey {
     pub overlay: RuntimeOverlay,
     pub mode: Option<String>,
     pub viewport_px: Option<(i32, i32)>,
-    pub back_target: Option<NodeId>,
+    back_history: Vec<NodeId>,
+    pending: Vec<(u64, usize, NodeId, String)>,
+    focus: Option<(NodeId, bool)>,
+    hovered: Option<NodeId>,
 }
+
+/// Information supplied by the native layout engine, once per expansion or input.
+#[derive(Default, Debug)]
+pub struct PlaySurface {
+    pub drawn: HashSet<NodeId>,
+    pub rtl: HashSet<NodeId>,
+    pub hover: HashSet<NodeId>,
+    pub hidden_frames: HashSet<NodeId>,
+    pub focus: HashSet<NodeId>,
+}
+
+pub type MeasurePlay<'a> = dyn Fn(&PlaySession, &Document) -> PlaySurface + 'a;
 
 /// Headless Play runtime state.
 #[derive(Clone, Debug)]
@@ -693,6 +718,10 @@ pub struct PlaySession {
     pub mode: Option<String>,
     pub focused: Option<NodeId>,
     pub hovered: Option<NodeId>,
+    pub focus_visible: bool,
+    tab_order_matters: bool,
+    surface: Option<Arc<PlaySurface>>,
+    sizes: BTreeMap<NodeId, (f32, f32)>,
     pub device: Option<PreviewDevice>,
     pub viewport_override: Option<(f32, f32)>,
     pub clock_ms: u64,
@@ -709,7 +738,8 @@ fn tree_ids(doc: &Document, index: &Index, root: &str) -> Vec<NodeId> {
         .collect()
 }
 
-fn parent_chain(doc: &Document, from: Option<&str>, frame: &str) -> Vec<NodeId> {
+/// The hit and its ancestors, or an empty chain outside the active frame.
+pub fn parent_chain(doc: &Document, from: Option<&str>, frame: &str) -> Vec<NodeId> {
     let mut ids = Vec::new();
     let mut at = from;
     while let Some(id) = at {
@@ -785,18 +815,35 @@ fn collect_visible_text(doc: &Document, index: &Index, id: &str, out: &mut Vec<S
 }
 
 fn accessible_name(doc: &Document, index: &Index, el: &ElementNode) -> String {
-    for key in ["aria-label", "title", "placeholder", "alt"] {
+    let frame = doc.frame_of(&el.id).unwrap_or_else(|| el.id.clone());
+    let text = |id: &str| {
+        let mut parts = Vec::new();
+        collect_visible_text(doc, index, id, &mut parts);
+        parts.join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    if let Some(refs) = el.attributes.get("aria-labelledby") {
+        let ids = tree_ids(doc, index, &frame);
+        let label = refs.split_whitespace().filter_map(|name| {
+            ids.iter().find(|id| doc.element(id).is_some_and(|e| attr(e, "id") == name)).map(|id| text(id))
+        }).collect::<Vec<_>>().join(" ");
+        if !label.trim().is_empty() { return label.trim().to_owned(); }
+    }
+    if !attr(el, "aria-label").trim().is_empty() { return attr(el, "aria-label").trim().to_owned(); }
+    if matches!(el.tag.as_str(), "input" | "select" | "textarea" | "button") {
+        let parents = parent_chain(doc, Some(&el.id), &frame);
+        let label = tree_ids(doc, index, &frame).into_iter().filter(|id| {
+            doc.element(id).is_some_and(|e| e.tag == "label" && e.attributes.get("for")
+                .map_or_else(|| parents.contains(id), |name| !name.is_empty() && name == attr(el, "id")))
+        }).map(|id| text(&id)).collect::<Vec<_>>().join(" ");
+        if !label.is_empty() { return label; }
+    }
+    let content = text(&el.id);
+    if !content.is_empty() && el.tag != "textarea" { return content; }
+    for key in ["alt", "title", "placeholder"] {
         let v = attr(el, key).trim();
         if !v.is_empty() {
             return v.to_owned();
         }
-    }
-    let mut parts = Vec::new();
-    collect_visible_text(doc, index, &el.id, &mut parts);
-    let joined = parts.join(" ");
-    let collapsed = joined.split_whitespace().collect::<Vec<_>>().join(" ");
-    if !collapsed.is_empty() {
-        return collapsed;
     }
     attr(el, "data-name").trim().to_owned()
 }
@@ -829,12 +876,33 @@ fn can_activate_in(doc: &Document, frame_id: &str, id: &str) -> bool {
     })
 }
 
-fn can_focus_in(doc: &Document, frame_id: &str, id: &str) -> bool {
-    can_activate_in(doc, frame_id, id)
-        && doc.element(id).is_some_and(|el| {
-            let has_click = doc.interactions(id).iter().any(|item| item.trigger == Trigger::Click);
-            is_focusable(el, has_click)
-        })
+/// Authored focusability, before checking visibility and disabled ancestors.
+pub fn focusable(doc: &Document, id: &str) -> bool {
+    doc.element(id).is_some_and(|el| {
+        let has_click = doc.interactions(id).iter().any(|item| item.trigger == Trigger::Click);
+        is_focusable(el, has_click)
+    })
+}
+
+/// Resolve a label within the active frame, leaving nested interactive targets alone.
+pub fn labelled_input(live: &Document, frame: &str, hit: &str, drawn: impl Fn(&str) -> bool) -> Option<NodeId> {
+    let index = live.index();
+    for id in parent_chain(live, Some(hit), frame) {
+        let Some(el) = live.element(&id) else { continue };
+        if matches!(el.tag.as_str(), "input" | "textarea" | "button" | "select" | "a") || controls::is_control(el) {
+            return None;
+        }
+        if el.tag != "label" { continue; }
+        let name = el.attributes.get("for");
+        let root = if name.is_some() { frame } else { &id };
+        return live.descendants(&index, root).into_iter().find(|child| {
+            drawn(child) && live.element(child).is_some_and(|e| {
+                Input::of(&e.tag, &e.attributes).is_some_and(|kind| kind != Input::Range)
+                    && name.is_none_or(|name| e.attributes.get("id") == Some(name))
+            })
+        });
+    }
+    None
 }
 
 fn frame_has_back_action(doc: &Document, index: &Index, frame_id: &str) -> bool {
@@ -958,6 +1026,10 @@ impl PlaySession {
             mode: None,
             focused: None,
             hovered: None,
+            focus_visible: false,
+            tab_order_matters: false,
+            surface: None,
+            sizes: BTreeMap::new(),
             device,
             viewport_override: None,
             clock_ms: 0,
@@ -970,10 +1042,15 @@ impl PlaySession {
     fn reset_frame(&mut self, base: &Document) {
         self.focused = None;
         self.hovered = None;
+        self.focus_visible = false;
+        self.surface = None;
+        self.viewport_override = self.sizes.get(&self.current_frame).copied();
         let index = base.index();
         let mut order = 0usize;
-        self.timers = tree_ids(base, &index, &self.current_frame)
-            .into_iter()
+        let ids = tree_ids(base, &index, &self.current_frame);
+        self.tab_order_matters = ids.iter().any(|id| base.interactions(id).iter()
+            .any(|item| matches!(item.trigger, Trigger::Focus | Trigger::Blur)));
+        self.timers = ids.into_iter()
             .filter(|id| base.hidden_by(id).is_none())
             .flat_map(|id| {
                 base.interactions(&id)
@@ -991,7 +1068,6 @@ impl PlaySession {
                     order: idx,
                     node_id,
                     interaction_id,
-                    delay_ms,
                     action,
                 }
             })
@@ -1001,9 +1077,24 @@ impl PlaySession {
     /// Canonical state key used for BFS deduplication.
     pub fn state_key(&self, base: &Document) -> StateKey {
         let index = base.index();
-        let back_target = frame_has_back_action(base, &index, &self.current_frame)
-            .then(|| self.trail.last().cloned())
-            .flatten();
+        // Only the suffix of the history traversable through Back changes future inputs.
+        let mut back_history = Vec::new();
+        let mut frame = &self.current_frame;
+        for prev in self.trail.iter().rev() {
+            if !frame_has_back_action(base, &index, frame) { break; }
+            back_history.push(prev.clone());
+            frame = prev;
+        }
+        let focus = self.focused.as_ref().and_then(|id| {
+            let css = self.surface.as_ref().is_some_and(|s| s.focus.contains(id));
+            let tab_order = self.tab_order_matters || self.surface.as_ref().is_some_and(|s| !s.focus.is_empty());
+            let shortcut = base.interactions(id).iter().any(|i| matches!(i.trigger, Trigger::KeyDown { .. }));
+            (tab_order || shortcut).then(|| (id.clone(), css && self.focus_visible))
+        });
+        // Relative deadlines keep a re-entered frame identical regardless of wall clock.
+        let pending = self.timers.iter().map(|t| (
+            t.due_ms.saturating_sub(self.clock_ms), t.order, t.node_id.clone(), t.interaction_id.clone()
+        )).collect();
         let viewport_px = self
             .viewport_override
             .map(|(w, h)| (w.round() as i32, h.round() as i32));
@@ -1012,7 +1103,10 @@ impl PlaySession {
             overlay: self.overlay.clone(),
             mode: self.mode.clone(),
             viewport_px,
-            back_target,
+            back_history,
+            pending,
+            focus,
+            hovered: self.hovered.clone(),
         }
     }
 
@@ -1020,13 +1114,18 @@ impl PlaySession {
     pub fn materialize(&self, base: &Document) -> Document {
         let mut live = base.clone();
         self.overlay.apply_to(&mut live);
-        if let Some((width, height)) = self.viewport_override {
-            if let Some(Node::Element(root)) = live.nodes.get_mut(&self.current_frame) {
+        let size = self.viewport_override.or_else(|| {
+            if self.device.is_some_and(|d| d != PreviewDevice::Frame) { return None; }
+            let constraints = ResizeConstraints::for_window(base.nodes.get(&self.current_frame)?)?;
+            Some((constraints.default.width, constraints.default.height))
+        });
+        if let Some((width, height)) = size {
+            if let Some(Node::Element(root)) = live.nodes.content_mut(&self.current_frame) {
                 ResizeConstraints::apply_viewport(root, (width, height));
             }
         } else if let Some(device) = self.device
             && device != PreviewDevice::Frame
-            && let Some(Node::Element(root)) = live.nodes.get_mut(&self.current_frame)
+            && let Some(Node::Element(root)) = live.nodes.content_mut(&self.current_frame)
         {
             device.apply(root);
         }
@@ -1038,12 +1137,20 @@ impl PlaySession {
             .into_iter()
             .flatten()
             {
-                if let Some(Node::Element(node)) = live.nodes.get_mut(id) {
+                if let Some(Node::Element(node)) = live.nodes.content_mut(id) {
                     node.attributes.insert("data-theme".into(), mode.clone());
                 }
             }
         }
         live
+    }
+
+    fn drawn(&self, id: &str) -> bool {
+        self.surface.as_ref().is_none_or(|s| s.drawn.contains(id))
+    }
+
+    fn focusable(&self, doc: &Document, id: &str) -> bool {
+        self.drawn(id) && can_activate_in(doc, &self.current_frame, id) && focusable(doc, id)
     }
 
     /// Resolves a target locator inside `current_frame`.
@@ -1052,6 +1159,12 @@ impl PlaySession {
         live: &Document,
         locator: &StepTarget,
     ) -> Result<NodeId, String> {
+        // Explorer paths already name concrete nodes. Avoid a frame scan for each candidate.
+        if let Some(raw) = locator.node_id.as_ref().filter(|id| !id.starts_with('#'))
+            && live.element(raw).is_some() && live.frame_of(raw).as_ref() == Some(&self.current_frame)
+        {
+            return Ok(raw.clone());
+        }
         let index = live.index();
         let ids = tree_ids(live, &index, &self.current_frame);
 
@@ -1065,7 +1178,7 @@ impl PlaySession {
                     if let Some(el) = live.element(id)
                         && attr(el, "id") == html_id
                     {
-                        if !is_element_html_hidden(live, &self.current_frame, id) {
+                        if self.drawn(id) && !is_element_html_hidden(live, &self.current_frame, id) {
                             return Ok(id.clone());
                         }
                         if first_hidden.is_none() {
@@ -1114,7 +1227,7 @@ impl PlaySession {
                         continue;
                     }
                 }
-                let hidden = is_element_html_hidden(live, &self.current_frame, id);
+                let hidden = !self.drawn(id) || is_element_html_hidden(live, &self.current_frame, id);
                 if let Some(wn) = &want_name {
                     let an = accessible_name(live, &index, el);
                     if an == *wn {
@@ -1169,6 +1282,15 @@ impl PlaySession {
         Err("Specify a target via nodeId, target (\"#id\" or { role, name }), or role/name.".into())
     }
 
+    fn resolve_input(&self, doc: &Document, locator: &StepTarget) -> Result<NodeId, String> {
+        let id = self.resolve_target(doc, locator)?;
+        if !self.drawn(&id) { return Err(format!("Target \"{id}\" has no visible layout box.")); }
+        if !can_activate_in(doc, &self.current_frame, &id) {
+            return Err(inactive_reason(doc, &self.current_frame, &id));
+        }
+        Ok(id)
+    }
+
     /// Executes one deterministic step and returns its structural diff.
     pub fn execute_step(
         &mut self,
@@ -1176,210 +1298,69 @@ impl PlaySession {
         index: usize,
         step: &PlayStep,
     ) -> TraceStepResult {
-        let before_doc = self.materialize(base);
+        self.execute_in(base, &self.materialize(base), index, step, true)
+    }
+
+    fn execute_in(&mut self, base: &Document, before_doc: &Document, index: usize, step: &PlayStep, trace: bool) -> TraceStepResult {
         let before_frame = self.current_frame.clone();
         let before_mode = self.mode.clone();
         let before_viewport = self.viewport_override;
         let before_focused = self.focused.clone();
+        let before_hover = self.hovered.clone();
+        let before_visible = self.focus_visible;
         let before_overlay = self.overlay.clone();
 
         let mut resolved_target: Option<NodeId> = None;
         let mut reason: Option<String> = None;
         let mut effects = ActionSideEffects::default();
 
+        let terminal = is_terminal_frame(base, &self.current_frame, self.device);
         match step {
-            PlayStep::Click { locator, .. } => {
-                if is_terminal_frame(base, &self.current_frame, self.device) {
-                    reason = Some("Terminal frames run in keyboard-only Play mode.".into());
-                } else {
-                    match self.resolve_target(&before_doc, locator) {
-                        Err(err) => reason = Some(err),
-                        Ok(hit) => {
-                            resolved_target = Some(hit.clone());
-                            if !can_activate_in(&before_doc, &self.current_frame, &hit) {
-                                reason = Some(inactive_reason(&before_doc, &self.current_frame, &hit));
-                            } else {
-                                self.run_click(base, &before_doc, &hit, &mut effects);
-                            }
-                        }
-                    }
-                }
-            }
-            PlayStep::Hover { locator, .. } => {
-                if is_terminal_frame(base, &self.current_frame, self.device) {
-                    reason = Some("Terminal frames run in keyboard-only Play mode.".into());
-                } else if locator.is_empty() {
-                    self.run_hover(base, &before_doc, None, &mut effects);
-                } else {
-                    match self.resolve_target(&before_doc, locator) {
-                        Err(err) => reason = Some(err),
-                        Ok(hit) => {
-                            resolved_target = Some(hit.clone());
-                            if is_element_html_hidden(&before_doc, &self.current_frame, &hit) {
-                                reason = Some(format!("Target \"{hit}\" is hidden."));
-                            } else {
-                                self.run_hover(base, &before_doc, Some(&hit), &mut effects);
-                            }
-                        }
-                    }
-                }
-            }
             PlayStep::Key { key, modifiers, locator, .. } => {
-                if !locator.is_empty() {
-                    match self.resolve_target(&before_doc, locator) {
-                        Err(err) => {
-                            reason = Some(err);
-                        }
+                if locator.is_empty() {
+                    self.run_key(base, before_doc, key, modifiers, &mut effects);
+                } else {
+                    match self.resolve_input(before_doc, locator) {
+                        Err(err) => reason = Some(err),
                         Ok(hit) => {
                             resolved_target = Some(hit.clone());
-                            if !can_activate_in(&before_doc, &self.current_frame, &hit) {
-                                reason = Some(inactive_reason(&before_doc, &self.current_frame, &hit));
+                            if !self.focusable(before_doc, &hit) {
+                                reason = Some(format!("Target {hit} cannot take keyboard focus. Choose a focusable element."));
                             } else {
-                                self.set_focus(base, &before_doc, Some(hit.clone()), &mut effects);
+                                self.focus_visible = true;
+                                self.set_focus(base, before_doc, Some(hit.clone()), &mut effects);
                                 let refreshed = self.materialize(base);
-                                self.run_key(base, &refreshed, key, modifiers, &mut effects);
+                                if self.current_frame == before_frame && self.focusable(&refreshed, &hit) {
+                                    self.run_key(base, &refreshed, key, modifiers, &mut effects);
+                                }
                             }
                         }
                     }
-                } else {
-                    self.run_key(base, &before_doc, key, modifiers, &mut effects);
                 }
             }
-            PlayStep::ContextMenu { locator, .. } => {
-                if is_terminal_frame(base, &self.current_frame, self.device) {
+            PlayStep::Click { locator, .. } | PlayStep::Hover { locator, .. }
+            | PlayStep::ContextMenu { locator, .. } | PlayStep::LongPress { locator, .. }
+            | PlayStep::Swipe { locator, .. } | PlayStep::Crown { locator, .. } => {
+                if terminal {
                     reason = Some("Terminal frames run in keyboard-only Play mode.".into());
+                } else if locator.is_empty() && matches!(step, PlayStep::Hover { .. }) {
+                    self.run_hover(base, before_doc, None, &mut effects);
                 } else {
-                    let target_res = if locator.is_empty() {
-                        Ok(self
-                            .focused
-                            .clone()
-                            .unwrap_or_else(|| self.current_frame.clone()))
+                    let fallback;
+                    let target = if locator.is_empty() && matches!(step,
+                        PlayStep::ContextMenu { .. } | PlayStep::Swipe { .. } | PlayStep::Crown { .. })
+                    {
+                        let focus = self.focused.as_ref().filter(|_| !matches!(step, PlayStep::Swipe { .. }));
+                        fallback = StepTarget::node(focus.unwrap_or(&self.current_frame));
+                        &fallback
                     } else {
-                        self.resolve_target(&before_doc, locator)
+                        locator
                     };
-                    match target_res {
+                    match self.resolve_input(before_doc, target) {
                         Err(err) => reason = Some(err),
                         Ok(hit) => {
-                            resolved_target = Some(hit.clone());
-                            if !can_activate_in(&before_doc, &self.current_frame, &hit) {
-                                reason = Some(inactive_reason(&before_doc, &self.current_frame, &hit));
-                            } else {
-                                let actions =
-                                    self.bubble_actions(&before_doc, Some(&hit), &Trigger::ContextMenu);
-                                self.apply_actions(base, actions, &mut effects);
-                            }
-                        }
-                    }
-                }
-            }
-            PlayStep::LongPress { locator, ms, .. } => {
-                if is_terminal_frame(base, &self.current_frame, self.device) {
-                    reason = Some("Terminal frames run in keyboard-only Play mode.".into());
-                } else {
-                    match self.resolve_target(&before_doc, locator) {
-                        Err(err) => reason = Some(err),
-                        Ok(hit) => {
-                            resolved_target = Some(hit.clone());
-                            if !can_activate_in(&before_doc, &self.current_frame, &hit) {
-                                reason = Some(inactive_reason(&before_doc, &self.current_frame, &hit));
-                            } else {
-                                let mut matched: Vec<(u32, Action)> = Vec::new();
-                                for id in parent_chain(&before_doc, Some(&hit), &self.current_frame) {
-                                    if !can_activate_in(&before_doc, &self.current_frame, &id) {
-                                        continue;
-                                    }
-                                    for item in before_doc.interactions(&id) {
-                                        if let Some(req_ms) = item.trigger.long_press_ms()
-                                            && ms.is_none_or(|held| held >= req_ms)
-                                        {
-                                            matched.push((req_ms, item.action));
-                                        }
-                                    }
-                                }
-                                matched.sort_by_key(|(delay, _)| *delay);
-                                let actions: Vec<Action> =
-                                    matched.into_iter().map(|(_, a)| a).collect();
-                                self.apply_actions(base, actions, &mut effects);
-                            }
-                        }
-                    }
-                }
-            }
-            PlayStep::Swipe { direction, edge, locator, .. } => {
-                if is_terminal_frame(base, &self.current_frame, self.device) {
-                    reason = Some("Terminal frames run in keyboard-only Play mode.".into());
-                } else {
-                    let target_res = if locator.is_empty() {
-                        Ok(self.current_frame.clone())
-                    } else {
-                        self.resolve_target(&before_doc, locator)
-                    };
-                    match target_res {
-                        Err(err) => reason = Some(err),
-                        Ok(hit) => {
-                            resolved_target = Some(hit.clone());
-                            let mut actions = Vec::new();
-                            for id in parent_chain(&before_doc, Some(&hit), &self.current_frame) {
-                                if !can_activate_in(&before_doc, &self.current_frame, &id) {
-                                    continue;
-                                }
-                                let found: Vec<Action> = before_doc
-                                    .interactions(&id)
-                                    .into_iter()
-                                    .filter_map(|item| match item.trigger {
-                                        Trigger::Swipe { direction: d, edge: req_edge }
-                                            if d == *direction
-                                                && req_edge.is_none_or(|re| *edge == Some(re)) =>
-                                        {
-                                            Some(item.action)
-                                        }
-                                        _ => None,
-                                    })
-                                    .collect();
-                                if !found.is_empty() {
-                                    actions = found;
-                                    break;
-                                }
-                            }
-                            self.apply_actions(base, actions, &mut effects);
-                        }
-                    }
-                }
-            }
-            PlayStep::Crown { direction, steps, locator, .. } => {
-                if is_terminal_frame(base, &self.current_frame, self.device) {
-                    reason = Some("Terminal frames run in keyboard-only Play mode.".into());
-                } else {
-                    let target_res = if locator.is_empty() {
-                        Ok(self
-                            .focused
-                            .clone()
-                            .unwrap_or_else(|| self.current_frame.clone()))
-                    } else {
-                        self.resolve_target(&before_doc, locator)
-                    };
-                    match target_res {
-                        Err(err) => reason = Some(err),
-                        Ok(hit) => {
-                            resolved_target = Some(hit.clone());
-                            let detents = steps.unwrap_or(1).clamp(1, 20);
-                            for _ in 0..detents {
-                                let live = self.materialize(base);
-                                let actions: Vec<Action> =
-                                    parent_chain(&live, Some(&hit), &self.current_frame)
-                                        .into_iter()
-                                        .filter(|id| can_activate_in(&live, &self.current_frame, id))
-                                        .flat_map(|id| live.interactions(&id))
-                                        .filter(|item| {
-                                            item.trigger == Trigger::Crown { direction: *direction }
-                                        })
-                                        .map(|item| item.action)
-                                        .collect();
-                                if actions.is_empty() {
-                                    break;
-                                }
-                                self.apply_actions(base, actions, &mut effects);
-                            }
+                            self.run_pointer(base, before_doc, &hit, step, &mut effects);
+                            resolved_target = Some(hit);
                         }
                     }
                 }
@@ -1405,6 +1386,7 @@ impl PlaySession {
                     } else {
                         (width.clamp(1.0, 8192.0), height.clamp(1.0, 8192.0))
                     };
+                    self.sizes.insert(self.current_frame.clone(), (w, h));
                     self.viewport_override = Some((w, h));
                 }
             }
@@ -1444,19 +1426,21 @@ impl PlaySession {
             }
         }
 
-        let after_doc = self.materialize(base);
         let changed_attributes = diff_attributes(base, &before_overlay, &self.overlay);
         let changed_texts = diff_texts(base, &before_overlay, &self.overlay);
-        let (shown_nodes, hidden_nodes) = if before_frame == self.current_frame {
-            diff_visibility(&before_doc, &after_doc, &self.current_frame)
+        let (shown_nodes, hidden_nodes) = if trace && before_frame == self.current_frame {
+            diff_visibility(before_doc, &self.materialize(base), &self.current_frame)
         } else {
             (Vec::new(), Vec::new())
         };
         let navigated_to = (self.current_frame != before_frame).then(|| self.current_frame.clone());
         let mode_changed = self.mode != before_mode;
         let viewport_changed = self.viewport_override != before_viewport;
-        let focus_changed = self.focused != before_focused
-            && matches!(step, PlayStep::Key { key, .. } if key == "Tab");
+        let focus_changed = (self.focused != before_focused || self.focus_visible != before_visible)
+            && (matches!(step, PlayStep::Key { key, .. } if key == "Tab")
+                || self.surface.as_ref().is_some_and(|s| before_focused.iter().chain(&self.focused).any(|id| s.focus.contains(id))));
+        let hover_changed = before_hover != self.hovered && self.surface.as_ref()
+            .is_some_and(|s| before_hover.iter().chain(&self.hovered).any(|id| s.hover.contains(id)));
 
         let changed = !changed_attributes.is_empty()
             || !changed_texts.is_empty()
@@ -1464,6 +1448,7 @@ impl PlaySession {
             || mode_changed
             || viewport_changed
             || focus_changed
+            || hover_changed
             || !effects.opened_urls.is_empty()
             || !effects.animations.is_empty()
             || !effects.scrolled_to.is_empty();
@@ -1479,6 +1464,7 @@ impl PlaySession {
             step: step.clone(),
             resolved_target,
             effect,
+            dismiss_only: effects.dismiss_only,
             reason,
             frame_id: self.current_frame.clone(),
             navigated_to,
@@ -1494,6 +1480,7 @@ impl PlaySession {
             animations: effects.animations,
             scrolled_to: effects.scrolled_to,
             overflowing_nodes: Vec::new(),
+            overflow_incomplete: false,
         }
     }
 
@@ -1554,6 +1541,52 @@ impl PlaySession {
         self.apply_actions(base, actions, effects);
     }
 
+    fn run_pointer(&mut self, base: &Document, live: &Document, hit: &str, step: &PlayStep, effects: &mut ActionSideEffects) {
+        let frame = self.current_frame.clone();
+        match step {
+            PlayStep::Click { .. } => self.run_click(base, live, hit, effects),
+            PlayStep::Hover { .. } => self.run_hover(base, live, Some(hit), effects),
+            PlayStep::ContextMenu { .. } => {
+                self.apply_actions(base, self.bubble_actions(live, Some(hit), &Trigger::ContextMenu), effects);
+            }
+            PlayStep::LongPress { ms, .. } => {
+                let held = ms.unwrap_or(crate::interactions::DEFAULT_LONG_PRESS_MS);
+                let mut matched: Vec<_> = parent_chain(live, Some(hit), &frame).into_iter()
+                    .flat_map(|id| live.interactions(&id))
+                    .filter_map(|item| Some((item.trigger.long_press_ms()?, item.action)))
+                    .filter(|(delay, _)| held >= *delay).collect();
+                matched.sort_by_key(|(delay, _)| *delay);
+                for (_, action) in matched {
+                    self.apply_actions(base, vec![action], effects);
+                    if self.current_frame != frame { break; }
+                }
+            }
+            PlayStep::Swipe { direction, edge, .. } => {
+                for id in parent_chain(live, Some(hit), &frame) {
+                    let actions: Vec<_> = live.interactions(&id).into_iter().filter_map(|item| match item.trigger {
+                        Trigger::Swipe { direction: d, edge: required } if d == *direction
+                            && required.is_none_or(|e| *edge == Some(e)) => Some(item.action),
+                        _ => None,
+                    }).collect();
+                    if !actions.is_empty() {
+                        self.apply_actions(base, actions, effects);
+                        break;
+                    }
+                }
+            }
+            PlayStep::Crown { direction, steps, .. } => {
+                let trigger = Trigger::Crown { direction: *direction };
+                for _ in 0..steps.unwrap_or(1).clamp(1, 20) {
+                    let actions = self.bubble_actions(live, Some(hit), &trigger);
+                    if actions.is_empty() { break; }
+                    self.apply_actions(base, actions, effects);
+                    if self.current_frame != frame || !can_activate_in(&self.materialize(base), &frame, hit) { break; }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn run_click(
         &mut self,
         base: &Document,
@@ -1561,28 +1594,28 @@ impl PlaySession {
         hit: &str,
         effects: &mut ActionSideEffects,
     ) {
-        let mut actions = self.bubble_actions(live, Some(hit), &Trigger::Press);
-        let focus = parent_chain(live, Some(hit), &self.current_frame)
-            .into_iter()
-            .find(|id| can_focus_in(live, &self.current_frame, id));
+        let frame = self.current_frame.clone();
+        let press = self.bubble_actions(live, Some(hit), &Trigger::Press);
+        let focus = parent_chain(live, Some(hit), &frame)
+            .into_iter().find(|id| self.focusable(live, id));
+        let refresh = !press.is_empty() || (self.focused != focus && self.tab_order_matters);
+        self.focus_visible = false;
         self.set_focus(base, live, focus, effects);
-        actions.extend(self.bubble_actions(live, Some(hit), &Trigger::Release));
+        if self.current_frame != frame { return; }
+        self.apply_actions(base, press, effects);
+        if self.current_frame != frame { return; }
+
+        // Pointer up is a separate native event. Down may have disabled or hidden the target.
+        let refreshed = refresh.then(|| self.materialize(base));
+        let live = refreshed.as_ref().unwrap_or(live);
+        if !can_activate_in(live, &frame, hit) { return; }
+        let mut actions = self.bubble_actions(live, Some(hit), &Trigger::Release);
         let click = self.bubble_actions(live, Some(hit), &Trigger::Click);
         if click.is_empty() {
-            // Apply Press/Focus/Release first so implicit controls see updated live DOM.
-            if !actions.is_empty() {
-                let frame_before = self.current_frame.clone();
-                self.apply_actions(base, std::mem::take(&mut actions), effects);
-                if self.current_frame != frame_before {
-                    return;
-                }
-            }
-            let current_live = self.materialize(base);
-            self.activate_control(base, &current_live, hit, effects);
-        } else {
-            actions.extend(click);
-            self.apply_actions(base, actions, effects);
+            self.activate_control(base, live, hit, effects);
         }
+        actions.extend(click);
+        self.apply_actions(base, actions, effects);
     }
 
     fn run_hover(
@@ -1628,7 +1661,7 @@ impl PlaySession {
         let focused = self
             .focused
             .clone()
-            .filter(|id| can_activate_in(live, &self.current_frame, id));
+            .filter(|id| self.focusable(live, id));
         let target = focused.as_deref().or_else(|| {
             can_activate_in(live, &self.current_frame, &self.current_frame)
                 .then_some(self.current_frame.as_str())
@@ -1639,7 +1672,7 @@ impl PlaySession {
             let esc_target = if !modifiers.is_empty() || terminal {
                 target
             } else {
-                focused.as_deref().or(target)
+                focused.as_deref()
             };
             let (actions, _) = self.key_matches(live, esc_target, "Escape", mods);
             self.apply_actions(base, actions, effects);
@@ -1655,7 +1688,7 @@ impl PlaySession {
                 let index = refreshed.index();
                 let focusables: Vec<NodeId> = tree_ids(&refreshed, &index, &self.current_frame)
                     .into_iter()
-                    .filter(|id| can_focus_in(&refreshed, &self.current_frame, id))
+                    .filter(|id| self.focusable(&refreshed, id))
                     .collect();
                 let cur = self
                     .focused
@@ -1670,6 +1703,7 @@ impl PlaySession {
                 } else {
                     Some(cur.map_or(0, |i| (i + 1) % focusables.len()))
                 };
+                self.focus_visible = true;
                 self.set_focus(
                     base,
                     &refreshed,
@@ -1688,18 +1722,29 @@ impl PlaySession {
         if let Some(id) = focused.filter(|_| !matched_modified) {
             if !chord
                 && let Some(el) = live.element(&id)
+                && Input::of(&el.tag, &el.attributes) == Some(Input::Range)
+                && let Some(value) = RangeInput::from_attributes(&el.attributes).key_value(
+                    key, self.surface.as_ref().map_or(attr(el, "dir") == "rtl", |s| s.rtl.contains(&id)))
+            {
+                self.overlay.set_attribute(base, &id, "value", Some(value));
+            } else if !chord
+                && let Some(el) = live.element(&id)
                 && text_field(el)
                 && !el.attributes.contains_key("readonly")
             {
-                let current_val = self
-                    .overlay
-                    .attribute(base, &id, "value")
-                    .unwrap_or_default()
-                    .to_owned();
+                let current_val = el.attributes.get("value").cloned().unwrap_or_else(|| {
+                    if el.tag != "textarea" { return String::new(); }
+                    live.index().children(&id).iter().filter_map(|child| match live.nodes.get(child)? {
+                        Node::Text(t) => Some(t.text.as_str()),
+                        _ => None,
+                    }).collect()
+                });
                 let next_val = if key == "Backspace" {
                     let mut chars: Vec<char> = current_val.chars().collect();
                     chars.pop();
                     Some(chars.into_iter().collect::<String>())
+                } else if key == "Enter" && el.tag == "textarea" {
+                    Some(format!("{current_val}\n"))
                 } else if key.chars().count() == 1 {
                     Some(format!("{current_val}{key}"))
                 } else {
@@ -1723,35 +1768,6 @@ impl PlaySession {
         self.apply_actions(base, actions, effects);
     }
 
-    fn labelled_input(&self, live: &Document, hit: &str) -> Option<NodeId> {
-        let index = live.index();
-        for id in parent_chain(live, Some(hit), &self.current_frame) {
-            let Some(el) = live.element(&id) else { continue };
-            if el.tag != "label" {
-                continue;
-            }
-            if let Some(target_id) = el.attributes.get("for").filter(|s| !s.is_empty()) {
-                for cand in tree_ids(live, &index, &self.current_frame) {
-                    if live
-                        .element(&cand)
-                        .is_some_and(|e| attr(e, "id") == target_id && Input::of(&e.tag, &e.attributes).is_some())
-                    {
-                        return Some(cand);
-                    }
-                }
-            }
-            for desc in live.descendants(&index, &id) {
-                if live
-                    .element(&desc)
-                    .is_some_and(|e| Input::of(&e.tag, &e.attributes).is_some())
-                {
-                    return Some(desc);
-                }
-            }
-        }
-        None
-    }
-
     fn activate_control(
         &mut self,
         base: &Document,
@@ -1759,7 +1775,7 @@ impl PlaySession {
         hit: &str,
         effects: &mut ActionSideEffects,
     ) {
-        let label_target = self.labelled_input(live, hit);
+        let label_target = labelled_input(live, &self.current_frame, hit, |id| self.drawn(id));
         let start = label_target.as_deref().unwrap_or(hit);
         let index = live.index();
         for id in parent_chain(live, Some(start), &self.current_frame) {
@@ -1800,7 +1816,8 @@ impl PlaySession {
                 return;
             }
         }
-        let changes = Controls::new(live, &self.current_frame).press(Some(hit));
+        let (changes, acted) = Controls::new(live, &self.current_frame).press_outcome(Some(hit));
+        effects.dismiss_only = !acted && !changes.is_empty();
         self.overlay.apply_control_changes(base, changes);
     }
 
@@ -1816,6 +1833,7 @@ impl PlaySession {
                     if frame != self.current_frame
                         && base.is_top_level_frame(&frame)
                         && base.hidden_by(&frame).is_none()
+                        && self.surface.as_ref().is_none_or(|s| !s.hidden_frames.contains(&frame))
                     {
                         let prev = std::mem::replace(&mut self.current_frame, frame);
                         self.trail.push(prev);
@@ -1867,6 +1885,7 @@ impl PlaySession {
 
 #[derive(Default)]
 struct ActionSideEffects {
+    dismiss_only: bool,
     opened_urls: Vec<String>,
     animations: Vec<AnimationEvent>,
     scrolled_to: Vec<NodeId>,
@@ -1972,6 +1991,11 @@ fn diff_visibility(before: &Document, after: &Document, frame_id: &str) -> (Vec<
 
 /// Runs a deterministic sequence of Play steps against `doc`.
 pub fn run_trace(doc: &Document, options: &TraceOptions) -> Result<TraceOutput, String> {
+    run_trace_in(doc, options, None)
+}
+
+/// Run with a native layout callback so targeting follows the displayed controls.
+pub fn run_trace_in(doc: &Document, options: &TraceOptions, measure: Option<&MeasurePlay<'_>>) -> Result<TraceOutput, String> {
     if options.steps.is_empty() || options.steps.len() > MAX_TRACE_STEPS {
         return Err(format!(
             "Pass between 1 and {MAX_TRACE_STEPS} steps in `steps`."
@@ -1988,7 +2012,10 @@ pub fn run_trace(doc: &Document, options: &TraceOptions) -> Result<TraceOutput, 
     let mut navigations = 0usize;
 
     for (i, step) in options.steps.iter().enumerate() {
-        let res = session.execute_step(doc, i, step);
+        let live = session.materialize(doc);
+        session.surface = measure.map(|layout| Arc::new(layout(&session, &live)));
+        let res = session.execute_in(doc, &live, i, step, true);
+        session.surface = None;
         match res.effect {
             StepEffect::Changed => changed_steps += 1,
             StepEffect::Noop => noop_steps += 1,
@@ -2032,25 +2059,26 @@ struct CandidateInput {
 
 fn collect_candidates(
     base: &Document,
+    live: &Document,
     session: &PlaySession,
     scope: Option<&HashSet<NodeId>>,
     inputs: &BTreeSet<InputKind>,
 ) -> Vec<CandidateInput> {
-    let live = session.materialize(base);
     let index = live.index();
     let frame_id = &session.current_frame;
     let terminal = is_terminal_frame(base, frame_id, session.device);
-    let controls_rt = Controls::new(&live, frame_id);
+    let controls_rt = Controls::new(live, frame_id);
     let hovers: HashMap<NodeId, NodeId> = controls_rt.hovers().into_iter().collect();
 
     let in_scope = |id: &str| scope.is_none_or(|set| set.contains(id));
     let is_static_opted_out = |id: &str| {
-        parent_chain(&live, Some(id), frame_id)
+        parent_chain(live, Some(id), frame_id)
             .into_iter()
             .any(|anc| live.element(&anc).is_some_and(has_static_opt_out))
     };
 
     let mut out = Vec::new();
+    let mut needs_tab = false;
     let mut clicked_nodes: HashSet<NodeId> = HashSet::new();
     let mut hovered_nodes: HashSet<NodeId> = HashSet::new();
     let mut seen_keys: HashSet<(NodeId, String, Vec<KeyModifier>)> = HashSet::new();
@@ -2059,24 +2087,29 @@ fn collect_candidates(
     let mut seen_swipes: HashSet<(NodeId, SwipeDirection, Option<SwipeEdge>)> = HashSet::new();
     let mut seen_crowns: HashSet<(NodeId, CrownDirection)> = HashSet::new();
 
-    for id in tree_ids(&live, &index, frame_id) {
+    for id in tree_ids(live, &index, frame_id) {
         if !in_scope(&id) {
             continue;
         }
         let Some(el) = live.element(&id) else {
             continue;
         };
-        if !can_activate_in(&live, frame_id, &id) {
+        if !session.drawn(&id) || !can_activate_in(live, frame_id, &id) {
             continue;
         }
         let static_opt_out = is_static_opted_out(&id);
         let explicit = live.interactions(&id);
-        let has_explicit_click = explicit.iter().any(|i| i.trigger == Trigger::Click);
+        let focus_trigger = explicit.iter().any(|i| matches!(i.trigger, Trigger::Focus | Trigger::Blur));
+        let css_focus = session.surface.as_ref().is_some_and(|s| s.focus.contains(&id));
+        let css_hover = session.surface.as_ref().is_some_and(|s| s.hover.contains(&id));
+        if (focus_trigger || css_focus) && session.focusable(live, &id) && inputs.contains(&InputKind::Key) {
+            needs_tab = true;
+        }
 
         // 1. Explicit triggers on this element.
         for item in &explicit {
             match &item.trigger {
-                Trigger::Click if !terminal && inputs.contains(&InputKind::Click) => {
+                Trigger::Click | Trigger::Press | Trigger::Release | Trigger::Focus | Trigger::Blur if !terminal && inputs.contains(&InputKind::Click) => {
                     if clicked_nodes.insert(id.clone()) {
                         out.push(CandidateInput {
                             step: PlayStep::Click {
@@ -2084,13 +2117,13 @@ fn collect_candidates(
                                 capture: false,
                             },
                             control_id: Some(id.clone()),
-                            track_dead: !static_opt_out,
+                            track_dead: !static_opt_out && !matches!(item.trigger, Trigger::Blur | Trigger::Focus),
                             unbound_probe: false,
                             dead_reason: "Explicit click interaction produced no state change.",
                         });
                     }
                 }
-                Trigger::HoverIn if !terminal && inputs.contains(&InputKind::Hover) => {
+                Trigger::HoverIn | Trigger::HoverOut if !terminal && inputs.contains(&InputKind::Hover) => {
                     if hovered_nodes.insert(id.clone()) {
                         out.push(CandidateInput {
                             step: PlayStep::Hover {
@@ -2098,23 +2131,22 @@ fn collect_candidates(
                                 capture: false,
                             },
                             control_id: Some(id.clone()),
-                            track_dead: !static_opt_out,
+                            track_dead: !static_opt_out && item.trigger != Trigger::HoverOut,
                             unbound_probe: false,
                             dead_reason: "Explicit hoverIn interaction produced no state change.",
                         });
                     }
                 }
                 Trigger::KeyDown { key, modifiers } if inputs.contains(&InputKind::Key) => {
-                    let can_receive_key = id == *frame_id
-                        || has_focus_source(&live, &index, el, has_explicit_click);
-                    if can_receive_key
-                        && seen_keys.insert((id.clone(), key.clone(), modifiers.clone()))
-                    {
-                        let locator = if id == *frame_id {
-                            StepTarget::default()
-                        } else {
-                            StepTarget::node(id.clone())
-                        };
+                    let locator = if id == *frame_id {
+                        StepTarget::default()
+                    } else if let Some(target) = tree_ids(live, &index, &id).into_iter()
+                        .find(|child| in_scope(child) && session.focusable(live, child)) {
+                        StepTarget::node(target)
+                    } else {
+                        continue;
+                    };
+                    if seen_keys.insert((id.clone(), key.clone(), modifiers.clone())) {
                         out.push(CandidateInput {
                             step: PlayStep::Key {
                                 key: key.clone(),
@@ -2200,7 +2232,8 @@ fn collect_candidates(
         if !terminal {
             let is_native_toggle = Input::of(&el.tag, &el.attributes)
                 .is_some_and(|kind| kind != Input::Range);
-            let is_implicit = controls::is_control(el) || is_native_toggle;
+            let is_implicit = controls::is_control(el) || is_native_toggle || (css_focus && session.focusable(live, &id))
+                || matches!(attr(el, "role"), "menuitem" | "option");
             if is_implicit
                 && inputs.contains(&InputKind::Click)
                 && clicked_nodes.insert(id.clone())
@@ -2217,8 +2250,7 @@ fn collect_candidates(
                 });
             }
             if inputs.contains(&InputKind::Hover)
-                && let Some(hover_target_id) = hovers.get(&id)
-                && live.element(hover_target_id).is_some_and(controls::is_floating)
+                && (css_hover || hovers.get(&id).and_then(|target| live.element(target)).is_some_and(controls::is_floating))
                 && hovered_nodes.insert(id.clone())
             {
                 out.push(CandidateInput {
@@ -2242,19 +2274,7 @@ fn collect_candidates(
                 && !is_valid_link(el)
                 && clicked_nodes.insert(id.clone())
             {
-                // Skip if an explicit non-click interaction exists and its input kind was filtered out.
-                let has_untested_explicit = explicit.iter().any(|item| match item.trigger {
-                    Trigger::HoverIn | Trigger::HoverOut => !inputs.contains(&InputKind::Hover),
-                    Trigger::KeyDown { .. } => !inputs.contains(&InputKind::Key),
-                    Trigger::ContextMenu => !inputs.contains(&InputKind::ContextMenu),
-                    Trigger::LongPress { .. } => !inputs.contains(&InputKind::LongPress),
-                    Trigger::Swipe { .. } => !inputs.contains(&InputKind::Swipe),
-                    Trigger::Crown { .. } => !inputs.contains(&InputKind::Crown),
-                    Trigger::AfterDelay { .. } => !inputs.contains(&InputKind::Delay),
-                    _ => false,
-                });
-                let has_any_explicit = !explicit.is_empty();
-                let bound_by_ancestor = parent_chain(&live, Some(&id), frame_id)
+                let bound_by_ancestor = parent_chain(live, Some(&id), frame_id)
                     .into_iter()
                     .skip(1)
                     .any(|anc| {
@@ -2266,7 +2286,7 @@ fn collect_candidates(
                                 || is_valid_link(e)
                         })
                     });
-                if !has_untested_explicit && !has_any_explicit && !bound_by_ancestor {
+                if explicit.is_empty() && !bound_by_ancestor {
                     out.push(CandidateInput {
                         step: PlayStep::Click {
                             locator: StepTarget::node(id.clone()),
@@ -2280,6 +2300,22 @@ fn collect_candidates(
                 }
             }
         }
+    }
+
+    // Focus and hover can change the next input even when no attributes changed.
+    let mut movement = |step| out.push(CandidateInput {
+        step, control_id: None, track_dead: false, unbound_probe: false, dead_reason: "",
+    });
+    if needs_tab && scope.is_none() {
+        movement(PlayStep::Key { locator: StepTarget::default(), key: "Tab".into(), modifiers: vec![], capture: false });
+    }
+    if !terminal && session.hovered.is_some() && inputs.contains(&InputKind::Hover) {
+        movement(PlayStep::Hover { locator: StepTarget::default(), capture: false });
+    }
+    if !terminal && inputs.contains(&InputKind::Click) && in_scope(frame_id) && !clicked_nodes.contains(frame_id)
+        && session.focused.as_ref().is_some_and(|id| live.interactions(id).iter().any(|item| item.trigger == Trigger::Blur))
+    {
+        movement(PlayStep::Click { locator: StepTarget::node(frame_id), capture: false });
     }
 
     // 4. Pending AfterDelay timers in this frame.
@@ -2310,6 +2346,11 @@ fn collect_candidates(
 /// Explores reachable Play states via bounded BFS starting from `options.root_id` (or the first
 /// playable top-level frame).
 pub fn explore(doc: &Document, options: &ExploreOptions) -> Result<ExploreOutput, String> {
+    explore_in(doc, options, None)
+}
+
+/// Measure the live surface once per expanded state, shared by its candidate inputs.
+pub fn explore_in(doc: &Document, options: &ExploreOptions, measure: Option<&MeasurePlay<'_>>) -> Result<ExploreOutput, String> {
     let max_states = options.max_states.clamp(1, MAX_STATES_LIMIT);
     let max_depth = options.max_depth.clamp(1, MAX_DEPTH_LIMIT);
     let (start_frame, scope_frames, subtree_scope) =
@@ -2333,6 +2374,7 @@ pub fn explore(doc: &Document, options: &ExploreOptions) -> Result<ExploreOutput
         shown_nodes: Vec::new(),
         hidden_nodes: Vec::new(),
         overflowing_nodes: Vec::new(),
+        overflow_incomplete: false,
     }];
 
     let mut queue: VecDeque<usize> = VecDeque::new();
@@ -2348,15 +2390,26 @@ pub fn explore(doc: &Document, options: &ExploreOptions) -> Result<ExploreOutput
     let mut truncation_reason: Option<String> = None;
 
     let empty_overlay = RuntimeOverlay::default();
+    let mut frames_with_exit = HashSet::new();
+    let mut states_with_exit = HashSet::new();
+    let mut ever_visible = HashSet::new();
 
     while let Some(state_idx) = queue.pop_front() {
         let state_depth = states[state_idx].depth;
         let state_id = states[state_idx].id.clone();
         let state_frame = states[state_idx].frame_id.clone();
-        let session = sessions[state_idx].clone();
-
-        let candidates =
-            collect_candidates(doc, &session, subtree_scope.as_ref(), &options.inputs);
+        let mut session = sessions[state_idx].clone();
+        let live = session.materialize(doc);
+        session.surface = measure.map(|layout| Arc::new(layout(&session, &live)));
+        let key = session.state_key(doc);
+        for id in tree_ids(&live, &live.index(), &state_frame) {
+            if live.element(&id).is_some() && session.drawn(&id)
+                && !is_element_html_hidden(&live, &state_frame, &id)
+            {
+                ever_visible.insert(id);
+            }
+        }
+        let candidates = collect_candidates(doc, &live, &session, subtree_scope.as_ref(), &options.inputs);
 
         for cand in candidates {
             if cand.unbound_probe {
@@ -2376,9 +2429,12 @@ pub fn explore(doc: &Document, options: &ExploreOptions) -> Result<ExploreOutput
                 continue;
             }
             let mut next_session = session.clone();
-            let step_res = next_session.execute_step(doc, 0, &cand.step);
+            let step_res = next_session.execute_in(doc, &live, 0, &cand.step, false);
             let next_key = next_session.state_key(doc);
             let changed = step_res.effect == StepEffect::Changed;
+            let progressed = next_key != key;
+            if progressed { states_with_exit.insert(state_id.clone()); }
+            if next_session.current_frame != state_frame { frames_with_exit.insert(state_frame.clone()); }
 
             if cand.track_dead
                 && let Some(cid) = &cand.control_id
@@ -2386,12 +2442,12 @@ pub fn explore(doc: &Document, options: &ExploreOptions) -> Result<ExploreOutput
                 let entry = control_outcomes
                     .entry((state_frame.clone(), cid.clone()))
                     .or_insert((false, cand.dead_reason));
-                if changed {
+                if changed && !step_res.dismiss_only {
                     entry.0 = true;
                 }
             }
 
-            if !changed {
+            if !changed && !progressed {
                 if no_op_interactions.len() < 128 {
                     no_op_interactions.push(NoOpInteraction {
                         state_id: state_id.clone(),
@@ -2437,7 +2493,9 @@ pub fn explore(doc: &Document, options: &ExploreOptions) -> Result<ExploreOutput
                     shown_nodes,
                     hidden_nodes,
                     overflowing_nodes: Vec::new(),
+                    overflow_incomplete: false,
                 });
+                next_session.surface = None;
                 sessions.push(next_session);
                 queue.push_back(new_idx);
                 new_idx
@@ -2447,7 +2505,7 @@ pub fn explore(doc: &Document, options: &ExploreOptions) -> Result<ExploreOutput
                 from: state_id.clone(),
                 to: states[target_idx].id.clone(),
                 input: cand.step,
-                effect: StepEffect::Changed,
+                effect: step_res.effect,
                 navigated_to: step_res.navigated_to,
                 opened_urls: step_res.opened_urls,
                 animations: step_res.animations,
@@ -2477,17 +2535,6 @@ pub fn explore(doc: &Document, options: &ExploreOptions) -> Result<ExploreOutput
     // 2. Hidden-never-shown subtrees across all visited frames.
     let visited_frames: BTreeSet<NodeId> = states.iter().map(|s| s.frame_id.clone()).collect();
     let index = doc.index();
-    let mut ever_visible: HashSet<NodeId> = HashSet::new();
-    for session in &sessions {
-        let live = session.materialize(doc);
-        for id in tree_ids(&live, &index, &session.current_frame) {
-            if live.element(&id).is_some()
-                && !is_element_html_hidden(&live, &session.current_frame, &id)
-            {
-                ever_visible.insert(id);
-            }
-        }
-    }
     let mut hidden_never_shown = Vec::new();
     for frame_id in &visited_frames {
         let mut hidden_roots: HashSet<NodeId> = HashSet::new();
@@ -2545,24 +2592,6 @@ pub fn explore(doc: &Document, options: &ExploreOptions) -> Result<ExploreOutput
     //    (a) In multi-frame flows, any visited frame with no outgoing transition to another frame.
     //    (b) Any reached state (depth > 0) with zero outgoing transitions to any other state.
     let mut navigation_traps = Vec::new();
-    let mut frames_with_exit: HashSet<NodeId> = HashSet::new();
-    let mut states_with_exit: HashSet<String> = HashSet::new();
-    let state_frame_map: HashMap<&str, &str> = states
-        .iter()
-        .map(|s| (s.id.as_str(), s.frame_id.as_str()))
-        .collect();
-    for tr in &transitions {
-        if tr.from != tr.to {
-            states_with_exit.insert(tr.from.clone());
-        }
-        if let (Some(&from_f), Some(&to_f)) = (
-            state_frame_map.get(tr.from.as_str()),
-            state_frame_map.get(tr.to.as_str()),
-        ) && from_f != to_f
-        {
-            frames_with_exit.insert(from_f.to_owned());
-        }
-    }
     if visited_frames.len() > 1 {
         for frame_id in &visited_frames {
             if !frames_with_exit.contains(frame_id) {

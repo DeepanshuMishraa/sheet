@@ -275,7 +275,17 @@ fn needed_image_side(scene: &Scene, scale: f32) -> Option<u32> {
 
 /// Apply the root-local crop and output scale after layout, just before rasterization.
 pub fn preview(doc: Arc<Document>, opts: &CaptureOptions<'_>, request: PreviewOptions) -> Result<Preview, CaptureError> {
-    let mut scene = scene(doc, opts, request.region.is_none())?;
+    draw_preview(scene(doc, opts, request.region.is_none())?, opts, request)
+}
+
+/// Capture the same live layout that Play measured, including dynamic selectors and media queries.
+pub fn preview_layout(doc: Arc<Document>, opts: &CaptureOptions<'_>, request: PreviewOptions,
+    viewport: (f32, f32), styled: sheet_css::StyledTree, layout: sheet_layout::Layout,
+) -> Result<Preview, CaptureError> {
+    draw_preview(super::scene_from_layout(doc, opts, false, viewport, styled, layout)?, opts, request)
+}
+
+fn draw_preview(mut scene: Scene, opts: &CaptureOptions<'_>, request: PreviewOptions) -> Result<Preview, CaptureError> {
     scene.preview_devices = request.preview_devices;
     let [left, top, w, h] = scene.region;
     let (region, scale) = request.fit(w, h, opts.pixel_ratio)?;

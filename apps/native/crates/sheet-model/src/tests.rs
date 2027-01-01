@@ -9010,6 +9010,7 @@ fn play_explore_tabs_accordions_popovers_dead_controls_and_hidden_never_shown() 
         <div id="pop-menu" data-name="PopMenu" role="menu" data-side="bottom" style="position:absolute" hidden>
             <div role="menuitem" data-name="MenuItem">Action</div>
         </div>
+        <button data-name="Broken" aria-controls="missing">Broken popup</button>
         <button data-name="DeadBtn">Broken Save</button>
         <button data-name="StaticBtn" data-sheet-static="true">Decorative</button>
         <div data-name="OrphanHidden" hidden>Never shown</div>
@@ -9054,6 +9055,7 @@ fn play_explore_tabs_accordions_popovers_dead_controls_and_hidden_never_shown() 
 
     // Dead button is flagged; data-sheet-static button is excluded.
     assert!(res.dead_controls.iter().any(|d| d.node_id == dead_btn), "{:?}", res.dead_controls);
+    assert!(res.dead_controls.iter().any(|d| d.node_id == by_name("Broken")));
     assert!(!res.dead_controls.iter().any(|d| d.node_id == static_btn), "{:?}", res.dead_controls);
 
     // OrphanHidden is never revealed by any path.
@@ -9155,6 +9157,22 @@ fn play_explore_navigation_traps_unreachable_frames_and_after_delay() {
     assert!(!res.navigation_traps.iter().any(|t| t.frame_id == details));
     assert!(res.states.iter().any(|s| s.frame_id == home && s.shown_nodes.contains(&toast)));
     assert!(res.states.iter().any(|s| s.frame_id == details && s.shown_nodes.contains(&late_badge)));
+
+    // A known exit from Details still counts if the destination is outside the budget.
+    let mut linear = doc.clone();
+    wire(&mut linear, &to_trap, vec![]);
+    wire(&mut linear, &toast, vec![]);
+    wire(&mut linear, &back_btn, vec![Interaction {
+        id: "next".into(), trigger: Trigger::Click,
+        action: Action::Navigate { frame: trap.clone(), transition: Transition::Instant },
+    }]);
+    for (max_states, max_depth) in [(2, 6), (24, 1)] {
+        let bounded = linear.explore_play(&ExploreOptions {
+            root_id: Some(home.clone()), max_states, max_depth, ..Default::default()
+        }).unwrap().result;
+        assert!(bounded.summary.truncated);
+        assert!(!bounded.navigation_traps.iter().any(|t| t.frame_id == details));
+    }
 
     // Deterministic trace: advanceTime before/after 300ms, navigate to Details, fire 200ms timer, go Back.
     let trace = doc
@@ -9351,4 +9369,78 @@ fn play_trace_multiplatform_triggers_semantic_locators_resize_and_truncation() {
         .unwrap();
     assert!(depth_trunc.result.summary.truncated);
     assert_eq!(depth_trunc.result.summary.truncation_reason.as_deref(), Some("maxDepth"));
+}
+
+#[test]
+fn play_explorer_preserves_timers_focus_and_hover_even_without_dom_diffs() {
+    use interactions::{Action, Interaction, Trigger};
+    use play::{ExploreOptions, TraceOptions};
+    let base = Document::empty("d", "Continuations", 0.);
+    let plan = base.import_html(r#"<main><button id="a">A</button><button id="b">B</button>
+        <div id="p" hidden>Panel</div><div id="q">Other</div></main>"#, html::Target::Append { parent: None }).unwrap();
+    let doc = base.apply(&Transaction::new("Flow", plan.operations)).unwrap().document;
+    let id = |name: &str| doc.nodes.values().filter_map(Node::as_element)
+        .find(|e| e.attributes.get("id").is_some_and(|v| v == name)).unwrap().id.clone();
+    let bind = |d: &mut Document, source: &str, trigger: Trigger, target: &str, hide: bool| {
+        let node = id(source);
+        let mut list = d.interactions(&node);
+        list.push(Interaction {
+            id: format!("event{}", list.len()), trigger,
+            action: Action::SetAttribute { target: id(target), name: "hidden".into(), value: hide.then(String::new) },
+        });
+        let Node::Element(e) = d.nodes.get_mut(&node).unwrap() else { unreachable!() };
+        e.attributes.insert(interactions::ATTRIBUTE.into(), serde_json::to_string(&list).unwrap());
+    };
+    for (trigger, depth) in [(Trigger::Press, 1), (Trigger::Release, 1), (Trigger::Focus, 1), (Trigger::Blur, 2), (Trigger::HoverOut, 2)] {
+        let mut d = doc.clone();
+        bind(&mut d, "b", trigger.clone(), "p", false);
+        let graph = d.explore_play(&ExploreOptions::default()).unwrap().result;
+        let path = &graph.states.iter().find(|s| s.shown_nodes.contains(&id("p"))).expect("panel reachable").path;
+        assert_eq!(path.len(), depth, "{trigger:?}");
+        let trace = d.run_play_trace(&TraceOptions { root_id: None, device: None, steps: path.clone() }).unwrap();
+        assert!(trace.result.steps.last().unwrap().shown_nodes.contains(&id("p")));
+    }
+    // A can only close P between deadlines. Closing it restores the initial DOM.
+    let mut d = doc.clone();
+    bind(&mut d, "q", Trigger::AfterDelay { ms: 100 }, "p", false);
+    bind(&mut d, "a", Trigger::Click, "p", true);
+    bind(&mut d, "q", Trigger::AfterDelay { ms: 200 }, "q", true);
+    bind(&mut d, "q", Trigger::AfterDelay { ms: 200 }, "a", true);
+    let graph = d.explore_play(&ExploreOptions::default()).unwrap().result;
+    let path = &graph.states.iter().find(|s| s.hidden_nodes.contains(&id("q")) && !s.shown_nodes.contains(&id("p"))).unwrap().path;
+    assert_eq!(path.len(), 3);
+    let trace = d.run_play_trace(&TraceOptions { root_id: None, device: None, steps: path.clone() }).unwrap();
+    let last = trace.step_sessions.last().unwrap().materialize(&d);
+    assert!(["p", "q"].iter().all(|name| last.element(&id(name)).unwrap().attributes.contains_key("hidden")));
+}
+
+#[test]
+fn play_keyboard_and_labels_respect_native_control_semantics() {
+    use play::{StepEffect, TraceOptions};
+    let base = Document::empty("d", "Controls", 0.);
+    let plan = base.import_html(r#"<main><div id="plain">Text</div><textarea id="edit">Hello</textarea>
+        <input type="range" id="slider" min="0" max="9" step="2" value="4">
+        <label for="terms">Accept terms</label><input type="checkbox" id="terms">
+        <label><input type="checkbox"><a href="https://example.org">Details</a></label>
+        <span id="label">Toggle</span><button aria-labelledby="label" aria-pressed="false"></button>
+        </main>"#, html::Target::Append { parent: None }).unwrap();
+    let doc = base.apply(&Transaction::new("Form", plan.operations)).unwrap().document;
+    let steps = serde_json::from_value(serde_json::json!([
+        {"kind":"key","target":"#plain","key":"k"},
+        {"kind":"key","target":"#edit","key":"!"},
+        {"kind":"key","key":"Enter"},
+        {"kind":"key","target":"#slider","key":"ArrowRight"},
+        {"kind":"key","key":"End"},
+        {"kind":"click","role":"checkbox","name":"Accept terms"},
+        {"kind":"click","role":"link","name":"Details"},
+        {"kind":"click","role":"button","name":"Toggle"}
+    ])).unwrap();
+    let steps = doc.run_play_trace(&TraceOptions { root_id: None, device: None, steps }).unwrap().result.steps;
+    assert_eq!(steps[0].effect, StepEffect::Noop);
+    assert!(steps[0].focused_node.is_none());
+    for (i, expected) in [(1,"Hello!"), (2,"Hello!\n"), (3,"6"), (4,"8"), (5,""), (7,"true")] {
+        assert_eq!(steps[i].changed_attributes[0].after.as_deref(), Some(expected));
+    }
+    assert_eq!(steps[6].opened_urls, ["https://example.org"]);
+    assert!(steps[6].changed_attributes.is_empty());
 }

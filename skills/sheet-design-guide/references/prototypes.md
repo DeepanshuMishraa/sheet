@@ -132,11 +132,16 @@ source element, while the changes they make in Play are temporary.
   external browser. It deduplicates structurally equivalent states, bounds
   exploration (`maxStates` 1–64 default 24, `maxDepth` 1–16 default 6,
   reporting `summary.truncated`), returns each discovered state's shortest
-  reproducible `path` (reusable directly as `runPlayTrace` `steps`), checks
+  reproducible `path`, checks
   Taffy `overflowingNodes` per state, and flags `deadControls`,
   `noOpInteractions`, `hiddenNeverShown` subtrees, `navigationTraps`, and
   `unreachableFrames`. Pass `contactSheet: true` for a single labeled PNG grid
-  rendered by Sheet's native pipeline.
+  rendered by Sheet's native pipeline. Check `summary.truncated` and the
+  `inputs` filter before acting on a warning. A frame, panel or exit that the
+  search missed may still be reachable outside the paths it tried.
+  Replay a **nonempty** path as `steps` on the same design revision with the
+  same `rootId` and `device`. The initial state has an empty path and needs
+  no replay.
 - Use `runPlayTrace { designId, steps, rootId?, device?, contactSheet? }` (via
   `inspect`) to execute a deterministic sequence of Play steps: `click` (by
   `nodeId`, `#id`, or semantic `{ role, name }`), `hover`, `key` (with
@@ -145,13 +150,17 @@ source element, while the changes they make in Play are temporary.
   clamped to `resizeConstraints`), and `advanceTime` (`ms`, deterministic
   virtual clock for `afterDelay`). Each step reports `effect` (`"changed"` or
   `"noop"`), `changedAttributes`, `changedTexts`, `shownNodes`, `hiddenNodes`,
-  `navigatedTo`, `focusedNode`, `overflowingNodes`, and side effects. Pass
-  `contactSheet: true` for a labeled grid of the trace or set `capture: true`
-  on individual steps for per-step PNGs.
-- `getWebScreenshot` captures the authored default state. Use `explorePlay` and
-  `runPlayTrace` to verify runtime clicks, keyboard shortcuts, gestures, timers,
-  navigation, resizes, and revealed sub-states natively. Check generated HTML or
-  React in the actual delivery format when browser-specific rendering matters.
+  `navigatedTo`, `focusedNode`, `overflowingNodes`, and side effects.
+  Check `overflowIncomplete` for missing measurements or more than 20 edge crossings.
+- Both operations include at most 24 tiles in a `contactSheet`, including
+  the initial state. Check `contactSheet.tilesOmitted` and each tile's
+  `rendered`, `complete` and `skippedImages` fields. A trace also honors
+  `capture: true` on the first 16 steps requesting individual PNGs.
+  `captures[].contentIndex` maps successful images to MCP content blocks.
+  `omittedCaptureSteps` lists skipped zero-based step indices. Check `error`
+  if a requested image has no content index.
+- `getWebScreenshot` captures the authored default state. Use `explorePlay`
+  and `runPlayTrace` to verify interactions natively.
 - Check generated HTML or React in the actual delivery format. The browser and
   native renderer can differ. Recheck component interactions in the exported
   code, especially nested interactive instances.

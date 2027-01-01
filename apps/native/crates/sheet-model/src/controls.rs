@@ -67,6 +67,21 @@ impl RangeInput {
         (self.min + n * step).clamp(self.min, self.max)
     }
 
+    pub fn key_value(self, key: &str, rtl: bool) -> Option<String> {
+        let step = self.step.unwrap_or((self.max - self.min) / 100.);
+        let dx = if rtl { -step } else { step };
+        let next = match key {
+            "ArrowLeft" => self.value - dx,
+            "ArrowRight" => self.value + dx,
+            "ArrowUp" => self.value + step,
+            "ArrowDown" => self.value - step,
+            "Home" => self.min,
+            "End" => self.max,
+            _ => return None,
+        };
+        Some(format!("{:.12}", self.snap(next)).trim_end_matches('0').trim_end_matches('.').to_owned())
+    }
+
     pub fn fraction(self) -> f32 {
         if self.max == self.min { 0. } else { ((self.value - self.min) / (self.max - self.min)) as f32 }
     }
@@ -287,10 +302,15 @@ impl<'a> Controls<'a> {
     }
 
     /// The changes a press on `hit` makes, or one on nothing.
-    pub fn press(mut self, hit: Option<&str>) -> Vec<Change> {
+    pub fn press(self, hit: Option<&str>) -> Vec<Change> {
+        self.press_outcome(hit).0
+    }
+
+    /// Distinguish the control's own response from an unrelated outside-click dismissal.
+    pub(crate) fn press_outcome(mut self, hit: Option<&str>) -> (Vec<Change>, bool) {
         let chain = self.chain(hit);
         if chain.iter().any(|e| is_disabled_element(e)) {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         for (i, &e) in chain.iter().enumerate() {
             let around = &chain[i + 1..];
@@ -353,8 +373,9 @@ impl<'a> Controls<'a> {
             }
             break;
         }
+        let acted = !self.out.is_empty();
         self.dismiss(&chain);
-        self.out
+        (self.out, acted)
     }
 
     /// Closes what floats when neither it nor its control is in `chain`.

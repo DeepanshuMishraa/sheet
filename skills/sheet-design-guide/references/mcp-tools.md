@@ -93,6 +93,15 @@ For fields described as generic objects, read
 | `runPlayTrace` | `designId`, `steps` | `rootId`, `device`, `contactSheet` |
 | `createHandOffLink` | `designId` | — |
 
+For `runPlayTrace`, pass 1–100 steps. Each has a `kind`. For example,
+`{"kind":"click","target":{"role":"button","name":"Next"}}`,
+`{"kind":"key","key":"k","modifiers":["meta"]}`,
+`{"kind":"resize","width":375,"height":667}` or
+`{"kind":"advanceTime","ms":400}`. Use `direction` for `swipe` and `crown`,
+`mode` for `setMode`, and a target for `longPress` (default 500 ms).
+An empty `hover` leaves the previous target. See the [Play guide](prototypes.md)
+for replay conditions, search limits and image metadata.
+
 `getPlayUrl` (top-level frame, 8 hours) and `createHandOffLink` (7 days, cannot be
 revoked) return links that open only on this computer. Do not present them as web
 share links, and create a hand-off link only when the person asks for one. `shareDesign`

@@ -5122,8 +5122,9 @@ fn mcp_explore_play_and_run_play_trace_end_to_end_including_overflow_and_contact
     assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "valid PNG signature");
     let cs_meta: Value = serde_json::from_str(blocks[1]["text"].as_str().expect("json")).expect("parse");
     assert_eq!(cs_meta["contactSheet"]["tilesRendered"], 4);
-    assert!(cs_meta["contactSheet"]["width"].as_u64().unwrap() > 100);
-    assert!(cs_meta["contactSheet"]["height"].as_u64().unwrap() > 100);
+    let tiles = cs_meta["contactSheet"]["tiles"].as_array().unwrap();
+    assert_eq!(tiles.len(), 4);
+    assert!(tiles.iter().all(|t| t["rendered"] == true), "{tiles:?}");
 
     // 3. runPlayTrace executes semantic click, #id click, Meta+k, navigate, advanceTime, back, setMode, resize + overflow.
     let (trace, is_err) = call(addr, &sid, "runPlayTrace", json!({
@@ -5177,6 +5178,10 @@ fn mcp_explore_play_and_run_play_trace_end_to_end_including_overflow_and_contact
     let trace_meta: Value = serde_json::from_str(trace_blocks[1]["text"].as_str().unwrap()).unwrap();
     assert_eq!(trace_meta["contactSheet"]["tilesRendered"], 3); // initial + 2 steps
 
+    let tiles = trace_meta["contactSheet"]["tiles"].as_array().unwrap();
+    assert_eq!(tiles.len(), 3);
+    assert!(tiles.iter().all(|t| t["rendered"] == true), "{tiles:?}");
+
     // 5. runPlayTrace with per-step capture: true returns individual step PNG block.
     let (_, step_cap) = post(addr, Some(&sid), &operation_request(5, "runPlayTrace", json!({
         "designId": design,
@@ -5203,4 +5208,76 @@ fn mcp_explore_play_and_run_play_trace_end_to_end_including_overflow_and_contact
         "steps": []
     }));
     assert!(is_err, "{empty_steps}");
+}
+
+#[test]
+fn mcp_play_uses_live_css_for_input_overflow_and_png_captures() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = crate::spawn("127.0.0.1:0", dir.path().join("sheet.db"), Default::default()).unwrap();
+    let sid = client(addr, "PlayLayout");
+    let design = call(addr, &sid, "createDesign", json!({"name":"PlayLayout"})).0["id"].clone();
+    let (written, err) = call(addr, &sid, "writeHtml", json!({
+        "designId": design,
+        "html": r#"<style>
+            #dynamic {width:60px;height:32px;background:#ff0000}
+            #dynamic:hover {width:440px;background:#0000ff}
+            #dynamic:focus {width:480px}
+            #responsive {width:500px;height:20px}
+            @media (max-width:200px) {#responsive {width:90px}}
+        </style><main style="width:400px;height:200px;background:#ffffff">
+            <div id="dynamic" data-name="Dynamic" tabindex="0"></div>
+            <div id="responsive" data-name="Responsive"></div>
+            <button id="ghost" aria-pressed="false" style="display:none">Ghost</button>
+            <button id="open" aria-expanded="false" aria-controls="popup" style="position:absolute;left:360px;top:80px;width:34px">Go</button>
+            <div id="popup" data-name="Popup" role="menu" data-side="bottom" hidden style="position:absolute;width:120px;height:26px">Popup</div>
+        </main>"#
+    }));
+    assert!(!err, "{written}");
+    let root = &written["rootIds"][0];
+    let (graph, err) = call(addr, &sid, "explorePlay", json!({
+        "designId": design, "rootId": root, "inputs": ["hover"]
+    }));
+    assert!(!err, "{graph}");
+    assert!(graph["states"].as_array().unwrap().iter().any(|s| {
+        s["path"][0]["kind"] == "hover" && s["overflowingNodes"].as_array().is_some_and(|hits|
+            hits.iter().any(|h| h["nodeId"] == written["namedIds"]["Dynamic"]))
+    }), "{graph}");
+    let (_, reply) = post(addr, Some(&sid), &operation_request(5, "runPlayTrace", json!({
+        "designId": design, "rootId": root, "contactSheet": true,
+        "steps":[
+            {"kind":"click","target":"#ghost"},
+            {"kind":"hover","target":"#dynamic","capture":true},
+            {"kind":"hover"},
+            {"kind":"key","key":"Tab"},
+            {"kind":"click","target":"#open"},
+            {"kind":"resize","width":180,"height":150,"capture":true}
+        ]
+    })));
+    let blocks = reply["result"]["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), 4, "{}", blocks.last().unwrap()["text"]);
+    let meta: Value = serde_json::from_str(blocks[3]["text"].as_str().unwrap()).unwrap();
+    let steps = &meta["steps"];
+    let over = |i: usize, name: &str| steps[i]["overflowingNodes"].as_array().is_some_and(|hits|
+        hits.iter().any(|h| h["nodeId"] == written["namedIds"][name] && h["edge"] == "right"));
+    assert_eq!(steps[0]["effect"], "noop");
+    assert!(steps[0]["reason"].is_string());
+    assert!(!over(0, "Dynamic") && over(1, "Dynamic") && !over(2, "Dynamic") && over(3, "Dynamic"), "{steps}");
+    assert!(over(4, "Popup"), "{steps}");
+    assert!(over(4, "Responsive") && !over(5, "Responsive"), "{steps}");
+    assert_eq!(meta["captures"][0]["contentIndex"], 1);
+    assert_eq!(meta["captures"][1]["width"], 180);
+    assert_eq!(meta["captures"][1]["height"], 150);
+    let bytes = crate::base64_decode(blocks[1]["data"].as_str().unwrap()).unwrap();
+    let pixels = image::load_from_memory(&bytes).unwrap().to_rgba8();
+    let [r, _, b, _] = pixels.get_pixel(180, 12).0;
+    assert!(b > 200 && r < 50, "hover state missing from PNG");
+    let (_, reply) = post(addr, Some(&sid), &operation_request(6, "runPlayTrace", json!({
+        "designId": design, "rootId": root, "contactSheet": true,
+        "steps": vec![json!({"kind":"advanceTime","ms":1,"capture":true}); 24]
+    })));
+    let blocks = reply["result"]["content"].as_array().unwrap();
+    let meta: Value = serde_json::from_str(blocks.last().unwrap()["text"].as_str().unwrap()).unwrap();
+    assert_eq!(meta["contactSheet"]["tilesOmitted"], 1);
+    assert_eq!(meta["captures"].as_array().unwrap().len(), 16);
+    assert_eq!(meta["omittedCaptureSteps"], json!([16,17,18,19,20,21,22,23]));
 }
