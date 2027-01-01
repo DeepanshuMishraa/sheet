@@ -36,21 +36,7 @@ impl Prototype {
     /// Resolve within the playing frame, never in another copy beside it.
     pub(super) fn labelled_input(&self, hit: &str) -> Option<NodeId> {
         let (doc, _, layout) = self.render.as_ref()?;
-        for id in parent_chain(doc, Some(hit), &self.current) {
-            let Some(e) = doc.element(&id) else { continue };
-            if matches!(e.tag.as_str(), "input" | "textarea" | "button" | "select" | "a") || is_control(e) {
-                return None;
-            }
-            if e.tag != "label" { continue; }
-            let name = e.attributes.get("for");
-            let root = if name.is_some() { &self.current } else { &id };
-            return doc.descendants(&doc.index(), root).into_iter().find(|child| {
-                layout.by_node.contains_key(child) && doc.element(child).is_some_and(|input| {
-                    targets::toggle(input) && name.is_none_or(|name| input.attributes.get("id") == Some(name))
-                })
-            });
-        }
-        None
+        sheet_model::play::labelled_input(doc, &self.current, hit, |id| layout.by_node.contains_key(id))
     }
 
     pub(crate) fn mobile_press(&self, ed: &Editor) -> Option<NodeId> {

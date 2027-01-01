@@ -42,7 +42,12 @@
       "compare":{"type":"boolean"},
       "includeImplicit":{"type":"boolean","default":true},
       "includeHidden":{"type":"boolean","default":true},
-      "includeUnbound":{"type":"boolean","default":true}
+      "includeUnbound":{"type":"boolean","default":true},
+      "maxStates":{"type":"integer","minimum":1,"maximum":64,"default":24},
+      "maxDepth":{"type":"integer","minimum":1,"maximum":16,"default":6},
+      "inputs":{"type":"array","minItems":1,"items":{"type":"string","enum":["click","key","hover","contextMenu","longPress","swipe","crown","delay"]}},
+      "contactSheet":{"type":"boolean","default":false},
+      "steps":{"type":"array","minItems":1,"maxItems":100,"items":{"type":"object","required":["kind"],"properties":{"kind":{"type":"string","enum":["click","hover","key","contextMenu","longPress","swipe","crown","setMode","resize","advanceTime"]}}}}
     }},
     "annotations":{"readOnlyHint":true},
     "operations":[
@@ -54,7 +59,9 @@
       {"op":"listVariables","required":["designId"]},
       {"op":"getPlayState","required":["designId"]},
       {"op":"getPlayUrl","required":["designId","rootId"],"optional":["device","compare"]},
-      {"op":"getInteractionGraph","required":["designId"],"optional":["rootId","includeImplicit","includeHidden","includeUnbound"]}
+      {"op":"getInteractionGraph","required":["designId"],"optional":["rootId","includeImplicit","includeHidden","includeUnbound"]},
+      {"op":"explorePlay","required":["designId"],"optional":["rootId","maxStates","maxDepth","inputs","device","contactSheet"]},
+      {"op":"runPlayTrace","required":["designId","steps"],"optional":["rootId","device","contactSheet"]}
     ]
   },
   {"name":"catalog","description":"Find design resources.",

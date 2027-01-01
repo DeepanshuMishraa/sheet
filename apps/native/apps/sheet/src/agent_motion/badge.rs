@@ -14,6 +14,8 @@ pub(super) fn action(a: &Activity) -> &'static str {
         "getComputedStyles" | "getWebCSS" => "Inspecting styles",
         "getTreeSummary" | "getWebDocument" | "getWebHTML" => "Reading layers",
         "getInteractionGraph" => "Checking interactions",
+        "explorePlay" => "Exploring Play states",
+        "runPlayTrace" => "Running Play trace",
         "getWebScreenshot" => "Checking canvas",
         "setVariables" => "Updating styles",
         "setText" => "Editing text",

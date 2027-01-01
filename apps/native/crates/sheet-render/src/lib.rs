@@ -18,6 +18,7 @@ pub mod paint;
 mod path;
 pub mod restyle;
 pub mod text_host;
+pub mod play;
 pub mod three;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod workers;

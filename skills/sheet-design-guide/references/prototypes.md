@@ -126,9 +126,48 @@ source element, while the changes they make in Play are temporary.
   frames). Add `data-sheet-static` to opt an intentionally decorative button or
   subtree out of unbound-control warnings. Error-level checks also appear
   inline in `writeHtml` and `setInteractions` `warnings`.
-- `getWebScreenshot` captures the authored default state. It does not prove a
-  click, navigation, delayed trigger, focus order, browser renderer, or CSS
-  animation. If you only used MCP, report which paths you inspected structurally.
+- Use `explorePlay { designId, rootId?, maxStates?, maxDepth?, inputs?, device?, contactSheet? }`
+  (via `inspect`) to run Sheet's headless Play explorer across both explicit
+  `data-sheet-interactions` and built-in ARIA/`data-state` controls without an
+  external browser. It deduplicates structurally equivalent states, bounds
+  exploration (`maxStates` 1–64 default 24, `maxDepth` 1–16 default 6,
+  reporting `summary.truncated`), returns each discovered state's shortest
+  reproducible `path`, checks
+  Taffy `overflowingNodes` per state, and flags `deadControls`,
+  `noOpInteractions`, `hiddenNeverShown` subtrees, `navigationTraps`, and
+  `unreachableFrames`. Pass `contactSheet: true` for a single labeled PNG grid
+  rendered by Sheet's native pipeline. Check `summary.truncated` and the
+  `inputs` filter before acting on a warning. A frame, panel or exit that the
+  search missed may still be reachable outside the paths it tried. When the
+  budget is tight, the explorer reserves room for follow-up actions and may
+  skip purely visual hover and focus states. Use `inputs: ["hover"]` for
+  controls available immediately. Include prerequisite inputs too. For example,
+  use `inputs: ["click", "hover"]` when a click opens the panel containing the
+  hover target, or omit `inputs` to explore all supported input types.
+  Replay a **nonempty** path as `steps` on the same design revision with the
+  same `rootId` and `device`. The initial state has an empty path and needs
+  no replay.
+- Use `runPlayTrace { designId, steps, rootId?, device?, contactSheet? }` (via
+  `inspect`) to execute a deterministic sequence of Play steps: `click` (by
+  `nodeId`, `#id`, or semantic `{ role, name }`), `hover`, `key` (with
+  `modifiers`), `contextMenu`, `longPress`, `swipe` (`direction`, `edge?`),
+  `crown` (`direction`, `steps?`), `setMode`, `resize` (`width`, `height`,
+  clamped to `resizeConstraints`), and `advanceTime` (`ms`, deterministic
+  virtual clock for `afterDelay`). Each step reports `effect` (`"changed"` or
+  `"noop"`), `changedAttributes`, `changedTexts`, `shownNodes`, `hiddenNodes`,
+  `navigatedTo`, `focusedNode`, `overflowingNodes`, and side effects.
+  Check `overflowIncomplete` for missing measurements or more than 20 edge crossings.
+  If a frame has no layout box, `overflowError` explains why that measurement is missing.
+  Other steps and states are still returned.
+- Both operations include at most 24 tiles in a `contactSheet`, including
+  the initial state. Check `contactSheet.tilesOmitted` and each tile's
+  `rendered`, `complete` and `skippedImages` fields. A trace also honors
+  `capture: true` on the first 16 steps requesting individual PNGs.
+  `captures[].contentIndex` maps successful images to MCP content blocks.
+  `omittedCaptureSteps` lists skipped zero-based step indices. Check `error`
+  if a requested image has no content index.
+- `getWebScreenshot` captures the authored default state. Use `explorePlay`
+  and `runPlayTrace` to verify interactions natively.
 - Check generated HTML or React in the actual delivery format. The browser and
   native renderer can differ. Recheck component interactions in the exported
   code, especially nested interactive instances.
