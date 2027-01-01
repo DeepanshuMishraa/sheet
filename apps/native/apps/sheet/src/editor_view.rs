@@ -2799,7 +2799,7 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx, sp
             // the selected frame instead of marqueeing its contents.
             if ed.tool == Tool::Select && !(mods.cmd || mods.ctrl)
                 && (deepest.as_deref().is_none_or(|id| ed.frame_background(id))
-                    || deepest.as_deref().is_some_and(|id| ed.pressed_selection(id).is_some_and(|held| held != id)))
+                    || !mods.shift && deepest.as_deref().is_some_and(|id| ed.pressed_selection(id).is_some_and(|held| held != id)))
             {
                 ed.hovered = None;
                 ed.gesture = Gesture::Selecting { start: p, now: None, frame: deepest };
@@ -2838,6 +2838,7 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx, sp
         Phase::Move if matches!(ed.gesture, Gesture::Reordering { .. }) => reorder_move(ed, d, at, tx),
         Phase::Move => {
             if let Gesture::Selecting { start, now: None, frame: Some(frame) } = &ed.gesture
+                && !d.press_mods().shift
                 && d.dx.hypot(d.dy) > crate::snapping::SLOP
                 && let Some(id) = ed.pressed_selection(frame)
             {
