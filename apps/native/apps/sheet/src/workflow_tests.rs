@@ -5248,7 +5248,7 @@ fn deep_layers_keep_indenting_and_unnamed_containers_take_their_labels() {
         for i in 0..11 {
             html.push_str(&format!("<div data-name='Level {i}' style='padding:6px'>"));
         }
-        html.push_str("<div class='card' style='padding:6px'><div aria-label='Summary panel' style='padding:6px'><span id='caption' style='display:block'>Hello</span></div></div>");
+        html.push_str("<div class='card' style='padding:6px'><div aria-label='Summary panel' style='padding:6px'><span id='caption' style='display:block'>Hello</span><span aria-label='Status' style='display:block'></span><span class='pill'><b>Wrapped</b></span></div></div>");
         for _ in 0..12 { html.push_str("</div>"); }
         let plan = ed.doc.import_html(&html, sheet_model::html::Target::Append { parent: None }).expect("import");
         ed.transact(db, sheet_model::Transaction::new("Import", plan.operations));
@@ -5279,6 +5279,12 @@ fn deep_layers_keep_indenting_and_unnamed_containers_take_their_labels() {
     assert!(names.iter().any(|n| n == "hero"), "{names:?}");
     assert!(names.iter().any(|n| n == "card"), "{names:?}");
     assert!(names.iter().any(|n| n == "Summary panel"), "{names:?}");
+    assert!(names.iter().any(|n| n == "Status"), "{names:?}");
+    assert!(names.iter().any(|n| n == "pill"), "{names:?}");
+    let deepest = rows.iter().max_by_key(|(_, depth)| *depth).map(|(id, _)| id).expect("deepest row");
+    let name = elements.iter().find(|e| e.key.as_deref() == Some(&format!("layer/{deepest}/name"))).expect("deepest name");
+    assert!(name.rect[2] > 10.0, "deep names stay visible: {:?}", name.rect);
+    assert!(name_x(deepest) + name.rect[2] <= 260.0, "deep names stay inside the default panel: {:?}", name.rect);
 }
 
 #[test]

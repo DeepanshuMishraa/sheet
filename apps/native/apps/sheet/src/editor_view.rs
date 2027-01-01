@@ -39,6 +39,14 @@ const ROW_PAD: f32 = 8.0;
 /// How far each level of the layers tree steps in.
 const INDENT: f32 = 14.0;
 
+/// A row's left offset for its depth. Full steps to depth 7, then shrinking steps that
+/// stay strictly increasing while keeping the expand mark and name inside the panel.
+fn layer_indent(depth: usize) -> f32 {
+    let full = depth.min(7) as f32 * INDENT;
+    let beyond = depth.saturating_sub(7) as f32;
+    full + 70.0 * (1.0 - (-beyond / 6.0).exp())
+}
+
 // ---------------------------------------------------------------------------------------------
 // Titlebar
 
@@ -239,7 +247,7 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
     // An unnamed layer that holds text is called by its text ("Try Daymark", not "span"); its
     // text node is folded into the row, so this is the only place the words show.
     let spoken = if generic && !kids.iter().any(|k| ed.doc.element(k).is_some()) { spoken_text(ed, kids) } else { None };
-    let tag = (generic && glyph != "type").then_some(name.as_str());
+    let tag = (generic && (glyph != "type" || name == "span")).then_some(name.as_str());
     let name = match (tag, spoken) {
         (Some("a"), Some(words)) => format!("Link: {words}"),
         (_, Some(words)) => words,
@@ -288,7 +296,7 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
     // One guide only: under the selected layer's mark, down through what it holds.
     let guide = match here {
         Band::Inside { up } => {
-            let x = ROW_PAD + (depth - up) as f32 * INDENT + 7.5;
+            let x = ROW_PAD + layer_indent(depth - up) + 7.5;
             Some(el().key(format!("layer/{id}/guide")).absolute(x, 0.0).size(1.0, LAYER_ROW).fill(group_tint.alpha(0.45)))
         }
         _ => None,
@@ -314,7 +322,7 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
     item
         .w_full()
         .h(LAYER_ROW)
-        .pl(ROW_PAD + depth as f32 * INDENT)
+        .pl(ROW_PAD + layer_indent(depth))
         .pr(8.0)
         .gap(8.0)
         .items_center()
