@@ -250,9 +250,13 @@ fn trigger_parts(trigger: &Trigger) -> (&'static str, Option<String>) {
         Trigger::Release => ("release", None),
         Trigger::Focus => ("focus", None),
         Trigger::Blur => ("blur", None),
-        Trigger::KeyDown { key } => ("keyDown", Some(key.clone())),
+        Trigger::KeyDown { key, .. } => ("keyDown", Some(key.clone())),
         Trigger::AfterDelay { ms } => ("afterDelay", Some(format!("{ms}ms"))),
         Trigger::ScrollInto => ("scrollInto", None),
+        Trigger::ContextMenu => ("contextMenu", None),
+        Trigger::LongPress { ms } => ("longPress", ms.map(|ms| format!("{ms}ms"))),
+        Trigger::Swipe { direction, .. } => ("swipe", Some(format!("{direction:?}").to_lowercase())),
+        Trigger::Crown { direction } => ("crown", Some(format!("{direction:?}").to_lowercase())),
     }
 }
 
@@ -876,7 +880,9 @@ fn trigger_can_fire(
         | Trigger::Press
         | Trigger::Release
         | Trigger::AfterDelay { .. }
-        | Trigger::ScrollInto => true,
+        | Trigger::ScrollInto
+        | Trigger::Crown { .. } => true,
+        Trigger::ContextMenu | Trigger::LongPress { .. } | Trigger::Swipe { .. } => !disabled,
     }
 }
 
