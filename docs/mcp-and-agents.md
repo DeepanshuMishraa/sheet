@@ -121,7 +121,7 @@ Connecting the MCP server and installing the design skill are separate steps. Cl
 
 If any managed guide file was modified locally, Sheet shows the changed paths and backs them up outside skill discovery before updating.
 
-## MCP tool catalog (19 tools, 68 operations)
+## MCP tool catalog (19 tools, 70 operations)
 
 - **Grouped:** `context`, `inspect`, `catalog`, `review`, `design`, `edit`, `insert`, `comment`, `sync`. Set `op` to the original operation name and pass its fields alongside `op`, never in `args`. For example, call `inspect` with `{"op":"getTreeSummary","designId":"…"}`.
 - **Standalone:** `getWebScreenshot`, `exportCode`, `writeHtml`, `setText`, `deleteDesign`, `resetInstance`, `exportDesign`, `stopSharing`, `replaceIcon`, `uploadAsset`. Pass the original fields without `op`.
@@ -136,7 +136,7 @@ The live `tools/list` exposes all 19 callable tools. For each group it lists the
 | --- | --- |
 | **Designs & orientation** | `listDesigns`, `createDesign`, `renameDesign`, `deleteDesign`, `getSelection`, `getTreeSummary`, `getWebDocument`, `getWebHTML`, `getWebCSS`, `getComputedStyles`, `checkFonts` |
 | **Pages, frames & editing** | `listPages`, `createPage`, `listFramePresets`, `createFrame`, `writeHtml`, `editLayer`, `setText`, `styleTextRange`, `applyWebTransaction`, `captureWebsite` |
-| **Variables & prototypes** | `listVariables`, `setVariables`, `setInteractions`, `getPlayState`, `getInteractionGraph` |
+| **Variables & prototypes** | `listVariables`, `setVariables`, `setInteractions`, `getPlayState`, `getInteractionGraph`, `explorePlay`, `runPlayTrace` |
 | **Components & code sync** | `listComponents`, `getComponent`, `importComponent`, `linkComponentUsage`, `previewComponentSync`, `confirmComponentSync`, `resetInstance` |
 | **[Three.js](#build-a-threejs-scene)** | `insertThree`, `exportCode` and `exportDesign` with `format: "three"` |
 | **UI kits** | `listUiKits`, `addUiKit`, `insertUiKit` |
@@ -144,6 +144,26 @@ The live `tools/list` exposes all 19 callable tools. For each group it lists the
 | **Comments & multi-agent** | `listComments`, `waitForComments`, `getCommentContext`, `createComment`, `replyToComment`, `editCommentMessage`, `reactToComment`, `claimComment`, `resolveComment`, `listAgents`, `finishWork` |
 | **Screenshots & exports** | `getWebScreenshot`, `exportDesign`, `exportCode` |
 | **Sharing & links** | `shareDesign`, `stopSharing`, `listShares`, `createHandOffLink`, `getPlayUrl` |
+
+### Explore and replay Play states
+
+Call `inspect` with `{"op":"explorePlay","designId":"…","contactSheet":true}`.
+Each state has a shortest input path. Check `summary.truncated` and the selected
+`inputs` before concluding that a frame is unreachable. Replay a nonempty path
+as `steps` in `runPlayTrace` with the same revision, `rootId` and `device`.
+
+```json
+{"op":"runPlayTrace","designId":"…","steps":[
+  {"kind":"click","target":{"role":"button","name":"Next"}},
+  {"kind":"advanceTime","ms":400},
+  {"kind":"resize","width":375,"height":667,"capture":true}
+]}
+```
+
+The grid includes up to 24 states including the initial state. The trace can
+also capture up to 16 individual steps. Check `contactSheet.tilesOmitted`,
+`omittedCaptureSteps` and each capture's `complete` flag.
+[Play inputs and diagnostics](../skills/sheet-design-guide/references/prototypes.md)
 
 ### Export an Expo project
 

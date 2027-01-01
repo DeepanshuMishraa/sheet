@@ -18,6 +18,8 @@ listVariables(designId)
 getPlayState(designId)
 getPlayUrl(compare?,designId,device?,rootId)
 getInteractionGraph(designId,includeHidden?,includeImplicit?,includeUnbound?,rootId?)
+explorePlay(contactSheet?,designId,device?,inputs?,maxDepth?,maxStates?,rootId?)
+runPlayTrace(contactSheet?,designId,device?,rootId?,steps)
 
 [catalog] readOnlyHint
 listFramePresets(group?)

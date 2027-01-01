@@ -11,6 +11,7 @@ use sheet_css::cascade::{DynamicState, LiveInputs};
 use sheet_css::style::Overflow;
 use sheet_model::frames::{APPLE_WATCH_46, DeviceFrame, IPHONE_18_PRO, ResizeConstraints, TerminalGrid};
 use sheet_model::controls::{Change, Controls};
+use sheet_model::play::{focusable, parent_chain};
 use sheet_model::interactions::{Action, CrownDirection, KeyMods, PreviewDevice, SwipeDirection, Transition, Trigger, web_url};
 use sheet_model::{Document, Node, NodeId, PageId};
 
@@ -206,39 +207,6 @@ fn tree_ids(doc: &Document, root: &str) -> Vec<NodeId> {
     std::iter::once(root.to_owned())
         .chain(doc.descendants(&doc.index(), root))
         .collect()
-}
-
-fn focusable(doc: &Document, id: &str) -> bool {
-    doc.element(id).is_some_and(|e| {
-        !e.attributes.contains_key("disabled")
-            && !e
-                .attributes
-                .get("tabindex")
-                .is_some_and(|value| value == "-1")
-            && (e.attributes.contains_key("tabindex")
-                || matches!(
-                    e.tag.as_str(),
-                    "input" | "textarea" | "button" | "select" | "summary"
-                )
-                || (e.tag == "a" && e.attributes.contains_key("href"))
-                || doc
-                    .interactions(id)
-                    .iter()
-                    .any(|item| item.trigger == Trigger::Click))
-    })
-}
-
-fn parent_chain(doc: &Document, from: Option<&str>, frame: &str) -> Vec<NodeId> {
-    let mut ids = Vec::new();
-    let mut at = from;
-    while let Some(id) = at {
-        ids.push(id.to_owned());
-        if id == frame {
-            return ids;
-        }
-        at = doc.nodes.get(id).and_then(Node::parent_id);
-    }
-    Vec::new()
 }
 
 /// Moves what is inside each scrolled container.
@@ -481,18 +449,7 @@ impl Prototype {
             }
         }
         for (id, styles) in &self.placed {
-            let Some(Node::Element(node)) = live.nodes.get_mut(id) else { continue };
-            node.styles.extend(styles.iter().map(|(key, value)| ((*key).into(), value.clone())));
-            if node.attributes.contains_key("hidden") { continue; }
-            // `z-index` orders siblings only, so what holds an open popup goes over the rest too.
-            for id in parent_chain(doc, Some(id), frame).iter().skip(1).filter(|id| *id != frame) {
-                if let Some(Node::Element(node)) = live.nodes.get_mut(id) {
-                    node.styles.insert("z-index".into(), "50".into());
-                    if node.styles.get("position").is_none_or(|p| p == "static") {
-                        node.styles.insert("position".into(), "relative".into());
-                    }
-                }
-            }
+            sheet_render::play::place(&mut live, frame, id, styles);
         }
         for (id, name) in &self.animation_names {
             if let Some(Node::Element(node)) = live.nodes.get_mut(id) {
@@ -932,48 +889,9 @@ impl Prototype {
             .is_some_and(|e| !e.attributes.contains_key("hidden") && e.attributes.contains_key("data-state"))
     }
 
-    /// The styles that put `target`, which was hidden until now, beside `trigger`, or in the
-    /// middle of the screen when it is a dialog. One laid out in the design's flow stays there.
     fn beside(&self, trigger: &str, target: &str) -> Option<Vec<(&'static str, String)>> {
         let (doc, _, layout) = self.render.as_ref()?;
-        let e = doc.element(target).filter(|e| e.styles.get("position").is_some_and(|p| p.starts_with("absolute")))?;
-        let rect = |id: &str| Some(layout.boxes[*layout.by_node.get(id)?].rect);
-        let frame = rect(&self.current)?;
-        // Layout measures an absolute box from its parent, positioned or not.
-        let [bx, by, bw, bh] = parent_chain(doc, Some(target), &self.current).iter().skip(1)
-            .find_map(|id| rect(id)).unwrap_or(frame);
-        let attr = |name: &str| e.attributes.get(name).map_or("", String::as_str);
-        let modal = attr("aria-modal") == "true";
-        let [x, y, w, h] = if modal { frame } else { rect(trigger)? };
-        let px = |v: f32| format!("{v}px");
-        let list = matches!(attr("role"), "listbox" | "menu");
-        let align = if list { "start" } else { attr("data-align") };
-        let (mut left, mut right, mut top, mut bottom) = ("auto".to_owned(), "auto".to_owned(), "auto".to_owned(), "auto".to_owned());
-        let (mut dx, mut dy) = ("0px", "0px");
-        let side = if modal { "" } else { attr("data-side") };
-        if matches!(side, "left" | "right") {
-            if side == "right" { left = px(x + w - bx) } else { right = px(bx + bw - x) }
-            match align {
-                "center" => { top = px(y + h / 2.0 - by); dy = "-50%"; }
-                "end" => bottom = px(by + bh - y - h),
-                _ => top = px(y - by),
-            }
-        } else {
-            match side {
-                "" => { top = px(y + h / 2.0 - by); dy = "-50%"; }
-                "top" => bottom = px(by + bh - y + 4.0),
-                _ => top = px(y + h - by + 4.0),
-            }
-            match align {
-                "center" => { left = px(x + w / 2.0 - bx); dx = "-50%"; }
-                "end" if !modal => right = px(bx + bw - x - w),
-                _ if modal => { left = px(x + w / 2.0 - bx); dx = "-50%"; }
-                _ => left = px(x - bx),
-            }
-        }
-        let mut styles = vec![("left", left), ("right", right), ("top", top), ("bottom", bottom), ("translate", format!("{dx} {dy}"))];
-        if attr("role") == "listbox" { styles.push(("min-width", px(w))); }
-        Some(styles)
+        sheet_render::play::beside(doc, layout, &self.current, trigger, target)
     }
 
     fn can_activate(&self, doc: &Document, id: &str) -> bool {

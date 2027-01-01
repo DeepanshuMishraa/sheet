@@ -197,7 +197,7 @@ fn skipped_images(images: &[sheet_render::capture::SkippedImage]) -> Value {
     }).collect())
 }
 
-fn add_diagnostics(metadata: &mut Value, shot: &Preview) {
+pub(crate) fn add_diagnostics(metadata: &mut Value, shot: &Preview) {
     metadata["complete"] = json!(shot.skipped_images.is_empty() && !shot.image.approximate);
     metadata["skippedImages"] = skipped_images(&shot.skipped_images);
     if shot.image.gpu_limited {

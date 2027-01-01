@@ -39,7 +39,7 @@ mod preview;
 #[cfg(not(target_arch = "wasm32"))]
 pub use preview::review;
 #[cfg(not(target_arch = "wasm32"))]
-pub use preview::{AtlasPage, PagePreview, Preview, PreviewOptions, ShaderSurface, SkippedImage, export_image_issues, page_atlas, page_preview, preview};
+pub use preview::{AtlasPage, PagePreview, Preview, PreviewOptions, ShaderSurface, SkippedImage, export_image_issues, page_atlas, page_preview, preview, preview_layout};
 
 /// The largest side a capture may have, in device pixels: GPUs refuse bigger textures.
 pub const MAX_SIDE: u32 = 8_192;
@@ -755,6 +755,11 @@ pub(crate) fn scene(doc: Arc<Document>, opts: &CaptureOptions<'_>, record: bool)
             .unwrap_or_else(|| lay_out_in(&doc, &page, size, opts.images))
     });
     crate::Images::note_observations((false, false, external));
+    scene_from_layout(doc, opts, record, size, styled, layout)
+}
+
+fn scene_from_layout(doc: Arc<Document>, opts: &CaptureOptions<'_>, record: bool, size: (f32, f32), styled: StyledTree, layout: Layout) -> Result<Scene, CaptureError> {
+    let page = opts.root.and_then(|id| page_of(&doc, id));
     let record_page = record && opts.root.is_none() && doc.nodes.len() >= crate::PARALLEL_NODES && crate::independent_part(&styled);
     let screen = opts.root
         .filter(|id| doc.nodes.get(*id).and_then(sheet_model::frames::DeviceFrame::of).is_some())

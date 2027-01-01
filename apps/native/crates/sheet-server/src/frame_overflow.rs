@@ -10,7 +10,7 @@ use sheet_render::Images;
 
 // Nested layout accumulates f32 offsets. Use the same threshold on both
 // snapshots so a tiny residual at a flush edge is not a new crossing.
-const EDGE_TOLERANCE_PX: f32 = 0.001;
+pub(crate) const EDGE_TOLERANCE_PX: f32 = 0.001;
 
 type Edges = HashMap<String, [f32; 4]>;
 
@@ -67,6 +67,10 @@ fn crossings(
     images: &Images,
 ) -> Result<Vec<(String, [f32; 4])>, ToolError> {
     let (_, layout) = sheet_render::lay_out(doc, &sheet_render::page_of(doc, frame), images);
+    layout_crossings(doc, frame, &layout)
+}
+
+pub(crate) fn layout_crossings(doc: &Document, frame: &str, layout: &sheet_layout::Layout) -> Result<Vec<(String, [f32; 4])>, ToolError> {
     // Rounding page coordinates here can turn a translation into a new crossing.
     let rect = |id: &str| layout.by_node.get(id).map(|&i| layout.boxes[i].rect);
     let bounds = rect(frame).ok_or_else(|| {
@@ -88,7 +92,7 @@ fn crossings(
 
 // Parallel frames can briefly share a pending decode. Retry once with the
 // same image store, then tell the caller if dimensions are still missing.
-fn measure<T>(layout: impl Fn() -> T) -> (T, bool) {
+pub(crate) fn measure<T>(layout: impl Fn() -> T) -> (T, bool) {
     let run = || Images::awaiting(|| Images::failing(&layout));
     let ((result, failed), pending) = run();
     if !pending {

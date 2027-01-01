@@ -1034,6 +1034,8 @@ impl Call<'_> {
                 Ok(json!({ "playing": state.is_some(), "state": state }))
             }
             "getInteractionGraph" => self.get_interaction_graph(args),
+            "explorePlay" => self.explore_play(args),
+            "runPlayTrace" => self.run_play_trace(args),
             "setInteractions" => self.set_interactions(args),
             "createHandOffLink" => crate::links::handoff(self, args),
             "shareDesign" => crate::share::share(self, args),
@@ -1569,7 +1571,7 @@ fn canvas_intent(name: &str, args: &Value, nodes: &[String]) -> Option<Intent> {
         }
         "getComputedStyles" | "getWebDocument" if args["nodeIds"].is_array() => CanvasTarget::Layers(args["nodeIds"].as_array()?.iter()
             .filter_map(Value::as_str).take(8).map(str::to_owned).collect()),
-        "getTreeSummary" | "getWebDocument" | "getWebScreenshot" | "getWebHTML" | "getWebCSS" | "getInteractionGraph" => {
+        "getTreeSummary" | "getWebDocument" | "getWebScreenshot" | "getWebHTML" | "getWebCSS" | "getInteractionGraph" | "explorePlay" | "runPlayTrace" => {
             opt_str(args, "rootId").map_or(CanvasTarget::Canvas, |id| CanvasTarget::Layers(vec![id.into()]))
         }
         "writeHtml" | "editLayer" | "styleTextRange" | "setText" | "insertIcon" | "insertSvg" | "insertShader" | "insertThree" | "insertUiKit" | "styleIcon" | "replaceIcon" | "styleShader"

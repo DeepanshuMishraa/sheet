@@ -146,18 +146,9 @@ impl Prototype {
         let node = &styled.nodes[i];
         if Input::of(node.tag().unwrap_or_default(), &node.attributes) != Some(Input::Range) { return false; }
         let range = RangeInput::from_attributes(&node.attributes);
-        let step = range.step.unwrap_or((range.max - range.min) / 100.);
-        let dx = if node.style.direction == Direction::Rtl { -step } else { step };
-        let next = match key {
-            Key::Left => range.value - dx,
-            Key::Right => range.value + dx,
-            Key::Up => range.value + step,
-            Key::Down => range.value - step,
-            Key::Home => range.min,
-            Key::End => range.max,
-            _ => return false,
-        };
-        self.set(id.to_owned(), "value", Some(value_text(range.snap(next))));
+        let Some(key) = super::key_name(key) else { return false };
+        let Some(value) = range.key_value(&key, node.style.direction == Direction::Rtl) else { return false };
+        self.set(id.to_owned(), "value", Some(value));
         true
     }
 }
