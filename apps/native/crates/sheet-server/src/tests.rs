@@ -2868,6 +2868,18 @@ fn play_browser_serves_a_read_only_scoped_frame_with_live_revision() {
     let win_path = &win_url[win_url.find("/api/play/").expect("play path")..];
     let win_frame = get(addr, &format!("{win_path}/frame"));
     assert!(win_frame.contains("data-sheet-play-resize=\"480,320,960,640,1280,900\""));
+
+    // Terminal preset exposes cols/rows and data-sheet-play-terminal in Browser Play.
+    let term_presets = tool("listFramePresets", json!({ "group": "terminal" }));
+    assert_eq!(term_presets[0]["presets"][0]["cols"], 80);
+    assert_eq!(term_presets[0]["presets"][0]["rows"], 24);
+    let term = tool("createFrame", json!({ "designId": design, "preset": "80x24", "name": "Dashboard TUI" }));
+    assert_eq!(term["terminal"], json!({ "cols": 80, "rows": 24 }));
+    let term_id = term["frameId"].as_str().expect("terminal frame id");
+    let term_url = crate::play::url(addr, dir.path(), design, term_id).expect("terminal play url");
+    let term_path = &term_url[term_url.find("/api/play/").expect("play path")..];
+    let term_frame = get(addr, &format!("{term_path}/frame"));
+    assert!(term_frame.contains("data-sheet-play-terminal=\"80x24\""));
 }
 
 mod benchmarks;

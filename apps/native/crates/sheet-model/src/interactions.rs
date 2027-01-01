@@ -19,10 +19,18 @@ pub enum PreviewDevice {
     Phone,
     Tablet,
     Desktop,
+    Terminal,
 }
 
 impl PreviewDevice {
-    pub const OPTIONS: [Self; 5] = [Self::Frame, Self::Watch, Self::Phone, Self::Tablet, Self::Desktop];
+    pub const OPTIONS: [Self; 6] = [
+        Self::Frame,
+        Self::Watch,
+        Self::Phone,
+        Self::Tablet,
+        Self::Desktop,
+        Self::Terminal,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -31,6 +39,7 @@ impl PreviewDevice {
             Self::Phone => "Phone",
             Self::Tablet => "Tablet",
             Self::Desktop => "Desktop",
+            Self::Terminal => "Terminal",
         }
     }
 
@@ -41,6 +50,7 @@ impl PreviewDevice {
             Self::Phone => "phone",
             Self::Tablet => "tablet",
             Self::Desktop => "desktop",
+            Self::Terminal => "terminal",
         }
     }
 
@@ -70,6 +80,7 @@ impl PreviewDevice {
             Self::Phone => Some((402.0, 874.0)),
             Self::Tablet => Some((820.0, 1180.0)),
             Self::Desktop => Some((1440.0, 900.0)),
+            Self::Terminal => Some((720.0, 432.0)),
         }
     }
 
@@ -83,6 +94,16 @@ impl PreviewDevice {
                 .filter(|value| value.is_finite() && *value >= 1.0)
                 .unwrap_or(fallback)
         };
+        if self == Self::Terminal {
+            if let Some(grid) = element
+                .and_then(|e| e.attributes.get(crate::frames::TERMINAL_ATTRIBUTE))
+                .and_then(|raw| crate::frames::TerminalGrid::parse(raw))
+            {
+                let (w, h) = grid.pixels();
+                return (w as f32, h as f32);
+            }
+            return (720.0, 432.0);
+        }
         if self == Self::Watch {
             if let Some(watch) = element.and_then(|e| crate::frames::DeviceFrame::watch_from_attributes(&e.attributes)) {
                 return watch.preset.screen_size(length("width", watch.preset.width as f32));

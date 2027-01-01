@@ -2567,6 +2567,37 @@ fn watch_preview_device_detects_presets_and_applies_scroll_viewport() {
 }
 
 #[test]
+fn terminal_presets_and_grid_metadata_strip_on_export() {
+    use crate::frames::{
+        FrameSpec, TERMINAL_80X24, TERMINAL_ATTRIBUTE, TerminalGrid, find_preset,
+        frame_node_from_preset,
+    };
+    use crate::interactions::PreviewDevice;
+
+    assert_eq!(find_preset("terminal"), Some(TERMINAL_80X24));
+    assert_eq!(find_preset("80x24"), Some(TERMINAL_80X24));
+    assert_eq!(find_preset("120×40").map(|p| (p.width, p.height)), Some((1080.0, 720.0)));
+    assert_eq!(PreviewDevice::from_key("terminal"), Some(PreviewDevice::Terminal));
+    assert_eq!(TerminalGrid::parse("100×30"), Some(TerminalGrid::new(100, 30)));
+    assert_eq!(TerminalGrid::parse("5x5"), None);
+
+    let node = frame_node_from_preset(
+        FrameSpec { parent: None, order: 1.0, name: "TUI", width: 720.0, height: 432.0, left: 0.0, top: 0.0 },
+        Some(TERMINAL_80X24),
+        None,
+    );
+    assert_eq!(TerminalGrid::of(&node), Some(TerminalGrid::new(80, 24)));
+    let el = node.as_element().expect("element");
+    assert_eq!(PreviewDevice::Terminal.viewport(Some(el)), (720.0, 432.0));
+
+    let doc = Document::empty("d", "TUI", 0.0)
+        .apply(&Transaction::new("Insert", vec![Operation::NodeInsert { node }]))
+        .unwrap()
+        .document;
+    assert!(!doc.to_html().contains(TERMINAL_ATTRIBUTE));
+}
+
+#[test]
 fn deleting_page_one_promotes_the_next_page_and_deleting_a_page_removes_its_layers() {
     use crate::frames::{FrameSpec, PageSpec, frame_node, page_node};
 

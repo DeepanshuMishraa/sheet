@@ -299,6 +299,7 @@ fn symbol(group: &str) -> &'static Icon {
         "desktop" => mark!("desktop", r#"<rect x="1.25" y="2" width="13.5" height="9.5" rx="2"/><path d="M8 11.5V14m-2.5 0h5"/>"#),
         "presentation" => mark!("presentation", r#"<path d="M1 2h14M2 2v6.5Q2 10 3.5 10h9Q14 10 14 8.5V2M5 14l3-4 3 4"/>"#),
         "smartwatch" => mark!("watch", r#"<rect x="3.25" y="3.5" width="9.5" height="9" rx="2.5"/><path d="m5 3.5.75-2.25h4.5L11 3.5m-6 9 .75 2.25h4.5L11 12.5"/>"#),
+        "terminal" => mark!("terminal", r#"<rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="m4.5 6.5 2.5 2-2.5 2M8.5 10.5h3"/>"#),
         "paper" => mark!("paper", r#"<path d="M9 1.5H4.75a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h6.5a2 2 0 0 0 2-2V5.75ZM9 1.5v3a1.25 1.25 0 0 0 1.25 1.25h3"/>"#),
         "social" => mark!("social", r#"<path d="M3 2h6a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H6l-3 2V9a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Zm10 4a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2v1.5L10.5 13H8a2 2 0 0 1-2-2"/>"#),
         _ => &FRAME_TOOL,

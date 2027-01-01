@@ -3,5 +3,10 @@
     "icon": "viewfinder",
     "title": "Get around big pages",
     "detail": "Preview and jump to frames from the corner of the canvas, search them all in a grid and switch pages from the title bar."
+  },
+  {
+    "icon": "keyboard",
+    "title": "Play desktop, watch and terminal prototypes",
+    "detail": "Bind modifier shortcuts, right-click menus, long-press, edge swipes and Digital Crown turns; drag constrained desktop windows live; preview Apple Watch with an Always-On toggle; and test terminal presets in keyboard-only Play with a pressed-key HUD."
   }
 ]

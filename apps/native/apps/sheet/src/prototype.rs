@@ -9,7 +9,7 @@ use std::time::Duration;
 use rune::{Drag, Key, KeyEvent, Phase, Tx};
 use sheet_css::cascade::{DynamicState, LiveInputs};
 use sheet_css::style::Overflow;
-use sheet_model::frames::{APPLE_WATCH_46, DeviceFrame, IPHONE_18_PRO, ResizeConstraints};
+use sheet_model::frames::{APPLE_WATCH_46, DeviceFrame, IPHONE_18_PRO, ResizeConstraints, TerminalGrid};
 use sheet_model::controls::{Change, Controls};
 use sheet_model::interactions::{Action, CrownDirection, PreviewDevice, SwipeDirection, Transition, Trigger, web_url};
 use sheet_model::{Document, Node, NodeId, PageId};
@@ -88,6 +88,7 @@ pub(crate) struct Prototype {
     play_sizes: HashMap<NodeId, (f32, f32)>,
     window_resize: Option<WindowResize>,
     always_on: bool,
+    pub(super) key_hud: Vec<(String, f64)>,
     timers: Vec<(f64, NodeId, String, u32)>,
     visible: HashSet<NodeId>,
     scroll_triggers: Vec<NodeId>,
@@ -136,6 +137,7 @@ pub(crate) enum Device {
     Tablet,
     Phone,
     Watch,
+    Terminal,
 }
 
 impl Device {
@@ -147,6 +149,7 @@ impl Device {
             PreviewDevice::Phone => Some(Self::Phone),
             PreviewDevice::Tablet => Some(Self::Tablet),
             PreviewDevice::Desktop => Some(Self::Desktop),
+            PreviewDevice::Terminal => Some(Self::Terminal),
         }
     }
 
@@ -156,6 +159,7 @@ impl Device {
             Self::Tablet => tr!("Tablet"),
             Self::Phone => tr!("Phone"),
             Self::Watch => tr!("Watch"),
+            Self::Terminal => tr!("Terminal"),
         }
     }
 
@@ -165,6 +169,7 @@ impl Device {
             Self::Tablet => "tablet",
             Self::Phone => "phone",
             Self::Watch => "watch",
+            Self::Terminal => "terminal",
         }
     }
 }
@@ -318,6 +323,7 @@ impl Prototype {
             play_sizes: HashMap::new(),
             window_resize: None,
             always_on: false,
+            key_hud: Vec::new(),
             timers: Vec::new(),
             visible: HashSet::new(),
             scroll_triggers: Vec::new(),
@@ -357,6 +363,7 @@ impl Prototype {
         self.crown_acc = 0.0;
         self.crown_at = 0.0;
         self.window_resize = None;
+        self.key_hud.clear();
         self.visible.clear();
         self.animations.clear();
         self.animating = false;
@@ -387,6 +394,21 @@ impl Prototype {
         (!self.inline)
             .then(|| doc.nodes.get(&self.current).and_then(ResizeConstraints::of))
             .flatten()
+    }
+
+    pub(crate) fn terminal_grid(&self, doc: &Document) -> Option<TerminalGrid> {
+        doc.nodes.get(&self.current).and_then(TerminalGrid::of)
+    }
+
+    fn record_key_hud(&mut self, event: &KeyEvent, clock: f64, tx: &mut Tx) {
+        let Some(label) = format_key_hud(event) else { return };
+        let until = clock + 1.8;
+        self.key_hud.push((label, until));
+        if self.key_hud.len() > 4 {
+            let drain = self.key_hud.len() - 4;
+            self.key_hud.drain(0..drain);
+        }
+        tx.wake_after(Duration::from_millis(1800));
     }
 
     fn resizable_viewport(&self, doc: &Document) -> Option<(f32, f32)> {
@@ -1370,6 +1392,12 @@ impl Editor {
         let Some(mut play) = self.prototype.take() else {
             return;
         };
+        if play.terminal_grid(&self.doc).is_some() {
+            play.hovered = None;
+            tx.live_only();
+            self.show_prototype(play);
+            return;
+        }
         let hit = point.and_then(|point| self.play_hit(&play, point));
         if hit != play.hovered {
             let previous = parent_chain(&self.doc, play.hovered.as_deref(), &play.current);
@@ -1459,6 +1487,11 @@ impl Editor {
                 tx.live_only();
                 return;
             }
+        }
+        if self.prototype.as_ref().is_some_and(|play| play.terminal_grid(&self.doc).is_some()) {
+            // Terminal / TUI frames run in keyboard-only Play mode.
+            tx.live_only();
+            return;
         }
         if self.prototype.as_ref().is_some_and(|play| play.scenes.any()) {
             let hit = self.prototype.as_ref().filter(|_| drag.phase == Phase::Down).and_then(|play| self.play_hit(play, point));
@@ -1585,6 +1618,11 @@ impl Editor {
         let Some(mut play) = self.prototype.take() else {
             return false;
         };
+        if play.terminal_grid(&self.doc).is_some() {
+            tx.live_only();
+            self.show_prototype(play);
+            return false;
+        }
         let mut hit = self.play_hit(&play, point);
         if matches!(
             hit.as_deref().and_then(|id| self.doc.nodes.get(id)),
@@ -1718,6 +1756,9 @@ impl Editor {
         let Some(mut play) = self.prototype.take() else {
             return false;
         };
+        if play.terminal_grid(&self.doc).is_some() && !(event.key == Key::Escape && event.mods.is_empty()) {
+            play.record_key_hud(event, tx.clock(), tx);
+        }
         if event.key == Key::Escape {
             let target = if !event.mods.is_empty() {
                 play.focused
@@ -1838,6 +1879,16 @@ impl Editor {
             return true;
         }
         let mut changed = false;
+        if !play.key_hud.is_empty() {
+            let before = play.key_hud.len();
+            play.key_hud.retain(|(_, until)| *until > clock);
+            if play.key_hud.len() != before {
+                changed = true;
+            }
+            if let Some(next) = play.key_hud.iter().map(|(_, until)| *until).reduce(f64::min) {
+                tx.wake_after(Duration::from_secs_f64((next - clock).max(0.0)));
+            }
+        }
         if let Some(until) = play.hotspots_until {
             if until <= clock {
                 play.hotspots_until = None;
@@ -1985,6 +2036,32 @@ fn key_name(key: &Key) -> Option<Cow<'_, str>> {
         Key::Function(n) => Some(Cow::Owned(format!("F{n}"))),
         _ => None,
     }
+}
+
+fn format_key_hud(event: &KeyEvent) -> Option<String> {
+    let named = key_name(&event.key)?;
+    let (meta, ctrl, alt, shift) = key_modifiers(event);
+    let mut parts: Vec<String> = Vec::new();
+    if ctrl { parts.push("Ctrl".into()); }
+    if alt { parts.push(if cfg!(target_os = "macos") { "⌥" } else { "Alt" }.into()); }
+    if shift && (named.chars().count() > 1 || named == " " || meta || ctrl || alt) {
+        parts.push(if cfg!(target_os = "macos") { "⇧" } else { "Shift" }.into());
+    }
+    if meta { parts.push(if cfg!(target_os = "macos") { "⌘" } else { "Meta" }.into()); }
+    let keycap = match named.as_ref() {
+        "ArrowUp" => "↑".into(),
+        "ArrowDown" => "↓".into(),
+        "ArrowLeft" => "←".into(),
+        "ArrowRight" => "→".into(),
+        "Enter" => "↵".into(),
+        "Backspace" => "⌫".into(),
+        "Escape" => "Esc".into(),
+        " " => "Space".into(),
+        other if other.len() == 1 && (meta || ctrl || alt) => other.to_ascii_uppercase(),
+        other => other.to_owned(),
+    };
+    parts.push(keycap);
+    Some(parts.join("+"))
 }
 
 fn clipped_rect(rect: [f32; 4], clip: [f32; 4]) -> Option<[f32; 4]> {
@@ -2184,7 +2261,31 @@ pub(crate) fn play_bar(t: &crate::theme::Theme, ed: &Editor) -> rune::El {
         })))
         .pin(None, Some(16.0), Some(16.0), None);
     let mut bar = el().w_full().h_full().child(exit).child(previews);
-    if current == Some(Device::Watch) {
+    if let Some(grid) = play.terminal_grid(&ed.doc) {
+        let mut stack = col().pin(Some(0.), None, Some(0.), Some(16.)).gap(8.).items_center();
+        if !play.key_hud.is_empty() {
+            let mut hud = row().key("prototype/key-hud").gap(6.).items_center();
+            for (i, (chord, _)) in play.key_hud.iter().enumerate() {
+                hud = hud.child(
+                    chrome_glass(
+                        t,
+                        row().key(format!("prototype/key-hud/{i}")).h(26.).px(9.).radius(7.).items_center(),
+                        7.,
+                    )
+                    .child(label(chord, ty::MONO_XS, t.ink)),
+                );
+            }
+            stack = stack.child(hud);
+        }
+        let badge = chrome_glass(
+            t,
+            row().key("prototype/terminal/badge").h(28.).px(10.).gap(6.).radius(10.).items_center(),
+            10.,
+        )
+        .child(crate::icons::icon("keyboard", 13., t.muted_fg))
+        .child(label(format!("{} · {}", grid.label(), tr!("Keyboard only")), ty::MONO_XS, t.ink));
+        bar = bar.child(stack.child(badge));
+    } else if current == Some(Device::Watch) {
         let on = play.always_on;
         let aod = chrome_glass(
             t,

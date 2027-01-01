@@ -14,9 +14,14 @@ pub const DEVICE_ATTRIBUTE: &str = "data-sheet-device";
 pub const SCREEN_PRESET_ATTRIBUTE: &str = "data-sheet-screen-preset";
 /// Live Play window resize bounds (`{ min, default, max? }`). Markup exports omit this attribute.
 pub const RESIZE_CONSTRAINTS_ATTRIBUTE: &str = "data-sheet-resize-constraints";
+/// Terminal / TUI cell grid metadata (`"<cols>x<rows>"`). Markup exports omit this attribute.
+pub const TERMINAL_ATTRIBUTE: &str = "data-sheet-terminal";
+pub const TERMINAL_CELL_WIDTH: f64 = 9.0;
+pub const TERMINAL_CELL_HEIGHT: f64 = 18.0;
 pub const PIXEL_11: FramePreset = p("Google Pixel 11", 412.0, 924.0);
 pub const IPHONE_18_PRO: FramePreset = p("iPhone 18 Pro", 402.0, 874.0);
 pub const APPLE_WATCH_46: FramePreset = p("Apple Watch 46mm", 208.0, 248.0);
+pub const TERMINAL_80X24: FramePreset = p("Terminal 80×24", 80.0 * TERMINAL_CELL_WIDTH, 24.0 * TERMINAL_CELL_HEIGHT);
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -91,6 +96,55 @@ impl ResizeConstraints {
                 "{},{},{},{}",
                 self.min.width, self.min.height, self.default.width, self.default.height
             ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TerminalGrid {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl TerminalGrid {
+    pub const fn new(cols: u16, rows: u16) -> Self {
+        Self { cols, rows }
+    }
+
+    pub const fn pixels(self) -> (f64, f64) {
+        (self.cols as f64 * TERMINAL_CELL_WIDTH, self.rows as f64 * TERMINAL_CELL_HEIGHT)
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let normalized = raw.trim().to_ascii_lowercase().replace('×', "x");
+        let (c, r) = normalized.split_once('x')?;
+        let cols: u16 = c.trim().parse().ok()?;
+        let rows: u16 = r.trim().parse().ok()?;
+        ((20..=400).contains(&cols) && (6..=200).contains(&rows)).then_some(Self { cols, rows })
+    }
+
+    pub fn encode(self) -> String {
+        format!("{}x{}", self.cols, self.rows)
+    }
+
+    pub fn label(self) -> String {
+        format!("{}×{}", self.cols, self.rows)
+    }
+
+    pub fn of(node: &Node) -> Option<Self> {
+        node.as_element()?
+            .attributes
+            .get(TERMINAL_ATTRIBUTE)
+            .and_then(|raw| Self::parse(raw))
+    }
+
+    pub fn for_preset(name: &str) -> Option<Self> {
+        match name {
+            "Terminal 80×24" => Some(Self::new(80, 24)),
+            "Terminal 100×30" => Some(Self::new(100, 30)),
+            "Terminal 120×40" => Some(Self::new(120, 40)),
+            "Terminal 160×48" => Some(Self::new(160, 48)),
+            _ => None,
         }
     }
 }
@@ -250,6 +304,12 @@ pub const FRAME_PRESET_GROUPS: &[FramePresetGroup] = &[
         p("Apple Watch 44mm", 184.0, 224.0), p("Apple Watch 42mm", 187.0, 223.0), p("Apple Watch 41mm", 176.0, 215.0),
         p("Apple Watch 40mm", 162.0, 197.0),
     ] },
+    FramePresetGroup { id: "terminal", label: "Terminal", presets: &[
+        TERMINAL_80X24,
+        p("Terminal 100×30", 100.0 * TERMINAL_CELL_WIDTH, 30.0 * TERMINAL_CELL_HEIGHT),
+        p("Terminal 120×40", 120.0 * TERMINAL_CELL_WIDTH, 40.0 * TERMINAL_CELL_HEIGHT),
+        p("Terminal 160×48", 160.0 * TERMINAL_CELL_WIDTH, 48.0 * TERMINAL_CELL_HEIGHT),
+    ] },
     FramePresetGroup { id: "paper", label: "Paper", presets: &[
         p("A4", 595.0, 842.0), p("A5", 420.0, 595.0), p("A6", 297.0, 420.0), p("Letter", 612.0, 792.0), p("Tabloid", 792.0, 1224.0),
     ] },
@@ -271,6 +331,10 @@ pub fn find_preset(name: &str) -> Option<FramePreset> {
         "android" | "pixel" => return Some(PIXEL_11),
         "ios" | "iphone" => return Some(IPHONE_18_PRO),
         "watch" | "apple watch" => return Some(APPLE_WATCH_46),
+        "terminal" | "tui" | "80x24" | "80×24" => return Some(TERMINAL_80X24),
+        "100x30" | "100×30" => return Some(p("Terminal 100×30", 100.0 * TERMINAL_CELL_WIDTH, 30.0 * TERMINAL_CELL_HEIGHT)),
+        "120x40" | "120×40" => return Some(p("Terminal 120×40", 120.0 * TERMINAL_CELL_WIDTH, 40.0 * TERMINAL_CELL_HEIGHT)),
+        "160x48" | "160×48" => return Some(p("Terminal 160×48", 160.0 * TERMINAL_CELL_WIDTH, 48.0 * TERMINAL_CELL_HEIGHT)),
         _ => {}
     }
     FRAME_PRESET_GROUPS.iter().flat_map(|g| g.presets.iter()).find(|p| p.name.to_lowercase() == wanted).copied()
@@ -401,6 +465,8 @@ pub fn frame_node_from_preset(spec: FrameSpec<'_>, preset: Option<FramePreset>, 
     }
     if let Some(device) = device {
         attributes.insert(DEVICE_ATTRIBUTE.into(), device.id.to_owned());
+    } else if let Some(p) = preset && let Some(grid) = TerminalGrid::for_preset(p.name) {
+        attributes.insert(TERMINAL_ATTRIBUTE.into(), grid.encode());
     } else if let Some(p) = preset && p.width >= p.height && p.mockup().is_some_and(DeviceFrame::is_mobile) {
         attributes.insert(SCREEN_PRESET_ATTRIBUTE.into(), p.name.to_owned());
     }

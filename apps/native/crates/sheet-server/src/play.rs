@@ -25,6 +25,7 @@ const FRAME_ATTR: &str = "data-sheet-play-frame";
 const SIZE_ATTR: &str = "data-sheet-play-size";
 const RESIZE_ATTR: &str = "data-sheet-play-resize";
 const WATCH_ATTR: &str = "data-sheet-play-watch";
+const TERMINAL_ATTR: &str = "data-sheet-play-terminal";
 const STILL_ATTR: &str = "data-sheet-play-still";
 const HIT_ATTR: &str = "data-sheet-play-hit";
 static CAPTURE: Mutex<()> = Mutex::new(());
@@ -188,6 +189,7 @@ fn scope(doc: &Document, index: &sheet_model::Index, root: &str) -> Option<Docum
                         | SIZE_ATTR
                         | RESIZE_ATTR
                         | WATCH_ATTR
+                        | TERMINAL_ATTR
                         | STILL_ATTR
                         | HIT_ATTR
                 )
@@ -295,14 +297,16 @@ fn configure_frames(doc: &mut Document, device: PreviewDevice, still_root: &str)
                 sheet_model::frames::DeviceFrame::watch_from_attributes(&e.attributes)
                     .or_else(|| (device == PreviewDevice::Watch).then(|| sheet_model::frames::APPLE_WATCH_46.mockup()).flatten())
             });
+            let terminal = doc.nodes.get(id).and_then(sheet_model::frames::TerminalGrid::of)
+                .or_else(|| (device == PreviewDevice::Terminal).then_some(sheet_model::frames::TerminalGrid::new(80, 24)));
             let size = match (device, resize) {
                 (PreviewDevice::Frame | PreviewDevice::Desktop, Some(c)) => (c.default.width, c.default.height),
                 _ => viewport(doc, id, device),
             };
-            (id.clone(), size, resize, watch)
+            (id.clone(), size, resize, watch, terminal)
         })
         .collect();
-    for (id, (w, h), resize, watch) in frames {
+    for (id, (w, h), resize, watch, terminal) in frames {
         if let Some(Node::Element(root)) = doc.nodes.get_mut(&id) {
             device.apply_viewport(root, (w, h));
             if let Some(constraints) = resize {
@@ -316,6 +320,9 @@ fn configure_frames(doc: &mut Document, device: PreviewDevice, still_root: &str)
             if let Some(watch) = watch.filter(|_| device == PreviewDevice::Watch || device == PreviewDevice::Frame) {
                 let radius = (watch.corner_radius as f64 * watch.scale(w.into(), h.into()).max(0.1)).round();
                 root.attributes.insert(WATCH_ATTR.into(), radius.to_string());
+            }
+            if let Some(grid) = terminal.filter(|_| device == PreviewDevice::Terminal || device == PreviewDevice::Frame) {
+                root.attributes.insert(TERMINAL_ATTR.into(), grid.encode());
             }
             root.attributes.insert(SIZE_ATTR.into(), format!("{w},{h}"));
         }
@@ -629,7 +636,7 @@ pub(super) fn serve(request: Request, db: &Db, db_path: &Path, bound: SocketAddr
             let script = include_str!("play_frame.js");
             let end = page.len() - "</body></html>".len();
             page.insert_str(end, &format!(
-                "<style nonce=\"{nonce}\">[{FRAME_ATTR}][hidden]{{display:none!important}}                .sheet-play-still{{position:absolute;inset:0;width:100%;height:100%;border-radius:inherit;pointer-events:none}}                [data-sheet-play-hotspots] :is(a[href],button,input,textarea,select,summary,[{HIT_ATTR}]){{outline:2px solid #467cff!important;outline-offset:2px}}</style>                <script nonce=\"{nonce}\">{script}</script>"
+                "<style nonce=\"{nonce}\">[{FRAME_ATTR}][hidden]{{display:none!important}}                [{TERMINAL_ATTR}]{{pointer-events:none!important;user-select:none}}                .sheet-play-still{{position:absolute;inset:0;width:100%;height:100%;border-radius:inherit;pointer-events:none}}                [data-sheet-play-hotspots] :is(a[href],button,input,textarea,select,summary,[{HIT_ATTR}]){{outline:2px solid #467cff!important;outline-offset:2px}}</style>                <script nonce=\"{nonce}\">{script}</script>"
             ));
             html(
                 request,

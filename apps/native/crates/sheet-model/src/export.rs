@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use crate::{Condition, Document, Namespace, Node, NodeId, Props, StyleRule, StyleSheet, frames, interactions};
 
 fn editor_attribute(key: &str) -> bool {
-    matches!(key, frames::DEVICE_ATTRIBUTE | frames::SCREEN_PRESET_ATTRIBUTE | frames::RESIZE_CONSTRAINTS_ATTRIBUTE | crate::export_presets::ATTRIBUTE)
+    matches!(key, frames::DEVICE_ATTRIBUTE | frames::SCREEN_PRESET_ATTRIBUTE | frames::RESIZE_CONSTRAINTS_ATTRIBUTE | frames::TERMINAL_ATTRIBUTE | crate::export_presets::ATTRIBUTE)
         || frames::status::attribute(key)
 }
 

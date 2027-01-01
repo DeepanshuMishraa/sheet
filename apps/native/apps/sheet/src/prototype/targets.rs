@@ -240,6 +240,7 @@ impl Editor {
         if scope.iter().any(|&id| doc.element(id).is_some_and(|e| {
             e.attributes.get(sheet_model::three::ATTRIBUTE).is_some_and(|s| sheet_model::three::Scene::parse(s).is_ok())
                 || e.attributes.get(sheet_model::frames::RESIZE_CONSTRAINTS_ATTRIBUTE).is_some_and(|s| sheet_model::frames::ResizeConstraints::decode(s).is_some())
+                || e.attributes.get(sheet_model::frames::TERMINAL_ATTRIBUTE).is_some_and(|s| sheet_model::frames::TerminalGrid::parse(s).is_some())
                 || (text_field(e) && !e.attributes.contains_key("readonly") && focusable(doc, id))
                 || sheet_model::controls::Input::of(&e.tag, &e.attributes).is_some()
                 || link(e).is_some() || sheet_model::controls::is_control(e)
@@ -342,6 +343,9 @@ impl Editor {
     }
 
     pub(super) fn screen_device(&self, id: &str) -> Option<Device> {
+        if self.doc.nodes.get(id).and_then(sheet_model::frames::TerminalGrid::of).is_some() {
+            return Some(Device::Terminal);
+        }
         let [_, _, w, h] = self.layout.boxes[*self.layout.by_node.get(id)?].rect;
         if let Some(device) = super::screen_preset(&self.doc, id, w, h) {
             use sheet_model::frames::DeviceKind::*;

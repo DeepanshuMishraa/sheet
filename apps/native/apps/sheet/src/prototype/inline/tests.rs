@@ -1148,3 +1148,78 @@ fn watch_preview_mode_shows_bezel_simulates_crown_and_toggles_always_on() {
     assert_eq!(live_root(&rt).attributes.get("data-crown").map(String::as_str), Some("turned"));
     assert_eq!(editor(&rt).doc, saved);
 }
+
+#[test]
+fn terminal_play_is_keyboard_only_and_displays_pressed_key_hud() {
+    use rune::Mods;
+    use sheet_model::{
+        Operation, Transaction,
+        frames::TERMINAL_80X24,
+        interactions::{Action, Interaction, KeyModifier, Trigger},
+    };
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    let mut frame = String::new();
+    let mut button = String::new();
+    app.with_editor(|ed, db| {
+        ed.add_preset_frame(db, TERMINAL_80X24, false);
+        frame = ed.selected.clone().expect("terminal frame");
+        assert!(ed.paste_html(db, "<button style='position:absolute;left:40px;top:40px;width:120px;height:40px'>Run</button>"));
+        button = ed.index.children(&frame)[0].clone();
+        ed.transact(db, Transaction::new("Wire TUI keys", vec![
+            Operation::InteractionSet {
+                id: frame.clone(),
+                interactions: vec![Interaction {
+                    id: "ctrl-k".into(),
+                    trigger: Trigger::KeyDown { key: "k".into(), modifiers: vec![KeyModifier::Ctrl] },
+                    action: Action::SetAttribute {
+                        target: frame.clone(),
+                        name: "data-palette".into(),
+                        value: Some("open".into()),
+                    },
+                }],
+            },
+            Operation::InteractionSet {
+                id: button.clone(),
+                interactions: vec![Interaction {
+                    id: "click".into(),
+                    trigger: Trigger::Click,
+                    action: Action::SetAttribute {
+                        target: frame.clone(),
+                        name: "data-clicked".into(),
+                        value: Some("yes".into()),
+                    },
+                }],
+            },
+        ]));
+        ed.select(Some(frame.clone()));
+    });
+    let mut rt = Runtime::new(app, crate::view, (1280., 800.), rune::Env::default());
+    rt.on_key = Some(crate::on_key);
+    rt.poll = Some(crate::poll);
+    rt.frame(0.);
+    rt.click("canvas/mode/live");
+    rt.frame(0.2);
+    rt.click("canvas/maximize");
+    rt.frame(0.4);
+
+    assert!(rt.find("prototype/terminal/badge").is_some());
+
+    // Pointer clicks are ignored in keyboard-only Terminal Play.
+    let (bx, by) = point(&rt, &button);
+    rt.pointer_move(bx, by);
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(0.016);
+    let live_root = |rt: &Runtime<App>| session(rt).render.as_ref().unwrap().0.element(&frame).unwrap().clone();
+    assert_eq!(live_root(&rt).attributes.get("data-clicked"), None);
+    assert!(session(&rt).hovered.is_none());
+
+    // Keyboard chords trigger interactions and appear in the pressed-key HUD.
+    rt.key(KeyEvent { key: Key::Text("k".into()), mods: Mods { ctrl: true, ..Default::default() } });
+    rt.frame(0.016);
+    assert_eq!(live_root(&rt).attributes.get("data-palette").map(String::as_str), Some("open"));
+    assert_eq!(session(&rt).key_hud.len(), 1);
+    assert_eq!(session(&rt).key_hud[0].0, "Ctrl+K");
+    assert!(rt.find("prototype/key-hud/0").is_some());
+}

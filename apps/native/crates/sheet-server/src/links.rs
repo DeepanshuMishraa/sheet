@@ -33,7 +33,7 @@ pub(crate) fn play(ctx: &Ctx<'_>, args: &Value) -> Out {
             PreviewDevice::OPTIONS
                 .into_iter()
                 .find(|device| device.key() == key)
-                .ok_or_else(|| ToolError(format!("`device` must be frame, watch, phone, tablet or desktop, not \"{key}\". No link was made.")))?,
+                .ok_or_else(|| ToolError(format!("`device` must be frame, watch, phone, tablet, desktop or terminal, not \"{key}\". No link was made.")))?,
         ),
     };
     let compare = match args.get("compare") {

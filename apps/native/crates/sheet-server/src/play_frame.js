@@ -17,12 +17,27 @@ function parseResize(raw) {
     max: nums.length >= 6 ? [nums[4], nums[5]] : null,
   };
 }
+function formatKeyChord(event) {
+  if (["Shift", "Control", "Alt", "Meta"].includes(event.key)) return "";
+  const parts = [];
+  if (event.ctrlKey) parts.push("Ctrl");
+  if (event.altKey) parts.push("Alt");
+  if (event.shiftKey && (event.key.length > 1 || event.key === " ")) parts.push("Shift");
+  if (event.metaKey) parts.push("Cmd");
+  const names = {
+    ArrowUp: "↑", ArrowDown: "↓", ArrowLeft: "←", ArrowRight: "→",
+    Enter: "↵", Backspace: "⌫", Escape: "Esc", " ": "Space",
+  };
+  parts.push(names[event.key] || (event.key.length === 1 ? event.key.toUpperCase() : event.key));
+  return parts.join("+");
+}
 function reportFrame(event) {
   if (Array.isArray(event?.detail?.trail)) trail = event.detail.trail.slice(-128);
   const frame = document.querySelector("[" + frameAttribute + "]:not([hidden])");
   if (!frame) return;
   const watchRaw = frame.getAttribute("data-sheet-play-watch");
   const watchRadius = watchRaw !== null ? Number(watchRaw) : null;
+  const terminal = frame.getAttribute("data-sheet-play-terminal");
   post({
     type: "sheet-play-frame",
     frame: frame.getAttribute(nodeAttribute),
@@ -30,6 +45,7 @@ function reportFrame(event) {
     size: (frame.getAttribute("data-sheet-play-size") || "").split(",").map(Number),
     resize: parseResize(frame.getAttribute("data-sheet-play-resize")),
     watch: Number.isFinite(watchRadius) ? watchRadius : null,
+    terminal: terminal || null,
   });
 }
 function updateHotspots() {
@@ -39,6 +55,12 @@ window.addEventListener("scroll", () => {
   post({ type: "sheet-play-scroll", position: { x: scrollX, y: scrollY } });
 }, { passive: true });
 document.addEventListener("sheet-play:navigate", reportFrame);
+document.addEventListener("keydown", event => {
+  const frame = document.querySelector("[" + frameAttribute + "]:not([hidden])");
+  if (!frame || !frame.hasAttribute("data-sheet-play-terminal")) return;
+  const label = formatKeyChord(event);
+  if (label) post({ type: "sheet-play-key", label });
+});
 document.addEventListener("click", event => {
   if (!(event.target instanceof Element) || !event.target.closest("[" + frameAttribute + "]")
       || event.target.closest(hotspotSelector)) return;
@@ -81,6 +103,20 @@ window.addEventListener("message", event => {
     const dy = Number(event.data.deltaY);
     if (frame && Number.isFinite(dy) && dy !== 0) {
       frame.dispatchEvent(new WheelEvent("wheel", { deltaY: dy, bubbles: true, cancelable: true }));
+    }
+  }
+  if (event.data?.type === "sheet-play-key-forward") {
+    const init = event.data.event;
+    if (init && typeof init.key === "string") {
+      document.dispatchEvent(new KeyboardEvent("keydown", {
+        key: init.key,
+        metaKey: !!init.metaKey,
+        ctrlKey: !!init.ctrlKey,
+        altKey: !!init.altKey,
+        shiftKey: !!init.shiftKey,
+        bubbles: true,
+        cancelable: true,
+      }));
     }
   }
 });

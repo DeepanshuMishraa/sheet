@@ -922,6 +922,9 @@ impl Call<'_> {
         if let Some(constraints) = resize_constraints {
             result["resizeConstraints"] = json!(constraints);
         }
+        if let Some(grid) = sheet_model::frames::TerminalGrid::of(&node) {
+            result["terminal"] = json!({ "cols": grid.cols, "rows": grid.rows });
+        }
         Ok((node, result))
     }
 
@@ -1226,13 +1229,17 @@ impl Call<'_> {
                         .filter(|g| wanted.is_none_or(|id| g.id == id))
                         .map(|g| {
                             // Rarely used sizes are listed only when asked for by group.
-                            if wanted.is_none() && matches!(g.id, "smartwatch" | "paper") {
+                            if wanted.is_none() && matches!(g.id, "smartwatch" | "paper" | "terminal") {
                                 return json!({ "id": g.id, "label": g.label, "omitted": g.presets.len() });
                             }
                             json!({ "id": g.id, "label": g.label, "presets": g.presets.iter().map(|p| {
                                 let mut item = json!({ "name": p.name, "width": p.width, "height": p.height });
                                 if let Some(device) = p.device() {
                                     item["device"] = device_json(device, 1.0);
+                                }
+                                if let Some(grid) = sheet_model::frames::TerminalGrid::for_preset(p.name) {
+                                    item["cols"] = json!(grid.cols);
+                                    item["rows"] = json!(grid.rows);
                                 }
                                 item
                             }).collect::<Vec<_>>() })
