@@ -8547,6 +8547,11 @@ fn interaction_graph_runtime_parity_edge_cases() {
         <input data-name="NativeCheck" type="checkbox" />
         <input data-name="NativeCheckAria" type="checkbox" aria-controls="check-panel" />
         <div id="check-panel" data-name="CheckPanel" hidden>Not opened by native checkbox</div>
+        <input data-name="RangeAria" type="range" aria-controls="range-panel" />
+        <div id="range-panel" data-name="RangePanel" hidden>Opened by range click</div>
+        <div data-name="NonFocusableFocus">Unfocusable</div>
+        <div data-name="FocusOnlyPanel" hidden>Only targeted by unfocusable focus</div>
+        <div data-name="DelayedSelfPanel" hidden>Reveals itself after delay</div>
         <a data-name="LinkAria" href="https://example.com" aria-controls="link-panel">Link</a>
         <div id="link-panel" data-name="LinkPanel" hidden>Blocked by link</div>
         <button data-name="DisabledTipBtn" aria-disabled="true" aria-expanded="false" aria-controls="disabled-tip">Why disabled</button>
@@ -8556,9 +8561,14 @@ fn interaction_graph_runtime_parity_edge_cases() {
         <button data-name="CustomStateBtn">Step</button>
         <div data-name="WizardBox">Wizard</div>
         <div data-name="CrossRevealed" hidden>Shown from another frame</div>
+        <div data-name="CrossFromHiddenRevealed" hidden>Shown from hidden dialog in another frame</div>
     </main>
     <main data-name="RevealerFrame">
         <button data-name="CrossTrigger">Reveal</button>
+        <button aria-expanded="false" aria-controls="cross-dialog">Open dialog</button>
+        <div id="cross-dialog" hidden>
+            <button data-name="NestedCrossTrigger">Reveal toast in ParityFrame</button>
+        </div>
     </main>"#;
     let plan = base.import_html(html, html::Target::Append { parent: None }).unwrap();
     let mut doc = base.apply(&Transaction::new("Parity", plan.operations)).unwrap().document;
@@ -8580,6 +8590,11 @@ fn interaction_graph_runtime_parity_edge_cases() {
     let icon_tip_btn = by_name(&doc, "IconTipBtn");
     let cross_trigger = by_name(&doc, "CrossTrigger");
     let cross_revealed = by_name(&doc, "CrossRevealed");
+    let nested_cross_trigger = by_name(&doc, "NestedCrossTrigger");
+    let cross_from_hidden_revealed = by_name(&doc, "CrossFromHiddenRevealed");
+    let non_focusable = by_name(&doc, "NonFocusableFocus");
+    let focus_only_panel = by_name(&doc, "FocusOnlyPanel");
+    let delayed_self_panel = by_name(&doc, "DelayedSelfPanel");
     set_raw(&mut doc, &dangling_click, vec![Interaction {
         id: "dc".into(),
         trigger: Trigger::Click,
@@ -8599,6 +8614,21 @@ fn interaction_graph_runtime_parity_edge_cases() {
         id: "rev".into(),
         trigger: Trigger::Click,
         action: Action::SetAttribute { target: cross_revealed.clone(), name: "hidden".into(), value: None },
+    }]);
+    set_raw(&mut doc, &nested_cross_trigger, vec![Interaction {
+        id: "rev-nested".into(),
+        trigger: Trigger::Click,
+        action: Action::SetAttribute { target: cross_from_hidden_revealed.clone(), name: "hidden".into(), value: None },
+    }]);
+    set_raw(&mut doc, &non_focusable, vec![Interaction {
+        id: "bad-focus".into(),
+        trigger: Trigger::Focus,
+        action: Action::SetAttribute { target: focus_only_panel.clone(), name: "hidden".into(), value: None },
+    }]);
+    set_raw(&mut doc, &delayed_self_panel, vec![Interaction {
+        id: "self-delay".into(),
+        trigger: Trigger::AfterDelay { ms: 300 },
+        action: Action::SetAttribute { target: delayed_self_panel.clone(), name: "hidden".into(), value: None },
     }]);
 
     let graph = doc.interaction_graph(None, GraphOptions::default()).unwrap();
@@ -8640,11 +8670,24 @@ fn interaction_graph_runtime_parity_edge_cases() {
     assert!(dangling_tab.transitions[0].effective);
     assert!(!dangling_tab.transitions[0].valid);
 
-    // Native <input type="checkbox"> appears in implicit controls and takes precedence over aria-controls.
+    // Native <input type="checkbox"> takes precedence over aria-controls in canvas Play;
+    // <input type="range" aria-controls="..."> retains both range input and ARIA click behavior.
     assert!(graph.controls.iter().any(|c| c.node_id == by_name(&doc, "NativeCheck") && c.widget.as_deref() == Some("checkbox")));
     let check_aria = graph.controls.iter().find(|c| c.node_id == by_name(&doc, "NativeCheckAria")).unwrap();
     assert_eq!(check_aria.widget.as_deref(), Some("checkbox"));
     assert!(has_diag(Severity::Warning, DiagnosticCode::UnreachableHiddenSubtree, &by_name(&doc, "CheckPanel")));
+    let range_aria = graph.controls.iter().find(|c| c.node_id == by_name(&doc, "RangeAria")).unwrap();
+    assert!(range_aria.transitions.iter().any(|t| t.trigger == "input" && t.kind == "range" && t.effective));
+    assert!(range_aria.transitions.iter().any(|t| t.trigger == "click" && t.effective));
+    assert!(!has_diag(Severity::Warning, DiagnosticCode::UnreachableHiddenSubtree, &by_name(&doc, "RangePanel")));
+
+    // Non-focusable <div> with only a Focus trigger cannot fire or reveal a hidden panel.
+    let nf_ctrl = graph.controls.iter().find(|c| c.node_id == non_focusable).unwrap();
+    assert!(!nf_ctrl.transitions[0].effective);
+    assert!(has_diag(Severity::Warning, DiagnosticCode::UnreachableHiddenSubtree, &focus_only_panel));
+
+    // AfterDelay on an initially hidden panel still fires (Play schedules timers across the frame).
+    assert!(!has_diag(Severity::Warning, DiagnosticCode::UnreachableHiddenSubtree, &delayed_self_panel));
 
     // Link-intercepted aria-controls keeps click ineffective AND does not mark hidden target reachable.
     assert!(has_diag(Severity::Warning, DiagnosticCode::UnreachableHiddenSubtree, &by_name(&doc, "LinkPanel")));
@@ -8660,6 +8703,7 @@ fn interaction_graph_runtime_parity_edge_cases() {
     // Custom explicit setAttribute data-state on a plain div does not emit InvalidDataState.
     assert!(!has_diag(Severity::Error, DiagnosticCode::InvalidDataState, &custom_state_btn));
 
-    // Cross-frame hidden removal makes CrossRevealed reachable.
+    // Cross-frame hidden removal (both initially visible and inside an openable dialog) makes targets reachable.
     assert!(!has_diag(Severity::Warning, DiagnosticCode::UnreachableHiddenSubtree, &cross_revealed));
+    assert!(!has_diag(Severity::Warning, DiagnosticCode::UnreachableHiddenSubtree, &cross_from_hidden_revealed));
 }

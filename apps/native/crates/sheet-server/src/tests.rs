@@ -4854,4 +4854,38 @@ fn mcp_interaction_graph_and_inline_write_warnings() {
     assert!(inst_write["warnings"].as_array().unwrap().iter().any(|w| {
         w.as_str().is_some_and(|s| s.contains("danglingAriaControls"))
     }), "{inst_write}");
+
+    // 10. Replacing a subtree targeted by a cross-frame SetAttribute with plain multi-root markup surfaces missingActionTarget.
+    let (target_frame_write, is_err) = call(addr, &sid, "writeHtml", json!({
+        "designId": design,
+        "html": r#"<main style="width:400px;height:300px"><div data-name="TargetBox"><span data-name="TargetLeaf">Hi</span></div></main>"#
+    }));
+    assert!(!is_err, "{target_frame_write}");
+    let target_box = target_frame_write["namedIds"]["TargetBox"].as_str().unwrap().to_owned();
+    let target_leaf = target_frame_write["namedIds"]["TargetLeaf"].as_str().unwrap().to_owned();
+    let (caller_frame_write, is_err) = call(addr, &sid, "writeHtml", json!({
+        "designId": design,
+        "html": r#"<main style="width:400px;height:300px"><button data-name="CrossAttrBtn">Toggle</button></main>"#
+    }));
+    assert!(!is_err, "{caller_frame_write}");
+    let cross_attr_btn = caller_frame_write["namedIds"]["CrossAttrBtn"].as_str().unwrap().to_owned();
+    let (wired_attr, is_err) = call(addr, &sid, "setInteractions", json!({
+        "designId": design,
+        "nodeId": cross_attr_btn,
+        "interactions": [{
+            "id": "cross-attr",
+            "trigger": { "kind": "click" },
+            "action": { "kind": "setAttribute", "target": target_leaf, "name": "data-open", "value": "true" }
+        }]
+    }));
+    assert!(!is_err, "{wired_attr}");
+    let (replaced_target, is_err) = call(addr, &sid, "writeHtml", json!({
+        "designId": design,
+        "replaceId": target_box,
+        "html": r#"<p>Plain replacement</p>"#
+    }));
+    assert!(!is_err, "{replaced_target}");
+    assert!(replaced_target["warnings"].as_array().unwrap().iter().any(|w| {
+        w.as_str().is_some_and(|s| s.contains("missingActionTarget") && s.contains(&target_leaf))
+    }), "{replaced_target}");
 }

@@ -336,8 +336,27 @@ impl Call<'_> {
                 result["instanceCount"] = json!(count);
                 result["instances"] = Value::Array(instances);
             }
+            fn action_target_id(action: &sheet_model::interactions::Action) -> Option<&str> {
+                use sheet_model::interactions::Action;
+                match action {
+                    Action::Navigate { frame, .. } => Some(frame.as_str()),
+                    Action::SetAttribute { target, .. }
+                    | Action::ToggleClass { target, .. }
+                    | Action::PlayAnimation { target, .. }
+                    | Action::ScrollTo { target } => Some(target.as_str()),
+                    Action::SetVariant { instance, .. } => Some(instance.as_str()),
+                    Action::Back | Action::SetVariableMode { .. } | Action::OpenUrl { .. } => None,
+                }
+            }
             let replaced_frame = replace.and_then(|id| orig_doc.frame_of(id));
-            let replaced_top_frame = replace.filter(|id| orig_doc.is_top_level_frame(id)).map(str::to_owned);
+            let replaced_subtree: std::collections::HashSet<String> = replace
+                .map(|id| {
+                    let orig_index = orig_doc.index();
+                    std::iter::once(id.to_owned())
+                        .chain(orig_doc.descendants(&orig_index, id))
+                        .collect()
+                })
+                .unwrap_or_default();
             let mut check_old_frame = false;
             if let Some(ref fid) = replaced_frame {
                 let index = orig_doc.index();
@@ -352,13 +371,14 @@ impl Call<'_> {
                     check_old_frame = true;
                 }
             }
-            if let Some(ref old_top) = replaced_top_frame {
-                let has_inbound_nav = orig_doc.nodes.values().filter_map(Node::as_element).any(|el| {
-                    orig_doc.interactions(&el.id).iter().any(|item| {
-                        matches!(&item.action, sheet_model::interactions::Action::Navigate { frame, .. } if frame == old_top)
-                    })
+            if !replaced_subtree.is_empty() {
+                let has_inbound_ref = orig_doc.nodes.values().filter_map(Node::as_element).any(|el| {
+                    !replaced_subtree.contains(&el.id)
+                        && orig_doc.interactions(&el.id).iter().any(|item| {
+                            action_target_id(&item.action).is_some_and(|t| replaced_subtree.contains(t))
+                        })
                 });
-                if has_inbound_nav {
+                if has_inbound_ref {
                     has_interaction_surface = true;
                 }
             }
@@ -387,14 +407,19 @@ impl Call<'_> {
                 } else {
                     plan.roots.clone()
                 };
-                if let Some(ref old_top) = replaced_top_frame
-                    && !applied.document.is_top_level_frame(old_top)
-                {
+                if !replaced_subtree.is_empty() {
                     for el in applied.document.nodes.values().filter_map(Node::as_element) {
-                        let points_to_old = applied.document.interactions(&el.id).iter().any(|item| {
-                            matches!(&item.action, sheet_model::interactions::Action::Navigate { frame, .. } if frame == old_top)
+                        let points_to_broken = applied.document.interactions(&el.id).iter().any(|item| {
+                            match &item.action {
+                                sheet_model::interactions::Action::Navigate { frame, .. } => {
+                                    replaced_subtree.contains(frame) && !applied.document.is_top_level_frame(frame)
+                                }
+                                other => action_target_id(other).is_some_and(|t| {
+                                    replaced_subtree.contains(t) && !applied.document.nodes.contains_key(t)
+                                }),
+                            }
                         });
-                        if points_to_old && !check_roots.contains(&el.id) {
+                        if points_to_broken && !check_roots.contains(&el.id) {
                             check_roots.push(el.id.clone());
                         }
                     }

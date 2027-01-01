@@ -4,7 +4,7 @@
 //! implicit `controls.rs` / `interaction_runtime.js` ARIA/`data-state` behaviors — using the
 //! same nearest-ancestor `aria-controls` scoping and `!authored(event.target)` precedence as Play.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -304,6 +304,7 @@ fn resolve_implicit<'a>(
     let mut click_opens = None;
     let mut hover_opens = None;
 
+    let mut native_toggle = false;
     if let Some(input_kind) = Input::of(&el.tag, &el.attributes) {
         let kind = match input_kind {
             Input::Switch => "switch",
@@ -313,7 +314,10 @@ fn resolve_implicit<'a>(
         };
         let is_range = input_kind == Input::Range;
         widget = Some(kind);
-        has_click = !is_range;
+        native_toggle = !is_range;
+        if !is_range {
+            has_click = true;
+        }
         transitions.push(ControlTransition {
             engine: Engine::Implicit,
             effective: if is_range { !disabled } else { !disabled && !shadowed },
@@ -327,7 +331,8 @@ fn resolve_implicit<'a>(
             group_id: None,
             details: BTreeMap::new(),
         });
-    } else {
+    }
+    if !native_toggle {
         match role {
         "checkbox" | "switch" | "menuitemcheckbox" if stateful => {
             widget = Some(match role {
@@ -525,7 +530,9 @@ fn resolve_implicit<'a>(
             } else {
                 "disclosure"
             };
-            widget = Some(kind);
+            if widget.is_none() {
+                widget = Some(kind);
+            }
             has_click = target.is_some();
             let valid = target.is_some();
             if click_effective && let Some(t) = target {
@@ -706,16 +713,17 @@ fn is_non_tab_heading_or_chrome(doc: &Document, index: &Index, el: &ElementNode)
 /// Precomputed document-wide lookup tables built once per `analyze` / `write_warnings` call
 /// so multi-frame audits stay linear instead of scanning all nodes per frame.
 struct DocGraphIndex {
-    /// HTML `id` attribute -> `(frame_id, node_id)` entries for non-template elements.
-    ids_by_html_id: HashMap<String, Vec<(NodeId, NodeId)>>,
+    /// HTML `id` attribute -> frame_ids containing non-template elements with that id.
+    ids_by_html_id: HashMap<String, Vec<NodeId>>,
     /// Target frame_id -> hidden node_ids opened by explicit cross-frame `SetAttribute(hidden: None)`.
     cross_frame_opens: HashMap<NodeId, Vec<NodeId>>,
 }
 
 impl DocGraphIndex {
-    fn build(doc: &Document, collect_cross_frame_opens: bool) -> Self {
-        let mut ids_by_html_id: HashMap<String, Vec<(NodeId, NodeId)>> = HashMap::new();
+    fn build(doc: &Document, index: &Index, collect_cross_frame_opens: bool) -> Self {
+        let mut ids_by_html_id: HashMap<String, Vec<NodeId>> = HashMap::new();
         let mut cross_frame_opens: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+        let mut pending_cross: Vec<(NodeId, NodeId, NodeId, NodeId)> = Vec::new();
         for el in doc.nodes.values().filter_map(Node::as_element) {
             let html_id = el.attributes.get("id").map(|s| s.as_str()).filter(|s| !s.is_empty());
             let raw_int = collect_cross_frame_opens
@@ -729,16 +737,18 @@ impl DocGraphIndex {
             }
             let Some(src_frame) = doc.frame_of(&el.id) else { continue };
             if let Some(hid) = html_id {
-                ids_by_html_id
-                    .entry(hid.to_owned())
-                    .or_default()
-                    .push((src_frame.clone(), el.id.clone()));
+                let frames = ids_by_html_id.entry(hid.to_owned()).or_default();
+                if !frames.iter().any(|f| f == &src_frame) {
+                    frames.push(src_frame.clone());
+                }
             }
             if let Some(raw) = raw_int
                 && doc.hidden_by(&el.id).is_none()
                 && doc.hidden_by(&src_frame).is_none()
+                && !doc.element(&src_frame).is_some_and(|e| e.attributes.contains_key("hidden"))
                 && let Some(list) = interactions::decode(raw)
             {
+                let has_explicit_click = list.iter().any(|i| i.trigger == Trigger::Click);
                 let mut src_rt: Option<Controls<'_>> = None;
                 for item in list {
                     let Action::SetAttribute { target, name, value: None } = item.action else { continue };
@@ -750,14 +760,43 @@ impl DocGraphIndex {
                         continue;
                     }
                     let rt = src_rt.get_or_insert_with(|| Controls::new(doc, &src_frame));
-                    let src_hidden = rt.chain(Some(&el.id)).into_iter().any(|e| e.attributes.contains_key("hidden"));
-                    if src_hidden {
+                    let disabled = rt.is_disabled(&el.id);
+                    if !trigger_can_fire(&item.trigger, el, disabled, has_explicit_click) {
                         continue;
                     }
-                    if !trigger_requires_enabled(&item.trigger) || !rt.is_disabled(&el.id) {
+                    let src_hidden = rt.chain(Some(&el.id)).into_iter().any(|e| e.attributes.contains_key("hidden"));
+                    if !src_hidden || matches!(item.trigger, Trigger::AfterDelay { .. }) {
                         cross_frame_opens.entry(target_frame).or_default().push(target);
+                    } else {
+                        pending_cross.push((src_frame.clone(), el.id.clone(), target_frame, target));
                     }
                 }
+            }
+        }
+        // Propagate cross-frame edges whose sources start under a revealable HTML-hidden ancestor.
+        while !pending_cross.is_empty() {
+            let src_frames: BTreeSet<NodeId> = pending_cross.iter().map(|(sf, ..)| sf.clone()).collect();
+            let mut reachable_by_frame: HashMap<NodeId, HashSet<NodeId>> = HashMap::new();
+            for sf in src_frames {
+                let seed = cross_frame_opens.get(&sf).cloned().unwrap_or_default();
+                reachable_by_frame.insert(sf.clone(), frame_reachable_ids(doc, index, &sf, seed));
+            }
+            let mut promoted = false;
+            let mut remaining = Vec::new();
+            for (sf, src_id, tf, target_id) in pending_cross {
+                if reachable_by_frame.get(&sf).is_some_and(|set| set.contains(&src_id)) {
+                    let list = cross_frame_opens.entry(tf).or_default();
+                    if !list.contains(&target_id) {
+                        list.push(target_id);
+                    }
+                    promoted = true;
+                } else {
+                    remaining.push((sf, src_id, tf, target_id));
+                }
+            }
+            pending_cross = remaining;
+            if !promoted {
+                break;
             }
         }
         Self { ids_by_html_id, cross_frame_opens }
@@ -767,14 +806,211 @@ impl DocGraphIndex {
         self.ids_by_html_id
             .get(html_id)?
             .iter()
-            .find(|(fid, _)| fid != frame_id)
-            .map(|(fid, _)| fid.as_str())
+            .find(|fid| fid.as_str() != frame_id)
+            .map(String::as_str)
     }
 }
 
-/// Only click, focus/blur and keyboard triggers are blocked by disabled state in `prototype.rs`.
-fn trigger_requires_enabled(trigger: &Trigger) -> bool {
-    matches!(trigger, Trigger::Click | Trigger::Focus | Trigger::Blur | Trigger::KeyDown { .. })
+/// Mirrors `prototype.rs::focusable`: elements that can receive keyboard focus in Play.
+fn is_focusable(el: &ElementNode, has_explicit_click: bool) -> bool {
+    !el.attributes.contains_key("disabled")
+        && !el.attributes.get("tabindex").is_some_and(|value| value == "-1")
+        && (el.attributes.contains_key("tabindex")
+            || matches!(
+                el.tag.as_str(),
+                "input" | "textarea" | "button" | "select" | "summary"
+            )
+            || (el.tag == "a" && el.attributes.contains_key("href"))
+            || has_explicit_click)
+}
+
+/// Whether an explicit trigger can fire on `el` given disabled state and structural focusability.
+fn trigger_can_fire(trigger: &Trigger, el: &ElementNode, disabled: bool, has_explicit_click: bool) -> bool {
+    match trigger {
+        Trigger::Click | Trigger::KeyDown { .. } => !disabled,
+        Trigger::Focus | Trigger::Blur => !disabled && is_focusable(el, has_explicit_click),
+        Trigger::HoverIn
+        | Trigger::HoverOut
+        | Trigger::Press
+        | Trigger::Release
+        | Trigger::AfterDelay { .. }
+        | Trigger::ScrollInto => true,
+    }
+}
+
+/// Computes the set of reachable node IDs inside `frame_id` starting from `initial_opened`,
+/// seeding `AfterDelay` hidden-removal timers independently of HTML `hidden` state (`prototype.rs:319-325`).
+#[allow(clippy::too_many_arguments)]
+fn compute_frame_reachable(
+    doc: &Document,
+    index: &Index,
+    frame_id: &str,
+    frame_elements: &[&ElementNode],
+    frame_set: &HashSet<&str>,
+    explicit_map: &HashMap<&str, ExplicitEntry>,
+    implicit_map: &HashMap<&str, ImplicitInfo>,
+    disabled_set: &HashSet<&str>,
+    initial_opened: impl IntoIterator<Item = NodeId>,
+) -> HashSet<NodeId> {
+    let mut opened: HashSet<NodeId> = initial_opened
+        .into_iter()
+        .filter(|id| frame_set.contains(id.as_str()))
+        .collect();
+
+    // Play schedules AfterDelay timers for every frame descendant without a visibility guard.
+    for &el in frame_elements {
+        if doc.hidden_by(&el.id).is_some() {
+            continue;
+        }
+        if let Some(entry) = explicit_map.get(el.id.as_str()) {
+            for item in &entry.interactions {
+                if matches!(item.trigger, Trigger::AfterDelay { .. })
+                    && let Action::SetAttribute { target, name, value: None } = &item.action
+                    && name.eq_ignore_ascii_case("hidden")
+                    && frame_set.contains(target.as_str())
+                {
+                    opened.insert(target.clone());
+                }
+            }
+        }
+    }
+
+    let mut reachable: HashSet<NodeId> = HashSet::new();
+    let mut fired: HashSet<NodeId> = HashSet::new();
+    loop {
+        let mut stack: Vec<&str> = vec![frame_id];
+        while let Some(id) = stack.pop() {
+            let Some(el) = doc.element(id) else { continue };
+            if doc.hidden_by(id).is_some() {
+                continue;
+            }
+            if id != frame_id && el.attributes.contains_key("hidden") && !opened.contains(id) {
+                continue;
+            }
+            reachable.insert(id.to_owned());
+            for child in index.children(id) {
+                if frame_set.contains(child.as_str()) {
+                    stack.push(child.as_str());
+                }
+            }
+        }
+        let to_fire: Vec<NodeId> = reachable
+            .iter()
+            .filter(|id| !fired.contains(*id))
+            .cloned()
+            .collect();
+        if to_fire.is_empty() {
+            break;
+        }
+        let before_opened = opened.len();
+        for id in to_fire {
+            fired.insert(id.clone());
+            let id = id.as_str();
+            let is_disabled = disabled_set.contains(id);
+            if let Some(el) = doc.element(id)
+                && let Some(entry) = explicit_map.get(id)
+            {
+                let has_explicit_click = entry.interactions.iter().any(|i| i.trigger == Trigger::Click);
+                for item in &entry.interactions {
+                    if !trigger_can_fire(&item.trigger, el, is_disabled, has_explicit_click) {
+                        continue;
+                    }
+                    if let Action::SetAttribute { target, name, value: None } = &item.action
+                        && name.eq_ignore_ascii_case("hidden")
+                        && frame_set.contains(target.as_str())
+                    {
+                        opened.insert(target.clone());
+                    }
+                }
+            }
+            if let Some(info) = implicit_map.get(id) {
+                if let Some(target) = &info.click_opens
+                    && frame_set.contains(target.as_str())
+                {
+                    opened.insert(target.clone());
+                }
+                if let Some(target) = &info.hover_opens
+                    && frame_set.contains(target.as_str())
+                {
+                    opened.insert(target.clone());
+                }
+                if !is_disabled && let Some(listbox) = &info.searches_listbox {
+                    for desc in doc.descendants(index, listbox) {
+                        if let Some(e) = doc.element(&desc)
+                            && (attr(e, "role") == "option" || e.attributes.contains_key("cmdk-group"))
+                            && frame_set.contains(e.id.as_str())
+                        {
+                            opened.insert(e.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if opened.len() == before_opened {
+            break;
+        }
+    }
+    reachable
+}
+
+/// Lightweight per-frame reachability pass used only when a design has cross-frame hidden-removal
+/// actions whose sources start under an HTML `hidden` ancestor.
+fn frame_reachable_ids(
+    doc: &Document,
+    index: &Index,
+    frame_id: &str,
+    initial_opened: Vec<NodeId>,
+) -> HashSet<NodeId> {
+    if doc.hidden_by(frame_id).is_some()
+        || doc.element(frame_id).is_some_and(|e| e.attributes.contains_key("hidden"))
+    {
+        return HashSet::new();
+    }
+    let controls_rt = Controls::new(doc, frame_id);
+    let frame_ids: Vec<NodeId> = std::iter::once(frame_id.to_owned())
+        .chain(doc.descendants(index, frame_id))
+        .collect();
+    let frame_set: HashSet<&str> = frame_ids.iter().map(String::as_str).collect();
+    let frame_elements: Vec<&ElementNode> = frame_ids.iter().filter_map(|id| doc.element(id)).collect();
+    let mut explicit_map: HashMap<&str, ExplicitEntry> = HashMap::new();
+    for &el in &frame_elements {
+        if let Some(raw) = el.attributes.get(interactions::ATTRIBUTE)
+            && let Some(list) = interactions::decode(raw)
+        {
+            explicit_map.insert(&el.id, ExplicitEntry { interactions: list, malformed: false });
+        }
+    }
+    let hover_map: HashMap<NodeId, NodeId> = controls_rt.hovers().into_iter().collect();
+    let mut implicit_map: HashMap<&str, ImplicitInfo> = HashMap::new();
+    let mut disabled_set: HashSet<&str> = HashSet::new();
+    for &el in &frame_elements {
+        let disabled = controls_rt.is_disabled(&el.id);
+        if disabled {
+            disabled_set.insert(&el.id);
+        }
+        let chain = controls_rt.chain(Some(&el.id));
+        let shadowed = chain.iter().any(|n| {
+            explicit_map
+                .get(n.id.as_str())
+                .is_some_and(|e| e.interactions.iter().any(|i| i.trigger == Trigger::Click))
+        });
+        let intercepted_by_link = chain.iter().copied().any(is_valid_link);
+        let hover_target = hover_map.get(&el.id).and_then(|id| doc.element(id));
+        if let Some(info) = resolve_implicit(&controls_rt, el, disabled, shadowed, intercepted_by_link, hover_target) {
+            implicit_map.insert(&el.id, info);
+        }
+    }
+    compute_frame_reachable(
+        doc,
+        index,
+        frame_id,
+        &frame_elements,
+        &frame_set,
+        &explicit_map,
+        &implicit_map,
+        &disabled_set,
+        initial_opened,
+    )
 }
 
 struct FrameAnalysis {
@@ -1202,7 +1438,8 @@ fn analyze_frame<'a>(
                         "scrollTo"
                     }
                 };
-                let trigger_allowed = !disabled || !trigger_requires_enabled(&item.trigger);
+                let has_explicit_click = entry.interactions.iter().any(|i| i.trigger == Trigger::Click);
+                let trigger_allowed = trigger_can_fire(&item.trigger, el, disabled, has_explicit_click);
                 explicit_transitions.push(ControlTransition {
                     engine: Engine::Explicit,
                     effective: trigger_allowed && valid,
@@ -1280,93 +1517,24 @@ fn analyze_frame<'a>(
     }
 
     // 5. Reachability analysis for `hidden` subtrees inside this frame.
-    // Track `opened` (hidden attribute removed) separately from `reachable` (all ancestors accessible),
-    // and seed cross-frame explicit hidden-removal actions from the precomputed document index.
     if options.include_hidden && !frame_hidden {
-        let mut opened: HashSet<NodeId> = doc_index
+        let initial_opened = doc_index
             .cross_frame_opens
             .get(frame_id)
             .into_iter()
             .flatten()
-            .filter(|id| frame_set.contains(id.as_str()))
-            .cloned()
-            .collect();
-
-        let mut reachable: HashSet<NodeId> = HashSet::new();
-        let mut fired: HashSet<NodeId> = HashSet::new();
-        loop {
-            let mut stack: Vec<&str> = vec![frame_id];
-            while let Some(id) = stack.pop() {
-                let Some(el) = doc.element(id) else { continue };
-                if doc.hidden_by(id).is_some() {
-                    continue;
-                }
-                if id != frame_id && el.attributes.contains_key("hidden") && !opened.contains(id) {
-                    continue;
-                }
-                reachable.insert(id.to_owned());
-                for child in index.children(id) {
-                    if frame_set.contains(child.as_str()) {
-                        stack.push(child.as_str());
-                    }
-                }
-            }
-            let to_fire: Vec<NodeId> = reachable
-                .iter()
-                .filter(|id| !fired.contains(*id))
-                .cloned()
-                .collect();
-            if to_fire.is_empty() {
-                break;
-            }
-            let before_opened = opened.len();
-            for id in to_fire {
-                fired.insert(id.clone());
-                let id = id.as_str();
-                let is_disabled = disabled_set.contains(id);
-                // Explicit SetAttribute removing `hidden`.
-                if let Some(entry) = explicit_map.get(id) {
-                    for item in &entry.interactions {
-                        if is_disabled && trigger_requires_enabled(&item.trigger) {
-                            continue;
-                        }
-                        if let Action::SetAttribute { target, name, value: None } = &item.action
-                            && name.eq_ignore_ascii_case("hidden")
-                            && frame_set.contains(target.as_str())
-                        {
-                            opened.insert(target.clone());
-                        }
-                    }
-                }
-                // Implicit controls.rs triggers (`click_opens` is already gated by click_effective;
-                // `hover_opens` runs even on disabled elements per Controls::hover).
-                if let Some(info) = implicit_map.get(id) {
-                    if let Some(target) = &info.click_opens
-                        && frame_set.contains(target.as_str())
-                    {
-                        opened.insert(target.clone());
-                    }
-                    if let Some(target) = &info.hover_opens
-                        && frame_set.contains(target.as_str())
-                    {
-                        opened.insert(target.clone());
-                    }
-                    if !is_disabled && let Some(listbox) = &info.searches_listbox {
-                        for desc in doc.descendants(index, listbox) {
-                            if let Some(e) = doc.element(&desc)
-                                && (attr(e, "role") == "option" || e.attributes.contains_key("cmdk-group"))
-                                && frame_set.contains(e.id.as_str())
-                            {
-                                opened.insert(e.id.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            if opened.len() == before_opened {
-                break;
-            }
-        }
+            .cloned();
+        let reachable = compute_frame_reachable(
+            doc,
+            index,
+            frame_id,
+            &frame_elements,
+            &frame_set,
+            &explicit_map,
+            &implicit_map,
+            &disabled_set,
+            initial_opened,
+        );
 
         let mut unreachable_hidden: HashSet<&str> = HashSet::new();
         for &el in &frame_elements {
@@ -1661,7 +1829,7 @@ fn add_root_target(
 /// or a scoped page, frame, or subtree (`root_id`).
 pub fn analyze(doc: &Document, root_id: Option<&str>, options: GraphOptions) -> Result<InteractionGraph, String> {
     let index = doc.index();
-    let doc_index = DocGraphIndex::build(doc, options.include_hidden);
+    let doc_index = DocGraphIndex::build(doc, &index, options.include_hidden);
     let targets: Vec<(NodeId, Option<HashSet<NodeId>>)> = match root_id {
         None => doc
             .top_level_frames()
@@ -1731,7 +1899,7 @@ pub fn write_warnings(doc: &Document, roots: &[NodeId]) -> Vec<String> {
         include_unbound: false,
     };
     let index = doc.index();
-    let doc_index = DocGraphIndex::build(doc, false);
+    let doc_index = DocGraphIndex::build(doc, &index, false);
     let mut per_frame: BTreeMap<NodeId, Option<HashSet<NodeId>>> = BTreeMap::new();
     for root in roots {
         add_root_target(doc, &index, root, &mut per_frame);
