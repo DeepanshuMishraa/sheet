@@ -8960,7 +8960,7 @@ fn interaction_graph_requires_focus_for_keys_and_drops_timers_after_navigation()
     let keys_frame = by_name(&doc, "KeysFrame");
     set_raw(&mut doc, &key_only, vec![Interaction {
         id: "key".into(),
-        trigger: Trigger::KeyDown { key: "Enter".into() },
+        trigger: Trigger::KeyDown { key: "Enter".into(), modifiers: Vec::new() },
         action: Action::SetAttribute { target: key_panel.clone(), name: "hidden".into(), value: None },
     }]);
     set_raw(&mut doc, &nav_timer, vec![Interaction {
