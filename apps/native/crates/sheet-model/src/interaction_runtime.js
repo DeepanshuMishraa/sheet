@@ -12,6 +12,7 @@ function mountSheetPrototype(
   let current = frames.find(node => !node.hasAttribute("hidden"));
   let scheduleDelayed = () => {};
   let mode = "";
+  let suppressClickUntil = 0;
   const observer = new IntersectionObserver(entries => {
     for (const entry of entries) if (entry.isIntersecting) fire(entry.target, "scrollInto");
   });
@@ -84,13 +85,46 @@ function mountSheetPrototype(
     }
   }
 
+  function matchesKey(trigger = { kind: "", key: "", modifiers: [""] }, event = new KeyboardEvent("")) {
+    const mods = Array.isArray(trigger.modifiers) ? trigger.modifiers : [];
+    const expected = typeof trigger.key === "string" ? trigger.key : "";
+    if (!mods.length) {
+      if (event.metaKey || event.ctrlKey || event.altKey) return false;
+      if (event.shiftKey && (Array.from(expected).length !== 1 || expected === " ")) return false;
+      return expected === event.key;
+    }
+    if (mods.includes("meta") !== event.metaKey || mods.includes("ctrl") !== event.ctrlKey
+        || mods.includes("alt") !== event.altKey || mods.includes("shift") !== event.shiftKey) {
+      return false;
+    }
+    if (expected === event.key) return true;
+    return /^[a-zA-Z]$/.test(expected) && /^[a-zA-Z]$/.test(event.key)
+      && expected.toLowerCase() === event.key.toLowerCase();
+  }
+
+  function edgeMatches(edge = "", startX = 0, startY = 0, rect = new DOMRect()) {
+    if (!edge) return true;
+    const band = (len = 0) => Math.min(Math.max(len, 0), Math.max(16, Math.min(36, len * 0.2)));
+    if (edge === "left") return startX <= rect.left + band(rect.width);
+    if (edge === "right") return startX >= rect.right - band(rect.width);
+    if (edge === "top") return startY <= rect.top + band(rect.height);
+    if (edge === "bottom") return startY >= rect.bottom - band(rect.height);
+    return false;
+  }
+
   function fire(source = items[0], kind = "", event = new Event("")) {
+    if (kind === "click" && Date.now() < suppressClickUntil) {
+      event.preventDefault();
+      return;
+    }
     for (const interaction of actions.get(source) || []) {
       const trigger = interaction.trigger;
-      if (trigger.kind === kind && (kind !== "keyDown" || (event instanceof KeyboardEvent && trigger.key === event.key))) {
-        if (kind === "click" && /^(navigate|back|openUrl)$/.test(interaction.action.kind)) event.preventDefault();
-        run(interaction.action, source, event);
-      }
+      if (trigger.kind !== kind) continue;
+      if (kind === "keyDown" && (!(event instanceof KeyboardEvent) || !matchesKey(trigger, event))) continue;
+      if (kind === "click" && /^(navigate|back|openUrl)$/.test(interaction.action.kind)) event.preventDefault();
+      if (kind === "contextMenu") event.preventDefault();
+      if (kind === "keyDown" && Array.isArray(trigger.modifiers) && trigger.modifiers.length) event.preventDefault();
+      run(interaction.action, source, event);
     }
   }
 
@@ -280,6 +314,7 @@ function mountSheetPrototype(
       return false;
     };
     document.addEventListener("click", event => {
+      if (Date.now() < suppressClickUntil) return;
       if (event.target instanceof Element && !authored(event.target)) press(event.target);
     }, options);
     const hovers = items.filter(node => node.hasAttribute("aria-expanded")).map(node => ({ node, target: targetOf(node) }))
@@ -320,6 +355,7 @@ function mountSheetPrototype(
   const events = new Map([
     ["click", "click"], ["hoverIn", "pointerenter"], ["hoverOut", "pointerleave"],
     ["press", "pointerdown"], ["release", "pointerup"], ["focus", "focus"], ["blur", "blur"], ["keyDown", "keydown"],
+    ["contextMenu", "contextmenu"],
   ]);
   for (const node of items) {
     const raw = node.getAttribute(attr);
@@ -340,12 +376,90 @@ function mountSheetPrototype(
         }
       }, options);
     }
-    for (const kind of new Set(interactions.map(entry => entry.trigger.kind))) {
+    const kinds = new Set(interactions.map(entry => entry.trigger.kind));
+    for (const kind of kinds) {
       const eventName = events.get(kind);
       if (eventName) node.addEventListener(eventName, event => fire(node, kind, event), options);
       if (kind === "scrollInto") observer.observe(node);
     }
+    if (kinds.has("longPress")) {
+      const entries = interactions.filter(entry => entry.trigger.kind === "longPress");
+      node.addEventListener("pointerdown", event => {
+        if (!(event instanceof PointerEvent) || event.button !== 0) return;
+        const startX = event.clientX, startY = event.clientY, pointerId = event.pointerId;
+        const pressAbort = new AbortController();
+        const cancel = () => pressAbort.abort();
+        abort.signal.addEventListener("abort", cancel, { once: true });
+        for (const entry of entries) {
+          const delay = typeof entry.trigger.ms === "number" ? entry.trigger.ms : 500;
+          const timer = window.setTimeout(() => {
+            if (pressAbort.signal.aborted || node.closest("[hidden]")) return;
+            suppressClickUntil = Date.now() + 400;
+            run(entry.action, node, event);
+          }, delay);
+          pressAbort.signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+        }
+        const track = { signal: pressAbort.signal };
+        window.addEventListener("pointermove", move => {
+          if (move.pointerId === pointerId && Math.hypot(move.clientX - startX, move.clientY - startY) > 6) cancel();
+        }, track);
+        window.addEventListener("pointerup", up => { if (up.pointerId === pointerId) cancel(); }, track);
+        window.addEventListener("pointercancel", up => { if (up.pointerId === pointerId) cancel(); }, track);
+      }, options);
+    }
+    if (kinds.has("swipe")) {
+      const entries = interactions.filter(entry => entry.trigger.kind === "swipe");
+      node.addEventListener("pointerdown", event => {
+        if (!(event instanceof PointerEvent) || event.button !== 0) return;
+        const startX = event.clientX, startY = event.clientY, pointerId = event.pointerId;
+        const swipeAbort = new AbortController();
+        const stop = () => swipeAbort.abort();
+        abort.signal.addEventListener("abort", stop, { once: true });
+        const track = { signal: swipeAbort.signal };
+        window.addEventListener("pointerup", up => {
+          if (up.pointerId !== pointerId) return;
+          stop();
+          const dx = up.clientX - startX, dy = up.clientY - startY;
+          if (Math.hypot(dx, dy) < 36) return;
+          const direction = Math.abs(dx) >= Math.abs(dy) ? (dx > 0 ? "right" : "left") : (dy > 0 ? "down" : "up");
+          const rect = node.getBoundingClientRect();
+          let matched = false;
+          for (const entry of entries) {
+            if (entry.trigger.direction !== direction) continue;
+            if (!edgeMatches(entry.trigger.edge || "", startX, startY, rect)) continue;
+            matched = true;
+            run(entry.action, node, up);
+          }
+          if (matched) suppressClickUntil = Date.now() + 400;
+        }, track);
+        window.addEventListener("pointercancel", up => { if (up.pointerId === pointerId) stop(); }, track);
+      }, options);
+    }
+    if (kinds.has("crown")) {
+      const entries = interactions.filter(entry => entry.trigger.kind === "crown");
+      let crownAcc = 0, crownAt = 0;
+      node.addEventListener("wheel", event => {
+        if (!(event instanceof WheelEvent) || event.deltaY === 0) return;
+        event.preventDefault();
+        const now = Date.now();
+        if (now - crownAt > 180 || (crownAcc !== 0 && Math.sign(crownAcc) !== Math.sign(event.deltaY))) crownAcc = 0;
+        crownAt = now;
+        crownAcc += event.deltaY;
+        while (Math.abs(crownAcc) >= 24) {
+          const direction = crownAcc > 0 ? "down" : "up";
+          crownAcc -= Math.sign(crownAcc) * 24;
+          for (const entry of entries) {
+            if (entry.trigger.direction === direction) run(entry.action, node, event);
+          }
+        }
+      }, { passive: false, signal: abort.signal });
+    }
   }
+  document.addEventListener("keydown", event => {
+    if (!(event instanceof KeyboardEvent) || !current) return;
+    if (event.target instanceof Element && current.contains(event.target)) return;
+    fire(current, "keyDown", event);
+  }, options);
   for (const node of items) {
     if (get(node, "role") !== "switch" || !isControl(node) || node.matches("a[href],button,input,textarea,select,summary")) continue;
     if (!node.hasAttribute("tabindex")) node.setAttribute("tabindex", "0");

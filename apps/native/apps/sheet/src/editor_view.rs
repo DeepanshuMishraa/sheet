@@ -2552,8 +2552,18 @@ fn canvas(t: &Theme, ed: &Editor, scale: f32, zoom_held: bool, zoom_out: bool, r
             if tx.button() == PointerButton::Secondary && let Some(ed) = s.editor_mut() { ed.agent_motion.cancel_insert(); }
         })
         .on_secondary_press(|s: &mut App, p: rune::PointerPress, tx: &mut Tx| {
-            if let Some(ed) = s.editor_mut() { ed.agent_motion.cancel_insert(); }
-            if s.editor().is_some_and(|ed| ed.live_canvas || ed.presenting()) { return; }
+            if let Some(ed) = s.editor_mut() {
+                ed.agent_motion.cancel_insert();
+                let at = ed.to_page([p.x - ed.viewport[0], p.y - ed.viewport[1]]);
+                if ed.presenting() {
+                    ed.prototype_context_menu(at, tx);
+                    return;
+                }
+                if ed.live_canvas {
+                    ed.inline_context_menu(at, tx);
+                    return;
+                }
+            }
             // ⌘ right-click lists every layer under the pointer, to reach a buried one.
             if tx.mods().cmd || tx.mods().ctrl {
                 s.open_layer_picker(p);

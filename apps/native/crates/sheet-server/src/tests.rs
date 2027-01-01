@@ -2836,6 +2836,19 @@ fn play_browser_serves_a_read_only_scoped_frame_with_live_revision() {
     assert!(get(addr, &format!("{path}/frame")).contains("Live edit"));
     let bad_path = format!("{path}bad");
     assert!(get(addr, &bad_path).starts_with("HTTP/1.1 404"));
+
+    // Multi-platform triggers validate and persist through setInteractions.
+    let multi = tool("setInteractions", json!({
+        "designId": design, "nodeId": frames[0], "interactions": [
+            { "id": "shortcut", "trigger": { "kind": "keyDown", "key": ",", "modifiers": ["meta"] }, "action": { "kind": "navigate", "frame": frames[1] } },
+            { "id": "menu", "trigger": { "kind": "contextMenu" }, "action": { "kind": "toggleClass", "target": frames[0], "class": "menu-open" } },
+            { "id": "hold", "trigger": { "kind": "longPress", "ms": 400 }, "action": { "kind": "toggleClass", "target": frames[0], "class": "held" } },
+            { "id": "swipe-back", "trigger": { "kind": "swipe", "direction": "right", "edge": "left" }, "action": { "kind": "back" } },
+            { "id": "crown-up", "trigger": { "kind": "crown", "direction": "up" }, "action": { "kind": "toggleClass", "target": frames[0], "class": "scrolled" } }
+        ]
+    }));
+    assert_eq!(multi["applied"], true);
+    assert_eq!(multi["interactions"].as_array().expect("interactions").len(), 5);
 }
 
 mod benchmarks;

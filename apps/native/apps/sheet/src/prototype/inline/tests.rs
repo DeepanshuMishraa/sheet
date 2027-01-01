@@ -863,3 +863,150 @@ fn following_a_link_keeps_back_while_the_pointer_crosses_other_screens() {
     assert_eq!(session(&rt).current, frames[0]);
     assert!(session(&rt).trail.is_empty());
 }
+
+#[test]
+fn multiplatform_triggers_fire_in_native_play() {
+    use rune::Mods;
+    use sheet_model::{
+        Operation, Transaction,
+        interactions::{Action, CrownDirection, Interaction, KeyModifier, SwipeDirection, SwipeEdge, Trigger},
+    };
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    let mut frame = String::new();
+    let mut button = String::new();
+    app.with_editor(|ed, db| {
+        ed.add_frame(db, 400., 300., "App");
+        frame = ed.selected.clone().expect("frame");
+        assert!(ed.paste_html(db, "<button style='position:absolute;left:120px;top:100px;width:160px;height:60px'>Action</button>"));
+        button = ed.index.children(&frame)[0].clone();
+        let set_attr = |name: &str, value: &str| Action::SetAttribute {
+            target: frame.clone(),
+            name: name.into(),
+            value: Some(value.into()),
+        };
+        ed.transact(db, Transaction::new("Wire multiplatform triggers", vec![
+            Operation::InteractionSet {
+                id: frame.clone(),
+                interactions: vec![
+                    Interaction {
+                        id: "cmd-comma".into(),
+                        trigger: Trigger::KeyDown { key: ",".into(), modifiers: vec![KeyModifier::Meta] },
+                        action: set_attr("data-prefs", "open"),
+                    },
+                    Interaction {
+                        id: "ctrl-k".into(),
+                        trigger: Trigger::KeyDown { key: "k".into(), modifiers: vec![KeyModifier::Ctrl] },
+                        action: set_attr("data-palette", "open"),
+                    },
+                    Interaction {
+                        id: "edge-swipe".into(),
+                        trigger: Trigger::Swipe { direction: SwipeDirection::Right, edge: Some(SwipeEdge::Left) },
+                        action: set_attr("data-swiped", "yes"),
+                    },
+                    Interaction {
+                        id: "crown-down".into(),
+                        trigger: Trigger::Crown { direction: CrownDirection::Down },
+                        action: set_attr("data-crown", "down"),
+                    },
+                    Interaction {
+                        id: "crown-up".into(),
+                        trigger: Trigger::Crown { direction: CrownDirection::Up },
+                        action: set_attr("data-crown", "up"),
+                    },
+                ],
+            },
+            Operation::InteractionSet {
+                id: button.clone(),
+                interactions: vec![
+                    Interaction {
+                        id: "click".into(),
+                        trigger: Trigger::Click,
+                        action: set_attr("data-clicked", "yes"),
+                    },
+                    Interaction {
+                        id: "ctx".into(),
+                        trigger: Trigger::ContextMenu,
+                        action: set_attr("data-menu", "open"),
+                    },
+                    Interaction {
+                        id: "hold".into(),
+                        trigger: Trigger::LongPress { ms: Some(200) },
+                        action: set_attr("data-held", "yes"),
+                    },
+                ],
+            },
+        ]));
+        ed.select(Some(frame.clone()));
+    });
+    let mut rt = Runtime::new(app, crate::view, (1280., 800.), rune::Env::default());
+    rt.on_key = Some(crate::on_key);
+    rt.poll = Some(crate::poll);
+    rt.frame(0.);
+    rt.click("canvas/mode/live");
+    rt.frame(0.2);
+    rt.click("canvas/maximize");
+    rt.frame(0.4);
+
+    let frame_attr = |rt: &Runtime<App>, name: &str| {
+        session(rt).render.as_ref().unwrap().0.element(&frame).unwrap().attributes.get(name).cloned()
+    };
+
+    // 1. Frame-level keyDown with modifiers works even when nothing is focused.
+    rt.key(KeyEvent { key: Key::Command(','), mods: Mods { cmd: true, logo: true, ..Default::default() } });
+    rt.frame(0.016);
+    assert_eq!(frame_attr(&rt, "data-prefs").as_deref(), Some("open"));
+    assert_eq!(frame_attr(&rt, "data-palette"), None);
+
+    rt.key(KeyEvent { key: Key::Text("k".into()), mods: Mods { ctrl: true, ..Default::default() } });
+    rt.frame(0.016);
+    assert_eq!(frame_attr(&rt, "data-palette").as_deref(), Some("open"));
+
+    // 2. Context menu on right-click.
+    let (bx, by) = point(&rt, &button);
+    rt.secondary_down(bx, by);
+    rt.secondary_up(bx, by);
+    rt.frame(0.016);
+    assert_eq!(frame_attr(&rt, "data-menu").as_deref(), Some("open"));
+
+    // 3. Long press fires after 200ms and suppresses click on release.
+    rt.pointer_down(bx, by);
+    for _ in 0..4 { rt.frame(0.025); }
+    assert_eq!(frame_attr(&rt, "data-held"), None);
+    for _ in 0..8 { rt.frame(0.025); }
+    assert_eq!(frame_attr(&rt, "data-held").as_deref(), Some("yes"));
+    rt.pointer_up(bx, by);
+    rt.frame(0.016);
+    assert_eq!(frame_attr(&rt, "data-clicked"), None, "long press should suppress click");
+
+    // 4. Swipe from center does NOT trigger left-edge swipe; swipe from left edge does.
+    let (fx, fy, fw, fh, vp, pan, zoom) = {
+        let ed = editor(&rt);
+        let [fx, fy, fw, fh] = ed.displayed_rect(&frame).unwrap();
+        (fx, fy, fw, fh, ed.viewport, ed.pan, ed.zoom)
+    };
+    let to_win = |px: f32, py: f32| (vp[0] + pan[0] + px * zoom, vp[1] + pan[1] + py * zoom);
+    let (cx, cy) = to_win(fx + fw * 0.5, fy + fh * 0.5);
+    let (cx2, _) = to_win(fx + fw * 0.5 + 80., fy + fh * 0.5);
+    rt.pointer_down(cx, cy);
+    rt.pointer_move(cx2, cy);
+    rt.pointer_up(cx2, cy);
+    rt.frame(0.016);
+    assert_eq!(frame_attr(&rt, "data-swiped"), None);
+
+    let (ex, ey) = to_win(fx + 10., fy + fh * 0.5);
+    let (ex2, _) = to_win(fx + 110., fy + fh * 0.5);
+    rt.pointer_down(ex, ey);
+    rt.pointer_move(ex2, ey);
+    rt.pointer_up(ex2, ey);
+    rt.frame(0.016);
+    assert_eq!(frame_attr(&rt, "data-swiped").as_deref(), Some("yes"));
+
+    // 5. Crown rotation via scroll wheel detents.
+    rt.wheel_event(WheelEvent::new(0., -40.).at(cx, cy));
+    rt.frame(0.016);
+    assert_eq!(frame_attr(&rt, "data-crown").as_deref(), Some("down"));
+    rt.wheel_event(WheelEvent::new(0., 40.).at(cx, cy));
+    rt.frame(0.016);
+    assert_eq!(frame_attr(&rt, "data-crown").as_deref(), Some("up"));
+}

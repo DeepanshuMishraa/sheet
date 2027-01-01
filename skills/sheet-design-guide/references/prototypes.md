@@ -61,9 +61,12 @@ nonempty, and at most 160 bytes without whitespace or control characters.
 | Trigger `kind` | Extra fields |
 |---|---|
 | `click`, `hoverIn`, `hoverOut`, `press`, `release` | None |
-| `focus`, `blur`, `scrollInto` | None |
-| `keyDown` | `key`, a nonempty key name up to 64 bytes, such as `Enter`, `Tab`, or `ArrowDown` |
+| `focus`, `blur`, `scrollInto`, `contextMenu` | None |
+| `keyDown` | `key` (nonempty key name up to 64 bytes, such as `Enter`, `Tab`, `ArrowDown`, `,`, `k`), optional `modifiers` array of unique `meta`, `ctrl`, `alt`, `shift` |
 | `afterDelay` | `ms`, integer from 0 to 3,600,000 |
+| `longPress` | Optional `ms`, integer from 1 to 60,000 (defaults to 500) |
+| `swipe` | `direction` of `left`, `right`, `up`, or `down`; optional `edge` of `left`, `right`, `top`, or `bottom` |
+| `crown` | `direction` of `up` or `down` (driven by vertical scroll wheel detents) |
 
 | Action `kind` | Extra fields and constraints |
 |---|---|

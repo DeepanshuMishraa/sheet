@@ -2409,6 +2409,102 @@ fn prototype_actions_reject_handlers_and_nonweb_urls() {
 }
 
 #[test]
+fn multiplatform_triggers_roundtrip_validate_and_match() {
+    use crate::interactions::{
+        Action, CrownDirection, Interaction, KeyModifier, SwipeDirection, SwipeEdge, Trigger,
+        decode, validate,
+    };
+
+    let doc = sample();
+    let toggle = Action::ToggleClass { target: "a".into(), class: "on".into() };
+    let items = vec![
+        Interaction {
+            id: "cmd-comma".into(),
+            trigger: Trigger::KeyDown { key: ",".into(), modifiers: vec![KeyModifier::Meta] },
+            action: toggle.clone(),
+        },
+        Interaction {
+            id: "ctx".into(),
+            trigger: Trigger::ContextMenu,
+            action: toggle.clone(),
+        },
+        Interaction {
+            id: "hold".into(),
+            trigger: Trigger::LongPress { ms: Some(350) },
+            action: toggle.clone(),
+        },
+        Interaction {
+            id: "hold-default".into(),
+            trigger: Trigger::LongPress { ms: None },
+            action: toggle.clone(),
+        },
+        Interaction {
+            id: "back-edge".into(),
+            trigger: Trigger::Swipe { direction: SwipeDirection::Right, edge: Some(SwipeEdge::Left) },
+            action: toggle.clone(),
+        },
+        Interaction {
+            id: "crown-down".into(),
+            trigger: Trigger::Crown { direction: CrownDirection::Down },
+            action: toggle.clone(),
+        },
+    ];
+    let applied = doc
+        .apply(&Transaction::new("Multiplatform triggers", vec![Operation::InteractionSet {
+            id: "b".into(),
+            interactions: items.clone(),
+        }]))
+        .expect("valid multiplatform triggers");
+    assert_eq!(applied.document.interactions("b"), items);
+
+    // Backward-compatible bare keyDown omits modifiers on serialize and deserializes cleanly.
+    let legacy = r#"[{"id":"enter","trigger":{"kind":"keyDown","key":"Enter"},"action":{"kind":"back"}}]"#;
+    let parsed = decode(legacy).expect("legacy keyDown");
+    assert_eq!(parsed[0].trigger, Trigger::KeyDown { key: "Enter".into(), modifiers: vec![] });
+    assert!(!serde_json::to_string(&parsed).unwrap().contains("modifiers"));
+
+    // Validation rejects duplicate modifiers and out-of-range longPress durations.
+    assert!(validate(&[Interaction {
+        id: "dup".into(),
+        trigger: Trigger::KeyDown { key: "k".into(), modifiers: vec![KeyModifier::Meta, KeyModifier::Meta] },
+        action: Action::Back,
+    }]).is_err());
+    assert!(validate(&[Interaction {
+        id: "zero".into(),
+        trigger: Trigger::LongPress { ms: Some(0) },
+        action: Action::Back,
+    }]).is_err());
+    assert!(validate(&[Interaction {
+        id: "too-long".into(),
+        trigger: Trigger::LongPress { ms: Some(60_001) },
+        action: Action::Back,
+    }]).is_err());
+
+    // Key modifier matching semantics.
+    let bare_k = Trigger::KeyDown { key: "k".into(), modifiers: vec![] };
+    let cmd_k = Trigger::KeyDown { key: "k".into(), modifiers: vec![KeyModifier::Meta] };
+    let cmd_shift_k = Trigger::KeyDown { key: "k".into(), modifiers: vec![KeyModifier::Meta, KeyModifier::Shift] };
+    let bare_q = Trigger::KeyDown { key: "?".into(), modifiers: vec![] };
+    let bare_tab = Trigger::KeyDown { key: "Tab".into(), modifiers: vec![] };
+    assert!(bare_k.matches_key("k", false, false, false, false));
+    assert!(!bare_k.matches_key("k", true, false, false, false));
+    assert!(cmd_k.matches_key("k", true, false, false, false));
+    assert!(!cmd_k.matches_key("k", false, true, false, false));
+    assert!(cmd_shift_k.matches_key("K", true, false, false, true));
+    assert!(cmd_shift_k.matches_key("k", true, false, false, true));
+    assert!(bare_q.matches_key("?", false, false, false, true));
+    assert!(!bare_tab.matches_key("Tab", false, false, false, true));
+
+    // Edge band geometry.
+    let rect = [100.0, 50.0, 400.0, 800.0];
+    assert!(SwipeEdge::Left.contains(rect, [110.0, 400.0]));
+    assert!(!SwipeEdge::Left.contains(rect, [250.0, 400.0]));
+    assert!(SwipeEdge::Right.contains(rect, [490.0, 400.0]));
+    assert!(SwipeEdge::Top.contains(rect, [300.0, 60.0]));
+    assert!(SwipeEdge::Bottom.contains(rect, [300.0, 840.0]));
+}
+
+#[test]
 fn deleting_page_one_promotes_the_next_page_and_deleting_a_page_removes_its_layers() {
     use crate::frames::{FrameSpec, PageSpec, frame_node, page_node};
 

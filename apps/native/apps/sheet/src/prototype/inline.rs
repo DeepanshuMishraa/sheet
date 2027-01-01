@@ -183,6 +183,13 @@ impl Editor {
         self.prototype.as_ref().is_some_and(|play| play.entered.as_ref() == Some(&play.current) && self.inline_frame_at(point).as_ref() == Some(&play.current))
             && self.prototype_wheel(point, delta, tx.clock())
     }
+
+    pub(crate) fn inline_context_menu(&mut self, at: [f32; 2], tx: &mut Tx) -> bool {
+        let Some(frame) = self.inline_frame_at(at) else { return false };
+        self.hovered = Some(frame.clone());
+        self.activate_inline(frame, tx);
+        self.prototype_context_menu(at, tx)
+    }
 }
 
 #[cfg(test)]

@@ -7,6 +7,8 @@ use std::collections::HashSet;
 pub const ATTRIBUTE: &str = "data-sheet-interactions";
 pub const ID_ATTRIBUTE: &str = "data-sheet-play-id";
 pub const RUNTIME: &str = include_str!("interaction_runtime.js");
+pub const DEFAULT_LONG_PRESS_MS: u32 = 500;
+pub const MAX_LONG_PRESS_MS: u32 = 60_000;
 
 /// Device sizes for a Play session. A preset only changes the preview.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -126,6 +128,40 @@ pub struct Interaction {
     pub action: Action,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KeyModifier {
+    Meta,
+    Ctrl,
+    Alt,
+    Shift,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SwipeDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SwipeEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CrownDirection {
+    Up,
+    Down,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Trigger {
@@ -136,9 +172,79 @@ pub enum Trigger {
     Release,
     Focus,
     Blur,
-    KeyDown { key: String },
+    KeyDown {
+        key: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<KeyModifier>,
+    },
     AfterDelay { ms: u32 },
     ScrollInto,
+    ContextMenu,
+    LongPress {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ms: Option<u32>,
+    },
+    Swipe {
+        direction: SwipeDirection,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edge: Option<SwipeEdge>,
+    },
+    Crown {
+        direction: CrownDirection,
+    },
+}
+
+impl Trigger {
+    /// Whether this trigger matches a keyboard event with the given DOM-style key name and modifiers.
+    pub fn matches_key(&self, key: &str, meta: bool, ctrl: bool, alt: bool, shift: bool) -> bool {
+        let Self::KeyDown { key: expected, modifiers } = self else {
+            return false;
+        };
+        if modifiers.is_empty() {
+            if meta || ctrl || alt {
+                return false;
+            }
+            if shift && (expected.chars().count() != 1 || expected == " ") {
+                return false;
+            }
+            return expected == key;
+        }
+        let want_meta = modifiers.contains(&KeyModifier::Meta);
+        let want_ctrl = modifiers.contains(&KeyModifier::Ctrl);
+        let want_alt = modifiers.contains(&KeyModifier::Alt);
+        let want_shift = modifiers.contains(&KeyModifier::Shift);
+        if want_meta != meta || want_ctrl != ctrl || want_alt != alt || want_shift != shift {
+            return false;
+        }
+        if expected == key {
+            return true;
+        }
+        expected.len() == 1
+            && key.len() == 1
+            && expected.as_bytes()[0].is_ascii_alphabetic()
+            && key.as_bytes()[0].is_ascii_alphabetic()
+            && expected.eq_ignore_ascii_case(key)
+    }
+
+    pub fn long_press_ms(&self) -> Option<u32> {
+        match self {
+            Self::LongPress { ms } => Some(ms.unwrap_or(DEFAULT_LONG_PRESS_MS)),
+            _ => None,
+        }
+    }
+}
+
+impl SwipeEdge {
+    /// Whether a press at `(x, y)` lies inside the edge band of `rect = [left, top, width, height]`.
+    pub fn contains(self, [left, top, width, height]: [f32; 4], [x, y]: [f32; 2]) -> bool {
+        let band = |len: f32| (len * 0.2).clamp(16.0, 36.0).min(len.max(0.0));
+        match self {
+            Self::Left => x <= left + band(width),
+            Self::Right => x >= left + width - band(width),
+            Self::Top => y <= top + band(height),
+            Self::Bottom => y >= top + height - band(height),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,8 +351,17 @@ pub fn validate(interactions: &[Interaction]) -> Result<(), String> {
             Trigger::AfterDelay { ms } if *ms > 3_600_000 => {
                 return Err("Use a delay of one hour or less.".into());
             }
-            Trigger::KeyDown { key } if key.is_empty() || key.len() > 64 => {
-                return Err("Use a nonempty key name.".into());
+            Trigger::KeyDown { key, modifiers } => {
+                if key.is_empty() || key.len() > 64 {
+                    return Err("Use a nonempty key name.".into());
+                }
+                let mut seen = HashSet::new();
+                if !modifiers.iter().all(|m| seen.insert(*m)) {
+                    return Err("List each key modifier at most once.".into());
+                }
+            }
+            Trigger::LongPress { ms: Some(ms) } if *ms == 0 || *ms > MAX_LONG_PRESS_MS => {
+                return Err("Use a long-press duration between 1ms and 60000ms.".into());
             }
             _ => {}
         }

@@ -231,9 +231,16 @@ impl Editor {
             }
             Touch::Scroll { hit, last, time, velocity, scrolling } => {
                 if !drag.cancelled() && (*scrolling || drag.dx.hypot(drag.dy) > 6.) {
-                    let delta = [last[0] - point[0], last[1] - point[1]];
-                    let result = play.scroll_container(hit, delta);
+                    let swiping = !*scrolling
+                        && play.press_origin.as_ref().is_some_and(|(start, origin)| {
+                            play.has_swipe_trigger(&self.doc, origin.as_deref().or(Some(hit.as_str())), *start, drag.dx.abs() >= drag.dy.abs())
+                        });
+                    let result = if swiping { None } else {
+                        let delta = [last[0] - point[0], last[1] - point[1]];
+                        play.scroll_container(hit, delta)
+                    };
                     if result.is_some() {
+                        let delta = [last[0] - point[0], last[1] - point[1]];
                         if !*scrolling {
                             *scrolling = true;
                             play.active = None;

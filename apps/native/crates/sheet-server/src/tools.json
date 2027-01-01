@@ -192,7 +192,7 @@
       {"op":"styleTextRange","required":["designId","nodeId","start","end","expectedRevision","idempotencyKey"],"optional":["color","fontWeight"],"note":"Graphemes [start,end)."},
       {"op":"applyWebTransaction","required":["designId","expectedRevision","transaction"],"optional":["dryRun","checkOverflowIn","verbose"],"note":"transaction:{id,label,operations:[{type:\"node.patch\",id,patch:{kind:\"element\",styles:{color:\"red\"}}}]}"},
       {"op":"setVariables","required":["designId"],"optional":["modes","deleteModes","variables","rename","changedOnly"]},
-      {"op":"setInteractions","required":["designId","nodeId","interactions"],"optional":["expectedRevision"],"note":"[{id,trigger:{kind:\"click\"},action:{kind:\"openUrl\",url}}]"},
+      {"op":"setInteractions","required":["designId","nodeId","interactions"],"optional":["expectedRevision"],"note":"[{id,trigger:{kind,...},action:{kind,...}}]"},
       {"op":"styleIcon","required":["designId","nodeId"],"optional":["color","size","variant","strokeWidth"]},
       {"op":"styleShader","required":["designId","nodeId"],"optional":["width","height","params"]}
     ]
