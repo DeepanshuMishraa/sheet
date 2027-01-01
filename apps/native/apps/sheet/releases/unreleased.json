@@ -10,6 +10,11 @@
     "detail": "Agents can inspect working controls and catch broken targets, shadowed widgets, dead buttons and unreachable panels, with broken wires flagged as soon as a frame or interaction is saved."
   },
   {
+    "icon": "sparkles",
+    "title": "Bring Sketch gradients into Sheet",
+    "detail": "Importing a Sketch file now keeps linear, radial and angular gradient fills as CSS gradients."
+  },
+  {
     "icon": "droplet",
     "title": "Penpot gradients import",
     "detail": "Linear and radial gradient fills from Penpot files now become CSS gradients on import."
