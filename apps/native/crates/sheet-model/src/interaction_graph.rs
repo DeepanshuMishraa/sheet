@@ -724,6 +724,22 @@ impl DocGraphIndex {
         let mut ids_by_html_id: HashMap<String, Vec<NodeId>> = HashMap::new();
         let mut cross_frame_opens: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
         let mut pending_cross: Vec<(NodeId, NodeId, NodeId, NodeId)> = Vec::new();
+        let mut nav_delays: HashMap<NodeId, u32> = HashMap::new();
+        if collect_cross_frame_opens {
+            for el in doc.nodes.values().filter_map(Node::as_element) {
+                let Some(raw) = el.attributes.get(interactions::ATTRIBUTE) else { continue };
+                let Some(src_frame) = doc.frame_of(&el.id) else { continue };
+                let Some(list) = interactions::decode(raw) else { continue };
+                for item in list {
+                    if let Trigger::AfterDelay { ms } = item.trigger
+                        && navigates_away(&item.action, &src_frame, doc)
+                    {
+                        let delay = nav_delays.entry(src_frame.clone()).or_insert(ms);
+                        *delay = (*delay).min(ms);
+                    }
+                }
+            }
+        }
         for el in doc.nodes.values().filter_map(Node::as_element) {
             let html_id = el.attributes.get("id").map(|s| s.as_str()).filter(|s| !s.is_empty());
             let raw_int = collect_cross_frame_opens
@@ -761,10 +777,14 @@ impl DocGraphIndex {
                     }
                     let rt = src_rt.get_or_insert_with(|| Controls::new(doc, &src_frame));
                     let disabled = rt.is_disabled(&el.id);
-                    if !trigger_can_fire(&item.trigger, el, disabled, has_explicit_click) {
+                    if !trigger_can_fire(doc, index, &item.trigger, el, disabled, has_explicit_click) {
                         continue;
                     }
                     let src_hidden = rt.chain(Some(&el.id)).into_iter().any(|e| e.attributes.contains_key("hidden"));
+                    let canceled = matches!(item.trigger, Trigger::AfterDelay { ms } if nav_delays.get(&src_frame).is_some_and(|nav| *nav < ms));
+                    if canceled {
+                        continue;
+                    }
                     if !src_hidden || matches!(item.trigger, Trigger::AfterDelay { .. }) {
                         cross_frame_opens.entry(target_frame).or_default().push(target);
                     } else {
@@ -824,10 +844,32 @@ fn is_focusable(el: &ElementNode, has_explicit_click: bool) -> bool {
             || has_explicit_click)
 }
 
+/// Whether Play can deliver the element's keyboard actions: it holds focus itself or a
+/// focusable descendant's key event bubbles up to it.
+fn has_focus_source(doc: &Document, index: &Index, el: &ElementNode, has_explicit_click: bool) -> bool {
+    is_focusable(el, has_explicit_click)
+        || doc.descendants(index, &el.id).into_iter().any(|id| {
+            doc.element(&id).is_some_and(|desc| {
+                is_focusable(
+                    desc,
+                    doc.interactions(&id).iter().any(|item| item.trigger == Trigger::Click),
+                )
+            })
+        })
+}
+
 /// Whether an explicit trigger can fire on `el` given disabled state and structural focusability.
-fn trigger_can_fire(trigger: &Trigger, el: &ElementNode, disabled: bool, has_explicit_click: bool) -> bool {
+fn trigger_can_fire(
+    doc: &Document,
+    index: &Index,
+    trigger: &Trigger,
+    el: &ElementNode,
+    disabled: bool,
+    has_explicit_click: bool,
+) -> bool {
     match trigger {
-        Trigger::Click | Trigger::KeyDown { .. } => !disabled,
+        Trigger::Click => !disabled,
+        Trigger::KeyDown { .. } => !disabled && has_focus_source(doc, index, el, has_explicit_click),
         Trigger::Focus | Trigger::Blur => !disabled && is_focusable(el, has_explicit_click),
         Trigger::HoverIn
         | Trigger::HoverOut
@@ -857,14 +899,25 @@ fn compute_frame_reachable(
         .filter(|id| frame_set.contains(id.as_str()))
         .collect();
 
-    // Play schedules AfterDelay timers for every frame descendant without a visibility guard.
+    // Play schedules AfterDelay timers for every frame descendant without a visibility guard,
+    // but a timer navigation drops the departing frame's remaining timers.
+    let nav_delay = frame_elements
+        .iter()
+        .filter_map(|el| explicit_map.get(el.id.as_str()))
+        .flat_map(|entry| entry.interactions.iter())
+        .filter_map(|item| match item.trigger {
+            Trigger::AfterDelay { ms } if navigates_away(&item.action, frame_id, doc) => Some(ms),
+            _ => None,
+        })
+        .min();
     for &el in frame_elements {
         if doc.hidden_by(&el.id).is_some() {
             continue;
         }
         if let Some(entry) = explicit_map.get(el.id.as_str()) {
             for item in &entry.interactions {
-                if matches!(item.trigger, Trigger::AfterDelay { .. })
+                if let Trigger::AfterDelay { ms } = item.trigger
+                    && !nav_delay.is_some_and(|nav| nav < ms)
                     && let Action::SetAttribute { target, name, value: None } = &item.action
                     && name.eq_ignore_ascii_case("hidden")
                     && frame_set.contains(target.as_str())
@@ -912,7 +965,7 @@ fn compute_frame_reachable(
             {
                 let has_explicit_click = entry.interactions.iter().any(|i| i.trigger == Trigger::Click);
                 for item in &entry.interactions {
-                    if !trigger_can_fire(&item.trigger, el, is_disabled, has_explicit_click) {
+                    if !trigger_can_fire(doc, index, &item.trigger, el, is_disabled, has_explicit_click) {
                         continue;
                     }
                     if let Action::SetAttribute { target, name, value: None } = &item.action
@@ -955,6 +1008,16 @@ fn compute_frame_reachable(
 
 /// Lightweight per-frame reachability pass used only when a design has cross-frame hidden-removal
 /// actions whose sources start under an HTML `hidden` ancestor.
+/// Whether an `AfterDelay` action leaves the source frame for another valid frame. Play drops
+/// the departing frame's remaining timers when it navigates.
+fn navigates_away(action: &Action, src_frame: &str, doc: &Document) -> bool {
+    match action {
+        Action::Navigate { frame, .. } => frame != src_frame && doc.element(frame).is_some(),
+        Action::Back => true,
+        _ => false,
+    }
+}
+
 fn frame_reachable_ids(
     doc: &Document,
     index: &Index,
@@ -1439,7 +1502,7 @@ fn analyze_frame<'a>(
                     }
                 };
                 let has_explicit_click = entry.interactions.iter().any(|i| i.trigger == Trigger::Click);
-                let trigger_allowed = trigger_can_fire(&item.trigger, el, disabled, has_explicit_click);
+                let trigger_allowed = trigger_can_fire(doc, index, &item.trigger, el, disabled, has_explicit_click);
                 explicit_transitions.push(ControlTransition {
                     engine: Engine::Explicit,
                     effective: trigger_allowed && valid,

@@ -8707,3 +8707,72 @@ fn interaction_graph_runtime_parity_edge_cases() {
     assert!(!has_diag(Severity::Warning, DiagnosticCode::UnreachableHiddenSubtree, &cross_revealed));
     assert!(!has_diag(Severity::Warning, DiagnosticCode::UnreachableHiddenSubtree, &cross_from_hidden_revealed));
 }
+
+#[test]
+fn interaction_graph_requires_focus_for_keys_and_drops_timers_after_navigation() {
+    use interaction_graph::{DiagnosticCode, GraphOptions, Severity};
+    use interactions::{Action, Interaction, Transition, Trigger};
+
+    let base = Document::empty("d", "Timers", 0.);
+    let html = r#"<main data-name="KeysFrame">
+        <button data-name="Opener" aria-expanded="false" aria-controls="drawer">Open</button>
+        <div id="drawer" data-name="Drawer" hidden>
+            <div data-name="KeyOnly">Key only</div>
+            <div data-name="KeyPanel" hidden>Key panel</div>
+        </div>
+    </main>
+    <main data-name="TimerFrame">
+        <div data-name="NavTimer">Leave soon</div>
+        <div data-name="EarlyPanel" hidden>Early</div>
+        <div data-name="LatePanel" hidden>Late</div>
+    </main>"#;
+    let plan = base.import_html(html, html::Target::Append { parent: None }).unwrap();
+    let mut doc = base.apply(&Transaction::new("Timers", plan.operations)).unwrap().document;
+    let by_name = |doc: &Document, name: &str| {
+        doc.nodes
+            .values()
+            .filter_map(Node::as_element)
+            .find(|e| e.attributes.get("data-name").map(String::as_str) == Some(name))
+            .map(|e| e.id.clone())
+            .unwrap_or_else(|| panic!("missing {name}"))
+    };
+    let set_raw = |doc: &mut Document, id: &str, list: Vec<Interaction>| {
+        if let Some(Node::Element(e)) = doc.nodes.get_mut(id) {
+            e.attributes.insert(interactions::ATTRIBUTE.into(), serde_json::to_string(&list).unwrap());
+        }
+    };
+    let key_only = by_name(&doc, "KeyOnly");
+    let key_panel = by_name(&doc, "KeyPanel");
+    let nav_timer = by_name(&doc, "NavTimer");
+    let early_panel = by_name(&doc, "EarlyPanel");
+    let late_panel = by_name(&doc, "LatePanel");
+    let keys_frame = by_name(&doc, "KeysFrame");
+    set_raw(&mut doc, &key_only, vec![Interaction {
+        id: "key".into(),
+        trigger: Trigger::KeyDown { key: "Enter".into() },
+        action: Action::SetAttribute { target: key_panel.clone(), name: "hidden".into(), value: None },
+    }]);
+    set_raw(&mut doc, &nav_timer, vec![Interaction {
+        id: "nav".into(),
+        trigger: Trigger::AfterDelay { ms: 100 },
+        action: Action::Navigate { frame: keys_frame, transition: Transition::Instant },
+    }]);
+    set_raw(&mut doc, &early_panel, vec![Interaction {
+        id: "early".into(),
+        trigger: Trigger::AfterDelay { ms: 50 },
+        action: Action::SetAttribute { target: early_panel.clone(), name: "hidden".into(), value: None },
+    }]);
+    set_raw(&mut doc, &late_panel, vec![Interaction {
+        id: "late".into(),
+        trigger: Trigger::AfterDelay { ms: 300 },
+        action: Action::SetAttribute { target: late_panel.clone(), name: "hidden".into(), value: None },
+    }]);
+
+    let graph = doc.interaction_graph(None, GraphOptions::default()).unwrap();
+    let has_diag = |code: DiagnosticCode, node: &str| {
+        graph.diagnostics.iter().any(|d| d.severity == Severity::Warning && d.code == code && d.node_id == node)
+    };
+    assert!(has_diag(DiagnosticCode::UnreachableHiddenSubtree, &key_panel), "non-focusable KeyDown cannot reveal: {:?}", graph.diagnostics);
+    assert!(!has_diag(DiagnosticCode::UnreachableHiddenSubtree, &early_panel));
+    assert!(has_diag(DiagnosticCode::UnreachableHiddenSubtree, &late_panel), "navigation timer cancels the later reveal: {:?}", graph.diagnostics);
+}

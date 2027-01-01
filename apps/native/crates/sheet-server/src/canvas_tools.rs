@@ -394,41 +394,56 @@ impl Call<'_> {
                 result["nodes"] = json!(plan.node_count + 1);
                 tx.operations.insert(0, Operation::NodeInsert { node });
             }
-            if has_interaction_surface
-                && let Ok(applied) = orig_doc.apply(&tx)
-            {
-                let mut check_roots: Vec<String> = if check_old_frame
-                    && let Some(ref fid) = replaced_frame
-                    && applied.document.is_top_level_frame(fid)
-                {
-                    vec![fid.clone()]
-                } else if let Some(ref fid) = created_frame_id {
-                    vec![fid.clone()]
-                } else {
-                    plan.roots.clone()
-                };
-                if !replaced_subtree.is_empty() {
-                    for el in applied.document.nodes.values().filter_map(Node::as_element) {
-                        let points_to_broken = applied.document.interactions(&el.id).iter().any(|item| {
-                            match &item.action {
-                                sheet_model::interactions::Action::Navigate { frame, .. } => {
-                                    replaced_subtree.contains(frame) && !applied.document.is_top_level_frame(frame)
-                                }
-                                other => action_target_id(other).is_some_and(|t| {
-                                    replaced_subtree.contains(t) && !applied.document.nodes.contains_key(t)
-                                }),
-                            }
-                        });
-                        if points_to_broken && !check_roots.contains(&el.id) {
-                            check_roots.push(el.id.clone());
+            let applied = if has_interaction_surface || replace.is_some() {
+                orig_doc.apply(&tx).ok()
+            } else {
+                None
+            };
+            if let Some(applied) = applied {
+                let mut removed: std::collections::HashSet<String> = std::collections::HashSet::new();
+                if replace.is_some() {
+                    for id in orig_doc.nodes.keys() {
+                        if !applied.document.nodes.contains_key(id) {
+                            removed.insert(id.clone());
                         }
                     }
                 }
-                let interaction_warnings = sheet_model::interaction_graph::write_warnings(&applied.document, &check_roots);
-                if !interaction_warnings.is_empty()
-                    && let Some(list) = result["warnings"].as_array_mut()
-                {
-                    list.extend(interaction_warnings.into_iter().map(Value::String));
+                if has_interaction_surface || !removed.is_empty() {
+                    let mut check_roots: Vec<String> = if check_old_frame
+                        && let Some(ref fid) = replaced_frame
+                        && applied.document.is_top_level_frame(fid)
+                    {
+                        vec![fid.clone()]
+                    } else if let Some(ref fid) = created_frame_id {
+                        vec![fid.clone()]
+                    } else {
+                        plan.roots.clone()
+                    };
+                    if !replaced_subtree.is_empty() || !removed.is_empty() {
+                        for el in applied.document.nodes.values().filter_map(Node::as_element) {
+                            let points_to_broken = applied.document.interactions(&el.id).iter().any(|item| {
+                                match &item.action {
+                                    sheet_model::interactions::Action::Navigate { frame, .. } => {
+                                        (replaced_subtree.contains(frame) && !applied.document.is_top_level_frame(frame))
+                                            || removed.contains(frame)
+                                    }
+                                    other => action_target_id(other).is_some_and(|t| {
+                                        (replaced_subtree.contains(t) && !applied.document.nodes.contains_key(t))
+                                            || removed.contains(t)
+                                    }),
+                                }
+                            });
+                            if points_to_broken && !check_roots.contains(&el.id) {
+                                check_roots.push(el.id.clone());
+                            }
+                        }
+                    }
+                    let interaction_warnings = sheet_model::interaction_graph::write_warnings(&applied.document, &check_roots);
+                    if !interaction_warnings.is_empty()
+                        && let Some(list) = result["warnings"].as_array_mut()
+                    {
+                        list.extend(interaction_warnings.into_iter().map(Value::String));
+                    }
                 }
             }
             Ok((tx, result))
