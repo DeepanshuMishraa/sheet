@@ -181,6 +181,17 @@ pub(crate) fn layer_title(ed: &Editor, id: &str) -> String {
         .map_or_else(|| ed.doc.layer_name(id), |c| c.name.clone())
 }
 
+/// A readable name for an unnamed container: its accessible label, id, role or first class.
+fn container_name(ed: &Editor, id: &str) -> Option<String> {
+    let e = ed.doc.element(id)?;
+    if let Some(label) = e.attributes.get("aria-label").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        return Some(label.to_owned());
+    }
+    ["id", "role", "class"].iter().find_map(|key| {
+        e.attributes.get(*key)?.split_whitespace().next().map(str::to_owned)
+    })
+}
+
 /// One row of the layers tree. Built only while it is in view (the list is virtual).
 fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
     let Some((id, depth)) = ed.rows.get(row_at).cloned() else { return el() };
@@ -238,7 +249,7 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
             .and_then(|e| e.attributes.get("aria-label").or_else(|| e.attributes.get("data-icon-name")))
             .map_or_else(|| "Icon".into(), |name| format!("Icon: {name}")),
         (Some("img"), None) => "Image".into(),
-        (Some("div"), None) => "Container".into(),
+        (Some("div" | "span"), None) => container_name(ed, &id).unwrap_or_else(|| "Container".into()),
         _ => name,
     };
     let strong = if t.dark { 0.19 } else { 0.11 };
@@ -277,7 +288,7 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
     // One guide only: under the selected layer's mark, down through what it holds.
     let guide = match here {
         Band::Inside { up } => {
-            let x = ROW_PAD + (depth - up).min(7) as f32 * INDENT + 7.5;
+            let x = ROW_PAD + (depth - up) as f32 * INDENT + 7.5;
             Some(el().key(format!("layer/{id}/guide")).absolute(x, 0.0).size(1.0, LAYER_ROW).fill(group_tint.alpha(0.45)))
         }
         _ => None,
@@ -303,7 +314,7 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
     item
         .w_full()
         .h(LAYER_ROW)
-        .pl(ROW_PAD + (depth.min(7) as f32) * INDENT)
+        .pl(ROW_PAD + depth as f32 * INDENT)
         .pr(8.0)
         .gap(8.0)
         .items_center()
@@ -2784,8 +2795,11 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx, sp
             }
             // Defer a background click so a drag can select siblings without first
             // clearing the selection or moving their frame. Cmd/Ctrl still grabs it.
+            // A press inside the selection also waits: a click drills in, a drag moves
+            // the selected frame instead of marqueeing its contents.
             if ed.tool == Tool::Select && !(mods.cmd || mods.ctrl)
-                && deepest.as_deref().is_none_or(|id| ed.frame_background(id))
+                && (deepest.as_deref().is_none_or(|id| ed.frame_background(id))
+                    || deepest.as_deref().is_some_and(|id| ed.pressed_selection(id).is_some_and(|held| held != id)))
             {
                 ed.hovered = None;
                 ed.gesture = Gesture::Selecting { start: p, now: None, frame: deepest };
@@ -2841,30 +2855,46 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx, sp
             ed.drag_live.set(moved);
             ed.drag_screen.set([d.dx, d.dy]);
         }
-        Phase::Move => match &mut ed.gesture {
-            Gesture::Drawing { now, .. } => *now = at,
-            Gesture::Selecting { now, .. } => {
-                if now.is_some() || d.dx.hypot(d.dy) > crate::snapping::SLOP {
-                    *now = Some(at);
-                    if let Some(token) = ed.overlay_region.mount_token() { tx.retained_only(token); }
+        Phase::Move => {
+            if let Gesture::Selecting { start, now: None, frame: Some(frame) } = &ed.gesture
+                && d.dx.hypot(d.dy) > crate::snapping::SLOP
+                && let Some(id) = ed.pressed_selection(frame)
+            {
+                let start = *start;
+                ed.gesture = ed.begin_move(&id, start);
+                if matches!(ed.gesture, Gesture::Moving { .. }) {
+                    let (_, redraw) = ed.preview_move(d, at, tx.mods());
+                    if !redraw { tx.live_only(); }
                 } else {
                     tx.live_only();
                 }
+                return;
             }
-            Gesture::Panning { pan_at_press } => {
-                let p = *pan_at_press;
-                ed.set_camera([p[0] + d.dx, p[1] + d.dy], ed.zoom);
-                pan_changed(ed, tx);
-            }
-            Gesture::Moving { .. } => {
-                let (_, redraw) = ed.preview_move(d, at, tx.mods());
-                if !redraw {
-                    tx.live_only();
+            match &mut ed.gesture {
+                Gesture::Drawing { now, .. } => *now = at,
+                Gesture::Selecting { now, .. } => {
+                    if now.is_some() || d.dx.hypot(d.dy) > crate::snapping::SLOP {
+                        *now = Some(at);
+                        if let Some(token) = ed.overlay_region.mount_token() { tx.retained_only(token); }
+                    } else {
+                        tx.live_only();
+                    }
                 }
+                Gesture::Panning { pan_at_press } => {
+                    let p = *pan_at_press;
+                    ed.set_camera([p[0] + d.dx, p[1] + d.dy], ed.zoom);
+                    pan_changed(ed, tx);
+                }
+                Gesture::Moving { .. } => {
+                    let (_, redraw) = ed.preview_move(d, at, tx.mods());
+                    if !redraw {
+                        tx.live_only();
+                    }
+                }
+                Gesture::Pen => ed.pen_bend(at),
+                _ => {}
             }
-            Gesture::Pen => ed.pen_bend(at),
-            _ => {}
-        },
+        }
         Phase::Up => {
             // Hit-test the release while empty slots are still visible to the drag.
             let at = if !d.cancelled() && matches!(ed.gesture, Gesture::Moving { moved, .. } if moved != [0., 0.]) {

@@ -24,6 +24,19 @@ impl Editor {
         None
     }
 
+    /// The selected layer a press inside `deepest` holds: the layer itself or a selected
+    /// ancestor. Dragging it moves that selection; a click without a drag still drills in.
+    pub fn pressed_selection(&self, deepest: &str) -> Option<NodeId> {
+        let mut at = Some(deepest);
+        while let Some(id) = at {
+            if self.is_selected(id) && self.can_move(id) {
+                return Some(id.to_owned());
+            }
+            at = self.doc.nodes.get(id).and_then(Node::parent_id);
+        }
+        None
+    }
+
     /// The gesture a press on selected layer `id` starts. The other selected layers join when
     /// they are placed the way it is: free-positioned layers move, layers in the flow reorder.
     /// Pages and content bound to a component instance stay put.

@@ -1,1 +1,12 @@
-[]
+[
+  {
+    "icon": "layers",
+    "title": "Read deep layer trees",
+    "detail": "Layers keep stepping in past depth 7, and unnamed containers take their id, class or accessible label instead of all reading Container."
+  },
+  {
+    "icon": "frame",
+    "title": "Drag a selected frame",
+    "detail": "Dragging anywhere on a selected frame now moves the whole frame instead of drawing a marquee or grabbing a child layer."
+  }
+]

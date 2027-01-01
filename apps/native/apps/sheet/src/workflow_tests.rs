@@ -5238,3 +5238,105 @@ fn the_watched_library_only_needs_a_sync_worker_while_projects_are_open() {
     step(&mut app, 0.4);
     assert!(app.project_sync.is_none());
 }
+
+#[test]
+fn deep_layers_keep_indenting_and_unnamed_containers_take_their_labels() {
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| {
+        let mut html = String::from("<div id='hero' style='position:absolute;left:40px;top:40px;width:340px;height:300px;background:#eeeeee'>");
+        for i in 0..11 {
+            html.push_str(&format!("<div data-name='Level {i}' style='padding:6px'>"));
+        }
+        html.push_str("<div class='card' style='padding:6px'><div aria-label='Summary panel' style='padding:6px'><span id='caption' style='display:block'>Hello</span></div></div>");
+        for _ in 0..12 { html.push_str("</div>"); }
+        let plan = ed.doc.import_html(&html, sheet_model::html::Target::Append { parent: None }).expect("import");
+        ed.transact(db, sheet_model::Transaction::new("Import", plan.operations));
+    });
+    let mut rt = rune::Runtime::new(app, crate::view, (1440., 900.), rune::Env::default());
+    rt.frame(0.);
+    show_layers(&mut rt);
+    rt.frame(0.016);
+    let rows: Vec<_> = rt.state.editor().expect("editor").rows.iter().cloned().collect();
+    let elements = rt.elements();
+    let name_x = |id: &str| {
+        elements.iter().find(|e| e.key.as_deref() == Some(&format!("layer/{id}/name")))
+            .unwrap_or_else(|| panic!("row for {id}")).rect[0]
+    };
+    let mut x = Vec::new();
+    for (id, depth) in &rows {
+        if *depth >= 5 && *depth <= 9 && rt.find(&format!("layer/{id}/name")).is_some() {
+            x.push((*depth, name_x(id)));
+        }
+    }
+    assert!(x.len() >= 4, "visible deep rows: {x:?}");
+    for pair in x.windows(2) {
+        assert!(pair[1].1 > pair[0].1 + 4.0, "indent missing past depth 7: {x:?}");
+    }
+    let names: Vec<String> = elements.iter()
+        .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("layer/") && k.ends_with("/name")))
+        .filter_map(|e| e.text.clone()).collect();
+    assert!(names.iter().any(|n| n == "hero"), "{names:?}");
+    assert!(names.iter().any(|n| n == "card"), "{names:?}");
+    assert!(names.iter().any(|n| n == "Summary panel"), "{names:?}");
+}
+
+#[test]
+fn dragging_a_selected_html_frame_moves_the_frame_instead_of_marqueeing() {
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| {
+        let html = "<div id='card' style='position:absolute;left:40px;top:40px;width:320px;height:220px;background:#f2f2f2'><div id='header' style='position:absolute;left:10px;top:10px;width:300px;height:60px;background:#dddddd'><span id='title' style='display:block;width:120px;height:20px'>Hello</span></div></div>";
+        let plan = ed.doc.import_html(html, sheet_model::html::Target::Append { parent: None }).expect("import");
+        ed.transact(db, sheet_model::Transaction::new("Import", plan.operations));
+        let root = ed.doc.roots[0].clone();
+        ed.select(Some(root));
+        ed.fitted = true;
+        ed.set_camera([20., 20.], 1.);
+    });
+    let mut rt = rune::Runtime::new(app, crate::view, (1440., 900.), rune::Env::default());
+    rt.frame(0.);
+    rt.frame(0.016);
+    let ed = rt.state.editor().expect("editor");
+    let root = ed.doc.roots[0].clone();
+    let [x, y, ..] = ed.displayed_rect(&root).expect("frame rect");
+    let (sx, sy) = (ed.viewport[0] + ed.pan[0] + (x + 160.) * ed.zoom, ed.viewport[1] + ed.pan[1] + (y + 40.) * ed.zoom);
+    let before = ed.revision();
+    rt.pointer_move(sx, sy);
+    rt.pointer_down(sx, sy);
+    rt.pointer_move(sx + 48., sy + 24.);
+    rt.frame(0.016);
+    rt.pointer_up(sx + 48., sy + 24.);
+    rt.frame(0.016);
+    let ed = rt.state.editor().expect("editor");
+    assert_eq!(ed.selected.as_ref(), Some(&root));
+    assert_eq!(ed.revision(), before + 1, "one move transaction");
+    assert_eq!(ed.displayed_rect(&root).map(|r| [r[0], r[1]]), Some([88., 64.]), "the frame itself moved");
+}
+
+#[test]
+fn clicking_a_child_of_a_selected_html_frame_still_drills_in() {
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    app.with_editor(|ed, db| {
+        let html = "<div id='card' style='position:absolute;left:40px;top:40px;width:320px;height:220px;background:#f2f2f2'><div id='header' style='position:absolute;left:10px;top:10px;width:300px;height:60px;background:#dddddd'><span id='title' style='display:block;width:120px;height:20px'>Hello</span></div></div>";
+        let plan = ed.doc.import_html(html, sheet_model::html::Target::Append { parent: None }).expect("import");
+        ed.transact(db, sheet_model::Transaction::new("Import", plan.operations));
+        ed.select(Some(ed.doc.roots[0].clone()));
+        ed.fitted = true;
+        ed.set_camera([20., 20.], 1.);
+    });
+    let mut rt = rune::Runtime::new(app, crate::view, (1440., 900.), rune::Env::default());
+    rt.frame(0.);
+    rt.frame(0.016);
+    let ed = rt.state.editor().expect("editor");
+    let root = ed.doc.roots[0].clone();
+    let [x, y, ..] = ed.displayed_rect(&root).expect("frame rect");
+    let (sx, sy) = (ed.viewport[0] + ed.pan[0] + (x + 160.) * ed.zoom, ed.viewport[1] + ed.pan[1] + (y + 40.) * ed.zoom);
+    rt.pointer_move(sx, sy);
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(0.016);
+    let ed = rt.state.editor().expect("editor");
+    assert_ne!(ed.selected.as_ref(), Some(&root), "a plain click still drills in");
+}
