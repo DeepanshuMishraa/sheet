@@ -34,7 +34,8 @@ pub const MAX_TRACE_STEPS: usize = 100;
 pub struct RuntimeOverlay {
     pub attributes: BTreeMap<(NodeId, String), Option<String>>,
     pub texts: BTreeMap<NodeId, String>,
-    pub placements: BTreeMap<NodeId, NodeId>,
+    /// (target, trigger) in opening order. A submenu may depend on a previous placement.
+    pub placements: Vec<(NodeId, NodeId)>,
 }
 
 impl RuntimeOverlay {
@@ -47,7 +48,7 @@ impl RuntimeOverlay {
         value: Option<String>,
     ) {
         if name == "hidden" && value.is_some() {
-            self.placements.remove(id);
+            self.placements.retain(|(target, _)| target != id);
         }
         let key = (id.to_owned(), name.to_owned());
         if base.element(id).and_then(|e| e.attributes.get(name)) == value.as_ref() {
@@ -120,7 +121,10 @@ impl RuntimeOverlay {
                     self.set_attribute(base, &id, &name, value);
                 }
                 Change::Text { id, text } => self.set_text(base, &id, text),
-                Change::Place { trigger, target } => { self.placements.insert(target, trigger); }
+                Change::Place { trigger, target } => {
+                    self.placements.retain(|(id, _)| id != &target);
+                    self.placements.push((target, trigger));
+                }
             }
         }
     }
@@ -486,6 +490,8 @@ pub struct TraceStepResult {
     pub overflowing_nodes: Vec<OverflowEntry>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overflow_incomplete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overflow_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -546,6 +552,8 @@ pub struct DiscoveredState {
     pub overflowing_nodes: Vec<OverflowEntry>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overflow_incomplete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overflow_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1282,10 +1290,18 @@ impl PlaySession {
         Err("Specify a target via nodeId, target (\"#id\" or { role, name }), or role/name.".into())
     }
 
-    fn resolve_input(&self, doc: &Document, locator: &StepTarget) -> Result<NodeId, String> {
+    // A single trace step can span several native events (down/up, focus/key).
+    // Recheck hit testing after earlier handlers change the DOM or the cascade.
+    fn refresh_input(&mut self, base: &Document, ctx: &StepContext<'_>) -> Document {
+        let live = self.materialize(base);
+        self.surface = ctx.measure.map(|measure| Arc::new(measure(self, &live)));
+        live
+    }
+
+    fn resolve_input(&self, doc: &Document, locator: &StepTarget, hover: bool) -> Result<NodeId, String> {
         let id = self.resolve_target(doc, locator)?;
         if !self.drawn(&id) { return Err(format!("Target \"{id}\" has no visible layout box.")); }
-        if !can_activate_in(doc, &self.current_frame, &id) {
+        if is_element_html_hidden(doc, &self.current_frame, &id) || (!hover && !can_activate_in(doc, &self.current_frame, &id)) {
             return Err(inactive_reason(doc, &self.current_frame, &id));
         }
         Ok(id)
@@ -1298,10 +1314,10 @@ impl PlaySession {
         index: usize,
         step: &PlayStep,
     ) -> TraceStepResult {
-        self.execute_in(base, &self.materialize(base), index, step, true)
+        self.execute_in(base, &self.materialize(base), index, step, true, None)
     }
 
-    fn execute_in(&mut self, base: &Document, before_doc: &Document, index: usize, step: &PlayStep, trace: bool) -> TraceStepResult {
+    fn execute_in(&mut self, base: &Document, before_doc: &Document, index: usize, step: &PlayStep, trace: bool, measure: Option<&MeasurePlay<'_>>) -> TraceStepResult {
         let before_frame = self.current_frame.clone();
         let before_mode = self.mode.clone();
         let before_viewport = self.viewport_override;
@@ -1312,7 +1328,7 @@ impl PlaySession {
 
         let mut resolved_target: Option<NodeId> = None;
         let mut reason: Option<String> = None;
-        let mut effects = ActionSideEffects::default();
+        let mut effects = StepContext { measure, ..Default::default() };
 
         let terminal = is_terminal_frame(base, &self.current_frame, self.device);
         match step {
@@ -1320,7 +1336,7 @@ impl PlaySession {
                 if locator.is_empty() {
                     self.run_key(base, before_doc, key, modifiers, &mut effects);
                 } else {
-                    match self.resolve_input(before_doc, locator) {
+                    match self.resolve_input(before_doc, locator, false) {
                         Err(err) => reason = Some(err),
                         Ok(hit) => {
                             resolved_target = Some(hit.clone());
@@ -1329,7 +1345,7 @@ impl PlaySession {
                             } else {
                                 self.focus_visible = true;
                                 self.set_focus(base, before_doc, Some(hit.clone()), &mut effects);
-                                let refreshed = self.materialize(base);
+                                let refreshed = self.refresh_input(base, &effects);
                                 if self.current_frame == before_frame && self.focusable(&refreshed, &hit) {
                                     self.run_key(base, &refreshed, key, modifiers, &mut effects);
                                 }
@@ -1356,7 +1372,7 @@ impl PlaySession {
                     } else {
                         locator
                     };
-                    match self.resolve_input(before_doc, target) {
+                    match self.resolve_input(before_doc, target, matches!(step, PlayStep::Hover { .. })) {
                         Err(err) => reason = Some(err),
                         Ok(hit) => {
                             self.run_pointer(base, before_doc, &hit, step, &mut effects);
@@ -1480,7 +1496,7 @@ impl PlaySession {
             animations: effects.animations,
             scrolled_to: effects.scrolled_to,
             overflowing_nodes: Vec::new(),
-            overflow_incomplete: false,
+            overflow_incomplete: false, overflow_error: None,
         }
     }
 
@@ -1530,7 +1546,7 @@ impl PlaySession {
         base: &Document,
         live: &Document,
         next: Option<NodeId>,
-        effects: &mut ActionSideEffects,
+        effects: &mut StepContext<'_>,
     ) {
         if self.focused == next {
             return;
@@ -1541,7 +1557,7 @@ impl PlaySession {
         self.apply_actions(base, actions, effects);
     }
 
-    fn run_pointer(&mut self, base: &Document, live: &Document, hit: &str, step: &PlayStep, effects: &mut ActionSideEffects) {
+    fn run_pointer(&mut self, base: &Document, live: &Document, hit: &str, step: &PlayStep, effects: &mut StepContext<'_>) {
         let frame = self.current_frame.clone();
         match step {
             PlayStep::Click { .. } => self.run_click(base, live, hit, effects),
@@ -1592,13 +1608,15 @@ impl PlaySession {
         base: &Document,
         live: &Document,
         hit: &str,
-        effects: &mut ActionSideEffects,
+        effects: &mut StepContext<'_>,
     ) {
         let frame = self.current_frame.clone();
         let press = self.bubble_actions(live, Some(hit), &Trigger::Press);
         let focus = parent_chain(live, Some(hit), &frame)
             .into_iter().find(|id| self.focusable(live, id));
-        let refresh = !press.is_empty() || (self.focused != focus && self.tab_order_matters);
+        let refresh = !press.is_empty() || (self.focused != focus && self.tab_order_matters)
+            || ((self.focused != focus || self.focus_visible)
+                && self.surface.as_ref().is_some_and(|s| !s.focus.is_empty()));
         self.focus_visible = false;
         self.set_focus(base, live, focus, effects);
         if self.current_frame != frame { return; }
@@ -1606,9 +1624,9 @@ impl PlaySession {
         if self.current_frame != frame { return; }
 
         // Pointer up is a separate native event. Down may have disabled or hidden the target.
-        let refreshed = refresh.then(|| self.materialize(base));
+        let refreshed = refresh.then(|| self.refresh_input(base, effects));
         let live = refreshed.as_ref().unwrap_or(live);
-        if !can_activate_in(live, &frame, hit) { return; }
+        if !self.drawn(hit) || !can_activate_in(live, &frame, hit) { return; }
         let mut actions = self.bubble_actions(live, Some(hit), &Trigger::Release);
         let click = self.bubble_actions(live, Some(hit), &Trigger::Click);
         if click.is_empty() {
@@ -1623,7 +1641,7 @@ impl PlaySession {
         base: &Document,
         live: &Document,
         hit: Option<&str>,
-        effects: &mut ActionSideEffects,
+        effects: &mut StepContext<'_>,
     ) {
         let prev = parent_chain(live, self.hovered.as_deref(), &self.current_frame);
         let next = parent_chain(live, hit, &self.current_frame);
@@ -1650,7 +1668,7 @@ impl PlaySession {
         live: &Document,
         key: &str,
         modifiers: &[KeyModifier],
-        effects: &mut ActionSideEffects,
+        effects: &mut StepContext<'_>,
     ) {
         let mods = KeyMods {
             meta: modifiers.contains(&KeyModifier::Meta),
@@ -1684,7 +1702,7 @@ impl PlaySession {
             let (actions, explicit_modifiers) = self.key_matches(live, target, "Tab", mods);
             self.apply_actions(base, actions, effects);
             if self.current_frame == frame_before && !explicit_modifiers {
-                let refreshed = self.materialize(base);
+                let refreshed = self.refresh_input(base, effects);
                 let index = refreshed.index();
                 let focusables: Vec<NodeId> = tree_ids(&refreshed, &index, &self.current_frame)
                     .into_iter()
@@ -1773,7 +1791,7 @@ impl PlaySession {
         base: &Document,
         live: &Document,
         hit: &str,
-        effects: &mut ActionSideEffects,
+        effects: &mut StepContext<'_>,
     ) {
         let label_target = labelled_input(live, &self.current_frame, hit, |id| self.drawn(id));
         let start = label_target.as_deref().unwrap_or(hit);
@@ -1825,7 +1843,7 @@ impl PlaySession {
         &mut self,
         base: &Document,
         actions: Vec<Action>,
-        effects: &mut ActionSideEffects,
+        effects: &mut StepContext<'_>,
     ) {
         for action in actions.into_iter().take(256) {
             match action {
@@ -1884,7 +1902,8 @@ impl PlaySession {
 }
 
 #[derive(Default)]
-struct ActionSideEffects {
+struct StepContext<'a> {
+    measure: Option<&'a MeasurePlay<'a>>,
     dismiss_only: bool,
     opened_urls: Vec<String>,
     animations: Vec<AnimationEvent>,
@@ -2014,7 +2033,7 @@ pub fn run_trace_in(doc: &Document, options: &TraceOptions, measure: Option<&Mea
     for (i, step) in options.steps.iter().enumerate() {
         let live = session.materialize(doc);
         session.surface = measure.map(|layout| Arc::new(layout(&session, &live)));
-        let res = session.execute_in(doc, &live, i, step, true);
+        let res = session.execute_in(doc, &live, i, step, true, measure);
         session.surface = None;
         match res.effect {
             StepEffect::Changed => changed_steps += 1,
@@ -2094,9 +2113,10 @@ fn collect_candidates(
         let Some(el) = live.element(&id) else {
             continue;
         };
-        if !session.drawn(&id) || !can_activate_in(live, frame_id, &id) {
+        if !session.drawn(&id) || is_element_html_hidden(live, frame_id, &id) {
             continue;
         }
+        let enabled = can_activate_in(live, frame_id, &id);
         let static_opt_out = is_static_opted_out(&id);
         let explicit = live.interactions(&id);
         let focus_trigger = explicit.iter().any(|i| matches!(i.trigger, Trigger::Focus | Trigger::Blur));
@@ -2108,6 +2128,7 @@ fn collect_candidates(
 
         // 1. Explicit triggers on this element.
         for item in &explicit {
+            if !enabled && !matches!(item.trigger, Trigger::HoverIn | Trigger::HoverOut) { continue; }
             match &item.trigger {
                 Trigger::Click | Trigger::Press | Trigger::Release | Trigger::Focus | Trigger::Blur if !terminal && inputs.contains(&InputKind::Click) => {
                     if clicked_nodes.insert(id.clone()) {
@@ -2232,22 +2253,40 @@ fn collect_candidates(
         if !terminal {
             let is_native_toggle = Input::of(&el.tag, &el.attributes)
                 .is_some_and(|kind| kind != Input::Range);
-            let is_implicit = controls::is_control(el) || is_native_toggle || (css_focus && session.focusable(live, &id))
+            let is_implicit = controls::is_control(el) || is_native_toggle
                 || matches!(attr(el, "role"), "menuitem" | "option");
-            if is_implicit
-                && inputs.contains(&InputKind::Click)
+            let is_button_or_tab = el.tag.eq_ignore_ascii_case("button")
+                || matches!(attr(el, "role"), "button" | "tab");
+            let focus_click = css_focus && session.focusable(live, &id);
+            if enabled && inputs.contains(&InputKind::Click)
+                && (is_implicit || is_button_or_tab || focus_click)
                 && clicked_nodes.insert(id.clone())
             {
-                out.push(CandidateInput {
-                    step: PlayStep::Click {
-                        locator: StepTarget::node(id.clone()),
-                        capture: false,
-                    },
-                    control_id: Some(id.clone()),
-                    track_dead: !static_opt_out,
-                    unbound_probe: false,
-                    dead_reason: "Built-in control produced no state change (check aria-controls, data-state, or click shadowing).",
-                });
+                // CSS focus may change the layout without giving a button an action.
+                let unbound = !is_implicit && is_button_or_tab && !static_opt_out
+                    && !is_valid_link(el) && explicit.is_empty()
+                    && !parent_chain(live, Some(&id), frame_id).into_iter().skip(1).any(|anc| {
+                        live.interactions(&anc).iter().any(|item| {
+                            matches!(item.trigger, Trigger::Click | Trigger::Press | Trigger::Release)
+                        }) || live.element(&anc).is_some_and(|e| {
+                            controls::is_control(e)
+                                || Input::of(&e.tag, &e.attributes).is_some()
+                                || is_valid_link(e)
+                        })
+                    });
+                if is_implicit || unbound || focus_click {
+                    out.push(CandidateInput {
+                        step: PlayStep::Click { locator: StepTarget::node(id.clone()), capture: false },
+                        control_id: Some(id.clone()),
+                        track_dead: is_implicit && !static_opt_out,
+                        unbound_probe: unbound,
+                        dead_reason: if unbound {
+                            "No explicit interaction or built-in control behavior."
+                        } else {
+                            "Built-in control produced no state change (check aria-controls, data-state, or click shadowing)."
+                        },
+                    });
+                }
             }
             if inputs.contains(&InputKind::Hover)
                 && (css_hover || hovers.get(&id).and_then(|target| live.element(target)).is_some_and(controls::is_floating))
@@ -2259,45 +2298,10 @@ fn collect_candidates(
                         capture: false,
                     },
                     control_id: Some(id.clone()),
-                    track_dead: !static_opt_out,
+                    track_dead: !static_opt_out && hovers.contains_key(&id),
                     unbound_probe: false,
                     dead_reason: "Hover tooltip/menu trigger produced no state change.",
                 });
-            }
-
-            // 3. Potentially unbound buttons/tabs for dead-control detection.
-            let is_button_or_tab = el.tag.eq_ignore_ascii_case("button")
-                || matches!(attr(el, "role"), "button" | "tab");
-            if is_button_or_tab
-                && !static_opt_out
-                && inputs.contains(&InputKind::Click)
-                && !is_valid_link(el)
-                && clicked_nodes.insert(id.clone())
-            {
-                let bound_by_ancestor = parent_chain(live, Some(&id), frame_id)
-                    .into_iter()
-                    .skip(1)
-                    .any(|anc| {
-                        live.interactions(&anc).iter().any(|item| {
-                            matches!(item.trigger, Trigger::Click | Trigger::Press | Trigger::Release)
-                        }) || live.element(&anc).is_some_and(|e| {
-                            controls::is_control(e)
-                                || Input::of(&e.tag, &e.attributes).is_some()
-                                || is_valid_link(e)
-                        })
-                    });
-                if explicit.is_empty() && !bound_by_ancestor {
-                    out.push(CandidateInput {
-                        step: PlayStep::Click {
-                            locator: StepTarget::node(id.clone()),
-                            capture: false,
-                        },
-                        control_id: Some(id.clone()),
-                        track_dead: true,
-                        unbound_probe: true,
-                        dead_reason: "No explicit interaction or built-in control behavior.",
-                    });
-                }
             }
         }
     }
@@ -2374,7 +2378,7 @@ pub fn explore_in(doc: &Document, options: &ExploreOptions, measure: Option<&Mea
         shown_nodes: Vec::new(),
         hidden_nodes: Vec::new(),
         overflowing_nodes: Vec::new(),
-        overflow_incomplete: false,
+        overflow_incomplete: false, overflow_error: None,
     }];
 
     let mut queue: VecDeque<usize> = VecDeque::new();
@@ -2418,18 +2422,21 @@ pub fn explore_in(doc: &Document, options: &ExploreOptions, measure: Option<&Mea
                         .entry((state_frame.clone(), cid.clone()))
                         .or_insert((false, cand.dead_reason));
                 }
-                if no_op_interactions.len() < 128 {
-                    no_op_interactions.push(NoOpInteraction {
-                        state_id: state_id.clone(),
-                        frame_id: state_frame.clone(),
-                        input: cand.step,
-                        reason: Some(cand.dead_reason.into()),
-                    });
+                // Only skip execution when clicking cannot introduce a focus state.
+                if !session.tab_order_matters && session.surface.as_ref().is_none_or(|s| s.focus.is_empty()) {
+                    if no_op_interactions.len() < 128 {
+                        no_op_interactions.push(NoOpInteraction {
+                            state_id: state_id.clone(),
+                            frame_id: state_frame.clone(),
+                            input: cand.step,
+                            reason: Some(cand.dead_reason.into()),
+                        });
+                    }
+                    continue;
                 }
-                continue;
             }
             let mut next_session = session.clone();
-            let step_res = next_session.execute_in(doc, &live, 0, &cand.step, false);
+            let step_res = next_session.execute_in(doc, &live, 0, &cand.step, false, measure);
             let next_key = next_session.state_key(doc);
             let changed = step_res.effect == StepEffect::Changed;
             let progressed = next_key != key;
@@ -2493,7 +2500,7 @@ pub fn explore_in(doc: &Document, options: &ExploreOptions, measure: Option<&Mea
                     shown_nodes,
                     hidden_nodes,
                     overflowing_nodes: Vec::new(),
-                    overflow_incomplete: false,
+                    overflow_incomplete: false, overflow_error: None,
                 });
                 next_session.surface = None;
                 sessions.push(next_session);

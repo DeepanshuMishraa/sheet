@@ -120,16 +120,15 @@ fn live_frame(mut doc: Document, session: &PlaySession, images: &Images) -> Live
     let viewport = session.viewport_override.unwrap_or_else(|| PreviewDevice::Frame.viewport(doc.element(frame)));
     let layout_in = |doc: &Document| sheet_render::lay_out_live_in(doc, &page, viewport, images, dynamic(session));
     let (mut styled, mut layout) = layout_in(&doc);
-    let mut placed = false;
     for (target, trigger) in &session.overlay.placements {
         if doc.frame_of(target).as_ref() == Some(frame)
             && let Some(styles) = sheet_render::play::beside(&doc, &layout, frame, trigger, target)
         {
             sheet_render::play::place(&mut doc, frame, target, &styles);
-            placed = true;
+            // The next trigger can be inside this popup even if its target is a sibling.
+            (styled, layout) = layout_in(&doc);
         }
     }
-    if placed { (styled, layout) = layout_in(&doc); }
     LiveFrame { doc, viewport, styled, layout }
 }
 
@@ -150,7 +149,11 @@ fn surface(session: &PlaySession, doc: &Document, images: &Images) -> PlaySurfac
     if !doc.stylesheets.is_empty() {
         let roots = doc.visible_root_ids(&page);
         let sizes = sheet_render::container_sizes(&styled, &layout);
-        let live = StyledTree::live_styles(&doc, &roots, Env { viewport }, &sizes, dynamic(session), &Default::default());
+        // The cascade prunes unrequested paths. Include hidden descendants because
+        // a hover or focus rule may be what gives them their first layout box.
+        let ids = std::iter::once(session.current_frame.clone())
+            .chain(doc.descendants(&doc.index(), &session.current_frame)).collect();
+        let live = StyledTree::live_styles(&doc, &roots, Env { viewport }, &sizes, dynamic(session), &ids);
         for (id, inputs) in live.inputs {
             if inputs.contains_key(&LiveInput::Hover) { surface.hover.insert(id.clone()); }
             if inputs.keys().any(|input| matches!(input, LiveInput::Focus | LiveInput::FocusVisible | LiveInput::FocusWithin)) {
@@ -161,11 +164,12 @@ fn surface(session: &PlaySession, doc: &Document, images: &Images) -> PlaySurfac
     surface
 }
 
-fn overflow(base: &Document, session: &PlaySession, images: &Images) -> Result<(Vec<OverflowEntry>, bool), ToolError> {
+fn overflow(base: &Document, session: &PlaySession, images: &Images) -> (Vec<OverflowEntry>, bool, Option<String>) {
     let (live, mut incomplete) = measure(|| live_frame(session.materialize(base), session, images));
-    let hits = layout_crossings(&live.doc, &session.current_frame, &live.layout).map_err(|_| {
-        ToolError(format!("Frame {} has no layout box in Play. Check its visibility and viewport.", session.current_frame))
-    })?;
+    let Ok(hits) = layout_crossings(&live.doc, &session.current_frame, &live.layout) else {
+        let message = format!("Frame {} has no layout box in Play. Check its visibility and viewport.", session.current_frame);
+        return (Vec::new(), true, Some(message));
+    };
     let doc = &live.doc;
     let mut out = Vec::new();
     for (node_id, edges) in hits {
@@ -174,7 +178,7 @@ fn overflow(base: &Document, session: &PlaySession, images: &Images) -> Result<(
             if pixels > EDGE_TOLERANCE_PX {
                 if out.len() == MAX_OVERFLOW_ENTRIES {
                     incomplete = true;
-                    return Ok((out, incomplete));
+                    return (out, incomplete, None);
                 }
                 out.push(OverflowEntry {
                     node_id: node_id.clone(),
@@ -185,7 +189,7 @@ fn overflow(base: &Document, session: &PlaySession, images: &Images) -> Result<(
             }
         }
     }
-    Ok((out, incomplete))
+    (out, incomplete, None)
 }
 
 struct TileSpec<'a> {
@@ -647,7 +651,7 @@ impl Call<'_> {
             .iter_mut()
             .zip(&explored.state_sessions)
         {
-            (state.overflowing_nodes, state.overflow_incomplete) = overflow(&doc, session, &images)?;
+            (state.overflowing_nodes, state.overflow_incomplete, state.overflow_error) = overflow(&doc, session, &images);
             overflow_states += usize::from(!state.overflowing_nodes.is_empty());
         }
         explored.result.summary.overflow_states = overflow_states;
@@ -722,7 +726,7 @@ impl Call<'_> {
             .iter_mut()
             .zip(&trace.step_sessions)
         {
-            (step_res.overflowing_nodes, step_res.overflow_incomplete) = overflow(&doc, session, &images)?;
+            (step_res.overflowing_nodes, step_res.overflow_incomplete, step_res.overflow_error) = overflow(&doc, session, &images);
             overflow_steps += usize::from(!step_res.overflowing_nodes.is_empty());
         }
         trace.result.summary.overflow_steps = overflow_steps;

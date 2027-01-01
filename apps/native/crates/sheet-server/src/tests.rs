@@ -5219,25 +5219,39 @@ fn mcp_play_uses_live_css_for_input_overflow_and_png_captures() {
     let (written, err) = call(addr, &sid, "writeHtml", json!({
         "designId": design,
         "html": r#"<style>
+            #save:hover {color:red}
+            #save:focus {color:blue}
+            #disabled:hover {width:520px}
+            .gone {display:none}
             #dynamic {width:60px;height:32px;background:#ff0000}
             #dynamic:hover {width:440px;background:#0000ff}
             #dynamic:focus {width:480px}
             #responsive {width:500px;height:20px}
             @media (max-width:200px) {#responsive {width:90px}}
-        </style><main style="width:400px;height:200px;background:#ffffff">
+            @media (max-width:125px) {#frame {display:none}}
+        </style><main id="frame" style="width:400px;height:200px;background:#ffffff">
             <div id="dynamic" data-name="Dynamic" tabindex="0"></div>
             <div id="responsive" data-name="Responsive"></div>
+            <button id="save" data-name="Save">Save</button>
+            <button id="disabled" data-name="Disabled" disabled>Disabled</button>
             <button id="ghost" aria-pressed="false" style="display:none">Ghost</button>
             <button id="open" aria-expanded="false" aria-controls="popup" style="position:absolute;left:360px;top:80px;width:34px">Go</button>
-            <div id="popup" data-name="Popup" role="menu" data-side="bottom" hidden style="position:absolute;width:120px;height:26px">Popup</div>
+            <div id="popup" data-name="Popup" role="menu" data-side="bottom" hidden style="position:absolute;width:120px;height:26px">
+                <button id="more" aria-expanded="false" aria-controls="submenu" style="width:80px">More</button>
+            </div>
+            <div id="submenu" data-name="Submenu" role="menu" data-side="right" hidden style="position:absolute;width:120px;height:26px">Next</div>
         </main>"#
     }));
     assert!(!err, "{written}");
     let root = &written["rootIds"][0];
     let (graph, err) = call(addr, &sid, "explorePlay", json!({
-        "designId": design, "rootId": root, "inputs": ["hover"]
+        "designId": design, "rootId": root, "inputs": ["hover", "click"], "maxDepth":1
     }));
     assert!(!err, "{graph}");
+    assert!(graph["deadControls"].as_array().unwrap().iter().any(|c| c["nodeId"] == written["namedIds"]["Save"]));
+    assert!(graph["states"].as_array().unwrap().iter().any(|s| {
+        s["path"][0]["nodeId"] == written["namedIds"]["Disabled"]
+    }));
     assert!(graph["states"].as_array().unwrap().iter().any(|s| {
         s["path"][0]["kind"] == "hover" && s["overflowingNodes"].as_array().is_some_and(|hits|
             hits.iter().any(|h| h["nodeId"] == written["namedIds"]["Dynamic"]))
@@ -5250,6 +5264,7 @@ fn mcp_play_uses_live_css_for_input_overflow_and_png_captures() {
             {"kind":"hover"},
             {"kind":"key","key":"Tab"},
             {"kind":"click","target":"#open"},
+            {"kind":"click","target":"#more"},
             {"kind":"resize","width":180,"height":150,"capture":true}
         ]
     })));
@@ -5263,7 +5278,8 @@ fn mcp_play_uses_live_css_for_input_overflow_and_png_captures() {
     assert!(steps[0]["reason"].is_string());
     assert!(!over(0, "Dynamic") && over(1, "Dynamic") && !over(2, "Dynamic") && over(3, "Dynamic"), "{steps}");
     assert!(over(4, "Popup"), "{steps}");
-    assert!(over(4, "Responsive") && !over(5, "Responsive"), "{steps}");
+    assert!(over(5, "Submenu"), "{steps}");
+    assert!(over(4, "Responsive") && !over(6, "Responsive"), "{steps}");
     assert_eq!(meta["captures"][0]["contentIndex"], 1);
     assert_eq!(meta["captures"][1]["width"], 180);
     assert_eq!(meta["captures"][1]["height"], 150);
@@ -5280,4 +5296,27 @@ fn mcp_play_uses_live_css_for_input_overflow_and_png_captures() {
     assert_eq!(meta["contactSheet"]["tilesOmitted"], 1);
     assert_eq!(meta["captures"].as_array().unwrap().len(), 16);
     assert_eq!(meta["omittedCaptureSteps"], json!([16,17,18,19,20,21,22,23]));
+
+    let save = &written["namedIds"]["Save"];
+    let (wire, err) = call(addr, &sid, "setInteractions", json!({
+        "designId":design, "nodeId":save, "interactions":[
+            {"id":"press","trigger":{"kind":"press"},"action":{"kind":"toggleClass","target":save,"class":"gone"}},
+            {"id":"click","trigger":{"kind":"click"},"action":{"kind":"setAttribute","target":root,"name":"hidden","value":""}}
+        ]
+    }));
+    assert!(!err, "{wire}");
+    let (checked, err) = call(addr, &sid, "runPlayTrace", json!({
+        "designId":design, "rootId":root, "steps":[
+            {"kind":"click","target":"#save"},
+            {"kind":"resize","width":120,"height":150},
+            {"kind":"resize","width":400,"height":200}
+        ]
+    }));
+    assert!(!err, "{checked}");
+    let changes = checked["steps"][0]["changedAttributes"].as_array().unwrap();
+    assert_eq!(changes.len(), 1, "the hidden button must not receive Click after Press");
+    assert_eq!(changes[0]["name"], "class");
+    assert_eq!(checked["steps"][1]["overflowIncomplete"], true, "{checked}");
+    assert!(checked["steps"][1]["overflowError"].is_string());
+    assert!(checked["steps"][2]["overflowError"].is_null());
 }

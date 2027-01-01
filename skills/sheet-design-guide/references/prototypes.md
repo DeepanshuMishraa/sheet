@@ -152,6 +152,8 @@ source element, while the changes they make in Play are temporary.
   `"noop"`), `changedAttributes`, `changedTexts`, `shownNodes`, `hiddenNodes`,
   `navigatedTo`, `focusedNode`, `overflowingNodes`, and side effects.
   Check `overflowIncomplete` for missing measurements or more than 20 edge crossings.
+  If a frame has no layout box, `overflowError` explains why that measurement is missing.
+  Other steps and states are still returned.
 - Both operations include at most 24 tiles in a `contactSheet`, including
   the initial state. Check `contactSheet.tilesOmitted` and each tile's
   `rendered`, `complete` and `skippedImages` fields. A trace also honors
