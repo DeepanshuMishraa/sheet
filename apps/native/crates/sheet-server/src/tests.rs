@@ -4719,17 +4719,49 @@ fn mcp_interaction_graph_and_inline_write_warnings() {
     // 4. setInteractions with a non-shadowing HoverIn interaction on a clean target has no warnings.
     let (clean_int, is_err) = call(addr, &sid, "setInteractions", json!({
         "designId": design,
-        "nodeId": switch_el,
+        "nodeId": adv_btn,
         "interactions": [{
             "id": "hover-hl",
             "trigger": { "kind": "hoverIn" },
-            "action": { "kind": "toggleClass", "target": switch_el, "class": "hl" }
+            "action": { "kind": "toggleClass", "target": adv_btn, "class": "hl" }
         }]
     }));
     assert!(!is_err, "{clean_int}");
     assert_eq!(clean_int["applied"], true);
-    // Still shadowed by ancestor click on SwitchCard (which is checked on SwitchEl).
-    assert!(clean_int["warnings"].as_array().is_some_and(|w| w.iter().any(|s| s.as_str().unwrap_or("").contains("shadowedImplicitControl"))));
+    assert!(clean_int.get("warnings").is_none(), "{clean_int}");
+
+    // 4b. Resubmitting unchanged shadowed bindings still surfaces inline warnings.
+    let (unchanged_shadow, is_err) = call(addr, &sid, "setInteractions", json!({
+        "designId": design,
+        "nodeId": switch_card,
+        "interactions": [{
+            "id": "card-nav",
+            "trigger": { "kind": "click" },
+            "action": { "kind": "navigate", "frame": frame_b }
+        }]
+    }));
+    assert!(!is_err, "{unchanged_shadow}");
+    assert_eq!(unchanged_shadow["applied"], false);
+    assert!(unchanged_shadow["warnings"].as_array().is_some_and(|w| w.iter().any(|s| s.as_str().unwrap_or("").contains("shadowedImplicitControl"))));
+
+    // Remove temporary HoverIn from adv_btn so it stays unbound for step 5, and verify switch_el sees ancestor shadowing.
+    let (_, is_err) = call(addr, &sid, "setInteractions", json!({
+        "designId": design,
+        "nodeId": adv_btn,
+        "interactions": []
+    }));
+    assert!(!is_err);
+    let (hover_on_sw, is_err) = call(addr, &sid, "setInteractions", json!({
+        "designId": design,
+        "nodeId": switch_el,
+        "interactions": [{
+            "id": "hover-sw",
+            "trigger": { "kind": "hoverIn" },
+            "action": { "kind": "toggleClass", "target": switch_el, "class": "hl" }
+        }]
+    }));
+    assert!(!is_err, "{hover_on_sw}");
+    assert!(hover_on_sw["warnings"].as_array().is_some_and(|w| w.iter().any(|s| s.as_str().unwrap_or("").contains("shadowedImplicitControl"))));
 
     // 5. inspect { op: "getInteractionGraph" } returns resolved dual-engine graph and diagnostics.
     let (graph, is_err) = call(addr, &sid, "getInteractionGraph", json!({
@@ -4786,4 +4818,38 @@ fn mcp_interaction_graph_and_inline_write_warnings() {
     assert!(replaced["warnings"].as_array().unwrap().iter().any(|w| {
         w.as_str().is_some_and(|s| s.contains("danglingAriaControls") && s.contains("panel-a"))
     }), "{replaced}");
+
+    // 8. Multi-root whole-frame replace catches errors in replacement roots AND stale inbound navigate from frame_a.
+    let (multi_replace, is_err) = call(addr, &sid, "writeHtml", json!({
+        "designId": design,
+        "replaceId": frame_b,
+        "html": r#"<main style="width:400px;height:300px"><button aria-controls="gone-in-split">Split</button></main><main style="width:400px;height:300px"><p>Second</p></main>"#
+    }));
+    assert!(!is_err, "{multi_replace}");
+    let split_warnings: Vec<&str> = multi_replace["warnings"]
+        .as_array()
+        .expect("multi-root replace warnings")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(split_warnings.iter().any(|w| w.contains("danglingAriaControls")), "{split_warnings:?}");
+    assert!(split_warnings.iter().any(|w| w.contains("invalidNavigateTarget")), "{split_warnings:?}");
+
+    // 9. Importing a component instance whose template has a dangling aria-controls still surfaces warnings.
+    let (comp, is_err) = call(addr, &sid, "importComponent", json!({
+        "designId": design,
+        "expectedRevision": multi_replace["revision"],
+        "symbol": "BrokenCard",
+        "path": "src/BrokenCard.tsx",
+        "code": "export function BrokenCard() { return <div><button aria-controls=\"missing-in-template\">Broken</button></div>; }"
+    }));
+    assert!(!is_err, "{comp}");
+    let (inst_write, is_err) = call(addr, &sid, "writeHtml", json!({
+        "designId": design,
+        "html": r#"<main style="width:400px;height:300px"><BrokenCard /></main>"#
+    }));
+    assert!(!is_err, "{inst_write}");
+    assert!(inst_write["warnings"].as_array().unwrap().iter().any(|w| {
+        w.as_str().is_some_and(|s| s.contains("danglingAriaControls"))
+    }), "{inst_write}");
 }

@@ -100,10 +100,6 @@ pub fn state_pair(state: &str) -> Option<(&'static str, &'static str)> {
     STATE_PAIRS.into_iter().find(|(on, off)| *on == state || *off == state)
 }
 
-fn other(state: &str) -> Option<(&'static str, &'static str)> {
-    state_pair(state)
-}
-
 /// Custom controls can describe their state entirely with ARIA. Native
 /// inputs already have a checked property and their own activation path.
 pub fn aria_state(e: &ElementNode) -> Option<&'static str> {
@@ -117,20 +113,12 @@ pub fn aria_state(e: &ElementNode) -> Option<&'static str> {
 }
 
 pub fn is_stateful(e: &ElementNode) -> bool {
-    other(attr(e, "data-state")).is_some() || aria_state(e).is_some()
-}
-
-fn stateful(e: &ElementNode) -> bool {
-    is_stateful(e)
-}
-
-pub fn is_on(e: &ElementNode) -> bool {
-    if let Some((yes, _)) = other(attr(e, "data-state")) { return yes == attr(e, "data-state"); }
-    aria_state(e).is_some_and(|name| attr(e, name) == "true")
+    state_pair(attr(e, "data-state")).is_some() || aria_state(e).is_some()
 }
 
 fn on(e: &ElementNode) -> bool {
-    is_on(e)
+    if let Some((yes, _)) = state_pair(attr(e, "data-state")) { return yes == attr(e, "data-state"); }
+    aria_state(e).is_some_and(|name| attr(e, name) == "true")
 }
 
 /// Whether `e` is disabled in the Play runtime.
@@ -142,13 +130,13 @@ pub fn is_disabled_element(e: &ElementNode) -> bool {
 
 /// Whether `e` is an ARIA-only state control (not backed by a recognized kit `data-state` pair or non-empty `aria-controls`).
 pub fn is_inferred_aria_control(e: &ElementNode) -> bool {
-    attr(e, "aria-controls").is_empty() && other(attr(e, "data-state")).is_none() && aria_state(e).is_some()
+    attr(e, "aria-controls").is_empty() && state_pair(attr(e, "data-state")).is_none() && aria_state(e).is_some()
 }
 
 /// Whether a press on `e` does something without an authored interaction.
 pub fn is_control(e: &ElementNode) -> bool {
     !attr(e, "aria-controls").is_empty()
-        || (stateful(e)
+        || (is_stateful(e)
             && (matches!(attr(e, "role"), "checkbox" | "switch" | "radio" | "option" | "tab" | "menuitemcheckbox" | "menuitemradio") || e.attributes.contains_key("aria-pressed")))
 }
 
@@ -157,17 +145,9 @@ pub fn is_floating(e: &ElementNode) -> bool {
     e.attributes.contains_key("data-side") && e.styles.get("position").is_some_and(|p| p.starts_with("absolute"))
 }
 
-fn floats(e: &ElementNode) -> bool {
-    is_floating(e)
-}
-
 /// Whether what a control opens is closed, or on its way out.
-pub fn is_shut(e: &ElementNode) -> bool {
-    e.attributes.contains_key("hidden") || attr(e, "data-state") == "closed"
-}
-
 fn shut(e: &ElementNode) -> bool {
-    is_shut(e)
+    e.attributes.contains_key("hidden") || attr(e, "data-state") == "closed"
 }
 
 pub struct Controls<'a> {
@@ -182,29 +162,17 @@ impl<'a> Controls<'a> {
         Self { doc, index: doc.index(), frame, out: Vec::new() }
     }
 
-    pub fn resolve_chain(&self, from: Option<&str>) -> Vec<&'a ElementNode> {
-        self.chain(from)
-    }
-
-    pub fn resolve_target(&self, trigger: &ElementNode) -> Option<&'a ElementNode> {
-        self.target(trigger)
-    }
-
-    pub fn resolve_triggers(&self, target: &ElementNode) -> Vec<&'a ElementNode> {
-        self.triggers(target)
-    }
-
-    pub fn resolve_combobox_listbox(&self, input: &ElementNode) -> Option<&'a ElementNode> {
+    pub(crate) fn combobox_listbox(&self, input: &ElementNode) -> Option<&'a ElementNode> {
         if attr(input, "role") != "combobox" { return None; }
         self.chain(Some(&input.id)).into_iter().skip(1)
             .find_map(|around| self.inside(&around.id).into_iter().find(|e| attr(e, "role") == "listbox"))
     }
 
-    pub fn is_disabled(&self, id: &str) -> bool {
+    pub(crate) fn is_disabled(&self, id: &str) -> bool {
         self.chain(Some(id)).into_iter().any(is_disabled_element)
     }
 
-    fn chain(&self, from: Option<&str>) -> Vec<&'a ElementNode> {
+    pub(crate) fn chain(&self, from: Option<&str>) -> Vec<&'a ElementNode> {
         let mut out = Vec::new();
         let mut at = from;
         while let Some(node) = at.and_then(|id| self.doc.nodes.get(id)) {
@@ -222,7 +190,7 @@ impl<'a> Controls<'a> {
     }
 
     /// What `trigger` opens: the nearest element so named, since a copied layer keeps its names.
-    fn target(&self, trigger: &ElementNode) -> Option<&'a ElementNode> {
+    pub(crate) fn target(&self, trigger: &ElementNode) -> Option<&'a ElementNode> {
         let name = attr(trigger, "aria-controls");
         if name.is_empty() { return None; }
         self.chain(Some(&trigger.id)).into_iter().skip(1)
@@ -230,7 +198,7 @@ impl<'a> Controls<'a> {
     }
 
     /// The controls that open and close `target`.
-    fn triggers(&self, target: &ElementNode) -> Vec<&'a ElementNode> {
+    pub(crate) fn triggers(&self, target: &ElementNode) -> Vec<&'a ElementNode> {
         let name = attr(target, "id");
         if name.is_empty() { return Vec::new(); }
         self.inside(self.frame).into_iter()
@@ -244,7 +212,7 @@ impl<'a> Controls<'a> {
 
     /// Turns `e` on or off, with the parts that show its state, such as a switch's thumb.
     fn turn(&mut self, e: &ElementNode, to: bool) {
-        let Some(pair) = other(attr(e, "data-state")) else {
+        let Some(pair) = state_pair(attr(e, "data-state")) else {
             if let Some(name) = aria_state(e) { self.set(&e.id, name, Some(to.to_string())); }
             if e.attributes.contains_key("aria-expanded") { self.set(&e.id, "aria-expanded", Some(to.to_string())); }
             return;
@@ -253,7 +221,7 @@ impl<'a> Controls<'a> {
         while let Some(id) = stack.pop() {
             let Some(part) = self.doc.element(&id) else { continue };
             if part.id != e.id && is_control(part) { continue; }
-            if other(attr(part, "data-state")) == Some(pair) {
+            if state_pair(attr(part, "data-state")) == Some(pair) {
                 self.set(&id, "data-state", Some(if to { pair.0 } else { pair.1 }.into()));
                 for name in ["aria-checked", "aria-pressed", "aria-selected", "aria-expanded"] {
                     if part.attributes.contains_key(name) { self.set(&id, name, Some(to.to_string())); }
@@ -266,7 +234,7 @@ impl<'a> Controls<'a> {
     fn open(&mut self, target: &ElementNode, to: bool) {
         self.set(&target.id, "hidden", (!to).then(String::new));
         // What it closes with is the look of its closed state.
-        if other(attr(target, "data-state")).is_some_and(|(on, _)| on == "open") {
+        if state_pair(attr(target, "data-state")).is_some_and(|(on, _)| on == "open") {
             self.set(&target.id, "data-state", Some(if to { "open" } else { "closed" }.into()));
         }
         let panel = !target.attributes.contains_key("data-side");
@@ -277,7 +245,7 @@ impl<'a> Controls<'a> {
             if panel {
                 let around = self.chain(Some(&target.id));
                 for part in self.chain(Some(&trigger.id)).into_iter().skip(1) {
-                    if other(attr(part, "data-state")).is_some_and(|(on, _)| on == "open") { self.turn(part, to); }
+                    if state_pair(attr(part, "data-state")).is_some_and(|(on, _)| on == "open") { self.turn(part, to); }
                     if around.iter().any(|e| e.id == part.id) { break; }
                 }
             }
@@ -327,7 +295,7 @@ impl<'a> Controls<'a> {
         for (i, &e) in chain.iter().enumerate() {
             let around = &chain[i + 1..];
             let near = |test: &dyn Fn(&ElementNode) -> bool| around.iter().copied().find(|e| test(e));
-            let stateful = stateful(e);
+            let stateful = is_stateful(e);
             let role = attr(e, "role");
             match role {
                 "checkbox" | "switch" | "menuitemcheckbox" if stateful => self.turn(e, !on(e)),
@@ -392,7 +360,7 @@ impl<'a> Controls<'a> {
     /// Closes what floats when neither it nor its control is in `chain`.
     fn dismiss(&mut self, chain: &[&ElementNode]) {
         for popup in self.inside(self.frame) {
-            if floats(popup) && !shut(popup) && !chain.iter().any(|e| e.id == popup.id) {
+            if is_floating(popup) && !shut(popup) && !chain.iter().any(|e| e.id == popup.id) {
                 let triggers = self.triggers(popup);
                 if !triggers.is_empty() && !triggers.iter().any(|t| chain.iter().any(|e| e.id == t.id)) { self.open(popup, false); }
             }
@@ -413,7 +381,7 @@ impl<'a> Controls<'a> {
         for (trigger, target) in hovers {
             let Some(target) = self.doc.element(target) else { continue };
             let over = chain.iter().any(|e| e.id == *trigger || e.id == target.id);
-            if floats(target) && over == shut(target) { self.open(target, over); }
+            if is_floating(target) && over == shut(target) { self.open(target, over); }
         }
         self.out
     }
@@ -421,7 +389,7 @@ impl<'a> Controls<'a> {
     /// Leaves the options that hold `text` in the list `input` searches.
     pub fn search(mut self, input: &str, text: &str) -> Vec<Change> {
         let Some(input) = self.doc.element(input) else { return self.out };
-        let Some(list) = self.resolve_combobox_listbox(input) else { return self.out };
+        let Some(list) = self.combobox_listbox(input) else { return self.out };
         let text = text.trim().to_lowercase();
         let inside = self.inside(&list.id);
         let mut shown = Vec::new();

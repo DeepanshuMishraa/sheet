@@ -266,14 +266,16 @@ impl Call<'_> {
             };
             for op in &plan.operations {
                 match op {
-                    Operation::InstanceCreate { id: Some(id), component_id, root_id: Some(root), slots, .. } => {
+                    Operation::InstanceCreate { id: Some(id), component_id, root_id: Some(root), .. } => {
                         count += 1;
                         if instances.len() < 32 {
                             instances.push(json!({"rootId":root, "instanceId":id, "componentId":component_id}));
                         }
-                        if slots.values().flatten().any(|n| n.as_element().is_some_and(touches_interactions)) {
-                            has_interaction_surface = true;
-                        }
+                        // Component templates can materialize interactive or broken elements even without slots.
+                        has_interaction_surface = true;
+                    }
+                    Operation::InstanceCreate { .. } => {
+                        has_interaction_surface = true;
                     }
                     Operation::NodeInsert { node: Node::Element(el) } => {
                         if named.len() < 32
@@ -333,27 +335,33 @@ impl Call<'_> {
                 result["instanceCount"] = json!(count);
                 result["instances"] = Value::Array(instances);
             }
-            let check_roots = if let Some(replaced) = replace {
-                let frame_has_wires = orig_doc.frame_of(replaced).is_some_and(|fid| {
-                    let index = orig_doc.index();
-                    std::iter::once(fid.clone())
-                        .chain(orig_doc.descendants(&index, &fid))
-                        .any(|id| orig_doc.element(&id).is_some_and(|e| {
-                            e.attributes.contains_key("aria-controls")
-                                || e.attributes.contains_key(sheet_model::interactions::ATTRIBUTE)
-                        }))
-                });
+            let replaced_frame = replace.and_then(|id| orig_doc.frame_of(id));
+            let replaced_top_frame = replace.filter(|id| orig_doc.is_top_level_frame(id)).map(str::to_owned);
+            let mut check_old_frame = false;
+            if let Some(ref fid) = replaced_frame {
+                let index = orig_doc.index();
+                let frame_has_wires = std::iter::once(fid.clone())
+                    .chain(orig_doc.descendants(&index, fid))
+                    .any(|id| orig_doc.element(&id).is_some_and(|e| {
+                        e.attributes.contains_key("aria-controls")
+                            || e.attributes.contains_key(sheet_model::interactions::ATTRIBUTE)
+                    }));
                 if frame_has_wires {
                     has_interaction_surface = true;
-                    orig_doc.frame_of(replaced).map_or_else(|| plan.roots.clone(), |fid| vec![fid])
-                } else {
-                    plan.roots.clone()
+                    check_old_frame = true;
                 }
-            } else if let Some((node, _)) = &frame {
-                vec![node.id().to_owned()]
-            } else {
-                plan.roots.clone()
-            };
+            }
+            if let Some(ref old_top) = replaced_top_frame {
+                let has_inbound_nav = orig_doc.nodes.values().filter_map(Node::as_element).any(|el| {
+                    orig_doc.interactions(&el.id).iter().any(|item| {
+                        matches!(&item.action, sheet_model::interactions::Action::Navigate { frame, .. } if frame == old_top)
+                    })
+                });
+                if has_inbound_nav {
+                    has_interaction_surface = true;
+                }
+            }
+            let created_frame_id = frame.as_ref().map(|(node, _)| node.id().to_owned());
             let mut tx = Transaction::new(label, plan.operations);
             if placement == FramePositioning::DeferToLayout && !plan.roots.is_empty() {
                 let page = parent.or(page).map(str::to_owned);
@@ -368,6 +376,31 @@ impl Call<'_> {
             if has_interaction_surface
                 && let Ok(applied) = orig_doc.apply(&tx)
             {
+                let mut check_roots: Vec<String> = if check_old_frame
+                    && let Some(ref fid) = replaced_frame
+                    && applied.document.nodes.contains_key(fid)
+                {
+                    vec![fid.clone()]
+                } else if let Some(ref fid) = created_frame_id {
+                    vec![fid.clone()]
+                } else {
+                    plan.roots.clone()
+                };
+                if let Some(ref old_top) = replaced_top_frame
+                    && !applied.document.is_top_level_frame(old_top)
+                {
+                    for el in applied.document.nodes.values().filter_map(Node::as_element) {
+                        let points_to_old = applied.document.interactions(&el.id).iter().any(|item| {
+                            matches!(&item.action, sheet_model::interactions::Action::Navigate { frame, .. } if frame == old_top)
+                        });
+                        if points_to_old {
+                            let root = applied.document.frame_of(&el.id).unwrap_or_else(|| el.id.clone());
+                            if !check_roots.contains(&root) {
+                                check_roots.push(root);
+                            }
+                        }
+                    }
+                }
                 let interaction_warnings = sheet_model::interaction_graph::write_warnings(&applied.document, &check_roots);
                 if !interaction_warnings.is_empty()
                     && let Some(list) = result["warnings"].as_array_mut()

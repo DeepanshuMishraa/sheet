@@ -1418,7 +1418,12 @@ impl Call<'_> {
                 None => interactions.is_empty(),
             }
         }) {
-            return Ok(json!({ "applied": false, "revision": revision, "interactions": interactions }));
+            let mut out = json!({ "applied": false, "revision": revision, "interactions": interactions });
+            let warnings = sheet_model::interaction_graph::write_warnings(&doc, &[node.to_owned()]);
+            if !warnings.is_empty() {
+                out["warnings"] = json!(warnings);
+            }
+            return Ok(out);
         }
         let operation = Operation::InteractionSet { id: node.into(), interactions: interactions.clone() };
         let tx = Transaction::new("Set interactions", vec![operation]);
@@ -1428,11 +1433,10 @@ impl Call<'_> {
             Applied::Duplicate { revision } => (revision, Vec::new(), None),
         };
         let mut out = json!({ "applied": true, "revision": revision, "changedNodeIds": changed, "interactions": interactions });
-        if let Some(post_doc) = post_doc {
-            let warnings = sheet_model::interaction_graph::write_warnings(&post_doc, &[node.to_owned()]);
-            if !warnings.is_empty() {
-                out["warnings"] = json!(warnings);
-            }
+        let check_doc = post_doc.as_ref().unwrap_or(&doc);
+        let warnings = sheet_model::interaction_graph::write_warnings(check_doc, &[node.to_owned()]);
+        if !warnings.is_empty() {
+            out["warnings"] = json!(warnings);
         }
         Ok(out)
     }

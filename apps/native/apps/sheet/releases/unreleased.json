@@ -6,7 +6,7 @@
   },
   {
     "icon": "play",
-    "title": "Audit prototype interactions over MCP",
-    "detail": "Inspect resolved controls, transitions and diagnostics across explicit bindings and built-in ARIA widgets with getInteractionGraph, with error warnings surfaced inline on writeHtml and setInteractions."
+    "title": "Check prototype interactions over MCP",
+    "detail": "Agents can inspect working controls and catch broken targets, shadowed widgets, dead buttons and unreachable panels, with broken wires flagged as soon as a frame or interaction is saved."
   }
 ]

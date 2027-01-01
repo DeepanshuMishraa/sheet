@@ -8510,3 +8510,128 @@ fn interaction_graph_nested_root_preserves_enclosing_frame_resolution() {
     assert_eq!(graph.controls.len(), 1);
     assert_eq!(graph.controls[0].transitions[0].target_id.as_deref(), Some(by_name("SiblingPanel").as_str()));
 }
+
+#[test]
+fn interaction_graph_runtime_parity_edge_cases() {
+    use interaction_graph::{DiagnosticCode, GraphOptions, Severity};
+    use interactions::{Action, Interaction, Trigger};
+
+    let base = Document::empty("d", "Parity", 0.);
+    let html = r#"<main data-name="HiddenOnlyFrame">
+        <button data-name="VisiblePlainBtn">Static</button>
+        <div hidden><div role="switch" aria-checked="false">Hidden switch</div></div>
+    </main>
+    <main data-name="CycleFrame">
+        <button data-name="OpenInner" aria-expanded="false" aria-controls="inner-panel">Open inner</button>
+        <div id="outer-panel" data-name="OuterPanel" hidden>
+            <div id="inner-panel" data-name="InnerPanel" hidden>
+                <button aria-expanded="false" aria-controls="outer-panel">Open outer</button>
+            </div>
+        </div>
+    </main>
+    <main data-name="StaticTablistButtons">
+        <div role="tablist">
+            <button data-name="PlainTab1">General</button>
+            <button data-name="PlainTab2">Security</button>
+        </div>
+    </main>
+    <main data-name="ParityFrame">
+        <a data-name="LinkBtn" role="button" href="https://example.com">Continue</a>
+        <button data-name="SwitchTip" role="switch" aria-checked="false" aria-expanded="false" aria-controls="sw-tip">Toggle</button>
+        <div id="sw-tip" role="tooltip" data-side="top" style="position:absolute" hidden>Tooltip</div>
+        <button data-name="DanglingClick" aria-controls="nope">Nope</button>
+        <button data-name="EmptyControls" aria-controls="">Empty</button>
+        <div role="tablist">
+            <button data-name="DanglingTab" role="tab" aria-selected="true" aria-controls="missing-tab-panel">Tab</button>
+        </div>
+        <input data-name="NativeCheck" type="checkbox" />
+        <button data-name="CustomStateBtn">Step</button>
+        <div data-name="WizardBox">Wizard</div>
+        <div data-name="CrossRevealed" hidden>Shown from another frame</div>
+    </main>
+    <main data-name="RevealerFrame">
+        <button data-name="CrossTrigger">Reveal</button>
+    </main>"#;
+    let plan = base.import_html(html, html::Target::Append { parent: None }).unwrap();
+    let mut doc = base.apply(&Transaction::new("Parity", plan.operations)).unwrap().document;
+    let by_name = |doc: &Document, name: &str| {
+        doc.nodes.values().filter_map(Node::as_element)
+            .find(|e| e.attributes.get("data-name").map(String::as_str) == Some(name))
+            .map(|e| e.id.clone())
+            .unwrap_or_else(|| panic!("missing {name}"))
+    };
+
+    let set_raw = |doc: &mut Document, id: &str, list: Vec<Interaction>| {
+        if let Some(Node::Element(e)) = doc.nodes.get_mut(id) {
+            e.attributes.insert(interactions::ATTRIBUTE.into(), serde_json::to_string(&list).unwrap());
+        }
+    };
+    let dangling_click = by_name(&doc, "DanglingClick");
+    let wizard_box = by_name(&doc, "WizardBox");
+    let custom_state_btn = by_name(&doc, "CustomStateBtn");
+    let cross_trigger = by_name(&doc, "CrossTrigger");
+    let cross_revealed = by_name(&doc, "CrossRevealed");
+    set_raw(&mut doc, &dangling_click, vec![Interaction {
+        id: "dc".into(),
+        trigger: Trigger::Click,
+        action: Action::ToggleClass { target: wizard_box.clone(), class: "on".into() },
+    }]);
+    set_raw(&mut doc, &custom_state_btn, vec![Interaction {
+        id: "wiz".into(),
+        trigger: Trigger::Click,
+        action: Action::SetAttribute { target: wizard_box.clone(), name: "data-state".into(), value: Some("step-2".into()) },
+    }]);
+    set_raw(&mut doc, &cross_trigger, vec![Interaction {
+        id: "rev".into(),
+        trigger: Trigger::Click,
+        action: Action::SetAttribute { target: cross_revealed.clone(), name: "hidden".into(), value: None },
+    }]);
+
+    let graph = doc.interaction_graph(None, GraphOptions::default()).unwrap();
+    let has_diag = |sev: Severity, code: DiagnosticCode, node: &str| {
+        graph.diagnostics.iter().any(|d| d.severity == sev && d.code == code && d.node_id == node)
+    };
+
+    // CR #1: hidden control does not make frame playable, so visible plain button is not flagged.
+    let hidden_frame = graph.frames.iter().find(|f| f.name == "HiddenOnlyFrame").unwrap();
+    assert!(!hidden_frame.playable);
+    assert!(!has_diag(Severity::Warning, DiagnosticCode::UnboundButton, &by_name(&doc, "VisiblePlainBtn")));
+
+    // CR #2: hidden-ancestor cycle still flags OuterPanel as unreachable.
+    assert!(has_diag(Severity::Warning, DiagnosticCode::UnreachableHiddenSubtree, &by_name(&doc, "OuterPanel")));
+
+    // CR #3: <a role="button" href="..."> is a valid link, not an unbound button.
+    assert!(!has_diag(Severity::Warning, DiagnosticCode::UnboundButton, &by_name(&doc, "LinkBtn")));
+
+    // CR #4: unbound buttons inside a static tablist are reported as staticTablistItem.
+    assert!(has_diag(Severity::Warning, DiagnosticCode::StaticTablistItem, &by_name(&doc, "PlainTab1")));
+    assert!(has_diag(Severity::Warning, DiagnosticCode::StaticTablistItem, &by_name(&doc, "PlainTab2")));
+
+    // Hover decoupled from click widget role: switch with floating tooltip has both click toggle and hover tooltip.
+    let sw_tip = graph.controls.iter().find(|c| c.node_id == by_name(&doc, "SwitchTip")).unwrap();
+    assert!(sw_tip.transitions.iter().any(|t| t.trigger == "click" && t.kind == "toggle" && t.effective));
+    assert!(sw_tip.transitions.iter().any(|t| t.trigger == "hover" && t.kind == "tooltip" && t.effective));
+
+    // Dangling disclosure with explicit click reports danglingAriaControls without spurious shadowing.
+    assert!(has_diag(Severity::Error, DiagnosticCode::DanglingAriaControls, &dangling_click));
+    assert!(!has_diag(Severity::Error, DiagnosticCode::ShadowedImplicitControl, &dangling_click));
+
+    // Empty aria-controls="" reports danglingAriaControls and does not count as an implicit control.
+    let empty_ctrl = by_name(&doc, "EmptyControls");
+    assert!(has_diag(Severity::Error, DiagnosticCode::DanglingAriaControls, &empty_ctrl));
+    assert!(!graph.controls.iter().any(|c| c.node_id == empty_ctrl));
+
+    // Tab with dangling aria-controls still switches tab selection (effective: true, valid: false).
+    let dangling_tab = graph.controls.iter().find(|c| c.node_id == by_name(&doc, "DanglingTab")).unwrap();
+    assert!(dangling_tab.transitions[0].effective);
+    assert!(!dangling_tab.transitions[0].valid);
+
+    // Native <input type="checkbox"> appears in implicit controls.
+    assert!(graph.controls.iter().any(|c| c.node_id == by_name(&doc, "NativeCheck") && c.widget.as_deref() == Some("checkbox")));
+
+    // Custom explicit setAttribute data-state on a plain div does not emit InvalidDataState.
+    assert!(!has_diag(Severity::Error, DiagnosticCode::InvalidDataState, &custom_state_btn));
+
+    // Cross-frame hidden removal makes CrossRevealed reachable.
+    assert!(!has_diag(Severity::Warning, DiagnosticCode::UnreachableHiddenSubtree, &cross_revealed));
+}
