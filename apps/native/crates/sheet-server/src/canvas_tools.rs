@@ -215,20 +215,20 @@ impl Call<'_> {
         // Rendering is a response option. Keep it out of both the edit fingerprint
         // and the stored receipt, so retrying a committed write never stores a PNG.
         let intent = ("writeHtml", html, replace, parent, page, label, scope == CssScope::Local);
-        let build = |doc: &Arc<Document>| {
-            if let Some(page) = page && !doc.is_page_node(page) {
+        let build = |orig_doc: &Arc<Document>| {
+            if let Some(page) = page && !orig_doc.is_page_node(page) {
                 return Err(ToolError(format!("`{page}` is not a page of this design; call listPages for page ids. Nothing was written.")));
             }
             // Plan against the frame without persisting an empty intermediate revision.
             // Import validation, components and local CSS see the same parent as a
             // separate createFrame followed by writeHtml.
-            let frame = if preset.is_some() { Some(self.plan_frame(doc, args)?) } else { None };
+            let frame = if preset.is_some() { Some(self.plan_frame(orig_doc, args)?) } else { None };
             let staged;
             let (doc, parent) = if let Some((node, _)) = &frame {
-                staged = doc.apply(&Transaction::new(label, vec![Operation::NodeInsert { node: node.clone() }]))?.document;
+                staged = orig_doc.apply(&Transaction::new(label, vec![Operation::NodeInsert { node: node.clone() }]))?.document;
                 (&staged, Some(node.id()))
             } else {
-                (doc.as_ref(), parent)
+                (orig_doc.as_ref(), parent)
             };
             let target = match replace {
                 Some(id) => Target::Replace { id },
@@ -257,17 +257,32 @@ impl Call<'_> {
             let mut count = 0;
             let mut named = serde_json::Map::new();
             let mut stylesheets = Vec::new();
+            let mut has_interaction_surface = false;
+            let touches_interactions = |el: &sheet_model::ElementNode| {
+                ["aria-controls", "data-state", sheet_model::interactions::ATTRIBUTE, "role",
+                    "aria-pressed", "aria-checked", "aria-selected", "aria-expanded"]
+                    .iter()
+                    .any(|key| el.attributes.contains_key(*key))
+            };
             for op in &plan.operations {
                 match op {
-                    Operation::InstanceCreate { id: Some(id), component_id, root_id: Some(root), .. } => {
+                    Operation::InstanceCreate { id: Some(id), component_id, root_id: Some(root), slots, .. } => {
                         count += 1;
                         if instances.len() < 32 {
                             instances.push(json!({"rootId":root, "instanceId":id, "componentId":component_id}));
                         }
+                        if slots.values().flatten().any(|n| n.as_element().is_some_and(touches_interactions)) {
+                            has_interaction_surface = true;
+                        }
                     }
-                    Operation::NodeInsert { node: Node::Element(el) } if named.len() < 32 => {
-                        if let Some(name) = el.attributes.get("data-name").map(|s| s.trim()).filter(|n| !n.is_empty()) {
+                    Operation::NodeInsert { node: Node::Element(el) } => {
+                        if named.len() < 32
+                            && let Some(name) = el.attributes.get("data-name").map(|s| s.trim()).filter(|n| !n.is_empty())
+                        {
                             named.entry(name.to_owned()).or_insert_with(|| json!(el.id));
+                        }
+                        if touches_interactions(el) {
+                            has_interaction_surface = true;
                         }
                     }
                     Operation::StylesheetInsert { stylesheet } => {
@@ -318,6 +333,27 @@ impl Call<'_> {
                 result["instanceCount"] = json!(count);
                 result["instances"] = Value::Array(instances);
             }
+            let check_roots = if let Some(replaced) = replace {
+                let frame_has_wires = orig_doc.frame_of(replaced).is_some_and(|fid| {
+                    let index = orig_doc.index();
+                    std::iter::once(fid.clone())
+                        .chain(orig_doc.descendants(&index, &fid))
+                        .any(|id| orig_doc.element(&id).is_some_and(|e| {
+                            e.attributes.contains_key("aria-controls")
+                                || e.attributes.contains_key(sheet_model::interactions::ATTRIBUTE)
+                        }))
+                });
+                if frame_has_wires {
+                    has_interaction_surface = true;
+                    orig_doc.frame_of(replaced).map_or_else(|| plan.roots.clone(), |fid| vec![fid])
+                } else {
+                    plan.roots.clone()
+                }
+            } else if let Some((node, _)) = &frame {
+                vec![node.id().to_owned()]
+            } else {
+                plan.roots.clone()
+            };
             let mut tx = Transaction::new(label, plan.operations);
             if placement == FramePositioning::DeferToLayout && !plan.roots.is_empty() {
                 let page = parent.or(page).map(str::to_owned);
@@ -328,6 +364,16 @@ impl Call<'_> {
                 if let Some(device) = info.get("device") { result["device"] = device.clone(); }
                 result["nodes"] = json!(plan.node_count + 1);
                 tx.operations.insert(0, Operation::NodeInsert { node });
+            }
+            if has_interaction_surface
+                && let Ok(applied) = orig_doc.apply(&tx)
+            {
+                let interaction_warnings = sheet_model::interaction_graph::write_warnings(&applied.document, &check_roots);
+                if !interaction_warnings.is_empty()
+                    && let Some(list) = result["warnings"].as_array_mut()
+                {
+                    list.extend(interaction_warnings.into_iter().map(Value::String));
+                }
             }
             Ok((tx, result))
         };

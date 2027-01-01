@@ -1,0 +1,1630 @@
+//! Effective prototype interaction graph and dual-engine diagnostics.
+//!
+//! Combines Sheet's two prototype engines — explicit `data-sheet-interactions` records and
+//! implicit `controls.rs` / `interaction_runtime.js` ARIA/`data-state` behaviors — using the
+//! same nearest-ancestor `aria-controls` scoping and `!authored(event.target)` precedence as Play.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+use serde::{Deserialize, Serialize};
+
+use crate::components::PropKind;
+use crate::controls::{self, Controls, Input};
+use crate::interactions::{self, Action, Interaction, Trigger};
+use crate::{Document, ElementNode, Index, Node, NodeId};
+
+/// Opts an element (and its subtree) out of unbound-button and static-tablist warnings.
+pub const STATIC_ATTRIBUTE: &str = "data-sheet-static";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphOptions {
+    pub include_implicit: bool,
+    pub include_hidden: bool,
+    pub include_unbound: bool,
+}
+
+impl Default for GraphOptions {
+    fn default() -> Self {
+        Self {
+            include_implicit: true,
+            include_hidden: true,
+            include_unbound: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Engine {
+    Explicit,
+    Implicit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DiagnosticCode {
+    DanglingAriaControls,
+    InvalidNavigateTarget,
+    NonTopLevelNavigateTarget,
+    MissingActionTarget,
+    InvalidVariantTarget,
+    InvalidInteractionsAttribute,
+    InvalidDataState,
+    ShadowedImplicitControl,
+    UnreachableHiddenSubtree,
+    PopoverMissingAbsolutePosition,
+    UnboundButton,
+    StaticTablistItem,
+}
+
+impl DiagnosticCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DanglingAriaControls => "danglingAriaControls",
+            Self::InvalidNavigateTarget => "invalidNavigateTarget",
+            Self::NonTopLevelNavigateTarget => "nonTopLevelNavigateTarget",
+            Self::MissingActionTarget => "missingActionTarget",
+            Self::InvalidVariantTarget => "invalidVariantTarget",
+            Self::InvalidInteractionsAttribute => "invalidInteractionsAttribute",
+            Self::InvalidDataState => "invalidDataState",
+            Self::ShadowedImplicitControl => "shadowedImplicitControl",
+            Self::UnreachableHiddenSubtree => "unreachableHiddenSubtree",
+            Self::PopoverMissingAbsolutePosition => "popoverMissingAbsolutePosition",
+            Self::UnboundButton => "unboundButton",
+            Self::StaticTablistItem => "staticTablistItem",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UnboundKind {
+    Button,
+    StaticTablistItem,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphSummary {
+    pub frames: usize,
+    pub playable_frames: usize,
+    pub controls: usize,
+    pub explicit_controls: usize,
+    pub implicit_controls: usize,
+    pub transitions: usize,
+    pub unbound_controls: usize,
+    pub errors: usize,
+    pub warnings: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameSummary {
+    pub frame_id: NodeId,
+    pub page_id: Option<NodeId>,
+    pub name: String,
+    pub playable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShadowingBinding {
+    pub node_id: NodeId,
+    pub interaction_id: String,
+    pub ancestor: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlTransition {
+    pub engine: Engine,
+    pub effective: bool,
+    pub valid: bool,
+    pub trigger: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interaction_id: Option<String>,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aria_controls: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub details: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedControl {
+    pub node_id: NodeId,
+    pub frame_id: NodeId,
+    pub name: String,
+    pub tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    pub engines: Vec<Engine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub widget: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shadowed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shadowed_by: Vec<ShadowingBinding>,
+    pub transitions: Vec<ControlTransition>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnboundControl {
+    pub node_id: NodeId,
+    pub frame_id: NodeId,
+    pub name: String,
+    pub tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    pub kind: UnboundKind,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Diagnostic {
+    pub severity: Severity,
+    pub code: DiagnosticCode,
+    pub node_id: NodeId,
+    pub frame_id: NodeId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub related_node_id: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interaction_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribute: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractionGraph {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_id: Option<NodeId>,
+    pub summary: GraphSummary,
+    pub frames: Vec<FrameSummary>,
+    pub controls: Vec<ResolvedControl>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unbound_controls: Option<Vec<UnboundControl>>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+fn attr<'a>(e: &'a ElementNode, name: &str) -> &'a str {
+    e.attributes.get(name).map_or("", String::as_str)
+}
+
+fn text_field(e: &ElementNode) -> bool {
+    e.tag == "textarea"
+        || (e.tag == "input"
+            && matches!(
+                e.attributes.get("type").map(String::as_str).unwrap_or("text"),
+                "text" | "search" | "email" | "tel" | "url" | "number" | "password"
+            ))
+}
+
+fn is_valid_link(e: &ElementNode) -> bool {
+    e.tag == "a" && e.attributes.get("href").is_some_and(|href| interactions::web_url(href))
+}
+
+fn has_static_opt_out(e: &ElementNode) -> bool {
+    e.attributes
+        .get(STATIC_ATTRIBUTE)
+        .is_some_and(|value| !value.eq_ignore_ascii_case("false"))
+}
+
+fn valid_variant(doc: &Document, instance: &str, prop: &str, value: &str) -> bool {
+    doc.instance_rooted_at(instance)
+        .and_then(|record| doc.components.get(&record.component_id))
+        .and_then(|component| component.props.iter().find(|item| item.name == prop))
+        .is_some_and(|prop| matches!(&prop.kind, PropKind::Variant { options, .. } if options.iter().any(|o| o == value)))
+}
+
+fn trigger_parts(trigger: &Trigger) -> (&'static str, Option<String>) {
+    match trigger {
+        Trigger::Click => ("click", None),
+        Trigger::HoverIn => ("hoverIn", None),
+        Trigger::HoverOut => ("hoverOut", None),
+        Trigger::Press => ("press", None),
+        Trigger::Release => ("release", None),
+        Trigger::Focus => ("focus", None),
+        Trigger::Blur => ("blur", None),
+        Trigger::KeyDown { key } => ("keyDown", Some(key.clone())),
+        Trigger::AfterDelay { ms } => ("afterDelay", Some(format!("{ms}ms"))),
+        Trigger::ScrollInto => ("scrollInto", None),
+    }
+}
+
+fn is_bubbling_pointer_or_key(trigger: &Trigger) -> bool {
+    matches!(trigger, Trigger::Click | Trigger::Press | Trigger::Release | Trigger::KeyDown { .. })
+}
+
+struct ExplicitEntry {
+    interactions: Vec<Interaction>,
+    malformed: bool,
+}
+
+struct ImplicitInfo {
+    widget: &'static str,
+    has_click: bool,
+    transitions: Vec<ControlTransition>,
+    /// Target opened on click (when active/unshadowed).
+    click_opens: Option<NodeId>,
+    /// Target opened on hover (when floating).
+    hover_opens: Option<NodeId>,
+    /// Listbox searched by a combobox input.
+    searches_listbox: Option<NodeId>,
+}
+
+fn resolve_implicit<'a>(
+    controls_rt: &Controls<'a>,
+    el: &'a ElementNode,
+    disabled: bool,
+    shadowed: bool,
+) -> Option<ImplicitInfo> {
+    let chain = controls_rt.resolve_chain(Some(&el.id));
+    if chain.is_empty() {
+        return None;
+    }
+    let around = &chain[1..];
+    let near = |test: &dyn Fn(&ElementNode) -> bool| around.iter().copied().find(|node| test(node));
+    let role = attr(el, "role");
+    let stateful = controls::is_stateful(el);
+    let has_aria_controls = el.attributes.contains_key("aria-controls");
+    let aria_controls = attr(el, "aria-controls");
+    let target = controls_rt.resolve_target(el);
+    let click_effective = !disabled && !shadowed;
+
+    let mut widget: Option<&'static str> = None;
+    let mut has_click = false;
+    let mut transitions = Vec::new();
+    let mut click_opens = None;
+    let mut hover_opens = None;
+
+    match role {
+        "checkbox" | "switch" | "menuitemcheckbox" if stateful => {
+            widget = Some(match role {
+                "checkbox" => "checkbox",
+                "switch" => "switch",
+                _ => "menuitemcheckbox",
+            });
+            has_click = true;
+            let mut details = BTreeMap::new();
+            if let Some(pair) = controls::state_pair(attr(el, "data-state")) {
+                details.insert("statePair".into(), format!("{}/{}", pair.0, pair.1));
+            } else if let Some(aria) = controls::aria_state(el) {
+                details.insert("ariaState".into(), aria.into());
+            }
+            transitions.push(ControlTransition {
+                engine: Engine::Implicit,
+                effective: click_effective,
+                valid: true,
+                trigger: "click".into(),
+                trigger_detail: None,
+                interaction_id: None,
+                kind: "toggle".into(),
+                target_id: Some(el.id.clone()),
+                aria_controls: None,
+                group_id: None,
+                details,
+            });
+        }
+        "radio" | "menuitemradio" if stateful => {
+            widget = Some(if role == "radio" { "radio" } else { "menuitemradio" });
+            has_click = true;
+            let group_id = near(&|e| matches!(attr(e, "role"), "radiogroup" | "group"))
+                .or_else(|| (role == "menuitemradio").then(|| near(&|e| attr(e, "role") == "menu")).flatten())
+                .map(|g| g.id.clone());
+            transitions.push(ControlTransition {
+                engine: Engine::Implicit,
+                effective: click_effective,
+                valid: true,
+                trigger: "click".into(),
+                trigger_detail: None,
+                interaction_id: None,
+                kind: "radio".into(),
+                target_id: Some(el.id.clone()),
+                aria_controls: None,
+                group_id,
+                details: BTreeMap::new(),
+            });
+        }
+        "tab" if controls::is_control(el) => {
+            widget = Some("tab");
+            has_click = true;
+            let group_id = near(&|e| attr(e, "role") == "tablist").map(|l| l.id.clone());
+            let valid = !has_aria_controls || target.is_some();
+            if let Some(t) = target {
+                click_opens = Some(t.id.clone());
+            }
+            transitions.push(ControlTransition {
+                engine: Engine::Implicit,
+                effective: click_effective && valid,
+                valid,
+                trigger: "click".into(),
+                trigger_detail: None,
+                interaction_id: None,
+                kind: "tab".into(),
+                target_id: target.map(|t| t.id.clone()),
+                aria_controls: has_aria_controls.then(|| aria_controls.to_owned()),
+                group_id,
+                details: BTreeMap::new(),
+            });
+        }
+        "option" => {
+            let listbox = near(&|e| attr(e, "role") == "listbox");
+            let popup = near(&|e| e.attributes.contains_key("data-side"));
+            let has_popup_triggers = popup.is_some_and(|p| !controls_rt.resolve_triggers(p).is_empty());
+            if (stateful && listbox.is_some()) || has_popup_triggers {
+                widget = Some("option");
+                has_click = true;
+                let mut details = BTreeMap::new();
+                if let Some(list) = listbox
+                    && attr(list, "aria-multiselectable") == "true"
+                {
+                    details.insert("multiselectable".into(), "true".into());
+                }
+                let combobox = popup.and_then(|p| {
+                    controls_rt
+                        .resolve_triggers(p)
+                        .into_iter()
+                        .find(|t| attr(t, "role") == "combobox")
+                });
+                if let Some(cb) = combobox {
+                    details.insert("picksInto".into(), cb.id.clone());
+                }
+                transitions.push(ControlTransition {
+                    engine: Engine::Implicit,
+                    effective: click_effective,
+                    valid: true,
+                    trigger: "click".into(),
+                    trigger_detail: None,
+                    interaction_id: None,
+                    kind: "option".into(),
+                    target_id: combobox.or(popup).map(|n| n.id.clone()).or_else(|| Some(el.id.clone())),
+                    aria_controls: None,
+                    group_id: listbox.map(|l| l.id.clone()),
+                    details,
+                });
+            }
+        }
+        "menuitem" => {
+            if has_aria_controls {
+                widget = Some("menuitem");
+                has_click = true;
+                let valid = target.is_some();
+                if let Some(sub) = target {
+                    click_opens = Some(sub.id.clone());
+                }
+                transitions.push(ControlTransition {
+                    engine: Engine::Implicit,
+                    effective: click_effective && valid,
+                    valid,
+                    trigger: "click".into(),
+                    trigger_detail: None,
+                    interaction_id: None,
+                    kind: "menu".into(),
+                    target_id: target.map(|t| t.id.clone()),
+                    aria_controls: Some(aria_controls.to_owned()),
+                    group_id: None,
+                    details: BTreeMap::new(),
+                });
+                if el.attributes.contains_key("aria-expanded")
+                    && let Some(sub) = target
+                {
+                    let floats = controls::is_floating(sub);
+                    if floats {
+                        hover_opens = Some(sub.id.clone());
+                    }
+                    let mut details = BTreeMap::new();
+                    if !floats {
+                        details.insert("requiresAbsolutePosition".into(), "true".into());
+                    }
+                    transitions.push(ControlTransition {
+                        engine: Engine::Implicit,
+                        effective: !disabled && floats,
+                        valid: true,
+                        trigger: "hover".into(),
+                        trigger_detail: None,
+                        interaction_id: None,
+                        kind: "menu".into(),
+                        target_id: Some(sub.id.clone()),
+                        aria_controls: Some(aria_controls.to_owned()),
+                        group_id: None,
+                        details,
+                    });
+                }
+            } else {
+                let popup = around
+                    .iter()
+                    .copied()
+                    .take_while(|e| attr(e, "aria-modal") != "true")
+                    .find(|e| e.attributes.contains_key("data-side") && !controls_rt.resolve_triggers(e).is_empty());
+                if let Some(popup) = popup {
+                    widget = Some("menuitem");
+                    has_click = true;
+                    transitions.push(ControlTransition {
+                        engine: Engine::Implicit,
+                        effective: click_effective,
+                        valid: true,
+                        trigger: "click".into(),
+                        trigger_detail: None,
+                        interaction_id: None,
+                        kind: "menu".into(),
+                        target_id: Some(popup.id.clone()),
+                        aria_controls: None,
+                        group_id: None,
+                        details: BTreeMap::from([("effect".into(), "closePopup".into())]),
+                    });
+                }
+            }
+        }
+        _ if stateful && el.attributes.contains_key("aria-pressed") => {
+            widget = Some("toggle");
+            has_click = true;
+            let group_id = near(&|e| e.attributes.contains_key("data-type"))
+                .filter(|g| attr(g, "data-type") == "single")
+                .map(|g| g.id.clone());
+            transitions.push(ControlTransition {
+                engine: Engine::Implicit,
+                effective: click_effective,
+                valid: true,
+                trigger: "click".into(),
+                trigger_detail: None,
+                interaction_id: None,
+                kind: "toggle".into(),
+                target_id: Some(el.id.clone()),
+                aria_controls: None,
+                group_id,
+                details: BTreeMap::new(),
+            });
+        }
+        _ if has_aria_controls => {
+            let is_tooltip = el.attributes.contains_key("aria-expanded")
+                && target.is_some_and(|t| attr(t, "role") == "tooltip");
+            let single_group = target
+                .filter(|t| !t.attributes.contains_key("data-side"))
+                .and_then(|_| near(&|e| e.attributes.contains_key("data-type")))
+                .filter(|g| attr(g, "data-type") == "single");
+            let kind = if is_tooltip {
+                "tooltip"
+            } else if role == "combobox" {
+                "combobox"
+            } else if target.is_some_and(|t| attr(t, "aria-modal") == "true" || matches!(attr(t, "role"), "dialog" | "alertdialog")) {
+                "dialog"
+            } else if target.is_some_and(|t| t.attributes.contains_key("data-side")) {
+                if target.is_some_and(|t| attr(t, "role") == "menu") {
+                    "menu"
+                } else {
+                    "popover"
+                }
+            } else if single_group.is_some()
+                || target.is_some_and(|t| controls::state_pair(attr(t, "data-state")).is_some_and(|(on, _)| on == "open"))
+                || controls::state_pair(attr(el, "data-state")).is_some_and(|(on, _)| on == "open")
+            {
+                "accordion"
+            } else {
+                "disclosure"
+            };
+            widget = Some(kind);
+            has_click = true;
+            let valid = target.is_some();
+            if let Some(t) = target {
+                click_opens = Some(t.id.clone());
+            }
+            let mut details = BTreeMap::new();
+            if let Some(t) = target
+                && t.attributes.contains_key("data-side")
+            {
+                details.insert("floating".into(), controls::is_floating(t).to_string());
+                if let Some(side) = t.attributes.get("data-side") {
+                    details.insert("side".into(), side.clone());
+                }
+            }
+            transitions.push(ControlTransition {
+                engine: Engine::Implicit,
+                effective: click_effective && valid,
+                valid,
+                trigger: "click".into(),
+                trigger_detail: None,
+                interaction_id: None,
+                kind: kind.into(),
+                target_id: target.map(|t| t.id.clone()),
+                aria_controls: Some(aria_controls.to_owned()),
+                group_id: single_group.map(|g| g.id.clone()),
+                details,
+            });
+            if is_tooltip && let Some(t) = target {
+                let floats = controls::is_floating(t);
+                if floats {
+                    hover_opens = Some(t.id.clone());
+                }
+                let mut hdetails = BTreeMap::new();
+                if !floats {
+                    hdetails.insert("requiresAbsolutePosition".into(), "true".into());
+                }
+                transitions.push(ControlTransition {
+                    engine: Engine::Implicit,
+                    effective: !disabled && floats,
+                    valid: true,
+                    trigger: "hover".into(),
+                    trigger_detail: None,
+                    interaction_id: None,
+                    kind: "tooltip".into(),
+                    target_id: Some(t.id.clone()),
+                    aria_controls: Some(aria_controls.to_owned()),
+                    group_id: None,
+                    details: hdetails,
+                });
+            }
+        }
+        _ => {}
+    }
+
+    let searches_listbox = if role == "combobox" && el.tag == "input" {
+        controls_rt.resolve_combobox_listbox(el).map(|list| {
+            if widget.is_none() {
+                widget = Some("combobox");
+            }
+            transitions.push(ControlTransition {
+                engine: Engine::Implicit,
+                effective: !disabled,
+                valid: true,
+                trigger: "input".into(),
+                trigger_detail: None,
+                interaction_id: None,
+                kind: "search".into(),
+                target_id: Some(list.id.clone()),
+                aria_controls: None,
+                group_id: None,
+                details: BTreeMap::new(),
+            });
+            list.id.clone()
+        })
+    } else {
+        None
+    };
+
+    widget.map(|widget| ImplicitInfo {
+        widget,
+        has_click,
+        transitions,
+        click_opens,
+        hover_opens,
+        searches_listbox,
+    })
+}
+
+fn has_visible_text(doc: &Document, index: &Index, id: &str) -> bool {
+    for child in index.children(id) {
+        match doc.nodes.get(child) {
+            Some(Node::Text(t)) if !t.text.trim().is_empty() => return true,
+            Some(Node::Element(e))
+                if e.tag != "svg"
+                    && !e.attributes.contains_key("hidden")
+                    && attr(e, "aria-hidden") != "true"
+                    && has_visible_text(doc, index, child) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Splits class/id/data-name values into lowercase words across whitespace, `-`, `_`, `/` and camelCase.
+fn identifier_tokens(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in raw.chars() {
+        if !ch.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        if ch.is_ascii_uppercase() && !cur.is_empty() && cur.chars().last().is_some_and(|c| c.is_ascii_lowercase()) {
+            out.push(std::mem::take(&mut cur));
+        }
+        cur.push(ch.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Returns true when a non-tab element inside `role="tablist"` is clearly a heading, section title,
+/// divider, spacer, or decorative label rather than an accidentally static tab.
+fn is_non_tab_heading_or_chrome(doc: &Document, index: &Index, el: &ElementNode) -> bool {
+    let tag = el.tag.to_ascii_lowercase();
+    if matches!(
+        tag.as_str(),
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "footer" | "legend" | "label"
+            | "caption" | "p" | "hr" | "br" | "svg" | "img" | "picture" | "canvas"
+    ) {
+        return true;
+    }
+    if matches!(
+        attr(el, "role"),
+        "heading" | "presentation" | "none" | "separator" | "group" | "status" | "note" | "img" | "region" | "banner"
+    ) {
+        return true;
+    }
+    if attr(el, "aria-hidden") == "true" {
+        return true;
+    }
+    if el.styles.get("pointer-events").is_some_and(|v| v.trim().starts_with("none")) {
+        return true;
+    }
+    if !has_visible_text(doc, index, &el.id) {
+        return true;
+    }
+    let mut tokens = Vec::new();
+    for key in ["data-name", "class", "id"] {
+        if let Some(raw) = el.attributes.get(key) {
+            tokens.extend(identifier_tokens(raw));
+        }
+    }
+    let looks_like_tab_name = tokens.iter().any(|t| matches!(t.as_str(), "tab" | "tabs" | "tabitem"));
+    let looks_like_heading = tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "heading" | "header" | "title" | "subtitle" | "section" | "category"
+                | "group" | "caption" | "eyebrow" | "divider" | "separator" | "spacer"
+                | "badge" | "count" | "helper" | "hint" | "description" | "desc"
+        )
+    });
+    looks_like_heading && !looks_like_tab_name
+}
+
+fn find_id_outside_frame<'a>(doc: &'a Document, frame_id: &str, html_id: &str) -> Option<&'a ElementNode> {
+    doc.nodes.values().filter_map(Node::as_element).find(|e| {
+        attr(e, "id") == html_id
+            && doc.template_owner(&e.id).is_none()
+            && doc.frame_of(&e.id).as_deref() != Some(frame_id)
+    })
+}
+
+struct FrameAnalysis {
+    summary: FrameSummary,
+    controls: Vec<ResolvedControl>,
+    unbound: Vec<UnboundControl>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+fn analyze_frame<'a>(
+    doc: &'a Document,
+    index: &'a Index,
+    frame_id: &str,
+    scope: Option<&HashSet<NodeId>>,
+    options: GraphOptions,
+) -> FrameAnalysis {
+    let in_scope = |id: &str| scope.is_none_or(|set| set.contains(id));
+    let controls_rt = Controls::new(doc, frame_id);
+
+    let frame_ids: Vec<NodeId> = std::iter::once(frame_id.to_owned())
+        .chain(doc.descendants(index, frame_id))
+        .collect();
+    let frame_set: HashSet<&str> = frame_ids.iter().map(String::as_str).collect();
+    let frame_elements: Vec<&ElementNode> = frame_ids
+        .iter()
+        .filter_map(|id| doc.element(id))
+        .collect();
+
+    // 1. Parse explicit interactions across the frame.
+    let mut explicit_map: HashMap<&str, ExplicitEntry> = HashMap::new();
+    for &el in &frame_elements {
+        if let Some(raw) = el.attributes.get(interactions::ATTRIBUTE) {
+            match interactions::decode(raw) {
+                Some(list) => {
+                    explicit_map.insert(&el.id, ExplicitEntry { interactions: list, malformed: false });
+                }
+                None => {
+                    explicit_map.insert(&el.id, ExplicitEntry { interactions: Vec::new(), malformed: true });
+                }
+            }
+        }
+    }
+
+    // Helper: collect explicit Click bindings on self or ancestors within this frame (`!authored`).
+    let authored_clicks = |id: &str| -> Vec<ShadowingBinding> {
+        let mut out = Vec::new();
+        for node in controls_rt.resolve_chain(Some(id)) {
+            if let Some(entry) = explicit_map.get(node.id.as_str()) {
+                for item in &entry.interactions {
+                    if item.trigger == Trigger::Click {
+                        out.push(ShadowingBinding {
+                            node_id: node.id.clone(),
+                            interaction_id: item.id.clone(),
+                            ancestor: node.id != id,
+                        });
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    // Helper: whether an element or ancestor in the frame has a hidden HTML attribute or layer-hide.
+    let is_hidden_node = |id: &str| -> bool {
+        doc.hidden_by(id).is_some()
+            || controls_rt
+                .resolve_chain(Some(id))
+                .into_iter()
+                .any(|e| e.id != frame_id && e.attributes.contains_key("hidden"))
+    };
+
+    let is_static_opted_out = |id: &str| -> bool {
+        controls_rt
+            .resolve_chain(Some(id))
+            .into_iter()
+            .any(has_static_opt_out)
+    };
+
+    // 2. Resolve implicit controls across the whole frame (needed for reachability & playability).
+    let mut implicit_map: HashMap<&str, ImplicitInfo> = HashMap::new();
+    let mut shadowing_map: HashMap<&str, Vec<ShadowingBinding>> = HashMap::new();
+    let mut disabled_set: HashSet<&str> = HashSet::new();
+
+    for &el in &frame_elements {
+        let disabled = controls_rt.is_disabled(&el.id);
+        if disabled {
+            disabled_set.insert(&el.id);
+        }
+        let clicks = authored_clicks(&el.id);
+        if let Some(info) = resolve_implicit(&controls_rt, el, disabled, !clicks.is_empty()) {
+            if info.has_click && !clicks.is_empty() {
+                shadowing_map.insert(&el.id, clicks);
+            }
+            implicit_map.insert(&el.id, info);
+        }
+    }
+
+    // 3. Determine if this frame is playable (matches prototype/targets.rs).
+    let frame_playable = frame_elements.iter().any(|&el| {
+        if disabled_set.contains(el.id.as_str()) {
+            return false;
+        }
+        explicit_map.get(el.id.as_str()).is_some_and(|e| !e.interactions.is_empty())
+            || implicit_map.contains_key(el.id.as_str())
+            || controls::is_control(el)
+            || Input::of(&el.tag, &el.attributes).is_some()
+            || (text_field(el) && !el.attributes.contains_key("readonly"))
+            || is_valid_link(el)
+            || el
+                .attributes
+                .get(crate::three::ATTRIBUTE)
+                .is_some_and(|s| crate::three::Scene::parse(s).is_ok())
+    });
+
+    let mut diagnostics = Vec::new();
+    let mut resolved_controls = Vec::new();
+
+    // 4. Build resolved controls & element/interaction diagnostics.
+    for &el in &frame_elements {
+        let hidden = is_hidden_node(&el.id);
+        let disabled = disabled_set.contains(el.id.as_str());
+        let scoped = in_scope(&el.id);
+
+        // Error: invalid data-state outside the 4 built-in pairs.
+        if scoped && let Some(state_val) = el.attributes.get("data-state")
+            && controls::state_pair(state_val).is_none()
+        {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                code: DiagnosticCode::InvalidDataState,
+                node_id: el.id.clone(),
+                frame_id: frame_id.to_owned(),
+                related_node_id: None,
+                interaction_id: None,
+                attribute: Some("data-state".into()),
+                value: Some(state_val.clone()),
+                message: format!(
+                    "Invalid data-state=\"{state_val}\". Sheet's built-in controls only recognize open/closed, checked/unchecked, on/off, and active/inactive."
+                ),
+            });
+        }
+
+        // Error: dangling aria-controls (uses exact Controls::resolve_target nearest-ancestor scoping).
+        if scoped && el.attributes.contains_key("aria-controls") {
+            let raw = attr(el, "aria-controls");
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || controls_rt.resolve_target(el).is_none() {
+                let extra = if trimmed.is_empty() {
+                    String::new()
+                } else if let Some(other) = find_id_outside_frame(doc, frame_id, trimmed) {
+                    format!(
+                        " An element with id=\"{trimmed}\" exists in another frame ({}), but aria-controls only resolves within the same frame.",
+                        doc.frame_of(&other.id).unwrap_or_default()
+                    )
+                } else {
+                    String::new()
+                };
+                diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: DiagnosticCode::DanglingAriaControls,
+                    node_id: el.id.clone(),
+                    frame_id: frame_id.to_owned(),
+                    related_node_id: None,
+                    interaction_id: None,
+                    attribute: Some("aria-controls".into()),
+                    value: Some(raw.to_owned()),
+                    message: format!(
+                        "Dangling aria-controls=\"{raw}\": no matching element with id=\"{raw}\" exists in frame \"{frame_id}\".{extra}"
+                    ),
+                });
+            }
+        }
+
+        // Warning: data-side popover missing inline position: absolute.
+        if scoped
+            && options.include_implicit
+            && el.attributes.contains_key("data-side")
+            && !controls::is_floating(el)
+        {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Warning,
+                code: DiagnosticCode::PopoverMissingAbsolutePosition,
+                node_id: el.id.clone(),
+                frame_id: frame_id.to_owned(),
+                related_node_id: None,
+                interaction_id: None,
+                attribute: Some("data-side".into()),
+                value: el.attributes.get("data-side").cloned(),
+                message: "Element has data-side but lacks inline `position: absolute` in styles, so Play will not float, position, or auto-dismiss it beside its trigger.".into(),
+            });
+        }
+
+        // Explicit interactions on this element.
+        let mut explicit_transitions = Vec::new();
+        if let Some(entry) = explicit_map.get(el.id.as_str()) {
+            if entry.malformed && scoped {
+                diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: DiagnosticCode::InvalidInteractionsAttribute,
+                    node_id: el.id.clone(),
+                    frame_id: frame_id.to_owned(),
+                    related_node_id: None,
+                    interaction_id: None,
+                    attribute: Some(interactions::ATTRIBUTE.into()),
+                    value: None,
+                    message: "Attribute data-sheet-interactions is malformed or failed validation and will be ignored by Play.".into(),
+                });
+            }
+            for item in &entry.interactions {
+                let (trigger_kind, trigger_detail) = trigger_parts(&item.trigger);
+                let mut valid = true;
+                let mut target_id = None;
+                let mut details = BTreeMap::new();
+                let action_kind = match &item.action {
+                    Action::Navigate { frame, transition } => {
+                        target_id = Some(frame.clone());
+                        details.insert(
+                            "transition".into(),
+                            serde_json::to_value(transition)
+                                .ok()
+                                .and_then(|v| v.as_str().map(str::to_owned))
+                                .unwrap_or_else(|| "instant".into()),
+                        );
+                        if doc.element(frame).is_none() {
+                            valid = false;
+                            if scoped {
+                                diagnostics.push(Diagnostic {
+                                    severity: Severity::Error,
+                                    code: DiagnosticCode::InvalidNavigateTarget,
+                                    node_id: el.id.clone(),
+                                    frame_id: frame_id.to_owned(),
+                                    related_node_id: Some(frame.clone()),
+                                    interaction_id: Some(item.id.clone()),
+                                    attribute: None,
+                                    value: Some(frame.clone()),
+                                    message: format!(
+                                        "Interaction \"{}\" navigates to missing or non-element target \"{frame}\".",
+                                        item.id
+                                    ),
+                                });
+                            }
+                        } else if !doc.is_top_level_frame(frame) {
+                            valid = false;
+                            if scoped {
+                                diagnostics.push(Diagnostic {
+                                    severity: Severity::Error,
+                                    code: DiagnosticCode::NonTopLevelNavigateTarget,
+                                    node_id: el.id.clone(),
+                                    frame_id: frame_id.to_owned(),
+                                    related_node_id: Some(frame.clone()),
+                                    interaction_id: Some(item.id.clone()),
+                                    attribute: None,
+                                    value: Some(frame.clone()),
+                                    message: format!(
+                                        "Interaction \"{}\" navigates to \"{frame}\", which is not a top-level frame.",
+                                        item.id
+                                    ),
+                                });
+                            }
+                        }
+                        "navigate"
+                    }
+                    Action::Back => "back",
+                    Action::SetAttribute { target, name, value } => {
+                        target_id = Some(target.clone());
+                        details.insert("attribute".into(), name.clone());
+                        details.insert(
+                            "value".into(),
+                            value.clone().unwrap_or_else(|| "<remove>".into()),
+                        );
+                        if doc.element(target).is_none() {
+                            valid = false;
+                            if scoped {
+                                diagnostics.push(Diagnostic {
+                                    severity: Severity::Error,
+                                    code: DiagnosticCode::MissingActionTarget,
+                                    node_id: el.id.clone(),
+                                    frame_id: frame_id.to_owned(),
+                                    related_node_id: Some(target.clone()),
+                                    interaction_id: Some(item.id.clone()),
+                                    attribute: Some(name.clone()),
+                                    value: value.clone(),
+                                    message: format!(
+                                        "Interaction \"{}\" targets missing element \"{target}\".",
+                                        item.id
+                                    ),
+                                });
+                            }
+                        }
+                        if name.eq_ignore_ascii_case("data-state")
+                            && let Some(val) = value
+                            && controls::state_pair(val).is_none()
+                            && scoped
+                        {
+                            diagnostics.push(Diagnostic {
+                                severity: Severity::Error,
+                                code: DiagnosticCode::InvalidDataState,
+                                node_id: el.id.clone(),
+                                frame_id: frame_id.to_owned(),
+                                related_node_id: Some(target.clone()),
+                                interaction_id: Some(item.id.clone()),
+                                attribute: Some(name.clone()),
+                                value: Some(val.clone()),
+                                message: format!(
+                                    "Interaction \"{}\" sets data-state=\"{val}\", which is outside Sheet's 4 built-in pairs (open/closed, checked/unchecked, on/off, active/inactive).",
+                                    item.id
+                                ),
+                            });
+                        }
+                        "setAttribute"
+                    }
+                    Action::SetVariant { instance, prop, value } => {
+                        target_id = Some(instance.clone());
+                        details.insert("prop".into(), prop.clone());
+                        details.insert("value".into(), value.clone());
+                        if !valid_variant(doc, instance, prop, value) {
+                            valid = false;
+                            if scoped {
+                                diagnostics.push(Diagnostic {
+                                    severity: Severity::Error,
+                                    code: DiagnosticCode::InvalidVariantTarget,
+                                    node_id: el.id.clone(),
+                                    frame_id: frame_id.to_owned(),
+                                    related_node_id: Some(instance.clone()),
+                                    interaction_id: Some(item.id.clone()),
+                                    attribute: Some(prop.clone()),
+                                    value: Some(value.clone()),
+                                    message: format!(
+                                        "Interaction \"{}\" targets missing instance or invalid variant \"{prop}={value}\" on \"{instance}\".",
+                                        item.id
+                                    ),
+                                });
+                            }
+                        }
+                        "setVariant"
+                    }
+                    Action::ToggleClass { target, class } => {
+                        target_id = Some(target.clone());
+                        details.insert("class".into(), class.clone());
+                        if doc.element(target).is_none() {
+                            valid = false;
+                            if scoped {
+                                diagnostics.push(Diagnostic {
+                                    severity: Severity::Error,
+                                    code: DiagnosticCode::MissingActionTarget,
+                                    node_id: el.id.clone(),
+                                    frame_id: frame_id.to_owned(),
+                                    related_node_id: Some(target.clone()),
+                                    interaction_id: Some(item.id.clone()),
+                                    attribute: Some("class".into()),
+                                    value: Some(class.clone()),
+                                    message: format!(
+                                        "Interaction \"{}\" toggles class on missing element \"{target}\".",
+                                        item.id
+                                    ),
+                                });
+                            }
+                        }
+                        "toggleClass"
+                    }
+                    Action::SetVariableMode { mode } => {
+                        details.insert("mode".into(), mode.clone());
+                        "setVariableMode"
+                    }
+                    Action::PlayAnimation { target, name } => {
+                        target_id = Some(target.clone());
+                        details.insert("animation".into(), name.clone());
+                        if doc.element(target).is_none() {
+                            valid = false;
+                            if scoped {
+                                diagnostics.push(Diagnostic {
+                                    severity: Severity::Error,
+                                    code: DiagnosticCode::MissingActionTarget,
+                                    node_id: el.id.clone(),
+                                    frame_id: frame_id.to_owned(),
+                                    related_node_id: Some(target.clone()),
+                                    interaction_id: Some(item.id.clone()),
+                                    attribute: None,
+                                    value: Some(name.clone()),
+                                    message: format!(
+                                        "Interaction \"{}\" plays animation on missing element \"{target}\".",
+                                        item.id
+                                    ),
+                                });
+                            }
+                        }
+                        "playAnimation"
+                    }
+                    Action::OpenUrl { url } => {
+                        details.insert("url".into(), url.clone());
+                        "openUrl"
+                    }
+                    Action::ScrollTo { target } => {
+                        target_id = Some(target.clone());
+                        if doc.element(target).is_none() {
+                            valid = false;
+                            if scoped {
+                                diagnostics.push(Diagnostic {
+                                    severity: Severity::Error,
+                                    code: DiagnosticCode::MissingActionTarget,
+                                    node_id: el.id.clone(),
+                                    frame_id: frame_id.to_owned(),
+                                    related_node_id: Some(target.clone()),
+                                    interaction_id: Some(item.id.clone()),
+                                    attribute: None,
+                                    value: None,
+                                    message: format!(
+                                        "Interaction \"{}\" scrolls to missing element \"{target}\".",
+                                        item.id
+                                    ),
+                                });
+                            }
+                        }
+                        "scrollTo"
+                    }
+                };
+                explicit_transitions.push(ControlTransition {
+                    engine: Engine::Explicit,
+                    effective: !disabled && valid,
+                    valid,
+                    trigger: trigger_kind.into(),
+                    trigger_detail,
+                    interaction_id: Some(item.id.clone()),
+                    kind: action_kind.into(),
+                    target_id,
+                    aria_controls: None,
+                    group_id: None,
+                    details,
+                });
+            }
+        }
+
+        // Error: explicit click binding shadowing built-in controls.rs behavior (`!authored`).
+        let shadowed_by = shadowing_map.get(el.id.as_str()).cloned().unwrap_or_default();
+        if scoped && options.include_implicit && !shadowed_by.is_empty() {
+            let first = &shadowed_by[0];
+            let where_desc = if first.ancestor {
+                format!("ancestor \"{}\"", first.node_id)
+            } else {
+                "this element".into()
+            };
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                code: DiagnosticCode::ShadowedImplicitControl,
+                node_id: el.id.clone(),
+                frame_id: frame_id.to_owned(),
+                related_node_id: Some(first.node_id.clone()),
+                interaction_id: Some(first.interaction_id.clone()),
+                attribute: Some(interactions::ATTRIBUTE.into()),
+                value: None,
+                message: format!(
+                    "Built-in {} behavior on \"{}\" is shadowed by explicit click interaction \"{}\" on {where_desc} (!authored precedence).",
+                    implicit_map.get(el.id.as_str()).map_or("control", |i| i.widget),
+                    el.id,
+                    first.interaction_id,
+                ),
+            });
+        }
+
+        let implicit_entry = options.include_implicit.then(|| implicit_map.get(el.id.as_str())).flatten();
+        let has_explicit = !explicit_transitions.is_empty();
+        let has_implicit = implicit_entry.is_some();
+
+        if scoped && (has_explicit || has_implicit) && (options.include_hidden || !hidden) {
+            let mut engines = Vec::new();
+            if has_explicit {
+                engines.push(Engine::Explicit);
+            }
+            if has_implicit {
+                engines.push(Engine::Implicit);
+            }
+            let mut transitions = explicit_transitions;
+            if let Some(info) = implicit_entry {
+                transitions.extend(info.transitions.clone());
+            }
+            resolved_controls.push(ResolvedControl {
+                node_id: el.id.clone(),
+                frame_id: frame_id.to_owned(),
+                name: doc.layer_name(&el.id),
+                tag: el.tag.clone(),
+                role: el.attributes.get("role").cloned(),
+                engines,
+                widget: implicit_entry.map(|i| i.widget.into()),
+                hidden,
+                disabled,
+                shadowed: !shadowed_by.is_empty() && has_implicit,
+                shadowed_by: if has_implicit { shadowed_by } else { Vec::new() },
+                transitions,
+            });
+        }
+    }
+
+    // 5. Reachability analysis for `hidden` subtrees inside this frame.
+    if options.include_hidden {
+        let mut reachable: HashSet<NodeId> = HashSet::new();
+        let mut queue: VecDeque<NodeId> = VecDeque::new();
+
+        let enqueue_visible_subtree = |start: &str, reachable: &mut HashSet<NodeId>, queue: &mut VecDeque<NodeId>| {
+            if !frame_set.contains(start) || !reachable.insert(start.to_owned()) {
+                return;
+            }
+            queue.push_back(start.to_owned());
+            let mut stack: Vec<&str> = index.children(start).iter().map(String::as_str).collect();
+            while let Some(child) = stack.pop() {
+                let Some(el) = doc.element(child) else { continue };
+                if el.attributes.contains_key("hidden") {
+                    continue;
+                }
+                if reachable.insert(child.to_owned()) {
+                    queue.push_back(child.to_owned());
+                    stack.extend(index.children(child).iter().map(String::as_str));
+                }
+            }
+        };
+
+        enqueue_visible_subtree(frame_id, &mut reachable, &mut queue);
+
+        while let Some(id) = queue.pop_front() {
+            let id = id.as_str();
+            if disabled_set.contains(id) {
+                continue;
+            }
+            // Explicit SetAttribute removing `hidden`.
+            if let Some(entry) = explicit_map.get(id) {
+                for item in &entry.interactions {
+                    if let Action::SetAttribute { target, name, value: None } = &item.action
+                        && name.eq_ignore_ascii_case("hidden")
+                    {
+                        enqueue_visible_subtree(target, &mut reachable, &mut queue);
+                    }
+                }
+            }
+            // Implicit controls.rs triggers.
+            if let Some(info) = implicit_map.get(id) {
+                let click_shadowed = shadowing_map.contains_key(id);
+                if !click_shadowed && let Some(target) = &info.click_opens {
+                    enqueue_visible_subtree(target, &mut reachable, &mut queue);
+                }
+                if let Some(target) = &info.hover_opens {
+                    enqueue_visible_subtree(target, &mut reachable, &mut queue);
+                }
+                if let Some(listbox) = &info.searches_listbox {
+                    for desc in doc.descendants(index, listbox) {
+                        if let Some(e) = doc.element(&desc)
+                            && (attr(e, "role") == "option" || e.attributes.contains_key("cmdk-group"))
+                        {
+                            enqueue_visible_subtree(&e.id, &mut reachable, &mut queue);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut unreachable_hidden: HashSet<&str> = HashSet::new();
+        for &el in &frame_elements {
+            if el.id == frame_id || !el.attributes.contains_key("hidden") {
+                continue;
+            }
+            if reachable.contains(el.id.as_str()) {
+                continue;
+            }
+            unreachable_hidden.insert(&el.id);
+        }
+
+        for &el in &frame_elements {
+            if !unreachable_hidden.contains(el.id.as_str()) || !in_scope(&el.id) {
+                continue;
+            }
+            if is_static_opted_out(&el.id) {
+                continue;
+            }
+            // Report only the outermost unreachable hidden root, not every nested hidden child.
+            let nested_under_unreachable = controls_rt
+                .resolve_chain(Some(&el.id))
+                .into_iter()
+                .skip(1)
+                .any(|anc| unreachable_hidden.contains(anc.id.as_str()));
+            if nested_under_unreachable {
+                continue;
+            }
+            diagnostics.push(Diagnostic {
+                severity: Severity::Warning,
+                code: DiagnosticCode::UnreachableHiddenSubtree,
+                node_id: el.id.clone(),
+                frame_id: frame_id.to_owned(),
+                related_node_id: None,
+                interaction_id: None,
+                attribute: Some("hidden".into()),
+                value: None,
+                message: format!(
+                    "Hidden subtree \"{}\" is never revealed by any reachable aria-controls trigger or explicit hidden-removal action in frame \"{frame_id}\".",
+                    el.id
+                ),
+            });
+        }
+    }
+
+    // 6. Unbound interactive buttons (in playable frames) & static items inside role="tablist".
+    let mut unbound = Vec::new();
+    let mut reported_unbound: HashSet<&str> = HashSet::new();
+
+    if options.include_unbound {
+        // 6a. Unbound <button> / [role="button"] in playable frames.
+        if frame_playable {
+            for &el in &frame_elements {
+                if !in_scope(&el.id) {
+                    continue;
+                }
+                let is_button_like = el.tag.eq_ignore_ascii_case("button") || attr(el, "role") == "button";
+                if !is_button_like {
+                    continue;
+                }
+                if disabled_set.contains(el.id.as_str()) || is_static_opted_out(&el.id) {
+                    continue;
+                }
+                let hidden = is_hidden_node(&el.id);
+                if hidden && !options.include_hidden {
+                    continue;
+                }
+                let has_own_explicit = explicit_map.get(el.id.as_str()).is_some_and(|e| !e.interactions.is_empty());
+                if has_own_explicit || implicit_map.contains_key(el.id.as_str()) || controls::is_control(el) {
+                    continue;
+                }
+                let chain = controls_rt.resolve_chain(Some(&el.id));
+                let bound_by_ancestor = chain.iter().skip(1).any(|anc| {
+                    explicit_map
+                        .get(anc.id.as_str())
+                        .is_some_and(|e| e.interactions.iter().any(|i| is_bubbling_pointer_or_key(&i.trigger)))
+                        || implicit_map.get(anc.id.as_str()).is_some_and(|i| i.has_click)
+                        || is_valid_link(anc)
+                });
+                if bound_by_ancestor {
+                    continue;
+                }
+                reported_unbound.insert(&el.id);
+                unbound.push(UnboundControl {
+                    node_id: el.id.clone(),
+                    frame_id: frame_id.to_owned(),
+                    name: doc.layer_name(&el.id),
+                    tag: el.tag.clone(),
+                    role: el.attributes.get("role").cloned(),
+                    kind: UnboundKind::Button,
+                    hidden,
+                });
+                let in_tablist = chain.iter().skip(1).any(|anc| attr(anc, "role") == "tablist");
+                let hint = if in_tablist {
+                    " Add role=\"tab\" with aria-selected/aria-controls, wire an interaction, or mark with data-sheet-static."
+                } else {
+                    " Wire an interaction or aria-controls, or add data-sheet-static if intentionally decorative."
+                };
+                diagnostics.push(Diagnostic {
+                    severity: Severity::Warning,
+                    code: DiagnosticCode::UnboundButton,
+                    node_id: el.id.clone(),
+                    frame_id: frame_id.to_owned(),
+                    related_node_id: None,
+                    interaction_id: None,
+                    attribute: None,
+                    value: None,
+                    message: format!(
+                        "Interactive button \"{}\" ({}) has no explicit interaction or built-in control behavior in playable frame \"{frame_id}\".{hint}",
+                        doc.layer_name(&el.id),
+                        el.id
+                    ),
+                });
+            }
+        }
+
+        // 6b. Static items inside role="tablist" (and incomplete role="tab" elements).
+        if options.include_implicit {
+            let has_interactive_descendant = |root: &str| -> bool {
+                doc.descendants(index, root).into_iter().any(|desc| {
+                    doc.element(&desc).is_some_and(|d| {
+                        attr(d, "role") == "tab"
+                            || d.tag.eq_ignore_ascii_case("button")
+                            || attr(d, "role") == "button"
+                            || controls::is_control(d)
+                            || Input::of(&d.tag, &d.attributes).is_some()
+                            || is_valid_link(d)
+                            || explicit_map.get(d.id.as_str()).is_some_and(|e| !e.interactions.is_empty())
+                    })
+                })
+            };
+
+            let mut push_static_tab = |el: &'a ElementNode, reason: String| {
+                if !in_scope(&el.id) || !reported_unbound.insert(&el.id) {
+                    return;
+                }
+                if disabled_set.contains(el.id.as_str()) || is_static_opted_out(&el.id) {
+                    return;
+                }
+                let hidden = is_hidden_node(&el.id);
+                if hidden && !options.include_hidden {
+                    return;
+                }
+                unbound.push(UnboundControl {
+                    node_id: el.id.clone(),
+                    frame_id: frame_id.to_owned(),
+                    name: doc.layer_name(&el.id),
+                    tag: el.tag.clone(),
+                    role: el.attributes.get("role").cloned(),
+                    kind: UnboundKind::StaticTablistItem,
+                    hidden,
+                });
+                diagnostics.push(Diagnostic {
+                    severity: Severity::Warning,
+                    code: DiagnosticCode::StaticTablistItem,
+                    node_id: el.id.clone(),
+                    frame_id: frame_id.to_owned(),
+                    related_node_id: None,
+                    interaction_id: None,
+                    attribute: Some("role".into()),
+                    value: el.attributes.get("role").cloned(),
+                    message: reason,
+                });
+            };
+
+            // Incomplete role="tab" without state or aria-controls.
+            for &el in &frame_elements {
+                if attr(el, "role") == "tab"
+                    && !controls::is_control(el)
+                    && !explicit_map.get(el.id.as_str()).is_some_and(|e| !e.interactions.is_empty())
+                {
+                    push_static_tab(
+                        el,
+                        format!(
+                            "Tab \"{}\" ({}) has role=\"tab\" without aria-controls, aria-selected, or valid data-state, so Play treats it as static.",
+                            doc.layer_name(&el.id),
+                            el.id
+                        ),
+                    );
+                }
+            }
+
+            // Direct non-tab leaf items inside role="tablist" (and tab-grouping containers inside it).
+            let mut containers: VecDeque<&ElementNode> = frame_elements
+                .iter()
+                .copied()
+                .filter(|e| attr(e, "role") == "tablist")
+                .collect();
+            let mut visited_containers: HashSet<&str> = HashSet::new();
+            while let Some(container) = containers.pop_front() {
+                if !visited_containers.insert(&container.id) {
+                    continue;
+                }
+                for child_id in index.children(&container.id) {
+                    let Some(child) = doc.element(child_id) else { continue };
+                    if attr(child, "role") == "tab"
+                        || child.tag.eq_ignore_ascii_case("button")
+                        || attr(child, "role") == "button"
+                        || controls::is_control(child)
+                        || implicit_map.contains_key(child.id.as_str())
+                        || Input::of(&child.tag, &child.attributes).is_some()
+                        || is_valid_link(child)
+                        || explicit_map.get(child.id.as_str()).is_some_and(|e| !e.interactions.is_empty())
+                    {
+                        continue;
+                    }
+                    if has_interactive_descendant(&child.id) {
+                        // A layout wrapper holding tabs: inspect its direct children too.
+                        if doc.descendants(index, &child.id).iter().any(|d| doc.element(d).is_some_and(|e| attr(e, "role") == "tab")) {
+                            containers.push_back(child);
+                        }
+                        continue;
+                    }
+                    if is_non_tab_heading_or_chrome(doc, index, child) {
+                        continue;
+                    }
+                    push_static_tab(
+                        child,
+                        format!(
+                            "Static <{}> \"{}\" ({}) inside role=\"tablist\" has no role=\"tab\" or interaction. Add role=\"tab\" (with aria-selected/aria-controls), use a heading tag/role, or mark with data-sheet-static.",
+                            child.tag,
+                            doc.layer_name(&child.id),
+                            child.id
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    let page_id = doc
+        .nodes
+        .get(frame_id)
+        .and_then(Node::parent_id)
+        .filter(|p| doc.is_page_node(p))
+        .map(str::to_owned);
+
+    FrameAnalysis {
+        summary: FrameSummary {
+            frame_id: frame_id.to_owned(),
+            page_id,
+            name: doc.layer_name(frame_id),
+            playable: frame_playable,
+        },
+        controls: resolved_controls,
+        unbound,
+        diagnostics,
+    }
+}
+
+/// Inspects the effective prototype interaction graph and dual-engine diagnostics for a design
+/// or a scoped page, frame, or subtree (`root_id`).
+pub fn analyze(doc: &Document, root_id: Option<&str>, options: GraphOptions) -> Result<InteractionGraph, String> {
+    let index = doc.index();
+    let targets: Vec<(NodeId, Option<HashSet<NodeId>>)> = match root_id {
+        None => doc
+            .top_level_frames()
+            .into_iter()
+            .map(|id| (id, None))
+            .collect(),
+        Some(id) => {
+            if !doc.nodes.contains_key(id) {
+                return Err(format!(
+                    "Node \"{id}\" is not in this design; omit rootId to inspect the whole design, or pass a pageId, frameId, or layer id."
+                ));
+            }
+            if doc.is_page_node(id) {
+                index
+                    .children(id)
+                    .iter()
+                    .filter(|child| doc.is_top_level_frame(child))
+                    .map(|child| (child.clone(), None))
+                    .collect()
+            } else if doc.is_top_level_frame(id) {
+                vec![(id.to_owned(), None)]
+            } else if let Some(frame) = doc.frame_of(id) {
+                let mut set: HashSet<NodeId> = doc.descendants(&index, id).into_iter().collect();
+                set.insert(id.to_owned());
+                vec![(frame, Some(set))]
+            } else if doc.element(id).is_some() {
+                let mut set: HashSet<NodeId> = doc.descendants(&index, id).into_iter().collect();
+                set.insert(id.to_owned());
+                vec![(id.to_owned(), Some(set))]
+            } else {
+                Vec::new()
+            }
+        }
+    };
+
+    let mut frames = Vec::new();
+    let mut controls = Vec::new();
+    let mut unbound = Vec::new();
+    let mut diagnostics = Vec::new();
+
+    for (frame_id, scope) in targets {
+        let analyzed = analyze_frame(doc, &index, &frame_id, scope.as_ref(), options);
+        frames.push(analyzed.summary);
+        controls.extend(analyzed.controls);
+        unbound.extend(analyzed.unbound);
+        diagnostics.extend(analyzed.diagnostics);
+    }
+
+    let playable_frames = frames.iter().filter(|f| f.playable).count();
+    let explicit_controls = controls.iter().filter(|c| c.engines.contains(&Engine::Explicit)).count();
+    let implicit_controls = controls.iter().filter(|c| c.engines.contains(&Engine::Implicit)).count();
+    let transitions = controls.iter().map(|c| c.transitions.len()).sum();
+    let errors = diagnostics.iter().filter(|d| d.severity == Severity::Error).count();
+    let warnings = diagnostics.iter().filter(|d| d.severity == Severity::Warning).count();
+    let unbound_count = unbound.len();
+
+    Ok(InteractionGraph {
+        root_id: root_id.map(str::to_owned),
+        summary: GraphSummary {
+            frames: frames.len(),
+            playable_frames,
+            controls: controls.len(),
+            explicit_controls,
+            implicit_controls,
+            transitions,
+            unbound_controls: unbound_count,
+            errors,
+            warnings,
+        },
+        frames,
+        controls,
+        unbound_controls: options.include_unbound.then_some(unbound),
+        diagnostics,
+    })
+}
+
+/// Returns formatted error-level diagnostic messages for write-time `warnings` in `writeHtml`
+/// and `setInteractions`. Never rejects writes; returns an empty list when clean.
+pub fn write_warnings(doc: &Document, roots: &[NodeId]) -> Vec<String> {
+    let options = GraphOptions {
+        include_implicit: true,
+        include_hidden: false,
+        include_unbound: false,
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for root in roots {
+        let Ok(graph) = analyze(doc, Some(root), options) else { continue };
+        for d in graph.diagnostics {
+            if d.severity != Severity::Error {
+                continue;
+            }
+            let key = (
+                d.code,
+                d.node_id.clone(),
+                d.related_node_id.clone(),
+                d.interaction_id.clone(),
+                d.attribute.clone(),
+            );
+            if seen.insert(key) {
+                out.push(format!("[{}] {}: {}", d.code.as_str(), d.node_id, d.message));
+            }
+        }
+    }
+    out
+}
+
+impl Document {
+    pub fn interaction_graph(
+        &self,
+        root_id: Option<&str>,
+        options: GraphOptions,
+    ) -> Result<InteractionGraph, String> {
+        analyze(self, root_id, options)
+    }
+}

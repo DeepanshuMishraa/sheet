@@ -13,6 +13,7 @@ pub(super) fn action(a: &Activity) -> &'static str {
         "getSelection" => "Checking selection",
         "getComputedStyles" | "getWebCSS" => "Inspecting styles",
         "getTreeSummary" | "getWebDocument" | "getWebHTML" => "Reading layers",
+        "getInteractionGraph" => "Checking interactions",
         "getWebScreenshot" => "Checking canvas",
         "setVariables" => "Updating styles",
         "setText" => "Editing text",

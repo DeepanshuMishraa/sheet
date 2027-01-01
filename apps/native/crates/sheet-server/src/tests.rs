@@ -1796,7 +1796,7 @@ fn mcp_catalog_is_flat_compact_and_covers_each_operation() {
     assert_eq!(expected_tools().count(), 19);
     let bytes = serde_json::to_vec(tools).expect("serialize tools").len();
     // Scale the original 19,500-byte budget for 56 operations.
-    const OPERATIONS: usize = 67;
+    const OPERATIONS: usize = 68;
     const BUDGET: usize = (19_500_usize * OPERATIONS).div_ceil(56);
     assert!(bytes <= BUDGET, "compact tools/list catalog is {bytes} bytes, budget is {BUDGET}");
 
@@ -4637,4 +4637,153 @@ fn chat_scope_survives_server_handoff_and_in_flight_disconnect() {
     std::fs::write(crate::background::sessions_path(&path),invalid.to_string()).expect("write");
     crate::background::restore(&path,&next.sessions);
     assert!(next.agent("invalid").is_none());
+}
+
+#[test]
+fn mcp_interaction_graph_and_inline_write_warnings() {
+    let dir = tempfile::tempdir().expect("directory");
+    let path = dir.path().join("sheet.db");
+    let db = sheet_db::Db::open(&path).expect("db");
+    let design = db.create("Prototype Audit").expect("design").id;
+    let addr = crate::spawn("127.0.0.1:0", path, Default::default()).expect("server");
+    let sid = client(addr, "codex");
+
+    // 1. writeHtml surfaces error-level diagnostics inline in warnings without rejecting valid writes.
+    let (bad_write, is_err) = call(addr, &sid, "writeHtml", json!({
+        "designId": design,
+        "html": r#"<main data-name="Settings" style="width:800px;height:600px">
+            <div role="tablist">
+                <h3>Preferences</h3>
+                <button data-name="TabA" role="tab" aria-selected="true" aria-controls="panel-a">General</button>
+                <div data-name="StaticTab">Notifications</div>
+            </div>
+            <div id="panel-a" data-name="PanelA">General body</div>
+            <button data-name="Dangling" aria-controls="no-such-panel">Broken</button>
+            <div data-name="BadState" data-state="expanded">Bad state</div>
+            <div data-name="OrphanHidden" hidden>Never shown</div>
+            <div data-name="SwitchCard">
+                <div data-name="SwitchEl" role="switch" aria-checked="false">Toggle</div>
+            </div>
+            <button data-name="AdvBtn">Advanced settings</button>
+            <button data-name="StaticBtn" data-sheet-static>Decorative</button>
+        </main>"#
+    }));
+    assert!(!is_err, "{bad_write}");
+    assert_eq!(bad_write["applied"], true);
+    let write_warnings: Vec<&str> = bad_write["warnings"]
+        .as_array()
+        .expect("warnings array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(write_warnings.iter().any(|w| w.contains("danglingAriaControls")), "{write_warnings:?}");
+    assert!(write_warnings.iter().any(|w| w.contains("invalidDataState")), "{write_warnings:?}");
+    // Warning-level diagnostics (unreachableHiddenSubtree, unboundButton, staticTablistItem) stay out of writeHtml error warnings.
+    assert!(!write_warnings.iter().any(|w| w.contains("unboundButton") || w.contains("unreachableHiddenSubtree")), "{write_warnings:?}");
+
+    let frame_a = bad_write["rootIds"][0].as_str().expect("frame A").to_owned();
+    let switch_card = bad_write["namedIds"]["SwitchCard"].as_str().expect("switch card").to_owned();
+    let switch_el = bad_write["namedIds"]["SwitchEl"].as_str().expect("switch").to_owned();
+    let adv_btn = bad_write["namedIds"]["AdvBtn"].as_str().expect("adv btn").to_owned();
+    let static_tab = bad_write["namedIds"]["StaticTab"].as_str().expect("static tab").to_owned();
+
+    // 2. Create a destination frame cleanly (no interaction warnings).
+    let (frame_b_write, is_err) = call(addr, &sid, "writeHtml", json!({
+        "designId": design,
+        "html": r#"<main data-name="Details" style="width:800px;height:600px"><button>Plain static frame button</button></main>"#
+    }));
+    assert!(!is_err, "{frame_b_write}");
+    assert_eq!(frame_b_write["warnings"], json!([]));
+    let frame_b = frame_b_write["rootIds"][0].as_str().expect("frame B").to_owned();
+
+    // 3. setInteractions adding a click binding on an ancestor of a controls.rs switch surfaces shadowedImplicitControl warning inline.
+    let (shadowed, is_err) = call(addr, &sid, "setInteractions", json!({
+        "designId": design,
+        "nodeId": switch_card,
+        "interactions": [{
+            "id": "card-nav",
+            "trigger": { "kind": "click" },
+            "action": { "kind": "navigate", "frame": frame_b }
+        }]
+    }));
+    assert!(!is_err, "{shadowed}");
+    assert_eq!(shadowed["applied"], true);
+    let set_warnings: Vec<&str> = shadowed["warnings"]
+        .as_array()
+        .expect("setInteractions warnings")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(set_warnings.iter().any(|w| w.contains("shadowedImplicitControl")), "{set_warnings:?}");
+
+    // 4. setInteractions with a non-shadowing HoverIn interaction on a clean target has no warnings.
+    let (clean_int, is_err) = call(addr, &sid, "setInteractions", json!({
+        "designId": design,
+        "nodeId": switch_el,
+        "interactions": [{
+            "id": "hover-hl",
+            "trigger": { "kind": "hoverIn" },
+            "action": { "kind": "toggleClass", "target": switch_el, "class": "hl" }
+        }]
+    }));
+    assert!(!is_err, "{clean_int}");
+    assert_eq!(clean_int["applied"], true);
+    // Still shadowed by ancestor click on SwitchCard (which is checked on SwitchEl).
+    assert!(clean_int["warnings"].as_array().is_some_and(|w| w.iter().any(|s| s.as_str().unwrap_or("").contains("shadowedImplicitControl"))));
+
+    // 5. inspect { op: "getInteractionGraph" } returns resolved dual-engine graph and diagnostics.
+    let (graph, is_err) = call(addr, &sid, "getInteractionGraph", json!({
+        "designId": design,
+        "rootId": frame_a
+    }));
+    assert!(!is_err, "{graph}");
+    assert_eq!(graph["rootId"], frame_a);
+    assert_eq!(graph["summary"]["frames"], 1);
+    assert_eq!(graph["summary"]["playableFrames"], 1);
+    assert!(graph["summary"]["errors"].as_u64().unwrap() >= 3, "{graph}");
+    assert!(graph["summary"]["warnings"].as_u64().unwrap() >= 3, "{graph}");
+    let diagnostics = graph["diagnostics"].as_array().expect("diagnostics");
+    let has_diag = |sev: &str, code: &str| {
+        diagnostics.iter().any(|d| d["severity"] == sev && d["code"] == code)
+    };
+    assert!(has_diag("error", "danglingAriaControls"), "{diagnostics:?}");
+    assert!(has_diag("error", "invalidDataState"), "{diagnostics:?}");
+    assert!(has_diag("error", "shadowedImplicitControl"), "{diagnostics:?}");
+    assert!(has_diag("warning", "unreachableHiddenSubtree"), "{diagnostics:?}");
+    assert!(has_diag("warning", "unboundButton"), "{diagnostics:?}");
+    assert!(has_diag("warning", "staticTablistItem"), "{diagnostics:?}");
+
+    let unbound = graph["unboundControls"].as_array().expect("unboundControls");
+    assert!(unbound.iter().any(|u| u["nodeId"] == adv_btn && u["kind"] == "button"), "{unbound:?}");
+    assert!(unbound.iter().any(|u| u["nodeId"] == static_tab && u["kind"] == "staticTablistItem"), "{unbound:?}");
+
+    // 6. Filter flags work over MCP and reject invalid non-boolean values.
+    let (explicit_only, is_err) = call(addr, &sid, "getInteractionGraph", json!({
+        "designId": design,
+        "rootId": frame_a,
+        "includeImplicit": false,
+        "includeHidden": false,
+        "includeUnbound": false
+    }));
+    assert!(!is_err, "{explicit_only}");
+    assert_eq!(explicit_only["summary"]["implicitControls"], 0);
+    assert!(explicit_only.get("unboundControls").is_none());
+
+    let (bad_flag, is_err) = call(addr, &sid, "getInteractionGraph", json!({
+        "designId": design,
+        "includeImplicit": "yes"
+    }));
+    assert!(is_err, "{bad_flag}");
+
+    // 7. Replacing PanelA with a different id catches newly dangling aria-controls inline in writeHtml.
+    let panel_a = bad_write["namedIds"]["PanelA"].as_str().expect("panel a").to_owned();
+    let (replaced, is_err) = call(addr, &sid, "writeHtml", json!({
+        "designId": design,
+        "replaceId": panel_a,
+        "html": r#"<div id="panel-renamed">Renamed</div>"#
+    }));
+    assert!(!is_err, "{replaced}");
+    assert!(replaced["warnings"].as_array().unwrap().iter().any(|w| {
+        w.as_str().is_some_and(|s| s.contains("danglingAriaControls") && s.contains("panel-a"))
+    }), "{replaced}");
 }

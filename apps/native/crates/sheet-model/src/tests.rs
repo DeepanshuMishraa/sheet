@@ -8215,3 +8215,298 @@ fn semantic_controls_work_without_kit_state_and_respect_disabled_ancestors() {
     assert_eq!(Controls::new(&doc, root).press(Some(&options[1])), [set(&options[1], "aria-selected", "true")]);
     assert_eq!(Controls::new(&doc, root).press(Some(&options[0])), [set(&options[0], "aria-selected", "false")]);
 }
+
+#[test]
+fn interaction_graph_resolves_implicit_widgets_and_nearest_ancestor_scoping() {
+    use interaction_graph::{DiagnosticCode, Engine, GraphOptions};
+
+    let base = Document::empty("d", "Widgets", 0.);
+    let html = r#"<main data-name="Settings">
+        <div role="tablist">
+            <button data-name="TabGeneral" role="tab" aria-selected="true" aria-controls="panel-general">General</button>
+            <button data-name="TabSecurity" role="tab" aria-selected="false" aria-controls="panel-security">Security</button>
+        </div>
+        <div id="panel-general" data-name="PanelGeneral">General content</div>
+        <div id="panel-security" data-name="PanelSecurity" hidden>Security content</div>
+
+        <div data-type="single" data-name="Accordion">
+            <div data-name="CardA">
+                <button data-name="AccA" aria-expanded="false" aria-controls="acc-body" data-state="closed">Section A</button>
+                <div id="acc-body" data-name="BodyA" data-state="closed" hidden>Body A</div>
+            </div>
+            <div data-name="CardB">
+                <button data-name="AccB" aria-expanded="false" aria-controls="acc-body" data-state="closed">Section B</button>
+                <div id="acc-body" data-name="BodyB" data-state="closed" hidden>Body B</div>
+            </div>
+        </div>
+
+        <button data-name="PopTrigger" aria-expanded="false" aria-controls="pop-menu">Menu</button>
+        <div id="pop-menu" data-name="PopMenu" data-side="bottom" style="position:absolute" hidden>
+            <div role="menuitem" data-name="MenuItem">Action</div>
+        </div>
+
+        <button data-name="DlgTrigger" aria-expanded="false" aria-controls="confirm-dlg">Delete</button>
+        <div id="confirm-dlg" role="dialog" aria-modal="true" data-side="bottom" style="position:absolute" hidden>Confirm?</div>
+
+        <button data-name="TipTrigger" aria-expanded="false" aria-controls="tip-box">Info</button>
+        <div id="tip-box" role="tooltip" data-side="top" style="position:absolute" hidden>Helpful tip</div>
+
+        <div role="switch" data-name="DarkSwitch" aria-checked="false">Dark</div>
+        <div role="checkbox" data-name="AgreeCheck" data-state="unchecked">Agree</div>
+        <div role="radiogroup" data-name="PlanGroup">
+            <div role="radio" data-name="RadioPro" aria-checked="true">Pro</div>
+            <div role="radio" data-name="RadioTeam" aria-checked="false">Team</div>
+        </div>
+
+        <div data-name="ComboWrap">
+            <input data-name="ComboInput" role="combobox" aria-expanded="false" aria-controls="combo-list" />
+            <div id="combo-list" role="listbox" data-side="bottom" style="position:absolute" hidden>
+                <div role="option" data-name="OptOne" aria-selected="false">One</div>
+            </div>
+        </div>
+    </main>"#;
+    let plan = base.import_html(html, html::Target::Append { parent: None }).unwrap();
+    let doc = base.apply(&Transaction::new("Widgets", plan.operations)).unwrap().document;
+    let by_name = |name: &str| {
+        doc.nodes.values().filter_map(Node::as_element)
+            .find(|e| e.attributes.get("data-name").map(String::as_str) == Some(name))
+            .map(|e| e.id.clone())
+            .unwrap_or_else(|| panic!("missing {name}"))
+    };
+
+    let graph = doc.interaction_graph(None, GraphOptions::default()).unwrap();
+    assert_eq!(graph.summary.frames, 1);
+    assert_eq!(graph.summary.playable_frames, 1);
+    assert_eq!(graph.summary.errors, 0, "{:?}", graph.diagnostics);
+    assert_eq!(graph.summary.warnings, 0, "{:?}", graph.diagnostics);
+
+    let find_ctrl = |name: &str| {
+        let id = by_name(name);
+        graph.controls.iter().find(|c| c.node_id == id).unwrap_or_else(|| panic!("missing control {name}"))
+    };
+
+    // Nearest-ancestor aria-controls scoping distinguishes duplicate ids across copied cards.
+    assert_eq!(find_ctrl("AccA").transitions[0].target_id.as_deref(), Some(by_name("BodyA").as_str()));
+    assert_eq!(find_ctrl("AccB").transitions[0].target_id.as_deref(), Some(by_name("BodyB").as_str()));
+    assert_eq!(find_ctrl("AccA").widget.as_deref(), Some("accordion"));
+
+    assert_eq!(find_ctrl("TabGeneral").widget.as_deref(), Some("tab"));
+    assert_eq!(find_ctrl("TabSecurity").transitions[0].target_id.as_deref(), Some(by_name("PanelSecurity").as_str()));
+    assert_eq!(find_ctrl("PopTrigger").widget.as_deref(), Some("popover"));
+    assert_eq!(find_ctrl("DlgTrigger").widget.as_deref(), Some("dialog"));
+    assert_eq!(find_ctrl("DarkSwitch").widget.as_deref(), Some("switch"));
+    assert_eq!(find_ctrl("AgreeCheck").widget.as_deref(), Some("checkbox"));
+    assert_eq!(find_ctrl("RadioPro").widget.as_deref(), Some("radio"));
+    assert_eq!(find_ctrl("RadioPro").transitions[0].group_id.as_deref(), Some(by_name("PlanGroup").as_str()));
+
+    let tip = find_ctrl("TipTrigger");
+    assert_eq!(tip.widget.as_deref(), Some("tooltip"));
+    assert!(tip.transitions.iter().any(|t| t.trigger == "hover" && t.effective));
+    assert!(tip.transitions.iter().any(|t| t.trigger == "click" && t.effective));
+
+    let combo = find_ctrl("ComboInput");
+    assert_eq!(combo.widget.as_deref(), Some("combobox"));
+    assert!(combo.transitions.iter().any(|t| t.trigger == "input" && t.kind == "search" && t.effective));
+    assert!(combo.engines.contains(&Engine::Implicit));
+    assert!(!graph.diagnostics.iter().any(|d| d.code == DiagnosticCode::UnreachableHiddenSubtree));
+}
+
+#[test]
+fn interaction_graph_catches_errors_including_stale_targets_and_authored_shadowing() {
+    use interaction_graph::{DiagnosticCode, GraphOptions, Severity};
+    use interactions::{Action, Interaction, Transition, Trigger};
+
+    let base = Document::empty("d", "Errors", 0.);
+    let html = r#"<main data-name="FrameA">
+        <button data-name="DanglingBtn" aria-controls="missing-panel">Missing</button>
+        <button data-name="CrossFrameBtn" aria-controls="other-frame-panel">Cross</button>
+        <div data-name="BadState" data-state="expanded">Bad</div>
+        <div data-name="CardWrap">
+            <div data-name="ShadowedSwitch" role="switch" aria-checked="false">Switch</div>
+        </div>
+        <div data-name="HoverSwitch" role="switch" aria-checked="false">Hoverable</div>
+        <button data-name="NavBad">Bad Nav</button>
+        <button data-name="NavNested">Nested Nav</button>
+        <button data-name="MalformedAttr">Bad JSON</button>
+    </main>
+    <main data-name="FrameB">
+        <div id="other-frame-panel" data-name="OtherPanel">Other</div>
+    </main>"#;
+    let plan = base.import_html(html, html::Target::Append { parent: None }).unwrap();
+    let mut doc = base.apply(&Transaction::new("Errors", plan.operations)).unwrap().document;
+
+    let by_name = |doc: &Document, name: &str| {
+        doc.nodes.values().filter_map(Node::as_element)
+            .find(|e| e.attributes.get("data-name").map(String::as_str) == Some(name))
+            .map(|e| e.id.clone())
+            .unwrap()
+    };
+
+    let card_wrap = by_name(&doc, "CardWrap");
+    let shadowed_switch = by_name(&doc, "ShadowedSwitch");
+    let hover_switch = by_name(&doc, "HoverSwitch");
+    let nav_bad = by_name(&doc, "NavBad");
+    let nav_nested = by_name(&doc, "NavNested");
+    let other_panel = by_name(&doc, "OtherPanel");
+    let frame_b = by_name(&doc, "FrameB");
+    let malformed = by_name(&doc, "MalformedAttr");
+
+    // Simulate direct file edit / Git merge leaving stale or invalid targets + shadowing click.
+    let set_raw = |doc: &mut Document, id: &str, list: Vec<Interaction>| {
+        if let Some(Node::Element(e)) = doc.nodes.get_mut(id) {
+            e.attributes.insert(interactions::ATTRIBUTE.into(), serde_json::to_string(&list).unwrap());
+        }
+    };
+    set_raw(&mut doc, &card_wrap, vec![Interaction {
+        id: "card-click".into(),
+        trigger: Trigger::Click,
+        action: Action::Navigate { frame: frame_b.clone(), transition: Transition::Instant },
+    }]);
+    // HoverIn does NOT shadow controls.rs click behavior.
+    set_raw(&mut doc, &hover_switch, vec![Interaction {
+        id: "hover-only".into(),
+        trigger: Trigger::HoverIn,
+        action: Action::ToggleClass { target: hover_switch.clone(), class: "hovered".into() },
+    }]);
+    set_raw(&mut doc, &nav_bad, vec![Interaction {
+        id: "stale-nav".into(),
+        trigger: Trigger::Click,
+        action: Action::Navigate { frame: "deleted_frame_id".into(), transition: Transition::Slide },
+    }]);
+    set_raw(&mut doc, &nav_nested, vec![Interaction {
+        id: "nested-nav".into(),
+        trigger: Trigger::Click,
+        action: Action::Navigate { frame: other_panel.clone(), transition: Transition::Instant },
+    }]);
+    if let Some(Node::Element(e)) = doc.nodes.get_mut(&malformed) {
+        e.attributes.insert(interactions::ATTRIBUTE.into(), "{not valid json".into());
+    }
+
+    let graph = doc.interaction_graph(None, GraphOptions::default()).unwrap();
+    let has_err = |code: DiagnosticCode, node: &str| {
+        graph.diagnostics.iter().any(|d| d.severity == Severity::Error && d.code == code && d.node_id == node)
+    };
+
+    assert!(has_err(DiagnosticCode::DanglingAriaControls, &by_name(&doc, "DanglingBtn")));
+    assert!(has_err(DiagnosticCode::DanglingAriaControls, &by_name(&doc, "CrossFrameBtn")));
+    assert!(has_err(DiagnosticCode::InvalidDataState, &by_name(&doc, "BadState")));
+    assert!(has_err(DiagnosticCode::InvalidNavigateTarget, &nav_bad));
+    assert!(has_err(DiagnosticCode::NonTopLevelNavigateTarget, &nav_nested));
+    assert!(has_err(DiagnosticCode::InvalidInteractionsAttribute, &malformed));
+    assert!(has_err(DiagnosticCode::ShadowedImplicitControl, &shadowed_switch));
+    assert!(!has_err(DiagnosticCode::ShadowedImplicitControl, &hover_switch));
+
+    let sw_ctrl = graph.controls.iter().find(|c| c.node_id == shadowed_switch).unwrap();
+    assert!(sw_ctrl.shadowed);
+    assert_eq!(sw_ctrl.shadowed_by[0].node_id, card_wrap);
+    assert!(sw_ctrl.shadowed_by[0].ancestor);
+    assert!(!sw_ctrl.transitions[0].effective);
+
+    let hover_ctrl = graph.controls.iter().find(|c| c.node_id == hover_switch).unwrap();
+    assert!(!hover_ctrl.shadowed);
+    assert!(hover_ctrl.transitions.iter().any(|t| t.trigger == "click" && t.effective));
+}
+
+#[test]
+fn interaction_graph_warnings_respect_static_opt_out_and_tablist_headings() {
+    use interaction_graph::{DiagnosticCode, GraphOptions, Severity};
+
+    let base = Document::empty("d", "Warnings", 0.);
+    let html = r#"<main data-name="PlayableFrame">
+        <div role="tablist">
+            <h3>Settings</h3>
+            <div role="heading">Account</div>
+            <div class="section-title">Workspace</div>
+            <div data-name="Category Header">Billing</div>
+            <div style="height:1px"></div>
+            <div data-sheet-static>Version 2</div>
+            <button role="tab" aria-selected="true" aria-controls="p1">General</button>
+            <div data-name="StaticTabDiv">Notifications</div>
+            <div data-name="BrokenTabRole" role="tab">Broken Tab</div>
+        </div>
+        <div id="p1">General panel</div>
+        <div data-name="OrphanHidden" hidden>
+            <div data-name="NestedHidden" hidden>Nested</div>
+        </div>
+        <div data-name="StaticHidden" data-sheet-static hidden>Static hidden</div>
+        <button data-name="PopBtn" aria-expanded="false" aria-controls="bad-pop">Open Pop</button>
+        <div id="bad-pop" data-name="BadPop" data-side="bottom" hidden>Missing absolute</div>
+        <button data-name="UnboundBtn">Advanced settings</button>
+        <button data-name="OptOutBtn" data-sheet-static>Decorative</button>
+        <button data-name="DisabledBtn" disabled>Disabled</button>
+        <a href="https://example.com"><button data-name="LinkedBtn">External</button></a>
+    </main>
+    <main data-name="StaticMockupFrame">
+        <button data-name="MockupBtn">Get Started</button>
+    </main>"#;
+    let plan = base.import_html(html, html::Target::Append { parent: None }).unwrap();
+    let doc = base.apply(&Transaction::new("Warnings", plan.operations)).unwrap().document;
+    let by_name = |name: &str| {
+        doc.nodes.values().filter_map(Node::as_element)
+            .find(|e| e.attributes.get("data-name").map(String::as_str) == Some(name))
+            .map(|e| e.id.clone())
+            .unwrap()
+    };
+
+    let graph = doc.interaction_graph(None, GraphOptions::default()).unwrap();
+    assert_eq!(graph.summary.frames, 2);
+    assert_eq!(graph.summary.playable_frames, 1);
+
+    let warn_nodes = |code: DiagnosticCode| -> Vec<String> {
+        graph.diagnostics.iter()
+            .filter(|d| d.severity == Severity::Warning && d.code == code)
+            .map(|d| d.node_id.clone())
+            .collect()
+    };
+
+    // Only outermost unreachable hidden root is reported; data-sheet-static is opted out.
+    assert_eq!(warn_nodes(DiagnosticCode::UnreachableHiddenSubtree), vec![by_name("OrphanHidden")]);
+    // Popover missing inline position: absolute.
+    assert_eq!(warn_nodes(DiagnosticCode::PopoverMissingAbsolutePosition), vec![by_name("BadPop")]);
+    // Only the unbound button in the playable frame is reported — never static frame, opt-out, disabled, or linked buttons.
+    assert_eq!(warn_nodes(DiagnosticCode::UnboundButton), vec![by_name("UnboundBtn")]);
+    // Static tablist items catch accidental static <div> and incomplete role="tab", never headings/titles/spacers/opt-outs.
+    let static_tabs = warn_nodes(DiagnosticCode::StaticTablistItem);
+    assert_eq!(static_tabs.len(), 2, "{:?}", graph.diagnostics);
+    assert!(static_tabs.contains(&by_name("StaticTabDiv")));
+    assert!(static_tabs.contains(&by_name("BrokenTabRole")));
+
+    // Filter flags narrow output cleanly.
+    let no_unbound = doc.interaction_graph(None, GraphOptions { include_unbound: false, ..Default::default() }).unwrap();
+    assert!(no_unbound.unbound_controls.is_none());
+    assert!(!no_unbound.diagnostics.iter().any(|d| matches!(d.code, DiagnosticCode::UnboundButton | DiagnosticCode::StaticTablistItem)));
+
+    let no_hidden = doc.interaction_graph(None, GraphOptions { include_hidden: false, ..Default::default() }).unwrap();
+    assert!(!no_hidden.diagnostics.iter().any(|d| d.code == DiagnosticCode::UnreachableHiddenSubtree));
+
+    let explicit_only = doc.interaction_graph(None, GraphOptions { include_implicit: false, ..Default::default() }).unwrap();
+    assert_eq!(explicit_only.summary.implicit_controls, 0);
+    assert!(!explicit_only.diagnostics.iter().any(|d| d.code == DiagnosticCode::PopoverMissingAbsolutePosition));
+}
+
+#[test]
+fn interaction_graph_nested_root_preserves_enclosing_frame_resolution() {
+    use interaction_graph::GraphOptions;
+
+    let base = Document::empty("d", "NestedScope", 0.);
+    let html = r#"<main data-name="Frame">
+        <div data-name="Toolbar">
+            <button data-name="Trigger" aria-expanded="false" aria-controls="sibling-panel">Open</button>
+        </div>
+        <div id="sibling-panel" data-name="SiblingPanel" hidden>Panel outside toolbar</div>
+    </main>"#;
+    let plan = base.import_html(html, html::Target::Append { parent: None }).unwrap();
+    let doc = base.apply(&Transaction::new("NestedScope", plan.operations)).unwrap().document;
+    let by_name = |name: &str| {
+        doc.nodes.values().filter_map(Node::as_element)
+            .find(|e| e.attributes.get("data-name").map(String::as_str) == Some(name))
+            .map(|e| e.id.clone())
+            .unwrap()
+    };
+
+    let toolbar = by_name("Toolbar");
+    let graph = doc.interaction_graph(Some(&toolbar), GraphOptions::default()).unwrap();
+    assert_eq!(graph.summary.errors, 0, "{:?}", graph.diagnostics);
+    assert_eq!(graph.controls.len(), 1);
+    assert_eq!(graph.controls[0].transitions[0].target_id.as_deref(), Some(by_name("SiblingPanel").as_str()));
+}

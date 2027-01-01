@@ -89,14 +89,24 @@ fn attr<'a>(e: &'a ElementNode, name: &str) -> &'a str {
     e.attributes.get(name).map_or("", String::as_str)
 }
 
+pub const STATE_PAIRS: [(&str, &str); 4] = [
+    ("open", "closed"),
+    ("checked", "unchecked"),
+    ("on", "off"),
+    ("active", "inactive"),
+];
+
+pub fn state_pair(state: &str) -> Option<(&'static str, &'static str)> {
+    STATE_PAIRS.into_iter().find(|(on, off)| *on == state || *off == state)
+}
+
 fn other(state: &str) -> Option<(&'static str, &'static str)> {
-    [("open", "closed"), ("checked", "unchecked"), ("on", "off"), ("active", "inactive")]
-        .into_iter().find(|(on, off)| *on == state || *off == state)
+    state_pair(state)
 }
 
 /// Custom controls can describe their state entirely with ARIA. Native
 /// inputs already have a checked property and their own activation path.
-fn aria_state(e: &ElementNode) -> Option<&'static str> {
+pub fn aria_state(e: &ElementNode) -> Option<&'static str> {
     if e.tag == "input" { return None; }
     let name = match attr(e, "role") {
         "switch" | "checkbox" | "radio" | "menuitemcheckbox" | "menuitemradio" => "aria-checked",
@@ -106,13 +116,28 @@ fn aria_state(e: &ElementNode) -> Option<&'static str> {
     matches!(attr(e, name), "true" | "false" | "mixed").then_some(name)
 }
 
-fn stateful(e: &ElementNode) -> bool {
+pub fn is_stateful(e: &ElementNode) -> bool {
     other(attr(e, "data-state")).is_some() || aria_state(e).is_some()
 }
 
-fn on(e: &ElementNode) -> bool {
+fn stateful(e: &ElementNode) -> bool {
+    is_stateful(e)
+}
+
+pub fn is_on(e: &ElementNode) -> bool {
     if let Some((yes, _)) = other(attr(e, "data-state")) { return yes == attr(e, "data-state"); }
     aria_state(e).is_some_and(|name| attr(e, name) == "true")
+}
+
+fn on(e: &ElementNode) -> bool {
+    is_on(e)
+}
+
+/// Whether `e` is disabled in the Play runtime.
+pub fn is_disabled_element(e: &ElementNode) -> bool {
+    ["disabled", "inert"].iter().any(|name| e.attributes.contains_key(*name))
+        || attr(e, "data-disabled") == "true"
+        || attr(e, "aria-disabled") == "true"
 }
 
 /// Whether `e` is an ARIA-only state control (not backed by a recognized kit `data-state` pair or non-empty `aria-controls`).
@@ -128,13 +153,21 @@ pub fn is_control(e: &ElementNode) -> bool {
 }
 
 /// Whether `e` floats over the design and closes when the pointer goes elsewhere.
-fn floats(e: &ElementNode) -> bool {
+pub fn is_floating(e: &ElementNode) -> bool {
     e.attributes.contains_key("data-side") && e.styles.get("position").is_some_and(|p| p.starts_with("absolute"))
 }
 
+fn floats(e: &ElementNode) -> bool {
+    is_floating(e)
+}
+
 /// Whether what a control opens is closed, or on its way out.
-fn shut(e: &ElementNode) -> bool {
+pub fn is_shut(e: &ElementNode) -> bool {
     e.attributes.contains_key("hidden") || attr(e, "data-state") == "closed"
+}
+
+fn shut(e: &ElementNode) -> bool {
+    is_shut(e)
 }
 
 pub struct Controls<'a> {
@@ -147,6 +180,28 @@ pub struct Controls<'a> {
 impl<'a> Controls<'a> {
     pub fn new(doc: &'a Document, frame: &'a str) -> Self {
         Self { doc, index: doc.index(), frame, out: Vec::new() }
+    }
+
+    pub fn resolve_chain(&self, from: Option<&str>) -> Vec<&'a ElementNode> {
+        self.chain(from)
+    }
+
+    pub fn resolve_target(&self, trigger: &ElementNode) -> Option<&'a ElementNode> {
+        self.target(trigger)
+    }
+
+    pub fn resolve_triggers(&self, target: &ElementNode) -> Vec<&'a ElementNode> {
+        self.triggers(target)
+    }
+
+    pub fn resolve_combobox_listbox(&self, input: &ElementNode) -> Option<&'a ElementNode> {
+        if attr(input, "role") != "combobox" { return None; }
+        self.chain(Some(&input.id)).into_iter().skip(1)
+            .find_map(|around| self.inside(&around.id).into_iter().find(|e| attr(e, "role") == "listbox"))
+    }
+
+    pub fn is_disabled(&self, id: &str) -> bool {
+        self.chain(Some(id)).into_iter().any(is_disabled_element)
     }
 
     fn chain(&self, from: Option<&str>) -> Vec<&'a ElementNode> {
@@ -266,8 +321,7 @@ impl<'a> Controls<'a> {
     /// The changes a press on `hit` makes, or one on nothing.
     pub fn press(mut self, hit: Option<&str>) -> Vec<Change> {
         let chain = self.chain(hit);
-        if chain.iter().any(|e| ["disabled", "inert"].iter().any(|name| e.attributes.contains_key(*name))
-            || attr(e, "data-disabled") == "true" || attr(e, "aria-disabled") == "true") {
+        if chain.iter().any(|e| is_disabled_element(e)) {
             return Vec::new();
         }
         for (i, &e) in chain.iter().enumerate() {
@@ -366,9 +420,8 @@ impl<'a> Controls<'a> {
 
     /// Leaves the options that hold `text` in the list `input` searches.
     pub fn search(mut self, input: &str, text: &str) -> Vec<Change> {
-        if !self.doc.element(input).is_some_and(|e| attr(e, "role") == "combobox") { return self.out; }
-        let Some(list) = self.chain(Some(input)).into_iter().skip(1)
-            .find_map(|around| self.inside(&around.id).into_iter().find(|e| attr(e, "role") == "listbox")) else { return self.out };
+        let Some(input) = self.doc.element(input) else { return self.out };
+        let Some(list) = self.resolve_combobox_listbox(input) else { return self.out };
         let text = text.trim().to_lowercase();
         let inside = self.inside(&list.id);
         let mut shown = Vec::new();
