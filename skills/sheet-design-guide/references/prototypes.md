@@ -105,6 +105,21 @@ source element, while the changes they make in Play are temporary.
   editor. It returns `{ playing, state }`; when playing, the state identifies
   the design, current frame, hovered node, and focused node. It cannot
   start Play, drive input, or inspect a browser tab.
+- Use `getInteractionGraph { designId, rootId?, includeImplicit?, includeHidden?, includeUnbound? }`
+  (via `inspect`) to audit the effective prototype graph across both explicit
+  `data-sheet-interactions` records and built-in ARIA/`data-state` controls
+  (`tabs`, `accordions`, `popovers`, `dialogs`, `switches`, `radios`,
+  `checkboxes`, `comboboxes`, `tooltips`). It reuses Sheet's nearest-ancestor
+  `aria-controls` scoping and `!authored(event.target)` precedence, reporting
+  errors (dangling `aria-controls`, invalid or non-top-level `navigate`
+  targets, invalid `data-state` values outside `open/closed`,
+  `checked/unchecked`, `on/off`, `active/inactive`, and explicit `click`
+  bindings shadowing built-in controls) and warnings (unreachable `hidden`
+  subtrees, `data-side` popovers missing inline `position: absolute`, static
+  items inside `role="tablist"`, and unbound `<button>` controls in playable
+  frames). Add `data-sheet-static` to opt an intentionally decorative button or
+  subtree out of unbound-control warnings. Error-level checks also appear
+  inline in `writeHtml` and `setInteractions` `warnings`.
 - `getWebScreenshot` captures the authored default state. It does not prove a
   click, navigation, delayed trigger, focus order, browser renderer, or CSS
   animation. If you only used MCP, report which paths you inspected structurally.

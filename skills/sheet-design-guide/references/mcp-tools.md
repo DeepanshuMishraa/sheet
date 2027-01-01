@@ -34,7 +34,7 @@
 
 ## Tool mapping
 
-The live `tools/list` exposes 19 callable tools covering 67 operations. Names in the `op` column are
+The live `tools/list` exposes 19 callable tools covering 68 operations. Names in the `op` column are
 operation selectors, not callable tool names. This guide uses operation notation:
 `listPages {designId}` means call `context` with
 `{"op":"listPages","designId":"…"}`. For grouped tools, pass the original
@@ -44,7 +44,7 @@ Standalone tools take their original fields without `op`.
 | Grouped tool | `op` values |
 |---|---|
 | `context` | `listDesigns`, `getSelection`, `listPages`, `listAgents`, `listShares` |
-| `inspect` | `getTreeSummary`, `getWebDocument`, `getWebHTML`, `getWebCSS`, `getComputedStyles`, `listVariables`, `getPlayState`, `getPlayUrl` |
+| `inspect` | `getTreeSummary`, `getWebDocument`, `getWebHTML`, `getWebCSS`, `getComputedStyles`, `listVariables`, `getPlayState`, `getPlayUrl`, `getInteractionGraph` |
 | `catalog` | `listFramePresets`, `searchIcons`, `listShaders`, `listAssets`, `checkFonts`, `listComponents`, `getComponent`, `previewComponentSync`, `listIconLibraries`, `previewIcons`, `listUiKits` |
 | `review` | `listComments`, `waitForComments`, `getCommentContext` |
 | `design` | `createDesign`, `renameDesign`, `createPage`, `createFrame`, `createHandOffLink`, `finishWork`, `shareDesign` |
@@ -88,6 +88,7 @@ For fields described as generic objects, read
 | `listAgents` | `designId` | — |
 | `getPlayState` | `designId` | — |
 | `getPlayUrl` | `designId`, `rootId` | `device`, `compare` |
+| `getInteractionGraph` | `designId` | `rootId`, `includeImplicit`, `includeHidden`, `includeUnbound` |
 | `createHandOffLink` | `designId` | — |
 
 `getPlayUrl` (top-level frame, 8 hours) and `createHandOffLink` (7 days, cannot be
