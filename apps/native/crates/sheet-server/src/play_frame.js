@@ -123,7 +123,9 @@ window.addEventListener("message", event => {
         const candidates = [frame, ...Array.from(frame.querySelectorAll("[data-sheet-interactions]"))];
         target = candidates.find(node => !node.closest(blocked) && hasCrown(node)) || frame;
       }
-      const wheel = new WheelEvent("wheel", { deltaY: dy, bubbles: true, cancelable: true });
+      const mode = Number(event.data.deltaMode);
+      const deltaMode = mode === 1 || mode === 2 ? mode : 0;
+      const wheel = new WheelEvent("wheel", { deltaY: dy, deltaMode, bubbles: true, cancelable: true });
       target.dispatchEvent(wheel);
       if (!wheel.defaultPrevented && frame instanceof HTMLElement) {
         frame.scrollBy(0, dy);

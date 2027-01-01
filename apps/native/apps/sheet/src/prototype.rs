@@ -1474,11 +1474,12 @@ impl Editor {
                 && point[0] <= fx + fw + band;
             if near_right || near_bottom {
                 if let Some(play) = self.prototype.as_mut() {
-                    let start_size = play
+                    let saved = play
                         .play_sizes
                         .get(&frame_id)
                         .copied()
                         .unwrap_or((constraints.default.width, constraints.default.height));
+                    let start_size = constraints.clamp(saved.0, saved.1);
                     play.window_resize = Some(WindowResize {
                         right: near_right,
                         bottom: near_bottom,
@@ -1811,7 +1812,7 @@ impl Editor {
                 .as_deref()
                 .filter(|id| play.can_activate(&self.doc, id))
                 .or_else(|| play.can_activate(&self.doc, &play.current).then_some(play.current.as_str()));
-            let actions = play.key_actions(&self.doc, target, event, "Tab", true);
+            let (actions, explicit_modifiers) = play.key_matches(&self.doc, target, event, "Tab", true);
             self.play_actions(&mut play, actions, tx.clock(), Some(tx));
             play.refresh(self, tx.clock());
             let ids = tree_ids(&self.doc, &play.current)
@@ -1829,7 +1830,7 @@ impl Editor {
             } else {
                 Some(current.map_or(0, |i| (i + 1) % ids.len()))
             };
-            if frame == play.current {
+            if frame == play.current && !explicit_modifiers {
                 self.play_focus(&mut play, next.and_then(|i| ids.get(i)).cloned(), true, tx);
             }
         } else {

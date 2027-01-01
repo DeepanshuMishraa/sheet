@@ -148,8 +148,13 @@ function updateResizeUi(next) {
   resetSize.hidden = !enabled;
   if (enabled) {
     const saved = frame ? liveSizes.get(frame) : null;
-    const [w, h] = saved ?? resizeConstraints.default;
-    applyLiveResize(w, h, false);
+    if (saved) {
+      const clamped = clampResize(saved[0], saved[1]);
+      liveSizes.set(frame, clamped);
+      applyLiveResize(clamped[0], clamped[1], false);
+    } else {
+      applyLiveResize(resizeConstraints.default[0], resizeConstraints.default[1], false);
+    }
   }
 }
 for (const handle of resizeHandles) {
@@ -216,7 +221,7 @@ alwaysOnBtn.addEventListener("click", () => {
 });
 watchCrown.addEventListener("wheel", event => {
   event.preventDefault();
-  send({ type: "sheet-play-crown", deltaY: event.deltaY });
+  send({ type: "sheet-play-crown", deltaY: event.deltaY, deltaMode: event.deltaMode });
 }, { passive: false });
 function renderKeyHud() {
   const now = Date.now();

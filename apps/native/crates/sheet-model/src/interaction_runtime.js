@@ -104,6 +104,17 @@ function mountSheetPrototype(
       && expected.toLowerCase() === event.key.toLowerCase();
   }
 
+  function modifiedKeyMatch(node = items[0], key = "", event = new KeyboardEvent("")) {
+    for (let at = node; at; at = at.parentElement) {
+      for (const entry of actions.get(at) || []) {
+        if (entry.trigger.kind !== "keyDown") continue;
+        if (!(Array.isArray(entry.trigger.modifiers) && entry.trigger.modifiers.length)) continue;
+        if ((entry.trigger.key || "") === key && matchesKey(entry.trigger, event)) return true;
+      }
+    }
+    return false;
+  }
+
   function edgeMatches(edge = "", startX = 0, startY = 0, rect = new DOMRect()) {
     if (startX < rect.left || startX > rect.right || startY < rect.top || startY > rect.bottom) return false;
     if (!edge) return true;
@@ -125,7 +136,8 @@ function mountSheetPrototype(
       event.preventDefault();
       return;
     }
-    if (kind === "contextMenu" && !canActivate(source)) return;
+    if (kind === "contextMenu"
+        && (!canActivate(source) || (event.target instanceof Element && !canActivate(event.target)))) return;
     for (const interaction of actions.get(source) || []) {
       const trigger = interaction.trigger;
       if (trigger.kind !== kind) continue;
@@ -394,8 +406,9 @@ function mountSheetPrototype(
       if (!node.hasAttribute("role")) node.setAttribute("role", "button");
       node.addEventListener("keydown", event => {
         if (event.target === node && event instanceof KeyboardEvent && !event.repeat
-            && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey
-            && (event.key === "Enter" || event.key === " ")) {
+            && !event.metaKey && !event.ctrlKey && !event.altKey
+            && (event.key === "Enter" || event.key === " ")
+            && !modifiedKeyMatch(node, event.key, event)) {
           handledKeys.add(event);
           event.preventDefault();
           fire(node, "click", event);
@@ -511,15 +524,19 @@ function mountSheetPrototype(
         if (!(event instanceof WheelEvent) || event.deltaY === 0) return;
         if (!canActivate(node) || (current && node !== current && !current.contains(node))) return;
         event.preventDefault();
+        const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1;
+        const delta = event.deltaY * unit;
         const now = Date.now();
-        if (now - crownAt > 180 || (crownAcc !== 0 && Math.sign(crownAcc) !== Math.sign(event.deltaY))) crownAcc = 0;
+        if (now - crownAt > 180 || (crownAcc !== 0 && Math.sign(crownAcc) !== Math.sign(delta))) crownAcc = 0;
         crownAt = now;
-        crownAcc += event.deltaY;
+        crownAcc += delta;
+        const frame = current;
         while (Math.abs(crownAcc) >= 24) {
           const direction = crownAcc > 0 ? "down" : "up";
           crownAcc -= Math.sign(crownAcc) * 24;
           for (const entry of entries) {
             if (entry.trigger.direction === direction) run(entry.action, node, event);
+            if (current !== frame) return;
           }
         }
       }, { passive: false, signal: abort.signal });
