@@ -89,7 +89,7 @@ window.addEventListener("message", event => {
     const expected = typeof event.data.frame === "string" ? event.data.frame : "";
     if (frame instanceof HTMLElement
         && frame.hasAttribute("data-sheet-play-resize")
-        && (!expected || frame.getAttribute(idAttribute) === expected)
+        && (!expected || frame.getAttribute(nodeAttribute) === expected)
         && w >= 1 && w <= 8192 && h >= 1 && h <= 8192) {
       frame.style.setProperty("width", w + "px", "important");
       frame.style.setProperty("height", h + "px", "important");

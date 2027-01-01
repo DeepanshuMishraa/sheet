@@ -346,11 +346,7 @@ impl Editor {
     }
 
     pub(super) fn is_resizable_window(&self, id: &str) -> bool {
-        self.doc.nodes.get(id).is_some_and(|node| {
-            sheet_model::frames::ResizeConstraints::of(node).is_some()
-                && sheet_model::frames::DeviceFrame::of(node).is_none()
-                && sheet_model::frames::TerminalGrid::of(node).is_none()
-        })
+        self.doc.nodes.get(id).and_then(sheet_model::frames::ResizeConstraints::for_window).is_some()
     }
 
     pub(super) fn screen_device(&self, id: &str) -> Option<Device> {

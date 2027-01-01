@@ -476,7 +476,8 @@ function mountSheetPrototype(
         window.addEventListener("pointerup", up => {
           if (up.pointerId !== pointerId) return;
           stop();
-          if (consumedPointers.has(pointerId)) return;
+          if (consumedPointers.has(pointerId) || !canActivate(node)) return;
+          if (current && node !== current && !current.contains(node)) return;
           const dx = up.clientX - startX, dy = up.clientY - startY;
           if (Math.hypot(dx, dy) < 36) return;
           const direction = Math.abs(dx) >= Math.abs(dy) ? (dx > 0 ? "right" : "left") : (dy > 0 ? "down" : "up");
@@ -505,6 +506,7 @@ function mountSheetPrototype(
       let crownAcc = 0, crownAt = 0;
       node.addEventListener("wheel", event => {
         if (!(event instanceof WheelEvent) || event.deltaY === 0) return;
+        if (!canActivate(node) || (current && node !== current && !current.contains(node))) return;
         event.preventDefault();
         const now = Date.now();
         if (now - crownAt > 180 || (crownAcc !== 0 && Math.sign(crownAcc) !== Math.sign(event.deltaY))) crownAcc = 0;

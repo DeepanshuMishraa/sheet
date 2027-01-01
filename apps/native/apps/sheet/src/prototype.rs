@@ -391,12 +391,9 @@ impl Prototype {
     }
 
     pub(crate) fn resize_constraints(&self, doc: &Document) -> Option<ResizeConstraints> {
-        if self.inline { return None; }
-        let node = doc.nodes.get(&self.current)?;
-        if DeviceFrame::of(node).is_some() || TerminalGrid::of(node).is_some() {
-            return None;
-        }
-        ResizeConstraints::of(node)
+        (!self.inline)
+            .then(|| doc.nodes.get(&self.current).and_then(ResizeConstraints::for_window))
+            .flatten()
     }
 
     pub(crate) fn terminal_grid(&self, doc: &Document) -> Option<TerminalGrid> {
@@ -455,20 +452,7 @@ impl Prototype {
         } else if let Some((width, height)) = self.resizable_viewport(doc).filter(|_| current)
             && let Some(Node::Element(root)) = live.nodes.get_mut(&self.current)
         {
-            root.styles
-                .entry("container-type".into())
-                .or_insert_with(|| "inline-size".into());
-            for (key, value) in [
-                ("width", format!("{width}px")),
-                ("height", format!("{height}px")),
-                ("min-width", "0".into()),
-                ("min-height", "0".into()),
-                ("max-width", "none".into()),
-                ("max-height", "none".into()),
-                ("box-sizing", "border-box".into()),
-            ] {
-                root.styles.insert(key.into(), format!("{value} !important"));
-            }
+            ResizeConstraints::apply_viewport(root, (width, height));
         }
         // Keep the authored size and casing inline and on tablets. When the
         // page runs whole, screens scrolled earlier are in it too.
@@ -762,6 +746,37 @@ impl Prototype {
             .collect()
     }
 
+    fn key_matches(
+        &self,
+        doc: &Document,
+        id: Option<&str>,
+        event: &KeyEvent,
+        key: &str,
+        bubble: bool,
+    ) -> (Vec<Action>, bool) {
+        let mods = key_modifiers(event);
+        let ids = if bubble {
+            parent_chain(doc, id, &self.current)
+        } else {
+            id.into_iter().map(str::to_owned).collect()
+        };
+        let mut actions = Vec::new();
+        let mut explicit_modifiers = false;
+        for id in &ids {
+            for item in doc.interactions(id) {
+                if item.trigger.matches_key(key, mods) {
+                    if let Trigger::KeyDown { modifiers, .. } = &item.trigger
+                        && !modifiers.is_empty()
+                    {
+                        explicit_modifiers = true;
+                    }
+                    actions.push(item.action);
+                }
+            }
+        }
+        (actions, explicit_modifiers)
+    }
+
     fn key_actions(
         &self,
         doc: &Document,
@@ -770,17 +785,7 @@ impl Prototype {
         key: &str,
         bubble: bool,
     ) -> Vec<Action> {
-        let mods = key_modifiers(event);
-        let ids = if bubble {
-            parent_chain(doc, id, &self.current)
-        } else {
-            id.into_iter().map(str::to_owned).collect()
-        };
-        ids.iter()
-            .flat_map(|id| doc.interactions(id))
-            .filter(|item| item.trigger.matches_key(key, mods))
-            .map(|item| item.action)
-            .collect()
+        self.key_matches(doc, id, event, key, bubble).0
     }
 
     fn matching_swipes(
@@ -1826,16 +1831,16 @@ impl Editor {
             let target = focused
                 .as_deref()
                 .or_else(|| play.can_activate(&self.doc, &play.current).then_some(play.current.as_str()));
-            let mut actions = named
+            let (mut actions, matched_modified) = named
                 .as_deref()
-                .map(|key| play.key_actions(&self.doc, target, event, key, true))
+                .map(|key| play.key_matches(&self.doc, target, event, key, true))
                 .unwrap_or_default();
             let mods = key_modifiers(event);
             let chord = mods.meta || mods.ctrl || mods.alt;
             if event.key == Key::ContextMenu && actions.is_empty() && focused.is_some() {
                 actions.extend(play.actions(&self.doc, focused.as_deref(), &Trigger::ContextMenu, true));
             }
-            if let Some(id) = focused.filter(|_| actions.is_empty() || !chord) {
+            if let Some(id) = focused.filter(|_| !matched_modified) {
                 if !chord && play.range_key(&id, &event.key) {
                     crate::widgets::tick(tx);
                 } else if let Some(value) = play.field(&self.doc, &id) {

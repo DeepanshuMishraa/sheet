@@ -280,7 +280,7 @@ fn effective_viewport(
     override_size: Option<(f32, f32)>,
 ) -> (f32, f32) {
     if matches!(device, PreviewDevice::Frame | PreviewDevice::Desktop)
-        && let Some(c) = doc.nodes.get(root).and_then(sheet_model::frames::ResizeConstraints::of)
+        && let Some(c) = doc.nodes.get(root).and_then(sheet_model::frames::ResizeConstraints::for_window)
     {
         return match override_size {
             Some((w, h)) => c.clamp(w, h),
@@ -317,7 +317,7 @@ fn configure_frames(doc: &mut Document, device: PreviewDevice, still_root: &str)
         .roots
         .iter()
         .map(|id| {
-            let resize = doc.nodes.get(id).and_then(sheet_model::frames::ResizeConstraints::of);
+            let resize = doc.nodes.get(id).and_then(sheet_model::frames::ResizeConstraints::for_window);
             let watch = watch_for_frame(doc, id, device);
             let terminal = doc.nodes.get(id).and_then(sheet_model::frames::TerminalGrid::of)
                 .or_else(|| (device == PreviewDevice::Terminal).then_some(sheet_model::frames::TerminalGrid::new(80, 24)));
@@ -330,19 +330,10 @@ fn configure_frames(doc: &mut Document, device: PreviewDevice, still_root: &str)
             device.apply_viewport(root, (w, h));
             if let Some(constraints) = resize.filter(|_| matches!(device, PreviewDevice::Frame | PreviewDevice::Desktop)) {
                 root.attributes.insert(RESIZE_ATTR.into(), constraints.wire_value());
-                root.styles.entry("container-type".into()).or_insert_with(|| "inline-size".into());
                 if device == PreviewDevice::Frame {
-                    for (key, value) in [
-                        ("width", format!("{w}px")),
-                        ("height", format!("{h}px")),
-                        ("min-width", "0".into()),
-                        ("min-height", "0".into()),
-                        ("max-width", "none".into()),
-                        ("max-height", "none".into()),
-                        ("box-sizing", "border-box".into()),
-                    ] {
-                        root.styles.insert(key.into(), format!("{value} !important"));
-                    }
+                    sheet_model::frames::ResizeConstraints::apply_viewport(root, (w, h));
+                } else {
+                    root.styles.entry("container-type".into()).or_insert_with(|| "inline-size".into());
                 }
             }
             if let Some(watch) = watch.filter(|_| device == PreviewDevice::Watch || device == PreviewDevice::Frame) {
@@ -412,7 +403,7 @@ fn capture_preview(
     if !element.attributes.contains_key(FRAME_ATTR) {
         return crate::respond(request, 404, "null".into(), Vec::new());
     }
-    let has_resize = doc.nodes.get(root).and_then(sheet_model::frames::ResizeConstraints::of).is_some();
+    let has_resize = doc.nodes.get(root).and_then(sheet_model::frames::ResizeConstraints::for_window).is_some();
     let size = effective_viewport(&doc, root, device, override_size);
     let mut nodes = doc
         .descendants(&doc.index(), root)
@@ -424,18 +415,7 @@ fn capture_preview(
     if let Some(Node::Element(element)) = doc.nodes.get_mut(root) {
         device.apply_viewport(element, size);
         if has_resize && matches!(device, PreviewDevice::Frame | PreviewDevice::Desktop) {
-            element.styles.entry("container-type".into()).or_insert_with(|| "inline-size".into());
-            for (key, value) in [
-                ("width", format!("{}px", size.0)),
-                ("height", format!("{}px", size.1)),
-                ("min-width", "0".into()),
-                ("min-height", "0".into()),
-                ("max-width", "none".into()),
-                ("max-height", "none".into()),
-                ("box-sizing", "border-box".into()),
-            ] {
-                element.styles.insert(key.into(), format!("{value} !important"));
-            }
+            sheet_model::frames::ResizeConstraints::apply_viewport(element, size);
         }
         element.attributes.remove("hidden");
     }

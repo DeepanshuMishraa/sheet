@@ -2853,11 +2853,14 @@ fn play_browser_serves_a_read_only_scoped_frame_with_live_revision() {
     let encoded_interactions = persisted["nodes"][&frames[0]]["attributes"]["data-sheet-interactions"]
         .as_str()
         .expect("persisted interactions");
-    assert!(encoded_interactions.contains("\"modifiers\":[\"meta\"]"));
-    assert!(encoded_interactions.contains("\"kind\":\"contextMenu\""));
-    assert!(encoded_interactions.contains("\"kind\":\"longPress\",\"ms\":400"));
-    assert!(encoded_interactions.contains("\"kind\":\"swipe\",\"direction\":\"right\",\"edge\":\"left\""));
-    assert!(encoded_interactions.contains("\"kind\":\"crown\",\"direction\":\"up\""));
+    let decoded = sheet_model::interactions::decode(encoded_interactions).expect("decode persisted interactions");
+    use sheet_model::interactions::{CrownDirection, KeyModifier, SwipeDirection, SwipeEdge, Trigger};
+    assert_eq!(decoded.len(), 5);
+    assert_eq!(decoded[0].trigger, Trigger::KeyDown { key: ",".into(), modifiers: vec![KeyModifier::Meta] });
+    assert_eq!(decoded[1].trigger, Trigger::ContextMenu);
+    assert_eq!(decoded[2].trigger, Trigger::LongPress { ms: Some(400) });
+    assert_eq!(decoded[3].trigger, Trigger::Swipe { direction: SwipeDirection::Right, edge: Some(SwipeEdge::Left) });
+    assert_eq!(decoded[4].trigger, Trigger::Crown { direction: CrownDirection::Up });
 
     // Desktop frame with resizeConstraints (and omitted width/height) defaults to resizeConstraints.default
     // and exposes data-sheet-play-resize + resized /native captures in Browser Play.

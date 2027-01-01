@@ -92,6 +92,35 @@ impl ResizeConstraints {
             .and_then(|raw| Self::decode(raw))
     }
 
+    /// Resize constraints that apply to live desktop window resizing (excluding cased devices and terminals).
+    pub fn for_window(node: &Node) -> Option<Self> {
+        if DeviceFrame::of(node).is_some() || TerminalGrid::of(node).is_some() {
+            return None;
+        }
+        Self::of(node)
+    }
+
+    /// Apply a live desktop window viewport size and container query context to a frame root.
+    pub fn apply_viewport(element: &mut crate::ElementNode, (width, height): (f32, f32)) {
+        element
+            .styles
+            .entry("container-type".into())
+            .or_insert_with(|| "inline-size".into());
+        for (key, value) in [
+            ("width", format!("{width}px")),
+            ("height", format!("{height}px")),
+            ("min-width", "0".into()),
+            ("min-height", "0".into()),
+            ("max-width", "none".into()),
+            ("max-height", "none".into()),
+            ("box-sizing", "border-box".into()),
+        ] {
+            element
+                .styles
+                .insert(key.into(), format!("{value} !important"));
+        }
+    }
+
     pub fn wire_value(&self) -> String {
         match self.max {
             Some(max) => format!(
