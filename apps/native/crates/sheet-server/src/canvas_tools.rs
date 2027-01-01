@@ -263,6 +263,7 @@ impl Call<'_> {
                     "aria-pressed", "aria-checked", "aria-selected", "aria-expanded"]
                     .iter()
                     .any(|key| el.attributes.contains_key(*key))
+                    || sheet_model::controls::Input::of(&el.tag, &el.attributes).is_some()
             };
             for op in &plan.operations {
                 match op {
@@ -378,7 +379,7 @@ impl Call<'_> {
             {
                 let mut check_roots: Vec<String> = if check_old_frame
                     && let Some(ref fid) = replaced_frame
-                    && applied.document.nodes.contains_key(fid)
+                    && applied.document.is_top_level_frame(fid)
                 {
                     vec![fid.clone()]
                 } else if let Some(ref fid) = created_frame_id {
@@ -393,11 +394,8 @@ impl Call<'_> {
                         let points_to_old = applied.document.interactions(&el.id).iter().any(|item| {
                             matches!(&item.action, sheet_model::interactions::Action::Navigate { frame, .. } if frame == old_top)
                         });
-                        if points_to_old {
-                            let root = applied.document.frame_of(&el.id).unwrap_or_else(|| el.id.clone());
-                            if !check_roots.contains(&root) {
-                                check_roots.push(root);
-                            }
+                        if points_to_old && !check_roots.contains(&el.id) {
+                            check_roots.push(el.id.clone());
                         }
                     }
                 }

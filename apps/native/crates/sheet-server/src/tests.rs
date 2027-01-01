@@ -4819,7 +4819,8 @@ fn mcp_interaction_graph_and_inline_write_warnings() {
         w.as_str().is_some_and(|s| s.contains("danglingAriaControls") && s.contains("panel-a"))
     }), "{replaced}");
 
-    // 8. Multi-root whole-frame replace catches errors in replacement roots AND stale inbound navigate from frame_a.
+    // 8. Multi-root whole-frame replace catches errors in replacement roots AND stale inbound navigate
+    // without leaking unrelated pre-existing errors from frame_a.
     let (multi_replace, is_err) = call(addr, &sid, "writeHtml", json!({
         "designId": design,
         "replaceId": frame_b,
@@ -4832,8 +4833,9 @@ fn mcp_interaction_graph_and_inline_write_warnings() {
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert!(split_warnings.iter().any(|w| w.contains("danglingAriaControls")), "{split_warnings:?}");
+    assert!(split_warnings.iter().any(|w| w.contains("danglingAriaControls") && w.contains("gone-in-split")), "{split_warnings:?}");
     assert!(split_warnings.iter().any(|w| w.contains("invalidNavigateTarget")), "{split_warnings:?}");
+    assert!(!split_warnings.iter().any(|w| w.contains("no-such-panel")), "{split_warnings:?}");
 
     // 9. Importing a component instance whose template has a dangling aria-controls still surfaces warnings.
     let (comp, is_err) = call(addr, &sid, "importComponent", json!({

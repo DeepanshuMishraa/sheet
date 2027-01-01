@@ -8545,6 +8545,14 @@ fn interaction_graph_runtime_parity_edge_cases() {
             <button data-name="DanglingTab" role="tab" aria-selected="true" aria-controls="missing-tab-panel">Tab</button>
         </div>
         <input data-name="NativeCheck" type="checkbox" />
+        <input data-name="NativeCheckAria" type="checkbox" aria-controls="check-panel" />
+        <div id="check-panel" data-name="CheckPanel" hidden>Not opened by native checkbox</div>
+        <a data-name="LinkAria" href="https://example.com" aria-controls="link-panel">Link</a>
+        <div id="link-panel" data-name="LinkPanel" hidden>Blocked by link</div>
+        <button data-name="DisabledTipBtn" aria-disabled="true" aria-expanded="false" aria-controls="disabled-tip">Why disabled</button>
+        <div id="disabled-tip" data-name="DisabledTip" role="tooltip" data-side="top" style="position:absolute" hidden>Disabled reason</div>
+        <button data-name="IconTipBtn" aria-expanded="false" aria-controls="icon-tip">Save</button>
+        <div id="icon-tip" data-name="IconTip" role="tooltip" data-side="top" style="position:absolute" hidden>Save changes</div>
         <button data-name="CustomStateBtn">Step</button>
         <div data-name="WizardBox">Wizard</div>
         <div data-name="CrossRevealed" hidden>Shown from another frame</div>
@@ -8569,12 +8577,18 @@ fn interaction_graph_runtime_parity_edge_cases() {
     let dangling_click = by_name(&doc, "DanglingClick");
     let wizard_box = by_name(&doc, "WizardBox");
     let custom_state_btn = by_name(&doc, "CustomStateBtn");
+    let icon_tip_btn = by_name(&doc, "IconTipBtn");
     let cross_trigger = by_name(&doc, "CrossTrigger");
     let cross_revealed = by_name(&doc, "CrossRevealed");
     set_raw(&mut doc, &dangling_click, vec![Interaction {
         id: "dc".into(),
         trigger: Trigger::Click,
         action: Action::ToggleClass { target: wizard_box.clone(), class: "on".into() },
+    }]);
+    set_raw(&mut doc, &icon_tip_btn, vec![Interaction {
+        id: "icon-click".into(),
+        trigger: Trigger::Click,
+        action: Action::ToggleClass { target: wizard_box.clone(), class: "saved".into() },
     }]);
     set_raw(&mut doc, &custom_state_btn, vec![Interaction {
         id: "wiz".into(),
@@ -8626,8 +8640,22 @@ fn interaction_graph_runtime_parity_edge_cases() {
     assert!(dangling_tab.transitions[0].effective);
     assert!(!dangling_tab.transitions[0].valid);
 
-    // Native <input type="checkbox"> appears in implicit controls.
+    // Native <input type="checkbox"> appears in implicit controls and takes precedence over aria-controls.
     assert!(graph.controls.iter().any(|c| c.node_id == by_name(&doc, "NativeCheck") && c.widget.as_deref() == Some("checkbox")));
+    let check_aria = graph.controls.iter().find(|c| c.node_id == by_name(&doc, "NativeCheckAria")).unwrap();
+    assert_eq!(check_aria.widget.as_deref(), Some("checkbox"));
+    assert!(has_diag(Severity::Warning, DiagnosticCode::UnreachableHiddenSubtree, &by_name(&doc, "CheckPanel")));
+
+    // Link-intercepted aria-controls keeps click ineffective AND does not mark hidden target reachable.
+    assert!(has_diag(Severity::Warning, DiagnosticCode::UnreachableHiddenSubtree, &by_name(&doc, "LinkPanel")));
+
+    // Disabled button with floating hover tooltip still opens tooltip on hover (no false unreachable warning).
+    let dis_tip = graph.controls.iter().find(|c| c.node_id == by_name(&doc, "DisabledTipBtn")).unwrap();
+    assert!(dis_tip.transitions.iter().any(|t| t.trigger == "hover" && t.effective));
+    assert!(!has_diag(Severity::Warning, DiagnosticCode::UnreachableHiddenSubtree, &by_name(&doc, "DisabledTip")));
+
+    // Icon button with working floating hover tooltip + explicit click action does not emit shadowedImplicitControl.
+    assert!(!has_diag(Severity::Error, DiagnosticCode::ShadowedImplicitControl, &icon_tip_btn));
 
     // Custom explicit setAttribute data-state on a plain div does not emit InvalidDataState.
     assert!(!has_diag(Severity::Error, DiagnosticCode::InvalidDataState, &custom_state_btn));

@@ -304,7 +304,31 @@ fn resolve_implicit<'a>(
     let mut click_opens = None;
     let mut hover_opens = None;
 
-    match role {
+    if let Some(input_kind) = Input::of(&el.tag, &el.attributes) {
+        let kind = match input_kind {
+            Input::Switch => "switch",
+            Input::Checkbox => "checkbox",
+            Input::Radio => "radio",
+            Input::Range => "range",
+        };
+        let is_range = input_kind == Input::Range;
+        widget = Some(kind);
+        has_click = !is_range;
+        transitions.push(ControlTransition {
+            engine: Engine::Implicit,
+            effective: if is_range { !disabled } else { !disabled && !shadowed },
+            valid: true,
+            trigger: if is_range { "input" } else { "click" }.into(),
+            trigger_detail: None,
+            interaction_id: None,
+            kind: kind.into(),
+            target_id: Some(el.id.clone()),
+            aria_controls: None,
+            group_id: None,
+            details: BTreeMap::new(),
+        });
+    } else {
+        match role {
         "checkbox" | "switch" | "menuitemcheckbox" if stateful => {
             widget = Some(match role {
                 "checkbox" => "checkbox",
@@ -357,7 +381,7 @@ fn resolve_implicit<'a>(
             has_click = true;
             let group_id = near(&|e| attr(e, "role") == "tablist").map(|l| l.id.clone());
             let valid = !has_aria_controls || target.is_some();
-            if let Some(t) = target {
+            if click_effective && let Some(t) = target {
                 click_opens = Some(t.id.clone());
             }
             transitions.push(ControlTransition {
@@ -421,7 +445,7 @@ fn resolve_implicit<'a>(
                 widget = Some("menuitem");
                 has_click = target.is_some() || popup.is_some();
                 let valid = target.is_some();
-                if let Some(sub) = target {
+                if click_effective && let Some(sub) = target {
                     click_opens = Some(sub.id.clone());
                 }
                 transitions.push(ControlTransition {
@@ -504,7 +528,7 @@ fn resolve_implicit<'a>(
             widget = Some(kind);
             has_click = target.is_some();
             let valid = target.is_some();
-            if let Some(t) = target {
+            if click_effective && let Some(t) = target {
                 click_opens = Some(t.id.clone());
             }
             let mut details = BTreeMap::new();
@@ -531,9 +555,10 @@ fn resolve_implicit<'a>(
             });
         }
         _ => {}
+        }
     }
 
-    // Hover resolution directly from Controls::hovers() — independent of click widget role.
+    // Hover resolution directly from Controls::hovers() — independent of click widget role or disabled state.
     if let Some(ht) = hover_target {
         let floats = controls::is_floating(ht);
         if floats {
@@ -549,7 +574,7 @@ fn resolve_implicit<'a>(
         }
         transitions.push(ControlTransition {
             engine: Engine::Implicit,
-            effective: !disabled && floats,
+            effective: floats,
             valid: true,
             trigger: "hover".into(),
             trigger_detail: None,
@@ -585,33 +610,6 @@ fn resolve_implicit<'a>(
     } else {
         None
     };
-
-    if widget.is_none()
-        && let Some(input_kind) = Input::of(&el.tag, &el.attributes)
-    {
-        let kind = match input_kind {
-            Input::Switch => "switch",
-            Input::Checkbox => "checkbox",
-            Input::Radio => "radio",
-            Input::Range => "range",
-        };
-        let is_range = input_kind == Input::Range;
-        widget = Some(kind);
-        has_click = !is_range;
-        transitions.push(ControlTransition {
-            engine: Engine::Implicit,
-            effective: if is_range { !disabled } else { !disabled && !shadowed },
-            valid: true,
-            trigger: if is_range { "input" } else { "click" }.into(),
-            trigger_detail: None,
-            interaction_id: None,
-            kind: kind.into(),
-            target_id: Some(el.id.clone()),
-            aria_controls: None,
-            group_id: None,
-            details: BTreeMap::new(),
-        });
-    }
 
     widget.map(|widget| ImplicitInfo {
         widget,
@@ -705,12 +703,78 @@ fn is_non_tab_heading_or_chrome(doc: &Document, index: &Index, el: &ElementNode)
     looks_like_heading && !looks_like_tab_name
 }
 
-fn find_id_outside_frame<'a>(doc: &'a Document, frame_id: &str, html_id: &str) -> Option<&'a ElementNode> {
-    doc.nodes.values().filter_map(Node::as_element).find(|e| {
-        attr(e, "id") == html_id
-            && doc.template_owner(&e.id).is_none()
-            && doc.frame_of(&e.id).as_deref() != Some(frame_id)
-    })
+/// Precomputed document-wide lookup tables built once per `analyze` / `write_warnings` call
+/// so multi-frame audits stay linear instead of scanning all nodes per frame.
+struct DocGraphIndex {
+    /// HTML `id` attribute -> `(frame_id, node_id)` entries for non-template elements.
+    ids_by_html_id: HashMap<String, Vec<(NodeId, NodeId)>>,
+    /// Target frame_id -> hidden node_ids opened by explicit cross-frame `SetAttribute(hidden: None)`.
+    cross_frame_opens: HashMap<NodeId, Vec<NodeId>>,
+}
+
+impl DocGraphIndex {
+    fn build(doc: &Document, collect_cross_frame_opens: bool) -> Self {
+        let mut ids_by_html_id: HashMap<String, Vec<(NodeId, NodeId)>> = HashMap::new();
+        let mut cross_frame_opens: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+        for el in doc.nodes.values().filter_map(Node::as_element) {
+            let html_id = el.attributes.get("id").map(|s| s.as_str()).filter(|s| !s.is_empty());
+            let raw_int = collect_cross_frame_opens
+                .then(|| el.attributes.get(interactions::ATTRIBUTE))
+                .flatten();
+            if html_id.is_none() && raw_int.is_none() {
+                continue;
+            }
+            if doc.template_owner(&el.id).is_some() {
+                continue;
+            }
+            let Some(src_frame) = doc.frame_of(&el.id) else { continue };
+            if let Some(hid) = html_id {
+                ids_by_html_id
+                    .entry(hid.to_owned())
+                    .or_default()
+                    .push((src_frame.clone(), el.id.clone()));
+            }
+            if let Some(raw) = raw_int
+                && doc.hidden_by(&el.id).is_none()
+                && doc.hidden_by(&src_frame).is_none()
+                && let Some(list) = interactions::decode(raw)
+            {
+                let mut src_rt: Option<Controls<'_>> = None;
+                for item in list {
+                    let Action::SetAttribute { target, name, value: None } = item.action else { continue };
+                    if !name.eq_ignore_ascii_case("hidden") {
+                        continue;
+                    }
+                    let Some(target_frame) = doc.frame_of(&target) else { continue };
+                    if target_frame == src_frame {
+                        continue;
+                    }
+                    let rt = src_rt.get_or_insert_with(|| Controls::new(doc, &src_frame));
+                    let src_hidden = rt.chain(Some(&el.id)).into_iter().any(|e| e.attributes.contains_key("hidden"));
+                    if src_hidden {
+                        continue;
+                    }
+                    if !trigger_requires_enabled(&item.trigger) || !rt.is_disabled(&el.id) {
+                        cross_frame_opens.entry(target_frame).or_default().push(target);
+                    }
+                }
+            }
+        }
+        Self { ids_by_html_id, cross_frame_opens }
+    }
+
+    fn find_id_outside_frame(&self, frame_id: &str, html_id: &str) -> Option<&str> {
+        self.ids_by_html_id
+            .get(html_id)?
+            .iter()
+            .find(|(fid, _)| fid != frame_id)
+            .map(|(fid, _)| fid.as_str())
+    }
+}
+
+/// Only click, focus/blur and keyboard triggers are blocked by disabled state in `prototype.rs`.
+fn trigger_requires_enabled(trigger: &Trigger) -> bool {
+    matches!(trigger, Trigger::Click | Trigger::Focus | Trigger::Blur | Trigger::KeyDown { .. })
 }
 
 struct FrameAnalysis {
@@ -723,6 +787,7 @@ struct FrameAnalysis {
 fn analyze_frame<'a>(
     doc: &'a Document,
     index: &'a Index,
+    doc_index: &DocGraphIndex,
     frame_id: &str,
     scope: Option<&HashSet<NodeId>>,
     options: GraphOptions,
@@ -811,7 +876,9 @@ fn analyze_frame<'a>(
         let intercepted_by_link = controls_rt.chain(Some(&el.id)).into_iter().any(is_valid_link);
         let hover_target = hover_map.get(&el.id).and_then(|id| doc.element(id));
         if let Some(info) = resolve_implicit(&controls_rt, el, disabled, !clicks.is_empty(), intercepted_by_link, hover_target) {
-            if info.has_click && !clicks.is_empty() {
+            // An icon button with a working floating hover tooltip plus an explicit click action is intentional.
+            let is_working_hover_tooltip = info.widget == "tooltip" && info.hover_opens.is_some();
+            if info.has_click && !clicks.is_empty() && !is_working_hover_tooltip {
                 shadowing_map.insert(&el.id, clicks);
             }
             implicit_map.insert(&el.id, info);
@@ -873,10 +940,9 @@ fn analyze_frame<'a>(
             if trimmed.is_empty() || controls_rt.target(el).is_none() {
                 let extra = if trimmed.is_empty() {
                     String::new()
-                } else if let Some(other) = find_id_outside_frame(doc, frame_id, trimmed) {
+                } else if let Some(other_frame) = doc_index.find_id_outside_frame(frame_id, trimmed) {
                     format!(
-                        " An element with id=\"{trimmed}\" exists in another frame ({}), but aria-controls only resolves within the same frame.",
-                        doc.frame_of(&other.id).unwrap_or_default()
+                        " An element with id=\"{trimmed}\" exists in another frame ({other_frame}), but aria-controls only resolves within the same frame."
                     )
                 } else {
                     String::new()
@@ -1020,6 +1086,7 @@ fn analyze_frame<'a>(
                                 )
                         });
                         if name.eq_ignore_ascii_case("data-state")
+                            && options.include_implicit
                             && target_is_builtin_stateful
                             && let Some(val) = value
                             && controls::state_pair(val).is_none()
@@ -1135,7 +1202,7 @@ fn analyze_frame<'a>(
                         "scrollTo"
                     }
                 };
-                let trigger_allowed = !disabled || matches!(item.trigger, Trigger::AfterDelay { .. });
+                let trigger_allowed = !disabled || !trigger_requires_enabled(&item.trigger);
                 explicit_transitions.push(ControlTransition {
                     engine: Engine::Explicit,
                     effective: trigger_allowed && valid,
@@ -1214,114 +1281,90 @@ fn analyze_frame<'a>(
 
     // 5. Reachability analysis for `hidden` subtrees inside this frame.
     // Track `opened` (hidden attribute removed) separately from `reachable` (all ancestors accessible),
-    // and seed cross-frame explicit hidden-removal actions that persist in the Play session.
-    if options.include_hidden {
-        let mut opened: HashSet<NodeId> = HashSet::new();
-        for el in doc.nodes.values().filter_map(Node::as_element) {
-            if frame_set.contains(el.id.as_str())
-                || doc.template_owner(&el.id).is_some()
-                || doc.hidden_by(&el.id).is_some()
-            {
-                continue;
-            }
-            let Some(raw) = el.attributes.get(interactions::ATTRIBUTE) else { continue };
-            let Some(list) = interactions::decode(raw) else { continue };
-            for item in list {
-                let Action::SetAttribute { target, name, value: None } = item.action else { continue };
-                if !name.eq_ignore_ascii_case("hidden") || !frame_set.contains(target.as_str()) {
-                    continue;
-                }
-                let Some(other_frame) = doc.frame_of(&el.id) else { continue };
-                let other_rt = Controls::new(doc, &other_frame);
-                let other_hidden = doc.hidden_by(&other_frame).is_some()
-                    || other_rt.chain(Some(&el.id)).into_iter().any(|e| e.attributes.contains_key("hidden"));
-                if other_hidden {
-                    continue;
-                }
-                if matches!(item.trigger, Trigger::AfterDelay { .. }) || !other_rt.is_disabled(&el.id) {
-                    opened.insert(target);
-                }
-            }
-        }
+    // and seed cross-frame explicit hidden-removal actions from the precomputed document index.
+    if options.include_hidden && !frame_hidden {
+        let mut opened: HashSet<NodeId> = doc_index
+            .cross_frame_opens
+            .get(frame_id)
+            .into_iter()
+            .flatten()
+            .filter(|id| frame_set.contains(id.as_str()))
+            .cloned()
+            .collect();
 
         let mut reachable: HashSet<NodeId> = HashSet::new();
         let mut fired: HashSet<NodeId> = HashSet::new();
-        if !frame_hidden {
-            loop {
-                let mut stack: Vec<&str> = vec![frame_id];
-                while let Some(id) = stack.pop() {
-                    let Some(el) = doc.element(id) else { continue };
-                    if doc.hidden_by(id).is_some() {
-                        continue;
+        loop {
+            let mut stack: Vec<&str> = vec![frame_id];
+            while let Some(id) = stack.pop() {
+                let Some(el) = doc.element(id) else { continue };
+                if doc.hidden_by(id).is_some() {
+                    continue;
+                }
+                if id != frame_id && el.attributes.contains_key("hidden") && !opened.contains(id) {
+                    continue;
+                }
+                reachable.insert(id.to_owned());
+                for child in index.children(id) {
+                    if frame_set.contains(child.as_str()) {
+                        stack.push(child.as_str());
                     }
-                    if id != frame_id && el.attributes.contains_key("hidden") && !opened.contains(id) {
-                        continue;
-                    }
-                    reachable.insert(id.to_owned());
-                    for child in index.children(id) {
-                        if frame_set.contains(child.as_str()) {
-                            stack.push(child.as_str());
+                }
+            }
+            let to_fire: Vec<NodeId> = reachable
+                .iter()
+                .filter(|id| !fired.contains(*id))
+                .cloned()
+                .collect();
+            if to_fire.is_empty() {
+                break;
+            }
+            let before_opened = opened.len();
+            for id in to_fire {
+                fired.insert(id.clone());
+                let id = id.as_str();
+                let is_disabled = disabled_set.contains(id);
+                // Explicit SetAttribute removing `hidden`.
+                if let Some(entry) = explicit_map.get(id) {
+                    for item in &entry.interactions {
+                        if is_disabled && trigger_requires_enabled(&item.trigger) {
+                            continue;
+                        }
+                        if let Action::SetAttribute { target, name, value: None } = &item.action
+                            && name.eq_ignore_ascii_case("hidden")
+                            && frame_set.contains(target.as_str())
+                        {
+                            opened.insert(target.clone());
                         }
                     }
                 }
-                let to_fire: Vec<NodeId> = reachable
-                    .iter()
-                    .filter(|id| !fired.contains(*id))
-                    .cloned()
-                    .collect();
-                if to_fire.is_empty() {
-                    break;
-                }
-                let before_opened = opened.len();
-                for id in to_fire {
-                    fired.insert(id.clone());
-                    let id = id.as_str();
-                    let is_disabled = disabled_set.contains(id);
-                    // Explicit SetAttribute removing `hidden`. AfterDelay runs even on disabled nodes.
-                    if let Some(entry) = explicit_map.get(id) {
-                        for item in &entry.interactions {
-                            if is_disabled && !matches!(item.trigger, Trigger::AfterDelay { .. }) {
-                                continue;
-                            }
-                            if let Action::SetAttribute { target, name, value: None } = &item.action
-                                && name.eq_ignore_ascii_case("hidden")
-                                && frame_set.contains(target.as_str())
+                // Implicit controls.rs triggers (`click_opens` is already gated by click_effective;
+                // `hover_opens` runs even on disabled elements per Controls::hover).
+                if let Some(info) = implicit_map.get(id) {
+                    if let Some(target) = &info.click_opens
+                        && frame_set.contains(target.as_str())
+                    {
+                        opened.insert(target.clone());
+                    }
+                    if let Some(target) = &info.hover_opens
+                        && frame_set.contains(target.as_str())
+                    {
+                        opened.insert(target.clone());
+                    }
+                    if !is_disabled && let Some(listbox) = &info.searches_listbox {
+                        for desc in doc.descendants(index, listbox) {
+                            if let Some(e) = doc.element(&desc)
+                                && (attr(e, "role") == "option" || e.attributes.contains_key("cmdk-group"))
+                                && frame_set.contains(e.id.as_str())
                             {
-                                opened.insert(target.clone());
-                            }
-                        }
-                    }
-                    if is_disabled {
-                        continue;
-                    }
-                    // Implicit controls.rs triggers.
-                    if let Some(info) = implicit_map.get(id) {
-                        let click_shadowed = shadowing_map.contains_key(id);
-                        if !click_shadowed && let Some(target) = &info.click_opens
-                            && frame_set.contains(target.as_str())
-                        {
-                            opened.insert(target.clone());
-                        }
-                        if let Some(target) = &info.hover_opens
-                            && frame_set.contains(target.as_str())
-                        {
-                            opened.insert(target.clone());
-                        }
-                        if let Some(listbox) = &info.searches_listbox {
-                            for desc in doc.descendants(index, listbox) {
-                                if let Some(e) = doc.element(&desc)
-                                    && (attr(e, "role") == "option" || e.attributes.contains_key("cmdk-group"))
-                                    && frame_set.contains(e.id.as_str())
-                                {
-                                    opened.insert(e.id.clone());
-                                }
+                                opened.insert(e.id.clone());
                             }
                         }
                     }
                 }
-                if opened.len() == before_opened {
-                    break;
-                }
+            }
+            if opened.len() == before_opened {
+                break;
             }
         }
 
@@ -1582,10 +1625,43 @@ fn analyze_frame<'a>(
     }
 }
 
+fn add_root_target(
+    doc: &Document,
+    index: &Index,
+    root: &str,
+    per_frame: &mut BTreeMap<NodeId, Option<HashSet<NodeId>>>,
+) {
+    if !doc.nodes.contains_key(root) {
+        return;
+    }
+    if doc.is_page_node(root) {
+        for child in index.children(root) {
+            if doc.is_top_level_frame(child) {
+                per_frame.insert(child.clone(), None);
+            }
+        }
+    } else if doc.is_top_level_frame(root) {
+        per_frame.insert(root.to_owned(), None);
+    } else if let Some(frame) = doc.frame_of(root) {
+        let entry = per_frame.entry(frame).or_insert_with(|| Some(HashSet::new()));
+        if let Some(set) = entry {
+            set.insert(root.to_owned());
+            set.extend(doc.descendants(index, root));
+        }
+    } else if doc.element(root).is_some() {
+        let entry = per_frame.entry(root.to_owned()).or_insert_with(|| Some(HashSet::new()));
+        if let Some(set) = entry {
+            set.insert(root.to_owned());
+            set.extend(doc.descendants(index, root));
+        }
+    }
+}
+
 /// Inspects the effective prototype interaction graph and dual-engine diagnostics for a design
 /// or a scoped page, frame, or subtree (`root_id`).
 pub fn analyze(doc: &Document, root_id: Option<&str>, options: GraphOptions) -> Result<InteractionGraph, String> {
     let index = doc.index();
+    let doc_index = DocGraphIndex::build(doc, options.include_hidden);
     let targets: Vec<(NodeId, Option<HashSet<NodeId>>)> = match root_id {
         None => doc
             .top_level_frames()
@@ -1598,26 +1674,9 @@ pub fn analyze(doc: &Document, root_id: Option<&str>, options: GraphOptions) -> 
                     "Node \"{id}\" is not in this design; omit rootId to inspect the whole design, or pass a pageId, frameId, or layer id."
                 ));
             }
-            if doc.is_page_node(id) {
-                index
-                    .children(id)
-                    .iter()
-                    .filter(|child| doc.is_top_level_frame(child))
-                    .map(|child| (child.clone(), None))
-                    .collect()
-            } else if doc.is_top_level_frame(id) {
-                vec![(id.to_owned(), None)]
-            } else if let Some(frame) = doc.frame_of(id) {
-                let mut set: HashSet<NodeId> = doc.descendants(&index, id).into_iter().collect();
-                set.insert(id.to_owned());
-                vec![(frame, Some(set))]
-            } else if doc.element(id).is_some() {
-                let mut set: HashSet<NodeId> = doc.descendants(&index, id).into_iter().collect();
-                set.insert(id.to_owned());
-                vec![(id.to_owned(), Some(set))]
-            } else {
-                Vec::new()
-            }
+            let mut per_frame = BTreeMap::new();
+            add_root_target(doc, &index, id, &mut per_frame);
+            per_frame.into_iter().collect()
         }
     };
 
@@ -1627,7 +1686,7 @@ pub fn analyze(doc: &Document, root_id: Option<&str>, options: GraphOptions) -> 
     let mut diagnostics = Vec::new();
 
     for (frame_id, scope) in targets {
-        let analyzed = analyze_frame(doc, &index, &frame_id, scope.as_ref(), options);
+        let analyzed = analyze_frame(doc, &index, &doc_index, &frame_id, scope.as_ref(), options);
         frames.push(analyzed.summary);
         controls.extend(analyzed.controls);
         unbound.extend(analyzed.unbound);
@@ -1672,37 +1731,15 @@ pub fn write_warnings(doc: &Document, roots: &[NodeId]) -> Vec<String> {
         include_unbound: false,
     };
     let index = doc.index();
+    let doc_index = DocGraphIndex::build(doc, false);
     let mut per_frame: BTreeMap<NodeId, Option<HashSet<NodeId>>> = BTreeMap::new();
     for root in roots {
-        if !doc.nodes.contains_key(root) {
-            continue;
-        }
-        if doc.is_page_node(root) {
-            for child in index.children(root) {
-                if doc.is_top_level_frame(child) {
-                    per_frame.insert(child.clone(), None);
-                }
-            }
-        } else if doc.is_top_level_frame(root) {
-            per_frame.insert(root.clone(), None);
-        } else if let Some(frame) = doc.frame_of(root) {
-            let entry = per_frame.entry(frame).or_insert_with(|| Some(HashSet::new()));
-            if let Some(set) = entry {
-                set.insert(root.clone());
-                set.extend(doc.descendants(&index, root));
-            }
-        } else if doc.element(root).is_some() {
-            let entry = per_frame.entry(root.clone()).or_insert_with(|| Some(HashSet::new()));
-            if let Some(set) = entry {
-                set.insert(root.clone());
-                set.extend(doc.descendants(&index, root));
-            }
-        }
+        add_root_target(doc, &index, root, &mut per_frame);
     }
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for (frame_id, scope) in per_frame {
-        let analyzed = analyze_frame(doc, &index, &frame_id, scope.as_ref(), options);
+        let analyzed = analyze_frame(doc, &index, &doc_index, &frame_id, scope.as_ref(), options);
         for d in analyzed.diagnostics {
             if d.severity != Severity::Error {
                 continue;
