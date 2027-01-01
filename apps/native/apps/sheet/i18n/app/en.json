@@ -2220,6 +2220,8 @@
   "Preview and jump to frames from the corner of the canvas, search them all in a grid and switch pages from the title bar.": "Preview and jump to frames from the corner of the canvas, search them all in a grid and switch pages from the title bar.",
   "Play desktop, watch and terminal prototypes": "Play desktop, watch and terminal prototypes",
   "Bind modifier shortcuts, right-click menus, long-press, edge swipes and Digital Crown turns; drag constrained desktop windows live; preview Apple Watch with an Always-On toggle; and test terminal presets in keyboard-only Play with a pressed-key HUD.": "Bind modifier shortcuts, right-click menus, long-press, edge swipes and Digital Crown turns; drag constrained desktop windows live; preview Apple Watch with an Always-On toggle; and test terminal presets in keyboard-only Play with a pressed-key HUD.",
+  "Smoother 3D previews": "Smoother 3D previews",
+  "In Play, you can resize, rotate and zoom 3D scenes without waiting for background tasks to finish.": "In Play, you can resize, rotate and zoom 3D scenes without waiting for background tasks to finish.",
   "Check prototype interactions over MCP": "Check prototype interactions over MCP",
   "Agents can inspect working controls and catch broken targets, shadowed widgets, dead buttons and unreachable panels, with broken wires flagged as soon as a frame or interaction is saved.": "Agents can inspect working controls and catch broken targets, shadowed widgets, dead buttons and unreachable panels, with broken wires flagged as soon as a frame or interaction is saved.",
   "Bring Sketch gradients into Sheet": "Bring Sketch gradients into Sheet",

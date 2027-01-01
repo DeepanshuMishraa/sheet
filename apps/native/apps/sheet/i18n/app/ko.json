@@ -2220,6 +2220,8 @@
   "Preview and jump to frames from the corner of the canvas, search them all in a grid and switch pages from the title bar.": "캔버스 모서리에서 프레임을 미리 보고 이동하며, 그리드에서 검색하고 제목 표시줄에서 페이지를 전환하세요.",
   "Play desktop, watch and terminal prototypes": "데스크톱, 워치, 터미널 프로토타입 재생",
   "Bind modifier shortcuts, right-click menus, long-press, edge swipes and Digital Crown turns; drag constrained desktop windows live; preview Apple Watch with an Always-On toggle; and test terminal presets in keyboard-only Play with a pressed-key HUD.": "수정자 단축키, 오른쪽 클릭 메뉴, 길게 누르기, 가장자리 스와이프, Digital Crown 회전을 바인딩하고, 제약이 있는 데스크톱 창을 실시간으로 드래그하고, Always-On 토글로 Apple Watch를 미리 보고, 키 입력 HUD가 있는 키보드 전용 Play에서 터미널 프리셋을 테스트하세요.",
+  "Smoother 3D previews": "더 부드러운 3D 미리 보기",
+  "In Play, you can resize, rotate and zoom 3D scenes without waiting for background tasks to finish.": "재생 중에 백그라운드 작업이 끝날 때까지 기다리지 않고 3D 장면의 크기를 조절하거나 회전하고 확대·축소할 수 있습니다.",
   "Check prototype interactions over MCP": "MCP로 프로토타입 인터랙션 확인",
   "Agents can inspect working controls and catch broken targets, shadowed widgets, dead buttons and unreachable panels, with broken wires flagged as soon as a frame or interaction is saved.": "에이전트가 작동하는 컨트롤을 검사하고 끊긴 대상, 가려진 위젯, 반응 없는 버튼, 도달할 수 없는 패널을 찾아냅니다. 끊긴 연결은 프레임이나 인터랙션이 저장되는 즉시 표시됩니다.",
   "Bring Sketch gradients into Sheet": "Sketch 그라디언트를 Sheet로 가져오기",

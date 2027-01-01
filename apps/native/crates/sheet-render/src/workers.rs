@@ -71,6 +71,15 @@ impl Lane {
         .as_ref()
         .map_err(|e| io::Error::other(e.clone()))
     }
+
+    fn spawn(self, work: impl FnOnce() + Send + 'static) -> io::Result<()> {
+        self.pool()?.spawn_fifo(move || {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
+                eprintln!("A Sheet worker job stopped unexpectedly.");
+            }
+        });
+        Ok(())
+    }
 }
 
 pub fn background_thread() {
@@ -102,12 +111,11 @@ pub fn background<T: Send>(work: impl FnOnce() -> T + Send) -> T {
 }
 
 pub fn spawn_background(work: impl FnOnce() + Send + 'static) -> io::Result<()> {
-    Lane::Background.pool()?.spawn_fifo(move || {
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
-            eprintln!("A Sheet background job stopped unexpectedly.");
-        }
-    });
-    Ok(())
+    Lane::Background.spawn(work)
+}
+
+pub fn spawn_frame(work: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    Lane::Frame.spawn(work)
 }
 
 /// Runs `work` on each of `items` across a few threads, keeping their order. It may wait

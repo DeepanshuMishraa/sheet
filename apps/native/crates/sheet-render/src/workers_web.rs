@@ -27,3 +27,5 @@ pub fn spawn_background(work: impl FnOnce() + Send + 'static) -> std::io::Result
     wasm_bindgen_futures::spawn_local(async move { work() });
     Ok(())
 }
+
+pub use spawn_background as spawn_frame;

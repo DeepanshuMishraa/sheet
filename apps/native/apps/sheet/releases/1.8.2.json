@@ -5,12 +5,17 @@
     "detail": "Preview and jump to frames from the corner of the canvas, search them all in a grid and switch pages from the title bar."
   },
   {
-    "icon": "keyboard",
+    "icon": "play",
     "title": "Play desktop, watch and terminal prototypes",
     "detail": "Bind modifier shortcuts, right-click menus, long-press, edge swipes and Digital Crown turns; drag constrained desktop windows live; preview Apple Watch with an Always-On toggle; and test terminal presets in keyboard-only Play with a pressed-key HUD."
   },
   {
-    "icon": "play",
+    "icon": "component",
+    "title": "Smoother 3D previews",
+    "detail": "In Play, you can resize, rotate and zoom 3D scenes without waiting for background tasks to finish."
+  },
+  {
+    "icon": "bot",
     "title": "Check prototype interactions over MCP",
     "detail": "Agents can inspect working controls and catch broken targets, shadowed widgets, dead buttons and unreachable panels, with broken wires flagged as soon as a frame or interaction is saved."
   },

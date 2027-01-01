@@ -85,7 +85,7 @@ impl Layer {
 impl Frames {
     fn schedule(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
-        let result = sheet_render::workers::spawn_background(move || {
+        let result = sheet_render::workers::spawn_frame(move || {
             let Some(frames) = weak.upgrade() else { return };
             let Some(request) = frames.pending.lock().ok().and_then(|v| *v) else { return };
             let Ok(mut renderer) = frames.renderer.lock() else { return };
