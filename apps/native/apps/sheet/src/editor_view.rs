@@ -2835,26 +2835,7 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx, sp
             }
             ed.gesture = hit.as_deref().map_or(Gesture::Inert, |id| ed.begin_move(id, p));
         }
-        Phase::Move if matches!(ed.gesture, Gesture::Reordering { .. }) => {
-            let moved = [d.dx / ed.zoom, d.dy / ed.zoom];
-            let free = tx.mods().alt;
-            let (id, rest, before) = match &ed.gesture {
-                Gesture::Reordering { id, rest, drop, .. } => (id.clone(), rest.clone(), drop.as_ref().map(|d| (d.parent.clone(), d.order))),
-                _ => return,
-            };
-            let plan = if free {
-                None
-            } else {
-                ed.plan_flow_drops(&ed.dragged(), at).filter(|drop| drop.parent != ed.page || !ed.instance_leaves_frame(&id, at))
-            };
-            // Each new slot the layer would land in ticks, like a detent.
-            if plan.as_ref().map(|d| (d.parent.clone(), d.order)) != before && plan.is_some() {
-                crate::widgets::tick(tx);
-            }
-            ed.gesture = Gesture::Reordering { id, rest, moved, drop: plan };
-            ed.drag_live.set(moved);
-            ed.drag_screen.set([d.dx, d.dy]);
-        }
+        Phase::Move if matches!(ed.gesture, Gesture::Reordering { .. }) => reorder_move(ed, d, at, tx),
         Phase::Move => {
             if let Gesture::Selecting { start, now: None, frame: Some(frame) } = &ed.gesture
                 && d.dx.hypot(d.dy) > crate::snapping::SLOP
@@ -2863,8 +2844,10 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx, sp
                 let start = *start;
                 ed.gesture = ed.begin_move(&id, start);
                 if matches!(ed.gesture, Gesture::Moving { .. }) {
-                    let (_, redraw) = ed.preview_move(d, at, tx.mods());
-                    if !redraw { tx.live_only(); }
+                    // The dragged set just grew from the selection, so rebuild the view once.
+                    ed.preview_move(d, at, tx.mods());
+                } else if matches!(ed.gesture, Gesture::Reordering { .. }) {
+                    reorder_move(ed, d, at, tx);
                 } else {
                     tx.live_only();
                 }
@@ -2975,6 +2958,27 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx, sp
             }
         }
     }
+}
+
+/// Move flow layers to the slot under the pointer, ticking when it changes.
+fn reorder_move(ed: &mut Editor, d: &Drag, at: [f32; 2], tx: &mut Tx) {
+    let moved = [d.dx / ed.zoom, d.dy / ed.zoom];
+    let free = tx.mods().alt;
+    let (id, rest, before) = match &ed.gesture {
+        Gesture::Reordering { id, rest, drop, .. } => (id.clone(), rest.clone(), drop.as_ref().map(|d| (d.parent.clone(), d.order))),
+        _ => return,
+    };
+    let plan = if free {
+        None
+    } else {
+        ed.plan_flow_drops(&ed.dragged(), at).filter(|drop| drop.parent != ed.page || !ed.instance_leaves_frame(&id, at))
+    };
+    if plan.as_ref().map(|d| (d.parent.clone(), d.order)) != before && plan.is_some() {
+        crate::widgets::tick(tx);
+    }
+    ed.gesture = Gesture::Reordering { id, rest, moved, drop: plan };
+    ed.drag_live.set(moved);
+    ed.drag_screen.set([d.dx, d.dy]);
 }
 
 /// The box between two corners of a drag, in either direction: `[x, y, w, h]`.
