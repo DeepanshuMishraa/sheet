@@ -16,6 +16,7 @@ pub const SCREEN_PRESET_ATTRIBUTE: &str = "data-sheet-screen-preset";
 pub const RESIZE_CONSTRAINTS_ATTRIBUTE: &str = "data-sheet-resize-constraints";
 pub const PIXEL_11: FramePreset = p("Google Pixel 11", 412.0, 924.0);
 pub const IPHONE_18_PRO: FramePreset = p("iPhone 18 Pro", 402.0, 874.0);
+pub const APPLE_WATCH_46: FramePreset = p("Apple Watch 46mm", 208.0, 248.0);
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -245,7 +246,7 @@ pub const FRAME_PRESET_GROUPS: &[FramePresetGroup] = &[
     ] },
     FramePresetGroup { id: "presentation", label: "Presentation", presets: &[p("Slide 16:9", 1920.0, 1080.0), p("Slide 4:3", 1024.0, 768.0)] },
     FramePresetGroup { id: "smartwatch", label: "Smartwatch", presets: &[
-        p("Apple Watch Ultra 3", 211.0, 257.0), p("Apple Watch 46mm", 208.0, 248.0), p("Apple Watch 45mm", 198.0, 242.0),
+        p("Apple Watch Ultra 3", 211.0, 257.0), APPLE_WATCH_46, p("Apple Watch 45mm", 198.0, 242.0),
         p("Apple Watch 44mm", 184.0, 224.0), p("Apple Watch 42mm", 187.0, 223.0), p("Apple Watch 41mm", 176.0, 215.0),
         p("Apple Watch 40mm", 162.0, 197.0),
     ] },
@@ -269,6 +270,7 @@ pub fn find_preset(name: &str) -> Option<FramePreset> {
     match wanted.as_str() {
         "android" | "pixel" => return Some(PIXEL_11),
         "ios" | "iphone" => return Some(IPHONE_18_PRO),
+        "watch" | "apple watch" => return Some(APPLE_WATCH_46),
         _ => {}
     }
     FRAME_PRESET_GROUPS.iter().flat_map(|g| g.presets.iter()).find(|p| p.name.to_lowercase() == wanted).copied()

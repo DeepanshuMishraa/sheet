@@ -21,12 +21,15 @@ function reportFrame(event) {
   if (Array.isArray(event?.detail?.trail)) trail = event.detail.trail.slice(-128);
   const frame = document.querySelector("[" + frameAttribute + "]:not([hidden])");
   if (!frame) return;
+  const watchRaw = frame.getAttribute("data-sheet-play-watch");
+  const watchRadius = watchRaw !== null ? Number(watchRaw) : null;
   post({
     type: "sheet-play-frame",
     frame: frame.getAttribute(nodeAttribute),
     trail,
     size: (frame.getAttribute("data-sheet-play-size") || "").split(",").map(Number),
     resize: parseResize(frame.getAttribute("data-sheet-play-resize")),
+    watch: Number.isFinite(watchRadius) ? watchRadius : null,
   });
 }
 function updateHotspots() {
@@ -64,6 +67,20 @@ window.addEventListener("message", event => {
     if (frame instanceof HTMLElement && w >= 1 && w <= 8192 && h >= 1 && h <= 8192) {
       frame.style.setProperty("width", w + "px", "important");
       frame.style.setProperty("height", h + "px", "important");
+    }
+  }
+  if (event.data?.type === "sheet-play-aod") {
+    const frame = document.querySelector("[" + frameAttribute + "]:not([hidden])");
+    if (frame instanceof HTMLElement) {
+      if (event.data.enabled === true) frame.setAttribute("data-sheet-always-on", "true");
+      else frame.removeAttribute("data-sheet-always-on");
+    }
+  }
+  if (event.data?.type === "sheet-play-crown") {
+    const frame = document.querySelector("[" + frameAttribute + "]:not([hidden])");
+    const dy = Number(event.data.deltaY);
+    if (frame && Number.isFinite(dy) && dy !== 0) {
+      frame.dispatchEvent(new WheelEvent("wheel", { deltaY: dy, bubbles: true, cancelable: true }));
     }
   }
 });

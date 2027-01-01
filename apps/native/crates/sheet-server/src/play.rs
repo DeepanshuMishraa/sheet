@@ -24,6 +24,7 @@ static STREAMS: AtomicUsize = AtomicUsize::new(0);
 const FRAME_ATTR: &str = "data-sheet-play-frame";
 const SIZE_ATTR: &str = "data-sheet-play-size";
 const RESIZE_ATTR: &str = "data-sheet-play-resize";
+const WATCH_ATTR: &str = "data-sheet-play-watch";
 const STILL_ATTR: &str = "data-sheet-play-still";
 const HIT_ATTR: &str = "data-sheet-play-hit";
 static CAPTURE: Mutex<()> = Mutex::new(());
@@ -186,6 +187,7 @@ fn scope(doc: &Document, index: &sheet_model::Index, root: &str) -> Option<Docum
                         | FRAME_ATTR
                         | SIZE_ATTR
                         | RESIZE_ATTR
+                        | WATCH_ATTR
                         | STILL_ATTR
                         | HIT_ATTR
                 )
@@ -289,14 +291,18 @@ fn configure_frames(doc: &mut Document, device: PreviewDevice, still_root: &str)
         .iter()
         .map(|id| {
             let resize = doc.nodes.get(id).and_then(sheet_model::frames::ResizeConstraints::of);
+            let watch = doc.element(id).and_then(|e| {
+                sheet_model::frames::DeviceFrame::watch_from_attributes(&e.attributes)
+                    .or_else(|| (device == PreviewDevice::Watch).then(|| sheet_model::frames::APPLE_WATCH_46.mockup()).flatten())
+            });
             let size = match (device, resize) {
                 (PreviewDevice::Frame | PreviewDevice::Desktop, Some(c)) => (c.default.width, c.default.height),
                 _ => viewport(doc, id, device),
             };
-            (id.clone(), size, resize)
+            (id.clone(), size, resize, watch)
         })
         .collect();
-    for (id, (w, h), resize) in frames {
+    for (id, (w, h), resize, watch) in frames {
         if let Some(Node::Element(root)) = doc.nodes.get_mut(&id) {
             device.apply_viewport(root, (w, h));
             if let Some(constraints) = resize {
@@ -306,6 +312,10 @@ fn configure_frames(doc: &mut Document, device: PreviewDevice, still_root: &str)
                     root.styles.insert("width".into(), format!("{w}px !important"));
                     root.styles.insert("height".into(), format!("{h}px !important"));
                 }
+            }
+            if let Some(watch) = watch.filter(|_| device == PreviewDevice::Watch || device == PreviewDevice::Frame) {
+                let radius = (watch.corner_radius as f64 * watch.scale(w.into(), h.into()).max(0.1)).round();
+                root.attributes.insert(WATCH_ATTR.into(), radius.to_string());
             }
             root.attributes.insert(SIZE_ATTR.into(), format!("{w},{h}"));
         }
@@ -666,6 +676,35 @@ mod tests {
             assert_eq!(screen.styles["overflow-x"], "hidden !important");
             assert_eq!(screen.styles["overflow-y"], "scroll !important");
             assert_eq!(viewport(&scoped, &id, PreviewDevice::Phone), (width, height));
+        }
+    }
+
+    #[test]
+    fn watch_play_preserves_preset_size_and_emits_bezel_radius() {
+        use sheet_model::frames::{APPLE_WATCH_46, FrameSpec, find_preset, frame_node_with_device};
+        use sheet_model::{Operation, Transaction};
+
+        let ultra = find_preset("Apple Watch Ultra 3").unwrap().mockup();
+        for (device, authored, width, height) in [
+            (ultra, 211., 211., 257.),
+            (APPLE_WATCH_46.mockup(), 208., 208., 248.),
+            (None, 208., 208., 248.),
+        ] {
+            let frame = frame_node_with_device(FrameSpec {
+                name: "Watch", parent: None, order: 1., width: authored, height: 600., left: 0., top: 0.,
+            }, device);
+            let id = frame.id().to_owned();
+            let doc = Document::empty("d", "Watch", 0.)
+                .apply(&Transaction::new("Insert", vec![Operation::NodeInsert { node: frame }]))
+                .unwrap()
+                .document;
+            let mut scoped = scope(&doc, &doc.index(), &id).expect("preview");
+            assert_eq!(viewport(&scoped, &id, PreviewDevice::Watch), (width, height));
+            configure_frames(&mut scoped, PreviewDevice::Watch, "/still/");
+            let screen = scoped.element(&id).unwrap();
+            assert_eq!(screen.attributes[SIZE_ATTR], format!("{width},{height}"));
+            assert!(screen.attributes.contains_key(WATCH_ATTR));
+            assert_eq!(screen.styles["overflow-y"], "scroll !important");
         }
     }
 

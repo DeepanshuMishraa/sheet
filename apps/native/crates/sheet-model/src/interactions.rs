@@ -15,17 +15,19 @@ pub const MAX_LONG_PRESS_MS: u32 = 60_000;
 pub enum PreviewDevice {
     #[default]
     Frame,
+    Watch,
     Phone,
     Tablet,
     Desktop,
 }
 
 impl PreviewDevice {
-    pub const OPTIONS: [Self; 4] = [Self::Frame, Self::Phone, Self::Tablet, Self::Desktop];
+    pub const OPTIONS: [Self; 5] = [Self::Frame, Self::Watch, Self::Phone, Self::Tablet, Self::Desktop];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Frame => "Frame size",
+            Self::Watch => "Watch",
             Self::Phone => "Phone",
             Self::Tablet => "Tablet",
             Self::Desktop => "Desktop",
@@ -35,6 +37,7 @@ impl PreviewDevice {
     pub fn key(self) -> &'static str {
         match self {
             Self::Frame => "frame",
+            Self::Watch => "watch",
             Self::Phone => "phone",
             Self::Tablet => "tablet",
             Self::Desktop => "desktop",
@@ -47,7 +50,9 @@ impl PreviewDevice {
 
     /// Infer a device for frames without hardware metadata. Small labels keep their own size.
     pub fn for_screen(width: f32, height: f32) -> Self {
-        if width < 240.0 || height < 300.0 {
+        if (150.0..=230.0).contains(&width) && (180.0..=280.0).contains(&height) {
+            Self::Watch
+        } else if width < 240.0 || height < 300.0 {
             Self::Frame
         } else if width <= 600.0 {
             Self::Phone
@@ -61,6 +66,7 @@ impl PreviewDevice {
     pub fn size(self) -> Option<(f32, f32)> {
         match self {
             Self::Frame => None,
+            Self::Watch => Some((208.0, 248.0)),
             Self::Phone => Some((402.0, 874.0)),
             Self::Tablet => Some((820.0, 1180.0)),
             Self::Desktop => Some((1440.0, 900.0)),
@@ -77,6 +83,19 @@ impl PreviewDevice {
                 .filter(|value| value.is_finite() && *value >= 1.0)
                 .unwrap_or(fallback)
         };
+        if self == Self::Watch {
+            if let Some(watch) = element.and_then(|e| crate::frames::DeviceFrame::watch_from_attributes(&e.attributes)) {
+                return watch.preset.screen_size(length("width", watch.preset.width as f32));
+            }
+            let width = length("width", 0.);
+            let height = length("height", 0.);
+            if let Some(watch) = element.and_then(|e| crate::frames::DeviceFrame::watch_preset(&e.attributes, width.round(), height.round())) {
+                return watch.preset.screen_size(width);
+            }
+            if Self::for_screen(width.round(), height.round()) == Self::Watch {
+                return crate::frames::APPLE_WATCH_46.screen_size(width);
+            }
+        }
         if self == Self::Phone {
             if let Some(phone) = element.and_then(|e| crate::frames::DeviceFrame::phone_from_attributes(&e.attributes)) {
                 return phone.preset.screen_size(length("width", phone.preset.width as f32));
@@ -100,7 +119,7 @@ impl PreviewDevice {
     /// Apply a viewport already measured by the layout engine or the browser shell.
     pub fn apply_viewport(self, element: &mut crate::ElementNode, (width, height): (f32, f32)) {
         if self == Self::Frame { return; }
-        if self == Self::Phone {
+        if matches!(self, Self::Phone | Self::Watch) {
             element.styles.insert("overflow-x".into(), "hidden !important".into());
             element.styles.insert("overflow-y".into(), "scroll !important".into());
         }

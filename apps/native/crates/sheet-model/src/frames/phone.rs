@@ -42,8 +42,28 @@ impl DeviceFrame {
         matches!(self.kind, Island(_) | Notch | HomeButton | Duo | DuoOpen | Pixel | PixelFold)
     }
 
+    pub fn is_watch(self) -> bool {
+        matches!(self.kind, Watch | Ultra)
+    }
+
     pub fn phone_from_attributes(attributes: &crate::Props) -> Option<Self> {
         Self::by_id(attributes.get(DEVICE_ATTRIBUTE)?).filter(|device| device.is_phone())
+    }
+
+    pub fn watch_from_attributes(attributes: &crate::Props) -> Option<Self> {
+        Self::by_id(attributes.get(DEVICE_ATTRIBUTE)?).filter(|device| device.is_watch())
+    }
+
+    pub fn watch_preset(attrs: &crate::Props, width: f32, height: f32) -> Option<Self> {
+        if let Some(watch) = Self::watch_from_attributes(attrs) {
+            return Some(watch);
+        }
+        super::FRAME_PRESET_GROUPS
+            .iter()
+            .filter(|group| group.id == "smartwatch")
+            .flat_map(|group| group.presets)
+            .find(|p| p.width as f32 == width && p.height as f32 == height)
+            .and_then(|p| p.mockup())
     }
 
     pub fn android(self) -> bool {

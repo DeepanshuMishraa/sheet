@@ -17,6 +17,10 @@ figure{margin:0}
 figcaption{margin:0 0 8px}
 .screen{display:block;width:var(--width);height:var(--height);border:0;background:white;box-shadow:0 0 0 1px color-mix(in srgb,CanvasText 18%,transparent)}
 .stage-wrap{position:relative;display:inline-block}
+.stage-wrap.watch{padding:14px;border-radius:calc(var(--watch-radius,48px) + 14px);background:linear-gradient(135deg,#3e4147,#17191d 52%,#2e3137);box-shadow:0 16px 36px rgba(0,0,0,.38),inset 0 0 0 1px rgba(255,255,255,.14)}
+.stage-wrap.watch .screen{border-radius:var(--watch-radius,48px);overflow:hidden;box-shadow:0 0 0 3px #08090b}
+.stage-wrap.watch.always-on .screen{opacity:.52;filter:brightness(.72) saturate(.5);transition:opacity 180ms ease,filter 180ms ease}
+#watch-crown{position:absolute;top:24%;right:-10px;width:10px;height:44px;border-radius:4px;background:linear-gradient(180deg,#595e66,#22252b,#4b5058);box-shadow:1px 2px 6px rgba(0,0,0,.4);cursor:ns-resize}
 .resize-handle{position:absolute;z-index:10;background:transparent;touch-action:none}
 .resize-handle[data-edge="e"]{top:0;right:-6px;width:12px;height:100%;cursor:ew-resize}
 .resize-handle[data-edge="s"]{left:0;bottom:-6px;height:12px;width:100%;cursor:ns-resize}
@@ -35,12 +39,14 @@ body.resizing iframe{pointer-events:none;user-select:none}
 <header>
   <label>Viewport <select id="device">
     <option value="frame">Frame size</option>
+    <option value="watch">Watch</option>
     <option value="phone">Phone</option>
     <option value="tablet">Tablet</option>
     <option value="desktop">Desktop</option>
   </select></label>
   <button type="button" id="restart">Restart</button>
   <button type="button" id="hotspots" aria-pressed="false">Hotspots</button>
+  <button type="button" id="always-on" aria-pressed="false" hidden>Always-On</button>
   <span id="size-readout" hidden></span>
   <button type="button" id="reset-size" hidden>Reset size</button>
   <span id="status" role="status"></span>
@@ -54,6 +60,7 @@ body.resizing iframe{pointer-events:none;user-select:none}
     <figcaption id="browser-caption" hidden>Browser Play</figcaption>
     <div class="stage-wrap" id="stage-wrap">
       <iframe class="screen" id="design" title="Interactive design preview" sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox" src="@BASE@/@FRAME@?device=@DEVICE@"></iframe>
+      <div id="watch-crown" hidden title="Scroll to rotate Digital Crown" aria-label="Digital Crown"></div>
       <div class="resize-handle" data-edge="e" hidden aria-label="Resize width"></div>
       <div class="resize-handle" data-edge="s" hidden aria-label="Resize height"></div>
       <div class="resize-handle" data-edge="se" hidden aria-label="Resize width and height"></div>
@@ -65,6 +72,9 @@ const design = document.getElementById("design");
 const status = document.getElementById("status");
 const device = document.getElementById("device");
 const hotspots = document.getElementById("hotspots");
+const alwaysOnBtn = document.getElementById("always-on");
+const stageWrap = document.getElementById("stage-wrap");
+const watchCrown = document.getElementById("watch-crown");
 const sizeReadout = document.getElementById("size-readout");
 const resetSize = document.getElementById("reset-size");
 const resizeHandles = Array.from(document.querySelectorAll(".resize-handle"));
@@ -150,6 +160,31 @@ for (const handle of resizeHandles) {
 resetSize.addEventListener("click", () => {
   if (resizeConstraints) applyLiveResize(resizeConstraints.default[0], resizeConstraints.default[1]);
 });
+function updateWatchUi(radius) {
+  const isWatch = device.value === "watch" || typeof radius === "number";
+  stageWrap.classList.toggle("watch", isWatch);
+  alwaysOnBtn.hidden = !isWatch;
+  watchCrown.hidden = !isWatch;
+  if (isWatch) {
+    stageWrap.style.setProperty("--watch-radius", (typeof radius === "number" ? radius : 48) + "px");
+    const aod = alwaysOnBtn.getAttribute("aria-pressed") === "true";
+    stageWrap.classList.toggle("always-on", aod);
+    send({ type: "sheet-play-aod", enabled: aod });
+  } else {
+    stageWrap.classList.remove("always-on");
+    alwaysOnBtn.setAttribute("aria-pressed", "false");
+  }
+}
+alwaysOnBtn.addEventListener("click", () => {
+  const next = alwaysOnBtn.getAttribute("aria-pressed") !== "true";
+  alwaysOnBtn.setAttribute("aria-pressed", String(next));
+  stageWrap.classList.toggle("always-on", next);
+  send({ type: "sheet-play-aod", enabled: next });
+});
+watchCrown.addEventListener("wheel", event => {
+  event.preventDefault();
+  send({ type: "sheet-play-crown", deltaY: event.deltaY });
+}, { passive: false });
 function showHotspots() {
   return hotspots.getAttribute("aria-pressed") === "true";
 }
@@ -166,6 +201,7 @@ window.addEventListener("message", event => {
     }
     viewport(event.data.size);
     updateResizeUi(event.data.resize || null);
+    updateWatchUi(event.data.watch);
     reference();
   }
   if (event.data?.type === "sheet-play-ready") {

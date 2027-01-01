@@ -38,7 +38,7 @@
       "ifChangedSince":{"type":"integer","minimum":0},
       "includeSources":{"type":"boolean","default":false},
       "partial":{"type":"boolean"},
-      "device":{"type":"string","enum":["frame","phone","tablet","desktop"]},
+      "device":{"type":"string","enum":["frame","watch","phone","tablet","desktop"]},
       "compare":{"type":"boolean"}
     }},
     "annotations":{"readOnlyHint":true},

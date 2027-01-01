@@ -9,7 +9,7 @@ use std::time::Duration;
 use rune::{Drag, Key, KeyEvent, Phase, Tx};
 use sheet_css::cascade::{DynamicState, LiveInputs};
 use sheet_css::style::Overflow;
-use sheet_model::frames::{DeviceFrame, IPHONE_18_PRO, ResizeConstraints};
+use sheet_model::frames::{APPLE_WATCH_46, DeviceFrame, IPHONE_18_PRO, ResizeConstraints};
 use sheet_model::controls::{Change, Controls};
 use sheet_model::interactions::{Action, CrownDirection, PreviewDevice, SwipeDirection, Transition, Trigger, web_url};
 use sheet_model::{Document, Node, NodeId, PageId};
@@ -87,6 +87,7 @@ pub(crate) struct Prototype {
     crown_at: f64,
     play_sizes: HashMap<NodeId, (f32, f32)>,
     window_resize: Option<WindowResize>,
+    always_on: bool,
     timers: Vec<(f64, NodeId, String, u32)>,
     visible: HashSet<NodeId>,
     scroll_triggers: Vec<NodeId>,
@@ -134,6 +135,7 @@ pub(crate) enum Device {
     Desktop,
     Tablet,
     Phone,
+    Watch,
 }
 
 impl Device {
@@ -141,6 +143,7 @@ impl Device {
     fn of(width: f32, height: f32) -> Option<Self> {
         match PreviewDevice::for_screen(width, height) {
             PreviewDevice::Frame => None,
+            PreviewDevice::Watch => Some(Self::Watch),
             PreviewDevice::Phone => Some(Self::Phone),
             PreviewDevice::Tablet => Some(Self::Tablet),
             PreviewDevice::Desktop => Some(Self::Desktop),
@@ -152,6 +155,7 @@ impl Device {
             Self::Desktop => tr!("Desktop"),
             Self::Tablet => tr!("Tablet"),
             Self::Phone => tr!("Phone"),
+            Self::Watch => tr!("Watch"),
         }
     }
 
@@ -160,13 +164,24 @@ impl Device {
             Self::Desktop => "desktop",
             Self::Tablet => "tablet",
             Self::Phone => "phone",
+            Self::Watch => "watch",
         }
     }
 }
 
 fn screen_preset(doc: &Document, frame: &str, width: f32, height: f32) -> Option<DeviceFrame> {
     let node = doc.nodes.get(frame)?;
-    DeviceFrame::of(node).or_else(|| DeviceFrame::mobile_preset(&node.as_element()?.attributes, width, height))
+    let attrs = &node.as_element()?.attributes;
+    DeviceFrame::of(node)
+        .or_else(|| DeviceFrame::mobile_preset(attrs, width, height))
+        .or_else(|| DeviceFrame::watch_preset(attrs, width, height))
+}
+
+fn watch_size(doc: &Document, frame: &str, width: f32, height: f32) -> (f32, f32) {
+    let watch = screen_preset(doc, frame, width, height)
+        .filter(|d| d.is_watch())
+        .map_or(APPLE_WATCH_46, |d| d.preset);
+    watch.screen_size(width)
 }
 
 fn phone_size(doc: &Document, frame: &str, width: f32, height: f32) -> (f32, f32) {
@@ -302,6 +317,7 @@ impl Prototype {
             crown_at: 0.0,
             play_sizes: HashMap::new(),
             window_resize: None,
+            always_on: false,
             timers: Vec::new(),
             visible: HashSet::new(),
             scroll_triggers: Vec::new(),
@@ -361,6 +377,12 @@ impl Prototype {
         (ed.screen_device(&self.current) == Some(Device::Phone)).then(|| phone_size(&ed.doc, &self.current, w, h))
     }
 
+    fn watch_viewport(&self, ed: &Editor) -> Option<(f32, f32)> {
+        if self.inline { return None; }
+        let [_, _, w, h] = ed.layout.boxes[*ed.layout.by_node.get(&self.current)?].rect;
+        (ed.screen_device(&self.current) == Some(Device::Watch)).then(|| watch_size(&ed.doc, &self.current, w, h))
+    }
+
     pub(crate) fn resize_constraints(&self, doc: &Document) -> Option<ResizeConstraints> {
         (!self.inline)
             .then(|| doc.nodes.get(&self.current).and_then(ResizeConstraints::of))
@@ -381,7 +403,7 @@ impl Prototype {
         let doc: &Document = &ed.doc;
         let mut live = base.clone();
         let current = frame == self.current;
-        // A phone screen plays inside the phone mockup, at the phone's shape, scrolling.
+        // A phone or watch screen plays inside its hardware bezel, at the device's shape, scrolling.
         if let Some(size) = self.phone_viewport(ed).filter(|_| current)
             && let Some(device) = screen_preset(doc, frame, size.0, size.1).or_else(|| IPHONE_18_PRO.device())
             && let Some(Node::Element(root)) = live.nodes.get_mut(&self.current)
@@ -390,6 +412,21 @@ impl Prototype {
                 .entry(sheet_model::frames::DEVICE_ATTRIBUTE.into())
                 .or_insert_with(|| device.id.into());
             PreviewDevice::Phone.apply_viewport(root, size);
+        } else if let Some(size) = self.watch_viewport(ed).filter(|_| current)
+            && let Some(device) = screen_preset(doc, frame, size.0, size.1)
+                .filter(|d| d.is_watch())
+                .or_else(|| APPLE_WATCH_46.mockup())
+            && let Some(Node::Element(root)) = live.nodes.get_mut(&self.current)
+        {
+            root.attributes
+                .entry(sheet_model::frames::DEVICE_ATTRIBUTE.into())
+                .or_insert_with(|| device.id.into());
+            PreviewDevice::Watch.apply_viewport(root, size);
+            if self.always_on {
+                root.attributes.insert("data-sheet-always-on".into(), "true".into());
+                root.styles.insert("opacity".into(), "0.55 !important".into());
+                root.styles.insert("filter".into(), "brightness(0.72) saturate(0.5) !important".into());
+            }
         } else if let Some((width, height)) = self.resizable_viewport(doc).filter(|_| current)
             && let Some(Node::Element(root)) = live.nodes.get_mut(&self.current)
         {
@@ -472,6 +509,9 @@ impl Prototype {
     fn viewport(&self, ed: &Editor) -> (f32, f32) {
         if self.inline { return sheet_render::page_box(&ed.doc, &ed.page); }
         if let Some(size) = self.phone_viewport(ed) {
+            return size;
+        }
+        if let Some(size) = self.watch_viewport(ed) {
             return size;
         }
         if let Some(size) = self.resizable_viewport(&ed.doc) {
@@ -1133,6 +1173,12 @@ impl Editor {
         let (top, bottom, side) = (68.0, 28.0, 32.0);
         let rect = [x, y, w, h];
         let [x, y, w, h] = if let Some(device) = self.doc.nodes.get(&play.current).and_then(DeviceFrame::of) {
+            device.bounds(rect)
+        } else if let Some(device) = play.watch_viewport(self).and_then(|(vw, vh)| {
+            screen_preset(&self.doc, &play.current, vw, vh)
+                .filter(|d| d.is_watch())
+                .or_else(|| APPLE_WATCH_46.mockup())
+        }) {
             device.bounds(rect)
         } else if play.phone_viewport(self).is_some() {
             let pad = 0.06 * w;
@@ -2138,7 +2184,38 @@ pub(crate) fn play_bar(t: &crate::theme::Theme, ed: &Editor) -> rune::El {
         })))
         .pin(None, Some(16.0), Some(16.0), None);
     let mut bar = el().w_full().h_full().child(exit).child(previews);
-    if let Some(constraints) = play.resize_constraints(&ed.doc) {
+    if current == Some(Device::Watch) {
+        let on = play.always_on;
+        let aod = chrome_glass(
+            t,
+            row()
+                .key("prototype/watch/always-on")
+                .h(28.)
+                .px(12.)
+                .gap(6.)
+                .radius(10.)
+                .items_center()
+                .fill(if on { t.card } else { Color::TRANSPARENT })
+                .hover(if on { t.card } else { t.hover })
+                .focusable(true)
+                .felt()
+                .label(tr!("Always-On"))
+                .child(crate::icons::icon("moon", 13., if on { t.ink } else { t.muted_fg }))
+                .child(label(tr!("Always-On"), ty::SM, if on { t.ink } else { t.muted_fg }))
+                .on_press(|s: &mut App, tx: &mut Tx| {
+                    if let Some(ed) = s.editor_mut()
+                        && let Some(mut play) = ed.prototype.take()
+                    {
+                        play.always_on = !play.always_on;
+                        play.refresh(ed, tx.clock());
+                        ed.invalidate_play(&mut play);
+                        ed.show_prototype(play);
+                    }
+                }),
+            10.,
+        );
+        bar = bar.child(col().pin(Some(0.), None, Some(0.), Some(16.)).items_center().child(aod));
+    } else if let Some(constraints) = play.resize_constraints(&ed.doc) {
         let (w, h) = play
             .resizable_viewport(&ed.doc)
             .unwrap_or((constraints.default.width, constraints.default.height));

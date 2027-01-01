@@ -2541,6 +2541,32 @@ fn resize_constraints_validate_clamp_and_strip_on_export() {
 }
 
 #[test]
+fn watch_preview_device_detects_presets_and_applies_scroll_viewport() {
+    use crate::frames::{APPLE_WATCH_46, FrameSpec, find_preset, frame_node_with_device};
+    use crate::interactions::PreviewDevice;
+
+    assert_eq!(PreviewDevice::from_key("watch"), Some(PreviewDevice::Watch));
+    assert_eq!(PreviewDevice::for_screen(208.0, 248.0), PreviewDevice::Watch);
+    assert_eq!(PreviewDevice::for_screen(162.0, 197.0), PreviewDevice::Watch);
+    assert_eq!(PreviewDevice::for_screen(211.0, 257.0), PreviewDevice::Watch);
+    assert_eq!(PreviewDevice::for_screen(100.0, 40.0), PreviewDevice::Frame);
+    assert_eq!(find_preset("watch"), Some(APPLE_WATCH_46));
+
+    let ultra = find_preset("Apple Watch Ultra 3").unwrap().mockup().unwrap();
+    assert!(ultra.is_watch() && !ultra.is_mobile());
+    let mut node = frame_node_with_device(
+        FrameSpec { parent: None, order: 1.0, name: "Watch", width: 211.0, height: 500.0, left: 0.0, top: 0.0 },
+        Some(ultra),
+    );
+    let Node::Element(el) = &mut node else { panic!("element") };
+    assert_eq!(PreviewDevice::Watch.viewport(Some(el)), (211.0, 257.0));
+    PreviewDevice::Watch.apply(el);
+    assert_eq!(el.styles["overflow-y"], "scroll !important");
+    assert_eq!(el.styles["width"], "211px !important");
+    assert_eq!(el.styles["height"], "257px !important");
+}
+
+#[test]
 fn deleting_page_one_promotes_the_next_page_and_deleting_a_page_removes_its_layers() {
     use crate::frames::{FrameSpec, PageSpec, frame_node, page_node};
 

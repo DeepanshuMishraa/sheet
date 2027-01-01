@@ -1090,3 +1090,61 @@ fn desktop_window_resize_in_play_clamps_bounds_and_reflows_container_queries() {
     assert!(sidebar_shown(&rt));
     assert_eq!(editor(&rt).doc, saved);
 }
+
+#[test]
+fn watch_preview_mode_shows_bezel_simulates_crown_and_toggles_always_on() {
+    use sheet_model::{
+        Operation, Transaction,
+        frames::{APPLE_WATCH_46, DEVICE_ATTRIBUTE},
+        interactions::{Action, CrownDirection, Interaction, Trigger},
+    };
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    let mut frame = String::new();
+    app.with_editor(|ed, db| {
+        ed.add_preset_frame(db, APPLE_WATCH_46, false);
+        frame = ed.selected.clone().expect("watch frame");
+        assert!(ed.paste_html(db, "<div style='height:480px'>Workout</div>"));
+        ed.transact(db, Transaction::new("Wire crown", vec![Operation::InteractionSet {
+            id: frame.clone(),
+            interactions: vec![Interaction {
+                id: "crown-down".into(),
+                trigger: Trigger::Crown { direction: CrownDirection::Down },
+                action: Action::SetAttribute {
+                    target: frame.clone(),
+                    name: "data-crown".into(),
+                    value: Some("turned".into()),
+                },
+            }],
+        }]));
+        ed.select(Some(frame.clone()));
+    });
+    let saved = app.editor().unwrap().doc.clone();
+    let mut rt = Runtime::new(app, crate::view, (1280., 800.), rune::Env::default());
+    rt.on_key = Some(crate::on_key);
+    rt.poll = Some(crate::poll);
+    rt.frame(0.);
+    rt.click("canvas/mode/live");
+    rt.frame(0.2);
+    rt.click("canvas/maximize");
+    rt.frame(0.4);
+
+    // Watch bezel applied automatically in maximized Play and Always-On toggle shown.
+    let live_root = |rt: &Runtime<App>| session(rt).render.as_ref().unwrap().0.element(&frame).unwrap().clone();
+    assert_eq!(live_root(&rt).attributes.get(DEVICE_ATTRIBUTE).map(String::as_str), Some("watch-46"));
+    assert!(rt.find("prototype/watch/always-on").is_some());
+    assert_eq!(live_root(&rt).attributes.get("data-sheet-always-on"), None);
+
+    // Toggle Always-On dims watch face and sets data-sheet-always-on without mutating doc.
+    rt.click("prototype/watch/always-on");
+    rt.frame(0.016);
+    assert_eq!(live_root(&rt).attributes.get("data-sheet-always-on").map(String::as_str), Some("true"));
+    assert_eq!(live_root(&rt).styles.get("opacity").map(String::as_str), Some("0.55 !important"));
+
+    // Scroll wheel simulates Digital Crown rotation.
+    let (cx, cy) = point(&rt, &frame);
+    rt.wheel_event(WheelEvent::new(0., -40.).at(cx, cy));
+    rt.frame(0.016);
+    assert_eq!(live_root(&rt).attributes.get("data-crown").map(String::as_str), Some("turned"));
+    assert_eq!(editor(&rt).doc, saved);
+}
