@@ -9415,6 +9415,35 @@ fn play_explorer_preserves_timers_focus_and_hover_even_without_dom_diffs() {
 }
 
 #[test]
+fn play_visual_states_do_not_mask_broken_controls_or_crowd_out_actions() {
+    use play::{ExploreOptions, PlaySurface, explore_in};
+    let html = format!(r#"<main>{}
+        <button id="broken" aria-controls="missing">Broken</button>
+        <button aria-controls="first" aria-expanded="false">Open</button>
+        <div id="first" hidden><button aria-controls="second" aria-expanded="false">More</button></div>
+        <div id="second" hidden>Details</div></main>"#, "<button>Save</button>".repeat(26));
+    let base = Document::empty("d", "Buttons", 0.);
+    let plan = base.import_html(&html, html::Target::Append { parent: None }).unwrap();
+    let doc = base.apply(&Transaction::new("Buttons", plan.operations)).unwrap().document;
+    let id = |name: &str| doc.nodes.values().filter_map(Node::as_element)
+        .find(|e| e.attributes.get("id").is_some_and(|v| v == name)).unwrap().id.clone();
+    let graph = explore_in(&doc, &ExploreOptions::default(), Some(&|_, live| {
+        let mut surface = PlaySurface::default();
+        for e in live.nodes.values().filter_map(Node::as_element) {
+            surface.drawn.insert(e.id.clone());
+            if e.tag == "button" {
+                surface.focus.insert(e.id.clone());
+                surface.hover.insert(e.id.clone());
+            }
+        }
+        surface
+    })).unwrap().result;
+    assert!(graph.summary.truncated);
+    assert!(graph.dead_controls.iter().any(|c| c.node_id == id("broken")));
+    assert!(graph.states.iter().any(|s| s.path.len() == 2 && s.shown_nodes.contains(&id("second"))));
+}
+
+#[test]
 fn play_keyboard_and_labels_respect_native_control_semantics() {
     use play::{StepEffect, TraceOptions};
     let base = Document::empty("d", "Controls", 0.);

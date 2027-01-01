@@ -459,7 +459,7 @@ pub struct TraceStepResult {
     pub resolved_target: Option<NodeId>,
     pub effect: StepEffect,
     #[serde(skip)]
-    dismiss_only: bool,
+    control_acted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     pub frame_id: NodeId,
@@ -1458,18 +1458,16 @@ impl PlaySession {
         let hover_changed = before_hover != self.hovered && self.surface.as_ref()
             .is_some_and(|s| before_hover.iter().chain(&self.hovered).any(|id| s.hover.contains(id)));
 
-        let changed = !changed_attributes.is_empty()
+        let action_changed = !changed_attributes.is_empty()
             || !changed_texts.is_empty()
             || navigated_to.is_some()
             || mode_changed
             || viewport_changed
-            || focus_changed
-            || hover_changed
             || !effects.opened_urls.is_empty()
             || !effects.animations.is_empty()
             || !effects.scrolled_to.is_empty();
 
-        let effect = if changed {
+        let effect = if action_changed || focus_changed || hover_changed {
             StepEffect::Changed
         } else {
             StepEffect::Noop
@@ -1480,7 +1478,7 @@ impl PlaySession {
             step: step.clone(),
             resolved_target,
             effect,
-            dismiss_only: effects.dismiss_only,
+            control_acted: action_changed && !effects.dismiss_only,
             reason,
             frame_id: self.current_frame.clone(),
             navigated_to,
@@ -2097,6 +2095,8 @@ fn collect_candidates(
     };
 
     let mut out = Vec::new();
+    // Keep visual probes after authored interactions and built-in controls.
+    let mut visual = Vec::new();
     let mut needs_tab = false;
     let mut clicked_nodes: HashSet<NodeId> = HashSet::new();
     let mut hovered_nodes: HashSet<NodeId> = HashSet::new();
@@ -2275,7 +2275,8 @@ fn collect_candidates(
                         })
                     });
                 if is_implicit || unbound || focus_click {
-                    out.push(CandidateInput {
+                    let candidates = if is_implicit { &mut out } else { &mut visual };
+                    candidates.push(CandidateInput {
                         step: PlayStep::Click { locator: StepTarget::node(id.clone()), capture: false },
                         control_id: Some(id.clone()),
                         track_dead: is_implicit && !static_opt_out,
@@ -2292,7 +2293,8 @@ fn collect_candidates(
                 && (css_hover || hovers.get(&id).and_then(|target| live.element(target)).is_some_and(controls::is_floating))
                 && hovered_nodes.insert(id.clone())
             {
-                out.push(CandidateInput {
+                let candidates = if hovers.contains_key(&id) { &mut out } else { &mut visual };
+                candidates.push(CandidateInput {
                     step: PlayStep::Hover {
                         locator: StepTarget::node(id.clone()),
                         capture: false,
@@ -2322,7 +2324,7 @@ fn collect_candidates(
         movement(PlayStep::Click { locator: StepTarget::node(frame_id), capture: false });
     }
 
-    // 4. Pending AfterDelay timers in this frame.
+    // Pending AfterDelay timers in this frame.
     if inputs.contains(&InputKind::Delay) && !session.timers.is_empty() {
         let mut due_times: Vec<u64> = session
             .timers
@@ -2344,6 +2346,7 @@ fn collect_candidates(
         }
     }
 
+    out.extend(visual);
     out
 }
 
@@ -2381,8 +2384,7 @@ pub fn explore_in(doc: &Document, options: &ExploreOptions, measure: Option<&Mea
         overflow_incomplete: false, overflow_error: None,
     }];
 
-    let mut queue: VecDeque<usize> = VecDeque::new();
-    queue.push_back(0);
+    let mut queue = VecDeque::from([(0usize, false)]);
 
     let mut transitions: Vec<StateTransition> = Vec::new();
     let mut no_op_interactions: Vec<NoOpInteraction> = Vec::new();
@@ -2398,7 +2400,7 @@ pub fn explore_in(doc: &Document, options: &ExploreOptions, measure: Option<&Mea
     let mut states_with_exit = HashSet::new();
     let mut ever_visible = HashSet::new();
 
-    while let Some(state_idx) = queue.pop_front() {
+    while let Some((state_idx, _)) = queue.pop_front() {
         let state_depth = states[state_idx].depth;
         let state_id = states[state_idx].id.clone();
         let state_frame = states[state_idx].frame_id.clone();
@@ -2415,6 +2417,7 @@ pub fn explore_in(doc: &Document, options: &ExploreOptions, measure: Option<&Mea
         }
         let candidates = collect_candidates(doc, &live, &session, subtree_scope.as_ref(), &options.inputs);
 
+        let mut pending_action = queue.iter().any(|&(_, action)| action);
         for cand in candidates {
             if cand.unbound_probe {
                 if let Some(cid) = &cand.control_id {
@@ -2449,7 +2452,7 @@ pub fn explore_in(doc: &Document, options: &ExploreOptions, measure: Option<&Mea
                 let entry = control_outcomes
                     .entry((state_frame.clone(), cid.clone()))
                     .or_insert((false, cand.dead_reason));
-                if changed && !step_res.dismiss_only {
+                if step_res.control_acted {
                     entry.0 = true;
                 }
             }
@@ -2466,6 +2469,13 @@ pub fn explore_in(doc: &Document, options: &ExploreOptions, measure: Option<&Mea
                 continue;
             }
 
+            // With a functional successor waiting, leave room for its next steps.
+            // Otherwise a generic button:hover rule can use the entire budget at depth 1.
+            let reserve = if pending_action && !step_res.control_acted
+                && matches!(cand.step, PlayStep::Hover { .. } | PlayStep::Click { .. })
+            {
+                max_depth.saturating_sub(state_depth + 1).min(max_states / 2)
+            } else { 0 };
             let target_idx = if let Some(&existing) = seen.get(&next_key) {
                 existing
             } else if state_depth >= max_depth {
@@ -2474,7 +2484,7 @@ pub fn explore_in(doc: &Document, options: &ExploreOptions, measure: Option<&Mea
                     truncation_reason = Some("maxDepth".into());
                 }
                 continue;
-            } else if states.len() >= max_states {
+            } else if states.len() >= max_states - reserve {
                 truncated = true;
                 truncation_reason = Some("maxStates".into());
                 continue;
@@ -2504,7 +2514,8 @@ pub fn explore_in(doc: &Document, options: &ExploreOptions, measure: Option<&Mea
                 });
                 next_session.surface = None;
                 sessions.push(next_session);
-                queue.push_back(new_idx);
+                pending_action |= step_res.control_acted;
+                queue.push_back((new_idx, step_res.control_acted));
                 new_idx
             };
 

@@ -138,7 +138,10 @@ source element, while the changes they make in Play are temporary.
   `unreachableFrames`. Pass `contactSheet: true` for a single labeled PNG grid
   rendered by Sheet's native pipeline. Check `summary.truncated` and the
   `inputs` filter before acting on a warning. A frame, panel or exit that the
-  search missed may still be reachable outside the paths it tried.
+  search missed may still be reachable outside the paths it tried. When the
+  budget is tight, the explorer reserves room for follow-up actions and may
+  skip purely visual hover and focus states. Use `inputs: ["hover"]` to
+  inspect hover paths separately.
   Replay a **nonempty** path as `steps` on the same design revision with the
   same `rootId` and `device`. The initial state has an empty path and needs
   no replay.
