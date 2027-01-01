@@ -5327,10 +5327,12 @@ fn dragging_a_selected_html_frame_moves_the_frame_instead_of_marqueeing() {
 fn clicking_a_child_of_a_selected_html_frame_still_drills_in() {
     let mut app = App::init_at(":memory:".into(), true);
     app.create();
+    let mut header_id = String::new();
     app.with_editor(|ed, db| {
         let html = "<div id='card' style='position:absolute;left:40px;top:40px;width:320px;height:220px;background:#f2f2f2'><div id='header' style='position:absolute;left:10px;top:10px;width:300px;height:60px;background:#dddddd'><span id='title' style='display:block;width:120px;height:20px'>Hello</span></div></div>";
         let plan = ed.doc.import_html(html, sheet_model::html::Target::Append { parent: None }).expect("import");
         ed.transact(db, sheet_model::Transaction::new("Import", plan.operations));
+        header_id = ed.index.children(&ed.doc.roots[0])[0].clone();
         ed.select(Some(ed.doc.roots[0].clone()));
         ed.fitted = true;
         ed.set_camera([20., 20.], 1.);
@@ -5347,5 +5349,5 @@ fn clicking_a_child_of_a_selected_html_frame_still_drills_in() {
     rt.pointer_up(sx, sy);
     rt.frame(0.016);
     let ed = rt.state.editor().expect("editor");
-    assert_ne!(ed.selected.as_ref(), Some(&root), "a plain click still drills in");
+    assert_eq!(ed.selected.as_ref(), Some(&header_id), "a plain click drills into the immediate child");
 }
