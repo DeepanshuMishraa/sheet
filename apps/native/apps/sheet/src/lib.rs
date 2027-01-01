@@ -1432,7 +1432,10 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let key = shortcuts::shortcut(ev, tx);
     let command = key.as_ref().and_then(|k| s.prefs.shortcuts.owner(k))
         .or_else(|| key.as_ref().filter(|k| s.prefs.shortcuts.zoom_with_alt(k)).map(|_| Command::Zoom));
-    if command == Some(Command::Settings) && (!in_field && s.palette.is_none() || shortcuts::field_chord(ev)) {
+    let play_claims_settings = s.editor().is_some_and(|e| {
+        (e.presenting() || (e.live_canvas && tx.focused().is_none())) && e.prototype_binds_key(ev)
+    });
+    if command == Some(Command::Settings) && !play_claims_settings && (!in_field && s.palette.is_none() || shortcuts::field_chord(ev)) {
         return Command::Settings.run(s, tx);
     }
     if s.palette.is_some() {
@@ -1451,6 +1454,9 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if command == Some(Command::Play) { return Command::Play.run(s, tx); }
+        if tx.focused().is_none() && s.editor().is_some_and(|e| e.prototype_binds_key(ev)) {
+            return s.editor_mut().is_some_and(|e| e.prototype_key(ev, tx));
+        }
         // A focused control owns text, Tab and activation keys. Keep workspace
         // and camera shortcuts available without sending edits to hidden layers.
         let focused = s.editor().and_then(|e| e.prototype.as_ref()).is_some_and(|p| p.focused.is_some());

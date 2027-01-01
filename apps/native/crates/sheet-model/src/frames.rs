@@ -12,8 +12,171 @@ pub const DEVICE_ATTRIBUTE: &str = "data-sheet-device";
 /// A landscape screen can have the same size as a laptop. Preserve the
 /// selected preset independently of the layer name when the casing is off.
 pub const SCREEN_PRESET_ATTRIBUTE: &str = "data-sheet-screen-preset";
+/// Live Play window resize bounds (`{ min, default, max? }`). Markup exports omit this attribute.
+pub const RESIZE_CONSTRAINTS_ATTRIBUTE: &str = "data-sheet-resize-constraints";
+/// Terminal / TUI cell grid metadata (`"<cols>x<rows>"`). Markup exports omit this attribute.
+pub const TERMINAL_ATTRIBUTE: &str = "data-sheet-terminal";
+pub const TERMINAL_CELL_WIDTH: f64 = 9.0;
+pub const TERMINAL_CELL_HEIGHT: f64 = 18.0;
 pub const PIXEL_11: FramePreset = p("Google Pixel 11", 412.0, 924.0);
 pub const IPHONE_18_PRO: FramePreset = p("iPhone 18 Pro", 402.0, 874.0);
+pub const APPLE_WATCH_46: FramePreset = p("Apple Watch 46mm", 208.0, 248.0);
+pub const TERMINAL_80X24: FramePreset = p("Terminal 80×24", 80.0 * TERMINAL_CELL_WIDTH, 24.0 * TERMINAL_CELL_HEIGHT);
+const TERMINAL_PRESETS: &[(FramePreset, TerminalGrid)] = &[
+    (TERMINAL_80X24, TerminalGrid::new(80, 24)),
+    (p("Terminal 100×30", 100.0 * TERMINAL_CELL_WIDTH, 30.0 * TERMINAL_CELL_HEIGHT), TerminalGrid::new(100, 30)),
+    (p("Terminal 120×40", 120.0 * TERMINAL_CELL_WIDTH, 40.0 * TERMINAL_CELL_HEIGHT), TerminalGrid::new(120, 40)),
+    (p("Terminal 160×48", 160.0 * TERMINAL_CELL_WIDTH, 48.0 * TERMINAL_CELL_HEIGHT), TerminalGrid::new(160, 48)),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SizeConstraint {
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResizeConstraints {
+    pub min: SizeConstraint,
+    pub default: SizeConstraint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<SizeConstraint>,
+}
+
+impl ResizeConstraints {
+    pub fn validate(&self) -> Result<(), String> {
+        let valid_axis = |v: f32| v.is_finite() && (1.0..=8192.0).contains(&v);
+        if !valid_axis(self.min.width) || !valid_axis(self.min.height)
+            || !valid_axis(self.default.width) || !valid_axis(self.default.height)
+            || self.max.is_some_and(|m| !valid_axis(m.width) || !valid_axis(m.height))
+        {
+            return Err("resizeConstraints widths and heights must be finite numbers between 1 and 8192.".into());
+        }
+        if self.min.width > self.default.width || self.min.height > self.default.height {
+            return Err("resizeConstraints.min must not exceed resizeConstraints.default.".into());
+        }
+        if let Some(max) = self.max
+            && (self.default.width > max.width || self.default.height > max.height)
+        {
+            return Err("resizeConstraints.default must not exceed resizeConstraints.max.".into());
+        }
+        Ok(())
+    }
+
+    pub fn clamp(&self, width: f32, height: f32) -> (f32, f32) {
+        let max_w = self.max.map_or(8192.0, |m| m.width);
+        let max_h = self.max.map_or(8192.0, |m| m.height);
+        (
+            width.round().clamp(self.min.width, max_w),
+            height.round().clamp(self.min.height, max_h),
+        )
+    }
+
+    pub fn encode(&self) -> Result<String, String> {
+        self.validate()?;
+        serde_json::to_string(self).map_err(|e| e.to_string())
+    }
+
+    pub fn decode(raw: &str) -> Option<Self> {
+        let parsed: Self = serde_json::from_str(raw).ok()?;
+        parsed.validate().ok()?;
+        Some(parsed)
+    }
+
+    pub fn of(node: &Node) -> Option<Self> {
+        node.as_element()?
+            .attributes
+            .get(RESIZE_CONSTRAINTS_ATTRIBUTE)
+            .and_then(|raw| Self::decode(raw))
+    }
+
+    /// Resize constraints that apply to live desktop window resizing (excluding cased devices and terminals).
+    pub fn for_window(node: &Node) -> Option<Self> {
+        if DeviceFrame::of(node).is_some() || TerminalGrid::of(node).is_some() {
+            return None;
+        }
+        Self::of(node)
+    }
+
+    /// Apply a live desktop window viewport size and container query context to a frame root.
+    pub fn apply_viewport(element: &mut crate::ElementNode, (width, height): (f32, f32)) {
+        element
+            .styles
+            .entry("container-type".into())
+            .or_insert_with(|| "inline-size".into());
+        for (key, value) in [
+            ("width", format!("{width}px")),
+            ("height", format!("{height}px")),
+            ("min-width", "0".into()),
+            ("min-height", "0".into()),
+            ("max-width", "none".into()),
+            ("max-height", "none".into()),
+            ("box-sizing", "border-box".into()),
+        ] {
+            element
+                .styles
+                .insert(key.into(), format!("{value} !important"));
+        }
+    }
+
+    pub fn wire_value(&self) -> String {
+        match self.max {
+            Some(max) => format!(
+                "{},{},{},{},{},{}",
+                self.min.width, self.min.height, self.default.width, self.default.height, max.width, max.height
+            ),
+            None => format!(
+                "{},{},{},{}",
+                self.min.width, self.min.height, self.default.width, self.default.height
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TerminalGrid {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl TerminalGrid {
+    pub const fn new(cols: u16, rows: u16) -> Self {
+        Self { cols, rows }
+    }
+
+    pub const fn pixels(self) -> (f64, f64) {
+        (self.cols as f64 * TERMINAL_CELL_WIDTH, self.rows as f64 * TERMINAL_CELL_HEIGHT)
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let normalized = raw.trim().to_ascii_lowercase().replace('×', "x");
+        let (c, r) = normalized.split_once('x')?;
+        let cols: u16 = c.trim().parse().ok()?;
+        let rows: u16 = r.trim().parse().ok()?;
+        ((20..=400).contains(&cols) && (6..=200).contains(&rows)).then_some(Self { cols, rows })
+    }
+
+    pub fn encode(self) -> String {
+        format!("{}x{}", self.cols, self.rows)
+    }
+
+    pub fn label(self) -> String {
+        format!("{}×{}", self.cols, self.rows)
+    }
+
+    pub fn of(node: &Node) -> Option<Self> {
+        node.as_element()?
+            .attributes
+            .get(TERMINAL_ATTRIBUTE)
+            .and_then(|raw| Self::parse(raw))
+    }
+
+    pub fn for_preset(name: &str) -> Option<Self> {
+        TERMINAL_PRESETS.iter().find_map(|(preset, grid)| (preset.name == name).then_some(*grid))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceKind {
@@ -166,9 +329,15 @@ pub const FRAME_PRESET_GROUPS: &[FramePresetGroup] = &[
     ] },
     FramePresetGroup { id: "presentation", label: "Presentation", presets: &[p("Slide 16:9", 1920.0, 1080.0), p("Slide 4:3", 1024.0, 768.0)] },
     FramePresetGroup { id: "smartwatch", label: "Smartwatch", presets: &[
-        p("Apple Watch Ultra 3", 211.0, 257.0), p("Apple Watch 46mm", 208.0, 248.0), p("Apple Watch 45mm", 198.0, 242.0),
+        p("Apple Watch Ultra 3", 211.0, 257.0), APPLE_WATCH_46, p("Apple Watch 45mm", 198.0, 242.0),
         p("Apple Watch 44mm", 184.0, 224.0), p("Apple Watch 42mm", 187.0, 223.0), p("Apple Watch 41mm", 176.0, 215.0),
         p("Apple Watch 40mm", 162.0, 197.0),
+    ] },
+    FramePresetGroup { id: "terminal", label: "Terminal", presets: &[
+        TERMINAL_PRESETS[0].0,
+        TERMINAL_PRESETS[1].0,
+        TERMINAL_PRESETS[2].0,
+        TERMINAL_PRESETS[3].0,
     ] },
     FramePresetGroup { id: "paper", label: "Paper", presets: &[
         p("A4", 595.0, 842.0), p("A5", 420.0, 595.0), p("A6", 297.0, 420.0), p("Letter", 612.0, 792.0), p("Tabloid", 792.0, 1224.0),
@@ -190,7 +359,14 @@ pub fn find_preset(name: &str) -> Option<FramePreset> {
     match wanted.as_str() {
         "android" | "pixel" => return Some(PIXEL_11),
         "ios" | "iphone" => return Some(IPHONE_18_PRO),
+        "watch" | "apple watch" => return Some(APPLE_WATCH_46),
+        "terminal" | "tui" => return Some(TERMINAL_80X24),
         _ => {}
+    }
+    if let Some(grid) = TerminalGrid::parse(&wanted)
+        && let Some((preset, _)) = TERMINAL_PRESETS.iter().find(|(_, g)| *g == grid)
+    {
+        return Some(*preset);
     }
     FRAME_PRESET_GROUPS.iter().flat_map(|g| g.presets.iter()).find(|p| p.name.to_lowercase() == wanted).copied()
 }
@@ -320,6 +496,8 @@ pub fn frame_node_from_preset(spec: FrameSpec<'_>, preset: Option<FramePreset>, 
     }
     if let Some(device) = device {
         attributes.insert(DEVICE_ATTRIBUTE.into(), device.id.to_owned());
+    } else if let Some(p) = preset && let Some(grid) = TerminalGrid::for_preset(p.name) {
+        attributes.insert(TERMINAL_ATTRIBUTE.into(), grid.encode());
     } else if let Some(p) = preset && p.width >= p.height && p.mockup().is_some_and(DeviceFrame::is_mobile) {
         attributes.insert(SCREEN_PRESET_ATTRIBUTE.into(), p.name.to_owned());
     }

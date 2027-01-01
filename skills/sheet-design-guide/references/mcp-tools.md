@@ -102,7 +102,7 @@ person asks to share or stop sharing.
 | Operation | Required arguments | Optional arguments |
 |---|---|---|
 | `applyWebTransaction` | `designId`, `expectedRevision`, `transaction` | `dryRun`, `checkOverflowIn`, `verbose` |
-| `writeHtml` | `designId`, `html` | `preset`, `name`, `statusBar`, `parentId`, `pageId`, `replaceId`, `label`, `expectedRevision`, `idempotencyKey`, `cssScope`, `preview` |
+| `writeHtml` | `designId`, `html` | `preset`, `name`, `statusBar`, `resizeConstraints`, `parentId`, `pageId`, `replaceId`, `label`, `expectedRevision`, `idempotencyKey`, `cssScope`, `preview` |
 | `editLayer` | `designId`, `expectedRevision`, `nodeId`, `action` | `idempotencyKey`, `mapIds`, `targetId`, `position` |
 | `setText` | `designId`, `nodeId`, `text` | `expectedRevision`, `idempotencyKey` |
 | `styleTextRange` | `designId`, `nodeId`, `start`, `end`, `expectedRevision`, `idempotencyKey` | `color`, `fontWeight` |
@@ -143,7 +143,7 @@ The table lists unconditional schema requirements. Choose the other inputs by in
 | `createPage` | `designId` | `name`, `width`, `height`, `background`, `open` |
 | `listFramePresets` | — | `group` |
 | `captureWebsite` | `designId`, `url` | `pageId`, `replaceId`, `expectedRevision`, `width`, `height`, `fullPage`, `waitMs` |
-| `createFrame` | `designId` | `preset`, [`statusBar`](web-authoring.md#phone-mockups), `width`, `height`, `name`, `pageId`, `left`, `top` |
+| `createFrame` | `designId` | `preset`, [`statusBar`](web-authoring.md#phone-mockups), `resizeConstraints`, `width`, `height`, `name`, `pageId`, `left`, `top` |
 | `finishWork` | `designId` | — |
 
 ## Shaders and assets
@@ -215,7 +215,7 @@ The table lists unconditional schema requirements. Choose the other inputs by in
   Use `query` and `limit` separately to search for alternatives.
 - `writeHtml` takes **one** of `parentId`, `pageId`, `replaceId`, or none
   for Page 1. Add `preset` to make the frame and its content together on Page 1
-  or `pageId`. Only preset writes take `name` and phone `statusBar`. Use
+  or `pageId`. Only preset writes take `name`, phone `statusBar`, and `resizeConstraints`. Use
   `frameId` for the enclosing frame and `rootIds` for its content.
   It and `setText` accept an optional `expectedRevision` and
   `idempotencyKey`. A duplicate returns the original receipt, including

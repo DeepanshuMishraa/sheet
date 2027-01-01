@@ -896,6 +896,18 @@ impl Call<'_> {
         if let Some(options) = args.get("statusBar") {
             configure_bar(&mut node, options)?;
         }
+        let resize_constraints = if let Some(raw) = args.get("resizeConstraints") {
+            let constraints: sheet_model::frames::ResizeConstraints = serde_json::from_value(raw.clone())
+                .map_err(|e| ToolError(format!("Invalid resizeConstraints: {e}. Pass {{min, default, max?}} with {{width, height}}. Nothing was inserted.")))?;
+            let encoded = constraints.encode().map_err(|e| ToolError(format!("{e} Nothing was inserted.")))?;
+            if let Node::Element(frame) = &mut node {
+                frame.attributes.insert(sheet_model::frames::RESIZE_CONSTRAINTS_ATTRIBUTE.into(), encoded);
+                frame.styles.entry("container-type".into()).or_insert_with(|| "inline-size".into());
+            }
+            Some(constraints)
+        } else {
+            None
+        };
         let mockup = device.zip(node.as_element()).map(|(device, frame)| {
             let mut info = device_json(device, device.scale(width, height).max(0.));
             info["statusBar"] = json!(device.status_bar(&frame.attributes));
@@ -906,6 +918,12 @@ impl Call<'_> {
         let mut result = json!({ "frameId": id, "name": name, "left": left, "top": top, "width": width, "height": height });
         if let Some(info) = mockup {
             result["device"] = info;
+        }
+        if let Some(constraints) = resize_constraints {
+            result["resizeConstraints"] = json!(constraints);
+        }
+        if let Some(grid) = sheet_model::frames::TerminalGrid::of(&node) {
+            result["terminal"] = json!({ "cols": grid.cols, "rows": grid.rows });
         }
         Ok((node, result))
     }
@@ -1212,13 +1230,17 @@ impl Call<'_> {
                         .filter(|g| wanted.is_none_or(|id| g.id == id))
                         .map(|g| {
                             // Rarely used sizes are listed only when asked for by group.
-                            if wanted.is_none() && matches!(g.id, "smartwatch" | "paper") {
+                            if wanted.is_none() && matches!(g.id, "smartwatch" | "paper" | "terminal") {
                                 return json!({ "id": g.id, "label": g.label, "omitted": g.presets.len() });
                             }
                             json!({ "id": g.id, "label": g.label, "presets": g.presets.iter().map(|p| {
                                 let mut item = json!({ "name": p.name, "width": p.width, "height": p.height });
                                 if let Some(device) = p.device() {
                                     item["device"] = device_json(device, 1.0);
+                                }
+                                if let Some(grid) = sheet_model::frames::TerminalGrid::for_preset(p.name) {
+                                    item["cols"] = json!(grid.cols);
+                                    item["rows"] = json!(grid.rows);
                                 }
                                 item
                             }).collect::<Vec<_>>() })
@@ -1508,8 +1530,17 @@ impl Call<'_> {
 }
 
 fn frame_placement(args: &Value, preset: Option<sheet_model::frames::FramePreset>) -> FramePlacement {
-    let width = args["width"].as_f64().or(preset.map(|p| p.width)).unwrap_or(NEW_FRAME_SIZE.0);
-    let height = args["height"].as_f64().or(preset.map(|p| p.height)).unwrap_or(NEW_FRAME_SIZE.1);
+    let default_rc = args.get("resizeConstraints").and_then(|v| v.get("default"));
+    let width = args["width"]
+        .as_f64()
+        .or(preset.map(|p| p.width))
+        .or_else(|| default_rc.and_then(|d| d["width"].as_f64()))
+        .unwrap_or(NEW_FRAME_SIZE.0);
+    let height = args["height"]
+        .as_f64()
+        .or(preset.map(|p| p.height))
+        .or_else(|| default_rc.and_then(|d| d["height"].as_f64()))
+        .unwrap_or(NEW_FRAME_SIZE.1);
     // The home-button phone has more casing above and below than at the sides.
     let outset = preset.and_then(|p| p.device()).map_or(0., |d| d.outsets(width, height).into_iter().fold(0., f64::max));
     FramePlacement { left: args["left"].as_f64(), top: args["top"].as_f64(), width, height, outset }

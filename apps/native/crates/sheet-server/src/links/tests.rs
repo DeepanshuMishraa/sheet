@@ -56,6 +56,11 @@ fn play_links_open_with_device_and_compare() {
     let url = link["url"].as_str().expect("url");
     assert!(url.ends_with("/compare?device=phone"), "{url}");
     assert!(get(addr, url).starts_with("HTTP/1.1 200"));
+
+    let watch = call(&db, Some(addr), "getPlayUrl", json!({ "designId": design, "rootId": frame, "device": "watch" })).expect("watch link");
+    let watch_url = watch["url"].as_str().expect("watch url");
+    assert!(watch_url.ends_with("?device=watch"), "{watch_url}");
+    assert!(get(addr, watch_url).starts_with("HTTP/1.1 200"));
 }
 
 #[test]
@@ -65,7 +70,7 @@ fn links_are_refused_with_a_next_step() {
     refused("createHandOffLink", json!({ "designId": "missing" }));
     refused("createHandOffLink", json!({ "designId": design, "draftId": "missing" }));
     assert!(refused("getPlayUrl", json!({ "designId": design, "rootId": "missing" })).contains("top-level frame"));
-    assert!(refused("getPlayUrl", json!({ "designId": design, "rootId": frame, "device": "watch" })).contains("device"));
+    assert!(refused("getPlayUrl", json!({ "designId": design, "rootId": frame, "device": "tv" })).contains("device"));
     assert!(refused("getPlayUrl", json!({ "designId": design, "rootId": frame, "compare": "yes" })).contains("compare"));
     let open: SocketAddr = "0.0.0.0:4100".parse().expect("address");
     assert!(call(&db, Some(open), "createHandOffLink", json!({ "designId": design })).expect_err("public").contains("loopback"));

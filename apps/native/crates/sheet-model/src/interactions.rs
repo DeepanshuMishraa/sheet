@@ -7,35 +7,50 @@ use std::collections::HashSet;
 pub const ATTRIBUTE: &str = "data-sheet-interactions";
 pub const ID_ATTRIBUTE: &str = "data-sheet-play-id";
 pub const RUNTIME: &str = include_str!("interaction_runtime.js");
+pub const DEFAULT_LONG_PRESS_MS: u32 = 500;
+pub const MAX_LONG_PRESS_MS: u32 = 60_000;
 
 /// Device sizes for a Play session. A preset only changes the preview.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PreviewDevice {
     #[default]
     Frame,
+    Watch,
     Phone,
     Tablet,
     Desktop,
+    Terminal,
 }
 
 impl PreviewDevice {
-    pub const OPTIONS: [Self; 4] = [Self::Frame, Self::Phone, Self::Tablet, Self::Desktop];
+    pub const OPTIONS: [Self; 6] = [
+        Self::Frame,
+        Self::Watch,
+        Self::Phone,
+        Self::Tablet,
+        Self::Desktop,
+        Self::Terminal,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Frame => "Frame size",
+            Self::Watch => "Watch",
             Self::Phone => "Phone",
             Self::Tablet => "Tablet",
             Self::Desktop => "Desktop",
+            Self::Terminal => "Terminal",
         }
     }
 
     pub fn key(self) -> &'static str {
         match self {
             Self::Frame => "frame",
+            Self::Watch => "watch",
             Self::Phone => "phone",
             Self::Tablet => "tablet",
             Self::Desktop => "desktop",
+            Self::Terminal => "terminal",
         }
     }
 
@@ -59,9 +74,11 @@ impl PreviewDevice {
     pub fn size(self) -> Option<(f32, f32)> {
         match self {
             Self::Frame => None,
+            Self::Watch => Some((crate::frames::APPLE_WATCH_46.width as f32, crate::frames::APPLE_WATCH_46.height as f32)),
             Self::Phone => Some((402.0, 874.0)),
             Self::Tablet => Some((820.0, 1180.0)),
             Self::Desktop => Some((1440.0, 900.0)),
+            Self::Terminal => Some((crate::frames::TERMINAL_80X24.width as f32, crate::frames::TERMINAL_80X24.height as f32)),
         }
     }
 
@@ -75,6 +92,26 @@ impl PreviewDevice {
                 .filter(|value| value.is_finite() && *value >= 1.0)
                 .unwrap_or(fallback)
         };
+        if self == Self::Terminal {
+            if let Some(grid) = element
+                .and_then(|e| e.attributes.get(crate::frames::TERMINAL_ATTRIBUTE))
+                .and_then(|raw| crate::frames::TerminalGrid::parse(raw))
+            {
+                let (w, h) = grid.pixels();
+                return (w as f32, h as f32);
+            }
+            return (crate::frames::TERMINAL_80X24.width as f32, crate::frames::TERMINAL_80X24.height as f32);
+        }
+        if self == Self::Watch {
+            if let Some(watch) = element.and_then(|e| crate::frames::DeviceFrame::watch_from_attributes(&e.attributes)) {
+                return watch.preset.screen_size(length("width", watch.preset.width as f32));
+            }
+            let width = length("width", 0.);
+            let height = length("height", 0.);
+            if let Some(watch) = element.and_then(|e| crate::frames::DeviceFrame::watch_preset(&e.attributes, width.round(), height.round())) {
+                return watch.preset.screen_size(width);
+            }
+        }
         if self == Self::Phone {
             if let Some(phone) = element.and_then(|e| crate::frames::DeviceFrame::phone_from_attributes(&e.attributes)) {
                 return phone.preset.screen_size(length("width", phone.preset.width as f32));
@@ -98,7 +135,7 @@ impl PreviewDevice {
     /// Apply a viewport already measured by the layout engine or the browser shell.
     pub fn apply_viewport(self, element: &mut crate::ElementNode, (width, height): (f32, f32)) {
         if self == Self::Frame { return; }
-        if self == Self::Phone {
+        if matches!(self, Self::Phone | Self::Watch) {
             element.styles.insert("overflow-x".into(), "hidden !important".into());
             element.styles.insert("overflow-y".into(), "scroll !important".into());
         }
@@ -126,6 +163,40 @@ pub struct Interaction {
     pub action: Action,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KeyModifier {
+    Meta,
+    Ctrl,
+    Alt,
+    Shift,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SwipeDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SwipeEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CrownDirection {
+    Up,
+    Down,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Trigger {
@@ -136,9 +207,102 @@ pub enum Trigger {
     Release,
     Focus,
     Blur,
-    KeyDown { key: String },
+    KeyDown {
+        key: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<KeyModifier>,
+    },
     AfterDelay { ms: u32 },
     ScrollInto,
+    ContextMenu,
+    LongPress {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ms: Option<u32>,
+    },
+    Swipe {
+        direction: SwipeDirection,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edge: Option<SwipeEdge>,
+    },
+    Crown {
+        direction: CrownDirection,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyMods {
+    pub meta: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+impl Trigger {
+    /// Whether this trigger matches a keyboard event with the given DOM-style key name and modifiers.
+    pub fn matches_key(&self, key: &str, mods: KeyMods) -> bool {
+        let Self::KeyDown { key: expected, modifiers } = self else {
+            return false;
+        };
+        if modifiers.is_empty() {
+            if mods.meta || mods.ctrl || mods.alt {
+                return false;
+            }
+            if mods.shift && (expected.chars().count() != 1 || expected == " ") {
+                return false;
+            }
+            return expected == key;
+        }
+        let want_meta = modifiers.contains(&KeyModifier::Meta);
+        let want_ctrl = modifiers.contains(&KeyModifier::Ctrl);
+        let want_alt = modifiers.contains(&KeyModifier::Alt);
+        let want_shift = modifiers.contains(&KeyModifier::Shift);
+        if want_meta != mods.meta || want_ctrl != mods.ctrl || want_alt != mods.alt || want_shift != mods.shift {
+            return false;
+        }
+        if expected == key {
+            return true;
+        }
+        expected.len() == 1
+            && key.len() == 1
+            && expected.as_bytes()[0].is_ascii_alphabetic()
+            && key.as_bytes()[0].is_ascii_alphabetic()
+            && expected.eq_ignore_ascii_case(key)
+    }
+
+    pub fn long_press_ms(&self) -> Option<u32> {
+        match self {
+            Self::LongPress { ms } => Some(ms.unwrap_or(DEFAULT_LONG_PRESS_MS)),
+            _ => None,
+        }
+    }
+}
+
+impl SwipeDirection {
+    pub fn from_delta(dx: f32, dy: f32) -> Self {
+        if dx.abs() >= dy.abs() {
+            if dx > 0.0 { Self::Right } else { Self::Left }
+        } else if dy > 0.0 {
+            Self::Down
+        } else {
+            Self::Up
+        }
+    }
+}
+
+impl SwipeEdge {
+    /// Whether a press at `(x, y)` lies inside the edge band of `rect = [left, top, width, height]`.
+    pub fn contains(self, [left, top, width, height]: [f32; 4], [x, y]: [f32; 2]) -> bool {
+        if x < left || x > left + width || y < top || y > top + height {
+            return false;
+        }
+        let band = |len: f32| (len * 0.2).clamp(16.0, 36.0).min(len.max(0.0));
+        match self {
+            Self::Left => x <= left + band(width),
+            Self::Right => x >= left + width - band(width),
+            Self::Top => y <= top + band(height),
+            Self::Bottom => y >= top + height - band(height),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,8 +409,17 @@ pub fn validate(interactions: &[Interaction]) -> Result<(), String> {
             Trigger::AfterDelay { ms } if *ms > 3_600_000 => {
                 return Err("Use a delay of one hour or less.".into());
             }
-            Trigger::KeyDown { key } if key.is_empty() || key.len() > 64 => {
-                return Err("Use a nonempty key name.".into());
+            Trigger::KeyDown { key, modifiers } => {
+                if key.is_empty() || key.len() > 64 {
+                    return Err("Use a nonempty key name.".into());
+                }
+                let mut seen = HashSet::new();
+                if !modifiers.iter().all(|m| seen.insert(*m)) {
+                    return Err("List each key modifier at most once.".into());
+                }
+            }
+            Trigger::LongPress { ms: Some(ms) } if *ms == 0 || *ms > MAX_LONG_PRESS_MS => {
+                return Err("Use a long-press duration between 1ms and 60000ms.".into());
             }
             _ => {}
         }

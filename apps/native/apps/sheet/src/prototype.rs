@@ -1,5 +1,6 @@
 //! Live canvas playback. Session state and sampled styles never reach the transaction log.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -8,9 +9,9 @@ use std::time::Duration;
 use rune::{Drag, Key, KeyEvent, Phase, Tx};
 use sheet_css::cascade::{DynamicState, LiveInputs};
 use sheet_css::style::Overflow;
-use sheet_model::frames::{DeviceFrame, IPHONE_18_PRO};
+use sheet_model::frames::{APPLE_WATCH_46, DeviceFrame, IPHONE_18_PRO, ResizeConstraints, TerminalGrid};
 use sheet_model::controls::{Change, Controls};
-use sheet_model::interactions::{Action, PreviewDevice, Transition, Trigger, web_url};
+use sheet_model::interactions::{Action, CrownDirection, KeyMods, PreviewDevice, SwipeDirection, Transition, Trigger, web_url};
 use sheet_model::{Document, Node, NodeId, PageId};
 
 use crate::{App, editor::Editor, icons::solid, playback::Playback};
@@ -79,6 +80,15 @@ pub(crate) struct Prototype {
     scroll: HashMap<NodeId, [f32; 2]>,
     touch: Option<touch::Touch>,
     momentum: Option<touch::Momentum>,
+    pub(super) press_origin: Option<([f32; 2], Option<NodeId>)>,
+    pub(super) long_presses: Vec<(f64, NodeId, String, u32)>,
+    long_press_fired: bool,
+    crown_acc: f32,
+    crown_at: f64,
+    play_sizes: HashMap<NodeId, (f32, f32)>,
+    window_resize: Option<WindowResize>,
+    always_on: bool,
+    pub(super) key_hud: Vec<(String, f64)>,
     timers: Vec<(f64, NodeId, String, u32)>,
     visible: HashSet<NodeId>,
     scroll_triggers: Vec<NodeId>,
@@ -111,12 +121,23 @@ struct Camera {
     start: f64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct WindowResize {
+    right: bool,
+    bottom: bool,
+    start_point: [f32; 2],
+    start_size: (f32, f32),
+    constraints: ResizeConstraints,
+}
+
 /// The kind of screen a frame is, from its width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Device {
     Desktop,
     Tablet,
     Phone,
+    Watch,
+    Terminal,
 }
 
 impl Device {
@@ -124,9 +145,11 @@ impl Device {
     fn of(width: f32, height: f32) -> Option<Self> {
         match PreviewDevice::for_screen(width, height) {
             PreviewDevice::Frame => None,
+            PreviewDevice::Watch => Some(Self::Watch),
             PreviewDevice::Phone => Some(Self::Phone),
             PreviewDevice::Tablet => Some(Self::Tablet),
             PreviewDevice::Desktop => Some(Self::Desktop),
+            PreviewDevice::Terminal => Some(Self::Terminal),
         }
     }
 
@@ -135,6 +158,8 @@ impl Device {
             Self::Desktop => tr!("Desktop"),
             Self::Tablet => tr!("Tablet"),
             Self::Phone => tr!("Phone"),
+            Self::Watch => tr!("Watch"),
+            Self::Terminal => tr!("Terminal"),
         }
     }
 
@@ -143,13 +168,25 @@ impl Device {
             Self::Desktop => "desktop",
             Self::Tablet => "tablet",
             Self::Phone => "phone",
+            Self::Watch => "watch",
+            Self::Terminal => "terminal",
         }
     }
 }
 
 fn screen_preset(doc: &Document, frame: &str, width: f32, height: f32) -> Option<DeviceFrame> {
     let node = doc.nodes.get(frame)?;
-    DeviceFrame::of(node).or_else(|| DeviceFrame::mobile_preset(&node.as_element()?.attributes, width, height))
+    let attrs = &node.as_element()?.attributes;
+    DeviceFrame::of(node)
+        .or_else(|| DeviceFrame::mobile_preset(attrs, width, height))
+        .or_else(|| DeviceFrame::watch_preset(attrs, width, height))
+}
+
+fn watch_size(doc: &Document, frame: &str, width: f32, height: f32) -> (f32, f32) {
+    let watch = screen_preset(doc, frame, width, height)
+        .filter(|d| d.is_watch())
+        .map_or(APPLE_WATCH_46, |d| d.preset);
+    watch.screen_size(width)
 }
 
 fn phone_size(doc: &Document, frame: &str, width: f32, height: f32) -> (f32, f32) {
@@ -278,6 +315,15 @@ impl Prototype {
             scroll: HashMap::new(),
             touch: None,
             momentum: None,
+            press_origin: None,
+            long_presses: Vec::new(),
+            long_press_fired: false,
+            crown_acc: 0.0,
+            crown_at: 0.0,
+            play_sizes: HashMap::new(),
+            window_resize: None,
+            always_on: false,
+            key_hud: Vec::new(),
             timers: Vec::new(),
             visible: HashSet::new(),
             scroll_triggers: Vec::new(),
@@ -311,6 +357,13 @@ impl Prototype {
         self.key_focus = false;
         self.touch = None;
         self.momentum = None;
+        self.press_origin = None;
+        self.long_presses.clear();
+        self.long_press_fired = false;
+        self.crown_acc = 0.0;
+        self.crown_at = 0.0;
+        self.window_resize = None;
+        self.key_hud.clear();
         self.visible.clear();
         self.animations.clear();
         self.animating = false;
@@ -331,11 +384,48 @@ impl Prototype {
         (ed.screen_device(&self.current) == Some(Device::Phone)).then(|| phone_size(&ed.doc, &self.current, w, h))
     }
 
+    fn watch_viewport(&self, ed: &Editor) -> Option<(f32, f32)> {
+        if self.inline { return None; }
+        let [_, _, w, h] = ed.layout.boxes[*ed.layout.by_node.get(&self.current)?].rect;
+        (ed.screen_device(&self.current) == Some(Device::Watch)).then(|| watch_size(&ed.doc, &self.current, w, h))
+    }
+
+    pub(crate) fn resize_constraints(&self, doc: &Document) -> Option<ResizeConstraints> {
+        (!self.inline)
+            .then(|| doc.nodes.get(&self.current).and_then(ResizeConstraints::for_window))
+            .flatten()
+    }
+
+    pub(crate) fn terminal_grid(&self, doc: &Document) -> Option<TerminalGrid> {
+        doc.nodes.get(&self.current).and_then(TerminalGrid::of)
+    }
+
+    fn record_key_hud(&mut self, event: &KeyEvent, clock: f64, tx: &mut Tx) {
+        let Some(label) = format_key_hud(event) else { return };
+        let until = clock + 1.8;
+        self.key_hud.push((label, until));
+        if self.key_hud.len() > 4 {
+            let drain = self.key_hud.len() - 4;
+            self.key_hud.drain(0..drain);
+        }
+        tx.wake_after(Duration::from_millis(1800));
+    }
+
+    fn resizable_viewport(&self, doc: &Document) -> Option<(f32, f32)> {
+        let constraints = self.resize_constraints(doc)?;
+        Some(
+            self.play_sizes
+                .get(&self.current)
+                .map(|&(w, h)| constraints.clamp(w, h))
+                .unwrap_or((constraints.default.width, constraints.default.height)),
+        )
+    }
+
     fn runtime_doc(&self, ed: &Editor, base: &Document, frame: &str) -> Document {
         let doc: &Document = &ed.doc;
         let mut live = base.clone();
         let current = frame == self.current;
-        // A phone screen plays inside the phone mockup, at the phone's shape, scrolling.
+        // A phone or watch screen plays inside its hardware bezel, at the device's shape, scrolling.
         if let Some(size) = self.phone_viewport(ed).filter(|_| current)
             && let Some(device) = screen_preset(doc, frame, size.0, size.1).or_else(|| IPHONE_18_PRO.device())
             && let Some(Node::Element(root)) = live.nodes.get_mut(&self.current)
@@ -344,6 +434,25 @@ impl Prototype {
                 .entry(sheet_model::frames::DEVICE_ATTRIBUTE.into())
                 .or_insert_with(|| device.id.into());
             PreviewDevice::Phone.apply_viewport(root, size);
+        } else if let Some(size) = self.watch_viewport(ed).filter(|_| current)
+            && let Some(device) = screen_preset(doc, frame, size.0, size.1)
+                .filter(|d| d.is_watch())
+                .or_else(|| APPLE_WATCH_46.mockup())
+            && let Some(Node::Element(root)) = live.nodes.get_mut(&self.current)
+        {
+            root.attributes
+                .entry(sheet_model::frames::DEVICE_ATTRIBUTE.into())
+                .or_insert_with(|| device.id.into());
+            PreviewDevice::Watch.apply_viewport(root, size);
+            if self.always_on {
+                root.attributes.insert("data-sheet-always-on".into(), "true".into());
+                root.styles.insert("opacity".into(), "0.55 !important".into());
+                root.styles.insert("filter".into(), "brightness(0.72) saturate(0.5) !important".into());
+            }
+        } else if let Some((width, height)) = self.resizable_viewport(doc).filter(|_| current)
+            && let Some(Node::Element(root)) = live.nodes.get_mut(&self.current)
+        {
+            ResizeConstraints::apply_viewport(root, (width, height));
         }
         // Keep the authored size and casing inline and on tablets. When the
         // page runs whole, screens scrolled earlier are in it too.
@@ -409,6 +518,12 @@ impl Prototype {
     fn viewport(&self, ed: &Editor) -> (f32, f32) {
         if self.inline { return sheet_render::page_box(&ed.doc, &ed.page); }
         if let Some(size) = self.phone_viewport(ed) {
+            return size;
+        }
+        if let Some(size) = self.watch_viewport(ed) {
+            return size;
+        }
+        if let Some(size) = self.resizable_viewport(&ed.doc) {
             return size;
         }
         (|| {
@@ -627,6 +742,127 @@ impl Prototype {
         ids.iter()
             .flat_map(|id| doc.interactions(id))
             .filter(|item| &item.trigger == trigger)
+            .map(|item| item.action)
+            .collect()
+    }
+
+    fn key_matches(
+        &self,
+        doc: &Document,
+        id: Option<&str>,
+        event: &KeyEvent,
+        key: &str,
+        bubble: bool,
+    ) -> (Vec<Action>, bool) {
+        let mods = key_modifiers(event);
+        let ids = if bubble {
+            parent_chain(doc, id, &self.current)
+        } else {
+            id.into_iter().map(str::to_owned).collect()
+        };
+        let mut actions = Vec::new();
+        let mut explicit_modifiers = false;
+        for id in &ids {
+            for item in doc.interactions(id) {
+                if item.trigger.matches_key(key, mods) {
+                    if let Trigger::KeyDown { modifiers, .. } = &item.trigger
+                        && !modifiers.is_empty()
+                    {
+                        explicit_modifiers = true;
+                    }
+                    actions.push(item.action);
+                }
+            }
+        }
+        (actions, explicit_modifiers)
+    }
+
+    fn key_actions(
+        &self,
+        doc: &Document,
+        id: Option<&str>,
+        event: &KeyEvent,
+        key: &str,
+        bubble: bool,
+    ) -> Vec<Action> {
+        self.key_matches(doc, id, event, key, bubble).0
+    }
+
+    fn matching_swipes(
+        &self,
+        doc: &Document,
+        hit: Option<&str>,
+        start: [f32; 2],
+        direction: SwipeDirection,
+    ) -> Vec<Action> {
+        let Some(origin) = hit else { return Vec::new() };
+        let layout = self.render.as_ref().map(|(_, _, layout)| layout);
+        for id in parent_chain(doc, Some(origin), &self.current) {
+            if !self.can_activate(doc, &id) {
+                continue;
+            }
+            let rect = layout.and_then(|l| l.by_node.get(&id).map(|&i| l.boxes[i].rect));
+            let matched: Vec<Action> = doc
+                .interactions(&id)
+                .into_iter()
+                .filter_map(|item| match item.trigger {
+                    Trigger::Swipe { direction: d, edge } if d == direction => {
+                        let edge_ok = edge.is_none_or(|e| rect.is_some_and(|r| e.contains(r, start)));
+                        edge_ok.then_some(item.action)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !matched.is_empty() {
+                return matched;
+            }
+        }
+        Vec::new()
+    }
+
+    fn swipe_actions(
+        &self,
+        doc: &Document,
+        start: [f32; 2],
+        end: [f32; 2],
+        hit: Option<&str>,
+    ) -> Vec<Action> {
+        let [dx, dy] = [end[0] - start[0], end[1] - start[1]];
+        if dx.hypot(dy) < 36.0 {
+            return Vec::new();
+        }
+        self.matching_swipes(doc, hit, start, SwipeDirection::from_delta(dx, dy))
+    }
+
+    pub(super) fn has_swipe_trigger(
+        &self,
+        doc: &Document,
+        hit: Option<&str>,
+        start: [f32; 2],
+        direction: SwipeDirection,
+    ) -> bool {
+        !self.matching_swipes(doc, hit, start, direction).is_empty()
+    }
+
+    fn has_crown_trigger(&self, doc: &Document, hit: Option<&str>) -> bool {
+        let origin = hit.or(self.focused.as_deref()).or(Some(self.current.as_str()));
+        parent_chain(doc, origin, &self.current)
+            .into_iter()
+            .filter(|id| self.can_activate(doc, id))
+            .any(|id| {
+                doc.interactions(&id)
+                    .iter()
+                    .any(|item| matches!(item.trigger, Trigger::Crown { .. }))
+            })
+    }
+
+    fn crown_actions(&self, doc: &Document, hit: Option<&str>, direction: CrownDirection) -> Vec<Action> {
+        let origin = hit.or(self.focused.as_deref()).or(Some(self.current.as_str()));
+        parent_chain(doc, origin, &self.current)
+            .into_iter()
+            .filter(|id| self.can_activate(doc, id))
+            .flat_map(|id| doc.interactions(&id))
+            .filter(|item| item.trigger == Trigger::Crown { direction })
             .map(|item| item.action)
             .collect()
     }
@@ -963,6 +1199,12 @@ impl Editor {
         let rect = [x, y, w, h];
         let [x, y, w, h] = if let Some(device) = self.doc.nodes.get(&play.current).and_then(DeviceFrame::of) {
             device.bounds(rect)
+        } else if let Some(device) = play.watch_viewport(self).and_then(|(vw, vh)| {
+            screen_preset(&self.doc, &play.current, vw, vh)
+                .filter(|d| d.is_watch())
+                .or_else(|| APPLE_WATCH_46.mockup())
+        }) {
+            device.bounds(rect)
         } else if play.phone_viewport(self).is_some() {
             let pad = 0.06 * w;
             [x - pad, y - pad, w + 2. * pad, h + 2. * pad]
@@ -1153,6 +1395,12 @@ impl Editor {
         let Some(mut play) = self.prototype.take() else {
             return;
         };
+        if play.terminal_grid(&self.doc).is_some() {
+            play.hovered = None;
+            tx.live_only();
+            self.show_prototype(play);
+            return;
+        }
         let hit = point.and_then(|point| self.play_hit(&play, point));
         if hit != play.hovered {
             let previous = parent_chain(&self.doc, play.hovered.as_deref(), &play.current);
@@ -1191,10 +1439,76 @@ impl Editor {
     }
 
     pub(crate) fn prototype_drag(&mut self, point: [f32; 2], drag: &Drag, tx: &mut Tx) {
+        if self.prototype.as_ref().is_some_and(|play| play.window_resize.is_some()) {
+            let Some(mut play) = self.prototype.take() else { return };
+            if let Some(resize) = play.window_resize {
+                if drag.cancelled() {
+                    play.play_sizes.insert(play.current.clone(), resize.start_size);
+                    play.window_resize = None;
+                } else {
+                    let dx = if resize.right { point[0] - resize.start_point[0] } else { 0.0 };
+                    let dy = if resize.bottom { point[1] - resize.start_point[1] } else { 0.0 };
+                    let next = resize.constraints.clamp(resize.start_size.0 + dx, resize.start_size.1 + dy);
+                    play.play_sizes.insert(play.current.clone(), next);
+                    if drag.phase == Phase::Up {
+                        play.window_resize = None;
+                    }
+                }
+                play.refresh(self, tx.clock());
+                self.invalidate_play(&mut play);
+            }
+            self.show_prototype(play);
+            return;
+        }
+        if drag.phase == Phase::Down
+            && let Some(constraints) = self.prototype.as_ref().and_then(|play| play.resize_constraints(&self.doc))
+            && let Some(frame_id) = self.prototype.as_ref().map(|play| play.current.clone())
+            && let Some([fx, fy, fw, fh]) = self.displayed_rect(&frame_id)
+        {
+            let band = (10.0 / self.zoom.max(0.1)).clamp(8.0, 24.0);
+            let near_right = (point[0] - (fx + fw)).abs() <= band
+                && point[1] >= fy - band
+                && point[1] <= fy + fh + band;
+            let near_bottom = (point[1] - (fy + fh)).abs() <= band
+                && point[0] >= fx - band
+                && point[0] <= fx + fw + band;
+            if near_right || near_bottom {
+                if let Some(play) = self.prototype.as_mut() {
+                    let saved = play
+                        .play_sizes
+                        .get(&frame_id)
+                        .copied()
+                        .unwrap_or((constraints.default.width, constraints.default.height));
+                    let start_size = constraints.clamp(saved.0, saved.1);
+                    play.window_resize = Some(WindowResize {
+                        right: near_right,
+                        bottom: near_bottom,
+                        start_point: point,
+                        start_size,
+                        constraints,
+                    });
+                }
+                tx.live_only();
+                return;
+            }
+        }
+        if self.prototype.as_ref().is_some_and(|play| play.terminal_grid(&self.doc).is_some()) {
+            // Terminal / TUI frames run in keyboard-only Play mode.
+            tx.live_only();
+            return;
+        }
+        if drag.phase == Phase::Move && drag.dx.hypot(drag.dy) > 6.0
+            && let Some(play) = self.prototype.as_mut()
+        {
+            play.long_presses.clear();
+        }
         if self.prototype.as_ref().is_some_and(|play| play.scenes.any()) {
             let hit = self.prototype.as_ref().filter(|_| drag.phase == Phase::Down).and_then(|play| self.play_hit(play, point));
             // Preserve ordinary Press, Release and Click actions on a scene or its parent.
             if let Some(play) = self.prototype.as_mut() && play.scenes.drag(hit.as_deref(), drag) && drag.phase == Phase::Move {
+                if drag.dx.hypot(drag.dy) > 6.0 {
+                    play.press_origin = None;
+                }
                 tx.live_only();
                 return;
             }
@@ -1220,6 +1534,9 @@ impl Editor {
         }
         if drag.cancelled() {
             play.active = None;
+            play.press_origin = None;
+            play.long_presses.clear();
+            play.long_press_fired = false;
             play.refresh(self, tx.clock());
             self.invalidate_play(&mut play);
             self.show_prototype(play);
@@ -1234,21 +1551,51 @@ impl Editor {
         if drag.phase == Phase::Down {
             tx.blur();
             play.active = hit.clone();
+            play.press_origin = Some((point, hit.clone()));
+            play.long_press_fired = false;
+            play.long_presses.clear();
+            let clock = tx.clock();
+            let mut min_delay: Option<u32> = None;
+            for id in parent_chain(&self.doc, hit.as_deref(), &play.current) {
+                if !play.can_activate(&self.doc, &id) { continue; }
+                for item in self.doc.interactions(&id) {
+                    if let Some(ms) = item.trigger.long_press_ms() {
+                        play.long_presses.push((clock + f64::from(ms) / 1000.0, id.clone(), item.id, ms));
+                        min_delay = Some(min_delay.map_or(ms, |cur| cur.min(ms)));
+                    }
+                }
+            }
+            if let Some(ms) = min_delay {
+                tx.wake_after(Duration::from_millis(u64::from(ms)));
+            }
             play.start_touch(self, hit.as_deref(), point, tx.clock());
             let focus = parent_chain(&self.doc, hit.as_deref(), &play.current)
                 .into_iter()
                 .find(|id| play.can_focus(&self.doc, id));
             self.play_focus(&mut play, focus, false, tx);
         } else {
+            let press_origin = play.press_origin.take();
+            play.long_presses.clear();
+            let long_pressed = std::mem::take(&mut play.long_press_fired);
             let same = hit.is_some() && (play.active == hit || play.same_mobile_control(self, hit.as_deref()));
             play.active = None;
+            let swiped = if !long_pressed
+                && let Some((start, origin_hit)) = press_origin
+            {
+                let swipe = play.swipe_actions(&self.doc, start, point, origin_hit.as_deref());
+                let matched = !swipe.is_empty();
+                actions.extend(swipe);
+                matched
+            } else {
+                false
+            };
             // A dialog that is the whole frame comes back once it has been closed.
-            if hit.is_none() && drag.dx.hypot(drag.dy) <= 6.0 {
+            if !long_pressed && !swiped && hit.is_none() && drag.dx.hypot(drag.dy) <= 6.0 {
                 let frame = play.current.clone();
                 if play.attrs.get(&frame).is_some_and(|attrs| attrs.get("hidden").is_some_and(Option::is_some)) { play.set(frame, "hidden", None); }
                 else { play.press(None); }
             }
-            if same && drag.dx.hypot(drag.dy) <= 6.0
+            if !long_pressed && !swiped && same && drag.dx.hypot(drag.dy) <= 6.0
                 && hit.as_deref().is_some_and(|id| play.can_activate(&self.doc, id))
             {
                 let click = play.actions(&self.doc, hit.as_deref(), &Trigger::Click, true);
@@ -1272,6 +1619,43 @@ impl Editor {
         play.refresh(self, tx.clock());
         self.invalidate_play(&mut play);
         self.show_prototype(play);
+    }
+
+    pub(crate) fn prototype_context_menu(&mut self, point: [f32; 2], tx: &mut Tx) -> bool {
+        let Some(mut play) = self.prototype.take() else {
+            return false;
+        };
+        if play.terminal_grid(&self.doc).is_some() {
+            tx.live_only();
+            self.show_prototype(play);
+            return false;
+        }
+        let mut hit = self.play_hit(&play, point);
+        if matches!(
+            hit.as_deref().and_then(|id| self.doc.nodes.get(id)),
+            Some(Node::Text(_))
+        ) {
+            hit = hit
+                .as_deref()
+                .and_then(|id| self.doc.nodes.get(id))
+                .and_then(Node::parent_id)
+                .map(str::to_owned);
+        }
+        let actions = if hit.as_deref().is_some_and(|id| play.can_activate(&self.doc, id)) {
+            play.actions(&self.doc, hit.as_deref(), &Trigger::ContextMenu, true)
+        } else {
+            Vec::new()
+        };
+        let handled = !actions.is_empty();
+        if handled {
+            self.play_actions(&mut play, actions, tx.clock(), Some(tx));
+            play.refresh(self, tx.clock());
+            self.invalidate_play(&mut play);
+        } else {
+            tx.live_only();
+        }
+        self.show_prototype(play);
+        handled
     }
 
     fn activate_control(&self, play: &mut Prototype, hit: &str, tx: &mut Tx) {
@@ -1316,15 +1700,54 @@ impl Editor {
         play.press(Some(hit));
     }
 
-    pub(crate) fn prototype_wheel(&mut self, at: [f32; 2], movement: [f32; 2], clock: f64) -> bool {
+    pub(crate) fn prototype_wheel(
+        &mut self,
+        at: [f32; 2],
+        movement: [f32; 2],
+        clock: f64,
+        mut tx: Option<&mut Tx>,
+    ) -> bool {
         let Some(mut play) = self.prototype.take() else {
             return false;
         };
+        if play.terminal_grid(&self.doc).is_some() {
+            self.show_prototype(play);
+            return false;
+        }
         play.momentum = None;
         let hit = self.play_hit(&play, at);
         if hit.as_ref().is_some_and(|id| play.scenes.wheel(id, movement[1] * self.zoom)) {
             self.show_prototype(play);
             return true; // The scene consumed the wheel. Do not pan the canvas too.
+        }
+        if movement[1] != 0.0 && play.has_crown_trigger(&self.doc, hit.as_deref()) {
+            if clock - play.crown_at > 0.18
+                || (play.crown_acc != 0.0 && play.crown_acc.signum() != movement[1].signum())
+            {
+                play.crown_acc = 0.0;
+            }
+            play.crown_at = clock;
+            play.crown_acc += movement[1];
+            let mut ran = false;
+            while play.crown_acc.abs() >= 24.0 {
+                let direction = if play.crown_acc > 0.0 {
+                    CrownDirection::Down
+                } else {
+                    CrownDirection::Up
+                };
+                play.crown_acc -= play.crown_acc.signum() * 24.0;
+                let actions = play.crown_actions(&self.doc, hit.as_deref(), direction);
+                if !actions.is_empty() {
+                    self.play_actions(&mut play, actions, clock, tx.as_deref_mut());
+                    ran = true;
+                }
+            }
+            if ran {
+                play.refresh(self, clock);
+                self.invalidate_play(&mut play);
+            }
+            self.show_prototype(play);
+            return true;
         }
         let scrolled = hit.and_then(|hit| play.scroll_container(&hit, movement));
         if scrolled == Some(true) {
@@ -1335,18 +1758,61 @@ impl Editor {
         scrolled.is_some()
     }
 
+    pub(crate) fn prototype_binds_key(&self, event: &KeyEvent) -> bool {
+        let Some(play) = &self.prototype else { return false };
+        let Some(named) = key_name(&event.key) else { return false };
+        let target = play
+            .focused
+            .as_deref()
+            .filter(|id| play.can_activate(&self.doc, id))
+            .or_else(|| play.can_activate(&self.doc, &play.current).then_some(play.current.as_str()));
+        !play.key_actions(&self.doc, target, event, &named, true).is_empty()
+    }
+
     pub(crate) fn prototype_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         let Some(mut play) = self.prototype.take() else {
             return false;
         };
+        if play.terminal_grid(&self.doc).is_some() && !(event.key == Key::Escape && event.mods.is_empty()) {
+            play.record_key_hud(event, tx.clock(), tx);
+        }
         if event.key == Key::Escape {
-            self.prototype = Some(play);
-            self.return_to_canvas(tx.clock());
+            let terminal = play.terminal_grid(&self.doc).is_some();
+            let target = if !event.mods.is_empty() || terminal {
+                play.focused
+                    .as_deref()
+                    .filter(|id| play.can_activate(&self.doc, id))
+                    .or_else(|| play.can_activate(&self.doc, &play.current).then_some(play.current.as_str()))
+            } else {
+                play.focused.as_deref().filter(|id| play.can_activate(&self.doc, id))
+            };
+            let actions = play.key_actions(&self.doc, target, event, "Escape", true);
+            if !actions.is_empty() {
+                if terminal && event.mods.is_empty() {
+                    play.record_key_hud(event, tx.clock(), tx);
+                }
+                self.play_actions(&mut play, actions, tx.clock(), Some(tx));
+                play.refresh(self, tx.clock());
+                self.invalidate_play(&mut play);
+                self.show_prototype(play);
+                return true;
+            }
+            if event.mods.is_empty() {
+                self.prototype = Some(play);
+                self.return_to_canvas(tx.clock());
+                return true;
+            }
+            self.show_prototype(play);
             return true;
         }
         if event.key == Key::Tab {
             let frame = play.current.clone();
-            let actions = play.actions(&self.doc, play.focused.as_deref(), &Trigger::KeyDown { key: "Tab".into() }, true);
+            let target = play
+                .focused
+                .as_deref()
+                .filter(|id| play.can_activate(&self.doc, id))
+                .or_else(|| play.can_activate(&self.doc, &play.current).then_some(play.current.as_str()));
+            let (actions, explicit_modifiers) = play.key_matches(&self.doc, target, event, "Tab", true);
             self.play_actions(&mut play, actions, tx.clock(), Some(tx));
             play.refresh(self, tx.clock());
             let ids = tree_ids(&self.doc, &play.current)
@@ -1364,56 +1830,53 @@ impl Editor {
             } else {
                 Some(current.map_or(0, |i| (i + 1) % ids.len()))
             };
-            if frame == play.current {
+            if frame == play.current && !explicit_modifiers {
                 self.play_focus(&mut play, next.and_then(|i| ids.get(i)).cloned(), true, tx);
             }
-        } else if let Some(id) = play.focused.clone().filter(|id| play.can_activate(&self.doc, id)) {
-            let named = match &event.key {
-                Key::Text(text) => text.as_str(),
-                Key::Enter => "Enter",
-                Key::Backspace => "Backspace",
-                Key::Delete => "Delete",
-                Key::Left => "ArrowLeft",
-                Key::Right => "ArrowRight",
-                Key::Up => "ArrowUp",
-                Key::Down => "ArrowDown",
-                Key::Home => "Home",
-                Key::End => "End",
-                _ => "",
-            };
-            let mut actions = play.actions(
-                &self.doc,
-                Some(&id),
-                &Trigger::KeyDown { key: named.into() },
-                true,
-            );
-            if play.range_key(&id, &event.key) {
-                crate::widgets::tick(tx);
-            } else if let Some(value) = play.field(&self.doc, &id) {
-                let multiline = self.doc.element(&id).is_some_and(|e| e.tag == "textarea");
-                let edit = play.fields.entry(id.clone()).or_insert_with(|| {
-                    let mut edit = rune::TextEdit::new(&value);
-                    edit.set_single_line(!multiline);
-                    edit.set_return_inserts_newline(multiline);
-                    edit
-                });
-                if edit.text != value {
-                    edit.replace_text(&value);
+        } else {
+            let named = key_name(&event.key);
+            let focused = play.focused.clone().filter(|id| play.can_activate(&self.doc, id));
+            let target = focused
+                .as_deref()
+                .or_else(|| play.can_activate(&self.doc, &play.current).then_some(play.current.as_str()));
+            let (mut actions, matched_modified) = named
+                .as_deref()
+                .map(|key| play.key_matches(&self.doc, target, event, key, true))
+                .unwrap_or_default();
+            let mods = key_modifiers(event);
+            let chord = mods.meta || mods.ctrl || mods.alt;
+            if event.key == Key::ContextMenu && actions.is_empty() && focused.is_some() {
+                actions.extend(play.actions(&self.doc, focused.as_deref(), &Trigger::ContextMenu, true));
+            }
+            if let Some(id) = focused.filter(|_| !matched_modified) {
+                if !chord && play.range_key(&id, &event.key) {
+                    crate::widgets::tick(tx);
+                } else if let Some(value) = play.field(&self.doc, &id) {
+                    let multiline = self.doc.element(&id).is_some_and(|e| e.tag == "textarea");
+                    let edit = play.fields.entry(id.clone()).or_insert_with(|| {
+                        let mut edit = rune::TextEdit::new(&value);
+                        edit.set_single_line(!multiline);
+                        edit.set_return_inserts_newline(multiline);
+                        edit
+                    });
+                    if edit.text != value {
+                        edit.replace_text(&value);
+                    }
+                    if edit.text.len() < 64 * 1024 || !matches!(event.key, Key::Text(_)) {
+                        edit.key(event, None);
+                    }
+                    let text = edit.text.clone();
+                    let found = play.render.as_ref().filter(|_| text != value)
+                        .map(|(doc, ..)| Controls::new(doc, &play.current).search(&id, &text)).unwrap_or_default();
+                    play.change(found);
+                    play.set(id, "value", Some(text));
+                } else if !chord && matches!(named.as_deref(), Some("Enter" | " ")) {
+                    let click = play.actions(&self.doc, Some(&id), &Trigger::Click, true);
+                    if click.is_empty() {
+                        self.activate_control(&mut play, &id, tx);
+                    }
+                    actions.extend(click);
                 }
-                if edit.text.len() < 64 * 1024 || !matches!(event.key, Key::Text(_)) {
-                    edit.key(event, None);
-                }
-                let text = edit.text.clone();
-                let found = play.render.as_ref().filter(|_| text != value)
-                    .map(|(doc, ..)| Controls::new(doc, &play.current).search(&id, &text)).unwrap_or_default();
-                play.change(found);
-                play.set(id, "value", Some(text));
-            } else if named == "Enter" || named == " " {
-                let click = play.actions(&self.doc, Some(&id), &Trigger::Click, true);
-                if click.is_empty() {
-                    self.activate_control(&mut play, &id, tx);
-                }
-                actions.extend(click);
             }
             self.play_actions(&mut play, actions, tx.clock(), Some(tx));
         }
@@ -1435,6 +1898,16 @@ impl Editor {
             return true;
         }
         let mut changed = false;
+        if !play.key_hud.is_empty() {
+            let before = play.key_hud.len();
+            play.key_hud.retain(|(_, until)| *until > clock);
+            if play.key_hud.len() != before {
+                changed = true;
+            }
+            if let Some(next) = play.key_hud.iter().map(|(_, until)| *until).reduce(f64::min) {
+                tx.wake_after(Duration::from_secs_f64((next - clock).max(0.0)));
+            }
+        }
         if let Some(until) = play.hotspots_until {
             if until <= clock {
                 play.hotspots_until = None;
@@ -1474,6 +1947,36 @@ impl Editor {
             rebuild = true;
             if play.current != previous_frame {
                 break;
+            }
+        }
+        if play.current == previous_frame && !play.long_presses.is_empty() {
+            let mut fired = Vec::new();
+            let mut keep = Vec::with_capacity(play.long_presses.len());
+            for (at, node, id, delay) in std::mem::take(&mut play.long_presses) {
+                if !play.can_activate(&self.doc, &node) {
+                    continue;
+                }
+                let Some(item) = self.doc.interactions(&node).into_iter().find(|item| {
+                    item.id == id && item.trigger.long_press_ms() == Some(delay)
+                }) else { continue };
+                if at <= clock {
+                    fired.push((at, item.action));
+                } else {
+                    tx.wake_after(Duration::from_secs_f64(at - clock));
+                    keep.push((at, node, id, delay));
+                }
+            }
+            play.long_presses = keep;
+            fired.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+            if !fired.is_empty() {
+                play.long_press_fired = true;
+                for (_, action) in fired {
+                    self.play_actions(&mut play, vec![action], clock, Some(tx));
+                    rebuild = true;
+                    if play.current != previous_frame {
+                        break;
+                    }
+                }
             }
         }
         if play.current == previous_frame {
@@ -1529,6 +2032,65 @@ impl Editor {
     }
 }
 
+fn key_modifiers(event: &KeyEvent) -> KeyMods {
+    KeyMods {
+        meta: event.mods.logo || (event.mods.cmd && !event.mods.ctrl),
+        ctrl: event.mods.ctrl,
+        alt: event.mods.alt,
+        shift: event.mods.shift,
+    }
+}
+
+fn key_name(key: &Key) -> Option<Cow<'_, str>> {
+    match key {
+        Key::Text(text) => Some(Cow::Borrowed(text.as_str())),
+        Key::Command(ch) => Some(Cow::Owned(ch.to_string())),
+        Key::Enter => Some(Cow::Borrowed("Enter")),
+        Key::Backspace => Some(Cow::Borrowed("Backspace")),
+        Key::Delete => Some(Cow::Borrowed("Delete")),
+        Key::Left => Some(Cow::Borrowed("ArrowLeft")),
+        Key::Right => Some(Cow::Borrowed("ArrowRight")),
+        Key::Up => Some(Cow::Borrowed("ArrowUp")),
+        Key::Down => Some(Cow::Borrowed("ArrowDown")),
+        Key::Home => Some(Cow::Borrowed("Home")),
+        Key::End => Some(Cow::Borrowed("End")),
+        Key::PageUp => Some(Cow::Borrowed("PageUp")),
+        Key::PageDown => Some(Cow::Borrowed("PageDown")),
+        Key::Tab => Some(Cow::Borrowed("Tab")),
+        Key::Escape => Some(Cow::Borrowed("Escape")),
+        Key::Insert => Some(Cow::Borrowed("Insert")),
+        Key::ContextMenu => Some(Cow::Borrowed("ContextMenu")),
+        Key::Function(n) => Some(Cow::Owned(format!("F{n}"))),
+        _ => None,
+    }
+}
+
+fn format_key_hud(event: &KeyEvent) -> Option<String> {
+    let named = key_name(&event.key)?;
+    let KeyMods { meta, ctrl, alt, shift } = key_modifiers(event);
+    let mut parts: Vec<String> = Vec::new();
+    if ctrl { parts.push("Ctrl".into()); }
+    if alt { parts.push(if cfg!(target_os = "macos") { "⌥" } else { "Alt" }.into()); }
+    if shift && (named.chars().count() > 1 || named == " " || meta || ctrl || alt) {
+        parts.push(if cfg!(target_os = "macos") { "⇧" } else { "Shift" }.into());
+    }
+    if meta { parts.push(if cfg!(target_os = "macos") { "⌘" } else { "Meta" }.into()); }
+    let keycap = match named.as_ref() {
+        "ArrowUp" => "↑".into(),
+        "ArrowDown" => "↓".into(),
+        "ArrowLeft" => "←".into(),
+        "ArrowRight" => "→".into(),
+        "Enter" => "↵".into(),
+        "Backspace" => "⌫".into(),
+        "Escape" => "Esc".into(),
+        " " => tr!("Space").into(),
+        other if other.len() == 1 && (meta || ctrl || alt) => other.to_ascii_uppercase(),
+        other => other.to_owned(),
+    };
+    parts.push(keycap);
+    Some(parts.join("+"))
+}
+
 fn clipped_rect(rect: [f32; 4], clip: [f32; 4]) -> Option<[f32; 4]> {
     let left = rect[0].max(clip[0]);
     let top = rect[1].max(clip[1]);
@@ -1538,19 +2100,46 @@ fn clipped_rect(rect: [f32; 4], clip: [f32; 4]) -> Option<[f32; 4]> {
 }
 
 
-/// While playing, the brief outline of what can be clicked after a click that hit nothing.
+/// While playing, the brief outline of what can be clicked after a click that hit nothing,
+/// plus live window resize edge grips when the frame declares `resizeConstraints`.
 pub(crate) fn outline(t: &crate::theme::Theme, ed: &Editor, mut layer: rune::El) -> rune::El {
     use rune::el;
     let Some(play) = &ed.prototype else {
         return layer;
     };
-    if play.hotspots_until.is_none() {
-        return layer;
-    }
     let id = &play.current;
     let Some(frame) = ed.displayed_rect(id) else {
         return layer;
     };
+    if play.resize_constraints(&ed.doc).is_some() {
+        let [fx, fy, fw, fh] = frame.map(|v| v * ed.zoom);
+        let grip = t.ink.alpha(0.32);
+        layer = layer
+            .child(
+                el().key("prototype/resize/e")
+                    .absolute(fx + fw + 4.0, fy + (fh - 36.0).max(0.0) * 0.5)
+                    .size(4.0, fh.min(36.0))
+                    .radius(2.0)
+                    .fill(grip),
+            )
+            .child(
+                el().key("prototype/resize/s")
+                    .absolute(fx + (fw - 36.0).max(0.0) * 0.5, fy + fh + 4.0)
+                    .size(fw.min(36.0), 4.0)
+                    .radius(2.0)
+                    .fill(grip),
+            )
+            .child(
+                el().key("prototype/resize/se")
+                    .absolute(fx + fw + 2.0, fy + fh + 2.0)
+                    .size(8.0, 8.0)
+                    .radius(4.0)
+                    .fill(grip),
+            );
+    }
+    if play.hotspots_until.is_none() {
+        return layer;
+    }
     for hotspot in tree_ids(&ed.doc, id)
         .into_iter()
         .filter(|id| focusable(&ed.doc, id))
@@ -1699,7 +2288,97 @@ pub(crate) fn play_bar(t: &crate::theme::Theme, ed: &Editor) -> rune::El {
         })))
         .pin(None, Some(16.0), Some(16.0), None);
     let mut bar = el().w_full().h_full().child(exit).child(previews);
-    if play.scenes.any() {
+    if let Some(grid) = play.terminal_grid(&ed.doc) {
+        let mut stack = col().pin(Some(0.), None, Some(0.), Some(16.)).gap(8.).items_center();
+        if !play.key_hud.is_empty() {
+            let mut hud = row().key("prototype/key-hud").gap(6.).items_center();
+            for (i, (chord, _)) in play.key_hud.iter().enumerate() {
+                hud = hud.child(
+                    chrome_glass(
+                        t,
+                        row().key(format!("prototype/key-hud/{i}")).h(26.).px(9.).radius(7.).items_center(),
+                        7.,
+                    )
+                    .child(label(chord, ty::MONO_XS, t.ink)),
+                );
+            }
+            stack = stack.child(hud);
+        }
+        let badge = chrome_glass(
+            t,
+            row().key("prototype/terminal/badge").h(28.).px(10.).gap(6.).radius(10.).items_center(),
+            10.,
+        )
+        .child(crate::icons::icon("keyboard", 13., t.muted_fg))
+        .child(label(format!("{} · {}", grid.label(), tr!("Keyboard only")), ty::MONO_XS, t.ink));
+        bar = bar.child(stack.child(badge));
+    } else if current == Some(Device::Watch) {
+        let on = play.always_on;
+        let aod = chrome_glass(
+            t,
+            row()
+                .key("prototype/watch/always-on")
+                .h(28.)
+                .px(12.)
+                .gap(6.)
+                .radius(10.)
+                .items_center()
+                .fill(if on { t.card } else { Color::TRANSPARENT })
+                .hover(if on { t.card } else { t.hover })
+                .focusable(true)
+                .felt()
+                .label(tr!("Always-On"))
+                .child(crate::icons::icon("moon", 13., if on { t.ink } else { t.muted_fg }))
+                .child(label(tr!("Always-On"), ty::SM, if on { t.ink } else { t.muted_fg }))
+                .on_press(|s: &mut App, tx: &mut Tx| {
+                    if let Some(ed) = s.editor_mut()
+                        && let Some(mut play) = ed.prototype.take()
+                    {
+                        play.always_on = !play.always_on;
+                        play.refresh(ed, tx.clock());
+                        ed.invalidate_play(&mut play);
+                        ed.show_prototype(play);
+                    }
+                }),
+            10.,
+        );
+        bar = bar.child(col().pin(Some(0.), None, Some(0.), Some(16.)).items_center().child(aod));
+    } else if let Some(constraints) = play.resize_constraints(&ed.doc) {
+        let (w, h) = play
+            .resizable_viewport(&ed.doc)
+            .unwrap_or((constraints.default.width, constraints.default.height));
+        let size_text = format!("{} × {}", w.round() as i32, h.round() as i32);
+        let reset = (w.round() != constraints.default.width.round()
+            || h.round() != constraints.default.height.round())
+        .then(|| {
+            let default_size = (constraints.default.width, constraints.default.height);
+            row()
+                .key("prototype/resize/reset")
+                .h(22.0)
+                .px(8.0)
+                .radius(6.0)
+                .items_center()
+                .hover(t.hover)
+                .focusable(true)
+                .felt()
+                .label(tr!("Reset window size"))
+                .child(label(tr!("Reset"), ty::XS, t.ink))
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    if let Some(ed) = s.editor_mut()
+                        && let Some(mut play) = ed.prototype.take()
+                    {
+                        play.play_sizes.insert(play.current.clone(), default_size);
+                        play.refresh(ed, tx.clock());
+                        ed.invalidate_play(&mut play);
+                        ed.show_prototype(play);
+                    }
+                })
+        });
+        let pill = chrome_glass(t, row().key("prototype/resize/pill").h(28.).px(10.).gap(6.).radius(10.).items_center(), 10.)
+            .child(label(size_text, ty::MONO_XS, t.ink))
+            .children(reset);
+        bar = bar.child(col().pin(Some(0.), None, Some(0.), Some(16.)).items_center().child(pill));
+    } else if play.scenes.any() {
         let hint = chrome_glass(t, row().h(28.).px(12.).radius(10.).items_center(), 10.)
             .child(label(tr!("Drag to orbit · Scroll to zoom"), ty::SM, t.ink));
         bar = bar.child(col().pin(Some(0.), None, Some(0.), Some(16.)).items_center().child(hint));

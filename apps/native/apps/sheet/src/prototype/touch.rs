@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use rune::{Drag, Key, Phase, Tx};
 use sheet_css::style::Direction;
-use sheet_model::{Node, NodeId, controls::{Input, RangeInput}, interactions::Trigger};
+use sheet_model::{Node, NodeId, controls::{Input, RangeInput}, interactions::{SwipeDirection, Trigger}};
 
 use sheet_render::form::Tracking;
 
@@ -51,7 +51,7 @@ impl Prototype {
             let mut thumb = paint_only.then(|| Tracking::Range(rune::Live::new([0.; 2])));
             if kind == Input::Range { self.adjust(id, kind, point, &mut thumb); }
             self.touch = Some(Touch::Adjust { id: id.into(), kind, before, dragged: false, thumb });
-        } else if matches!(ed.screen_device(&self.current), Some(Device::Phone | Device::Tablet))
+        } else if matches!(ed.screen_device(&self.current), Some(Device::Phone | Device::Tablet | Device::Watch))
             && !node.attributes.contains_key(sheet_model::three::ATTRIBUTE)
         {
             self.touch = Some(Touch::Scroll { hit: id.into(), last: point, time, velocity: [0.; 2], scrolling: false });
@@ -180,7 +180,7 @@ impl Editor {
         // A vertical swipe starting on a switch still belongs to the list.
         if let Touch::Adjust { id, kind: Input::Switch, dragged: false, .. } = &touch
             && drag.dy.abs() > 6. && drag.dy.abs() > drag.dx.abs()
-            && matches!(self.screen_device(&play.current), Some(Device::Phone | Device::Tablet))
+            && matches!(self.screen_device(&play.current), Some(Device::Phone | Device::Tablet | Device::Watch))
         {
             let last = [point[0] - drag.dx / self.zoom, point[1] - drag.dy / self.zoom];
             touch = Touch::Scroll { hit: id.clone(), last, time: now, velocity: [0.; 2], scrolling: false };
@@ -226,13 +226,22 @@ impl Editor {
                     tx.live_only();
                 }
                 // A tap still runs the control's normal click path on release.
-                if up && *dragged { play.active = None; }
+                if up && *dragged {
+                    play.active = None;
+                    play.press_origin = None;
+                    play.long_presses.clear();
+                }
                 !up
             }
             Touch::Scroll { hit, last, time, velocity, scrolling } => {
                 if !drag.cancelled() && (*scrolling || drag.dx.hypot(drag.dy) > 6.) {
+                    let swipe_dir = SwipeDirection::from_delta(drag.dx, drag.dy);
+                    let swiping = !*scrolling
+                        && play.press_origin.as_ref().is_some_and(|(start, origin)| {
+                            play.has_swipe_trigger(&self.doc, origin.as_deref().or(Some(hit.as_str())), *start, swipe_dir)
+                        });
                     let delta = [last[0] - point[0], last[1] - point[1]];
-                    let result = play.scroll_container(hit, delta);
+                    let result = if swiping { None } else { play.scroll_container(hit, delta) };
                     if result.is_some() {
                         if !*scrolling {
                             *scrolling = true;

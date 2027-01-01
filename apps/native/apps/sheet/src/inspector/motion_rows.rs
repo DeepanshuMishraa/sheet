@@ -4,7 +4,7 @@ use super::{App, Editor, El, Felt, Motion, Theme, Tx, col, icon, label, row, ty}
 use crate::motion::{self, Effect};
 use rune::ScrollSpec;
 use sheet_css::cascade::{InputSet, LiveInput};
-use sheet_model::interactions::{Action, Transition, Trigger};
+use sheet_model::interactions::{Action, CrownDirection, KeyModifier, SwipeDirection, SwipeEdge, Transition, Trigger};
 
 fn input_name(input: LiveInput) -> &'static str {
     match input {
@@ -32,9 +32,50 @@ fn trigger_name(trigger: &Trigger) -> String {
         Trigger::Release => tr!("On release"),
         Trigger::Focus => tr!("On focus"),
         Trigger::Blur => tr!("On blur"),
-        Trigger::KeyDown { key } => return key.clone(),
+        Trigger::KeyDown { key, modifiers } => {
+            if modifiers.is_empty() {
+                return key.clone();
+            }
+            let mut parts: Vec<&str> = modifiers
+                .iter()
+                .map(|m| match m {
+                    KeyModifier::Meta => if cfg!(target_os = "macos") { "⌘" } else { "Meta" },
+                    KeyModifier::Ctrl => "Ctrl",
+                    KeyModifier::Alt => if cfg!(target_os = "macos") { "⌥" } else { "Alt" },
+                    KeyModifier::Shift => if cfg!(target_os = "macos") { "⇧" } else { "Shift" },
+                })
+                .collect();
+            parts.push(key.as_str());
+            return parts.join("+");
+        }
         Trigger::AfterDelay { ms } => return tr!("After {{0}}ms", ms),
         Trigger::ScrollInto => tr!("On scroll into view"),
+        Trigger::ContextMenu => tr!("On right click"),
+        Trigger::LongPress { ms } => {
+            return match ms {
+                Some(ms) => tr!("On long press ({{0}}ms)", ms),
+                None => tr!("On long press").into(),
+            };
+        }
+        Trigger::Swipe { direction, edge } => {
+            let dir = match direction {
+                SwipeDirection::Left => tr!("On swipe left"),
+                SwipeDirection::Right => tr!("On swipe right"),
+                SwipeDirection::Up => tr!("On swipe up"),
+                SwipeDirection::Down => tr!("On swipe down"),
+            };
+            return match edge {
+                Some(SwipeEdge::Left) => format!("{dir} ({})", tr!("left edge")),
+                Some(SwipeEdge::Right) => format!("{dir} ({})", tr!("right edge")),
+                Some(SwipeEdge::Top) => format!("{dir} ({})", tr!("top edge")),
+                Some(SwipeEdge::Bottom) => format!("{dir} ({})", tr!("bottom edge")),
+                None => dir.into(),
+            };
+        }
+        Trigger::Crown { direction } => match direction {
+            CrownDirection::Up => tr!("On crown up"),
+            CrownDirection::Down => tr!("On crown down"),
+        },
     }.into()
 }
 

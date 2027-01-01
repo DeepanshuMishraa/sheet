@@ -2409,6 +2409,217 @@ fn prototype_actions_reject_handlers_and_nonweb_urls() {
 }
 
 #[test]
+fn multiplatform_triggers_roundtrip_validate_and_match() {
+    use crate::interactions::{
+        Action, CrownDirection, Interaction, KeyModifier, KeyMods, SwipeDirection, SwipeEdge,
+        Trigger, decode, validate,
+    };
+
+    let doc = sample();
+    let toggle = Action::ToggleClass { target: "a".into(), class: "on".into() };
+    let items = vec![
+        Interaction {
+            id: "cmd-comma".into(),
+            trigger: Trigger::KeyDown { key: ",".into(), modifiers: vec![KeyModifier::Meta] },
+            action: toggle.clone(),
+        },
+        Interaction {
+            id: "ctx".into(),
+            trigger: Trigger::ContextMenu,
+            action: toggle.clone(),
+        },
+        Interaction {
+            id: "hold".into(),
+            trigger: Trigger::LongPress { ms: Some(350) },
+            action: toggle.clone(),
+        },
+        Interaction {
+            id: "hold-default".into(),
+            trigger: Trigger::LongPress { ms: None },
+            action: toggle.clone(),
+        },
+        Interaction {
+            id: "back-edge".into(),
+            trigger: Trigger::Swipe { direction: SwipeDirection::Right, edge: Some(SwipeEdge::Left) },
+            action: toggle.clone(),
+        },
+        Interaction {
+            id: "crown-down".into(),
+            trigger: Trigger::Crown { direction: CrownDirection::Down },
+            action: toggle.clone(),
+        },
+    ];
+    let applied = doc
+        .apply(&Transaction::new("Multiplatform triggers", vec![Operation::InteractionSet {
+            id: "b".into(),
+            interactions: items.clone(),
+        }]))
+        .expect("valid multiplatform triggers");
+    assert_eq!(applied.document.interactions("b"), items);
+
+    // Backward-compatible bare keyDown omits modifiers on serialize and deserializes cleanly.
+    let legacy = r#"[{"id":"enter","trigger":{"kind":"keyDown","key":"Enter"},"action":{"kind":"back"}}]"#;
+    let parsed = decode(legacy).expect("legacy keyDown");
+    assert_eq!(parsed[0].trigger, Trigger::KeyDown { key: "Enter".into(), modifiers: vec![] });
+    assert!(!serde_json::to_string(&parsed).unwrap().contains("modifiers"));
+
+    // Validation rejects duplicate modifiers and out-of-range longPress durations.
+    assert!(validate(&[Interaction {
+        id: "dup".into(),
+        trigger: Trigger::KeyDown { key: "k".into(), modifiers: vec![KeyModifier::Meta, KeyModifier::Meta] },
+        action: Action::Back,
+    }]).is_err());
+    assert!(validate(&[Interaction {
+        id: "zero".into(),
+        trigger: Trigger::LongPress { ms: Some(0) },
+        action: Action::Back,
+    }]).is_err());
+    assert!(validate(&[Interaction {
+        id: "too-long".into(),
+        trigger: Trigger::LongPress { ms: Some(60_001) },
+        action: Action::Back,
+    }]).is_err());
+
+    // Key modifier matching semantics.
+    let bare_k = Trigger::KeyDown { key: "k".into(), modifiers: vec![] };
+    let cmd_k = Trigger::KeyDown { key: "k".into(), modifiers: vec![KeyModifier::Meta] };
+    let cmd_shift_k = Trigger::KeyDown { key: "k".into(), modifiers: vec![KeyModifier::Meta, KeyModifier::Shift] };
+    let bare_q = Trigger::KeyDown { key: "?".into(), modifiers: vec![] };
+    let bare_tab = Trigger::KeyDown { key: "Tab".into(), modifiers: vec![] };
+    let none = KeyMods::default();
+    let meta = KeyMods { meta: true, ..none };
+    let ctrl = KeyMods { ctrl: true, ..none };
+    let shift = KeyMods { shift: true, ..none };
+    let meta_shift = KeyMods { meta: true, shift: true, ..none };
+    assert!(bare_k.matches_key("k", none));
+    assert!(!bare_k.matches_key("k", meta));
+    assert!(cmd_k.matches_key("k", meta));
+    assert!(!cmd_k.matches_key("k", ctrl));
+    assert!(cmd_shift_k.matches_key("K", meta_shift));
+    assert!(cmd_shift_k.matches_key("k", meta_shift));
+    assert!(bare_q.matches_key("?", shift));
+    assert!(!bare_tab.matches_key("Tab", shift));
+
+    // Edge band geometry rejects points outside the element's bounds.
+    let rect = [100.0, 50.0, 400.0, 800.0];
+    assert!(SwipeEdge::Left.contains(rect, [110.0, 400.0]));
+    assert!(!SwipeEdge::Left.contains(rect, [250.0, 400.0]));
+    assert!(!SwipeEdge::Left.contains(rect, [110.0, 10.0]));
+    assert!(!SwipeEdge::Left.contains(rect, [95.0, 400.0]));
+    assert!(SwipeEdge::Right.contains(rect, [490.0, 400.0]));
+    assert!(!SwipeEdge::Right.contains(rect, [490.0, 900.0]));
+    assert!(SwipeEdge::Top.contains(rect, [300.0, 60.0]));
+    assert!(!SwipeEdge::Top.contains(rect, [50.0, 60.0]));
+    assert!(SwipeEdge::Bottom.contains(rect, [300.0, 840.0]));
+    assert!(!SwipeEdge::Bottom.contains(rect, [550.0, 840.0]));
+}
+
+#[test]
+fn resize_constraints_validate_clamp_and_strip_on_export() {
+    use crate::frames::{RESIZE_CONSTRAINTS_ATTRIBUTE, ResizeConstraints, SizeConstraint};
+
+    let valid = ResizeConstraints {
+        min: SizeConstraint { width: 480.0, height: 320.0 },
+        default: SizeConstraint { width: 960.0, height: 640.0 },
+        max: Some(SizeConstraint { width: 1440.0, height: 900.0 }),
+    };
+    let encoded = valid.encode().expect("valid constraints");
+    assert_eq!(ResizeConstraints::decode(&encoded), Some(valid));
+    assert_eq!(valid.clamp(300.0, 200.0), (480.0, 320.0));
+    assert_eq!(valid.clamp(2000.0, 1200.0), (1440.0, 900.0));
+    assert_eq!(valid.clamp(720.4, 519.6), (720.0, 520.0));
+    assert_eq!(valid.wire_value(), "480,320,960,640,1440,900");
+
+    // Fractional bounds stay strictly within [min, max] after rounding.
+    let fractional = ResizeConstraints {
+        min: SizeConstraint { width: 480.4, height: 320.4 },
+        default: SizeConstraint { width: 960.0, height: 640.0 },
+        max: Some(SizeConstraint { width: 1440.6, height: 900.6 }),
+    };
+    assert_eq!(fractional.clamp(480.2, 320.2), (480.4, 320.4));
+    assert_eq!(fractional.clamp(1440.9, 900.9), (1440.6, 900.6));
+
+    // Reject min > default or default > max.
+    assert!(ResizeConstraints {
+        min: SizeConstraint { width: 1000.0, height: 320.0 },
+        default: SizeConstraint { width: 800.0, height: 600.0 },
+        max: None,
+    }.validate().is_err());
+    assert!(ResizeConstraints {
+        min: SizeConstraint { width: 400.0, height: 320.0 },
+        default: SizeConstraint { width: 900.0, height: 600.0 },
+        max: Some(SizeConstraint { width: 800.0, height: 900.0 }),
+    }.validate().is_err());
+
+    // Stripped on HTML export.
+    let mut doc = sample();
+    if let Some(Node::Element(el)) = doc.nodes.get_mut("a") {
+        el.attributes.insert(RESIZE_CONSTRAINTS_ATTRIBUTE.into(), encoded);
+    }
+    assert!(!doc.to_html().contains(RESIZE_CONSTRAINTS_ATTRIBUTE));
+}
+
+#[test]
+fn watch_preview_device_detects_presets_and_applies_scroll_viewport() {
+    use crate::frames::{APPLE_WATCH_46, DeviceFrame, FrameSpec, find_preset, frame_node_with_device};
+    use crate::interactions::PreviewDevice;
+
+    assert_eq!(PreviewDevice::from_key("watch"), Some(PreviewDevice::Watch));
+    // Exact Apple Watch preset dimensions match via watch_preset; generic small cards stay plain frames.
+    assert!(DeviceFrame::watch_preset(&Default::default(), 208.0, 248.0).is_some());
+    assert!(DeviceFrame::watch_preset(&Default::default(), 162.0, 197.0).is_some());
+    assert!(DeviceFrame::watch_preset(&Default::default(), 211.0, 257.0).is_some());
+    assert!(DeviceFrame::watch_preset(&Default::default(), 200.0, 240.0).is_none());
+    assert_eq!(PreviewDevice::for_screen(200.0, 240.0), PreviewDevice::Frame);
+    assert_eq!(PreviewDevice::for_screen(100.0, 40.0), PreviewDevice::Frame);
+    assert_eq!(find_preset("watch"), Some(APPLE_WATCH_46));
+
+    let ultra = find_preset("Apple Watch Ultra 3").unwrap().mockup().unwrap();
+    assert!(ultra.is_watch() && !ultra.is_mobile());
+    let mut node = frame_node_with_device(
+        FrameSpec { parent: None, order: 1.0, name: "Watch", width: 211.0, height: 500.0, left: 0.0, top: 0.0 },
+        Some(ultra),
+    );
+    let Node::Element(el) = &mut node else { panic!("element") };
+    assert_eq!(PreviewDevice::Watch.viewport(Some(el)), (211.0, 257.0));
+    PreviewDevice::Watch.apply(el);
+    assert_eq!(el.styles["overflow-y"], "scroll !important");
+    assert_eq!(el.styles["width"], "211px !important");
+    assert_eq!(el.styles["height"], "257px !important");
+}
+
+#[test]
+fn terminal_presets_and_grid_metadata_strip_on_export() {
+    use crate::frames::{
+        FrameSpec, TERMINAL_80X24, TERMINAL_ATTRIBUTE, TerminalGrid, find_preset,
+        frame_node_from_preset,
+    };
+    use crate::interactions::PreviewDevice;
+
+    assert_eq!(find_preset("terminal"), Some(TERMINAL_80X24));
+    assert_eq!(find_preset("80x24"), Some(TERMINAL_80X24));
+    assert_eq!(find_preset("120×40").map(|p| (p.width, p.height)), Some((1080.0, 720.0)));
+    assert_eq!(PreviewDevice::from_key("terminal"), Some(PreviewDevice::Terminal));
+    assert_eq!(TerminalGrid::parse("100×30"), Some(TerminalGrid::new(100, 30)));
+    assert_eq!(TerminalGrid::parse("5x5"), None);
+
+    let node = frame_node_from_preset(
+        FrameSpec { parent: None, order: 1.0, name: "TUI", width: 720.0, height: 432.0, left: 0.0, top: 0.0 },
+        Some(TERMINAL_80X24),
+        None,
+    );
+    assert_eq!(TerminalGrid::of(&node), Some(TerminalGrid::new(80, 24)));
+    let el = node.as_element().expect("element");
+    assert_eq!(PreviewDevice::Terminal.viewport(Some(el)), (720.0, 432.0));
+
+    let doc = Document::empty("d", "TUI", 0.0)
+        .apply(&Transaction::new("Insert", vec![Operation::NodeInsert { node }]))
+        .unwrap()
+        .document;
+    assert!(!doc.to_html().contains(TERMINAL_ATTRIBUTE));
+}
+
+#[test]
 fn deleting_page_one_promotes_the_next_page_and_deleting_a_page_removes_its_layers() {
     use crate::frames::{FrameSpec, PageSpec, frame_node, page_node};
 

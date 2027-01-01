@@ -112,7 +112,12 @@ impl Editor {
         if !style.visible || style.opacity <= 0.001 { return false; }
         let [_, _, w, h] = b.rect;
         if !(w > 0. && h > 0.) { return false; }
-        if let Some(device) = super::screen_preset(&self.doc, frame, w, h) { return device.is_mobile(); }
+        if self.is_resizable_window(frame) {
+            return false;
+        }
+        if let Some(device) = super::screen_preset(&self.doc, frame, w, h) {
+            return device.is_mobile() || device.is_watch();
+        }
         // Live also supports custom portrait tablets between the preset sizes.
         sheet_model::frames::phone_shaped(w, h)
             || Device::of(w, h) == Some(Device::Tablet) && (1.2..=1.7).contains(&(h / w))
@@ -237,6 +242,8 @@ impl Editor {
         scope.extend(path.iter().map(String::as_str).filter(|id| layout.by_node.contains_key(*id)));
         if scope.iter().any(|&id| doc.element(id).is_some_and(|e| {
             e.attributes.get(sheet_model::three::ATTRIBUTE).is_some_and(|s| sheet_model::three::Scene::parse(s).is_ok())
+                || e.attributes.get(sheet_model::frames::RESIZE_CONSTRAINTS_ATTRIBUTE).is_some_and(|s| sheet_model::frames::ResizeConstraints::decode(s).is_some())
+                || e.attributes.get(sheet_model::frames::TERMINAL_ATTRIBUTE).is_some_and(|s| sheet_model::frames::TerminalGrid::parse(s).is_some())
                 || (text_field(e) && !e.attributes.contains_key("readonly") && focusable(doc, id))
                 || sheet_model::controls::Input::of(&e.tag, &e.attributes).is_some()
                 || link(e).is_some() || sheet_model::controls::is_control(e)
@@ -332,20 +339,30 @@ impl Editor {
 
     pub(super) fn scrolls_as_screen(&self, id: &str) -> bool {
         match self.screen_device(id) {
-            Some(Device::Phone) => true,
+            Some(Device::Phone | Device::Watch) => true,
             Some(Device::Tablet) => self.is_mobile_screen(id),
             _ => false,
         }
     }
 
+    pub(super) fn is_resizable_window(&self, id: &str) -> bool {
+        self.doc.nodes.get(id).and_then(sheet_model::frames::ResizeConstraints::for_window).is_some()
+    }
+
     pub(super) fn screen_device(&self, id: &str) -> Option<Device> {
+        if self.doc.nodes.get(id).and_then(sheet_model::frames::TerminalGrid::of).is_some() {
+            return Some(Device::Terminal);
+        }
+        if self.is_resizable_window(id) {
+            return Some(Device::Desktop);
+        }
         let [_, _, w, h] = self.layout.boxes[*self.layout.by_node.get(id)?].rect;
         if let Some(device) = super::screen_preset(&self.doc, id, w, h) {
             use sheet_model::frames::DeviceKind::*;
             return match device.kind {
                 IPad | IPadMini | PixelTablet | Surface => Some(Device::Tablet),
                 MacBookAir | MacBookPro | IMac | StudioDisplay | Monitor => Some(Device::Desktop),
-                Watch | Ultra => None,
+                Watch | Ultra => Some(Device::Watch),
                 _ => Some(Device::Phone),
             };
         }

@@ -863,3 +863,519 @@ fn following_a_link_keeps_back_while_the_pointer_crosses_other_screens() {
     assert_eq!(session(&rt).current, frames[0]);
     assert!(session(&rt).trail.is_empty());
 }
+
+#[test]
+fn multiplatform_triggers_fire_in_native_play() {
+    use rune::Mods;
+    use sheet_model::{
+        Operation, Transaction,
+        interactions::{Action, CrownDirection, Interaction, KeyModifier, SwipeDirection, SwipeEdge, Trigger},
+    };
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    let mut frame = String::new();
+    let mut button = String::new();
+    let mut field = String::new();
+    app.with_editor(|ed, db| {
+        ed.add_frame(db, 400., 300., "App");
+        frame = ed.selected.clone().expect("frame");
+        assert!(ed.paste_html(db, "<button style='position:absolute;left:120px;top:100px;width:160px;height:60px'>Action</button><input style='position:absolute;left:120px;top:180px;width:160px;height:36px'>"));
+        button = ed.index.children(&frame)[0].clone();
+        field = ed.index.children(&frame)[1].clone();
+        let set_attr = |name: &str, value: &str| Action::SetAttribute {
+            target: frame.clone(),
+            name: name.into(),
+            value: Some(value.into()),
+        };
+        ed.transact(db, Transaction::new("Wire multiplatform triggers", vec![
+            Operation::InteractionSet {
+                id: frame.clone(),
+                interactions: vec![
+                    Interaction {
+                        id: "cmd-comma".into(),
+                        trigger: Trigger::KeyDown { key: ",".into(), modifiers: vec![KeyModifier::Meta] },
+                        action: set_attr("data-prefs", "open"),
+                    },
+                    Interaction {
+                        id: "ctrl-k".into(),
+                        trigger: Trigger::KeyDown { key: "k".into(), modifiers: vec![KeyModifier::Ctrl] },
+                        action: set_attr("data-palette", "open"),
+                    },
+                    Interaction {
+                        id: "bare-slash".into(),
+                        trigger: Trigger::KeyDown { key: "/".into(), modifiers: vec![] },
+                        action: set_attr("data-search", "open"),
+                    },
+                    Interaction {
+                        id: "edge-swipe".into(),
+                        trigger: Trigger::Swipe { direction: SwipeDirection::Right, edge: Some(SwipeEdge::Left) },
+                        action: set_attr("data-swiped", "yes"),
+                    },
+                    Interaction {
+                        id: "crown-down".into(),
+                        trigger: Trigger::Crown { direction: CrownDirection::Down },
+                        action: set_attr("data-crown", "down"),
+                    },
+                    Interaction {
+                        id: "crown-up".into(),
+                        trigger: Trigger::Crown { direction: CrownDirection::Up },
+                        action: set_attr("data-crown", "up"),
+                    },
+                ],
+            },
+            Operation::InteractionSet {
+                id: button.clone(),
+                interactions: vec![
+                    Interaction {
+                        id: "click".into(),
+                        trigger: Trigger::Click,
+                        action: set_attr("data-clicked", "yes"),
+                    },
+                    Interaction {
+                        id: "ctx".into(),
+                        trigger: Trigger::ContextMenu,
+                        action: set_attr("data-menu", "open"),
+                    },
+                    Interaction {
+                        id: "hold".into(),
+                        trigger: Trigger::LongPress { ms: Some(200) },
+                        action: set_attr("data-held", "yes"),
+                    },
+                ],
+            },
+        ]));
+        ed.select(Some(frame.clone()));
+    });
+    let mut rt = Runtime::new(app, crate::view, (1280., 800.), rune::Env::default());
+    rt.on_key = Some(crate::on_key);
+    rt.poll = Some(crate::poll);
+    rt.frame(0.);
+    rt.click("canvas/mode/live");
+    rt.frame(0.2);
+    rt.click("canvas/maximize");
+    rt.frame(0.4);
+
+    let frame_attr = |rt: &Runtime<App>, name: &str| {
+        session(rt).render.as_ref().unwrap().0.element(&frame).unwrap().attributes.get(name).cloned()
+    };
+
+    // 1. Frame-level keyDown with modifiers works even when nothing is focused.
+    rt.key(KeyEvent { key: Key::Command(','), mods: Mods { cmd: true, logo: true, ..Default::default() } });
+    rt.frame(0.016);
+    assert_eq!(frame_attr(&rt, "data-prefs").as_deref(), Some("open"));
+    assert_eq!(frame_attr(&rt, "data-palette"), None);
+
+    rt.key(KeyEvent { key: Key::Text("k".into()), mods: Mods { ctrl: true, ..Default::default() } });
+    rt.frame(0.016);
+    assert_eq!(frame_attr(&rt, "data-palette").as_deref(), Some("open"));
+
+    // Typing a bare frame-bound character into a focused input still inserts the character.
+    let (ix, iy) = point(&rt, &field);
+    rt.pointer_down(ix, iy);
+    rt.pointer_up(ix, iy);
+    rt.frame(0.016);
+    rt.key(KeyEvent { key: Key::Text("/".into()), mods: Mods::default() });
+    rt.frame(0.016);
+    assert_eq!(
+        session(&rt).render.as_ref().unwrap().0.element(&field).unwrap().attributes.get("value").map(String::as_str),
+        Some("/"),
+        "typing a bare bound key in a focused input must still insert the character"
+    );
+
+    // 2. Context menu on right-click.
+    let (bx, by) = point(&rt, &button);
+    rt.secondary_down(bx, by);
+    rt.secondary_up(bx, by);
+    rt.frame(0.016);
+    assert_eq!(frame_attr(&rt, "data-menu").as_deref(), Some("open"));
+
+    // 3. Long press fires after 200ms and suppresses click on release.
+    rt.pointer_down(bx, by);
+    for _ in 0..4 { rt.frame(0.025); }
+    assert_eq!(frame_attr(&rt, "data-held"), None);
+    for _ in 0..8 { rt.frame(0.025); }
+    assert_eq!(frame_attr(&rt, "data-held").as_deref(), Some("yes"));
+    rt.pointer_up(bx, by);
+    rt.frame(0.016);
+    assert_eq!(frame_attr(&rt, "data-clicked"), None, "long press should suppress click");
+
+    // 4. Swipe from center does NOT trigger left-edge swipe; swipe from left edge does.
+    let (fx, fy, fw, fh, vp, pan, zoom) = {
+        let ed = editor(&rt);
+        let [fx, fy, fw, fh] = ed.displayed_rect(&frame).unwrap();
+        (fx, fy, fw, fh, ed.viewport, ed.pan, ed.zoom)
+    };
+    let to_win = |px: f32, py: f32| (vp[0] + pan[0] + px * zoom, vp[1] + pan[1] + py * zoom);
+    let (cx, cy) = to_win(fx + fw * 0.5, fy + fh * 0.5);
+    let (cx2, _) = to_win(fx + fw * 0.5 + 80., fy + fh * 0.5);
+    rt.pointer_down(cx, cy);
+    rt.pointer_move(cx2, cy);
+    rt.pointer_up(cx2, cy);
+    rt.frame(0.016);
+    assert_eq!(frame_attr(&rt, "data-swiped"), None);
+
+    let (ex, ey) = to_win(fx + 10., fy + fh * 0.5);
+    let (ex2, _) = to_win(fx + 110., fy + fh * 0.5);
+    rt.pointer_down(ex, ey);
+    rt.pointer_move(ex2, ey);
+    rt.pointer_up(ex2, ey);
+    rt.frame(0.016);
+    assert_eq!(frame_attr(&rt, "data-swiped").as_deref(), Some("yes"));
+
+    // 5. Crown rotation via scroll wheel detents.
+    rt.wheel_event(WheelEvent::new(0., -40.).at(cx, cy));
+    rt.frame(0.016);
+    assert_eq!(frame_attr(&rt, "data-crown").as_deref(), Some("down"));
+    rt.wheel_event(WheelEvent::new(0., 40.).at(cx, cy));
+    rt.frame(0.016);
+    assert_eq!(frame_attr(&rt, "data-crown").as_deref(), Some("up"));
+}
+
+#[test]
+fn desktop_window_resize_in_play_clamps_bounds_and_reflows_container_queries() {
+    use sheet_model::{
+        Operation, Transaction,
+        frames::{RESIZE_CONSTRAINTS_ATTRIBUTE, ResizeConstraints, SizeConstraint},
+        ops::NodePatch,
+    };
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    let mut frame = String::new();
+    let mut sidebar = String::new();
+    app.with_editor(|ed, db| {
+        ed.add_frame(db, 900., 600., "Desktop Window");
+        frame = ed.selected.clone().expect("frame");
+        let constraints = ResizeConstraints {
+            min: SizeConstraint { width: 480., height: 320. },
+            default: SizeConstraint { width: 900., height: 600. },
+            max: Some(SizeConstraint { width: 1100., height: 700. }),
+        };
+        ed.transact(db, Transaction::new("Add resize constraints", vec![Operation::NodePatch {
+            id: frame.clone(),
+            patch: NodePatch::Element {
+                tag: None,
+                attributes: [(RESIZE_CONSTRAINTS_ATTRIBUTE.into(), Some(constraints.encode().unwrap()))].into(),
+                styles: [("container-type".into(), Some("inline-size".into()))].into(),
+            },
+        }]));
+        assert!(ed.paste_html(
+            db,
+            "<style>@container (max-width: 600px) { .sidebar { display: none; } }</style>\
+             <div class='sidebar' style='width:200px;height:100px'>Nav</div>"
+        ));
+        sidebar = ed.index.children(&frame)[0].clone();
+        ed.select(Some(frame.clone()));
+    });
+    let saved = app.editor().unwrap().doc.clone();
+    let mut rt = Runtime::new(app, crate::view, (1400., 900.), rune::Env::default());
+    rt.on_key = Some(crate::on_key);
+    rt.poll = Some(crate::poll);
+    rt.frame(0.);
+    rt.click("canvas/mode/live");
+    rt.frame(0.2);
+    rt.click("canvas/maximize");
+    rt.frame(0.4);
+
+    let sidebar_shown = |rt: &Runtime<App>| {
+        session(rt).render.as_ref().unwrap().2.by_node.contains_key(&sidebar)
+    };
+    assert!(sidebar_shown(&rt), "sidebar visible at default 900px width");
+    assert!(rt.find("prototype/resize/e").is_some());
+
+    // Drag right edge left far past min (480px) to verify clamping + @container reflow.
+    let (rx, ry, zoom) = {
+        let ed = editor(&rt);
+        let [fx, fy, fw, fh] = ed.displayed_rect(&frame).unwrap();
+        (
+            ed.viewport[0] + ed.pan[0] + (fx + fw) * ed.zoom,
+            ed.viewport[1] + ed.pan[1] + (fy + fh * 0.5) * ed.zoom,
+            ed.zoom,
+        )
+    };
+    rt.pointer_down(rx, ry);
+    rt.pointer_move(rx - 600. * zoom, ry);
+    rt.frame(0.016);
+    rt.pointer_up(rx - 600. * zoom, ry);
+    rt.frame(0.016);
+
+    let [_, _, resized_w, resized_h] = editor(&rt).displayed_rect(&frame).unwrap();
+    assert_eq!((resized_w.round(), resized_h.round()), (480., 600.));
+    assert!(!sidebar_shown(&rt), "@container (max-width: 600px) hid sidebar live");
+
+    // Reset pill snaps back to default 900x600 without mutating the saved document.
+    rt.click("prototype/resize/reset");
+    rt.frame(0.016);
+    let [_, _, reset_w, reset_h] = editor(&rt).displayed_rect(&frame).unwrap();
+    assert_eq!((reset_w.round(), reset_h.round()), (900., 600.));
+    assert!(sidebar_shown(&rt));
+    assert_eq!(editor(&rt).doc, saved);
+}
+
+#[test]
+fn watch_preview_mode_shows_bezel_simulates_crown_and_toggles_always_on() {
+    use sheet_model::{
+        Operation, Transaction,
+        frames::{APPLE_WATCH_46, DEVICE_ATTRIBUTE},
+        interactions::{Action, CrownDirection, Interaction, Trigger},
+    };
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    let mut frame = String::new();
+    app.with_editor(|ed, db| {
+        ed.add_preset_frame(db, APPLE_WATCH_46, false);
+        frame = ed.selected.clone().expect("watch frame");
+        assert!(ed.paste_html(db, "<div style='height:480px'>Workout</div>"));
+        ed.transact(db, Transaction::new("Wire crown", vec![Operation::InteractionSet {
+            id: frame.clone(),
+            interactions: vec![Interaction {
+                id: "crown-down".into(),
+                trigger: Trigger::Crown { direction: CrownDirection::Down },
+                action: Action::SetAttribute {
+                    target: frame.clone(),
+                    name: "data-crown".into(),
+                    value: Some("turned".into()),
+                },
+            }],
+        }]));
+        ed.select(Some(frame.clone()));
+    });
+    let saved = app.editor().unwrap().doc.clone();
+    let mut rt = Runtime::new(app, crate::view, (1280., 800.), rune::Env::default());
+    rt.on_key = Some(crate::on_key);
+    rt.poll = Some(crate::poll);
+    rt.frame(0.);
+    rt.click("canvas/mode/live");
+    rt.frame(0.2);
+    rt.click("canvas/maximize");
+    rt.frame(0.4);
+
+    // Watch bezel applied automatically in maximized Play and Always-On toggle shown.
+    let live_root = |rt: &Runtime<App>| session(rt).render.as_ref().unwrap().0.element(&frame).unwrap().clone();
+    assert_eq!(live_root(&rt).attributes.get(DEVICE_ATTRIBUTE).map(String::as_str), Some("watch-46"));
+    assert!(rt.find("prototype/watch/always-on").is_some());
+    assert_eq!(live_root(&rt).attributes.get("data-sheet-always-on"), None);
+
+    // Toggle Always-On dims watch face and sets data-sheet-always-on without mutating doc.
+    rt.click("prototype/watch/always-on");
+    rt.frame(0.016);
+    assert_eq!(live_root(&rt).attributes.get("data-sheet-always-on").map(String::as_str), Some("true"));
+    assert_eq!(live_root(&rt).styles.get("opacity").map(String::as_str), Some("0.55 !important"));
+
+    // Scroll wheel simulates Digital Crown rotation.
+    let (cx, cy) = point(&rt, &frame);
+    rt.wheel_event(WheelEvent::new(0., -40.).at(cx, cy));
+    rt.frame(0.016);
+    assert_eq!(live_root(&rt).attributes.get("data-crown").map(String::as_str), Some("turned"));
+    assert_eq!(editor(&rt).doc, saved);
+}
+
+#[test]
+fn terminal_play_is_keyboard_only_and_displays_pressed_key_hud() {
+    use rune::Mods;
+    use sheet_model::{
+        Operation, Transaction,
+        frames::TERMINAL_80X24,
+        interactions::{Action, CrownDirection, Interaction, KeyModifier, Trigger},
+    };
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    let mut frame = String::new();
+    let mut button = String::new();
+    app.with_editor(|ed, db| {
+        ed.add_preset_frame(db, TERMINAL_80X24, false);
+        frame = ed.selected.clone().expect("terminal frame");
+        assert!(ed.paste_html(db, "<button style='position:absolute;left:40px;top:40px;width:120px;height:40px'>Run</button>"));
+        button = ed.index.children(&frame)[0].clone();
+        ed.transact(db, Transaction::new("Wire TUI keys", vec![
+            Operation::InteractionSet {
+                id: frame.clone(),
+                interactions: vec![
+                    Interaction {
+                        id: "ctrl-k".into(),
+                        trigger: Trigger::KeyDown { key: "k".into(), modifiers: vec![KeyModifier::Ctrl] },
+                        action: Action::SetAttribute {
+                            target: frame.clone(),
+                            name: "data-palette".into(),
+                            value: Some("open".into()),
+                        },
+                    },
+                    Interaction {
+                        id: "crown-down".into(),
+                        trigger: Trigger::Crown { direction: CrownDirection::Down },
+                        action: Action::SetAttribute {
+                            target: frame.clone(),
+                            name: "data-crown".into(),
+                            value: Some("turned".into()),
+                        },
+                    },
+                ],
+            },
+            Operation::InteractionSet {
+                id: button.clone(),
+                interactions: vec![Interaction {
+                    id: "click".into(),
+                    trigger: Trigger::Click,
+                    action: Action::SetAttribute {
+                        target: frame.clone(),
+                        name: "data-clicked".into(),
+                        value: Some("yes".into()),
+                    },
+                }],
+            },
+        ]));
+        ed.select(Some(frame.clone()));
+    });
+    let mut rt = Runtime::new(app, crate::view, (1280., 800.), rune::Env::default());
+    rt.on_key = Some(crate::on_key);
+    rt.poll = Some(crate::poll);
+    rt.frame(0.);
+    rt.click("canvas/mode/live");
+    rt.frame(0.2);
+    rt.click("canvas/maximize");
+    rt.frame(0.4);
+
+    assert!(rt.find("prototype/terminal/badge").is_some());
+
+    // Pointer clicks are ignored in keyboard-only Terminal Play.
+    let (bx, by) = point(&rt, &button);
+    rt.pointer_move(bx, by);
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(0.016);
+    let live_root = |rt: &Runtime<App>| session(rt).render.as_ref().unwrap().0.element(&frame).unwrap().clone();
+    assert_eq!(live_root(&rt).attributes.get("data-clicked"), None);
+    assert!(session(&rt).hovered.is_none());
+
+    // Keyboard chords trigger interactions and appear in the pressed-key HUD.
+    rt.key(KeyEvent { key: Key::Text("k".into()), mods: Mods { ctrl: true, ..Default::default() } });
+    rt.frame(0.016);
+    assert_eq!(live_root(&rt).attributes.get("data-palette").map(String::as_str), Some("open"));
+    assert_eq!(session(&rt).key_hud.len(), 1);
+    assert_eq!(session(&rt).key_hud[0].0, "Ctrl+K");
+    assert!(rt.find("prototype/key-hud/0").is_some());
+
+    // Wheel events are ignored in keyboard-only Terminal Play (must not fire crown or scroll).
+    rt.wheel_event(WheelEvent::new(0., -40.).at(bx, by));
+    rt.frame(0.016);
+    assert_eq!(live_root(&rt).attributes.get("data-crown"), None);
+}
+
+#[test]
+fn constrained_narrow_desktop_window_is_resizable_and_swipe_direction_does_not_block_opposite_scroll() {
+    use sheet_model::{
+        Operation, Transaction,
+        frames::{IPHONE_18_PRO, RESIZE_CONSTRAINTS_ATTRIBUTE, ResizeConstraints, SizeConstraint},
+        interactions::{Action, Interaction, SwipeDirection, Trigger},
+        ops::NodePatch,
+    };
+
+    // 1. An uncased 500x600 desktop window with resizeConstraints must NOT be hijacked as a Phone/Tablet.
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    let mut win_frame = String::new();
+    app.with_editor(|ed, db| {
+        ed.add_frame(db, 500., 600., "Narrow Utility");
+        win_frame = ed.selected.clone().expect("window");
+        let constraints = ResizeConstraints {
+            min: SizeConstraint { width: 400., height: 300. },
+            default: SizeConstraint { width: 500., height: 600. },
+            max: Some(SizeConstraint { width: 900., height: 700. }),
+        };
+        ed.transact(db, Transaction::new("Add narrow resize constraints", vec![Operation::NodePatch {
+            id: win_frame.clone(),
+            patch: NodePatch::Element {
+                tag: None,
+                attributes: [(RESIZE_CONSTRAINTS_ATTRIBUTE.into(), Some(constraints.encode().unwrap()))].into(),
+                styles: Default::default(),
+            },
+        }]));
+        ed.select(Some(win_frame.clone()));
+    });
+    let mut rt = Runtime::new(app, crate::view, (1280., 800.), rune::Env::default());
+    rt.on_key = Some(crate::on_key);
+    rt.poll = Some(crate::poll);
+    rt.frame(0.);
+    rt.click("canvas/mode/live");
+    rt.frame(0.2);
+    rt.click("canvas/maximize");
+    rt.frame(0.4);
+    assert_eq!(editor(&rt).screen_device(&win_frame), Some(crate::prototype::Device::Desktop));
+    let (rx, ry, zoom) = {
+        let ed = editor(&rt);
+        let [fx, fy, fw, fh] = ed.displayed_rect(&win_frame).unwrap();
+        (ed.viewport[0] + ed.pan[0] + (fx + fw) * ed.zoom, ed.viewport[1] + ed.pan[1] + (fy + fh * 0.5) * ed.zoom, ed.zoom)
+    };
+    rt.pointer_down(rx, ry);
+    rt.pointer_move(rx + 150. * zoom, ry);
+    rt.pointer_up(rx + 150. * zoom, ry);
+    rt.frame(0.016);
+    let [_, _, grown_w, _] = editor(&rt).displayed_rect(&win_frame).unwrap();
+    assert_eq!(grown_w.round(), 650.);
+
+    // 2. A phone list with swipe:down (pull-to-refresh) must still allow upward drag scrolling,
+    //    and dragging a range slider must not fire a parent swipe trigger on release.
+    let mut phone_app = App::init_at(":memory:".into(), true);
+    phone_app.create();
+    let mut phone = String::new();
+    let mut list = String::new();
+    let mut slider = String::new();
+    phone_app.with_editor(|ed, db| {
+        ed.add_preset_frame(db, IPHONE_18_PRO, true);
+        phone = ed.selected.clone().expect("phone");
+        assert!(ed.paste_html(
+            db,
+            "<div style='position:absolute;left:20px;top:120px;width:350px;height:340px;overflow:auto'>\
+             <input type='range' style='width:260px;height:32px;margin:20px'>\
+             <div style='height:1200px'>Items</div></div>"
+        ));
+        list = ed.index.children(&phone)[0].clone();
+        slider = ed.index.children(&list)[0].clone();
+        ed.transact(db, Transaction::new("Swipe down + right", vec![Operation::InteractionSet {
+            id: phone.clone(),
+            interactions: vec![
+                Interaction {
+                    id: "pull-down".into(),
+                    trigger: Trigger::Swipe { direction: SwipeDirection::Down, edge: None },
+                    action: Action::SetAttribute { target: phone.clone(), name: "data-pulled".into(), value: Some("yes".into()) },
+                },
+                Interaction {
+                    id: "swipe-right".into(),
+                    trigger: Trigger::Swipe { direction: SwipeDirection::Right, edge: None },
+                    action: Action::SetAttribute { target: phone.clone(), name: "data-swiped-right".into(), value: Some("yes".into()) },
+                },
+            ],
+        }]));
+        ed.select(Some(phone.clone()));
+    });
+    let mut prt = Runtime::new(phone_app, crate::view, (1280., 910.), rune::Env::default());
+    prt.on_key = Some(crate::on_key);
+    prt.poll = Some(crate::poll);
+    prt.frame(0.);
+    prt.click("canvas/mode/live");
+    prt.frame(0.25);
+
+    // Drag slider horizontally -> updates value and does NOT fire parent swipe:right.
+    let (sx, sy) = point(&prt, &slider);
+    prt.pointer_down(sx - 40., sy);
+    prt.pointer_move(sx + 80., sy);
+    prt.pointer_up(sx + 80., sy);
+    prt.frame(0.016);
+    assert!(
+        session(&prt).render.as_ref().unwrap().0.element(&slider).unwrap().attributes.contains_key("value"),
+        "range slider drag should update slider value"
+    );
+    assert_eq!(
+        session(&prt).render.as_ref().unwrap().0.element(&phone).unwrap().attributes.get("data-swiped-right"),
+        None,
+        "dragging a range slider must not fire parent swipe"
+    );
+
+    // Drag upward inside list -> scrolls list (not blocked by swipe:down).
+    let (lx, ly) = point(&prt, &list);
+    prt.pointer_down(lx, ly + 80.);
+    prt.pointer_move(lx, ly - 10.);
+    prt.pointer_up(lx, ly - 10.);
+    prt.frame(0.016);
+    assert!(session(&prt).scroll.get(&list).is_some_and(|s| s[1] > 0.), "upward drag should scroll despite swipe:down");
+    assert_eq!(session(&prt).render.as_ref().unwrap().0.element(&phone).unwrap().attributes.get("data-pulled"), None);
+}

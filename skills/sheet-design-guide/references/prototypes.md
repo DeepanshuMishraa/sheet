@@ -61,9 +61,12 @@ nonempty, and at most 160 bytes without whitespace or control characters.
 | Trigger `kind` | Extra fields |
 |---|---|
 | `click`, `hoverIn`, `hoverOut`, `press`, `release` | None |
-| `focus`, `blur`, `scrollInto` | None |
-| `keyDown` | `key`, a nonempty key name up to 64 bytes, such as `Enter`, `Tab`, or `ArrowDown` |
+| `focus`, `blur`, `scrollInto`, `contextMenu` | None |
+| `keyDown` | `key` (nonempty key name up to 64 bytes, such as `Enter`, `Tab`, `ArrowDown`, `,`, `k`), optional `modifiers` array of unique `meta`, `ctrl`, `alt`, `shift`. When `modifiers` is omitted or empty, matching requires no `meta`/`ctrl`/`alt` modifiers (and no `shift` for non-printable/multi-character keys like `Tab`), so bare shortcuts coexist cleanly with modified chords while shifted characters like `?` still match |
 | `afterDelay` | `ms`, integer from 0 to 3,600,000 |
+| `longPress` | Optional `ms`, integer from 1 to 60,000 (defaults to 500) |
+| `swipe` | `direction` of `left`, `right`, `up`, or `down`; optional `edge` of `left`, `right`, `top`, or `bottom`. Browser Play and exported code apply axis-appropriate `touch-action` (`pan-y`, `pan-x`, or `none`) on swipe-bound elements so touch swipes are not hijacked by browser scroll |
+| `crown` | `direction` of `up` or `down` (driven by vertical scroll wheel detents) |
 
 | Action `kind` | Extra fields and constraints |
 |---|---|
@@ -85,6 +88,9 @@ source element, while the changes they make in Play are temporary.
 
 ## Try the result
 
+- **Resizable desktop windows:** pass `resizeConstraints: { min: { width, height }, default: { width, height }, max?: { width, height } }` on `createFrame` or `writeHtml` (with `preset`). In maximized native Play and Browser Play, drag the right or bottom window edge (or corner) to test `@container` and responsive pane reflows live without mutating the saved frame.
+- **Watch preview mode:** Apple Watch presets (and `device: "watch"` in `getPlayUrl` / Browser Play) render inside a Watch bezel mask with scroll-wheel Digital Crown simulation (driving `crown` triggers or vertical scroll) and an **Always-On** dimmed toggle (`data-sheet-always-on="true"`).
+- **Terminal / TUI mode:** `Terminal` presets (`80×24`, `100×30`, `120×40`, `160×48`, or `device: "terminal"`) run in keyboard-only Play mode (ignoring pointer clicks, hover, and scroll wheel) and show a live pressed-key HUD of recent key chords. If the terminal frame binds `keyDown: "Escape"`, Escape runs that binding and records `Esc` in the HUD; when unbound, Escape returns to the canvas.
 - In Sheet, use **Live** to try any playable frame directly on the canvas.
   Click a control or the frame label. Use the expand arrows above the active
   frame to focus it. In **Design**, select an interactive layer or frame to
