@@ -21,6 +21,50 @@ impl Document {
         self.nodes.get(id).is_some_and(page_node)
     }
 
+    /// Whether `id` is a live top-level canvas frame (on Page 1 or directly inside a named page,
+    /// excluding page nodes themselves and component templates).
+    pub fn is_top_level_frame(&self, id: &str) -> bool {
+        self.element(id).is_some_and(|e| {
+            !self.is_page_node(id)
+                && self.template_owner(id).is_none()
+                && e.parent_id.as_deref().is_none_or(|p| self.is_page_node(p))
+        })
+    }
+
+    /// The top-level canvas frame containing `id` (or `id` itself if it is one).
+    pub fn frame_of(&self, id: &str) -> Option<NodeId> {
+        let mut at = self.nodes.get(id)?;
+        while let Some(parent) = at.parent_id().filter(|parent| !self.is_page_node(parent)) {
+            at = self.nodes.get(parent)?;
+        }
+        self.is_top_level_frame(at.id()).then(|| at.id().to_owned())
+    }
+
+    /// Every top-level canvas frame across all pages in document order.
+    pub fn top_level_frames(&self) -> Vec<NodeId> {
+        let index = self.index();
+        let mut frames = Vec::new();
+        for page in self.pages() {
+            match page.id {
+                None => {
+                    for id in self.visible_roots(&None) {
+                        if self.is_top_level_frame(&id) {
+                            frames.push(id);
+                        }
+                    }
+                }
+                Some(page_id) => {
+                    for id in index.children(&page_id) {
+                        if self.is_top_level_frame(id) {
+                            frames.push(id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        frames
+    }
+
     pub fn pages(&self) -> Vec<Page> {
         let mut out = vec![Page {
             id: None,

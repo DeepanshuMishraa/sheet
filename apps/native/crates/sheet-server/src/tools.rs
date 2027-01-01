@@ -1033,6 +1033,7 @@ impl Call<'_> {
                 let state = self.presence.play().filter(|state| state.design_id == design);
                 Ok(json!({ "playing": state.is_some(), "state": state }))
             }
+            "getInteractionGraph" => self.get_interaction_graph(args),
             "setInteractions" => self.set_interactions(args),
             "createHandOffLink" => crate::links::handoff(self, args),
             "shareDesign" => crate::share::share(self, args),
@@ -1401,6 +1402,28 @@ impl Call<'_> {
         }
     }
 
+    fn get_interaction_graph(&self, args: &Value) -> Out {
+        let design = str_arg(args, "designId")?;
+        let root = discovery::optional_id(args, "rootId")?;
+        let opt_bool = |key: &str, default: bool| -> Result<bool, ToolError> {
+            match args.get(key) {
+                None => Ok(default),
+                Some(Value::Bool(value)) => Ok(*value),
+                _ => Err(ToolError(format!("Pass `{key}` as true or false."))),
+            }
+        };
+        let options = sheet_model::interaction_graph::GraphOptions {
+            include_implicit: opt_bool("includeImplicit", true)?,
+            include_hidden: opt_bool("includeHidden", true)?,
+            include_unbound: opt_bool("includeUnbound", true)?,
+        };
+        let (doc, revision) = load(self.db, design)?;
+        let graph = doc.interaction_graph(root, options).map_err(ToolError)?;
+        let mut out = serde_json::to_value(&graph)?;
+        out["revision"] = json!(revision);
+        Ok(out)
+    }
+
     fn set_interactions(&self, args: &Value) -> Out {
         let design = str_arg(args, "designId")?;
         let node = str_arg(args, "nodeId")?;
@@ -1417,16 +1440,27 @@ impl Call<'_> {
                 None => interactions.is_empty(),
             }
         }) {
-            return Ok(json!({ "applied": false, "revision": revision, "interactions": interactions }));
+            let mut out = json!({ "applied": false, "revision": revision, "interactions": interactions });
+            let warnings = sheet_model::interaction_graph::write_warnings(&doc, &[node.to_owned()]);
+            if !warnings.is_empty() {
+                out["warnings"] = json!(warnings);
+            }
+            return Ok(out);
         }
         let operation = Operation::InteractionSet { id: node.into(), interactions: interactions.clone() };
         let tx = Transaction::new("Set interactions", vec![operation]);
-        let (revision, changed) = match self.apply_target(design, revision, &tx, None)?.0 {
-            Applied::Applied { revision, changed, .. } => (revision, changed),
+        let (revision, changed, post_doc) = match self.apply_target(design, revision, &tx, None)?.0 {
+            Applied::Applied { revision, changed, document, .. } => (revision, changed, Some(document)),
             Applied::Stale { revision } => return Ok(json!({ "applied": false, "reason": "stale", "revision": revision })),
-            Applied::Duplicate { revision } => (revision, Vec::new()),
+            Applied::Duplicate { revision } => (revision, Vec::new(), None),
         };
-        Ok(json!({ "applied": true, "revision": revision, "changedNodeIds": changed, "interactions": interactions }))
+        let mut out = json!({ "applied": true, "revision": revision, "changedNodeIds": changed, "interactions": interactions });
+        let check_doc = post_doc.as_ref().unwrap_or(&doc);
+        let warnings = sheet_model::interaction_graph::write_warnings(check_doc, &[node.to_owned()]);
+        if !warnings.is_empty() {
+            out["warnings"] = json!(warnings);
+        }
+        Ok(out)
     }
 
     fn apply_web_transaction(&self, args: &Value) -> Out {
@@ -1535,7 +1569,7 @@ fn canvas_intent(name: &str, args: &Value, nodes: &[String]) -> Option<Intent> {
         }
         "getComputedStyles" | "getWebDocument" if args["nodeIds"].is_array() => CanvasTarget::Layers(args["nodeIds"].as_array()?.iter()
             .filter_map(Value::as_str).take(8).map(str::to_owned).collect()),
-        "getTreeSummary" | "getWebDocument" | "getWebScreenshot" | "getWebHTML" | "getWebCSS" => {
+        "getTreeSummary" | "getWebDocument" | "getWebScreenshot" | "getWebHTML" | "getWebCSS" | "getInteractionGraph" => {
             opt_str(args, "rootId").map_or(CanvasTarget::Canvas, |id| CanvasTarget::Layers(vec![id.into()]))
         }
         "writeHtml" | "editLayer" | "styleTextRange" | "setText" | "insertIcon" | "insertSvg" | "insertShader" | "insertThree" | "insertUiKit" | "styleIcon" | "replaceIcon" | "styleShader"

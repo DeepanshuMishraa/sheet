@@ -20,6 +20,7 @@ pub mod diff;
 mod export;
 pub mod export_presets;
 pub mod html;
+pub mod interaction_graph;
 pub mod interactions;
 pub mod jsx;
 mod key;

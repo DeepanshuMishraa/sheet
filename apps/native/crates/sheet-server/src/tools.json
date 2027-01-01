@@ -39,7 +39,10 @@
       "includeSources":{"type":"boolean","default":false},
       "partial":{"type":"boolean"},
       "device":{"type":"string","enum":["frame","watch","phone","tablet","desktop","terminal"]},
-      "compare":{"type":"boolean"}
+      "compare":{"type":"boolean"},
+      "includeImplicit":{"type":"boolean","default":true},
+      "includeHidden":{"type":"boolean","default":true},
+      "includeUnbound":{"type":"boolean","default":true}
     }},
     "annotations":{"readOnlyHint":true},
     "operations":[
@@ -50,7 +53,8 @@
       {"op":"getComputedStyles","required":["designId","nodeIds"],"optional":["includeSources","partial"]},
       {"op":"listVariables","required":["designId"]},
       {"op":"getPlayState","required":["designId"]},
-      {"op":"getPlayUrl","required":["designId","rootId"],"optional":["device","compare"]}
+      {"op":"getPlayUrl","required":["designId","rootId"],"optional":["device","compare"]},
+      {"op":"getInteractionGraph","required":["designId"],"optional":["rootId","includeImplicit","includeHidden","includeUnbound"]}
     ]
   },
   {"name":"catalog","description":"Find design resources.",

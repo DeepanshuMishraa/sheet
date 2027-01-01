@@ -219,20 +219,20 @@ impl Call<'_> {
         // Rendering is a response option. Keep it out of both the edit fingerprint
         // and the stored receipt, so retrying a committed write never stores a PNG.
         let intent = ("writeHtml", html, replace, parent, page, label, scope == CssScope::Local);
-        let build = |doc: &Arc<Document>| {
-            if let Some(page) = page && !doc.is_page_node(page) {
+        let build = |orig_doc: &Arc<Document>| {
+            if let Some(page) = page && !orig_doc.is_page_node(page) {
                 return Err(ToolError(format!("`{page}` is not a page of this design; call listPages for page ids. Nothing was written.")));
             }
             // Plan against the frame without persisting an empty intermediate revision.
             // Import validation, components and local CSS see the same parent as a
             // separate createFrame followed by writeHtml.
-            let frame = if preset.is_some() { Some(self.plan_frame(doc, args)?) } else { None };
+            let frame = if preset.is_some() { Some(self.plan_frame(orig_doc, args)?) } else { None };
             let staged;
             let (doc, parent) = if let Some((node, _)) = &frame {
-                staged = doc.apply(&Transaction::new(label, vec![Operation::NodeInsert { node: node.clone() }]))?.document;
+                staged = orig_doc.apply(&Transaction::new(label, vec![Operation::NodeInsert { node: node.clone() }]))?.document;
                 (&staged, Some(node.id()))
             } else {
-                (doc.as_ref(), parent)
+                (orig_doc.as_ref(), parent)
             };
             let target = match replace {
                 Some(id) => Target::Replace { id },
@@ -261,6 +261,14 @@ impl Call<'_> {
             let mut count = 0;
             let mut named = serde_json::Map::new();
             let mut stylesheets = Vec::new();
+            let mut has_interaction_surface = false;
+            let touches_interactions = |el: &sheet_model::ElementNode| {
+                ["aria-controls", "data-state", sheet_model::interactions::ATTRIBUTE, "role",
+                    "aria-pressed", "aria-checked", "aria-selected", "aria-expanded"]
+                    .iter()
+                    .any(|key| el.attributes.contains_key(*key))
+                    || sheet_model::controls::Input::of(&el.tag, &el.attributes).is_some()
+            };
             for op in &plan.operations {
                 match op {
                     Operation::InstanceCreate { id: Some(id), component_id, root_id: Some(root), .. } => {
@@ -268,10 +276,20 @@ impl Call<'_> {
                         if instances.len() < 32 {
                             instances.push(json!({"rootId":root, "instanceId":id, "componentId":component_id}));
                         }
+                        // Component templates can materialize interactive or broken elements even without slots.
+                        has_interaction_surface = true;
                     }
-                    Operation::NodeInsert { node: Node::Element(el) } if named.len() < 32 => {
-                        if let Some(name) = el.attributes.get("data-name").map(|s| s.trim()).filter(|n| !n.is_empty()) {
+                    Operation::InstanceCreate { .. } => {
+                        has_interaction_surface = true;
+                    }
+                    Operation::NodeInsert { node: Node::Element(el) } => {
+                        if named.len() < 32
+                            && let Some(name) = el.attributes.get("data-name").map(|s| s.trim()).filter(|n| !n.is_empty())
+                        {
                             named.entry(name.to_owned()).or_insert_with(|| json!(el.id));
+                        }
+                        if touches_interactions(el) {
+                            has_interaction_surface = true;
                         }
                     }
                     Operation::StylesheetInsert { stylesheet } => {
@@ -322,6 +340,53 @@ impl Call<'_> {
                 result["instanceCount"] = json!(count);
                 result["instances"] = Value::Array(instances);
             }
+            fn action_target_id(action: &sheet_model::interactions::Action) -> Option<&str> {
+                use sheet_model::interactions::Action;
+                match action {
+                    Action::Navigate { frame, .. } => Some(frame.as_str()),
+                    Action::SetAttribute { target, .. }
+                    | Action::ToggleClass { target, .. }
+                    | Action::PlayAnimation { target, .. }
+                    | Action::ScrollTo { target } => Some(target.as_str()),
+                    Action::SetVariant { instance, .. } => Some(instance.as_str()),
+                    Action::Back | Action::SetVariableMode { .. } | Action::OpenUrl { .. } => None,
+                }
+            }
+            let replaced_frame = replace.and_then(|id| orig_doc.frame_of(id));
+            let replaced_subtree: std::collections::HashSet<String> = replace
+                .map(|id| {
+                    let orig_index = orig_doc.index();
+                    std::iter::once(id.to_owned())
+                        .chain(orig_doc.descendants(&orig_index, id))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut check_old_frame = false;
+            if let Some(ref fid) = replaced_frame {
+                let index = orig_doc.index();
+                let frame_has_wires = std::iter::once(fid.clone())
+                    .chain(orig_doc.descendants(&index, fid))
+                    .any(|id| orig_doc.element(&id).is_some_and(|e| {
+                        e.attributes.contains_key("aria-controls")
+                            || e.attributes.contains_key(sheet_model::interactions::ATTRIBUTE)
+                    }));
+                if frame_has_wires {
+                    has_interaction_surface = true;
+                    check_old_frame = true;
+                }
+            }
+            if !replaced_subtree.is_empty() {
+                let has_inbound_ref = orig_doc.nodes.values().filter_map(Node::as_element).any(|el| {
+                    !replaced_subtree.contains(&el.id)
+                        && orig_doc.interactions(&el.id).iter().any(|item| {
+                            action_target_id(&item.action).is_some_and(|t| replaced_subtree.contains(t))
+                        })
+                });
+                if has_inbound_ref {
+                    has_interaction_surface = true;
+                }
+            }
+            let created_frame_id = frame.as_ref().map(|(node, _)| node.id().to_owned());
             let mut tx = Transaction::new(label, plan.operations);
             if placement == FramePositioning::DeferToLayout && !plan.roots.is_empty() {
                 let page = parent.or(page).map(str::to_owned);
@@ -333,6 +398,58 @@ impl Call<'_> {
                 if let Some(rc) = info.get("resizeConstraints") { result["resizeConstraints"] = rc.clone(); }
                 result["nodes"] = json!(plan.node_count + 1);
                 tx.operations.insert(0, Operation::NodeInsert { node });
+            }
+            let applied = if has_interaction_surface || replace.is_some() {
+                orig_doc.apply(&tx).ok()
+            } else {
+                None
+            };
+            if let Some(applied) = applied {
+                let mut removed: std::collections::HashSet<String> = std::collections::HashSet::new();
+                if replace.is_some() {
+                    for id in orig_doc.nodes.keys() {
+                        if !applied.document.nodes.contains_key(id) {
+                            removed.insert(id.clone());
+                        }
+                    }
+                }
+                if has_interaction_surface || !removed.is_empty() {
+                    let mut check_roots: Vec<String> = if check_old_frame
+                        && let Some(ref fid) = replaced_frame
+                        && applied.document.is_top_level_frame(fid)
+                    {
+                        vec![fid.clone()]
+                    } else if let Some(ref fid) = created_frame_id {
+                        vec![fid.clone()]
+                    } else {
+                        plan.roots.clone()
+                    };
+                    if !replaced_subtree.is_empty() || !removed.is_empty() {
+                        for el in applied.document.nodes.values().filter_map(Node::as_element) {
+                            let points_to_broken = applied.document.interactions(&el.id).iter().any(|item| {
+                                match &item.action {
+                                    sheet_model::interactions::Action::Navigate { frame, .. } => {
+                                        (replaced_subtree.contains(frame) && !applied.document.is_top_level_frame(frame))
+                                            || removed.contains(frame)
+                                    }
+                                    other => action_target_id(other).is_some_and(|t| {
+                                        (replaced_subtree.contains(t) && !applied.document.nodes.contains_key(t))
+                                            || removed.contains(t)
+                                    }),
+                                }
+                            });
+                            if points_to_broken && !check_roots.contains(&el.id) {
+                                check_roots.push(el.id.clone());
+                            }
+                        }
+                    }
+                    let interaction_warnings = sheet_model::interaction_graph::write_warnings(&applied.document, &check_roots);
+                    if !interaction_warnings.is_empty()
+                        && let Some(list) = result["warnings"].as_array_mut()
+                    {
+                        list.extend(interaction_warnings.into_iter().map(Value::String));
+                    }
+                }
             }
             Ok((tx, result))
         };
