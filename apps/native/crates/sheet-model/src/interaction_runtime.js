@@ -125,6 +125,7 @@ function mountSheetPrototype(
       event.preventDefault();
       return;
     }
+    if (kind === "contextMenu" && !canActivate(source)) return;
     for (const interaction of actions.get(source) || []) {
       const trigger = interaction.trigger;
       if (trigger.kind !== kind) continue;
@@ -392,7 +393,9 @@ function mountSheetPrototype(
       if (!node.hasAttribute("tabindex")) node.setAttribute("tabindex", "0");
       if (!node.hasAttribute("role")) node.setAttribute("role", "button");
       node.addEventListener("keydown", event => {
-        if (event.target === node && event instanceof KeyboardEvent && !event.repeat && (event.key === "Enter" || event.key === " ")) {
+        if (event.target === node && event instanceof KeyboardEvent && !event.repeat
+            && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey
+            && (event.key === "Enter" || event.key === " ")) {
           handledKeys.add(event);
           event.preventDefault();
           fire(node, "click", event);

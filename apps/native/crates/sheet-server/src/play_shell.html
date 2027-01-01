@@ -175,7 +175,13 @@ for (const handle of resizeHandles) {
       applyLiveResize(nextW, nextH, true);
     };
     const onUp = () => { stop(); reference(); };
-    const onCancel = () => { stop(); };
+    const onCancel = () => {
+      stop();
+      if (frame === dragFrame && resizeConstraints) {
+        applyLiveResize(startW, startH, true);
+        reference();
+      }
+    };
     handle.addEventListener("pointermove", onMove);
     handle.addEventListener("pointerup", onUp);
     handle.addEventListener("pointercancel", onCancel);

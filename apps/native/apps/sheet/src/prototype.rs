@@ -416,7 +416,7 @@ impl Prototype {
         Some(
             self.play_sizes
                 .get(&self.current)
-                .copied()
+                .map(|&(w, h)| constraints.clamp(w, h))
                 .unwrap_or((constraints.default.width, constraints.default.height)),
         )
     }
@@ -797,20 +797,27 @@ impl Prototype {
     ) -> Vec<Action> {
         let Some(origin) = hit else { return Vec::new() };
         let layout = self.render.as_ref().map(|(_, _, layout)| layout);
-        parent_chain(doc, Some(origin), &self.current)
-            .into_iter()
-            .filter(|id| self.can_activate(doc, id))
-            .flat_map(|id| {
-                let rect = layout.and_then(|l| l.by_node.get(&id).map(|&i| l.boxes[i].rect));
-                doc.interactions(&id).into_iter().filter_map(move |item| match item.trigger {
+        for id in parent_chain(doc, Some(origin), &self.current) {
+            if !self.can_activate(doc, &id) {
+                continue;
+            }
+            let rect = layout.and_then(|l| l.by_node.get(&id).map(|&i| l.boxes[i].rect));
+            let matched: Vec<Action> = doc
+                .interactions(&id)
+                .into_iter()
+                .filter_map(|item| match item.trigger {
                     Trigger::Swipe { direction: d, edge } if d == direction => {
                         let edge_ok = edge.is_none_or(|e| rect.is_some_and(|r| e.contains(r, start)));
                         edge_ok.then_some(item.action)
                     }
                     _ => None,
                 })
-            })
-            .collect()
+                .collect();
+            if !matched.is_empty() {
+                return matched;
+            }
+        }
+        Vec::new()
     }
 
     fn swipe_actions(

@@ -111,16 +111,17 @@ window.addEventListener("message", event => {
         if (!raw) return false;
         try { return JSON.parse(raw).some(entry => entry?.trigger?.kind === "crown"); } catch { return false; }
       };
+      const blocked = '[disabled],[inert],[hidden],[aria-disabled="true"],[data-disabled="true"]';
       let target = null;
       const active = document.activeElement;
       if (active instanceof Element && frame.contains(active)) {
         for (let at = active; at && frame.contains(at); at = at.parentElement) {
-          if (hasCrown(at)) { target = at; break; }
+          if (!at.closest(blocked) && hasCrown(at)) { target = at; break; }
         }
       }
       if (!target) {
         const candidates = [frame, ...Array.from(frame.querySelectorAll("[data-sheet-interactions]"))];
-        target = candidates.find(node => !node.closest("[hidden]") && hasCrown(node)) || frame;
+        target = candidates.find(node => !node.closest(blocked) && hasCrown(node)) || frame;
       }
       const wheel = new WheelEvent("wheel", { deltaY: dy, bubbles: true, cancelable: true });
       target.dispatchEvent(wheel);
