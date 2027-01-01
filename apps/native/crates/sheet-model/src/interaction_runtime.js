@@ -12,7 +12,9 @@ function mountSheetPrototype(
   let current = frames.find(node => !node.hasAttribute("hidden"));
   let scheduleDelayed = () => {};
   let mode = "";
-  let suppressClickUntil = 0;
+  const consumedPointers = new Set();
+  const handledKeys = new WeakSet();
+  let suppressNextClick = false;
   const observer = new IntersectionObserver(entries => {
     for (const entry of entries) if (entry.isIntersecting) fire(entry.target, "scrollInto");
   });
@@ -103,6 +105,7 @@ function mountSheetPrototype(
   }
 
   function edgeMatches(edge = "", startX = 0, startY = 0, rect = new DOMRect()) {
+    if (startX < rect.left || startX > rect.right || startY < rect.top || startY > rect.bottom) return false;
     if (!edge) return true;
     const band = (len = 0) => Math.min(Math.max(len, 0), Math.max(16, Math.min(36, len * 0.2)));
     if (edge === "left") return startX <= rect.left + band(rect.width);
@@ -113,7 +116,7 @@ function mountSheetPrototype(
   }
 
   function fire(source = items[0], kind = "", event = new Event("")) {
-    if (kind === "click" && Date.now() < suppressClickUntil) {
+    if (kind === "click" && suppressNextClick) {
       event.preventDefault();
       return;
     }
@@ -123,7 +126,10 @@ function mountSheetPrototype(
       if (kind === "keyDown" && (!(event instanceof KeyboardEvent) || !matchesKey(trigger, event))) continue;
       if (kind === "click" && /^(navigate|back|openUrl)$/.test(interaction.action.kind)) event.preventDefault();
       if (kind === "contextMenu") event.preventDefault();
-      if (kind === "keyDown" && Array.isArray(trigger.modifiers) && trigger.modifiers.length) event.preventDefault();
+      if (kind === "keyDown") {
+        handledKeys.add(event);
+        if (Array.isArray(trigger.modifiers) && trigger.modifiers.length) event.preventDefault();
+      }
       run(interaction.action, source, event);
     }
   }
@@ -314,7 +320,7 @@ function mountSheetPrototype(
       return false;
     };
     document.addEventListener("click", event => {
-      if (Date.now() < suppressClickUntil) return;
+      if (suppressNextClick) return;
       if (event.target instanceof Element && !authored(event.target)) press(event.target);
     }, options);
     const hovers = items.filter(node => node.hasAttribute("aria-expanded")).map(node => ({ node, target: targetOf(node) }))
@@ -352,6 +358,13 @@ function mountSheetPrototype(
       if (frame && frames.includes(frame)) select(frame);
     }
   }, options);
+  document.addEventListener("pointerdown", () => { suppressNextClick = false; }, { capture: true, signal: abort.signal });
+  document.addEventListener("click", event => {
+    if (!suppressNextClick) return;
+    suppressNextClick = false;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }, { capture: true, signal: abort.signal });
   const events = new Map([
     ["click", "click"], ["hoverIn", "pointerenter"], ["hoverOut", "pointerleave"],
     ["press", "pointerdown"], ["release", "pointerup"], ["focus", "focus"], ["blur", "blur"], ["keyDown", "keydown"],
@@ -371,6 +384,7 @@ function mountSheetPrototype(
       if (!node.hasAttribute("role")) node.setAttribute("role", "button");
       node.addEventListener("keydown", event => {
         if (event.target === node && event instanceof KeyboardEvent && !event.repeat && (event.key === "Enter" || event.key === " ")) {
+          handledKeys.add(event);
           event.preventDefault();
           fire(node, "click", event);
         }
@@ -388,37 +402,61 @@ function mountSheetPrototype(
         if (!(event instanceof PointerEvent) || event.button !== 0) return;
         const startX = event.clientX, startY = event.clientY, pointerId = event.pointerId;
         const pressAbort = new AbortController();
-        const cancel = () => pressAbort.abort();
+        const cancel = () => {
+          pressAbort.abort();
+          abort.signal.removeEventListener("abort", cancel);
+        };
         abort.signal.addEventListener("abort", cancel, { once: true });
         for (const entry of entries) {
           const delay = typeof entry.trigger.ms === "number" ? entry.trigger.ms : 500;
           const timer = window.setTimeout(() => {
             if (pressAbort.signal.aborted || node.closest("[hidden]")) return;
-            suppressClickUntil = Date.now() + 400;
+            if (node.hasAttribute("disabled") || node.hasAttribute("inert")
+                || get(node, "aria-disabled") === "true" || get(node, "data-disabled") === "true") return;
+            consumedPointers.add(pointerId);
+            suppressNextClick = true;
             run(entry.action, node, event);
           }, delay);
-          pressAbort.signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+          pressAbort.signal.addEventListener("abort", () => window.clearTimeout(timer), { once: true });
         }
         const track = { signal: pressAbort.signal };
         window.addEventListener("pointermove", move => {
           if (move.pointerId === pointerId && Math.hypot(move.clientX - startX, move.clientY - startY) > 6) cancel();
         }, track);
-        window.addEventListener("pointerup", up => { if (up.pointerId === pointerId) cancel(); }, track);
-        window.addEventListener("pointercancel", up => { if (up.pointerId === pointerId) cancel(); }, track);
+        window.addEventListener("pointerup", up => {
+          if (up.pointerId !== pointerId) return;
+          cancel();
+          window.setTimeout(() => consumedPointers.delete(pointerId), 0);
+        }, track);
+        window.addEventListener("pointercancel", up => {
+          if (up.pointerId !== pointerId) return;
+          cancel();
+          consumedPointers.delete(pointerId);
+        }, track);
       }, options);
     }
     if (kinds.has("swipe")) {
       const entries = interactions.filter(entry => entry.trigger.kind === "swipe");
+      if (node instanceof HTMLElement && !node.style.touchAction) {
+        const horiz = entries.some(entry => entry.trigger.direction === "left" || entry.trigger.direction === "right");
+        const vert = entries.some(entry => entry.trigger.direction === "up" || entry.trigger.direction === "down");
+        node.style.touchAction = horiz && vert ? "none" : horiz ? "pan-y" : "pan-x";
+      }
       node.addEventListener("pointerdown", event => {
         if (!(event instanceof PointerEvent) || event.button !== 0) return;
+        if (event.target instanceof HTMLInputElement && event.target.type === "range") return;
         const startX = event.clientX, startY = event.clientY, pointerId = event.pointerId;
         const swipeAbort = new AbortController();
-        const stop = () => swipeAbort.abort();
+        const stop = () => {
+          swipeAbort.abort();
+          abort.signal.removeEventListener("abort", stop);
+        };
         abort.signal.addEventListener("abort", stop, { once: true });
         const track = { signal: swipeAbort.signal };
         window.addEventListener("pointerup", up => {
           if (up.pointerId !== pointerId) return;
           stop();
+          if (consumedPointers.has(pointerId)) return;
           const dx = up.clientX - startX, dy = up.clientY - startY;
           if (Math.hypot(dx, dy) < 36) return;
           const direction = Math.abs(dx) >= Math.abs(dy) ? (dx > 0 ? "right" : "left") : (dy > 0 ? "down" : "up");
@@ -430,7 +468,11 @@ function mountSheetPrototype(
             matched = true;
             run(entry.action, node, up);
           }
-          if (matched) suppressClickUntil = Date.now() + 400;
+          if (matched) {
+            consumedPointers.add(pointerId);
+            suppressNextClick = true;
+            window.setTimeout(() => consumedPointers.delete(pointerId), 0);
+          }
         }, track);
         window.addEventListener("pointercancel", up => { if (up.pointerId === pointerId) stop(); }, track);
       }, options);
@@ -456,7 +498,7 @@ function mountSheetPrototype(
     }
   }
   document.addEventListener("keydown", event => {
-    if (!(event instanceof KeyboardEvent) || !current) return;
+    if (!(event instanceof KeyboardEvent) || !current || handledKeys.has(event)) return;
     if (event.target instanceof Element && current.contains(event.target)) return;
     fire(current, "keyDown", event);
   }, options);

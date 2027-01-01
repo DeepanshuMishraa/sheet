@@ -92,7 +92,8 @@ document.getElementById("reference").hidden = !comparing;
 document.getElementById("browser-caption").hidden = !comparing;
 device.value = "@DEVICE@";
 let revision = @REVISION@, position = { x: 0, y: 0 }, frame, trail = [], retries = 0, loads = 0;
-let resizeConstraints = null, liveSize = null, terminalMode = false, hudEntries = [];
+let resizeConstraints = null, terminalMode = false, hudEntries = [];
+const liveSizes = new Map();
 function encoded(value) {
   const bytes = new TextEncoder().encode(value);
   return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -103,7 +104,13 @@ function route(path, extra = {}) {
 }
 function reference() {
   if (!comparing) return;
-  const src = route("native", { ...(frame ? { frame: encoded(frame) } : {}), attempt: retries });
+  const live = frame ? liveSizes.get(frame) : null;
+  const extra = {
+    ...(frame ? { frame: encoded(frame) } : {}),
+    ...(live ? { w: String(live[0]), h: String(live[1]) } : {}),
+    attempt: retries,
+  };
+  const src = route("native", extra);
   if (native.getAttribute("src") !== src) native.src = src;
 }
 function refresh() {
@@ -113,20 +120,24 @@ function refresh() {
 function viewport(size) {
   if (!Array.isArray(size)) return;
   const [width, height] = size;
-  if (width >= 1 && width <= 4096 && height >= 1 && height <= 4096) {
+  if (width >= 1 && width <= 8192 && height >= 1 && height <= 8192) {
     document.documentElement.style.setProperty("--width", width + "px");
     document.documentElement.style.setProperty("--height", height + "px");
   }
 }
-function applyLiveResize(width, height) {
+function clampResize(width, height) {
+  const maxW = resizeConstraints.max ? resizeConstraints.max[0] : 8192;
+  const maxH = resizeConstraints.max ? resizeConstraints.max[1] : 8192;
+  const w = Math.min(maxW, Math.max(resizeConstraints.min[0], Math.round(width)));
+  const h = Math.min(maxH, Math.max(resizeConstraints.min[1], Math.round(height)));
+  return [w, h];
+}
+function applyLiveResize(width, height, persist = true) {
   if (!resizeConstraints) return;
-  const maxW = resizeConstraints.max ? resizeConstraints.max[0] : 4096;
-  const maxH = resizeConstraints.max ? resizeConstraints.max[1] : 4096;
-  const w = Math.round(Math.min(maxW, Math.max(resizeConstraints.min[0], width)));
-  const h = Math.round(Math.min(maxH, Math.max(resizeConstraints.min[1], height)));
-  liveSize = [w, h];
-  viewport(liveSize);
-  sizeReadout.textContent = w + " × " + h;
+  const [w, h] = clampResize(width, height);
+  if (persist && frame) liveSizes.set(frame, [w, h]);
+  viewport([w, h]);
+  sizeReadout.textContent = Math.round(w) + " × " + Math.round(h);
   send({ type: "sheet-play-resize", width: w, height: h });
 }
 function updateResizeUi(next) {
@@ -136,8 +147,9 @@ function updateResizeUi(next) {
   sizeReadout.hidden = !enabled;
   resetSize.hidden = !enabled;
   if (enabled) {
-    const [w, h] = liveSize ?? resizeConstraints.default;
-    applyLiveResize(w, h);
+    const saved = frame ? liveSizes.get(frame) : null;
+    const [w, h] = saved ?? resizeConstraints.default;
+    applyLiveResize(w, h, false);
   }
 }
 for (const handle of resizeHandles) {
@@ -145,28 +157,35 @@ for (const handle of resizeHandles) {
     if (!resizeConstraints || down.button !== 0) return;
     down.preventDefault();
     const edge = handle.dataset.edge;
-    const [startW, startH] = liveSize ?? resizeConstraints.default;
+    const dragFrame = frame;
+    const [startW, startH] = (dragFrame ? liveSizes.get(dragFrame) : null) ?? resizeConstraints.default;
     const startX = down.clientX, startY = down.clientY;
     handle.setPointerCapture(down.pointerId);
     document.body.classList.add("resizing");
-    const onMove = move => {
-      const nextW = edge.includes("e") ? startW + (move.clientX - startX) : startW;
-      const nextH = edge.includes("s") ? startH + (move.clientY - startY) : startH;
-      applyLiveResize(nextW, nextH);
-    };
-    const onUp = () => {
+    const stop = () => {
       document.body.classList.remove("resizing");
       handle.removeEventListener("pointermove", onMove);
       handle.removeEventListener("pointerup", onUp);
-      handle.removeEventListener("pointercancel", onUp);
+      handle.removeEventListener("pointercancel", onCancel);
     };
+    const onMove = move => {
+      if (frame !== dragFrame || !resizeConstraints) { stop(); return; }
+      const nextW = edge.includes("e") ? startW + (move.clientX - startX) : startW;
+      const nextH = edge.includes("s") ? startH + (move.clientY - startY) : startH;
+      applyLiveResize(nextW, nextH, true);
+    };
+    const onUp = () => { stop(); reference(); };
+    const onCancel = () => { stop(); };
     handle.addEventListener("pointermove", onMove);
     handle.addEventListener("pointerup", onUp);
-    handle.addEventListener("pointercancel", onUp);
+    handle.addEventListener("pointercancel", onCancel);
   });
 }
 resetSize.addEventListener("click", () => {
-  if (resizeConstraints) applyLiveResize(resizeConstraints.default[0], resizeConstraints.default[1]);
+  if (!resizeConstraints) return;
+  if (frame) liveSizes.delete(frame);
+  applyLiveResize(resizeConstraints.default[0], resizeConstraints.default[1], false);
+  reference();
 });
 function updateWatchUi(radius) {
   const isWatch = device.value === "watch" || typeof radius === "number";
@@ -227,6 +246,10 @@ function updateTerminalUi(grid) {
 window.addEventListener("keydown", event => {
   if (!terminalMode || event.target instanceof HTMLSelectElement || event.target instanceof HTMLButtonElement) return;
   if (["Shift", "Control", "Alt", "Meta"].includes(event.key)) return;
+  if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", " ", "Tab"].includes(event.key)
+      || event.ctrlKey || event.altKey || event.metaKey) {
+    event.preventDefault();
+  }
   send({
     type: "sheet-play-key-forward",
     event: { key: event.key, metaKey: event.metaKey, ctrlKey: event.ctrlKey, altKey: event.altKey, shiftKey: event.shiftKey },
@@ -269,7 +292,7 @@ document.getElementById("restart").addEventListener("click", () => {
   frame = undefined;
   trail = [];
   position = { x: 0, y: 0 };
-  liveSize = null;
+  liveSizes.clear();
   refresh();
 });
 hotspots.addEventListener("click", () => {

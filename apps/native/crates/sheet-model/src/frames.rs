@@ -22,6 +22,12 @@ pub const PIXEL_11: FramePreset = p("Google Pixel 11", 412.0, 924.0);
 pub const IPHONE_18_PRO: FramePreset = p("iPhone 18 Pro", 402.0, 874.0);
 pub const APPLE_WATCH_46: FramePreset = p("Apple Watch 46mm", 208.0, 248.0);
 pub const TERMINAL_80X24: FramePreset = p("Terminal 80×24", 80.0 * TERMINAL_CELL_WIDTH, 24.0 * TERMINAL_CELL_HEIGHT);
+const TERMINAL_PRESETS: &[(FramePreset, TerminalGrid)] = &[
+    (TERMINAL_80X24, TerminalGrid::new(80, 24)),
+    (p("Terminal 100×30", 100.0 * TERMINAL_CELL_WIDTH, 30.0 * TERMINAL_CELL_HEIGHT), TerminalGrid::new(100, 30)),
+    (p("Terminal 120×40", 120.0 * TERMINAL_CELL_WIDTH, 40.0 * TERMINAL_CELL_HEIGHT), TerminalGrid::new(120, 40)),
+    (p("Terminal 160×48", 160.0 * TERMINAL_CELL_WIDTH, 48.0 * TERMINAL_CELL_HEIGHT), TerminalGrid::new(160, 48)),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -63,8 +69,8 @@ impl ResizeConstraints {
         let max_w = self.max.map_or(8192.0, |m| m.width);
         let max_h = self.max.map_or(8192.0, |m| m.height);
         (
-            width.clamp(self.min.width, max_w).round(),
-            height.clamp(self.min.height, max_h).round(),
+            width.round().clamp(self.min.width, max_w),
+            height.round().clamp(self.min.height, max_h),
         )
     }
 
@@ -139,13 +145,7 @@ impl TerminalGrid {
     }
 
     pub fn for_preset(name: &str) -> Option<Self> {
-        match name {
-            "Terminal 80×24" => Some(Self::new(80, 24)),
-            "Terminal 100×30" => Some(Self::new(100, 30)),
-            "Terminal 120×40" => Some(Self::new(120, 40)),
-            "Terminal 160×48" => Some(Self::new(160, 48)),
-            _ => None,
-        }
+        TERMINAL_PRESETS.iter().find_map(|(preset, grid)| (preset.name == name).then_some(*grid))
     }
 }
 
@@ -305,10 +305,10 @@ pub const FRAME_PRESET_GROUPS: &[FramePresetGroup] = &[
         p("Apple Watch 40mm", 162.0, 197.0),
     ] },
     FramePresetGroup { id: "terminal", label: "Terminal", presets: &[
-        TERMINAL_80X24,
-        p("Terminal 100×30", 100.0 * TERMINAL_CELL_WIDTH, 30.0 * TERMINAL_CELL_HEIGHT),
-        p("Terminal 120×40", 120.0 * TERMINAL_CELL_WIDTH, 40.0 * TERMINAL_CELL_HEIGHT),
-        p("Terminal 160×48", 160.0 * TERMINAL_CELL_WIDTH, 48.0 * TERMINAL_CELL_HEIGHT),
+        TERMINAL_PRESETS[0].0,
+        TERMINAL_PRESETS[1].0,
+        TERMINAL_PRESETS[2].0,
+        TERMINAL_PRESETS[3].0,
     ] },
     FramePresetGroup { id: "paper", label: "Paper", presets: &[
         p("A4", 595.0, 842.0), p("A5", 420.0, 595.0), p("A6", 297.0, 420.0), p("Letter", 612.0, 792.0), p("Tabloid", 792.0, 1224.0),
@@ -331,11 +331,13 @@ pub fn find_preset(name: &str) -> Option<FramePreset> {
         "android" | "pixel" => return Some(PIXEL_11),
         "ios" | "iphone" => return Some(IPHONE_18_PRO),
         "watch" | "apple watch" => return Some(APPLE_WATCH_46),
-        "terminal" | "tui" | "80x24" | "80×24" => return Some(TERMINAL_80X24),
-        "100x30" | "100×30" => return Some(p("Terminal 100×30", 100.0 * TERMINAL_CELL_WIDTH, 30.0 * TERMINAL_CELL_HEIGHT)),
-        "120x40" | "120×40" => return Some(p("Terminal 120×40", 120.0 * TERMINAL_CELL_WIDTH, 40.0 * TERMINAL_CELL_HEIGHT)),
-        "160x48" | "160×48" => return Some(p("Terminal 160×48", 160.0 * TERMINAL_CELL_WIDTH, 48.0 * TERMINAL_CELL_HEIGHT)),
+        "terminal" | "tui" => return Some(TERMINAL_80X24),
         _ => {}
+    }
+    if let Some(grid) = TerminalGrid::parse(&wanted)
+        && let Some((preset, _)) = TERMINAL_PRESETS.iter().find(|(_, g)| *g == grid)
+    {
+        return Some(*preset);
     }
     FRAME_PRESET_GROUPS.iter().flat_map(|g| g.presets.iter()).find(|p| p.name.to_lowercase() == wanted).copied()
 }

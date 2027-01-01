@@ -60,9 +60,7 @@ impl PreviewDevice {
 
     /// Infer a device for frames without hardware metadata. Small labels keep their own size.
     pub fn for_screen(width: f32, height: f32) -> Self {
-        if (150.0..=230.0).contains(&width) && (180.0..=280.0).contains(&height) {
-            Self::Watch
-        } else if width < 240.0 || height < 300.0 {
+        if width < 240.0 || height < 300.0 {
             Self::Frame
         } else if width <= 600.0 {
             Self::Phone
@@ -76,11 +74,11 @@ impl PreviewDevice {
     pub fn size(self) -> Option<(f32, f32)> {
         match self {
             Self::Frame => None,
-            Self::Watch => Some((208.0, 248.0)),
+            Self::Watch => Some((crate::frames::APPLE_WATCH_46.width as f32, crate::frames::APPLE_WATCH_46.height as f32)),
             Self::Phone => Some((402.0, 874.0)),
             Self::Tablet => Some((820.0, 1180.0)),
             Self::Desktop => Some((1440.0, 900.0)),
-            Self::Terminal => Some((720.0, 432.0)),
+            Self::Terminal => Some((crate::frames::TERMINAL_80X24.width as f32, crate::frames::TERMINAL_80X24.height as f32)),
         }
     }
 
@@ -102,7 +100,7 @@ impl PreviewDevice {
                 let (w, h) = grid.pixels();
                 return (w as f32, h as f32);
             }
-            return (720.0, 432.0);
+            return (crate::frames::TERMINAL_80X24.width as f32, crate::frames::TERMINAL_80X24.height as f32);
         }
         if self == Self::Watch {
             if let Some(watch) = element.and_then(|e| crate::frames::DeviceFrame::watch_from_attributes(&e.attributes)) {
@@ -112,9 +110,6 @@ impl PreviewDevice {
             let height = length("height", 0.);
             if let Some(watch) = element.and_then(|e| crate::frames::DeviceFrame::watch_preset(&e.attributes, width.round(), height.round())) {
                 return watch.preset.screen_size(width);
-            }
-            if Self::for_screen(width.round(), height.round()) == Self::Watch {
-                return crate::frames::APPLE_WATCH_46.screen_size(width);
             }
         }
         if self == Self::Phone {
@@ -234,17 +229,25 @@ pub enum Trigger {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyMods {
+    pub meta: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
 impl Trigger {
     /// Whether this trigger matches a keyboard event with the given DOM-style key name and modifiers.
-    pub fn matches_key(&self, key: &str, meta: bool, ctrl: bool, alt: bool, shift: bool) -> bool {
+    pub fn matches_key(&self, key: &str, mods: KeyMods) -> bool {
         let Self::KeyDown { key: expected, modifiers } = self else {
             return false;
         };
         if modifiers.is_empty() {
-            if meta || ctrl || alt {
+            if mods.meta || mods.ctrl || mods.alt {
                 return false;
             }
-            if shift && (expected.chars().count() != 1 || expected == " ") {
+            if mods.shift && (expected.chars().count() != 1 || expected == " ") {
                 return false;
             }
             return expected == key;
@@ -253,7 +256,7 @@ impl Trigger {
         let want_ctrl = modifiers.contains(&KeyModifier::Ctrl);
         let want_alt = modifiers.contains(&KeyModifier::Alt);
         let want_shift = modifiers.contains(&KeyModifier::Shift);
-        if want_meta != meta || want_ctrl != ctrl || want_alt != alt || want_shift != shift {
+        if want_meta != mods.meta || want_ctrl != mods.ctrl || want_alt != mods.alt || want_shift != mods.shift {
             return false;
         }
         if expected == key {
@@ -277,6 +280,9 @@ impl Trigger {
 impl SwipeEdge {
     /// Whether a press at `(x, y)` lies inside the edge band of `rect = [left, top, width, height]`.
     pub fn contains(self, [left, top, width, height]: [f32; 4], [x, y]: [f32; 2]) -> bool {
+        if x < left || x > left + width || y < top || y > top + height {
+            return false;
+        }
         let band = |len: f32| (len * 0.2).clamp(16.0, 36.0).min(len.max(0.0));
         match self {
             Self::Left => x <= left + band(width),

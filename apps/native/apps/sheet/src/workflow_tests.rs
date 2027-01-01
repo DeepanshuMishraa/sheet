@@ -5115,7 +5115,7 @@ fn three_play_orbits_and_zooms_without_editing_the_document() {
     changed(before);
     let orbit = pixels.signature();
     rt.update(|app, _| {
-        app.editor_mut().expect("editor").prototype_wheel(center, [0., -240.], 0.2);
+        app.editor_mut().expect("editor").prototype_wheel(center, [0., -240.], 0.2, None);
     });
     changed(orbit);
     rt.click("prototype/stop");

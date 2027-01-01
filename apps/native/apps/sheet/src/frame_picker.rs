@@ -90,7 +90,9 @@ impl Picker {
             if self.group.is_some_and(|id| id != group.id) { continue; }
             for &p in group.presets {
                 if let Some(size) = dimensions {
-                    if size != (p.width, p.height) { continue; }
+                    let grid_match = sheet_model::frames::TerminalGrid::for_preset(p.name)
+                        .is_some_and(|g| (f64::from(g.cols), f64::from(g.rows)) == size);
+                    if size != (p.width, p.height) && !grid_match { continue; }
                 } else if !q.is_empty() {
                     let names = format!("{} {} {} {} {} {}", group.label, text(group.label), p.name, text(p.name), p.width, p.height)
                         .to_lowercase().replace('″', "\"");

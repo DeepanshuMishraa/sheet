@@ -112,6 +112,11 @@ impl Editor {
         if !style.visible || style.opacity <= 0.001 { return false; }
         let [_, _, w, h] = b.rect;
         if !(w > 0. && h > 0.) { return false; }
+        if self.doc.nodes.get(frame).and_then(sheet_model::frames::ResizeConstraints::of).is_some()
+            && self.doc.nodes.get(frame).and_then(sheet_model::frames::DeviceFrame::of).is_none()
+        {
+            return false;
+        }
         if let Some(device) = super::screen_preset(&self.doc, frame, w, h) {
             return device.is_mobile() || device.is_watch();
         }
@@ -345,6 +350,11 @@ impl Editor {
     pub(super) fn screen_device(&self, id: &str) -> Option<Device> {
         if self.doc.nodes.get(id).and_then(sheet_model::frames::TerminalGrid::of).is_some() {
             return Some(Device::Terminal);
+        }
+        if self.doc.nodes.get(id).and_then(sheet_model::frames::ResizeConstraints::of).is_some()
+            && self.doc.nodes.get(id).and_then(sheet_model::frames::DeviceFrame::of).is_none()
+        {
+            return Some(Device::Desktop);
         }
         let [_, _, w, h] = self.layout.boxes[*self.layout.by_node.get(id)?].rect;
         if let Some(device) = super::screen_preset(&self.doc, id, w, h) {

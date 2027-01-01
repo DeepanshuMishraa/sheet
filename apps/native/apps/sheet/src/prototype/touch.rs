@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use rune::{Drag, Key, Phase, Tx};
 use sheet_css::style::Direction;
-use sheet_model::{Node, NodeId, controls::{Input, RangeInput}, interactions::Trigger};
+use sheet_model::{Node, NodeId, controls::{Input, RangeInput}, interactions::{SwipeDirection, Trigger}};
 
 use sheet_render::form::Tracking;
 
@@ -226,21 +226,29 @@ impl Editor {
                     tx.live_only();
                 }
                 // A tap still runs the control's normal click path on release.
-                if up && *dragged { play.active = None; }
+                if up && *dragged {
+                    play.active = None;
+                    play.press_origin = None;
+                    play.long_presses.clear();
+                }
                 !up
             }
             Touch::Scroll { hit, last, time, velocity, scrolling } => {
                 if !drag.cancelled() && (*scrolling || drag.dx.hypot(drag.dy) > 6.) {
+                    let swipe_dir = if drag.dx.abs() >= drag.dy.abs() {
+                        if drag.dx > 0. { SwipeDirection::Right } else { SwipeDirection::Left }
+                    } else if drag.dy > 0. {
+                        SwipeDirection::Down
+                    } else {
+                        SwipeDirection::Up
+                    };
                     let swiping = !*scrolling
                         && play.press_origin.as_ref().is_some_and(|(start, origin)| {
-                            play.has_swipe_trigger(&self.doc, origin.as_deref().or(Some(hit.as_str())), *start, drag.dx.abs() >= drag.dy.abs())
+                            play.has_swipe_trigger(&self.doc, origin.as_deref().or(Some(hit.as_str())), *start, swipe_dir)
                         });
-                    let result = if swiping { None } else {
-                        let delta = [last[0] - point[0], last[1] - point[1]];
-                        play.scroll_container(hit, delta)
-                    };
+                    let delta = [last[0] - point[0], last[1] - point[1]];
+                    let result = if swiping { None } else { play.scroll_container(hit, delta) };
                     if result.is_some() {
-                        let delta = [last[0] - point[0], last[1] - point[1]];
                         if !*scrolling {
                             *scrolling = true;
                             play.active = None;

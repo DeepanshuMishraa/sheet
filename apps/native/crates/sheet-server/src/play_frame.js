@@ -22,7 +22,7 @@ function formatKeyChord(event) {
   const parts = [];
   if (event.ctrlKey) parts.push("Ctrl");
   if (event.altKey) parts.push("Alt");
-  if (event.shiftKey && (event.key.length > 1 || event.key === " ")) parts.push("Shift");
+  if (event.shiftKey && (event.key.length > 1 || event.key === " " || event.ctrlKey || event.altKey || event.metaKey)) parts.push("Shift");
   if (event.metaKey) parts.push("Cmd");
   const names = {
     ArrowUp: "↑", ArrowDown: "↓", ArrowLeft: "←", ArrowRight: "→",
@@ -102,7 +102,27 @@ window.addEventListener("message", event => {
     const frame = document.querySelector("[" + frameAttribute + "]:not([hidden])");
     const dy = Number(event.data.deltaY);
     if (frame && Number.isFinite(dy) && dy !== 0) {
-      frame.dispatchEvent(new WheelEvent("wheel", { deltaY: dy, bubbles: true, cancelable: true }));
+      const hasCrown = node => {
+        const raw = node.getAttribute("data-sheet-interactions");
+        if (!raw) return false;
+        try { return JSON.parse(raw).some(entry => entry?.trigger?.kind === "crown"); } catch { return false; }
+      };
+      let target = null;
+      const active = document.activeElement;
+      if (active instanceof Element && frame.contains(active)) {
+        for (let at = active; at && frame.contains(at); at = at.parentElement) {
+          if (hasCrown(at)) { target = at; break; }
+        }
+      }
+      if (!target) {
+        const candidates = [frame, ...Array.from(frame.querySelectorAll("[data-sheet-interactions]"))];
+        target = candidates.find(node => !node.closest("[hidden]") && hasCrown(node)) || frame;
+      }
+      const wheel = new WheelEvent("wheel", { deltaY: dy, bubbles: true, cancelable: true });
+      target.dispatchEvent(wheel);
+      if (!wheel.defaultPrevented && frame instanceof HTMLElement) {
+        frame.scrollBy(0, dy);
+      }
     }
   }
   if (event.data?.type === "sheet-play-key-forward") {

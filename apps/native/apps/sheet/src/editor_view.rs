@@ -2532,7 +2532,7 @@ fn canvas(t: &Theme, ed: &Editor, scale: f32, zoom_held: bool, zoom_out: bool, r
                 ed.zoom_about([e.x, e.y], crate::editor::wheel_zoom_factor(&e));
                 if !redraw { zoom_changed(ed, prev_zoom, tx); }
             } else if ed.presenting() {
-                if !ed.prototype_wheel(ed.to_page([e.x, e.y]), [-e.dx / ed.zoom, -e.dy / ed.zoom], tx.clock()) {
+                if !ed.prototype_wheel(ed.to_page([e.x, e.y]), [-e.dx / ed.zoom, -e.dy / ed.zoom], tx.clock(), Some(tx)) {
                     tx.live_only();
                 }
             } else if ed.live_canvas && ed.inline_wheel(ed.to_page([e.x, e.y]), [-e.dx / ed.zoom, -e.dy / ed.zoom], tx) {

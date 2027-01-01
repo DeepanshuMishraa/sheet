@@ -1496,8 +1496,17 @@ impl Call<'_> {
 }
 
 fn frame_placement(args: &Value, preset: Option<sheet_model::frames::FramePreset>) -> FramePlacement {
-    let width = args["width"].as_f64().or(preset.map(|p| p.width)).unwrap_or(NEW_FRAME_SIZE.0);
-    let height = args["height"].as_f64().or(preset.map(|p| p.height)).unwrap_or(NEW_FRAME_SIZE.1);
+    let default_rc = args.get("resizeConstraints").and_then(|v| v.get("default"));
+    let width = args["width"]
+        .as_f64()
+        .or(preset.map(|p| p.width))
+        .or_else(|| default_rc.and_then(|d| d["width"].as_f64()))
+        .unwrap_or(NEW_FRAME_SIZE.0);
+    let height = args["height"]
+        .as_f64()
+        .or(preset.map(|p| p.height))
+        .or_else(|| default_rc.and_then(|d| d["height"].as_f64()))
+        .unwrap_or(NEW_FRAME_SIZE.1);
     // The home-button phone has more casing above and below than at the sides.
     let outset = preset.and_then(|p| p.device()).map_or(0., |d| d.outsets(width, height).into_iter().fold(0., f64::max));
     FramePlacement { left: args["left"].as_f64(), top: args["top"].as_f64(), width, height, outset }

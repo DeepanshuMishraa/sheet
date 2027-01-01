@@ -2411,8 +2411,8 @@ fn prototype_actions_reject_handlers_and_nonweb_urls() {
 #[test]
 fn multiplatform_triggers_roundtrip_validate_and_match() {
     use crate::interactions::{
-        Action, CrownDirection, Interaction, KeyModifier, SwipeDirection, SwipeEdge, Trigger,
-        decode, validate,
+        Action, CrownDirection, Interaction, KeyModifier, KeyMods, SwipeDirection, SwipeEdge,
+        Trigger, decode, validate,
     };
 
     let doc = sample();
@@ -2486,22 +2486,32 @@ fn multiplatform_triggers_roundtrip_validate_and_match() {
     let cmd_shift_k = Trigger::KeyDown { key: "k".into(), modifiers: vec![KeyModifier::Meta, KeyModifier::Shift] };
     let bare_q = Trigger::KeyDown { key: "?".into(), modifiers: vec![] };
     let bare_tab = Trigger::KeyDown { key: "Tab".into(), modifiers: vec![] };
-    assert!(bare_k.matches_key("k", false, false, false, false));
-    assert!(!bare_k.matches_key("k", true, false, false, false));
-    assert!(cmd_k.matches_key("k", true, false, false, false));
-    assert!(!cmd_k.matches_key("k", false, true, false, false));
-    assert!(cmd_shift_k.matches_key("K", true, false, false, true));
-    assert!(cmd_shift_k.matches_key("k", true, false, false, true));
-    assert!(bare_q.matches_key("?", false, false, false, true));
-    assert!(!bare_tab.matches_key("Tab", false, false, false, true));
+    let none = KeyMods::default();
+    let meta = KeyMods { meta: true, ..none };
+    let ctrl = KeyMods { ctrl: true, ..none };
+    let shift = KeyMods { shift: true, ..none };
+    let meta_shift = KeyMods { meta: true, shift: true, ..none };
+    assert!(bare_k.matches_key("k", none));
+    assert!(!bare_k.matches_key("k", meta));
+    assert!(cmd_k.matches_key("k", meta));
+    assert!(!cmd_k.matches_key("k", ctrl));
+    assert!(cmd_shift_k.matches_key("K", meta_shift));
+    assert!(cmd_shift_k.matches_key("k", meta_shift));
+    assert!(bare_q.matches_key("?", shift));
+    assert!(!bare_tab.matches_key("Tab", shift));
 
-    // Edge band geometry.
+    // Edge band geometry rejects points outside the element's bounds.
     let rect = [100.0, 50.0, 400.0, 800.0];
     assert!(SwipeEdge::Left.contains(rect, [110.0, 400.0]));
     assert!(!SwipeEdge::Left.contains(rect, [250.0, 400.0]));
+    assert!(!SwipeEdge::Left.contains(rect, [110.0, 10.0]));
+    assert!(!SwipeEdge::Left.contains(rect, [95.0, 400.0]));
     assert!(SwipeEdge::Right.contains(rect, [490.0, 400.0]));
+    assert!(!SwipeEdge::Right.contains(rect, [490.0, 900.0]));
     assert!(SwipeEdge::Top.contains(rect, [300.0, 60.0]));
+    assert!(!SwipeEdge::Top.contains(rect, [50.0, 60.0]));
     assert!(SwipeEdge::Bottom.contains(rect, [300.0, 840.0]));
+    assert!(!SwipeEdge::Bottom.contains(rect, [550.0, 840.0]));
 }
 
 #[test]
@@ -2519,6 +2529,15 @@ fn resize_constraints_validate_clamp_and_strip_on_export() {
     assert_eq!(valid.clamp(2000.0, 1200.0), (1440.0, 900.0));
     assert_eq!(valid.clamp(720.4, 519.6), (720.0, 520.0));
     assert_eq!(valid.wire_value(), "480,320,960,640,1440,900");
+
+    // Fractional bounds stay strictly within [min, max] after rounding.
+    let fractional = ResizeConstraints {
+        min: SizeConstraint { width: 480.4, height: 320.4 },
+        default: SizeConstraint { width: 960.0, height: 640.0 },
+        max: Some(SizeConstraint { width: 1440.6, height: 900.6 }),
+    };
+    assert_eq!(fractional.clamp(480.2, 320.2), (480.4, 320.4));
+    assert_eq!(fractional.clamp(1440.9, 900.9), (1440.6, 900.6));
 
     // Reject min > default or default > max.
     assert!(ResizeConstraints {
@@ -2542,13 +2561,16 @@ fn resize_constraints_validate_clamp_and_strip_on_export() {
 
 #[test]
 fn watch_preview_device_detects_presets_and_applies_scroll_viewport() {
-    use crate::frames::{APPLE_WATCH_46, FrameSpec, find_preset, frame_node_with_device};
+    use crate::frames::{APPLE_WATCH_46, DeviceFrame, FrameSpec, find_preset, frame_node_with_device};
     use crate::interactions::PreviewDevice;
 
     assert_eq!(PreviewDevice::from_key("watch"), Some(PreviewDevice::Watch));
-    assert_eq!(PreviewDevice::for_screen(208.0, 248.0), PreviewDevice::Watch);
-    assert_eq!(PreviewDevice::for_screen(162.0, 197.0), PreviewDevice::Watch);
-    assert_eq!(PreviewDevice::for_screen(211.0, 257.0), PreviewDevice::Watch);
+    // Exact Apple Watch preset dimensions match via watch_preset; generic small cards stay plain frames.
+    assert!(DeviceFrame::watch_preset(&Default::default(), 208.0, 248.0).is_some());
+    assert!(DeviceFrame::watch_preset(&Default::default(), 162.0, 197.0).is_some());
+    assert!(DeviceFrame::watch_preset(&Default::default(), 211.0, 257.0).is_some());
+    assert!(DeviceFrame::watch_preset(&Default::default(), 200.0, 240.0).is_none());
+    assert_eq!(PreviewDevice::for_screen(200.0, 240.0), PreviewDevice::Frame);
     assert_eq!(PreviewDevice::for_screen(100.0, 40.0), PreviewDevice::Frame);
     assert_eq!(find_preset("watch"), Some(APPLE_WATCH_46));
 

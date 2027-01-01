@@ -181,7 +181,7 @@ impl Editor {
 
     pub(crate) fn inline_wheel(&mut self, point: [f32; 2], delta: [f32; 2], tx: &mut Tx) -> bool {
         self.prototype.as_ref().is_some_and(|play| play.entered.as_ref() == Some(&play.current) && self.inline_frame_at(point).as_ref() == Some(&play.current))
-            && self.prototype_wheel(point, delta, tx.clock())
+            && self.prototype_wheel(point, delta, tx.clock(), Some(tx))
     }
 
     pub(crate) fn inline_context_menu(&mut self, at: [f32; 2], tx: &mut Tx) -> bool {

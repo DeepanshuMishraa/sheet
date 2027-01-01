@@ -2849,13 +2849,21 @@ fn play_browser_serves_a_read_only_scoped_frame_with_live_revision() {
     }));
     assert_eq!(multi["applied"], true);
     assert_eq!(multi["interactions"].as_array().expect("interactions").len(), 5);
+    let persisted = tool("getWebDocument", json!({ "designId": design, "nodeIds": [frames[0]] }));
+    let encoded_interactions = persisted["nodes"][&frames[0]]["attributes"]["data-sheet-interactions"]
+        .as_str()
+        .expect("persisted interactions");
+    assert!(encoded_interactions.contains("\"modifiers\":[\"meta\"]"));
+    assert!(encoded_interactions.contains("\"kind\":\"contextMenu\""));
+    assert!(encoded_interactions.contains("\"kind\":\"longPress\",\"ms\":400"));
+    assert!(encoded_interactions.contains("\"kind\":\"swipe\",\"direction\":\"right\",\"edge\":\"left\""));
+    assert!(encoded_interactions.contains("\"kind\":\"crown\",\"direction\":\"up\""));
 
-    // Desktop frame with resizeConstraints exposes data-sheet-play-resize in Browser Play.
+    // Desktop frame with resizeConstraints (and omitted width/height) defaults to resizeConstraints.default
+    // and exposes data-sheet-play-resize + resized /native captures in Browser Play.
     let resizable = tool("createFrame", json!({
         "designId": design,
         "name": "Window",
-        "width": 960,
-        "height": 640,
         "resizeConstraints": {
             "min": { "width": 480, "height": 320 },
             "default": { "width": 960, "height": 640 },
@@ -2863,11 +2871,23 @@ fn play_browser_serves_a_read_only_scoped_frame_with_live_revision() {
         }
     }));
     let win_id = resizable["frameId"].as_str().expect("window frame id");
+    assert_eq!(resizable["width"], 960.0);
+    assert_eq!(resizable["height"], 640.0);
     assert_eq!(resizable["resizeConstraints"]["min"]["width"], 480.0);
     let win_url = crate::play::url(addr, dir.path(), design, win_id).expect("window play url");
     let win_path = &win_url[win_url.find("/api/play/").expect("play path")..];
     let win_frame = get(addr, &format!("{win_path}/frame"));
     assert!(win_frame.contains("data-sheet-play-resize=\"480,320,960,640,1280,900\""));
+    let win_key = sheet_db::b64::encode_url(win_id.as_bytes());
+    let mut stream = TcpStream::connect(addr).expect("connect native");
+    write!(stream, "GET {win_path}/native?frame={win_key}&w=520&h=400 HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").expect("request native");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read native");
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("http headers");
+    let head = std::str::from_utf8(&raw[..split]).expect("utf8 headers");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let png = image::load_from_memory(&raw[split + 4..]).expect("valid resized PNG");
+    assert_eq!((png.width(), png.height()), (520, 400));
 
     // Terminal preset exposes cols/rows and data-sheet-play-terminal in Browser Play.
     let term_presets = tool("listFramePresets", json!({ "group": "terminal" }));

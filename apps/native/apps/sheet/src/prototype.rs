@@ -11,7 +11,7 @@ use sheet_css::cascade::{DynamicState, LiveInputs};
 use sheet_css::style::Overflow;
 use sheet_model::frames::{APPLE_WATCH_46, DeviceFrame, IPHONE_18_PRO, ResizeConstraints, TerminalGrid};
 use sheet_model::controls::{Change, Controls};
-use sheet_model::interactions::{Action, CrownDirection, PreviewDevice, SwipeDirection, Transition, Trigger, web_url};
+use sheet_model::interactions::{Action, CrownDirection, KeyMods, PreviewDevice, SwipeDirection, Transition, Trigger, web_url};
 use sheet_model::{Document, Node, NodeId, PageId};
 
 use crate::{App, editor::Editor, icons::solid, playback::Playback};
@@ -767,7 +767,7 @@ impl Prototype {
         key: &str,
         bubble: bool,
     ) -> Vec<Action> {
-        let (meta, ctrl, alt, shift) = key_modifiers(event);
+        let mods = key_modifiers(event);
         let ids = if bubble {
             parent_chain(doc, id, &self.current)
         } else {
@@ -775,7 +775,7 @@ impl Prototype {
         };
         ids.iter()
             .flat_map(|id| doc.interactions(id))
-            .filter(|item| item.trigger.matches_key(key, meta, ctrl, alt, shift))
+            .filter(|item| item.trigger.matches_key(key, mods))
             .map(|item| item.action)
             .collect()
     }
@@ -787,6 +787,7 @@ impl Prototype {
         end: [f32; 2],
         hit: Option<&str>,
     ) -> Vec<Action> {
+        let Some(origin) = hit else { return Vec::new() };
         let [dx, dy] = [end[0] - start[0], end[1] - start[1]];
         if dx.hypot(dy) < 36.0 {
             return Vec::new();
@@ -799,8 +800,7 @@ impl Prototype {
             SwipeDirection::Up
         };
         let layout = self.render.as_ref().map(|(_, _, layout)| layout);
-        let origin = hit.or(Some(self.current.as_str()));
-        parent_chain(doc, origin, &self.current)
+        parent_chain(doc, Some(origin), &self.current)
             .into_iter()
             .filter(|id| self.can_activate(doc, id))
             .flat_map(|id| {
@@ -822,19 +822,18 @@ impl Prototype {
         doc: &Document,
         hit: Option<&str>,
         start: [f32; 2],
-        horizontal: bool,
+        direction: SwipeDirection,
     ) -> bool {
+        let Some(origin) = hit else { return false };
         let layout = self.render.as_ref().map(|(_, _, layout)| layout);
-        let origin = hit.or(Some(self.current.as_str()));
-        parent_chain(doc, origin, &self.current)
+        parent_chain(doc, Some(origin), &self.current)
             .into_iter()
             .filter(|id| self.can_activate(doc, id))
             .any(|id| {
                 let rect = layout.and_then(|l| l.by_node.get(&id).map(|&i| l.boxes[i].rect));
                 doc.interactions(&id).into_iter().any(|item| match item.trigger {
-                    Trigger::Swipe { direction, edge } => {
-                        let axis_matches = matches!(direction, SwipeDirection::Left | SwipeDirection::Right) == horizontal;
-                        axis_matches && edge.is_none_or(|e| rect.is_some_and(|r| e.contains(r, start)))
+                    Trigger::Swipe { direction: d, edge } if d == direction => {
+                        edge.is_none_or(|e| rect.is_some_and(|r| e.contains(r, start)))
                     }
                     _ => false,
                 })
@@ -1493,18 +1492,21 @@ impl Editor {
             tx.live_only();
             return;
         }
-        if self.prototype.as_ref().is_some_and(|play| play.scenes.any()) {
-            let hit = self.prototype.as_ref().filter(|_| drag.phase == Phase::Down).and_then(|play| self.play_hit(play, point));
-            // Preserve ordinary Press, Release and Click actions on a scene or its parent.
-            if let Some(play) = self.prototype.as_mut() && play.scenes.drag(hit.as_deref(), drag) && drag.phase == Phase::Move {
-                tx.live_only();
-                return;
-            }
-        }
         if drag.phase == Phase::Move && drag.dx.hypot(drag.dy) > 6.0
             && let Some(play) = self.prototype.as_mut()
         {
             play.long_presses.clear();
+        }
+        if self.prototype.as_ref().is_some_and(|play| play.scenes.any()) {
+            let hit = self.prototype.as_ref().filter(|_| drag.phase == Phase::Down).and_then(|play| self.play_hit(play, point));
+            // Preserve ordinary Press, Release and Click actions on a scene or its parent.
+            if let Some(play) = self.prototype.as_mut() && play.scenes.drag(hit.as_deref(), drag) && drag.phase == Phase::Move {
+                if drag.dx.hypot(drag.dy) > 6.0 {
+                    play.press_origin = None;
+                }
+                tx.live_only();
+                return;
+            }
         }
         if drag.phase != Phase::Down && self.move_touch(point, drag, tx) { return; }
         if drag.phase == Phase::Move {
@@ -1693,10 +1695,20 @@ impl Editor {
         play.press(Some(hit));
     }
 
-    pub(crate) fn prototype_wheel(&mut self, at: [f32; 2], movement: [f32; 2], clock: f64) -> bool {
+    pub(crate) fn prototype_wheel(
+        &mut self,
+        at: [f32; 2],
+        movement: [f32; 2],
+        clock: f64,
+        mut tx: Option<&mut Tx>,
+    ) -> bool {
         let Some(mut play) = self.prototype.take() else {
             return false;
         };
+        if play.terminal_grid(&self.doc).is_some() {
+            self.show_prototype(play);
+            return false;
+        }
         play.momentum = None;
         let hit = self.play_hit(&play, at);
         if hit.as_ref().is_some_and(|id| play.scenes.wheel(id, movement[1] * self.zoom)) {
@@ -1721,7 +1733,7 @@ impl Editor {
                 play.crown_acc -= play.crown_acc.signum() * 24.0;
                 let actions = play.crown_actions(&self.doc, hit.as_deref(), direction);
                 if !actions.is_empty() {
-                    self.play_actions(&mut play, actions, clock, None);
+                    self.play_actions(&mut play, actions, clock, tx.as_deref_mut());
                     ran = true;
                 }
             }
@@ -1760,7 +1772,8 @@ impl Editor {
             play.record_key_hud(event, tx.clock(), tx);
         }
         if event.key == Key::Escape {
-            let target = if !event.mods.is_empty() {
+            let terminal = play.terminal_grid(&self.doc).is_some();
+            let target = if !event.mods.is_empty() || terminal {
                 play.focused
                     .as_deref()
                     .filter(|id| play.can_activate(&self.doc, id))
@@ -1770,6 +1783,9 @@ impl Editor {
             };
             let actions = play.key_actions(&self.doc, target, event, "Escape", true);
             if !actions.is_empty() {
+                if terminal && event.mods.is_empty() {
+                    play.record_key_hud(event, tx.clock(), tx);
+                }
                 self.play_actions(&mut play, actions, tx.clock(), Some(tx));
                 play.refresh(self, tx.clock());
                 self.invalidate_play(&mut play);
@@ -1822,8 +1838,8 @@ impl Editor {
                 .as_deref()
                 .map(|key| play.key_actions(&self.doc, target, event, key, true))
                 .unwrap_or_default();
-            let (meta, ctrl, alt, _) = key_modifiers(event);
-            let chord = meta || ctrl || alt;
+            let mods = key_modifiers(event);
+            let chord = mods.meta || mods.ctrl || mods.alt;
             if event.key == Key::ContextMenu && actions.is_empty() && focused.is_some() {
                 actions.extend(play.actions(&self.doc, focused.as_deref(), &Trigger::ContextMenu, true));
             }
@@ -1932,18 +1948,22 @@ impl Editor {
         }
         if play.current == previous_frame && !play.long_presses.is_empty() {
             let mut fired = Vec::new();
-            play.long_presses.retain(|(at, node, id, delay)| {
-                let Some(item) = self.doc.interactions(node).into_iter().find(|item| {
-                    &item.id == id && item.trigger.long_press_ms() == Some(*delay)
-                }) else { return false };
-                if *at <= clock {
-                    fired.push((*at, item.action));
-                    false
-                } else {
-                    tx.wake_after(Duration::from_secs_f64(*at - clock));
-                    true
+            let mut keep = Vec::with_capacity(play.long_presses.len());
+            for (at, node, id, delay) in std::mem::take(&mut play.long_presses) {
+                if !play.can_activate(&self.doc, &node) {
+                    continue;
                 }
-            });
+                let Some(item) = self.doc.interactions(&node).into_iter().find(|item| {
+                    item.id == id && item.trigger.long_press_ms() == Some(delay)
+                }) else { continue };
+                if at <= clock {
+                    fired.push((at, item.action));
+                } else {
+                    tx.wake_after(Duration::from_secs_f64(at - clock));
+                    keep.push((at, node, id, delay));
+                }
+            }
+            play.long_presses = keep;
             fired.sort_by(|(a, _), (b, _)| a.total_cmp(b));
             if !fired.is_empty() {
                 play.long_press_fired = true;
@@ -2009,9 +2029,13 @@ impl Editor {
     }
 }
 
-fn key_modifiers(event: &KeyEvent) -> (bool, bool, bool, bool) {
-    let meta = event.mods.logo || (event.mods.cmd && !event.mods.ctrl);
-    (meta, event.mods.ctrl, event.mods.alt, event.mods.shift)
+fn key_modifiers(event: &KeyEvent) -> KeyMods {
+    KeyMods {
+        meta: event.mods.logo || (event.mods.cmd && !event.mods.ctrl),
+        ctrl: event.mods.ctrl,
+        alt: event.mods.alt,
+        shift: event.mods.shift,
+    }
 }
 
 fn key_name(key: &Key) -> Option<Cow<'_, str>> {
@@ -2040,7 +2064,7 @@ fn key_name(key: &Key) -> Option<Cow<'_, str>> {
 
 fn format_key_hud(event: &KeyEvent) -> Option<String> {
     let named = key_name(&event.key)?;
-    let (meta, ctrl, alt, shift) = key_modifiers(event);
+    let KeyMods { meta, ctrl, alt, shift } = key_modifiers(event);
     let mut parts: Vec<String> = Vec::new();
     if ctrl { parts.push("Ctrl".into()); }
     if alt { parts.push(if cfg!(target_os = "macos") { "⌥" } else { "Alt" }.into()); }
@@ -2056,7 +2080,7 @@ fn format_key_hud(event: &KeyEvent) -> Option<String> {
         "Enter" => "↵".into(),
         "Backspace" => "⌫".into(),
         "Escape" => "Esc".into(),
-        " " => "Space".into(),
+        " " => tr!("Space").into(),
         other if other.len() == 1 && (meta || ctrl || alt) => other.to_ascii_uppercase(),
         other => other.to_owned(),
     };

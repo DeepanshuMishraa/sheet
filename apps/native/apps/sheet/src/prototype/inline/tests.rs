@@ -1222,4 +1222,129 @@ fn terminal_play_is_keyboard_only_and_displays_pressed_key_hud() {
     assert_eq!(session(&rt).key_hud.len(), 1);
     assert_eq!(session(&rt).key_hud[0].0, "Ctrl+K");
     assert!(rt.find("prototype/key-hud/0").is_some());
+
+    // Wheel events are ignored in keyboard-only Terminal Play.
+    rt.wheel_event(WheelEvent::new(0., -40.).at(bx, by));
+    rt.frame(0.016);
+    assert!(editor(&rt).presenting());
+}
+
+#[test]
+fn constrained_narrow_desktop_window_is_resizable_and_swipe_direction_does_not_block_opposite_scroll() {
+    use sheet_model::{
+        Operation, Transaction,
+        frames::{IPHONE_18_PRO, RESIZE_CONSTRAINTS_ATTRIBUTE, ResizeConstraints, SizeConstraint},
+        interactions::{Action, Interaction, SwipeDirection, Trigger},
+        ops::NodePatch,
+    };
+
+    // 1. An uncased 500x600 desktop window with resizeConstraints must NOT be hijacked as a Phone/Tablet.
+    let mut app = App::init_at(":memory:".into(), true);
+    app.create();
+    let mut win_frame = String::new();
+    app.with_editor(|ed, db| {
+        ed.add_frame(db, 500., 600., "Narrow Utility");
+        win_frame = ed.selected.clone().expect("window");
+        let constraints = ResizeConstraints {
+            min: SizeConstraint { width: 400., height: 300. },
+            default: SizeConstraint { width: 500., height: 600. },
+            max: Some(SizeConstraint { width: 900., height: 700. }),
+        };
+        ed.transact(db, Transaction::new("Add narrow resize constraints", vec![Operation::NodePatch {
+            id: win_frame.clone(),
+            patch: NodePatch::Element {
+                tag: None,
+                attributes: [(RESIZE_CONSTRAINTS_ATTRIBUTE.into(), Some(constraints.encode().unwrap()))].into(),
+                styles: Default::default(),
+            },
+        }]));
+        ed.select(Some(win_frame.clone()));
+    });
+    let mut rt = Runtime::new(app, crate::view, (1280., 800.), rune::Env::default());
+    rt.on_key = Some(crate::on_key);
+    rt.poll = Some(crate::poll);
+    rt.frame(0.);
+    rt.click("canvas/mode/live");
+    rt.frame(0.2);
+    rt.click("canvas/maximize");
+    rt.frame(0.4);
+    assert_eq!(editor(&rt).screen_device(&win_frame), Some(crate::prototype::Device::Desktop));
+    let (rx, ry, zoom) = {
+        let ed = editor(&rt);
+        let [fx, fy, fw, fh] = ed.displayed_rect(&win_frame).unwrap();
+        (ed.viewport[0] + ed.pan[0] + (fx + fw) * ed.zoom, ed.viewport[1] + ed.pan[1] + (fy + fh * 0.5) * ed.zoom, ed.zoom)
+    };
+    rt.pointer_down(rx, ry);
+    rt.pointer_move(rx + 150. * zoom, ry);
+    rt.pointer_up(rx + 150. * zoom, ry);
+    rt.frame(0.016);
+    let [_, _, grown_w, _] = editor(&rt).displayed_rect(&win_frame).unwrap();
+    assert_eq!(grown_w.round(), 650.);
+
+    // 2. A phone list with swipe:down (pull-to-refresh) must still allow upward drag scrolling,
+    //    and dragging a range slider must not fire a parent swipe trigger on release.
+    let mut phone_app = App::init_at(":memory:".into(), true);
+    phone_app.create();
+    let mut phone = String::new();
+    let mut list = String::new();
+    let mut slider = String::new();
+    phone_app.with_editor(|ed, db| {
+        ed.add_preset_frame(db, IPHONE_18_PRO, true);
+        phone = ed.selected.clone().expect("phone");
+        assert!(ed.paste_html(
+            db,
+            "<div style='position:absolute;left:20px;top:120px;width:350px;height:340px;overflow:auto'>\
+             <input type='range' style='width:260px;height:32px;margin:20px'>\
+             <div style='height:1200px'>Items</div></div>"
+        ));
+        list = ed.index.children(&phone)[0].clone();
+        slider = ed.index.children(&list)[0].clone();
+        ed.transact(db, Transaction::new("Swipe down + right", vec![Operation::InteractionSet {
+            id: phone.clone(),
+            interactions: vec![
+                Interaction {
+                    id: "pull-down".into(),
+                    trigger: Trigger::Swipe { direction: SwipeDirection::Down, edge: None },
+                    action: Action::SetAttribute { target: phone.clone(), name: "data-pulled".into(), value: Some("yes".into()) },
+                },
+                Interaction {
+                    id: "swipe-right".into(),
+                    trigger: Trigger::Swipe { direction: SwipeDirection::Right, edge: None },
+                    action: Action::SetAttribute { target: phone.clone(), name: "data-swiped-right".into(), value: Some("yes".into()) },
+                },
+            ],
+        }]));
+        ed.select(Some(phone.clone()));
+    });
+    let mut prt = Runtime::new(phone_app, crate::view, (1280., 910.), rune::Env::default());
+    prt.on_key = Some(crate::on_key);
+    prt.poll = Some(crate::poll);
+    prt.frame(0.);
+    prt.click("canvas/mode/live");
+    prt.frame(0.25);
+
+    // Drag slider horizontally -> updates value and does NOT fire parent swipe:right.
+    let (sx, sy) = point(&prt, &slider);
+    prt.pointer_down(sx - 40., sy);
+    prt.pointer_move(sx + 80., sy);
+    prt.pointer_up(sx + 80., sy);
+    prt.frame(0.016);
+    assert!(
+        session(&prt).render.as_ref().unwrap().0.element(&slider).unwrap().attributes.contains_key("value"),
+        "range slider drag should update slider value"
+    );
+    assert_eq!(
+        session(&prt).render.as_ref().unwrap().0.element(&phone).unwrap().attributes.get("data-swiped-right"),
+        None,
+        "dragging a range slider must not fire parent swipe"
+    );
+
+    // Drag upward inside list -> scrolls list (not blocked by swipe:down).
+    let (lx, ly) = point(&prt, &list);
+    prt.pointer_down(lx, ly + 80.);
+    prt.pointer_move(lx, ly - 10.);
+    prt.pointer_up(lx, ly - 10.);
+    prt.frame(0.016);
+    assert!(session(&prt).scroll.get(&list).is_some_and(|s| s[1] > 0.), "upward drag should scroll despite swipe:down");
+    assert_eq!(session(&prt).render.as_ref().unwrap().0.element(&phone).unwrap().attributes.get("data-pulled"), None);
 }

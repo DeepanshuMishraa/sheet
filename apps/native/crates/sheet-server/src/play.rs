@@ -273,6 +273,31 @@ fn viewport(doc: &Document, root: &str, device: PreviewDevice) -> (f32, f32) {
     device.viewport(doc.element(root))
 }
 
+fn effective_viewport(
+    doc: &Document,
+    root: &str,
+    device: PreviewDevice,
+    override_size: Option<(f32, f32)>,
+) -> (f32, f32) {
+    if matches!(device, PreviewDevice::Frame | PreviewDevice::Desktop)
+        && let Some(c) = doc.nodes.get(root).and_then(sheet_model::frames::ResizeConstraints::of)
+    {
+        return match override_size {
+            Some((w, h)) => c.clamp(w, h),
+            None => (c.default.width, c.default.height),
+        };
+    }
+    viewport(doc, root, device)
+}
+
+fn watch_for_frame(doc: &Document, id: &str, device: PreviewDevice) -> Option<sheet_model::frames::DeviceFrame> {
+    let element = doc.element(id)?;
+    let (authored_w, authored_h) = PreviewDevice::Frame.viewport(Some(element));
+    sheet_model::frames::DeviceFrame::watch_from_attributes(&element.attributes)
+        .or_else(|| sheet_model::frames::DeviceFrame::watch_preset(&element.attributes, authored_w, authored_h))
+        .or_else(|| (device == PreviewDevice::Watch).then(|| sheet_model::frames::APPLE_WATCH_46.mockup()).flatten())
+}
+
 fn query<'a>(url: &'a str, key: &str) -> Option<&'a str> {
     url.split_once('?')?
         .1
@@ -293,23 +318,17 @@ fn configure_frames(doc: &mut Document, device: PreviewDevice, still_root: &str)
         .iter()
         .map(|id| {
             let resize = doc.nodes.get(id).and_then(sheet_model::frames::ResizeConstraints::of);
-            let watch = doc.element(id).and_then(|e| {
-                sheet_model::frames::DeviceFrame::watch_from_attributes(&e.attributes)
-                    .or_else(|| (device == PreviewDevice::Watch).then(|| sheet_model::frames::APPLE_WATCH_46.mockup()).flatten())
-            });
+            let watch = watch_for_frame(doc, id, device);
             let terminal = doc.nodes.get(id).and_then(sheet_model::frames::TerminalGrid::of)
                 .or_else(|| (device == PreviewDevice::Terminal).then_some(sheet_model::frames::TerminalGrid::new(80, 24)));
-            let size = match (device, resize) {
-                (PreviewDevice::Frame | PreviewDevice::Desktop, Some(c)) => (c.default.width, c.default.height),
-                _ => viewport(doc, id, device),
-            };
+            let size = effective_viewport(doc, id, device, None);
             (id.clone(), size, resize, watch, terminal)
         })
         .collect();
     for (id, (w, h), resize, watch, terminal) in frames {
         if let Some(Node::Element(root)) = doc.nodes.get_mut(&id) {
             device.apply_viewport(root, (w, h));
-            if let Some(constraints) = resize {
+            if let Some(constraints) = resize.filter(|_| matches!(device, PreviewDevice::Frame | PreviewDevice::Desktop)) {
                 root.attributes.insert(RESIZE_ATTR.into(), constraints.wire_value());
                 root.styles.entry("container-type".into()).or_insert_with(|| "inline-size".into());
                 if device == PreviewDevice::Frame {
@@ -372,6 +391,7 @@ fn capture_preview(
     material: Option<&str>,
     db: &Db,
     device: PreviewDevice,
+    override_size: Option<(f32, f32)>,
 ) {
     let Some(element) = doc.nodes.get(root).and_then(Node::as_element) else {
         return crate::respond(request, 404, "null".into(), Vec::new());
@@ -379,7 +399,8 @@ fn capture_preview(
     if !element.attributes.contains_key(FRAME_ATTR) {
         return crate::respond(request, 404, "null".into(), Vec::new());
     }
-    let size = viewport(&doc, root, device);
+    let has_resize = doc.nodes.get(root).and_then(sheet_model::frames::ResizeConstraints::of).is_some();
+    let size = effective_viewport(&doc, root, device, override_size);
     let mut nodes = doc
         .descendants(&doc.index(), root)
         .into_iter()
@@ -389,6 +410,11 @@ fn capture_preview(
     doc.roots = vec![root.to_owned()];
     if let Some(Node::Element(element)) = doc.nodes.get_mut(root) {
         device.apply_viewport(element, size);
+        if has_resize && matches!(device, PreviewDevice::Frame | PreviewDevice::Desktop) {
+            element.styles.entry("container-type".into()).or_insert_with(|| "inline-size".into());
+            element.styles.insert("width".into(), format!("{}px !important", size.0));
+            element.styles.insert("height".into(), format!("{}px !important", size.1));
+        }
         element.attributes.remove("hidden");
     }
     let kind = match material {
@@ -596,7 +622,11 @@ pub(super) fn serve(request: Request, db: &Db, db_path: &Path, bound: SocketAddr
                 .and_then(decode_id)
                 .unwrap_or_else(|| claims.root.clone())
         };
-        return capture_preview(request, doc, &frame, selected.as_deref(), db, device);
+        let override_size = query(request.url(), "w")
+            .and_then(|v| v.parse::<f32>().ok())
+            .zip(query(request.url(), "h").and_then(|v| v.parse::<f32>().ok()))
+            .filter(|(w, h)| w.is_finite() && h.is_finite());
+        return capture_preview(request, doc, &frame, selected.as_deref(), db, device, override_size);
     }
     let mut bytes = [0; 24];
     if getrandom::getrandom(&mut bytes).is_err() {
@@ -606,7 +636,7 @@ pub(super) fn serve(request: Request, db: &Db, db_path: &Path, bound: SocketAddr
     match route {
         "" | "compare" if is_frame(&doc, &claims.root) => {
             let base = format!("/api/play/{token}");
-            let (width, height) = viewport(&doc, &claims.root, device);
+            let (width, height) = effective_viewport(&doc, &claims.root, device, None);
             let page = include_str!("play_shell.html")
                 .replace("@NONCE@", &nonce)
                 .replace("@WIDTH@", &width.to_string())
@@ -636,7 +666,7 @@ pub(super) fn serve(request: Request, db: &Db, db_path: &Path, bound: SocketAddr
             let script = include_str!("play_frame.js");
             let end = page.len() - "</body></html>".len();
             page.insert_str(end, &format!(
-                "<style nonce=\"{nonce}\">[{FRAME_ATTR}][hidden]{{display:none!important}}                [{TERMINAL_ATTR}]{{pointer-events:none!important;user-select:none}}                .sheet-play-still{{position:absolute;inset:0;width:100%;height:100%;border-radius:inherit;pointer-events:none}}                [data-sheet-play-hotspots] :is(a[href],button,input,textarea,select,summary,[{HIT_ATTR}]){{outline:2px solid #467cff!important;outline-offset:2px}}</style>                <script nonce=\"{nonce}\">{script}</script>"
+                "<style nonce=\"{nonce}\">[{FRAME_ATTR}][hidden]{{display:none!important}}                [{TERMINAL_ATTR}],[{TERMINAL_ATTR}] *{{pointer-events:none!important;user-select:none}}                .sheet-play-still{{position:absolute;inset:0;width:100%;height:100%;border-radius:inherit;pointer-events:none}}                [data-sheet-play-hotspots] :is(a[href],button,input,textarea,select,summary,[{HIT_ATTR}]){{outline:2px solid #467cff!important;outline-offset:2px}}</style>                <script nonce=\"{nonce}\">{script}</script>"
             ));
             html(
                 request,
@@ -692,13 +722,14 @@ mod tests {
         use sheet_model::{Operation, Transaction};
 
         let ultra = find_preset("Apple Watch Ultra 3").unwrap().mockup();
-        for (device, authored, width, height) in [
-            (ultra, 211., 211., 257.),
-            (APPLE_WATCH_46.mockup(), 208., 208., 248.),
-            (None, 208., 208., 248.),
+        for (device, authored, authored_h, width, height, expected_radius) in [
+            (ultra, 211., 600., 211., 257., "55"),
+            (None, 211., 257., 211., 257., "55"),
+            (APPLE_WATCH_46.mockup(), 208., 600., 208., 248., "56"),
+            (None, 208., 600., 208., 248., "56"),
         ] {
             let frame = frame_node_with_device(FrameSpec {
-                name: "Watch", parent: None, order: 1., width: authored, height: 600., left: 0., top: 0.,
+                name: "Watch", parent: None, order: 1., width: authored, height: authored_h, left: 0., top: 0.,
             }, device);
             let id = frame.id().to_owned();
             let doc = Document::empty("d", "Watch", 0.)
@@ -710,9 +741,36 @@ mod tests {
             configure_frames(&mut scoped, PreviewDevice::Watch, "/still/");
             let screen = scoped.element(&id).unwrap();
             assert_eq!(screen.attributes[SIZE_ATTR], format!("{width},{height}"));
-            assert!(screen.attributes.contains_key(WATCH_ATTR));
+            assert_eq!(screen.attributes.get(WATCH_ATTR).map(String::as_str), Some(expected_radius));
             assert_eq!(screen.styles["overflow-y"], "scroll !important");
+
+            if device.is_none() && authored_h == f64::from(height) {
+                let mut plain = scope(&doc, &doc.index(), &id).expect("plain watch preview");
+                configure_frames(&mut plain, PreviewDevice::Frame, "/still/");
+                assert_eq!(plain.element(&id).unwrap().attributes.get(WATCH_ATTR).map(String::as_str), Some(expected_radius));
+            }
         }
+
+        // Resizable frames clamp override dimensions in effective_viewport.
+        let mut win = frame_node_with_device(FrameSpec {
+            name: "Window", parent: None, order: 1., width: 960., height: 640., left: 0., top: 0.,
+        }, None);
+        if let Node::Element(ref mut el) = win {
+            let c = sheet_model::frames::ResizeConstraints {
+                min: sheet_model::frames::SizeConstraint { width: 480., height: 320. },
+                default: sheet_model::frames::SizeConstraint { width: 960., height: 640. },
+                max: Some(sheet_model::frames::SizeConstraint { width: 1200., height: 800. }),
+            };
+            el.attributes.insert(sheet_model::frames::RESIZE_CONSTRAINTS_ATTRIBUTE.into(), c.encode().unwrap());
+        }
+        let win_id = win.id().to_owned();
+        let win_doc = Document::empty("d", "Win", 0.)
+            .apply(&Transaction::new("Insert", vec![Operation::NodeInsert { node: win }]))
+            .unwrap()
+            .document;
+        assert_eq!(effective_viewport(&win_doc, &win_id, PreviewDevice::Frame, None), (960., 640.));
+        assert_eq!(effective_viewport(&win_doc, &win_id, PreviewDevice::Desktop, Some((300., 200.))), (480., 320.));
+        assert_eq!(effective_viewport(&win_doc, &win_id, PreviewDevice::Desktop, Some((1600., 999.))), (1200., 800.));
     }
 
     #[test]
