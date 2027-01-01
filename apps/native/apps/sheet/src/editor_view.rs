@@ -39,12 +39,10 @@ const ROW_PAD: f32 = 8.0;
 /// How far each level of the layers tree steps in.
 const INDENT: f32 = 14.0;
 
-/// A row's left offset for its depth. Full steps to depth 7, then shrinking steps that
-/// stay strictly increasing while keeping the expand mark and name inside the panel.
+/// A row's left offset for its depth. Steps start at `INDENT` and shrink smoothly toward
+/// 108 points, so deep rows keep stepping in while the mark, name and controls still fit.
 fn layer_indent(depth: usize) -> f32 {
-    let full = depth.min(7) as f32 * INDENT;
-    let beyond = depth.saturating_sub(7) as f32;
-    full + 70.0 * (1.0 - (-beyond / 6.0).exp())
+    108.0 * (1.0 - (-(depth as f32) / 7.2).exp())
 }
 
 // ---------------------------------------------------------------------------------------------

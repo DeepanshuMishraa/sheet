@@ -5281,10 +5281,13 @@ fn deep_layers_keep_indenting_and_unnamed_containers_take_their_labels() {
     assert!(names.iter().any(|n| n == "Summary panel"), "{names:?}");
     assert!(names.iter().any(|n| n == "Status"), "{names:?}");
     assert!(names.iter().any(|n| n == "pill"), "{names:?}");
-    let deepest = rows.iter().max_by_key(|(_, depth)| *depth).map(|(id, _)| id).expect("deepest row");
-    let name = elements.iter().find(|e| e.key.as_deref() == Some(&format!("layer/{deepest}/name"))).expect("deepest name");
-    assert!(name.rect[2] > 10.0, "deep names stay visible: {:?}", name.rect);
-    assert!(name_x(deepest) + name.rect[2] <= 260.0, "deep names stay inside the default panel: {:?}", name.rect);
+    let deepest = rows.iter().max_by_key(|(_, depth)| *depth).map(|(id, _)| id.clone()).expect("deepest row");
+    rt.update(|s, _| s.editor_mut().expect("editor").select(Some(deepest.clone())));
+    rt.frame(0.016);
+    let selected = rt.elements();
+    let name = selected.iter().find(|e| e.key.as_deref() == Some(&format!("layer/{deepest}/name"))).expect("deepest name");
+    assert!(name.rect[2] > 24.0, "deep names stay visible with the row controls: {:?}", name.rect);
+    assert!(name.rect[0] + name.rect[2] <= 260.0, "deep names stay inside the default panel: {:?}", name.rect);
 }
 
 #[test]
