@@ -215,7 +215,7 @@ fn attr<'a>(e: &'a ElementNode, name: &str) -> &'a str {
     e.attributes.get(name).map_or("", String::as_str)
 }
 
-fn text_field(e: &ElementNode) -> bool {
+pub(crate) fn text_field(e: &ElementNode) -> bool {
     e.tag == "textarea"
         || (e.tag == "input"
             && matches!(
@@ -224,11 +224,11 @@ fn text_field(e: &ElementNode) -> bool {
             ))
 }
 
-fn is_valid_link(e: &ElementNode) -> bool {
+pub(crate) fn is_valid_link(e: &ElementNode) -> bool {
     e.tag == "a" && e.attributes.get("href").is_some_and(|href| interactions::web_url(href))
 }
 
-fn has_static_opt_out(e: &ElementNode) -> bool {
+pub(crate) fn has_static_opt_out(e: &ElementNode) -> bool {
     e.attributes
         .get(STATIC_ATTRIBUTE)
         .is_some_and(|value| !value.eq_ignore_ascii_case("false"))
@@ -836,7 +836,7 @@ impl DocGraphIndex {
 }
 
 /// Mirrors `prototype.rs::focusable`: elements that can receive keyboard focus in Play.
-fn is_focusable(el: &ElementNode, has_explicit_click: bool) -> bool {
+pub(crate) fn is_focusable(el: &ElementNode, has_explicit_click: bool) -> bool {
     !el.attributes.contains_key("disabled")
         && !el.attributes.get("tabindex").is_some_and(|value| value == "-1")
         && (el.attributes.contains_key("tabindex")
@@ -850,7 +850,7 @@ fn is_focusable(el: &ElementNode, has_explicit_click: bool) -> bool {
 
 /// Whether Play can deliver the element's keyboard actions: it holds focus itself or a
 /// focusable descendant's key event bubbles up to it.
-fn has_focus_source(doc: &Document, index: &Index, el: &ElementNode, has_explicit_click: bool) -> bool {
+pub(crate) fn has_focus_source(doc: &Document, index: &Index, el: &ElementNode, has_explicit_click: bool) -> bool {
     is_focusable(el, has_explicit_click)
         || doc.descendants(index, &el.id).into_iter().any(|id| {
             doc.element(&id).is_some_and(|desc| {
@@ -863,7 +863,7 @@ fn has_focus_source(doc: &Document, index: &Index, el: &ElementNode, has_explici
 }
 
 /// Whether an explicit trigger can fire on `el` given disabled state and structural focusability.
-fn trigger_can_fire(
+pub(crate) fn trigger_can_fire(
     doc: &Document,
     index: &Index,
     trigger: &Trigger,

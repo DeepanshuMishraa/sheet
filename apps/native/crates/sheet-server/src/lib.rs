@@ -37,6 +37,8 @@ mod links;
 mod share;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod play;
+#[cfg(not(target_arch = "wasm32"))]
+mod play_explore;
 pub mod presence;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod projects;

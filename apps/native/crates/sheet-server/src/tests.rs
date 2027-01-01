@@ -1796,7 +1796,7 @@ fn mcp_catalog_is_flat_compact_and_covers_each_operation() {
     assert_eq!(expected_tools().count(), 19);
     let bytes = serde_json::to_vec(tools).expect("serialize tools").len();
     // Scale the original 19,500-byte budget for 56 operations.
-    const OPERATIONS: usize = 68;
+    const OPERATIONS: usize = 70;
     const BUDGET: usize = (19_500_usize * OPERATIONS).div_ceil(56);
     assert!(bytes <= BUDGET, "compact tools/list catalog is {bytes} bytes, budget is {BUDGET}");
 
@@ -4955,4 +4955,252 @@ fn mcp_interaction_graph_and_inline_write_warnings() {
     assert!(replaced_target["warnings"].as_array().unwrap().iter().any(|w| {
         w.as_str().is_some_and(|s| s.contains("missingActionTarget") && s.contains(&target_leaf))
     }), "{replaced_target}");
+}
+
+#[test]
+fn mcp_explore_play_and_run_play_trace_end_to_end_including_overflow_and_contact_sheet() {
+    let dir = tempfile::tempdir().expect("directory");
+    let path = dir.path().join("sheet.db");
+    let addr = crate::spawn("127.0.0.1:0", path, Default::default()).expect("server");
+    let sid = client(addr, "PlayExplorerAgent");
+
+    let (created, is_err) = call(addr, &sid, "createDesign", json!({ "name": "Play Explorer E2E" }));
+    assert!(!is_err, "{created}");
+    let design = created["id"].as_str().expect("design id").to_owned();
+
+    // Frame A: tabs + overflowing revealed panel + dead button + hidden-never-shown + keyDown target + nav buttons.
+    let (write_a, is_err) = call(addr, &sid, "writeHtml", json!({
+        "designId": design,
+        "html": r#"<main data-name="MainScreen" style="width:400px;height:360px;background:#ffffff;padding:16px;box-sizing:border-box;display:flex;flex-direction:column;gap:8px">
+            <div role="tablist" style="display:flex;gap:8px">
+                <button id="tab-home" data-name="TabHome" role="tab" aria-selected="true" aria-controls="panel-home" data-state="active">Home</button>
+                <button id="tab-wide" data-name="TabWide" role="tab" aria-selected="false" aria-controls="panel-wide" data-state="inactive">Wide</button>
+            </div>
+            <div id="panel-home" data-name="PanelHome" role="tabpanel" style="width:200px;height:40px;background:#eef2ff">Home body</div>
+            <div id="panel-wide" data-name="PanelWide" role="tabpanel" style="width:520px;height:60px;background:#fee2e2" hidden>Wide overflow content</div>
+            <button id="open-detail" data-name="OpenDetail">Open Detail</button>
+            <button data-name="DeadButton">Unwired Action</button>
+            <div data-name="CmdPalette" hidden style="width:200px;height:40px;background:#f4f4f5">Command Palette</div>
+            <div data-name="NeverShown" hidden>Orphan Panel</div>
+        </main>"#
+    }));
+    assert!(!is_err, "{write_a}");
+    let frame_a = write_a["rootIds"][0].as_str().expect("frame a").to_owned();
+    let tab_wide = write_a["namedIds"]["TabWide"].as_str().unwrap().to_owned();
+    let panel_wide = write_a["namedIds"]["PanelWide"].as_str().unwrap().to_owned();
+    let open_detail = write_a["namedIds"]["OpenDetail"].as_str().unwrap().to_owned();
+    let dead_btn = write_a["namedIds"]["DeadButton"].as_str().unwrap().to_owned();
+    let cmd_palette = write_a["namedIds"]["CmdPalette"].as_str().unwrap().to_owned();
+    let never_shown = write_a["namedIds"]["NeverShown"].as_str().unwrap().to_owned();
+
+    // Frame B: detail screen with a Back button and an AfterDelay banner.
+    let (write_b, is_err) = call(addr, &sid, "writeHtml", json!({
+        "designId": design,
+        "html": r#"<main data-name="DetailScreen" style="width:400px;height:360px;background:#fafafa;padding:16px;box-sizing:border-box">
+            <button id="back-btn" data-name="BackBtn">Back</button>
+            <div data-name="DelayedNote" hidden style="width:200px;height:30px">Delayed</div>
+        </main>"#
+    }));
+    assert!(!is_err, "{write_b}");
+    let frame_b = write_b["rootIds"][0].as_str().expect("frame b").to_owned();
+    let back_btn = write_b["namedIds"]["BackBtn"].as_str().unwrap().to_owned();
+    let delayed_note = write_b["namedIds"]["DelayedNote"].as_str().unwrap().to_owned();
+
+    // Frame C: unreachable sibling frame on Page 1.
+    let (write_c, is_err) = call(addr, &sid, "writeHtml", json!({
+        "designId": design,
+        "html": r#"<main data-name="UnlinkedScreen" style="width:400px;height:360px;background:#ffffff"><p>Unlinked</p></main>"#
+    }));
+    assert!(!is_err, "{write_c}");
+    let frame_c = write_c["rootIds"][0].as_str().expect("frame c").to_owned();
+
+    // Wire interactions: navigate A -> B, Meta+k -> CmdPalette, Back on B, AfterDelay on B.
+    let (_, is_err) = call(addr, &sid, "setInteractions", json!({
+        "designId": design,
+        "nodeId": open_detail,
+        "interactions": [{
+            "id": "nav-b",
+            "trigger": { "kind": "click" },
+            "action": { "kind": "navigate", "frame": frame_b, "transition": "slide" }
+        }]
+    }));
+    assert!(!is_err);
+    let (_, is_err) = call(addr, &sid, "setInteractions", json!({
+        "designId": design,
+        "nodeId": frame_a,
+        "interactions": [{
+            "id": "open-cmd",
+            "trigger": { "kind": "keyDown", "key": "k", "modifiers": ["meta"] },
+            "action": { "kind": "setAttribute", "target": cmd_palette, "name": "hidden", "value": null }
+        }]
+    }));
+    assert!(!is_err);
+    let (_, is_err) = call(addr, &sid, "setInteractions", json!({
+        "designId": design,
+        "nodeId": back_btn,
+        "interactions": [{
+            "id": "go-back",
+            "trigger": { "kind": "click" },
+            "action": { "kind": "back" }
+        }]
+    }));
+    assert!(!is_err);
+    let (_, is_err) = call(addr, &sid, "setInteractions", json!({
+        "designId": design,
+        "nodeId": delayed_note,
+        "interactions": [{
+            "id": "delay-reveal",
+            "trigger": { "kind": "afterDelay", "ms": 400 },
+            "action": { "kind": "setAttribute", "target": delayed_note, "name": "hidden", "value": null }
+        }]
+    }));
+    assert!(!is_err);
+
+    // 1. explorePlay discovers states, deadControls, hiddenNeverShown, unreachableFrames, and Taffy overflow.
+    let (explored, is_err) = call(addr, &sid, "explorePlay", json!({
+        "designId": design,
+        "rootId": frame_a,
+        "maxStates": 24
+    }));
+    assert!(!is_err, "{explored}");
+    assert_eq!(explored["summary"]["startFrameId"], frame_a);
+    assert_eq!(explored["summary"]["visitedFrames"], 2);
+    assert_eq!(explored["summary"]["truncated"], false);
+    assert!(explored["summary"]["overflowStates"].as_u64().unwrap() >= 1, "{explored}");
+
+    let states = explored["states"].as_array().expect("states");
+    let wide_state = states
+        .iter()
+        .find(|s| s["shownNodes"].as_array().is_some_and(|a| a.iter().any(|id| id == &panel_wide)))
+        .expect("wide tab state");
+    assert!(
+        wide_state["overflowingNodes"]
+            .as_array()
+            .is_some_and(|o| o.iter().any(|entry| entry["nodeId"] == panel_wide && entry["edge"] == "right")),
+        "expected PanelWide to overflow right edge of MainScreen: {wide_state}"
+    );
+    assert!(
+        explored["deadControls"]
+            .as_array()
+            .is_some_and(|d| d.iter().any(|c| c["nodeId"] == dead_btn)),
+        "{explored}"
+    );
+    assert!(
+        explored["hiddenNeverShown"]
+            .as_array()
+            .is_some_and(|h| h.iter().any(|n| n["nodeId"] == never_shown)),
+        "{explored}"
+    );
+    assert!(
+        explored["unreachableFrames"]
+            .as_array()
+            .is_some_and(|u| u.iter().any(|f| f["frameId"] == frame_c)),
+        "{explored}"
+    );
+    assert!(
+        states.iter().any(|s| s["shownNodes"].as_array().is_some_and(|a| a.iter().any(|id| id == &cmd_palette))),
+        "expected Meta+k state in {states:?}"
+    );
+    assert!(
+        states.iter().any(|s| s["frameId"] == frame_b && s["shownNodes"].as_array().is_some_and(|a| a.iter().any(|id| id == &delayed_note))),
+        "expected AfterDelay state on DetailScreen in {states:?}"
+    );
+
+    // 2. explorePlay with contactSheet: true returns an MCP PNG image block + JSON metadata.
+    let (_, cs_reply) = post(addr, Some(&sid), &operation_request(3, "explorePlay", json!({
+        "designId": design,
+        "rootId": frame_a,
+        "maxStates": 4,
+        "contactSheet": true
+    })));
+    assert_eq!(cs_reply["result"]["isError"], false, "{cs_reply}");
+    let blocks = cs_reply["result"]["content"].as_array().expect("content blocks");
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    assert_eq!(blocks[0]["type"], "image");
+    assert_eq!(blocks[0]["mimeType"], "image/png");
+    let png_bytes = crate::base64_decode(blocks[0]["data"].as_str().expect("base64")).expect("decode");
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "valid PNG signature");
+    let cs_meta: Value = serde_json::from_str(blocks[1]["text"].as_str().expect("json")).expect("parse");
+    assert_eq!(cs_meta["contactSheet"]["tilesRendered"], 4);
+    assert!(cs_meta["contactSheet"]["width"].as_u64().unwrap() > 100);
+    assert!(cs_meta["contactSheet"]["height"].as_u64().unwrap() > 100);
+
+    // 3. runPlayTrace executes semantic click, #id click, Meta+k, navigate, advanceTime, back, setMode, resize + overflow.
+    let (trace, is_err) = call(addr, &sid, "runPlayTrace", json!({
+        "designId": design,
+        "rootId": frame_a,
+        "steps": [
+            { "kind": "click", "target": { "role": "tab", "name": "Wide" } },
+            { "kind": "key", "key": "k", "modifiers": ["meta"] },
+            { "kind": "click", "target": "#open-detail" },
+            { "kind": "advanceTime", "ms": 450 },
+            { "kind": "click", "nodeId": back_btn },
+            { "kind": "setMode", "mode": "dark" },
+            { "kind": "resize", "width": 180, "height": 300 },
+            { "kind": "click", "nodeId": dead_btn }
+        ]
+    }));
+    assert!(!is_err, "{trace}");
+    let steps = trace["steps"].as_array().expect("steps");
+    assert_eq!(steps.len(), 8);
+    assert_eq!(steps[0]["resolvedTarget"], tab_wide);
+    assert_eq!(steps[0]["effect"], "changed");
+    assert!(steps[0]["shownNodes"].as_array().unwrap().iter().any(|n| n == &panel_wide));
+    assert!(steps[0]["overflowingNodes"].as_array().unwrap().iter().any(|o| o["nodeId"] == panel_wide));
+    assert_eq!(steps[1]["effect"], "changed");
+    assert!(steps[1]["shownNodes"].as_array().unwrap().iter().any(|n| n == &cmd_palette));
+    assert_eq!(steps[2]["navigatedTo"], frame_b);
+    assert_eq!(steps[3]["effect"], "changed");
+    assert!(steps[3]["shownNodes"].as_array().unwrap().iter().any(|n| n == &delayed_note));
+    assert_eq!(steps[4]["navigatedTo"], frame_a);
+    assert_eq!(steps[5]["mode"], "dark");
+    assert_eq!(steps[6]["viewport"], json!([180.0, 300.0]));
+    assert!(!steps[6]["overflowingNodes"].as_array().unwrap().is_empty(), "narrow resize should trigger overflow: {}", steps[6]);
+    assert_eq!(steps[7]["effect"], "noop");
+
+    // 4. runPlayTrace with contactSheet: true returns a labeled PNG contact sheet.
+    let (_, trace_cs) = post(addr, Some(&sid), &operation_request(4, "runPlayTrace", json!({
+        "designId": design,
+        "rootId": frame_a,
+        "contactSheet": true,
+        "steps": [
+            { "kind": "click", "target": "#tab-wide" },
+            { "kind": "click", "target": "#open-detail" }
+        ]
+    })));
+    assert_eq!(trace_cs["result"]["isError"], false, "{trace_cs}");
+    let trace_blocks = trace_cs["result"]["content"].as_array().expect("blocks");
+    assert_eq!(trace_blocks.len(), 2);
+    assert_eq!(trace_blocks[0]["type"], "image");
+    let trace_png = crate::base64_decode(trace_blocks[0]["data"].as_str().unwrap()).unwrap();
+    assert!(trace_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let trace_meta: Value = serde_json::from_str(trace_blocks[1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(trace_meta["contactSheet"]["tilesRendered"], 3); // initial + 2 steps
+
+    // 5. runPlayTrace with per-step capture: true returns individual step PNG block.
+    let (_, step_cap) = post(addr, Some(&sid), &operation_request(5, "runPlayTrace", json!({
+        "designId": design,
+        "rootId": frame_a,
+        "steps": [
+            { "kind": "click", "target": "#tab-wide", "capture": true }
+        ]
+    })));
+    assert_eq!(step_cap["result"]["isError"], false, "{step_cap}");
+    let cap_blocks = step_cap["result"]["content"].as_array().expect("blocks");
+    assert_eq!(cap_blocks.len(), 2);
+    assert_eq!(cap_blocks[0]["type"], "image");
+    let cap_meta: Value = serde_json::from_str(cap_blocks[1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(cap_meta["captures"][0]["stepIndex"], 0);
+
+    // 6. Validation errors reject invalid inputs cleanly.
+    let (bad_inputs, is_err) = call(addr, &sid, "explorePlay", json!({
+        "designId": design,
+        "inputs": ["teleport"]
+    }));
+    assert!(is_err, "{bad_inputs}");
+    let (empty_steps, is_err) = call(addr, &sid, "runPlayTrace", json!({
+        "designId": design,
+        "steps": []
+    }));
+    assert!(is_err, "{empty_steps}");
 }

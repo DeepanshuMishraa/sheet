@@ -1,1 +1,7 @@
-[]
+[
+  {
+    "icon": "play",
+    "title": "Explore and test Play flows over MCP",
+    "detail": "Agents can explore reachable prototype states, run deterministic Play traces with clicks, keys, gestures, timers and resizes, catch dead controls, unreachable panels and overflow, and capture a labeled contact sheet."
+  }
+]

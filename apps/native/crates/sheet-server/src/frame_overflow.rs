@@ -10,7 +10,7 @@ use sheet_render::Images;
 
 // Nested layout accumulates f32 offsets. Use the same threshold on both
 // snapshots so a tiny residual at a flush edge is not a new crossing.
-const EDGE_TOLERANCE_PX: f32 = 0.001;
+pub(crate) const EDGE_TOLERANCE_PX: f32 = 0.001;
 
 type Edges = HashMap<String, [f32; 4]>;
 
@@ -61,7 +61,7 @@ fn distances([x, y, w, h]: [f32; 4], [left, top, width, height]: [f32; 4]) -> [f
     ]
 }
 
-fn crossings(
+pub(crate) fn crossings(
     doc: &Document,
     frame: &str,
     images: &Images,

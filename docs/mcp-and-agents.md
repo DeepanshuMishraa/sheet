@@ -121,7 +121,7 @@ Connecting the MCP server and installing the design skill are separate steps. Cl
 
 If any managed guide file was modified locally, Sheet shows the changed paths and backs them up outside skill discovery before updating.
 
-## MCP tool catalog (19 tools, 68 operations)
+## MCP tool catalog (19 tools, 70 operations)
 
 - **Grouped:** `context`, `inspect`, `catalog`, `review`, `design`, `edit`, `insert`, `comment`, `sync`. Set `op` to the original operation name and pass its fields alongside `op`, never in `args`. For example, call `inspect` with `{"op":"getTreeSummary","designId":"…"}`.
 - **Standalone:** `getWebScreenshot`, `exportCode`, `writeHtml`, `setText`, `deleteDesign`, `resetInstance`, `exportDesign`, `stopSharing`, `replaceIcon`, `uploadAsset`. Pass the original fields without `op`.
@@ -136,7 +136,7 @@ The live `tools/list` exposes all 19 callable tools. For each group it lists the
 | --- | --- |
 | **Designs & orientation** | `listDesigns`, `createDesign`, `renameDesign`, `deleteDesign`, `getSelection`, `getTreeSummary`, `getWebDocument`, `getWebHTML`, `getWebCSS`, `getComputedStyles`, `checkFonts` |
 | **Pages, frames & editing** | `listPages`, `createPage`, `listFramePresets`, `createFrame`, `writeHtml`, `editLayer`, `setText`, `styleTextRange`, `applyWebTransaction`, `captureWebsite` |
-| **Variables & prototypes** | `listVariables`, `setVariables`, `setInteractions`, `getPlayState`, `getInteractionGraph` |
+| **Variables & prototypes** | `listVariables`, `setVariables`, `setInteractions`, `getPlayState`, `getInteractionGraph`, `explorePlay`, `runPlayTrace` |
 | **Components & code sync** | `listComponents`, `getComponent`, `importComponent`, `linkComponentUsage`, `previewComponentSync`, `confirmComponentSync`, `resetInstance` |
 | **[Three.js](#build-a-threejs-scene)** | `insertThree`, `exportCode` and `exportDesign` with `format: "three"` |
 | **UI kits** | `listUiKits`, `addUiKit`, `insertUiKit` |

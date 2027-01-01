@@ -2,41 +2,28 @@
 //! Native fields, switches and sliders keep their independent values on the
 //! device, so adding a switch doesn't double the number of layouts we export.
 
-use std::{collections::BTreeMap, sync::Arc};
-use sheet_model::{Document, Node, NodeId, controls::{self, Change, Controls, Input}, interactions::{Action, Trigger, web_url}};
+use std::sync::Arc;
+use sheet_model::{
+    Document,
+    controls::{self, Change, Controls, Input},
+    interactions::{Action, Trigger, web_url},
+    play::RuntimeOverlay,
+};
 
 use super::{Builder, MAX_STATES, layer::Canvas, model::Handler};
 
 #[derive(Default, Clone, PartialEq, Eq)]
-pub(super) struct Changes {
-    attributes: BTreeMap<(NodeId, String), Option<String>>,
-    texts: BTreeMap<NodeId, String>,
-}
+pub(super) struct Changes(RuntimeOverlay);
 
 impl Changes {
     pub fn apply(&self, source: &Arc<Document>) -> Document {
         let mut doc = (**source).clone();
-        for ((id, key), value) in &self.attributes {
-            let Some(Node::Element(node)) = doc.nodes.get_mut(id) else { continue };
-            if let Some(value) = value {
-                node.attributes.insert(key.into(), value.clone());
-            } else {
-                node.attributes.remove(key.as_str());
-            }
-        }
-        for (id, value) in &self.texts {
-            if let Some(Node::Text(node)) = doc.nodes.get_mut(id) { node.text.clone_from(value); }
-        }
+        self.0.apply_to(&mut doc);
         doc
     }
 
     fn set(&mut self, original: &Document, id: &str, name: &str, value: Option<String>) {
-        let key = (id.to_owned(), name.to_owned());
-        if original.element(id).and_then(|e| e.attributes.get(name)) == value.as_ref() {
-            self.attributes.remove(&key);
-        } else {
-            self.attributes.insert(key, value);
-        }
+        self.0.set_attribute(original, id, name, value);
     }
 }
 
@@ -91,20 +78,11 @@ impl Canvas<'_> {
                     next.set(original, &target, &name, value);
                 }
                 Action::SetVariant { instance, prop, value } => {
-                    next.set(original, &instance, &sheet_model::components::data_attribute(&prop), Some(value));
+                    next.0.set_variant(original, &instance, &prop, value);
                 }
                 Action::SetVariableMode { mode } => next.set(original, self.frame, "data-theme", Some(mode)),
                 Action::ToggleClass { target, class } => {
-                    let key = (target.clone(), "class".to_owned());
-                    let value = next.attributes.get(&key).map(|v| v.as_deref())
-                        .unwrap_or_else(|| original.element(&target)?.attributes.get("class").map(String::as_str));
-                    let mut names: Vec<_> = value.unwrap_or_default().split_ascii_whitespace().collect();
-                    if names.contains(&class.as_str()) { names.retain(|n| *n != class); }
-                    else { names.push(&class); }
-                    let value = if names.is_empty() && original.element(&target).is_some_and(|e| !e.attributes.contains_key("class")) {
-                        None
-                    } else { Some(names.join(" ")) };
-                    next.set(original, &target, "class", value);
+                    next.0.toggle_class(original, &target, &class);
                 }
                 Action::PlayAnimation { .. } | Action::ScrollTo { .. } | Action::OpenUrl { .. } => {
                     builder.warnings.insert("An animation, scroll command or automatic link needs a native handler.");
@@ -127,13 +105,7 @@ impl Canvas<'_> {
             for change in Controls::new(self.doc, self.frame).press(Some(id)) {
                 match change {
                     Change::Attribute { id, name, value } => next.set(original, &id, &name, value),
-                    Change::Text { id, text } => {
-                        if matches!(original.nodes.get(&id), Some(Node::Text(t)) if t.text == text) {
-                            next.texts.remove(&id);
-                        } else {
-                            next.texts.insert(id, text);
-                        }
-                    }
+                    Change::Text { id, text } => next.0.set_text(original, &id, text),
                     Change::Place { .. } => { builder.warnings.insert("Floating popovers use the positions authored in Sheet."); }
                 }
             }

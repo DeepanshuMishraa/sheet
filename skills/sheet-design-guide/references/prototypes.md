@@ -126,9 +126,32 @@ source element, while the changes they make in Play are temporary.
   frames). Add `data-sheet-static` to opt an intentionally decorative button or
   subtree out of unbound-control warnings. Error-level checks also appear
   inline in `writeHtml` and `setInteractions` `warnings`.
-- `getWebScreenshot` captures the authored default state. It does not prove a
-  click, navigation, delayed trigger, focus order, browser renderer, or CSS
-  animation. If you only used MCP, report which paths you inspected structurally.
+- Use `explorePlay { designId, rootId?, maxStates?, maxDepth?, inputs?, device?, contactSheet? }`
+  (via `inspect`) to run Sheet's headless Play explorer across both explicit
+  `data-sheet-interactions` and built-in ARIA/`data-state` controls without an
+  external browser. It deduplicates structurally equivalent states, bounds
+  exploration (`maxStates` 1–64 default 24, `maxDepth` 1–16 default 6,
+  reporting `summary.truncated`), returns each discovered state's shortest
+  reproducible `path` (reusable directly as `runPlayTrace` `steps`), checks
+  Taffy `overflowingNodes` per state, and flags `deadControls`,
+  `noOpInteractions`, `hiddenNeverShown` subtrees, `navigationTraps`, and
+  `unreachableFrames`. Pass `contactSheet: true` for a single labeled PNG grid
+  rendered by Sheet's native pipeline.
+- Use `runPlayTrace { designId, steps, rootId?, device?, contactSheet? }` (via
+  `inspect`) to execute a deterministic sequence of Play steps: `click` (by
+  `nodeId`, `#id`, or semantic `{ role, name }`), `hover`, `key` (with
+  `modifiers`), `contextMenu`, `longPress`, `swipe` (`direction`, `edge?`),
+  `crown` (`direction`, `steps?`), `setMode`, `resize` (`width`, `height`,
+  clamped to `resizeConstraints`), and `advanceTime` (`ms`, deterministic
+  virtual clock for `afterDelay`). Each step reports `effect` (`"changed"` or
+  `"noop"`), `changedAttributes`, `changedTexts`, `shownNodes`, `hiddenNodes`,
+  `navigatedTo`, `focusedNode`, `overflowingNodes`, and side effects. Pass
+  `contactSheet: true` for a labeled grid of the trace or set `capture: true`
+  on individual steps for per-step PNGs.
+- `getWebScreenshot` captures the authored default state. Use `explorePlay` and
+  `runPlayTrace` to verify runtime clicks, keyboard shortcuts, gestures, timers,
+  navigation, resizes, and revealed sub-states natively. Check generated HTML or
+  React in the actual delivery format when browser-specific rendering matters.
 - Check generated HTML or React in the actual delivery format. The browser and
   native renderer can differ. Recheck component interactions in the exported
   code, especially nested interactive instances.

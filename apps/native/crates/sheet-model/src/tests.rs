@@ -8987,3 +8987,368 @@ fn interaction_graph_requires_focus_for_keys_and_drops_timers_after_navigation()
     assert!(!has_diag(DiagnosticCode::UnreachableHiddenSubtree, &early_panel));
     assert!(has_diag(DiagnosticCode::UnreachableHiddenSubtree, &late_panel), "navigation timer cancels the later reveal: {:?}", graph.diagnostics);
 }
+
+#[test]
+fn play_explore_tabs_accordions_popovers_dead_controls_and_hidden_never_shown() {
+    use play::{ExploreOptions, PlayStep, StepEffect, TraceOptions};
+
+    let base = Document::empty("d", "PlayWidgets", 0.);
+    let html = r#"<main data-name="AppFrame" style="width:480px;height:600px">
+        <div role="tablist">
+            <button id="tab-a" data-name="TabA" role="tab" aria-selected="true" aria-controls="panel-a" data-state="active">Overview</button>
+            <button id="tab-b" data-name="TabB" role="tab" aria-selected="false" aria-controls="panel-b" data-state="inactive">Billing</button>
+        </div>
+        <div id="panel-a" data-name="PanelA" role="tabpanel">Overview content</div>
+        <div id="panel-b" data-name="PanelB" role="tabpanel" hidden>Billing content</div>
+        <div data-type="single">
+            <button data-name="Acc1" aria-expanded="false" aria-controls="acc-1" data-state="closed">Section 1</button>
+            <div id="acc-1" data-name="AccPanel1" data-state="closed" hidden>Body 1</div>
+            <button data-name="Acc2" aria-expanded="false" aria-controls="acc-2" data-state="closed">Section 2</button>
+            <div id="acc-2" data-name="AccPanel2" data-state="closed" hidden>Body 2</div>
+        </div>
+        <button id="pop-btn" data-name="PopBtn" aria-expanded="false" aria-controls="pop-menu">Menu</button>
+        <div id="pop-menu" data-name="PopMenu" role="menu" data-side="bottom" style="position:absolute" hidden>
+            <div role="menuitem" data-name="MenuItem">Action</div>
+        </div>
+        <button data-name="DeadBtn">Broken Save</button>
+        <button data-name="StaticBtn" data-sheet-static="true">Decorative</button>
+        <div data-name="OrphanHidden" hidden>Never shown</div>
+    </main>"#;
+    let plan = base.import_html(html, html::Target::Append { parent: None }).unwrap();
+    let doc = base.apply(&Transaction::new("Widgets", plan.operations)).unwrap().document;
+    let by_name = |name: &str| {
+        doc.nodes
+            .values()
+            .filter_map(Node::as_element)
+            .find(|e| e.attributes.get("data-name").map(String::as_str) == Some(name))
+            .map(|e| e.id.clone())
+            .unwrap_or_else(|| panic!("missing {name}"))
+    };
+
+    let tab_b = by_name("TabB");
+    let panel_b = by_name("PanelB");
+    let acc_panel_1 = by_name("AccPanel1");
+    let pop_menu = by_name("PopMenu");
+    let dead_btn = by_name("DeadBtn");
+    let static_btn = by_name("StaticBtn");
+    let orphan_hidden = by_name("OrphanHidden");
+
+    let explored = doc.explore_play(&ExploreOptions::default()).unwrap();
+    let res = &explored.result;
+    assert!(!res.summary.truncated, "{:?}", res.summary);
+    assert!(res.states.len() >= 5, "expected distinct widget states, got {}", res.states.len());
+
+    // Shortest path to reveal PanelB should be 1 step (click TabB).
+    let billing_state = res
+        .states
+        .iter()
+        .find(|s| s.shown_nodes.contains(&panel_b))
+        .expect("billing tab state");
+    assert_eq!(billing_state.depth, 1);
+    assert_eq!(billing_state.path.len(), 1);
+    assert!(matches!(&billing_state.path[0], PlayStep::Click { locator, .. } if locator.node_id.as_deref() == Some(tab_b.as_str())));
+
+    // Accordion and popover panels are both revealed in explored states.
+    assert!(res.states.iter().any(|s| s.shown_nodes.contains(&acc_panel_1)));
+    assert!(res.states.iter().any(|s| s.shown_nodes.contains(&pop_menu)));
+
+    // Dead button is flagged; data-sheet-static button is excluded.
+    assert!(res.dead_controls.iter().any(|d| d.node_id == dead_btn), "{:?}", res.dead_controls);
+    assert!(!res.dead_controls.iter().any(|d| d.node_id == static_btn), "{:?}", res.dead_controls);
+
+    // OrphanHidden is never revealed by any path.
+    assert!(res.hidden_never_shown.iter().any(|h| h.node_id == orphan_hidden), "{:?}", res.hidden_never_shown);
+    assert!(!res.hidden_never_shown.iter().any(|h| h.node_id == panel_b));
+
+    // Replaying discovered path in run_play_trace reproduces the state cleanly.
+    let replayed = doc
+        .run_play_trace(&TraceOptions {
+            root_id: None,
+            device: None,
+            steps: billing_state.path.clone(),
+        })
+        .unwrap();
+    assert_eq!(replayed.result.steps[0].effect, StepEffect::Changed);
+    assert!(replayed.result.steps[0].shown_nodes.contains(&panel_b));
+}
+
+#[test]
+fn play_explore_navigation_traps_unreachable_frames_and_after_delay() {
+    use interactions::{Action, Interaction, Transition, Trigger};
+    use play::{ExploreOptions, PlayStep, StepEffect, StepTarget, TraceOptions};
+
+    let base = Document::empty("d", "NavFlow", 0.);
+    let html = r#"<main data-name="Home" style="width:400px;height:400px">
+        <button data-name="ToDetails">Details</button>
+        <button data-name="ToTrap">Dead End</button>
+        <div data-name="Toast" hidden>Welcome!</div>
+    </main>
+    <main data-name="Details" style="width:400px;height:400px">
+        <button data-name="BackBtn">Back</button>
+        <div data-name="LateBadge" hidden>Loaded</div>
+    </main>
+    <main data-name="Trap" style="width:400px;height:400px">
+        <p>No way out</p>
+    </main>
+    <main data-name="OrphanFrame" style="width:400px;height:400px">
+        <p>Unlinked</p>
+    </main>"#;
+    let plan = base.import_html(html, html::Target::Append { parent: None }).unwrap();
+    let mut doc = base.apply(&Transaction::new("NavFlow", plan.operations)).unwrap().document;
+    let by_name = |doc: &Document, name: &str| {
+        doc.nodes
+            .values()
+            .filter_map(Node::as_element)
+            .find(|e| e.attributes.get("data-name").map(String::as_str) == Some(name))
+            .map(|e| e.id.clone())
+            .unwrap_or_else(|| panic!("missing {name}"))
+    };
+    let wire = |doc: &mut Document, id: &str, list: Vec<Interaction>| {
+        if let Some(Node::Element(e)) = doc.nodes.get_mut(id) {
+            e.attributes.insert(interactions::ATTRIBUTE.into(), serde_json::to_string(&list).unwrap());
+        }
+    };
+
+    let home = by_name(&doc, "Home");
+    let details = by_name(&doc, "Details");
+    let trap = by_name(&doc, "Trap");
+    let orphan = by_name(&doc, "OrphanFrame");
+    let to_details = by_name(&doc, "ToDetails");
+    let to_trap = by_name(&doc, "ToTrap");
+    let toast = by_name(&doc, "Toast");
+    let back_btn = by_name(&doc, "BackBtn");
+    let late_badge = by_name(&doc, "LateBadge");
+
+    wire(&mut doc, &to_details, vec![Interaction {
+        id: "go-details".into(),
+        trigger: Trigger::Click,
+        action: Action::Navigate { frame: details.clone(), transition: Transition::Slide },
+    }]);
+    wire(&mut doc, &to_trap, vec![Interaction {
+        id: "go-trap".into(),
+        trigger: Trigger::Click,
+        action: Action::Navigate { frame: trap.clone(), transition: Transition::Instant },
+    }]);
+    wire(&mut doc, &toast, vec![Interaction {
+        id: "show-toast".into(),
+        trigger: Trigger::AfterDelay { ms: 300 },
+        action: Action::SetAttribute { target: toast.clone(), name: "hidden".into(), value: None },
+    }]);
+    wire(&mut doc, &back_btn, vec![Interaction {
+        id: "go-back".into(),
+        trigger: Trigger::Click,
+        action: Action::Back,
+    }]);
+    wire(&mut doc, &late_badge, vec![Interaction {
+        id: "show-badge".into(),
+        trigger: Trigger::AfterDelay { ms: 200 },
+        action: Action::SetAttribute { target: late_badge.clone(), name: "hidden".into(), value: None },
+    }]);
+
+    let explored = doc
+        .explore_play(&ExploreOptions { root_id: Some(home.clone()), ..Default::default() })
+        .unwrap();
+    let res = &explored.result;
+    assert_eq!(res.summary.visited_frames, 3);
+    assert!(res.unreachable_frames.iter().any(|f| f.frame_id == orphan), "{:?}", res.unreachable_frames);
+    assert!(res.navigation_traps.iter().any(|t| t.frame_id == trap && t.kind == "deadEndFrame"), "{:?}", res.navigation_traps);
+    assert!(!res.navigation_traps.iter().any(|t| t.frame_id == details));
+    assert!(res.states.iter().any(|s| s.frame_id == home && s.shown_nodes.contains(&toast)));
+    assert!(res.states.iter().any(|s| s.frame_id == details && s.shown_nodes.contains(&late_badge)));
+
+    // Deterministic trace: advanceTime before/after 300ms, navigate to Details, fire 200ms timer, go Back.
+    let trace = doc
+        .run_play_trace(&TraceOptions {
+            root_id: Some(home.clone()),
+            device: None,
+            steps: vec![
+                PlayStep::AdvanceTime { ms: 200, capture: false },
+                PlayStep::AdvanceTime { ms: 150, capture: false },
+                PlayStep::Click { locator: StepTarget::node(to_details), capture: false },
+                PlayStep::AdvanceTime { ms: 200, capture: false },
+                PlayStep::Click { locator: StepTarget::node(back_btn), capture: false },
+            ],
+        })
+        .unwrap();
+    let steps = &trace.result.steps;
+    assert_eq!(steps[0].effect, StepEffect::Noop);
+    assert_eq!(steps[0].clock_ms, 200);
+    assert_eq!(steps[1].effect, StepEffect::Changed);
+    assert!(steps[1].shown_nodes.contains(&toast));
+    assert_eq!(steps[2].navigated_to.as_deref(), Some(details.as_str()));
+    assert_eq!(steps[3].effect, StepEffect::Changed);
+    assert!(steps[3].shown_nodes.contains(&late_badge));
+    assert_eq!(steps[4].navigated_to.as_deref(), Some(home.as_str()));
+    assert_eq!(trace.result.final_frame_id, home);
+}
+
+#[test]
+fn play_trace_multiplatform_triggers_semantic_locators_resize_and_truncation() {
+    use frames::{RESIZE_CONSTRAINTS_ATTRIBUTE, ResizeConstraints, SizeConstraint};
+    use interactions::{Action, CrownDirection, Interaction, KeyModifier, SwipeDirection, SwipeEdge, Trigger};
+    use play::{ExploreOptions, PlayStep, StepEffect, StepTarget, TargetSpec, TraceOptions};
+
+    let base = Document::empty("d", "Multiplatform", 0.);
+    let html = r#"<main data-name="Desk" style="width:800px;height:600px">
+        <button id="cmd-btn" data-name="CmdBtn">Palette</button>
+        <div data-name="Palette" hidden>Search</div>
+        <div data-name="CtxMenu" hidden>Context</div>
+        <div data-name="LongSheet" hidden>Long press</div>
+        <div data-name="Drawer" hidden>Drawer</div>
+        <div data-name="CrownStatus" data-step="0">0</div>
+        <input type="checkbox" data-name="Sw1" />
+        <input type="checkbox" data-name="Sw2" />
+        <input type="checkbox" data-name="Sw3" />
+        <input type="checkbox" data-name="Sw4" />
+    </main>"#;
+    let plan = base.import_html(html, html::Target::Append { parent: None }).unwrap();
+    let mut doc = base.apply(&Transaction::new("Multi", plan.operations)).unwrap().document;
+    let by_name = |doc: &Document, name: &str| {
+        doc.nodes
+            .values()
+            .filter_map(Node::as_element)
+            .find(|e| e.attributes.get("data-name").map(String::as_str) == Some(name))
+            .map(|e| e.id.clone())
+            .unwrap_or_else(|| panic!("missing {name}"))
+    };
+    let wire = |doc: &mut Document, id: &str, list: Vec<Interaction>| {
+        if let Some(Node::Element(e)) = doc.nodes.get_mut(id) {
+            e.attributes.insert(interactions::ATTRIBUTE.into(), serde_json::to_string(&list).unwrap());
+        }
+    };
+
+    let desk = by_name(&doc, "Desk");
+    let cmd_btn = by_name(&doc, "CmdBtn");
+    let palette = by_name(&doc, "Palette");
+    let ctx_menu = by_name(&doc, "CtxMenu");
+    let long_sheet = by_name(&doc, "LongSheet");
+    let drawer = by_name(&doc, "Drawer");
+    let crown_status = by_name(&doc, "CrownStatus");
+
+    // Attach ResizeConstraints to Desk so resize clamps to [400..1200] x [300..900].
+    let rc = ResizeConstraints {
+        min: SizeConstraint { width: 400.0, height: 300.0 },
+        default: SizeConstraint { width: 800.0, height: 600.0 },
+        max: Some(SizeConstraint { width: 1200.0, height: 900.0 }),
+    };
+    if let Some(Node::Element(el)) = doc.nodes.get_mut(&desk) {
+        el.attributes.insert(RESIZE_CONSTRAINTS_ATTRIBUTE.into(), rc.encode().unwrap());
+    }
+
+    wire(&mut doc, &desk, vec![
+        Interaction {
+            id: "cmd-k".into(),
+            trigger: Trigger::KeyDown { key: "k".into(), modifiers: vec![KeyModifier::Meta] },
+            action: Action::SetAttribute { target: palette.clone(), name: "hidden".into(), value: None },
+        },
+        Interaction {
+            id: "swipe-edge".into(),
+            trigger: Trigger::Swipe { direction: SwipeDirection::Right, edge: Some(SwipeEdge::Left) },
+            action: Action::SetAttribute { target: drawer.clone(), name: "hidden".into(), value: None },
+        },
+        Interaction {
+            id: "crown-up".into(),
+            trigger: Trigger::Crown { direction: CrownDirection::Up },
+            action: Action::SetAttribute { target: crown_status.clone(), name: "data-step".into(), value: Some("1".into()) },
+        },
+    ]);
+    wire(&mut doc, &cmd_btn, vec![
+        Interaction {
+            id: "ctx".into(),
+            trigger: Trigger::ContextMenu,
+            action: Action::SetAttribute { target: ctx_menu.clone(), name: "hidden".into(), value: None },
+        },
+        Interaction {
+            id: "lp".into(),
+            trigger: Trigger::LongPress { ms: Some(600) },
+            action: Action::SetAttribute { target: long_sheet.clone(), name: "hidden".into(), value: None },
+        },
+    ]);
+
+    // Trace all multi-platform steps including semantic & #id locators and modifier matching.
+    let trace = doc
+        .run_play_trace(&TraceOptions {
+            root_id: Some(desk.clone()),
+            device: None,
+            steps: vec![
+                // Bare "k" must NOT trigger Meta+k.
+                PlayStep::Key { key: "k".into(), modifiers: vec![], locator: StepTarget::default(), capture: false },
+                // Meta+k triggers Palette.
+                PlayStep::Key { key: "k".into(), modifiers: vec![KeyModifier::Meta], locator: StepTarget::default(), capture: false },
+                // Context menu via semantic { role, name }.
+                PlayStep::ContextMenu {
+                    locator: StepTarget {
+                        target: Some(TargetSpec::Semantic { role: "button".into(), name: Some("Palette".into()) }),
+                        ..Default::default()
+                    },
+                    capture: false,
+                },
+                // Long press below 600ms is noop; 600ms fires.
+                PlayStep::LongPress {
+                    locator: StepTarget { target: Some(TargetSpec::Id("#cmd-btn".into())), ..Default::default() },
+                    ms: Some(250),
+                    capture: false,
+                },
+                PlayStep::LongPress {
+                    locator: StepTarget { target: Some(TargetSpec::Id("#cmd-btn".into())), ..Default::default() },
+                    ms: Some(600),
+                    capture: false,
+                },
+                // Swipe without required left edge is noop; with left edge fires.
+                PlayStep::Swipe { direction: SwipeDirection::Right, edge: None, locator: StepTarget::default(), capture: false },
+                PlayStep::Swipe { direction: SwipeDirection::Right, edge: Some(SwipeEdge::Left), locator: StepTarget::default(), capture: false },
+                // Crown up.
+                PlayStep::Crown { direction: CrownDirection::Up, steps: None, locator: StepTarget::default(), capture: false },
+                // Mode switch.
+                PlayStep::SetMode { mode: Some("dark".into()), capture: false },
+                // Resize below min clamps to 400x300.
+                PlayStep::Resize { width: 200.0, height: 100.0, capture: false },
+            ],
+        })
+        .unwrap();
+
+    let s = &trace.result.steps;
+    assert_eq!(s[0].effect, StepEffect::Noop);
+    assert_eq!(s[1].effect, StepEffect::Changed);
+    assert!(s[1].shown_nodes.contains(&palette));
+    assert_eq!(s[2].effect, StepEffect::Changed);
+    assert_eq!(s[2].resolved_target.as_deref(), Some(cmd_btn.as_str()));
+    assert!(s[2].shown_nodes.contains(&ctx_menu));
+    assert_eq!(s[3].effect, StepEffect::Noop);
+    assert_eq!(s[4].effect, StepEffect::Changed);
+    assert!(s[4].shown_nodes.contains(&long_sheet));
+    assert_eq!(s[5].effect, StepEffect::Noop);
+    assert_eq!(s[6].effect, StepEffect::Changed);
+    assert!(s[6].shown_nodes.contains(&drawer));
+    assert_eq!(s[7].effect, StepEffect::Changed);
+    assert!(s[7].changed_attributes.iter().any(|d| d.node_id == crown_status && d.name == "data-step" && d.after.as_deref() == Some("1")));
+    assert_eq!(s[8].effect, StepEffect::Changed);
+    assert_eq!(s[8].mode.as_deref(), Some("dark"));
+    assert_eq!(s[9].effect, StepEffect::Changed);
+    assert_eq!(s[9].viewport, Some([400.0, 300.0]));
+
+    // Truncation test: 4 checkboxes + 5 triggers easily exceed max_states = 5.
+    let truncated = doc
+        .explore_play(&ExploreOptions {
+            root_id: Some(desk.clone()),
+            max_states: 5,
+            max_depth: 6,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(truncated.result.states.len(), 5);
+    assert!(truncated.result.summary.truncated);
+    assert_eq!(truncated.result.summary.truncation_reason.as_deref(), Some("maxStates"));
+
+    // Depth truncation test.
+    let depth_trunc = doc
+        .explore_play(&ExploreOptions {
+            root_id: Some(desk),
+            max_states: 64,
+            max_depth: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(depth_trunc.result.summary.truncated);
+    assert_eq!(depth_trunc.result.summary.truncation_reason.as_deref(), Some("maxDepth"));
+}
