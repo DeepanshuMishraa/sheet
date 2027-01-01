@@ -136,6 +136,8 @@ fn frame_marquee_adds_whole_siblings_and_they_move_in_one_undo_step() {
     let before = rt.state.editor().expect("editor").revision();
     sweep(&mut rt, [60., 60.], [61., 61.], Mods::NONE);
     assert_eq!(selection(&rt), std::slice::from_ref(&frame));
+    // A drag on a selected frame now moves it, so a marquee inside starts with nothing selected.
+    rt.update(|s, _| s.editor_mut().expect("editor").select(None));
     sweep(&mut rt, [60., 60.], [280., 140.], Mods::NONE);
     assert_eq!(selection(&rt), ids[..2]);
     sweep(&mut rt, [140., 220.], [60., 60.], Mods::SHIFT);

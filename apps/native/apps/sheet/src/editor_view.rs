@@ -39,6 +39,12 @@ const ROW_PAD: f32 = 8.0;
 /// How far each level of the layers tree steps in.
 const INDENT: f32 = 14.0;
 
+/// A row's left offset for its depth. Steps start at `INDENT` and shrink smoothly toward
+/// 108 points, so deep rows keep stepping in while the mark, name and controls still fit.
+fn layer_indent(depth: usize) -> f32 {
+    108.0 * (1.0 - (-(depth as f32) / 7.2).exp())
+}
+
 // ---------------------------------------------------------------------------------------------
 // Titlebar
 
@@ -181,6 +187,17 @@ pub(crate) fn layer_title(ed: &Editor, id: &str) -> String {
         .map_or_else(|| ed.doc.layer_name(id), |c| c.name.clone())
 }
 
+/// A readable name for an unnamed container: its accessible label, id, role or first class.
+fn container_name(ed: &Editor, id: &str) -> Option<String> {
+    let e = ed.doc.element(id)?;
+    if let Some(label) = e.attributes.get("aria-label").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        return Some(label.to_owned());
+    }
+    ["id", "role", "class"].iter().find_map(|key| {
+        e.attributes.get(*key)?.split_whitespace().next().map(str::to_owned)
+    })
+}
+
 /// One row of the layers tree. Built only while it is in view (the list is virtual).
 fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
     let Some((id, depth)) = ed.rows.get(row_at).cloned() else { return el() };
@@ -228,7 +245,7 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
     // An unnamed layer that holds text is called by its text ("Try Daymark", not "span"); its
     // text node is folded into the row, so this is the only place the words show.
     let spoken = if generic && !kids.iter().any(|k| ed.doc.element(k).is_some()) { spoken_text(ed, kids) } else { None };
-    let tag = (generic && glyph != "type").then_some(name.as_str());
+    let tag = (generic && (glyph != "type" || name == "span")).then_some(name.as_str());
     let name = match (tag, spoken) {
         (Some("a"), Some(words)) => format!("Link: {words}"),
         (_, Some(words)) => words,
@@ -238,7 +255,7 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
             .and_then(|e| e.attributes.get("aria-label").or_else(|| e.attributes.get("data-icon-name")))
             .map_or_else(|| "Icon".into(), |name| format!("Icon: {name}")),
         (Some("img"), None) => "Image".into(),
-        (Some("div"), None) => "Container".into(),
+        (Some("div" | "span"), None) => container_name(ed, &id).unwrap_or_else(|| "Container".into()),
         _ => name,
     };
     let strong = if t.dark { 0.19 } else { 0.11 };
@@ -277,7 +294,7 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
     // One guide only: under the selected layer's mark, down through what it holds.
     let guide = match here {
         Band::Inside { up } => {
-            let x = ROW_PAD + (depth - up).min(7) as f32 * INDENT + 7.5;
+            let x = ROW_PAD + layer_indent(depth - up) + 7.5;
             Some(el().key(format!("layer/{id}/guide")).absolute(x, 0.0).size(1.0, LAYER_ROW).fill(group_tint.alpha(0.45)))
         }
         _ => None,
@@ -303,7 +320,7 @@ fn layer_row(t: &Theme, ed: &Editor, row_at: usize) -> El {
     item
         .w_full()
         .h(LAYER_ROW)
-        .pl(ROW_PAD + (depth.min(7) as f32) * INDENT)
+        .pl(ROW_PAD + layer_indent(depth))
         .pr(8.0)
         .gap(8.0)
         .items_center()
@@ -2784,8 +2801,11 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx, sp
             }
             // Defer a background click so a drag can select siblings without first
             // clearing the selection or moving their frame. Cmd/Ctrl still grabs it.
+            // A press inside the selection also waits: a click drills in, a drag moves
+            // the selected frame instead of marqueeing its contents.
             if ed.tool == Tool::Select && !(mods.cmd || mods.ctrl)
-                && deepest.as_deref().is_none_or(|id| ed.frame_background(id))
+                && (deepest.as_deref().is_none_or(|id| ed.frame_background(id))
+                    || !mods.shift && deepest.as_deref().is_some_and(|id| ed.pressed_selection(id).is_some_and(|held| held != id)))
             {
                 ed.hovered = None;
                 ed.gesture = Gesture::Selecting { start: p, now: None, frame: deepest };
@@ -2821,50 +2841,50 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx, sp
             }
             ed.gesture = hit.as_deref().map_or(Gesture::Inert, |id| ed.begin_move(id, p));
         }
-        Phase::Move if matches!(ed.gesture, Gesture::Reordering { .. }) => {
-            let moved = [d.dx / ed.zoom, d.dy / ed.zoom];
-            let free = tx.mods().alt;
-            let (id, rest, before) = match &ed.gesture {
-                Gesture::Reordering { id, rest, drop, .. } => (id.clone(), rest.clone(), drop.as_ref().map(|d| (d.parent.clone(), d.order))),
-                _ => return,
-            };
-            let plan = if free {
-                None
-            } else {
-                ed.plan_flow_drops(&ed.dragged(), at).filter(|drop| drop.parent != ed.page || !ed.instance_leaves_frame(&id, at))
-            };
-            // Each new slot the layer would land in ticks, like a detent.
-            if plan.as_ref().map(|d| (d.parent.clone(), d.order)) != before && plan.is_some() {
-                crate::widgets::tick(tx);
-            }
-            ed.gesture = Gesture::Reordering { id, rest, moved, drop: plan };
-            ed.drag_live.set(moved);
-            ed.drag_screen.set([d.dx, d.dy]);
-        }
-        Phase::Move => match &mut ed.gesture {
-            Gesture::Drawing { now, .. } => *now = at,
-            Gesture::Selecting { now, .. } => {
-                if now.is_some() || d.dx.hypot(d.dy) > crate::snapping::SLOP {
-                    *now = Some(at);
-                    if let Some(token) = ed.overlay_region.mount_token() { tx.retained_only(token); }
+        Phase::Move if matches!(ed.gesture, Gesture::Reordering { .. }) => reorder_move(ed, d, at, tx),
+        Phase::Move => {
+            if let Gesture::Selecting { start, now: None, frame: Some(frame) } = &ed.gesture
+                && !d.press_mods().shift
+                && d.dx.hypot(d.dy) > crate::snapping::SLOP
+                && let Some(id) = ed.pressed_selection(frame)
+            {
+                let start = *start;
+                ed.gesture = ed.begin_move(&id, start);
+                if matches!(ed.gesture, Gesture::Moving { .. }) {
+                    // The dragged set just grew from the selection, so rebuild the view once.
+                    ed.preview_move(d, at, tx.mods());
+                } else if matches!(ed.gesture, Gesture::Reordering { .. }) {
+                    reorder_move(ed, d, at, tx);
                 } else {
                     tx.live_only();
                 }
+                return;
             }
-            Gesture::Panning { pan_at_press } => {
-                let p = *pan_at_press;
-                ed.set_camera([p[0] + d.dx, p[1] + d.dy], ed.zoom);
-                pan_changed(ed, tx);
-            }
-            Gesture::Moving { .. } => {
-                let (_, redraw) = ed.preview_move(d, at, tx.mods());
-                if !redraw {
-                    tx.live_only();
+            match &mut ed.gesture {
+                Gesture::Drawing { now, .. } => *now = at,
+                Gesture::Selecting { now, .. } => {
+                    if now.is_some() || d.dx.hypot(d.dy) > crate::snapping::SLOP {
+                        *now = Some(at);
+                        if let Some(token) = ed.overlay_region.mount_token() { tx.retained_only(token); }
+                    } else {
+                        tx.live_only();
+                    }
                 }
+                Gesture::Panning { pan_at_press } => {
+                    let p = *pan_at_press;
+                    ed.set_camera([p[0] + d.dx, p[1] + d.dy], ed.zoom);
+                    pan_changed(ed, tx);
+                }
+                Gesture::Moving { .. } => {
+                    let (_, redraw) = ed.preview_move(d, at, tx.mods());
+                    if !redraw {
+                        tx.live_only();
+                    }
+                }
+                Gesture::Pen => ed.pen_bend(at),
+                _ => {}
             }
-            Gesture::Pen => ed.pen_bend(at),
-            _ => {}
-        },
+        }
         Phase::Up => {
             // Hit-test the release while empty slots are still visible to the drag.
             let at = if !d.cancelled() && matches!(ed.gesture, Gesture::Moving { moved, .. } if moved != [0., 0.]) {
@@ -2945,6 +2965,27 @@ pub fn canvas_drag(ed: &mut Editor, db: &sheet_db::Db, d: &Drag, tx: &mut Tx, sp
             }
         }
     }
+}
+
+/// Move flow layers to the slot under the pointer, ticking when it changes.
+fn reorder_move(ed: &mut Editor, d: &Drag, at: [f32; 2], tx: &mut Tx) {
+    let moved = [d.dx / ed.zoom, d.dy / ed.zoom];
+    let free = tx.mods().alt;
+    let (id, rest, before) = match &ed.gesture {
+        Gesture::Reordering { id, rest, drop, .. } => (id.clone(), rest.clone(), drop.as_ref().map(|d| (d.parent.clone(), d.order))),
+        _ => return,
+    };
+    let plan = if free {
+        None
+    } else {
+        ed.plan_flow_drops(&ed.dragged(), at).filter(|drop| drop.parent != ed.page || !ed.instance_leaves_frame(&id, at))
+    };
+    if plan.as_ref().map(|d| (d.parent.clone(), d.order)) != before && plan.is_some() {
+        crate::widgets::tick(tx);
+    }
+    ed.gesture = Gesture::Reordering { id, rest, moved, drop: plan };
+    ed.drag_live.set(moved);
+    ed.drag_screen.set([d.dx, d.dy]);
 }
 
 /// The box between two corners of a drag, in either direction: `[x, y, w, h]`.
